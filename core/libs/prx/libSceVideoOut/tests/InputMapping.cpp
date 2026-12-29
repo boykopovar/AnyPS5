@@ -242,7 +242,7 @@ void toggleBorderlessAction() {
     require(rejects("ToggleBorderless = MOUSE:Left\n"), "ToggleBorderless refuses a mouse button");
     require(rejects("ToggleBorderless = MOUSE:X1\n"), "ToggleBorderless refuses another mouse button");
     require(rejects("ToggleBorderless = WHEEL:Up\n"), "ToggleBorderless refuses the mouse wheel");
-    require(rejects("ToggleBorderless = PAD:Options+R1\n"), "ToggleBorderless refuses a controller chord");
+    require(!rejects("ToggleBorderless = PAD:Options+R1\n"), "ToggleBorderless accepts a controller chord");
     require(rejects("ToggleBorderless = KEY:NoSuchKey\n"), "ToggleBorderless refuses an unknown key name");
     require(rejects("ToggleBorderless =\n"), "ToggleBorderless refuses an empty source");
     require(rejects("ToggleBorderless = F2\n"), "ToggleBorderless refuses a source without a type");

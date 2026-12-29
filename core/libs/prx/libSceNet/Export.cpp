@@ -670,13 +670,16 @@ bool IsPeerDescriptor(int s) {
 struct LookupGeneration {
     std::uint64_t identity = 0;
     std::uint64_t aborts = 0;
+    std::shared_ptr<std::atomic<std::uint64_t>> abortCount;
+
+    bool Aborted() const { return abortCount && *abortCount != aborts; }
 };
 
 struct Resolver {
     std::uint64_t identity = 0;
     int error = 0;
     int running = 0;
-    std::uint64_t aborts = 0;
+    std::shared_ptr<std::atomic<std::uint64_t>> aborts = std::make_shared<std::atomic<std::uint64_t>>(0);
     bool abort_ntoa = false;
     bool abort_aton = false;
     std::uint64_t completions = 0;
@@ -915,7 +918,7 @@ int begin_lookup(int rid, bool Resolver::*preservedAbort, LookupGeneration& gene
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
-    generation = {resolver->second.identity, resolver->second.aborts};
+    generation = {resolver->second.identity, *resolver->second.aborts, resolver->second.aborts};
     if (std::exchange(resolver->second.*preservedAbort, false)) {
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;
         return fail(NET_EINTR);
@@ -924,17 +927,36 @@ int begin_lookup(int rid, bool Resolver::*preservedAbort, LookupGeneration& gene
     return 0;
 }
 
-int end_lookup(int rid, LookupGeneration generation, int error) {
+int end_lookup(int rid, const LookupGeneration& generation, int error) {
     std::lock_guard lk(g_mutex);
+    if (generation.Aborted()) error = fail(NET_EINTR);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
     --resolver->second.running;
-    if (resolver->second.aborts != generation.aborts) error = fail(NET_EINTR);
     resolver->second.error = error;
     return error;
 }
 
-int complete_async_lookup(int rid, LookupGeneration generation, int error) {
+template<class TWork>
+auto run_abortable_lookup(const LookupGeneration& generation, TWork work) -> std::optional<decltype(work())> {
+    constexpr auto slice = std::chrono::milliseconds(10);
+    const auto task = std::make_shared<std::packaged_task<decltype(work())()>>(std::move(work));
+    auto found = task->get_future();
+    try {
+        Libc::StartDetachedHostThread([task] { (*task)(); });
+    } catch (const std::system_error&) {
+        (*task)();
+    }
+    while (found.wait_for(slice) == std::future_status::timeout) {
+        if (generation.Aborted()) return std::nullopt;
+#ifdef _WIN32
+        KernelReapRaisedDeliveries_nid_no_patch();
+#endif
+    }
+    return found.get();
+}
+
+int complete_async_lookup(int rid, const LookupGeneration& generation, int error) {
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
@@ -4259,23 +4281,6 @@ HostLookup resolve_host(const std::string& hostname, int family) {
     return found;
 }
 
-HostLookup resolve_host_delivering(std::string hostname, int family) {
-#ifdef _WIN32
-    constexpr auto slice = std::chrono::milliseconds(10);
-    const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
-    auto found = task->get_future();
-    try {
-        Libc::StartDetachedHostThread([task] { (*task)(); });
-    } catch (const std::system_error&) {
-        (*task)();
-    }
-    while (found.wait_for(slice) == std::future_status::timeout) KernelReapRaisedDeliveries_nid_no_patch();
-    return found.get();
-#else
-    return resolve_host(hostname, family);
-#endif
-}
-
 int lookup_host(int rid, const char* hostname, const char* func, int family, LookupGeneration& generation,
     std::vector<std::array<std::uint8_t, 16>>& addresses) {
     if (!initialize_sockets()) return fail(5);
@@ -4296,13 +4301,14 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, Loo
         }
         return end_lookup(rid, generation, 0);
     }
-    HostLookup found = resolve_host_delivering(std::move(guestHostname), family);
-    if (found.result != 0) {
-        set_errno(found.result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
+    auto found = run_abortable_lookup(generation, [name = std::move(guestHostname), family] { return resolve_host(name, family); });
+    if (!found) return end_lookup(rid, generation, fail(NET_EINTR));
+    if (found->result != 0) {
+        set_errno(found->result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
         log_soft(func, "host DNS lookup failed");
         return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
     }
-    addresses = std::move(found.addresses);
+    addresses = std::move(found->addresses);
     if (addresses.empty()) {
         set_errno(NET_ENOENT);
         return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
@@ -4402,11 +4408,20 @@ int reverse_lookup(int rid, const sockaddr* address, NativeLength addressLength,
     if (!initialize_sockets()) return fail(5);
     LookupGeneration generation;
     if (const int error = begin_lookup(rid, &Resolver::abort_aton, generation)) return error;
-    std::array<char, NI_MAXHOST> name{};
-    const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(len), name.size());
-    const auto reverseLookup = g_resolverReverseLookupForTests.load();
-    const int result = reverseLookup ? reverseLookup(address, static_cast<std::size_t>(addressLength), name.data(), capacity)
-                                     : ::getnameinfo(address, addressLength, name.data(), static_cast<NativeLength>(capacity), nullptr, 0, NI_NAMEREQD);
+    sockaddr_storage target{};
+    std::memcpy(&target, address, static_cast<std::size_t>(addressLength));
+    const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(len), NI_MAXHOST);
+    const auto found = run_abortable_lookup(generation, [target, addressLength, capacity] {
+        std::pair<int, std::array<char, NI_MAXHOST>> output{};
+        auto& [status, text] = output;
+        const auto* const source = reinterpret_cast<const sockaddr*>(&target);
+        const auto reverseLookup = g_resolverReverseLookupForTests.load();
+        status = reverseLookup ? reverseLookup(source, static_cast<std::size_t>(addressLength), text.data(), capacity)
+                               : ::getnameinfo(source, addressLength, text.data(), static_cast<NativeLength>(capacity), nullptr, 0, NI_NAMEREQD);
+        return output;
+    });
+    if (!found) return end_lookup(rid, generation, fail(NET_EINTR));
+    const auto& [result, name] = *found;
     if (result != 0) {
         set_errno(result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
         log_soft(func, "host reverse DNS lookup failed");
@@ -4462,7 +4477,7 @@ int APS5_VABI sceNetResolverAbort(int rid, int flags) {
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
     if ((flags & ~preservation) != 0) throw std::runtime_error("sceNetResolverAbort: flags " + std::to_string(flags) + " are not supported");
     if (resolver->second.running != 0) {
-        ++resolver->second.aborts;
+        ++*resolver->second.aborts;
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;
         return 0;
     }
