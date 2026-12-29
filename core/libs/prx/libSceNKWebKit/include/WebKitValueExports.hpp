@@ -16,6 +16,12 @@ using JSValueRef = const OpaqueJSValue*;
 struct WKGeolocationProviderBase;
 }
 
+struct WKContextStatistics {
+    std::uint32_t wkViewCount;
+    std::uint32_t wkPageCount;
+    std::uint32_t wkFrameCount;
+};
+
 extern "C" {
 
 typedef void (APS5_VABI *WKResultErrorFunction)(const void* result, const void* error, void* context);
@@ -187,6 +193,7 @@ const void* APS5_VABI WKContextCreate();
 const void* APS5_VABI WKContextCreateWithConfiguration(const void* configurationRef);
 const void* APS5_VABI WKContextCreateWithInjectedBundlePath(const void* pathRef);
 const void* APS5_VABI WKContextGetGeolocationManager(const void* contextRef);
+void APS5_VABI WKContextGetGlobalStatistics(WKContextStatistics* statistics);
 std::uint32_t APS5_VABI WKContextGetTypeID();
 bool APS5_VABI WKContextGetUsesSingleWebProcess(const void* contextRef);
 std::uint32_t APS5_VABI WKContextMenuItemGetTypeID();
@@ -449,7 +456,11 @@ double APS5_VABI WKPageGetGapBetweenPages(const void* pageRef);
 const void* APS5_VABI WKPageGetInspector(const void* pageRef);
 std::uint32_t APS5_VABI WKPageGetMediaState(const void* pageRef);
 double APS5_VABI WKPageGetPageLength(const void* pageRef);
+double APS5_VABI WKPageGetBackingScaleFactor(const void* pageRef);
 double APS5_VABI WKPageGetPageZoomFactor(const void* pageRef);
+double APS5_VABI WKPageGetScaleFactor(const void* pageRef);
+void APS5_VABI WKPageSetCustomBackingScaleFactor(const void* pageRef, double customScaleFactor);
+const void* APS5_VABI WKPageLookUpFrameFromHandle(const void* pageRef, const void* frameHandleRef);
 bool APS5_VABI WKPageGetPaginationBehavesLikeColumns(const void* pageRef);
 bool APS5_VABI WKPageGetPaginationLineGridEnabled(const void* pageRef);
 std::uint32_t APS5_VABI WKPageGetPaginationMode(const void* pageRef);

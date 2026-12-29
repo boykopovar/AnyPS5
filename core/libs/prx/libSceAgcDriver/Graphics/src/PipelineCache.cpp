@@ -705,7 +705,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
 #endif
     if (!throughMapping) {
         file.resize(sizeof(FileHeader) + size);
-        if (!ShaderRecompiler::WriteFileAtomically(path, file)) {
+        if (!ShaderRecompiler::WriteFileAtomically(path, file, true)) {
             std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
             return;
         }

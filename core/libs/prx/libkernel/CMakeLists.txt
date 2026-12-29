@@ -86,6 +86,8 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostPerformance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostPerformanceProcess.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostPerformanceStartup.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostSettings.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostSettingsStartup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/MimallocRestart.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/SystemConfiguration.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Login.cpp
@@ -114,6 +116,7 @@ if(APPLE)
     target_sources(libkernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/System/src/MacActivity.cpp)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(libkernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/System/src/GameModeClient.cpp)
+    target_link_options(libkernel PRIVATE "-Wl,-Bsymbolic-functions")
 endif()
 
 target_include_directories(libkernel PRIVATE ${LIBS_INCLUDE_DIR})
@@ -208,7 +211,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_apr_read_tests)
     set(aprReadCases host direct eof errors streams resolve priorities order completion_store concurrent)
     if(WIN32)
-        list(APPEND aprReadCases fault stack guard armed longeof)
+        list(APPEND aprReadCases fault stack guard armed longeof remapped)
     endif()
     list(APPEND aprReadCases queries)
     foreach(aprReadCase IN LISTS aprReadCases)
@@ -281,7 +284,7 @@ if(BUILD_TESTING)
     target_include_directories(download_data_mount_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(download_data_mount_tests PRIVATE libkernel libc)
     configure_windows_unwind(download_data_mount_tests)
-    foreach(downloadDataCase IN ITEMS declared:256 none:0 invalid:256 missing:0 sfo:0 blocked:256)
+    foreach(downloadDataCase IN ITEMS declared:256 none:0 invalid:256 missing:0 sfo:0 blocked:256 outside:0)
         string(REPLACE ":" ";" downloadDataCase ${downloadDataCase})
         list(GET downloadDataCase 0 downloadDataName)
         list(GET downloadDataCase 1 downloadDataSize)
@@ -290,6 +293,9 @@ if(BUILD_TESTING)
             file(MAKE_DIRECTORY ${downloadDataRun})
         elseif(downloadDataName STREQUAL "invalid")
             file(WRITE ${downloadDataRun}/app0/sce_sys/param.json "{\"downloadDataSize\":${downloadDataSize}}")
+        elseif(downloadDataName STREQUAL "outside")
+            file(WRITE ${downloadDataRun}/app0/sce_sys/param.json
+                "{\"titleId\":\"../../out\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}},\"downloadDataSize\":${downloadDataSize}}")
         else()
             file(WRITE ${downloadDataRun}/app0/sce_sys/param.json
                 "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}},\"downloadDataSize\":${downloadDataSize},"
@@ -299,6 +305,7 @@ if(BUILD_TESTING)
             file(WRITE ${downloadDataRun}/download0 "")
             file(WRITE ${downloadDataRun}/data "")
             file(WRITE ${downloadDataRun}/devlog "")
+            file(WRITE ${downloadDataRun}/mnt "")
         endif()
         add_test(NAME download_data_mount_${downloadDataName} COMMAND download_data_mount_tests ${downloadDataName}
             WORKING_DIRECTORY ${downloadDataRun})
