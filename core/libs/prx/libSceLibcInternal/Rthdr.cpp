@@ -72,7 +72,7 @@ const std::uint8_t* CmsgData(const GuestCmsghdr* cmsg) {
 
 GuestRthdr ReadRthdr(const GuestCmsghdr* cmsg, const char* name) {
     GuestRthdr header;
-    if (!GuestCopyIn_nid_no_patch(&header, CmsgData(cmsg), sizeof(header))) GuestFault_nid_no_patch(name);
+    if (!cmsg || !GuestCopyIn_nid_no_patch(&header, CmsgData(cmsg), sizeof(header))) GuestFault_nid_no_patch(name);
     return header;
 }
 
