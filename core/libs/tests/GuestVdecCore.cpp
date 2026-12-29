@@ -407,7 +407,6 @@ void CheckDecodeIntoSlots() {
     Require(slots.size() == 4, "four slots");
 
     std::size_t pictures = 0;
-    std::vector<std::uint64_t> dts;
     const auto take = [&](std::uint32_t available) {
         for (std::uint32_t index = 0; index < available; ++index) {
             const VdecCoreOutputInfo output = Output(decoder, nullptr);
@@ -415,7 +414,7 @@ void CheckDecodeIntoSlots() {
             Require(output.frameBuffer == slots[pictures % slots.size()], "pictures go to the mapped slots in turn");
             const auto unit = H264Fixture::DisplayOrderUnits[pictures];
             RequirePicture(output, pictures, SlotSize, 1000 + unit, 3000 + unit, "a picture decoded into a slot");
-            dts.push_back(output.pictures[0].dts);
+            Require(output.pictures[0].dts == 2000 + unit, "each reordered picture keeps its access unit's DTS");
             ++pictures;
         }
     };
@@ -430,7 +429,6 @@ void CheckDecodeIntoSlots() {
     }
     take(Flush(decoder));
     Require(pictures == H264Fixture::PictureHashes.size(), "every access unit gives a picture");
-    for (const auto value : dts) Require(value >= 2000 && value < 2000 + Units().size(), "a picture's dts is one of the inputs'");
     VdecCoreOutputInfo output{};
     Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, &output, nullptr) == NoPicture, "no picture after the flushed ones");
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the slot decoder");
@@ -443,9 +441,25 @@ void CheckInvalidPts() {
     for (std::size_t picture = 0; picture < H264Fixture::PictureHashes.size(); ++picture) {
         const VdecCoreOutputInfo output = Output(decoder, nullptr);
         RequirePicture(output, picture, SlotSize, ~std::uint64_t{0}, 5000 + H264Fixture::DisplayOrderUnits[picture], "a picture without a pts");
-        Require(output.pictures[0].dts == ~std::uint64_t{0}, "a picture without a dts takes the last input's invalid dts");
+        Require(output.pictures[0].dts == ~std::uint64_t{0}, "a missing DTS stays invalid");
     }
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the invalid pts decoder");
+}
+
+void CheckQueuedTimestamps() {
+    void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
+    for (std::size_t unit = 0; unit < Units().size(); ++unit) {
+        Feed(decoder, unit, unit == 0 ? PtsInvalid : 9000, unit == 1 ? PtsInvalid : 3000 + static_cast<std::int64_t>(unit), unit);
+    }
+    Require(Flush(decoder) == Units().size(), "flush the pictures before submitting the next sequence");
+    Feed(decoder, 0, 27000, 21000, 100);
+    for (std::size_t picture = 0; picture < Units().size(); ++picture) {
+        const auto output = Output(decoder, nullptr);
+        const auto unit = H264Fixture::DisplayOrderUnits[picture];
+        RequirePicture(output, picture, SlotSize, unit == 0 ? ~std::uint64_t{0} : 9000, unit, "later input must not change a queued picture's PTS");
+        Require(output.pictures[0].dts == (unit == 1 ? ~std::uint64_t{0} : 3000 + unit), "later input must not change a queued picture's DTS");
+    }
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the queued timestamp decoder");
 }
 
 void CheckAspectRatioAndFullRange() {
@@ -797,6 +811,7 @@ int main() {
     CheckEmptyQueue();
     CheckDecodeIntoSlots();
     CheckInvalidPts();
+    CheckQueuedTimestamps();
     CheckAspectRatioAndFullRange();
     CheckFullRangeChromaFormats();
     CheckDestinations();
