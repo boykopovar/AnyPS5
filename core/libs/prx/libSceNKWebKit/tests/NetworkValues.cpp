@@ -446,7 +446,7 @@ void DestroyChain(Chain chain) {
 }
 
 bool Contains(const Bytes& bytes, std::string_view text) {
-    return bytes.size == text.size() && !std::memcmp(bytes.buffer, text.data(), text.size());
+    return bytes.size == text.size() && (text.empty() || !std::memcmp(bytes.buffer, text.data(), text.size()));
 }
 
 bool KeepsCapacity(std::uint32_t sdk) {
