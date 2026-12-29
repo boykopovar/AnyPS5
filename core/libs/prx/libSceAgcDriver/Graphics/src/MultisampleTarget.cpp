@@ -2682,7 +2682,8 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
         : PackedAverage::None;
     const bool packed = average != PackedAverage::None;
     const auto imageFormat = destination.ImageFormat();
-    const bool stage = !packed && (depthSlice != 0 || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
+    const bool moltenVolume = context.driverId == VK_DRIVER_ID_MOLTENVK && destination.Descriptor().dimension == TextureDimension::k3D;
+    const bool stage = !packed && (depthSlice != 0 || moltenVolume || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
     {
         const DccPublication publication(source);
         TargetsLock lock;
@@ -2861,17 +2862,26 @@ bool MultisampleColorTargetOverlaps(std::uint64_t address, std::uint64_t bytes) 
     return std::ranges::any_of(guarded(), [&](const auto& range) { return !range.fmask && address < range.address + range.bytes && range.address < address + bytes; });
 }
 
-void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes) {
+void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes, std::vector<std::shared_ptr<std::atomic<bool>>>* taken) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire)) return;
     std::shared_lock lock(guardedMutex());
     bool claimed = false;
     for (const auto& range : guarded()) {
         if (range.fmask || address >= range.address + range.bytes || range.address >= address + bytes || range.use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
         claimed = true;
+        if (taken != nullptr) taken->emplace_back(range.use, &range.use->claimed);
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a single-sample storage image store to 0x%llx+0x%llx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), range.samples);
     }
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
+void MultisampleStoreClaims::release() noexcept {
+    for (const auto& claim : claims) {
+        claimsReleased().fetch_add(1, std::memory_order_seq_cst);
+        claim->store(false, std::memory_order_seq_cst);
+    }
+    guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 void GuardOneFragmentFmask(const Context& context, const ColorTarget& target) {

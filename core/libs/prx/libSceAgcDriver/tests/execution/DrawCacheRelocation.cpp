@@ -562,7 +562,7 @@ int main(int argc, char** argv) {
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         if (retryInputs) {
             RelocatedDrawsReuseTheirRecipe(libraries, true);
-            MovedForwardedWordReachesStageDataHit(libraries);
+            MovedForwardedWordReachesStageDataHit(libraries, true);
             AgcDriverShutdown_nid_postfix();
             return 0;
         }
