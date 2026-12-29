@@ -6457,7 +6457,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     takePlanes(*surface, created, clearAspects);
-    if (takesClear) endShaderClears(*surface, target);
+    if (takesClear && depthWritten) endShaderClears(*surface, target);
     if (cleared || htileCleared != 0u) surface->expanded = false;
     retiled = retiled && !surface->AnyStale();
     if (created && !inherits && target.htileAddress == 0) surface->TakeStorage();
@@ -6471,7 +6471,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage(created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
     surface->ApplyFastClear();
-    if (takesClear) surface->shaderClearSettled = false;
+    if (takesClear) surface->shaderClearSettled = !depthWritten;
     if (stencilTested && surface->samplingActive) surface->RequireStencilProven();
     for (auto* previous : drawnDepths) {
         if (std::find(drawing.begin(), drawing.end(), previous) == drawing.end()) previous->written = ++depthWrites;

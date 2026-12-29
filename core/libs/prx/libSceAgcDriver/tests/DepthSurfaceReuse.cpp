@@ -1425,6 +1425,22 @@ void TestHtileClearFollowsBinding(const Context& context) {
     image = sharing[1].second;
     Require(clears(sharer), "sampling one surface ended a shader clear of the HTILE for the other surface, though it leaves the HTILE as it is");
 
+    for (const std::size_t reading : {0u, 1u}) {
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        clearedImages.clear();
+        DepthSurfaceView(context, sharing[reading].first, false);
+        Require(clearedImages == std::vector<VkImage>{sharing[reading].second}, "a read-only bind of a surface with a pending shader clear did not clear that surface alone");
+        clearedImages.clear();
+        DepthSurfaceView(context, sharing[reading].first, false);
+        Require(clearedImages.empty(), "a shader clear was applied again at the second read-only bind of a surface");
+        image = sharing[1u - reading].second;
+        Require(clears(sharing[1u - reading].first), "the read-only bind that took a shader clear ended it for another surface that still waits for it");
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        DepthSurfaceView(context, sharing[reading].first, false);
+        DepthSurfaceView(context, sharing[reading].first);
+        Require(!clears(sharing[1u - reading].first), "a shader clear that a read-only bind had applied was still taken by another surface after a draw into the HTILE");
+    }
+
     for (const bool filled : {false, true}) {
         NoteHtileDepthClear(first.htileAddress, bytes);
         if (filled) NoteDepthMetadataFill(first.address, static_cast<std::size_t>(DepthSliceBytes(extent, 4u)), 0x3f000000u);
