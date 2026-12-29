@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedSeconds.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -158,6 +159,12 @@ static void TestHeaderMutation() {
     Require(Contents(fixture.Get(HTTPHeaderName::ContentType)) == u"text/xml");
 }
 
+static ReturnedSeconds::Program currentProgram{};
+
+static ReturnedSeconds::OptionalWallTime Read(ReturnedSeconds::Function getter, const ResourceResponseBase& response) {
+    return ReturnedSeconds::ReadAs(currentProgram, getter, response);
+}
+
 static void TestCacheControl() {
     ResponseFixture fixture;
     const auto* response = &fixture.response;
@@ -165,24 +172,24 @@ static void TestCacheControl() {
     Require(!_ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoStoreEv(response));
     Require(!_ZNK7WebCore20ResourceResponseBase29cacheControlContainsImmutableEv(response));
     Require(!_ZNK7WebCore20ResourceResponseBase34cacheControlContainsMustRevalidateEv(response));
-    Require(!_ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(response).hasValue);
-    Require(!_ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv, *response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv, *response).hasValue);
     Require(!_ZNK7WebCore20ResourceResponseBase23hasCacheValidatorFieldsEv(response));
 
     fixture.Set(HTTPHeaderName::Pragma, Text("no-cache"));
     Require(_ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoCacheEv(response));
     fixture.Set(HTTPHeaderName::CacheControl, Text(u"max-age=60, stale-while-revalidate=0, no-store, immutable, must-revalidate"));
-    const auto maxAge = _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(response);
-    const auto stale = _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(response);
-    Require(maxAge.hasValue && maxAge.seconds == 60);
-    Require(stale.hasValue && stale.seconds == 0);
+    const auto maxAge = Read(_ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv, *response);
+    const auto stale = Read(_ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv, *response);
+    Require(maxAge.hasValue && maxAge.value == 60);
+    Require(stale.hasValue && stale.value == 0);
     Require(_ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoStoreEv(response));
     Require(_ZNK7WebCore20ResourceResponseBase29cacheControlContainsImmutableEv(response));
     Require(_ZNK7WebCore20ResourceResponseBase34cacheControlContainsMustRevalidateEv(response));
 
     fixture.Set(HTTPHeaderName::Pragma, Text(""));
     fixture.Set(HTTPHeaderName::CacheControl, Text("max-age=broken"));
-    Require(!_ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv, *response).hasValue);
     Require(!_ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoCacheEv(response));
     fixture.Set(HTTPHeaderName::ETag, Text("\"abc\""));
     Require(_ZNK7WebCore20ResourceResponseBase23hasCacheValidatorFieldsEv(response));
@@ -194,30 +201,68 @@ static void TestCacheControl() {
 static void TestTimes() {
     ResponseFixture fixture;
     const auto* response = &fixture.response;
-    Require(!_ZNK7WebCore20ResourceResponseBase4dateEv(response).hasValue);
-    Require(!_ZNK7WebCore20ResourceResponseBase7expiresEv(response).hasValue);
-    Require(!_ZNK7WebCore20ResourceResponseBase12lastModifiedEv(response).hasValue);
-    Require(!_ZNK7WebCore20ResourceResponseBase3ageEv(response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase4dateEv, *response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase7expiresEv, *response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase12lastModifiedEv, *response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase3ageEv, *response).hasValue);
 
     fixture.Set(HTTPHeaderName::Date, Text("Sun, 06 Nov 1994 08:49:37 GMT"));
-    fixture.Set(HTTPHeaderName::Expires, Text(u"Sunday, 06-Nov-94 08:49:37 GMT"));
+    fixture.Set(HTTPHeaderName::Expires, Text(u"Sunday, 06-Nov-94 08:49:38 GMT"));
     fixture.Set(HTTPHeaderName::LastModified, Text("Thu, 01 Jan 1970 00:00:00 GMT"));
     fixture.Set(HTTPHeaderName::Age, Text(u"  -2.5"));
-    const auto date = _ZNK7WebCore20ResourceResponseBase4dateEv(response);
-    const auto expires = _ZNK7WebCore20ResourceResponseBase7expiresEv(response);
-    const auto modified = _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(response);
-    const auto age = _ZNK7WebCore20ResourceResponseBase3ageEv(response);
-    Require(date.hasValue && date.seconds == 784111777);
-    Require(expires.hasValue && expires.seconds == date.seconds);
-    Require(modified.hasValue && modified.seconds == 0);
-    Require(age.hasValue && age.seconds == -2.5);
+    const auto date = Read(_ZNK7WebCore20ResourceResponseBase4dateEv, *response);
+    const auto expires = Read(_ZNK7WebCore20ResourceResponseBase7expiresEv, *response);
+    const auto modified = Read(_ZNK7WebCore20ResourceResponseBase12lastModifiedEv, *response);
+    const auto age = Read(_ZNK7WebCore20ResourceResponseBase3ageEv, *response);
+    Require(date.hasValue && date.value == 784111777);
+    Require(expires.hasValue && expires.value == 784111778);
+    Require(modified.hasValue && modified.value == 0);
+    Require(age.hasValue && age.value == -2.5);
 
     fixture.Set(HTTPHeaderName::Date, Text("invalid"));
     fixture.Set(HTTPHeaderName::Age, Text("10 "));
-    Require(!_ZNK7WebCore20ResourceResponseBase4dateEv(response).hasValue);
-    Require(!_ZNK7WebCore20ResourceResponseBase3ageEv(response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase4dateEv, *response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase3ageEv, *response).hasValue);
     fixture.Set(HTTPHeaderName::Age, Text("10x"));
-    Require(!_ZNK7WebCore20ResourceResponseBase3ageEv(response).hasValue);
+    Require(!Read(_ZNK7WebCore20ResourceResponseBase3ageEv, *response).hasValue);
+}
+
+static void TestTimesOfPrograms() {
+    for (const auto& program : ReturnedSeconds::programs) {
+        currentProgram = program;
+        ProgramSdkVersion::Set(program.sdkVersion);
+        TestCacheControl();
+        TestTimes();
+    }
+}
+
+static void TestNullTimes() {
+    ResponseFixture fixture;
+    NKWebKit::WebCoreAbi::OptionalWallTime result;
+    constexpr ReturnedSeconds::Function getters[] = {
+        _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv,
+        _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv,
+        _ZNK7WebCore20ResourceResponseBase4dateEv,
+        _ZNK7WebCore20ResourceResponseBase7expiresEv,
+        _ZNK7WebCore20ResourceResponseBase12lastModifiedEv,
+        _ZNK7WebCore20ResourceResponseBase3ageEv,
+    };
+    const auto throws = [](ReturnedSeconds::Function getter, void* first, const void* second) {
+        try {
+            getter(first, second);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    for (const auto getter : getters) {
+        ProgramSdkVersion::Set(0x03200000);
+        Require(throws(getter, nullptr, &fixture.response));
+        Require(throws(getter, &result, nullptr));
+        ProgramSdkVersion::Set(0x06000000);
+        Require(throws(getter, nullptr, &fixture.response));
+    }
+    ProgramSdkVersion::Set(0);
 }
 
 static void TestDisposition() {
@@ -284,11 +329,12 @@ static void TestHTTP09() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0);
     TestFields();
     TestHTTPFamily();
     TestHeaderMutation();
-    TestCacheControl();
-    TestTimes();
+    TestTimesOfPrograms();
+    TestNullTimes();
     TestDisposition();
     TestHTTP09();
     TestNull();

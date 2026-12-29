@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 static void Require(bool condition) {
     if (!condition) {
@@ -11,7 +12,56 @@ static void Require(bool condition) {
     }
 }
 
+template <typename Action>
+static bool Faults(Action action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+static void CheckUnreadableHeaders() {
+    auto* const unmapped = reinterpret_cast<GuestCmsghdr*>(std::uintptr_t{0x10});
+    auto* const wrapping = reinterpret_cast<GuestCmsghdr*>(UINTPTR_MAX - 7);
+    for (GuestCmsghdr* const cmsg : {static_cast<GuestCmsghdr*>(nullptr), unmapped, wrapping}) {
+        Require(Faults([&] { inet6_rthdr_lasthop_nid_postfix(cmsg, 0); }));
+        Require(Faults([&] { inet6_rthdr_segments_nid_postfix(cmsg); }));
+        Require(Faults([&] { inet6_rthdr_getaddr_nid_postfix(cmsg, 1); }));
+        Require(Faults([&] { inet6_rthdr_getflags_nid_postfix(cmsg, 0); }));
+    }
+}
+
+static void CheckHeaderFields() {
+    alignas(16) std::uint8_t control[64] = {};
+    auto* const cmsg = reinterpret_cast<GuestCmsghdr*>(control);
+    auto* const rthdr = reinterpret_cast<GuestRthdr*>(control + 16);
+    rthdr->ip6r_len = 4;
+    rthdr->ip6r_segleft = 2;
+    Require(inet6_rthdr_lasthop_nid_postfix(cmsg, 0) == 0);
+    Require(inet6_rthdr_lasthop_nid_postfix(cmsg, 1) == -1);
+    Require(inet6_rthdr_segments_nid_postfix(cmsg) == 2);
+    Require(inet6_rthdr_getaddr_nid_postfix(cmsg, 2) == reinterpret_cast<GuestInAddr6*>(control + 40));
+    Require(inet6_rthdr_getflags_nid_postfix(cmsg, 2) == 0);
+    Require(inet6_rthdr_getflags_nid_postfix(cmsg, 3) == -1);
+    rthdr->ip6r_segleft = 24;
+    Require(inet6_rthdr_lasthop_nid_postfix(cmsg, 0) == -1);
+    rthdr->ip6r_len = 3;
+    Require(inet6_rthdr_segments_nid_postfix(cmsg) == -1);
+    Require(inet6_rthdr_getaddr_nid_postfix(cmsg, 1) == nullptr);
+    rthdr->ip6r_len = 4;
+    rthdr->ip6r_segleft = 2;
+    rthdr->ip6r_type = 1;
+    Require(inet6_rthdr_lasthop_nid_postfix(cmsg, 0) == -1);
+    Require(inet6_rthdr_segments_nid_postfix(cmsg) == -1);
+    Require(inet6_rthdr_getaddr_nid_postfix(cmsg, 1) == nullptr);
+    Require(inet6_rthdr_getflags_nid_postfix(cmsg, 0) == -1);
+}
+
 int main() {
+    CheckHeaderFields();
+    CheckUnreadableHeaders();
     Require(inet6_rth_space_nid_postfix(0, 2) == 40);
     Require(inet6_rth_space_nid_postfix(0, 128) == 0);
     Require(inet6_rth_space_nid_postfix(1, 2) == 0);

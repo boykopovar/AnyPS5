@@ -12,13 +12,7 @@
 
 #include <stdexcept>
 
-namespace {
-
-using LibcxxFilesystem::Attributes;
-using LibcxxFilesystem::FileType;
-
-constexpr int NoSuchFile = 2;
-constexpr int NotDirectory = 20;
+namespace LibcxxFilesystem {
 
 FileType TypeOfMode(std::uint16_t mode) {
     switch (mode & 0170000) {
@@ -33,10 +27,20 @@ FileType TypeOfMode(std::uint16_t mode) {
     }
 }
 
+}
+
+namespace {
+
+using LibcxxFilesystem::Attributes;
+using LibcxxFilesystem::FileType;
+
+constexpr int NoSuchFile = 2;
+constexpr int NotDirectory = 20;
+
 Attributes InspectWith(int (APS5_VABI* status)(const char*, FileStat*), const std::string& path) {
     Attributes attributes;
     if (status(path.c_str(), &attributes.stat) == 0) {
-        attributes.type = TypeOfMode(attributes.stat.st_mode);
+        attributes.type = LibcxxFilesystem::TypeOfMode(attributes.stat.st_mode);
         return attributes;
     }
     attributes.error = *__error_nid_postfix();
