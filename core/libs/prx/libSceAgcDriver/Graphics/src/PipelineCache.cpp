@@ -233,6 +233,10 @@ void PipelineCache::check(File& file) const {
         file.invalidReason = "truncated";
         return;
     }
+    if (StopsGrowing(properties.vendorID, file.header.dataBytes)) {
+        file.invalidReason = "it reached 4 GiB, where this driver stops adding pipelines";
+        return;
+    }
     const auto data = file.Payload();
     if (ShaderRecompiler::HashBytes(data) != file.header.dataHash) {
         file.invalidReason = "checksum mismatch";
@@ -715,6 +719,17 @@ std::uint64_t PipelineCache::MappedSaves() {
 
 std::uint64_t PipelineCache::MappedSaveWindows() {
     return mappedWindows.load(std::memory_order_relaxed);
+}
+
+bool PipelineCache::StopsGrowing(std::uint32_t vendorID, std::uint64_t dataBytes) {
+#ifdef _WIN32
+    constexpr std::uint32_t AmdVendor = 0x1002u;
+    return vendorID == AmdVendor && dataBytes > std::numeric_limits<std::uint32_t>::max();
+#else
+    static_cast<void>(vendorID);
+    static_cast<void>(dataBytes);
+    return false;
+#endif
 }
 
 std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, unsigned shift) {

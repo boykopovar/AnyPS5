@@ -1065,7 +1065,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "flush-before-replace" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "flush-before-replace" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "put-off" || mode == "full" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1075,6 +1075,18 @@ int main(int argc, char** argv) {
         Check(PipelineCache::AffordsSave(1500 * mib, 256 * mib, 2048 * mib, limit) && PipelineCache::AffordsSave(256 * mib, 256 * mib, 2048 * mib, limit + 3), "a save the free memory covers was still put off after enough saves in a row were");
         Check(!PipelineCache::AffordsSave(255 * mib, 256 * mib, 2048 * mib, limit) && !PipelineCache::AffordsSave(100 * mib, 256 * mib, 2048 * mib, 1000), "a save the free memory does not cover was written");
         std::puts("put-off: a save under the reserve is written after enough saves in a row were put off, and only when the free memory covers it");
+        return 0;
+    }
+    if (mode == "full") {
+        const std::uint64_t limit = std::uint64_t{1} << 32u;
+#ifdef _WIN32
+        const bool stops = true;
+#else
+        const bool stops = false;
+#endif
+        Check(!PipelineCache::StopsGrowing(0x1002u, limit - 1u) && PipelineCache::StopsGrowing(0x1002u, limit) == stops, "an AMD cache file is not dropped exactly from 4 GiB on Windows");
+        Check(!PipelineCache::StopsGrowing(0x10deu, limit) && !PipelineCache::StopsGrowing(0x8086u, limit), "another vendor's cache file was dropped for its size");
+        std::puts("full: only an AMD cache file of 4 GiB or more on Windows is dropped");
         return 0;
     }
     if (mode == "setting") {
