@@ -5215,10 +5215,14 @@ void CheckExpandedHtilePartialStore(Context context, std::uint32_t samples, VkFo
     layout.Detile(std::span<const std::byte>(memory.Data(), depthBytes), linear);
     std::vector<std::uint32_t> published(count);
     for (std::size_t index = 0u; index < count; ++index) std::memcpy(&published[index], linear.data() + index * elementBytes, elementBytes);
-    for (std::size_t index = 1u; !cleared && index < count; ++index) {
+    for (std::size_t index = 0u; !cleared && index < count; ++index) {
         const float drawn = 0.25f + static_cast<float>(index % samples + 1u) / 16.0f;
-        const bool held = unorm16 ? std::abs(static_cast<int>(published[index]) - unorm(drawn)) <= 1 : published[index] == std::bit_cast<std::uint32_t>(drawn);
-        Require(held, "a publication beside an undecided byte replaced the drawn depth sample " + std::to_string(index) + " with the guest's");
+        const auto word = unorm16 ? static_cast<std::uint32_t>(unorm(drawn)) : std::bit_cast<std::uint32_t>(drawn);
+        bool held = false;
+        for (auto stored = unorm16 ? word - 1u : word; stored <= (unorm16 ? word + 1u : word); ++stored) {
+            held = held || published[index] == (index == 0u ? (stored & ~0xffu) | std::to_integer<std::uint32_t>(guestByte) : stored);
+        }
+        Require(held, "a publication beside an undecided byte left " + std::to_string(published[index]) + " in depth sample " + std::to_string(index) + ", expected the drawn " + std::to_string(word) + (index == 0u ? " around the guest's low byte" : ""));
     }
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE && DepthSurfaceAt(target.address), "a native depth target was not bound again over the planes its publication left");
     const auto texture = CachedSampledTexture(context, DepthSampleWords(target));
