@@ -11,6 +11,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -66,6 +67,11 @@ void TestCellAttributes() {
         const AtomString* scope = _ZNK7WebCore20HTMLTableCellElement5scopeEv(cell);
         Require(WtfAbi::EqualsLiteral(scope->string.impl, test.scope) && scope == _ZNK7WebCore20HTMLTableCellElement5scopeEv(cell));
         Require(test.scope.empty() || scope->string.impl == WtfAbi::AtomFrom(test.scope).impl);
+        std::thread([&] {
+            const auto own = Html::ParseDocument(std::u16string(u"<table><tr><td id=cell ").append(test.attributes).append(u">"), {true, false}, {});
+            const AtomString* here = _ZNK7WebCore20HTMLTableCellElement5scopeEv(ById(*own, "cell"));
+            Require(WtfAbi::EqualsLiteral(here->string.impl, test.scope) && (test.scope.empty() || (here != scope && here->string.impl == WtfAbi::AtomFrom(test.scope).impl)));
+        }).join();
         Require(_ZNK7WebCore20HTMLTableCellElement7colSpanEv(cell) == test.columnSpan && _ZNK7WebCore20HTMLTableCellElement18rowSpanForBindingsEv(cell) == test.rowSpan);
     }
 }
