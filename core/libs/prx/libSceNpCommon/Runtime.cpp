@@ -715,8 +715,10 @@ void* const NpEventFlagVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD0Ev),
 };
 
-void RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
-    if (self->state == 0) GuestFault_nid_no_patch(function);
+NpEventFlagObject RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || local.state == 0) GuestFault_nid_no_patch(function);
+    return local;
 }
 
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
@@ -2535,8 +2537,8 @@ bool APS5_VABI _ZN3sce2npneERKNS0_8NpCommIdERK20SceNpCommunicationId(const NpCom
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagC1Ev(NpEventFlagObject* self) {
-    self->vtable = &NpEventFlagVtable[2];
-    self->state = 0;
+    const NpEventFlagObject local{&NpEventFlagVtable[2], nullptr, 0};
+    StoreObjectBytes(self, &local, sizeof(local), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagC2Ev(NpEventFlagObject* self) {
@@ -2544,12 +2546,15 @@ void APS5_VABI _ZN3sce2np9EventFlagC2Ev(NpEventFlagObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9EventFlag4dtorEv(NpEventFlagObject* self) {
-    if (self->state == NP_EVENT_FLAG_OPENED) sceKernelCloseEventFlag(self->flag);
-    else if (self->state == NP_EVENT_FLAG_CREATED) sceKernelDeleteEventFlag(self->flag);
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state == NP_EVENT_FLAG_OPENED) sceKernelCloseEventFlag(local.flag);
+    else if (local.state == NP_EVENT_FLAG_CREATED) sceKernelDeleteEventFlag(local.flag);
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagD1Ev(NpEventFlagObject* self) {
-    self->vtable = &NpEventFlagVtable[2];
+    const void* const* vtable = &NpEventFlagVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, vtable), &vtable, sizeof(vtable), __func__);
     _ZN3sce2np9EventFlag4dtorEv(self);
 }
 
@@ -2558,61 +2563,78 @@ void APS5_VABI _ZN3sce2np9EventFlagD2Ev(NpEventFlagObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagD0Ev(NpEventFlagObject* self) {
-    self->vtable = &NpEventFlagVtable[2];
-    if (self->state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(self->flag);
-    else if (self->state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(self->flag);
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    local.vtable = &NpEventFlagVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, vtable), &local.vtable, sizeof(local.vtable), __func__);
+    if (local.state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(local.flag);
+    else if (local.state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(local.flag);
     _ZN3sce2np6ObjectdlEPv(self);
 }
 
 void APS5_VABI _ZN3sce2np9EventFlag4ctorEv(NpEventFlagObject* self) {
-    self->state = 0;
+    const std::int32_t state = 0;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &state, sizeof(state), __func__);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CreateEPKcj(NpEventFlagObject* self, const char* name, std::uint32_t attr) {
-    if (self->state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpCreateEventFlag(&self->flag, name, attr, 0);
-    if (result >= 0) self->state = NP_EVENT_FLAG_CREATED;
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpCreateEventFlag(&local.flag, name, attr, 0);
+    if (result >= 0) {
+        local.state = NP_EVENT_FLAG_CREATED;
+        StoreObjectBytes(self, &local, sizeof(local), __func__);
+    }
     return result;
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4OpenEPKc(NpEventFlagObject* self, const char* name) {
-    if (self->state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpOpenEventFlag(&self->flag, name);
-    if (result >= 0) self->state = NP_EVENT_FLAG_OPENED;
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpOpenEventFlag(&local.flag, name);
+    if (result >= 0) {
+        local.state = NP_EVENT_FLAG_OPENED;
+        StoreObjectBytes(self, &local, sizeof(local), __func__);
+    }
     return result;
 }
 
 void APS5_VABI _ZN3sce2np9EventFlag7DestroyEv(NpEventFlagObject* self) {
-    if (self->state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(self->flag);
-    else if (self->state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(self->flag);
-    self->state = 0;
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(local.flag);
+    else if (local.state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(local.flag);
+    local.state = 0;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &local.state, sizeof(local.state), __func__);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag3SetEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Set");
-    return NpResult(sceKernelSetEventFlag(self->flag, pattern));
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Set");
+    return NpResult(sceKernelSetEventFlag(local.flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4PollEmjPm(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
-    return NpResult(sceNpPollEventFlag(self->flag, pattern, mode, result));
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
+    return NpResult(sceNpPollEventFlag(local.flag, pattern, mode, result));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4WaitEmjPmj(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result, std::uint32_t usec) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
     KernelUseconds timeout = usec;
-    return sceNpWaitEventFlag(self->flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
+    return sceNpWaitEventFlag(local.flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag5ClearEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
-    return NpResult(sceKernelClearEventFlag(self->flag, pattern));
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
+    return NpResult(sceKernelClearEventFlag(local.flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CancelEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
     int waiting = 0;
-    return sceNpCancelEventFlag(self->flag, pattern, &waiting);
+    return sceNpCancelEventFlag(local.flag, pattern, &waiting);
 }
 
 }
