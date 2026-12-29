@@ -1466,18 +1466,14 @@ void APS5_VABI _ZN3sce4Json9RootParamC2Ev_nid_no_patch(RootParam* self) {
 APS5_EXPORT("qDu+t28zExY", _ZN3sce4Json9RootParamC2Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamD1Ev_nid_no_patch(RootParam* self) {
-    RootParam local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    DestroyRootParam(local);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (!self || !GuestReadable_nid_no_patch(self, sizeof(RootParam)) || !GuestWritable_nid_no_patch(self, sizeof(RootParam))) GuestFault_nid_no_patch(__func__);
+    DestroyRootParam(*self);
 }
 APS5_EXPORT("vOTH9Iec7Yc", _ZN3sce4Json9RootParamD1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamD2Ev_nid_no_patch(RootParam* self) {
-    RootParam local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    DestroyRootParam(local);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (!self || !GuestReadable_nid_no_patch(self, sizeof(RootParam)) || !GuestWritable_nid_no_patch(self, sizeof(RootParam))) GuestFault_nid_no_patch(__func__);
+    DestroyRootParam(*self);
 }
 APS5_EXPORT("gyz287utQ6c", _ZN3sce4Json9RootParamD2Ev_nid_no_patch);
 
@@ -1515,26 +1511,24 @@ APS5_EXPORT("qQZGdYkEytk", _ZN3sce4Json11InitializerD2Ev_nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(Initializer* self, const InitParameter* parameter) {
     if (_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr) return ErrorAlreadyInitialized;
-    bool initialized = false;
-    if (!self || !GuestCopyIn_nid_no_patch(&initialized, self, sizeof(initialized))) GuestFault_nid_no_patch(__func__);
-    if (initialized) return ErrorAlreadyInitialized;
-    InitParameter localParameter{};
-    if (!parameter || !GuestCopyIn_nid_no_patch(&localParameter, parameter, sizeof(localParameter))) GuestFault_nid_no_patch(__func__);
-    auto* stored = static_cast<InitParameter*>(AllocateFrom(localParameter, sizeof(InitParameter)));
+    if (!self || !GuestReadable_nid_no_patch(self, sizeof(Initializer)) || !GuestWritable_nid_no_patch(self, sizeof(Initializer))) GuestFault_nid_no_patch(__func__);
+    if (self->initialized) return ErrorAlreadyInitialized;
+    if (!parameter || !GuestReadable_nid_no_patch(parameter, sizeof(InitParameter))) GuestFault_nid_no_patch(__func__);
+    auto* stored = static_cast<InitParameter*>(AllocateFrom(*parameter, sizeof(InitParameter)));
     *Required(stored) = {};
     _ZN3sce4Json11s_initparamE_nid_no_patch = stored;
-    *stored = localParameter;
+    *stored = *parameter;
     void* pending = nullptr;
     try {
-        auto* text = static_cast<String*>(pending = AllocateFrom(localParameter, sizeof(String)));
+        auto* text = static_cast<String*>(pending = AllocateFrom(*parameter, sizeof(String)));
         ConstructString(*Required(text));
         _ZN3sce4Json5Value12s_nullstringE_nid_no_patch = text;
         pending = nullptr;
-        auto* array = static_cast<Array*>(pending = AllocateFrom(localParameter, sizeof(Array)));
+        auto* array = static_cast<Array*>(pending = AllocateFrom(*parameter, sizeof(Array)));
         ConstructArray(*Required(array));
         _ZN3sce4Json5Value11s_nullarrayE_nid_no_patch = array;
         pending = nullptr;
-        auto* object = static_cast<Object*>(pending = AllocateFrom(localParameter, sizeof(Object)));
+        auto* object = static_cast<Object*>(pending = AllocateFrom(*parameter, sizeof(Object)));
         ConstructObject(*Required(object));
         _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch = object;
         pending = nullptr;
@@ -1543,8 +1537,7 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_n
         ReleaseShared();
         throw;
     }
-    initialized = true;
-    if (!GuestCopyOut_nid_no_patch(self, &initialized, sizeof(initialized))) GuestFault_nid_no_patch(__func__);
+    self->initialized = true;
     return 0;
 }
 APS5_EXPORT("Cxwy7wHq4J0", _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch);
