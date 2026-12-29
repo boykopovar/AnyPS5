@@ -35,6 +35,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,7 @@ using NKWebKit::JsonAbi::ValueType;
 using NKWebKit::JsonAbi::ValueVtableStorage;
 using NKWebKit::JsonAbi::Vector;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
 
 template<typename T>
@@ -109,8 +111,10 @@ void EscapeString(StringBuilder& builder, const StringImpl* string) {
     }
 }
 
-void APS5_VABI ValueWriteJSON(const Value* self, StringBuilder& output) {
+void APS5_VABI ValueWriteJSON(const Value* self, StringBuilder& guestOutput) {
     const auto& value = Checked(self);
+    StringBuilderScope scope(guestOutput);
+    auto& output = scope.builder;
     switch (value.valueType) {
     case ValueType::Null:
         NKWebKit::WtfAbi::AppendCString(output, "null");
@@ -141,15 +145,15 @@ void APS5_VABI ArrayWriteJSON(const Value* self, StringBuilder& output) {
     if (array.elements.size > array.elements.capacity || (array.elements.size && !array.elements.buffer))
         throw std::invalid_argument("invalid WTF JSON array storage");
 
-    NKWebKit::WtfAbi::AppendCharacter(output, '[');
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, '[');
     for (unsigned i = 0; i < array.elements.size; ++i) {
-        if (i) NKWebKit::WtfAbi::AppendCharacter(output, ',');
+        if (i) NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, ',');
         const auto* value = array.elements.buffer[i].ptr;
         if (!value || !value->vptr || !value->vptr->writeJSON)
             throw std::invalid_argument("invalid WTF JSON array value");
         value->vptr->writeJSON(value, output);
     }
-    NKWebKit::WtfAbi::AppendCharacter(output, ']');
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, ']');
 }
 
 RefPtr<Object> APS5_VABI ValueAsObject(Value* self) {

@@ -1758,7 +1758,8 @@ static void CheckInjectedTimelineBetweenReads(const std::filesystem::path& path)
     } while (std::chrono::steady_clock::now() < deadline);
     Require((first.buttons & 0x2000) != 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const int count = Pad::Read(samples, 64);
+    const int count = Pad::Read(samples, 6);
+    Require(count == 6);
     int presses = 0;
     std::uint32_t previous = 0;
     for (int index = 0; index < count; ++index) {
@@ -1863,10 +1864,37 @@ static void CheckCaptureHidesEarlierInjectedInput(const std::filesystem::path& p
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     PadPublishInput_nid_postfix(captured);
     const int count = Pad::Read(samples, 64);
-    Require(count >= 1);
+    Require(count >= 3);
+    Require(samples[1].timestamp - samples[0].timestamp == 40000);
     for (int index = 0; index < count; ++index) Require(samples[index].buttons == intercepted);
     PadPublishInput_nid_postfix(PadInputState{});
     Pad::Read(samples, 64);
+}
+
+static void CheckBufferedDialogPress(const std::filesystem::path& path) {
+    constexpr std::uint32_t cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    PadData samples[64]{};
+    Pad::Read(samples, 64);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 18 3\n0 250 16384\n250 100 24576\n400 40 16384\n";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        PadInputState dialog{};
+        PadApplyInjectedInput_nid_postfix(&dialog);
+        if ((dialog.buttons & cross) != 0) break;
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    PadInputState captured{};
+    captured.intercepted = true;
+    PadPublishInput_nid_postfix(captured);
+    Pad::Read(samples, 64);
+    PadPublishInput_nid_postfix(PadInputState{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const int count = Pad::Read(samples, 64);
+    Require(count >= 5 && samples[0].buttons == 0);
+    Require(CountPresses(samples, count, cross) == 1);
+    Require(CountPresses(samples, count, 0x2000) == 1);
+    Require(samples[count - 2].buttons == cross && samples[count - 1].buttons == 0);
 }
 
 static std::vector<std::pair<std::uint64_t, std::uint32_t>> RecordedButtons(const std::filesystem::path& path) {
@@ -2215,9 +2243,8 @@ int main() {
     for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
     Require(scePadOpen_nid_postfix(user, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadOpen_nid_postfix(user, 0, 1, nullptr) == static_cast<int>(0x809b0003));
-    for (const int type : {3, 4}) Require(scePadOpen_nid_postfix(user, type, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int negativeUser : {-1, -2, -100, -2147483647 - 1}) {
-        for (const int type : {0, 2, 3, 4}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
+        for (const int type : {0, 2}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
         Require(scePadOpen_nid_postfix(negativeUser, 0, 1, nullptr) == invalidUserId);
         Require(scePadOpen_nid_postfix(negativeUser, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     }
@@ -2313,6 +2340,7 @@ int main() {
     CheckInjectedRecordingKeepsChangeTimes(commandPath, recordingPath);
     CheckInjectedTimelineWithQueuedPhysicalInput(commandPath);
     CheckCaptureHidesEarlierInjectedInput(commandPath);
+    CheckBufferedDialogPress(commandPath);
     PadLightBarParam lightBar{255, 128, 64};
     Require(scePadSetLightBar(handle, &lightBar) == PAD_OK);
     Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_ARG);

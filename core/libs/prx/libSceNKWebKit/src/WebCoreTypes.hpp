@@ -151,12 +151,6 @@ struct AffineTransform {
     std::array<double, 6> m_transform{1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
 };
 
-struct OptionalAffineTransform {
-    bool m_engaged;
-    std::array<std::uint8_t, 7> m_padding;
-    AffineTransform m_value;
-};
-
 struct alignas(16) TransformationMatrix {
     double m_matrix[4][4]{
         {1.0, 0.0, 0.0, 0.0},
@@ -235,6 +229,12 @@ enum class ViewportFit : std::uint8_t {
     Cover
 };
 
+enum class ViewportFit613 : std::int32_t {
+    Auto,
+    Contain,
+    Cover
+};
+
 struct ViewportAttributes {
     FloatSize layoutSize;
     float initialScale;
@@ -243,10 +243,11 @@ struct ViewportAttributes {
     float userScalable;
     float orientation;
     float shrinkToFit;
-    ViewportFit viewportFit;
+    ViewportFit613 viewportFit;
 };
 
-struct ViewportArguments {
+template<typename TViewportFit>
+struct ViewportArgumentsOf {
     enum Type : int {
         Implicit,
         ViewportMeta,
@@ -270,9 +271,12 @@ struct ViewportArguments {
     float userZoom{ValueAuto};
     float orientation{ValueAuto};
     float shrinkToFit{ValueAuto};
-    ViewportFit viewportFit{ViewportFit::Auto};
+    TViewportFit viewportFit{TViewportFit::Auto};
     bool widthWasExplicit{false};
 };
+
+using ViewportArguments = ViewportArgumentsOf<ViewportFit>;
+using ViewportArguments613 = ViewportArgumentsOf<ViewportFit613>;
 
 enum ViewportErrorCode : int {
     UnrecognizedViewportArgumentKeyError,
@@ -411,9 +415,6 @@ static_assert(sizeof(FourCC) == 4);
 static_assert(alignof(FourCC) == 4);
 static_assert(std::is_trivially_copyable_v<FourCC>);
 static_assert(sizeof(AffineTransform) == 48);
-static_assert(sizeof(OptionalAffineTransform) == 56);
-static_assert(offsetof(OptionalAffineTransform, m_padding) == 1);
-static_assert(offsetof(OptionalAffineTransform, m_value) == 8);
 static_assert(sizeof(TransformationMatrix) == 128);
 static_assert(sizeof(MatrixTransformOperation) == 64);
 static_assert(offsetof(MatrixTransformOperation, m_a) == 16);
@@ -447,6 +448,10 @@ static_assert(sizeof(ViewportArguments) == 56);
 static_assert(offsetof(ViewportArguments, width) == 4);
 static_assert(offsetof(ViewportArguments, viewportFit) == 52);
 static_assert(offsetof(ViewportArguments, widthWasExplicit) == 53);
+static_assert(sizeof(ViewportArguments613) == 60);
+static_assert(offsetof(ViewportArguments613, width) == 4);
+static_assert(offsetof(ViewportArguments613, viewportFit) == 52);
+static_assert(offsetof(ViewportArguments613, widthWasExplicit) == 56);
 static_assert(sizeof(ViewportErrorCode) == 4);
 static_assert(offsetof(ViewportErrorCallableWrapperVtable, call) == 16);
 static_assert(sizeof(ViewportErrorHandler) == 8);

@@ -21,7 +21,7 @@
  */
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
 #include "prx/libSceLibreSsl3/include/Api.hpp"
-#include "prx/libSceLibreSsl3/include/RemovedSuites.hpp"
+#include "prx/libSceLibreSsl3/include/Cipher.hpp"
 #include "prx/libSceLibreSsl/include/CipherList.hpp"
 
 #include "prx/libc/include/General.hpp"
@@ -67,6 +67,9 @@ constexpr std::int64_t WantPollOut = -3;
 constexpr std::size_t TransferChunkSize = 16 * 1024;
 constexpr std::uint32_t TlsProtocol12 = 0x08;
 constexpr std::uint32_t TlsProtocol13 = 0x10;
+constexpr int SecurityLevelMinimumBits = 80;
+constexpr std::uint64_t CipherAuthNull = 0x4;
+constexpr std::uint64_t CipherMacMd5 = 0x1;
 
 std::vector<unsigned char> NulTerminated(const unsigned char* data, std::size_t length) {
     std::vector<unsigned char> buffer(data, data + length);
@@ -74,16 +77,22 @@ std::vector<unsigned char> NulTerminated(const unsigned char* data, std::size_t 
     return buffer;
 }
 
+bool OfferedAtDefaultSecurityLevel(const LibreSsl3Cipher& cipher) {
+    return cipher.strengthBits >= SecurityLevelMinimumBits && (cipher.authentication & CipherAuthNull) == 0 &&
+        (cipher.mac & CipherMacMd5) == 0;
+}
+
 std::vector<int> CipherSuites(const char* rules) {
-    std::vector<int> suites{0x1302, 0x1303, 0x1301};
+    std::vector<int> suites;
     LibreSslStack* list = nullptr;
     LibreSslStack* byId = nullptr;
-    suites.reserve(suites.size() + LibreSslCipherCount_nid_no_patch() + 1);
-    if (!LibreSslCreateCipherList_nid_no_patch(&list, &byId, rules, RemovedSuites.data(), RemovedSuites.size()))
+    suites.reserve(LibreSslCipherCount_nid_no_patch() + 4);
+    if (!LibreSslCreateCipherList_nid_no_patch(&list, &byId, rules, true))
         return {};
     for (int index = 0; index < list->num; ++index) {
         const auto* cipher = reinterpret_cast<const LibreSsl3Cipher*>(list->data[index]);
-        suites.push_back(static_cast<int>(SSL_CIPHER_get_id_nid_postfix(cipher) & 0xffff));
+        if (OfferedAtDefaultSecurityLevel(*cipher))
+            suites.push_back(static_cast<int>(SSL_CIPHER_get_id_nid_postfix(cipher) & 0xffff));
     }
     sk_free_nid_postfix(list);
     sk_free_nid_postfix(byId);
@@ -103,6 +112,8 @@ struct Session {
     bool pendingOutput = false;
     bool closeNotifyQueued = false;
     bool failed = false;
+    bool peerCloseNotify = false;
+    bool eofWithoutCloseNotify = false;
     int hostError = 0;
     std::size_t queuedWrite = 0;
     mbedtls_entropy_context entropy;
@@ -315,6 +326,12 @@ std::int64_t Handshake(TlsContext* context, Session& session) {
     return -1;
 }
 
+int CloseResult(TlsContext* context, const Session& session) {
+    if (!session.eofWithoutCloseNotify) return 0;
+    TlsTransportSetError_nid_no_patch(context, "EOF without close notify");
+    return -1;
+}
+
 int ValidateServer(const TlsTransportConfig& settings, char* error, std::size_t length) {
     const auto fail = [error, length](const char* message) {
         std::snprintf(error, length, "%s", message);
@@ -368,13 +385,13 @@ int TlsTransportClose_nid_no_patch(TlsContext* context) {
     const auto session = Find(context);
     if (!session) return 0;
     std::unique_lock lock(session->mutex);
-    if (session->closed) return 0;
+    if (session->closed) return CloseResult(context, *session);
     if (!session->connected) return 0;
     if (session->failed) {
         session->closed = true;
         session->socketOwner.reset();
         session->socket = static_cast<std::uintptr_t>(-1);
-        return 0;
+        return CloseResult(context, *session);
     }
     session->hostError = 0;
     session->closing = true;
@@ -387,6 +404,7 @@ int TlsTransportClose_nid_no_patch(TlsContext* context) {
             session->closed = true;
             session->socketOwner.reset();
             session->socket = static_cast<std::uintptr_t>(-1);
+            if (session->eofWithoutCloseNotify) return CloseResult(context, *session);
             SetError(context, *session, result, "shutdown");
             return -1;
         }
@@ -398,11 +416,11 @@ int TlsTransportClose_nid_no_patch(TlsContext* context) {
     session->closed = true;
     session->socketOwner.reset();
     session->socket = static_cast<std::uintptr_t>(-1);
-    if (result != 0) {
+    if (result != 0 && !session->eofWithoutCloseNotify) {
         SetError(context, *session, result, "shutdown");
         return -1;
     }
-    return 0;
+    return CloseResult(context, *session);
 }
 
 void TlsTransportFree_nid_no_patch(TlsContext* context) {
@@ -468,6 +486,10 @@ int TlsTransportAccept_nid_no_patch(TlsContext* context, TlsContext** cctx, int 
     TlsTransportConfig settings{};
     if (!TlsTransportGetConfig_nid_no_patch(context, &settings) || settings.role != TlsRole::Server) {
         TlsTransportSetError_nid_no_patch(context, "not a server context");
+        return -1;
+    }
+    if (!settings.serverReady) {
+        TlsTransportSetError_nid_no_patch(context, "ssl failure");
         return -1;
     }
     std::shared_ptr<void> owner;
@@ -542,6 +564,7 @@ std::int64_t TlsTransportRead_nid_no_patch(TlsContext* context, void* buffer, st
         TlsTransportSetError_nid_no_patch(context, "invalid read buffer");
         return -1;
     }
+    if (session->peerCloseNotify) return 0;
     std::vector<unsigned char> output(chunk);
     session->hostError = 0;
     const int result = mbedtls_ssl_read(&session->ssl, output.data(), chunk);
@@ -552,6 +575,8 @@ std::int64_t TlsTransportRead_nid_no_patch(TlsContext* context, void* buffer, st
         }
         return result;
     }
+    if (result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) session->peerCloseNotify = true;
+    else if (result == 0) session->eofWithoutCloseNotify = true;
     if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
     const auto mapped = session->Map(result);
     if (mapped == WantPollIn || mapped == WantPollOut) return mapped;

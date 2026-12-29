@@ -14,4 +14,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_voice_qos guest_voice_qos_app_type_0x10000000 PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVoiceQoS>")
     endif()
+
+    add_test_executable(guest_voice_qos_bitrate_boundaries_tests ${LIBS_INCLUDE_DIR}/tests/GuestVoiceQoSBitrateBoundaries.cpp)
+    target_include_directories(guest_voice_qos_bitrate_boundaries_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_voice_qos_bitrate_boundaries_tests PRIVATE libSceVoiceQoS libSceVoice libc)
+    configure_windows_unwind(guest_voice_qos_bitrate_boundaries_tests)
+    add_test(NAME guest_voice_qos_bitrate_boundaries COMMAND guest_voice_qos_bitrate_boundaries_tests 0x20000000)
+    add_test(NAME guest_voice_qos_bitrate_boundaries_app_type_0x10000000 COMMAND guest_voice_qos_bitrate_boundaries_tests 0x10000000)
+    if(WIN32)
+        set_tests_properties(guest_voice_qos_bitrate_boundaries guest_voice_qos_bitrate_boundaries_app_type_0x10000000 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVoiceQoS>")
+    endif()
 endif()
