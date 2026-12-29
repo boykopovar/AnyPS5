@@ -109,6 +109,7 @@ std::uint64_t HashStartupProbeKey(const StartupProbeDeviceKey& device, std::stri
     MixU64(hash, device.subgroupSize);
     MixU64(hash, device.subgroupControlBarriers ? 1u : 0u);
     MixU64(hash, device.sourceVersion);
+    MixU64(hash, device.probeSourceVersion);
     for (const auto byte : device.pipelineCacheUuid) MixByte(hash, byte);
     MixString(hash, device.deviceName);
     MixString(hash, device.driverInfo);

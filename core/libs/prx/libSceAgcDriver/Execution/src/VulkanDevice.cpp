@@ -3623,6 +3623,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         probeDevice.subgroupSize = state->subgroup.subgroupSize;
         probeDevice.subgroupControlBarriers = state->subgroupControlBarriers;
         probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        probeDevice.probeSourceVersion = StartupProbeSourceVersion();
         std::copy_n(state->properties.pipelineCacheUUID, probeDevice.pipelineCacheUuid.size(), probeDevice.pipelineCacheUuid.begin());
         probeDevice.deviceName = state->properties.deviceName;
         probeDevice.driverInfo = state->driverInfo;
@@ -3895,8 +3896,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
                     state->probingFloatControls = true;
                     const auto probe = ProbeLaneOperations(*this, wave32, wave64);
                     state->probingFloatControls = false;
-                    const bool stopped = std::any_of(probe.unchecked.begin(), probe.unchecked.end(), [](const std::string& reason) { return reason.ends_with(", and nothing after it"); });
-                    return std::pair<std::string, bool>{DescribeLaneOperations(probe), !stopped};
+                    return std::pair<std::string, bool>{DescribeLaneOperations(probe), !probe.incomplete};
                 },
                 [](const std::pair<std::string, bool>& result) -> std::optional<std::string> {
                     if (!result.second || result.first.empty()) return std::nullopt;

@@ -22,6 +22,7 @@ struct StartupProbeDeviceKey {
     std::uint32_t subgroupSize = 0;
     bool subgroupControlBarriers = false;
     std::uint64_t sourceVersion = 0;
+    std::uint64_t probeSourceVersion = 0;
     std::array<std::uint8_t, 16> pipelineCacheUuid{};
     std::string_view deviceName;
     std::string_view driverInfo;
@@ -29,6 +30,7 @@ struct StartupProbeDeviceKey {
 };
 
 std::filesystem::path StartupProbeCacheDirectory();
+std::uint64_t StartupProbeSourceVersion();
 std::uint64_t HashStartupProbeKey(const StartupProbeDeviceKey& device, std::string_view probe, std::span<const std::uint64_t> extra = {});
 std::filesystem::path StartupProbeEntryPath(const std::filesystem::path& directory, std::string_view probe, std::uint64_t key);
 std::optional<std::string> LoadStartupProbeEntry(const std::filesystem::path& directory, std::string_view probe, std::uint64_t key);

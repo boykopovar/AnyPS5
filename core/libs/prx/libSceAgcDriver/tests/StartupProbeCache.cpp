@@ -26,6 +26,7 @@ AgcDriver::StartupProbeDeviceKey BaseDevice() {
     device.subgroupSize = 32u;
     device.subgroupControlBarriers = true;
     device.sourceVersion = 0x123456789abcdef0ull;
+    device.probeSourceVersion = 0x0fedcba987654321ull;
     device.pipelineCacheUuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     device.deviceName = "Test GPU";
     device.driverInfo = "1.0";
@@ -55,8 +56,12 @@ int main() {
         otherDriver.driverVersion = 597u;
         const auto keyB = AgcDriver::HashStartupProbeKey(otherDriver, "f32-flush");
         const auto keyC = AgcDriver::HashStartupProbeKey(device, "f16-nan");
+        auto otherProbeSource = device;
+        otherProbeSource.probeSourceVersion ^= 1ull;
+        const auto keyD = AgcDriver::HashStartupProbeKey(otherProbeSource, "f32-flush");
         Require(keyA != keyB, "driver version must change the probe cache key");
         Require(keyA != keyC, "probe name must change the probe cache key");
+        Require(keyA != keyD, "probe source version must change the probe cache key");
 
         const std::array<std::uint64_t, 1> extra1{1u};
         const std::array<std::uint64_t, 1> extra2{2u};
