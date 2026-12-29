@@ -132,8 +132,6 @@ constexpr std::array<char16_t, 32> kWindows1252 = {
     0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
 };
 
-enum class Encoding { Unknown, Windows1252, Utf8, Utf16LittleEndian, Utf16BigEndian };
-
 struct EncodingName {
     std::u16string_view name;
     Encoding encoding;
@@ -246,28 +244,6 @@ std::u16string DecodeUtf8(std::span<const std::uint8_t> bytes) {
         }
     }
     return text;
-}
-
-std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding) {
-    switch (encoding) {
-    case Encoding::Windows1252: return DecodeWindows1252(bytes);
-    case Encoding::Utf8: return DecodeUtf8(bytes);
-    case Encoding::Utf16LittleEndian: return DecodeUtf16(bytes, false);
-    case Encoding::Utf16BigEndian: return DecodeUtf16(bytes, true);
-    case Encoding::Unknown: break;
-    }
-    return std::nullopt;
-}
-
-std::u16string_view KnownNameOf(Encoding encoding) {
-    switch (encoding) {
-    case Encoding::Windows1252: return u"windows-1252";
-    case Encoding::Utf8: return u"UTF-8";
-    case Encoding::Utf16LittleEndian: return u"UTF-16LE";
-    case Encoding::Utf16BigEndian: return u"UTF-16BE";
-    case Encoding::Unknown: break;
-    }
-    return {};
 }
 
 std::optional<std::uint8_t> Windows1252ByteOf(std::uint32_t character) {
@@ -400,11 +376,11 @@ std::optional<std::u16string> FindMetaEncoding(std::u16string_view text) {
 }
 
 DecodedDocument DecodeWith(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
-    return {std::move(name), false, false, Decode(bytes, encoding), KnownNameOf(encoding)};
+    return {std::move(name), false, false, Decode(bytes, encoding), encoding};
 }
 
 DecodedDocument DecodeAfterMark(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
-    return {std::move(name), false, true, Decode(bytes, encoding), KnownNameOf(encoding)};
+    return {std::move(name), false, true, Decode(bytes, encoding), encoding};
 }
 
 DecodedDocument DecodeDeclared(std::span<const std::uint8_t> bytes, std::u16string name) {
@@ -414,6 +390,28 @@ DecodedDocument DecodeDeclared(std::span<const std::uint8_t> bytes, std::u16stri
 }
 
 }  // namespace
+
+std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Windows1252: return DecodeWindows1252(bytes);
+    case Encoding::Utf8: return DecodeUtf8(bytes);
+    case Encoding::Utf16LittleEndian: return DecodeUtf16(bytes, false);
+    case Encoding::Utf16BigEndian: return DecodeUtf16(bytes, true);
+    case Encoding::Unknown: break;
+    }
+    return std::nullopt;
+}
+
+std::u16string_view KnownNameOf(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Windows1252: return u"windows-1252";
+    case Encoding::Utf8: return u"UTF-8";
+    case Encoding::Utf16LittleEndian: return u"UTF-16LE";
+    case Encoding::Utf16BigEndian: return u"UTF-16BE";
+    case Encoding::Unknown: break;
+    }
+    return {};
+}
 
 DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup) {
     const auto startsWith = [&](std::string_view mark) {
@@ -442,7 +440,7 @@ DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u
 
     const auto known = defaultEncoding.empty() ? Encoding::Windows1252 : EncodingOf(defaultEncoding);
     const bool isSupported = known == Encoding::Windows1252 || known == Encoding::Utf8;
-    return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt, KnownNameOf(known), isReadAtEnd};
+    return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt, known, isReadAtEnd};
 }
 
 const void* QueryEncodingOf(std::u16string_view knownEncoding) {
