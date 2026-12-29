@@ -14,6 +14,7 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <io.h>
 #include <sys/stat.h>
@@ -118,7 +119,7 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
         return 0;
     }
     st->st_mode = SymbolicLinkMode;
-    st->st_size = static_cast<__int64>(target.size());
+    st->st_size = static_cast<__int64>(GuestFileName::FromHost(target).size());
     st->isSymbolicLink = true;
     return 0;
 }
@@ -244,7 +245,10 @@ static void CopyNativeStat(const NativeStat& st, FileStat* sb) {
     sb->st_birthtim.tv_nsec = static_cast<std::int64_t>(st.st_birthtim.tv_nsec);
 #endif
 #endif
-    if ((sb->st_mode & 0170000) == 0040000) sb->st_blksize = 0x10000;
+    constexpr std::uint16_t TypeMask = 0170000;
+    constexpr std::uint16_t DirectoryType = 0040000;
+    constexpr std::uint16_t RegularType = 0100000;
+    if ((sb->st_mode & TypeMask) == DirectoryType || (sb->st_mode & TypeMask) == RegularType) sb->st_blksize = File::GuestFilesystemBlockSize;
 }
 
 namespace File {

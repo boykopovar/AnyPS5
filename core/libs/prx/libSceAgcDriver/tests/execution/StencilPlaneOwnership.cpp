@@ -1,0 +1,383 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "DepthFastClearHarness.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using DepthFastClearHarness::Require;
+constexpr VkExtent2D Extent{256u, 256u};
+constexpr std::size_t Block = 65536u;
+constexpr std::size_t DepthBytes = 4u * Block;
+constexpr std::size_t Texels = 256u * 256u;
+constexpr std::size_t FixtureBytes = 3u * DepthBytes + 4u * Block;
+alignas(256) std::array<std::byte, Texels * 4u> Colors{};
+
+struct Fixture {
+    AgcDriver::VulkanDevice& device;
+    DepthFastClearHarness::Shaders shaders;
+    std::uintptr_t base;
+    VkFormat format;
+
+    Fixture(AgcDriver::VulkanDevice& device, VkFormat format) : device(device), shaders(DepthFastClearHarness::Compile(device)), format(format) {
+        auto* memory = GuestArena::GuestArenaAllocate_nid_postfix(FixtureBytes, Block);
+        Require(memory != nullptr, "cannot allocate stencil ownership fixture");
+        GuestArena::GuestArenaCommit_nid_postfix(memory, FixtureBytes, 0x04, FixtureBytes);
+        GuestAllocations::Mutation().Add(memory, FixtureBytes, true, true, true);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(memory, FixtureBytes);
+        base = reinterpret_cast<std::uintptr_t>(memory);
+        std::fill_n(static_cast<float*>(memory), 3u * DepthBytes / sizeof(float), 1.0f);
+        std::memset(reinterpret_cast<void*>(Stencil()), 0, 4u * Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+
+    std::uintptr_t Depth(unsigned index) const { return base + index * DepthBytes; }
+    std::uintptr_t Stencil(unsigned index = 0u) const { return base + 3u * DepthBytes + index * Block; }
+
+    DepthFastClearHarness::Surface Surface(unsigned depth, unsigned stencil = 0u) const {
+        return {Depth(depth), Stencil(stencil), 0u, false, format, 0u, 0u, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+    }
+
+    static DepthFastClearHarness::DrawOptions Options(std::uint8_t value, bool write) {
+        DepthFastClearHarness::DrawOptions options;
+        options.depthTest = write;
+        options.depthWrite = write;
+        options.depthCompare = VK_COMPARE_OP_ALWAYS;
+        options.minDepth = options.maxDepth = 0.5f;
+        options.stencilTest = true;
+        options.stencil = {VK_STENCIL_OP_KEEP, write ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+            write ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 255u, write ? 255u : 0u, value};
+        return options;
+    }
+
+    std::uint32_t Draw(const DepthFastClearHarness::Surface& surface, const DepthFastClearHarness::DrawOptions& options) {
+        return DepthFastClearHarness::Draw(device, shaders, surface, options, Extent, Colors);
+    }
+
+    void Write(unsigned index, std::uint8_t value, unsigned stencil = 0u) {
+        Require(Draw(Surface(index, stencil), Options(value, true)) == Texels, "source stencil draw did not cover the plane");
+    }
+
+    void CheckStencil(std::uint8_t value, unsigned stencil = 0u) {
+        const auto address = Stencil(stencil);
+        const auto ranges = AgcDriver::Graphics::FlushDepthPlanes(address, Block);
+        device.WaitIdle();
+        std::vector<std::byte> bytes(Block);
+        AgcDriver::GuestMemory::ReadCommitted(address, bytes);
+        Require(ranges.size() == 1u, "a superseded stencil replica was also published");
+        Require(std::ranges::all_of(bytes, [&](std::byte byte) { return byte == static_cast<std::byte>(value); }), "guest stencil bytes do not hold the current owner's value");
+        Require(AgcDriver::Graphics::FlushDepthPlanes(address, Block).empty(), "a clean stencil plane was published twice");
+    }
+
+    void WriteDepth(unsigned depth, unsigned stencil, float value) {
+        auto options = Options(0u, true);
+        options.minDepth = options.maxDepth = value;
+        options.stencil.writeMask = 0u;
+        Require(Draw(Surface(depth, stencil), options) == Texels, "source depth draw did not cover the plane");
+    }
+
+    std::uint32_t DepthTexelsEqual(unsigned depth, unsigned stencil, float value) {
+        auto options = Options(0u, true);
+        options.depthWrite = false;
+        options.depthCompare = VK_COMPARE_OP_EQUAL;
+        options.minDepth = options.maxDepth = value;
+        options.stencil.writeMask = 0u;
+        return Draw(Surface(depth, stencil), options);
+    }
+
+    void CheckDepth(unsigned index, float expected = 0.5f) {
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Depth(index), DepthBytes));
+        device.WaitIdle();
+        std::array<std::uint32_t, Texels> values{};
+        AgcDriver::GuestMemory::ReadCommitted(Depth(index), std::as_writable_bytes(std::span(values)));
+        Require(std::ranges::all_of(values, [&](std::uint32_t value) { return value == std::bit_cast<std::uint32_t>(expected); }), "guest depth bytes do not hold the newest value of the plane");
+    }
+};
+
+struct CopyFailureProbe {
+    explicit CopyFailureProbe(AgcDriver::Graphics::Context& context) : original(context.deviceProc) {
+        Require(active == nullptr, "a stencil copy failure probe is already active");
+        fallback = original;
+        active = this;
+        context.deviceProc = Resolve;
+    }
+
+    ~CopyFailureProbe() { active = nullptr; }
+
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
+        if (active != nullptr && active->failNext && std::strcmp(name, "vkCmdCopyImage") == 0) {
+            active->failNext = false;
+            ++active->refused;
+            return nullptr;
+        }
+        return (active != nullptr ? active->original : fallback)(device, name);
+    }
+
+    inline static CopyFailureProbe* active = nullptr;
+    inline static PFN_vkGetDeviceProcAddr fallback = nullptr;
+    PFN_vkGetDeviceProcAddr original;
+    bool failNext = false;
+    unsigned refused = 0;
+};
+
+void CopyFailure(Fixture& fixture) {
+    auto context = fixture.device.graphicsContext();
+    CopyFailureProbe probe(context);
+    const auto destination = fixture.Surface(1u);
+    AgcDriver::Graphics::DepthTarget target{destination.depth, destination.stencil, Extent, destination.format, 1.0f, destination.clearStencil, destination.htile, destination.htileStencil};
+    target.depthSwizzle = destination.swizzle;
+    try {
+        Require(AgcDriver::Graphics::DepthSurfaceViewWithStencilWriteIntent(context, target, false, true, false) != VK_NULL_HANDLE, "cannot prime the stencil copy destination");
+        fixture.Write(1u, 37u);
+        fixture.Write(0u, 203u);
+        std::vector<std::byte> before(Block);
+        AgcDriver::GuestMemory::ReadCommittedUnsynced(fixture.Stencil(), before);
+        Require(!std::ranges::all_of(before, [](std::byte byte) { return byte == std::byte{203}; }), "the source stencil was published before the failed handoff");
+        const auto nativeCopy = probe.original(context.device, "vkCmdCopyImage");
+        Require(nativeCopy != nullptr, "the native image copy callback is unavailable");
+        probe.failNext = true;
+        bool rejected = false;
+        try {
+            static_cast<void>(AgcDriver::Graphics::DepthSurfaceViewWithStencilWriteIntent(context, target, false, true, false));
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "AGC graphics: missing Vulkan function: vkCmdCopyImage";
+        }
+        probe.failNext = false;
+        Require(rejected && probe.refused == 1u, "the stencil inheritance copy did not reach its injected resolver failure");
+        Require(context.deviceProc(context.device, "vkCmdCopyImage") == nativeCopy, "the native image copy callback was not restored after the failure");
+        std::printf("stencil copy failure injected=%u source=203 previous destination=37\n", probe.refused);
+        fixture.device.WaitIdle();
+        fixture.CheckStencil(203u);
+        Require(fixture.Draw(destination, Fixture::Options(203u, false)) == Texels, "stencil inheritance did not recover after its copy failed");
+        fixture.CheckStencil(203u);
+        fixture.CheckDepth(0u);
+        fixture.CheckDepth(1u);
+        fixture.device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    } catch (...) {
+        probe.failNext = false;
+        fixture.device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        throw;
+    }
+}
+
+void SharedWrites(Fixture& fixture) {
+    fixture.Write(0u, 37u);
+    fixture.Write(1u, 203u);
+    fixture.Write(2u, 91u);
+    fixture.CheckStencil(91u);
+    if (fixture.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        for (unsigned index = 0; index != 3u; ++index) fixture.CheckDepth(index);
+    }
+}
+
+void AlternatingWrites(Fixture& fixture) {
+    fixture.Write(0u, 37u);
+    fixture.Write(1u, 203u);
+    fixture.Write(0u, 91u);
+    const auto ranges = AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block);
+    fixture.device.WaitIdle();
+    std::vector<std::byte> bytes(Block);
+    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
+    Require(std::ranges::all_of(bytes, [](std::byte byte) { return byte == std::byte{91}; }), "an older stencil replica overwrote the newest bytes");
+    Require(ranges.size() == 1u, "a superseded stencil replica was also published");
+}
+
+void ReadOnly(Fixture& fixture) {
+    fixture.Write(0u, 37u);
+    fixture.Write(1u, 203u);
+    Require(fixture.Draw(fixture.Surface(0u), Fixture::Options(203u, false)) == Texels, "a read-only rebind lost the newest stencil value");
+    auto masked = Fixture::Options(73u, true);
+    masked.depthWrite = false;
+    masked.stencil.writeMask = 0u;
+    Require(fixture.Draw(fixture.Surface(0u), masked) == Texels, "a masked stencil draw failed");
+    fixture.CheckStencil(203u);
+    fixture.CheckDepth(0u);
+    fixture.CheckDepth(1u);
+}
+
+void CpuStore(Fixture& fixture, bool fresh) {
+    fixture.Write(0u, 37u);
+    fixture.Write(1u, 203u);
+    std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto destination = fixture.Surface(fresh ? 2u : 0u);
+    Require(fixture.Draw(destination, Fixture::Options(5u, false)) == Texels, "the new stencil owner did not consume the CPU store");
+    Require(fixture.Draw(destination, Fixture::Options(203u, false)) == 0u, "the old GPU stencil value survived the CPU store");
+    fixture.CheckStencil(5u);
+    fixture.CheckDepth(0u);
+    fixture.CheckDepth(1u);
+}
+
+void CheckHandoffBytes(Fixture& fixture, std::uint8_t value, bool published) {
+    const auto ranges = AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block);
+    fixture.device.WaitIdle();
+    std::array<std::byte, Block> bytes{};
+    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
+    Require(std::ranges::all_of(bytes, [&](std::byte byte) { return byte == static_cast<std::byte>(value); }), "read-only stencil handoff did not preserve CPU/GPU write order");
+    Require(ranges.size() == (published ? 1u : 0u), "read-only stencil handoff published an unexpected number of replicas");
+    Require(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block).empty(), "a discarded or clean stencil plane was published again");
+}
+
+void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
+    Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the unwatched handoff fixture must not use write watch");
+    const bool reused = mode == "unwatched_cpu_reused";
+    const bool after = mode == "unwatched_cpu_after";
+    const bool gpuAfter = mode == "unwatched_gpu_after";
+    fixture.Write(0u, 37u);
+    if (reused) {
+        fixture.CheckStencil(37u);
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    fixture.Write(1u, 203u);
+    if (!reused && !after) {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    const auto destination = fixture.Surface(reused ? 0u : 2u);
+    Require(fixture.Draw(destination, Fixture::Options(reused || after ? 203u : 5u, false)) == Texels, "a read-only handoff lost the latest stencil write");
+    if (after) {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    if (gpuAfter) fixture.Write(2u, 91u);
+    CheckHandoffBytes(fixture, reused ? 203u : gpuAfter ? 91u : 5u, !after);
+    fixture.CheckDepth(0u);
+    fixture.CheckDepth(1u);
+    if (gpuAfter) fixture.CheckDepth(2u);
+}
+
+void PendingClear(Fixture& fixture) {
+    auto surface = fixture.Surface(0u);
+    surface.htile = fixture.Stencil(3u);
+    surface.htileStencil = true;
+    surface.clearStencil = 90u;
+    const auto bytes = AgcDriver::Graphics::HtileMetadataBytes(Extent);
+    Require(bytes <= Block, "HTILE does not fit its fixture allocation");
+    std::memset(reinterpret_cast<void*>(surface.htile), 255, bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(fixture.Draw(surface, Fixture::Options(37u, true)) == Texels, "stencil clear source draw failed");
+    std::memset(reinterpret_cast<void*>(surface.htile), 0, bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, bytes, 0u);
+    auto target = fixture.Surface(1u);
+    target.clearStencil = 165u;
+    Require(fixture.Draw(target, Fixture::Options(90u, false)) == Texels, "a new stencil owner replaced the pending clear with its clear-register value");
+    fixture.CheckStencil(90u);
+}
+
+bool StencilCopyKeepsDepth(const AgcDriver::Graphics::Context& context, VkFormat format) {
+    const VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0u, VK_IMAGE_TYPE_2D, format, {4u, 4u, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
+    constexpr VkImageSubresourceRange both{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0u, 1u, 0u, 1u};
+    constexpr std::array<VkClearDepthStencilValue, 2> values{{{0.5f, 11u}, {0.125f, 22u}}};
+    std::array<std::optional<AgcDriver::Graphics::OwnedImage>, 2> images;
+    AgcDriver::Graphics::Buffer texel(context, sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    AgcDriver::Graphics::CommandBatch batch(context);
+    const auto transferBarrier = [&] { AgcDriver::Graphics::RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT); };
+    for (std::size_t index = 0; index != images.size(); ++index) {
+        auto& image = images[index].emplace(context, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        Require(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image.image) == VK_SUCCESS, "cannot create a copy probe image");
+        image.Allocate(context, info, "vkAllocateMemory copy probe");
+        Require(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image.image, image.allocation.Memory(), image.allocation.Offset()) == VK_SUCCESS, "cannot bind a copy probe image");
+        const VkImageMemoryBarrier general{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0u, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image.image, both};
+        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &general);
+        context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage")(batch.Handle(), image.image, VK_IMAGE_LAYOUT_GENERAL, &values[index], 1u, &both);
+    }
+    transferBarrier();
+    const VkImageCopy stencil{{VK_IMAGE_ASPECT_STENCIL_BIT, 0u, 0u, 1u}, {}, {VK_IMAGE_ASPECT_STENCIL_BIT, 0u, 0u, 1u}, {}, info.extent};
+    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(batch.Handle(), images[0]->image, VK_IMAGE_LAYOUT_GENERAL, images[1]->image, VK_IMAGE_LAYOUT_GENERAL, 1u, &stencil);
+    transferBarrier();
+    const VkBufferImageCopy depth{0u, 0u, 0u, {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u}, {}, {1u, 1u, 1u}};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), images[1]->image, VK_IMAGE_LAYOUT_GENERAL, texel.Handle(), 1u, &depth);
+    AgcDriver::Graphics::RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    texel.Invalidate();
+    float kept = 0.0f;
+    std::memcpy(&kept, texel.Bytes().data(), sizeof(kept));
+    Require(kept == values[1].depth || kept == values[0].depth, "the copy probe read a depth that neither image held");
+    return kept == values[1].depth;
+}
+
+void MixedPlanes(Fixture& fixture) {
+    const bool stencilCopyKeepsDepth = StencilCopyKeepsDepth(fixture.device.graphicsContext(), fixture.format);
+    if (!stencilCopyKeepsDepth) std::puts("second depth plane not checked: this Vulkan driver overwrites depth when only stencil is copied between images");
+    fixture.WriteDepth(0u, 0u, 0.25f);
+    fixture.WriteDepth(1u, 1u, 0.125f);
+    fixture.WriteDepth(0u, 1u, 0.5f);
+    Require(fixture.DepthTexelsEqual(0u, 0u, 0.5f) == Texels, "the depth plane's own surface lost the depth another surface drew");
+    fixture.WriteDepth(0u, 0u, 0.75f);
+    Require(fixture.DepthTexelsEqual(1u, 1u, 0.125f) == Texels || !stencilCopyKeepsDepth, "the second depth plane lost its value");
+    Require(fixture.DepthTexelsEqual(0u, 0u, 0.75f) == Texels, "a surface that lost its stencil plane stored its older depth over newer depth");
+    fixture.CheckDepth(0u, 0.75f);
+    if (stencilCopyKeepsDepth) fixture.CheckDepth(1u, 0.125f);
+}
+
+void RegisteredAgain(Fixture& fixture) {
+    fixture.WriteDepth(2u, 2u, 0.5f);
+    fixture.CheckDepth(2u);
+    fixture.WriteDepth(2u, 2u, 0.25f);
+    auto* memory = reinterpret_cast<void*>(fixture.base);
+    GuestAllocations::Mutation().Protect(memory, FixtureBytes, true, true, true, [] {});
+    static_cast<void>(fixture.DepthTexelsEqual(2u, 3u, 0.25f));
+    fixture.CheckDepth(2u);
+}
+
+void Independent(Fixture& fixture) {
+    constexpr std::array<std::uint8_t, 3> values{37u, 203u, 91u};
+    for (unsigned index = 0; index != values.size(); ++index) fixture.Write(index, values[index], index);
+    for (unsigned index = 0; index != values.size(); ++index) {
+        fixture.CheckStencil(values[index], index);
+        fixture.CheckDepth(index);
+    }
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        const std::string_view mode = argc == 1 ? "write" : argc == 2 ? argv[1] : "invalid";
+        auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        Fixture fixture(*device, mode == "d16" ? VK_FORMAT_D16_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT);
+        if (mode == "write" || mode == "d16") SharedWrites(fixture);
+        else if (mode == "alternate") AlternatingWrites(fixture);
+        else if (mode == "readonly") ReadOnly(fixture);
+        else if (mode == "cpu" || mode == "cpu_fresh") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) {
+                std::puts("skipped, guest write watch unavailable");
+                return VulkanTestSkipped;
+            }
+            CpuStore(fixture, mode == "cpu_fresh");
+        } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
+            UnwatchedHandoff(fixture, mode);
+        } else if (mode == "clear") PendingClear(fixture);
+        else if (mode == "independent") {
+            Independent(fixture);
+            RegisteredAgain(fixture);
+            MixedPlanes(fixture);
+        } else if (mode == "copy_failure") CopyFailure(fixture);
+        else throw std::runtime_error("unknown stencil ownership test arguments");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    std::puts("stencil plane ownership tests passed");
+}

@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/ucnv.h"
+#include "ucnv_io.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -66,6 +67,11 @@ std::string CheckedString(const char* source) {
     }
 }
 
+bool SameName(const char* actual, const char* expected) {
+    if (!actual || !expected) return actual == expected;
+    return std::strcmp(actual, expected) == 0;
+}
+
 void CheckParity(const char* alias, std::int32_t initial) {
     UErrorCode nativeStatus = static_cast<UErrorCode>(initial);
     const auto count = ucnv_countAliases(alias, &nativeStatus);
@@ -125,6 +131,46 @@ void Parity() {
         for (std::int32_t status : {0, static_cast<std::int32_t>(U_AMBIGUOUS_ALIAS_WARNING)}) CheckParity(ambiguous, status);
 }
 
+void CheckLookup(const char* alias, std::int32_t initial) {
+    auto nativeStatus = static_cast<UErrorCode>(initial);
+    UBool option = 44;
+    const auto* expected = ucnv_io_getConverterName(alias, &option, &nativeStatus);
+    auto status = initial;
+    std::array<std::int8_t, 3> bytes{11, 44, 99};
+    const auto* got = ucnv_io_getConverterName_nid_postfix(alias, &bytes[1], &status);
+    Require(SameName(got, expected), "alias lookup name");
+    Require(bytes.front() == 11 && bytes[1] == option && bytes.back() == 99, "alias lookup option byte");
+    Require(status == static_cast<std::int32_t>(nativeStatus), "alias lookup status");
+    if (got) Require(CheckedString(got) == expected, "borrowed converter name");
+    status = initial;
+    Require(SameName(ucnv_io_getConverterName_nid_postfix(alias, nullptr, &status), expected), "option omitted");
+    Require(status == static_cast<std::int32_t>(nativeStatus), "status without option");
+}
+
+void Catalog() {
+    const std::string longName(UCNV_MAX_CONVERTER_NAME_LENGTH, 'a');
+    for (std::int32_t initial : {0, -128, -122, 1}) {
+        auto nativeStatus = static_cast<UErrorCode>(initial);
+        const auto count = ucnv_io_countKnownConverters(&nativeStatus);
+        auto status = initial;
+        Require(ucnv_io_countKnownConverters_nid_postfix(&status) == count, "alias catalog size");
+        Require(status == static_cast<std::int32_t>(nativeStatus), "catalog status");
+        for (const char* name : {static_cast<const char*>(nullptr), "", "UTF-8", "u*T@f08", "x-UTF-8",
+                                 "EUC-JP", "missing-converter", longName.c_str()})
+            CheckLookup(name, initial);
+        if (const auto* ambiguous = AmbiguousAlias()) CheckLookup(ambiguous, initial);
+    }
+    UErrorCode status = U_ZERO_ERROR;
+    UEnumeration* names = ucnv_openAllNames(&status);
+    std::uint32_t visited = 0;
+    while (const auto* name = uenum_next(names, nullptr, &status)) {
+        CheckLookup(name, 0);
+        ++visited;
+    }
+    uenum_close(names);
+    Require(U_SUCCESS(status) && visited && visited == ucnv_io_countKnownConverters(&status), "whole catalog");
+}
+
 void GuestPointers() {
 #ifdef _WIN32
     const std::size_t pageSize = 4096;
@@ -159,6 +205,22 @@ void GuestPointers() {
     const auto* invalidAlias = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     auto** invalidOutput = reinterpret_cast<const char**>(std::uintptr_t{0x10});
 
+    auto* noAccess = reinterpret_cast<std::int8_t*>(pages + pageSize);
+    RequireInvalidArgument([&] { ucnv_io_countKnownConverters_nid_postfix(nullptr); }, "catalog null status");
+    RequireInvalidArgument([&] { ucnv_io_getConverterName_nid_postfix(invalidAlias, noAccess, nullptr); },
+                           "lookup null status");
+    RequireRuntimeError([&] { ucnv_io_countKnownConverters_nid_postfix(invalidStatus); }, "catalog bad status");
+    Require(!ucnv_io_getConverterName_nid_postfix(invalidAlias, noAccess, readOnlyFailure), "failed lookup");
+    RequireRuntimeError([&] { ucnv_io_getConverterName_nid_postfix(invalidAlias, noAccess, readOnlySuccess); },
+                        "lookup unreadable alias");
+    Require(!ucnv_io_getConverterName_nid_postfix("missing", noAccess, readOnlySuccess), "miss skips option");
+    RequireRuntimeError([&] { ucnv_io_getConverterName_nid_postfix("UTF-8", noAccess, readOnlySuccess); },
+                        "lookup unwritable option");
+    Require(ucnv_io_getConverterName_nid_postfix(pages + pageSize - 6, nullptr, readOnlyWarning),
+            "lookup to page boundary leaves existing warning alone");
+    RequireRuntimeError([&] { ucnv_io_getConverterName_nid_postfix(nullptr, nullptr, readOnlySuccess); },
+                        "lookup error needs writable status");
+
     RequireInvalidArgument([&] { ucnv_getAliases_nid_postfix(invalidAlias, invalidOutput, nullptr); },
                            "null status throws before other pointers are read");
     RequireRuntimeError([&] { ucnv_getAliases_nid_postfix("UTF-8", nullptr, invalidStatus); },
@@ -188,6 +250,8 @@ void GuestPointers() {
                 "alias-data failure precedes input and output access");
     }
     if (const char* ambiguous = AmbiguousAlias()) {
+        RequireRuntimeError([&] { ucnv_io_getConverterName_nid_postfix(ambiguous, nullptr, readOnlyWarning); },
+                            "lookup writes even a repeated warning");
         RequireRuntimeError([&] { ucnv_countAliases_nid_postfix(ambiguous, readOnlyWarning); },
                             "count: ICU's write of the warning already in a read-only status faults");
         RequireRuntimeError([&] { ucnv_getAlias_nid_postfix(ambiguous, 0, readOnlyWarning); },
@@ -234,7 +298,7 @@ void NameQueries() {
     const auto available = ucnv_countAvailable();
     Require(ucnv_countAvailable_nid_postfix() == available, "available count matches pinned ICU");
     for (std::int32_t index : {-1, 0, 1, available - 1, available, available + 1})
-        Require(ucnv_getAvailableName_nid_postfix(index) == ucnv_getAvailableName(index),
+        Require(SameName(ucnv_getAvailableName_nid_postfix(index), ucnv_getAvailableName(index)),
                 "available name matches pinned ICU");
     Require(ucnv_countStandards_nid_postfix() == ucnv_countStandards(), "standard count matches pinned ICU");
 
@@ -253,7 +317,7 @@ void NameQueries() {
                 const char* expected = ucnv_getAlias(name, index, &nativeStatus);
                 guestStatus = initial;
                 const char* actual = ucnv_getAlias_nid_postfix(name, index, &guestStatus);
-                Require(actual == expected && guestStatus == static_cast<std::int32_t>(nativeStatus),
+                Require(SameName(actual, expected) && guestStatus == static_cast<std::int32_t>(nativeStatus),
                         "alias matches pinned ICU");
                 if (actual) Require(CheckedString(actual) == actual, "alias storage is guest-readable");
             }
@@ -262,7 +326,7 @@ void NameQueries() {
                 const char* expected = ucnv_getStandardName(name, standard, &nativeStatus);
                 guestStatus = initial;
                 const char* actual = ucnv_getStandardName_nid_postfix(name, standard, &guestStatus);
-                Require(actual == expected && guestStatus == static_cast<std::int32_t>(nativeStatus),
+                Require(SameName(actual, expected) && guestStatus == static_cast<std::int32_t>(nativeStatus),
                         "standard name matches pinned ICU");
                 if (actual) Require(CheckedString(actual) == actual, "standard name storage is guest-readable");
             }
@@ -300,6 +364,7 @@ void NameQueries() {
 }
 
 int main() {
+    Catalog();
     Parity();
     GuestPointers();
     NameQueries();

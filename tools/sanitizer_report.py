@@ -12,19 +12,19 @@ FAILED_STATUSES = ("fail", "notrun")
 SKIPPED_STATUSES = ("disabled",)
 CTEST_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 SANITIZERS = ("address", "undefined", "thread")
+NON_TIMESTAMP_PREFIX = (r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
+                        r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )")
 REPORT_LINES = (
     re.compile(r"SUMMARY: \w+Sanitizer: .*"),
     re.compile(r"(?:ERROR|WARNING|FATAL): \w+Sanitizer: .*"),
-    re.compile(r"^.*runtime error: .*", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".*runtime error: .*", re.MULTILINE),
     re.compile(r"^\w+Sanitizer:DEADLYSIGNAL\b", re.MULTILINE),
 )
 SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
 FAILURE_LINES = (
     re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
     re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
-    re.compile(r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
-               r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )"
-               r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
     re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
 )
 REPORT_LENGTH = 200
@@ -45,17 +45,19 @@ def results(path, *, root=None):
         skipped, status = case.find("skipped"), case.get("status")
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name}")
-        reason = (skipped.get("message") or "").strip() if skipped is not None else ""
+        ctest_skip = skipped is not None and CTEST_SKIP.fullmatch(skipped.get("message", "").strip())
         if case.find("failure") is not None or case.find("error") is not None:
             outcome = "failed"
-        elif status == "notrun" and not CTEST_SKIP.fullmatch(reason):
+        elif status == "notrun" and not ctest_skip:
             outcome = "notrun"
-        elif status in SKIPPED_STATUSES or (skipped is not None and (CTEST_SKIP.fullmatch(reason) or status not in FAILED_STATUSES)):
+        elif status in SKIPPED_STATUSES:
             outcome = "skipped"
-        elif status in FAILED_STATUSES:
+        elif status in FAILED_STATUSES and not ctest_skip:
             outcome = "failed"
-        elif first_report(case_output(case), FAILURE_LINES):
+        elif (skipped is None or ctest_skip) and first_report(case_output(case), FAILURE_LINES):
             outcome = "failed"
+        elif skipped is not None:
+            outcome = "skipped"
         else:
             outcome = "passed"
         found[name] = outcome
@@ -197,6 +199,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.known and not args.sanitizer:
         parser.error("--known needs at least one --sanitizer")
+    if args.sanitizer and not args.known:
+        parser.error("--sanitizer needs --known")
     try:
         if args.summary:
             for source in (args.junit, args.known):

@@ -111,7 +111,7 @@ namespace AgcDriver::Graphics {
     Sampler::Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping) : context(context), borderMapping(borderMapping) {
         Validate(context, descriptor);
         forcesDegamma = descriptor.forceDegamma;
-        disablesDegamma = descriptor.disableDegamma;
+        disablesDegamma = descriptor.disableDegamma && !descriptor.forceDegamma;
 
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         VkSamplerReductionModeCreateInfoEXT reduction{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO_EXT, nullptr, descriptor.reductionMode};
@@ -193,10 +193,10 @@ namespace AgcDriver::Graphics {
 
     SamplerCache::SamplerCache(std::size_t capacity) : capacity(std::max<std::size_t>(capacity, 1)) {}
 
-    std::shared_ptr<Sampler> SamplerCache::Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const std::optional<BorderComponentMapping>& borderMapping, const BorderColor* tableColor) {
+    std::shared_ptr<Sampler> SamplerCache::Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const std::optional<BorderComponentMapping>& borderMapping, const BorderColor* tableColor, bool scaledUnnormalized) {
         Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
         const auto color = tableColor != nullptr ? *tableColor : BorderColor{};
-        const std::array<std::uint32_t, 9> key{words[0], words[1], words[2], words[3], (compareEnable ? 1u : 0u) | (unnormalizedProven ? 2u : 0u) | (integerBorder ? 4u : 0u) | (tableColor != nullptr ? 8u : 0u) | (BorderMappingKey(borderMapping) << 4u), color[0], color[1], color[2], color[3]};
+        const std::array<std::uint32_t, 10> key{words[0], words[1], words[2], words[3], (compareEnable ? 1u : 0u) | (unnormalizedProven ? 2u : 0u) | (integerBorder ? 4u : 0u) | (tableColor != nullptr ? 8u : 0u) | (BorderMappingKey(borderMapping) << 4u), color[0], color[1], color[2], color[3], scaledUnnormalized ? 1u : 0u};
         std::lock_guard lock(mutex);
         ++clock;
         if (const auto found = entries.find(key); found != entries.end()) {
@@ -206,7 +206,7 @@ namespace AgcDriver::Graphics {
             return found->second.sampler;
         }
         ++misses;
-        auto resource = DecodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor);
+        auto resource = DecodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor, scaledUnnormalized);
         resource.compareEnable = compareEnable;
         if (resource.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT && context.customBorderColorSamplers != nullptr &&
             context.customBorderColorSamplers->load() >= context.maxCustomBorderColorSamplers) {
@@ -258,6 +258,21 @@ namespace AgcDriver::Graphics {
             if (element < samplers.size() && samplers[element]->ForcesDegamma()) return true;
         }
         return false;
+    }
+
+    bool DisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
+        bool disabled = false;
+        bool enabled = false;
+        for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
+            const auto element = static_cast<std::uint32_t>(std::countr_zero(mask));
+            Require(element < samplers.size(), "a sampled texture is paired with an unbound sampler element " + std::to_string(element));
+            const auto& sampler = samplers[element];
+            disabled = disabled || sampler->DisablesDegamma();
+            enabled = enabled || !sampler->DisablesDegamma();
+        }
+        if (!IsSrgbTextureFormat(guestFormat)) return false;
+        Require(!disabled || !enabled, "an sRGB texture is paired with both ordinary and SKIP_DEGAMMA samplers, which needs distinct sampled views and is not implemented");
+        return disabled;
     }
 
     void RequireBorderSwizzle(std::uint32_t bcSwizzle, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
