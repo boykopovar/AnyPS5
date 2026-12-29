@@ -3,6 +3,7 @@
 #include FT_FREETYPE_H
 #include <algorithm>
 #include <cmath>
+#include <array>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -18,30 +19,54 @@ bool TrophyText(OverlayLayout& layout, std::u32string_view points, int x, int y,
     std::array<char, MAX_PATH> root{};
     const auto length = GetSystemWindowsDirectoryA(root.data(), static_cast<UINT>(root.size()));
     if (!length || length >= root.size()) return false;
-    const auto path = std::string(root.data()) + (bold ? "/Fonts/segoeuib.ttf" : "/Fonts/segoeui.ttf");
+    const auto directory = std::string(root.data()) + "/Fonts/";
+    const std::array paths{bold ? "segoeuib.ttf" : "segoeui.ttf", "YuGothM.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf", "seguiemj.ttf"};
 #else
-    const std::string path = bold ? "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    const std::string directory = "/usr/share/fonts/";
+    const std::array paths{bold ? "truetype/dejavu/DejaVuSans-Bold.ttf" : "truetype/dejavu/DejaVuSans.ttf", "opentype/noto/NotoSansCJK-Regular.ttc", "truetype/noto/NotoSansSymbols2-Regular.ttf"};
 #endif
     FT_Library library = nullptr;
     if (FT_Init_FreeType(&library)) return false;
     std::unique_ptr<FT_LibraryRec_, decltype(&FT_Done_FreeType)> owner(library, FT_Done_FreeType);
-    FT_Face face = nullptr;
-    if (FT_New_Face(library, path.c_str(), 0, &face)) return false;
-    std::unique_ptr<FT_FaceRec_, decltype(&FT_Done_Face)> font(face, FT_Done_Face);
+    using Face = std::unique_ptr<FT_FaceRec_, decltype(&FT_Done_Face)>;
+    std::vector<Face> fonts;
+    fonts.reserve(paths.size());
+    for (const auto* path : paths) {
+        FT_Face face = nullptr;
+        if (FT_New_Face(library, (directory + path).c_str(), 0, &face)) continue;
+        fonts.emplace_back(face, FT_Done_Face);
+        if (std::all_of(points.begin(), points.end(), [&](char32_t point) {
+            return std::any_of(fonts.begin(), fonts.end(), [&](const auto& font) { return FT_Get_Char_Index(font.get(), point) != 0; });
+        })) break;
+    }
+    if (fonts.empty()) return false;
+    const auto select = [&](char32_t point) {
+        for (const auto& font : fonts) {
+            if (FT_Get_Char_Index(font.get(), point)) return font.get();
+        }
+        return fonts.front().get();
+    };
     const auto& box = layout.bounds;
     const auto px = [&](int n) { return static_cast<int>(std::lround(n * box.width / 500.0)); };
     const int right = box.x + px(480);
     int pen = box.x + px(x);
     const int baseline = box.y + px(y + (bold ? 24 : 16));
+    const auto resize = [&](int pixels) {
+        for (const auto& font : fonts) {
+            if (FT_Set_Pixel_Sizes(font.get(), 0, std::max(1, px(pixels)))) return false;
+        }
+        return true;
+    };
     const auto width = [&](std::u32string_view line) {
         int total = 0;
         for (auto c : line) {
+            const auto face = select(c);
             if (!FT_Load_Char(face, c, FT_LOAD_DEFAULT)) total += static_cast<int>(face->glyph->advance.x >> 6);
         }
         return total;
     };
-    if (FT_Set_Pixel_Sizes(face, 0, std::max(1, px(bold ? 30 : 21)))) return false;
-    if (bold && width(points) > right - pen && FT_Set_Pixel_Sizes(face, 0, std::max(1, px(23)))) return false;
+    if (!resize(bold ? 30 : 21)) return false;
+    if (bold && width(points) > right - pen && !resize(23)) return false;
     std::u32string line(points);
     if (width(line) > right - pen) {
         const int available = right - pen - width(U"\u2026");
@@ -56,6 +81,7 @@ bool TrophyText(OverlayLayout& layout, std::u32string_view points, int x, int y,
         line += U"\u2026";
     }
     for (auto c : line) {
+        const auto face = select(c);
         if (FT_Load_Char(face, c, FT_LOAD_RENDER)) continue;
         const auto& glyph = *face->glyph;
         const auto& bitmap = glyph.bitmap;

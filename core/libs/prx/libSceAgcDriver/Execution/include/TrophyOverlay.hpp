@@ -30,6 +30,8 @@ private:
     std::deque<Notice> pending;
     std::atomic<bool> waiting{false};
     std::future<OverlayLayout> preparing;
+    Notice active;
+    VkExtent2D preparedExtent{};
     OverlayLayout shown;
     std::chrono::steady_clock::time_point expires;
     std::uint64_t listener;

@@ -5,9 +5,9 @@
 #include "prx/libSceNpTrophy2/include/TrophyPackage.hpp"
 #include "prx/libSceNpTrophy/include/Api.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
-#include <fstream>
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 
 namespace AgcDriver {
 
@@ -37,24 +37,32 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
         rect(inset, y, 500 - 2 * inset, 1, 0xff0c0807);
     }
     const std::span png(reinterpret_cast<const std::uint8_t*>(unlock.icon.data()), unlock.icon.size());
-    const auto header = Decoder::Png::ParseHeader(png);
-    const auto icon = header && header->width && header->height && header->width <= 4096 && header->height <= 4096 && png.size() <= 16 * 1024 * 1024 ? Decoder::Png::Decode(png) : std::nullopt;
+    const auto header = png.size() <= 16 * 1024 * 1024 ? Decoder::Png::ParseHeader(png) : std::nullopt;
+    const auto icon = header && header->width && header->height && header->width <= 4096 && header->height <= 4096 ? Decoder::Png::Decode(png) : std::nullopt;
     const auto beforeIcon = layout.rects.size();
     if (icon && icon->width && icon->height) {
         const auto side = std::min(icon->width, icon->height);
-        for (int y = 0; y < 42; ++y) {
-            for (int x = 0; x < 42; ++x) {
-                const int dx = std::max({0, 5 - x, x - 36});
-                const int dy = std::max({0, 5 - y, y - 36});
-                if (dx * dx + dy * dy > 36) continue;
-                const auto* p = icon->pixels.data() + 4 * (((icon->height - side) / 2 + (2 * y + 1) * side / 84) * icon->width + (icon->width - side) / 2 + (2 * x + 1) * side / 84);
-                if (p[3]) rect(14 + x * 2, 14 + y * 2, 2, 2, p[0] | (p[1] << 8) | (p[2] << 16) | (std::uint32_t{p[3]} << 24));
+        constexpr int samples = 84;
+        for (int y = 0; y < samples; ++y) {
+            for (int x = 0; x < samples; ++x) {
+                const int dx = std::max(0, std::abs(2 * x + 1 - samples) - 60);
+                const int dy = std::max(0, std::abs(2 * y + 1 - samples) - 60);
+                if (dx * dx + dy * dy > 24 * 24) continue;
+                const auto sx = (icon->width - side) / 2 + (2 * x + 1) * side / (2 * samples);
+                const auto sy = (icon->height - side) / 2 + (2 * y + 1) * side / (2 * samples);
+                const auto* p = icon->pixels.data() + 4 * (sy * icon->width + sx);
+                if (!p[3]) continue;
+                rect(14 + x, 14 + y, 1, 1, p[0] | (p[1] << 8) | (p[2] << 16) | (std::uint32_t{p[3]} << 24));
             }
         }
     }
     const int start = layout.rects.size() != beforeIcon ? 120 : 28;
     const auto text = [&](std::string_view value, int x, int y, int size, std::uint32_t color) {
         auto points = ImeHostText::DecodeUtf8Lenient(value.data(), std::min<std::size_t>(value.size(), 256), false);
+        std::erase_if(points, [](char32_t c) { return c == 0xfe0f || c == 0xfe0e; });
+        for (auto& c : points) {
+            if (c < 32 || c == 127) c = U' ';
+        }
         if (TrophyText(layout, points, x, y, size, color)) return;
         const auto capacity = [&](int step) { return static_cast<std::size_t>((480 - x) / (KeyboardMetrics::Advance * step)); };
         if (size > 2 && points.size() > capacity(size)) size = 2;
@@ -116,9 +124,12 @@ TrophyOverlay::~TrophyOverlay() {
 
 const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent) {
     using namespace std::chrono_literals;
+    bool resized = false;
     if (!shown.rects.empty()) {
+        resized = preparedExtent.width != extent.width || preparedExtent.height != extent.height;
         const auto remaining = expires - std::chrono::steady_clock::now();
-        if (remaining > 0s) {
+        if (remaining <= 0s) resized = false;
+        if (!resized && remaining > 0s) {
             const auto elapsed = 4600ms - remaining;
             const float fade = std::min(1.0f, std::chrono::duration<float>(std::min(elapsed, remaining)).count() / 0.3f);
             shown.opacity = fade * fade * (3 - 2 * fade);
@@ -135,19 +146,20 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent) {
         } catch (const std::exception&) {
             return nullptr;
         }
-        expires = std::chrono::steady_clock::now() + 4600ms;
+        if (expires == std::chrono::steady_clock::time_point{}) expires = std::chrono::steady_clock::now() + 4600ms;
         return nullptr;
     }
-    if (waiting.load()) {
-        Notice notice;
-        {
+    if (resized || waiting.load()) {
+        if (!resized) {
+            expires = {};
             std::lock_guard lock(mutex);
-            notice = std::move(pending.front());
+            active = std::move(pending.front());
             pending.pop_front();
             waiting.store(!pending.empty());
         }
         try {
-            preparing = std::async(std::launch::async, [item = std::move(notice), extent]() mutable {
+            preparedExtent = extent;
+            preparing = std::async(std::launch::async, [item = active, extent]() mutable {
                 std::string icon;
                 if (!item.package.empty()) {
                     static const auto app = GetAppTitle_nid_postfix();
