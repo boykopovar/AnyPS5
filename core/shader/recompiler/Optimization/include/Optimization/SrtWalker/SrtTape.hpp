@@ -54,11 +54,12 @@ private:
     bool run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const;
     bool evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const;
     bool compute(Frame& frame, const Node& node, std::uint64_t& result) const;
+    static bool arithmetic(Op op, std::uint8_t component, const std::array<std::uint64_t, 6>& operand, std::uint64_t& result);
 
     struct FlatInst {
         Op op = Op::Fail;
         std::uint8_t component = 0;
-        std::array<std::uint32_t, 5> arguments{};
+        std::array<std::uint32_t, 6> arguments{};
         std::uint64_t immediate = 0;
         bool clean = false;
         bool loaded = false;

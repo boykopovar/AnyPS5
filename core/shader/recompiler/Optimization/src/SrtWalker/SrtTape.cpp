@@ -379,6 +379,109 @@ bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result)
     return true;
 }
 
+bool SrtTape::arithmetic(Op op, std::uint8_t component, const std::array<std::uint64_t, 6>& operand, std::uint64_t& result) {
+    const auto a = operand[0];
+    const auto b = operand[1];
+    const auto c = operand[2];
+    const auto d = operand[3];
+    switch (op) {
+        case Op::ExtractHalf: result = static_cast<std::uint32_t>(a >> (component * 32u)); return true;
+        case Op::AddCarry: {
+            const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + static_cast<std::uint32_t>(b);
+            result = component == 0u ? static_cast<std::uint32_t>(sum) : static_cast<std::uint32_t>(sum >> 32u);
+            return true;
+        }
+        case Op::ConstructU64: result = static_cast<std::uint32_t>(a) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) << 32u); return true;
+        case Op::ConvertF32U32: result = float32Bits(static_cast<float>(static_cast<std::uint32_t>(a))); return true;
+        case Op::ConvertU32F32: {
+            const auto value = float32(a);
+            if (!std::isfinite(value) || value < 0.0f || static_cast<double>(value) > 4294967295.0) return false;
+            result = static_cast<std::uint32_t>(value);
+            return true;
+        }
+        case Op::ConvertS32F32: {
+            const auto value = float32(a);
+            if (!std::isfinite(value) || value < -2147483648.0f || value > 2147483520.0f) return false;
+            result = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
+            return true;
+        }
+        case Op::FPMul32: result = float32Bits(float32(a) * float32(b)); return true;
+        case Op::FPTrunc32: result = float32Bits(std::trunc(float32(a))); return true;
+        case Op::FPIsNan32: result = std::isnan(float32(a)) ? 1u : 0u; return true;
+        case Op::FPOrdLessThanEqual32: result = float32(a) <= float32(b) ? 1u : 0u; return true;
+        case Op::FPOrdGreaterThanEqual32: result = float32(a) >= float32(b) ? 1u : 0u; return true;
+        case Op::FPUnordLessThanEqual32: result = !(float32(a) > float32(b)) ? 1u : 0u; return true;
+        case Op::FPUnordGreaterThanEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
+        case Op::NanPropagateF32: result = PropagateNanF32(operand); return true;
+        case Op::IAdd32: result = static_cast<std::uint32_t>(a + b); return true;
+        case Op::IAdd64: result = a + b; return true;
+        case Op::ISub32: result = static_cast<std::uint32_t>(a - b); return true;
+        case Op::ISub64: result = a - b; return true;
+        case Op::IMul32: result = static_cast<std::uint32_t>(a * b); return true;
+        case Op::IMul64: result = a * b; return true;
+        case Op::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
+        case Op::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
+        case Op::SMax32: result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
+        case Op::UMax32: result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
+        case Op::BitwiseAnd32: result = static_cast<std::uint32_t>(a & b); return true;
+        case Op::BitwiseAnd64: result = a & b; return true;
+        case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); return true;
+        case Op::BitwiseXor32: result = static_cast<std::uint32_t>(a ^ b); return true;
+        case Op::BitwiseNot32: result = ~static_cast<std::uint32_t>(a); return true;
+        case Op::BitCount32: result = static_cast<std::uint32_t>(std::popcount(static_cast<std::uint32_t>(a))); return true;
+        case Op::FindILsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(std::countr_zero(static_cast<std::uint32_t>(a))); return true;
+        case Op::FindUMsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(31 - std::countl_zero(static_cast<std::uint32_t>(a))); return true;
+        case Op::ShiftLeftLogical32: result = static_cast<std::uint32_t>(a) << (b & 31u); return true;
+        case Op::ShiftLeftLogical64: result = a << (b & 63u); return true;
+        case Op::ShiftRightLogical32: result = static_cast<std::uint32_t>(a) >> (b & 31u); return true;
+        case Op::ShiftRightLogical64: result = a >> (b & 63u); return true;
+        case Op::ShiftRightArithmetic32: result = static_cast<std::uint32_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) >> (b & 31u)); return true;
+        case Op::ShiftRightArithmetic64: result = static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(a) >> (b & 63u)); return true;
+        case Op::BitFieldUExtract: {
+            const auto offset = static_cast<std::uint32_t>(b);
+            const auto width = static_cast<std::uint32_t>(c);
+            if (offset > 32u || width > 32u - offset) return false;
+            const auto mask = width == 32u ? 0xffffffffu : width == 0u ? 0u : (std::uint32_t {1} << width) - 1u;
+            result = width == 0u ? 0u : (static_cast<std::uint32_t>(a) >> offset) & mask;
+            return true;
+        }
+        case Op::BitFieldSExtract: {
+            const auto offset = static_cast<std::uint32_t>(b);
+            const auto width = static_cast<std::uint32_t>(c);
+            if (offset > 32u || width > 32u - offset) return false;
+            if (width == 0u) {
+                result = 0;
+                return true;
+            }
+            const auto mask = width == 32u ? 0xffffffffu : (std::uint32_t {1} << width) - 1u;
+            auto bits = (static_cast<std::uint32_t>(a) >> offset) & mask;
+            if (width < 32u && (bits & (std::uint32_t {1} << (width - 1u))) != 0u) bits |= ~mask;
+            result = bits;
+            return true;
+        }
+        case Op::BitFieldInsert: {
+            const auto offset = static_cast<std::uint32_t>(c);
+            const auto width = static_cast<std::uint32_t>(d);
+            if (offset > 32u || width > 32u - offset) return false;
+            if (width == 0u) {
+                result = static_cast<std::uint32_t>(a);
+                return true;
+            }
+            const auto mask = width == 32u ? 0xffffffffu : ((std::uint32_t {1} << width) - 1u) << offset;
+            result = (static_cast<std::uint32_t>(a) & ~mask) | ((static_cast<std::uint32_t>(b) << offset) & mask);
+            return true;
+        }
+        case Op::Select: result = a != 0u ? b : c; return true;
+        case Op::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
+        case Op::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
+        case Op::SLessThan32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; return true;
+        case Op::UGreaterThanEqual32: result = static_cast<std::uint32_t>(a) >= static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
+        case Op::LogicalXor: result = (a != 0u) != (b != 0u) ? 1u : 0u; return true;
+        case Op::LogicalNot: result = a == 0u ? 1u : 0u; return true;
+        default: return false;
+    }
+}
+
 bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) const {
     if (node.op == Op::LogicalAnd || node.op == Op::LogicalOr) {
         const bool decisive = node.op == Op::LogicalOr;
@@ -491,103 +594,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             result = word;
             return true;
         }
-        case Op::ExtractHalf: result = static_cast<std::uint32_t>(a >> (node.component * 32u)); return true;
-        case Op::AddCarry: {
-            const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + static_cast<std::uint32_t>(b);
-            result = node.component == 0u ? static_cast<std::uint32_t>(sum) : static_cast<std::uint32_t>(sum >> 32u);
-            return true;
-        }
-        case Op::ConstructU64: result = static_cast<std::uint32_t>(a) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) << 32u); return true;
-        case Op::ConvertF32U32: result = float32Bits(static_cast<float>(static_cast<std::uint32_t>(a))); return true;
-        case Op::ConvertU32F32: {
-            const auto value = float32(a);
-            if (!std::isfinite(value) || value < 0.0f || static_cast<double>(value) > 4294967295.0) return false;
-            result = static_cast<std::uint32_t>(value);
-            return true;
-        }
-        case Op::ConvertS32F32: {
-            const auto value = float32(a);
-            if (!std::isfinite(value) || value < -2147483648.0f || value > 2147483520.0f) return false;
-            result = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
-            return true;
-        }
-        case Op::FPMul32: result = float32Bits(float32(a) * float32(b)); return true;
-        case Op::FPTrunc32: result = float32Bits(std::trunc(float32(a))); return true;
-        case Op::FPIsNan32: result = std::isnan(float32(a)) ? 1u : 0u; return true;
-        case Op::FPOrdLessThanEqual32: result = float32(a) <= float32(b) ? 1u : 0u; return true;
-        case Op::FPOrdGreaterThanEqual32: result = float32(a) >= float32(b) ? 1u : 0u; return true;
-        case Op::FPUnordLessThanEqual32: result = !(float32(a) > float32(b)) ? 1u : 0u; return true;
-        case Op::FPUnordGreaterThanEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
-        case Op::NanPropagateF32: result = PropagateNanF32(operand); return true;
-        case Op::IAdd32: result = static_cast<std::uint32_t>(a + b); return true;
-        case Op::IAdd64: result = a + b; return true;
-        case Op::ISub32: result = static_cast<std::uint32_t>(a - b); return true;
-        case Op::ISub64: result = a - b; return true;
-        case Op::IMul32: result = static_cast<std::uint32_t>(a * b); return true;
-        case Op::IMul64: result = a * b; return true;
-        case Op::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
-        case Op::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
-        case Op::SMax32: result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
-        case Op::UMax32: result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
-        case Op::BitwiseAnd32: result = static_cast<std::uint32_t>(a & b); return true;
-        case Op::BitwiseAnd64: result = a & b; return true;
-        case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); return true;
-        case Op::BitwiseXor32: result = static_cast<std::uint32_t>(a ^ b); return true;
-        case Op::BitwiseNot32: result = ~static_cast<std::uint32_t>(a); return true;
-        case Op::BitCount32: result = static_cast<std::uint32_t>(std::popcount(static_cast<std::uint32_t>(a))); return true;
-        case Op::FindILsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(std::countr_zero(static_cast<std::uint32_t>(a))); return true;
-        case Op::FindUMsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(31 - std::countl_zero(static_cast<std::uint32_t>(a))); return true;
-        case Op::ShiftLeftLogical32: result = static_cast<std::uint32_t>(a) << (b & 31u); return true;
-        case Op::ShiftLeftLogical64: result = a << (b & 63u); return true;
-        case Op::ShiftRightLogical32: result = static_cast<std::uint32_t>(a) >> (b & 31u); return true;
-        case Op::ShiftRightLogical64: result = a >> (b & 63u); return true;
-        case Op::ShiftRightArithmetic32: result = static_cast<std::uint32_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) >> (b & 31u)); return true;
-        case Op::ShiftRightArithmetic64: result = static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(a) >> (b & 63u)); return true;
-        case Op::BitFieldUExtract: {
-            const auto offset = static_cast<std::uint32_t>(b);
-            const auto width = static_cast<std::uint32_t>(c);
-            if (offset > 32u || width > 32u - offset) return false;
-            const auto mask = width == 32u ? 0xffffffffu : width == 0u ? 0u : (std::uint32_t {1} << width) - 1u;
-            result = width == 0u ? 0u : (static_cast<std::uint32_t>(a) >> offset) & mask;
-            return true;
-        }
-        case Op::BitFieldSExtract: {
-            const auto offset = static_cast<std::uint32_t>(b);
-            const auto width = static_cast<std::uint32_t>(c);
-            if (offset > 32u || width > 32u - offset) return false;
-            if (width == 0u) {
-                result = 0;
-                return true;
-            }
-            const auto mask = width == 32u ? 0xffffffffu : (std::uint32_t {1} << width) - 1u;
-            auto bits = (static_cast<std::uint32_t>(a) >> offset) & mask;
-            if (width < 32u && (bits & (std::uint32_t {1} << (width - 1u))) != 0u) bits |= ~mask;
-            result = bits;
-            return true;
-        }
-        case Op::BitFieldInsert: {
-            const auto offset = static_cast<std::uint32_t>(c);
-            const auto width = static_cast<std::uint32_t>(d);
-            if (offset > 32u || width > 32u - offset) return false;
-            if (width == 0u) {
-                result = static_cast<std::uint32_t>(a);
-                return true;
-            }
-            const auto mask = width == 32u ? 0xffffffffu : ((std::uint32_t {1} << width) - 1u) << offset;
-            result = (static_cast<std::uint32_t>(a) & ~mask) | ((static_cast<std::uint32_t>(b) << offset) & mask);
-            return true;
-        }
-        case Op::Select: result = a != 0u ? b : c; return true;
-        case Op::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
-        case Op::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
-        case Op::SLessThan32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; return true;
-        case Op::UGreaterThanEqual32: result = static_cast<std::uint32_t>(a) >= static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
-        case Op::ULessThan32:
-        case Op::UGreaterThan32: return false;
-        case Op::LogicalAnd:
-        case Op::LogicalOr: return false;
-        case Op::LogicalXor: result = (a != 0u) != (b != 0u) ? 1u : 0u; return true;
-        case Op::LogicalNot: result = a == 0u ? 1u : 0u; return true;
+        default: return arithmetic(node.op, node.component, operand, result);
     }
     return false;
 }
@@ -605,15 +612,6 @@ void SrtTape::compileFlat(const IrResourcePlan& plan) const {
     }
     std::vector<FlatInst> code;
     bool ok = true;
-    const auto supported = [](Op op) {
-        switch (op) {
-            case Op::Fail: case Op::Const: case Op::UserData: case Op::ShaderBase: case Op::Read: case Op::ReadConstBuffer: case Op::ExtractHalf: case Op::AddCarry: case Op::ConstructU64:
-            case Op::IAdd32: case Op::IAdd64: case Op::ISub32: case Op::ISub64: case Op::IMul32: case Op::BitwiseAnd32: case Op::BitwiseAnd64: case Op::BitwiseOr32:
-            case Op::ShiftLeftLogical32: case Op::ShiftLeftLogical64: case Op::ShiftRightLogical32: case Op::ShiftRightLogical64: case Op::Select: case Op::IEqual32: case Op::INotEqual32: case Op::LogicalNot: case Op::LogicalAnd: case Op::LogicalOr: case Op::LogicalXor: case Op::ULessThan32: case Op::UGreaterThan32: case Op::SLessThan32:
-                return true;
-            default: return false;
-        }
-    };
     std::function<std::uint32_t(std::uint32_t)> emit = [&](std::uint32_t index) -> std::uint32_t {
         if (!ok || index >= nodes.size()) {
             ok = false;
@@ -621,10 +619,6 @@ void SrtTape::compileFlat(const IrResourcePlan& plan) const {
         }
         if (registerOf[index] != NoNode) return registerOf[index];
         const auto& node = nodes[index];
-        if (!supported(node.op) || node.argumentCount > 5u) {
-            ok = false;
-            return 0u;
-        }
         FlatInst inst;
         inst.op = node.op;
         inst.component = node.component;
@@ -688,6 +682,8 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
     if (!HasFlat(plan)) {
         return false;
     }
+    constexpr std::uint8_t Unevaluable = 1u;
+    constexpr std::uint8_t LowAddress = 2u;
     constexpr std::size_t Inline = 1024;
     std::array<std::uint64_t, Inline> inlineRegisters;
     std::array<std::uint8_t, Inline> inlinePoison;
@@ -704,12 +700,12 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
     for (std::size_t index = 0; index < flatCode.size(); ++index) {
         const auto& inst = flatCode[index];
         std::uint8_t bad = 0;
-        std::array<std::uint64_t, 4> operand{};
-        for (std::size_t argument = 0; argument < 4; ++argument) {
+        std::array<std::uint64_t, 6> operand{};
+        for (std::size_t argument = 0; argument < operand.size(); ++argument) {
             const auto from = inst.arguments[argument];
             if (from < index) {
                 operand[argument] = r[from];
-                bad |= poison[from];
+                if (!bad) bad = poison[from];
             }
         }
         const auto a = operand[0];
@@ -717,11 +713,20 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
         const auto c = operand[2];
         const auto d = operand[3];
         std::uint64_t result = 0;
+        const auto shortCircuit = [&](bool firstDecides, bool secondDecides, std::uint64_t decided, std::uint64_t otherwise) {
+            const auto first = inst.arguments[0] < index ? poison[inst.arguments[0]] : std::uint8_t {0};
+            const auto second = inst.arguments[1] < index ? poison[inst.arguments[1]] : std::uint8_t {0};
+            const bool settled = (!first && firstDecides) || (!second && secondDecides);
+            if (!first && firstDecides) bad = 0;
+            else if (!second && secondDecides) bad = first & LowAddress;
+            else bad = first | second;
+            result = settled ? decided : otherwise;
+        };
         switch (inst.op) {
-            case Op::Fail: bad = 1; break;
+            case Op::Fail: bad = Unevaluable; break;
             case Op::Const: result = inst.immediate; break;
             case Op::UserData:
-                if (inst.immediate >= userData.size()) bad = 1;
+                if (inst.immediate >= userData.size()) bad = Unevaluable;
                 else result = userData[static_cast<std::size_t>(inst.immediate)];
                 if (use != nullptr && !inst.baseOnly && !bad) use->asValue |= inst.immediate < SrtUserDataUse::TrackedWords ? std::uint64_t {1} << inst.immediate : ~std::uint64_t {0};
                 if (use != nullptr && inst.baseOnly && !bad && inst.immediate < SrtUserDataUse::TrackedWords) use->asBase |= std::uint64_t {1} << inst.immediate;
@@ -743,16 +748,16 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
                 } else {
                     const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(c) & ~3u);
                     if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) {
-                        bad = 1;
+                        bad = Unevaluable;
                         break;
                     }
                 }
                 if (base == 0u || address < 0x10000u) {
-                    bad = 1;
+                    bad = LowAddress;
                     break;
                 }
                 if (sides == nullptr || sides->accessible == nullptr || !sides->accessible(sides->userContext, address, sizeof(std::uint32_t))) {
-                    bad = 1;
+                    bad = Unevaluable;
                     break;
                 }
                 if (use != nullptr) use->reads.emplace_back(address, inst.origin);
@@ -763,7 +768,7 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
                 std::uint32_t word = 0;
                 if (inst.clean && sides != nullptr && sides->readSpecializationMemory != nullptr) {
                     if (!sides->readSpecializationMemory(sides->userContext, address, &word)) {
-                        bad = 1;
+                        bad = Unevaluable;
                         break;
                     }
                 } else {
@@ -772,25 +777,6 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
                 result = word;
                 break;
             }
-            case Op::ExtractHalf: result = static_cast<std::uint32_t>(a >> (inst.component * 32u)); break;
-            case Op::AddCarry: {
-                const auto sum = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + static_cast<std::uint32_t>(b);
-                result = inst.component == 0u ? static_cast<std::uint32_t>(sum) : static_cast<std::uint32_t>(sum >> 32u);
-                break;
-            }
-            case Op::ConstructU64: result = static_cast<std::uint32_t>(a) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) << 32u); break;
-            case Op::IAdd32: result = static_cast<std::uint32_t>(a + b); break;
-            case Op::IAdd64: result = a + b; break;
-            case Op::ISub32: result = static_cast<std::uint32_t>(a - b); break;
-            case Op::ISub64: result = a - b; break;
-            case Op::IMul32: result = static_cast<std::uint32_t>(a * b); break;
-            case Op::BitwiseAnd32: result = static_cast<std::uint32_t>(a & b); break;
-            case Op::BitwiseAnd64: result = a & b; break;
-            case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); break;
-            case Op::ShiftLeftLogical32: result = static_cast<std::uint32_t>(a) << (b & 31u); break;
-            case Op::ShiftLeftLogical64: result = a << (b & 63u); break;
-            case Op::ShiftRightLogical32: result = static_cast<std::uint32_t>(a) >> (b & 31u); break;
-            case Op::ShiftRightLogical64: result = a >> (b & 63u); break;
             case Op::Select: {
                 const auto chosen = a != 0u ? 1u : 2u;
                 result = a != 0u ? b : c;
@@ -798,24 +784,13 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
                 if (!bad && inst.arguments[chosen] < index) bad = poison[inst.arguments[chosen]];
                 break;
             }
-            case Op::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; break;
-            case Op::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; break;
-            case Op::LogicalNot: result = a == 0u ? 1u : 0u; break;
-            case Op::LogicalXor: result = (a != 0u) != (b != 0u) ? 1u : 0u; break;
-            case Op::LogicalAnd:
-            case Op::LogicalOr: {
-                const bool decisive = inst.op == Op::LogicalOr;
-                const bool firstBad = inst.arguments[0] < index && poison[inst.arguments[0]];
-                const bool secondBad = inst.arguments[1] < index && poison[inst.arguments[1]];
-                if (!firstBad && (a != 0u) == decisive) bad = 0, result = decisive ? 1u : 0u;
-                else if (!secondBad && (b != 0u) == decisive) bad = 0, result = decisive ? 1u : 0u;
-                else result = decisive ? 0u : 1u;
+            case Op::LogicalAnd: shortCircuit(a == 0u, b == 0u, 0u, 1u); break;
+            case Op::LogicalOr: shortCircuit(a != 0u, b != 0u, 1u, 0u); break;
+            case Op::ULessThan32: shortCircuit(static_cast<std::uint32_t>(a) == 0xffffffffu, static_cast<std::uint32_t>(b) == 0u, 0u, static_cast<std::uint32_t>(a) < static_cast<std::uint32_t>(b) ? 1u : 0u); break;
+            case Op::UGreaterThan32: shortCircuit(static_cast<std::uint32_t>(a) == 0u, static_cast<std::uint32_t>(b) == 0xffffffffu, 0u, static_cast<std::uint32_t>(a) > static_cast<std::uint32_t>(b) ? 1u : 0u); break;
+            default:
+                if (!bad && !arithmetic(inst.op, inst.component, operand, result)) bad = Unevaluable;
                 break;
-            }
-            case Op::ULessThan32: result = static_cast<std::uint32_t>(a) < static_cast<std::uint32_t>(b) ? 1u : 0u; break;
-            case Op::UGreaterThan32: result = static_cast<std::uint32_t>(a) > static_cast<std::uint32_t>(b) ? 1u : 0u; break;
-            case Op::SLessThan32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; break;
-            default: return false;
         }
         r[index] = result;
         poison[index] = bad;
@@ -859,8 +834,10 @@ bool SrtTape::RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t>
             for (const auto slot : block.flatSlots) activeFlat[slot] = 1u;
             const auto condition = flatConditionRegisters[index];
             if (conditionsEvaluable && condition != NoNode) {
+                if ((poison[condition] & LowAddress) != 0u) return false;
                 if (poison[condition]) {
-                    return false;
+                    pending.insert(pending.end(), block.successors.begin(), block.successors.end());
+                    continue;
                 }
                 if (block.successors.size() < 2) return false;
                 pending.push_back(block.successors[static_cast<std::uint32_t>(r[condition]) != 0u ? 0u : 1u]);
