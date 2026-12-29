@@ -230,6 +230,43 @@ void TestMomentOfAChange() {
     Require(seen == "on on off on ");
 }
 
+void TestChangeBehindAMoveInTheList() {
+    struct Watched {
+        const Settings* settings;
+        std::string seen;
+        void Look() { seen += _ZNK7WebCore8Settings15isScriptEnabledEv(settings) ? "on " : "off "; }
+    } watched{};
+    Scene scene;
+    for (const auto* item : {"https://example.test/x", "https://example.test/y"}) {
+        const Owned text(WKStringCreateWithUTF8CString(kHtml));
+        const Owned base(WKURLCreateWithUTF8CString("https://example.test/"));
+        const Owned address(WKURLCreateWithUTF8CString(item));
+        WKPageLoadAlternateHTMLString(scene.page, text.Get(), base.Get(), address.Get());
+        RunUntilIdle();
+    }
+    watched.settings = &scene.ShownSettings();
+    WKPageNavigationClientV3 decisions{};
+    decisions.base.version = 3;
+    decisions.decidePolicyForNavigationAction = [](const void*, const void*, const void* listener, const void*, const void*) APS5_VABI { WKFramePolicyListenerIgnore(listener); };
+    WKPageSetPageNavigationClient(scene.page, &decisions.base);
+    WKPageLoaderClientV6 client{};
+    client.base = {6, &watched};
+    client.didChangeBackForwardList = [](const void* page, const void*, const void*, const void* clientInfo) APS5_VABI {
+        WKPageSetPageLoaderClient(page, nullptr);
+        for (int turn = 0; turn < 10; ++turn) {
+            WKRunLoopCallOnMainThread([](void*) APS5_VABI { WKRunLoopStopMain(); }, nullptr);
+            WKRunLoopRunMain();
+        }
+        const_cast<Watched*>(static_cast<const Watched*>(clientInfo))->Look();
+    };
+    WKPageSetPageLoaderClient(scene.page, &client.base);
+    WKPageGoBack(scene.page);
+    WKPreferencesSetJavaScriptEnabled(scene.preferences.Get(), false);
+    RunUntilIdle();
+    watched.Look();
+    Require(watched.seen == "on off ");
+}
+
 void TestOnlyChangesAreSent() {
     Scene scene;
     scene.Load();
@@ -896,6 +933,7 @@ int main() {
         TestPagesDoNotShareSettings();
         TestPreferencesBeforeTheFirstLoad();
         TestMomentOfAChange();
+        TestChangeBehindAMoveInTheList();
         TestOnlyChangesAreSent();
         TestWhatSendsAnUpdate();
         TestReplacedPreferences();

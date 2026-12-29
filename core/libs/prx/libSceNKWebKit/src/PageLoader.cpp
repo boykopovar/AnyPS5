@@ -919,7 +919,7 @@ void PageLoader::startSettings() {
 
 void PageLoader::changeSettings(LaunchSettings::Change change) {
     if (!hasRunningProcess() || !settings) return;
-    dispatchInOrder([settings = settings, sender = std::weak_ptr(process), change = std::move(change)] {
+    dispatchToWebPage([settings = settings, sender = std::weak_ptr(process), change = std::move(change)] {
         const auto sending = sender.lock();
         if (sending && sending->running) change(settings->Started());
     });
