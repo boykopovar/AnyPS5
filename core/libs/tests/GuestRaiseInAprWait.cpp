@@ -27,6 +27,7 @@ static constexpr auto LifetimeLimit = std::chrono::seconds(20);
 static constexpr auto RepeatLimit = std::chrono::seconds(3);
 static constexpr auto Settle = std::chrono::milliseconds(100);
 static constexpr std::uint8_t CompareEqual = 0;
+static constexpr std::uint8_t CompareNotEqual = 3;
 static constexpr std::uint64_t Written = 7;
 
 static std::uint64_t label = 0;
@@ -35,7 +36,8 @@ static std::uint32_t submission = 0;
 static std::uint32_t finishedSubmission = 0;
 static std::uint32_t inlineSubmission = 0;
 static std::uint64_t inlineLabel = 0;
-static std::uint32_t mapperSubmission = 0;
+static std::uint64_t mapperSubmission = 0;
+static std::uint64_t mapperLabel = 0;
 static std::uint64_t flippedLabel = 0;
 static std::uint64_t reachedFlip = 0;
 static std::uint32_t flippedSubmission = 0;
@@ -210,62 +212,54 @@ static void* APS5_VABI FlippedSubmitter(void*) {
     return nullptr;
 }
 
+static std::uint32_t* MapperId() {
+    return reinterpret_cast<std::uint32_t*>(&mapperSubmission);
+}
+
 static int SubmitToTheMapper(void* commands, std::uint32_t bytes) {
-    return sceKernelCallIndirectBuffer3(0, commands, bytes, &mapperSubmission);
+    return sceKernelCallIndirectBuffer3(0, commands, bytes, MapperId());
 }
 
 static int SubmitToTheMapperWithResult(void* commands, std::uint32_t bytes) {
     KernelMapperSubmitResult result{};
-    return sceKernelCallIndirectBuffer2(0, commands, bytes, &result, &mapperSubmission);
+    return sceKernelCallIndirectBuffer2(0, commands, bytes, &result, MapperId());
 }
 
 static int SubmitToAmm(void* commands, std::uint32_t bytes) {
-    return sceAmprAmmSubmitCommandBuffer3(commands, bytes, 0, &mapperSubmission);
+    return sceAmprAmmSubmitCommandBuffer3(commands, bytes, 0, MapperId());
 }
 
 static int SubmitToAmmWithResult(void* commands, std::uint32_t bytes) {
     AmmSubmitResult result{};
-    return sceAmprAmmSubmitCommandBuffer2(commands, bytes, 0, &result, &mapperSubmission);
+    return sceAmprAmmSubmitCommandBuffer2(commands, bytes, 0, &result, MapperId());
 }
 
 struct MapperSubmit {
     int (*submit)(void*, std::uint32_t);
-    const char* missing;
+    const char* late;
 };
 
 static constexpr std::array<MapperSubmit, 4> MapperSubmits{{
-    {&SubmitToTheMapper, "a handler found no id of a submission through sceKernelCallIndirectBuffer3"},
-    {&SubmitToTheMapperWithResult, "a handler found no id of a submission through sceKernelCallIndirectBuffer2"},
-    {&SubmitToAmm, "a handler found no id of a submission through sceAmprAmmSubmitCommandBuffer3"},
-    {&SubmitToAmmWithResult, "a handler found no id of a submission through sceAmprAmmSubmitCommandBuffer2"},
+    {&SubmitToTheMapper, "sceKernelCallIndirectBuffer3 ran its commands before it wrote the id"},
+    {&SubmitToTheMapperWithResult, "sceKernelCallIndirectBuffer2 ran its commands before it wrote the id"},
+    {&SubmitToAmm, "sceAmprAmmSubmitCommandBuffer3 ran its commands before it wrote the id"},
+    {&SubmitToAmmWithResult, "sceAmprAmmSubmitCommandBuffer2 ran its commands before it wrote the id"},
 }};
-static constexpr int MapperRounds = InlineSubmissions / static_cast<int>(MapperSubmits.size());
-static std::atomic<const MapperSubmit*> submitted{&MapperSubmits.front()};
 
-static void* APS5_VABI MapperSubmitter(void*) {
-    auto commands = LongCommands();
-    Check(submitted.load()->submit(commands.data(), static_cast<std::uint32_t>(commands.size() * sizeof(commands.front()))) == 0, "submit a long command buffer to the mapper");
-    Await([] { return deliveries.load() == 1; }, "the thread that submitted to the mapper did not run the handler");
-    return nullptr;
-}
-
-static void FindTheMapperSubmission() {
-    Check(std::atomic_ref<std::uint32_t>(mapperSubmission).load() != 0, submitted.load()->missing);
-}
-
-static void RaiseWhileTheMapperSubmits(const MapperSubmit& submit) {
-    submitted.store(&submit);
-    handled.store(&FindTheMapperSubmission);
-    for (int round = 0; round < MapperRounds; ++round) {
-        std::atomic_ref<std::uint64_t>(inlineLabel).store(0);
-        std::atomic_ref<std::uint32_t>(mapperSubmission).store(0);
-        deliveries.store(0);
-        Pthread submitter = nullptr;
-        Check(scePthreadCreate(&submitter, nullptr, MapperSubmitter, nullptr, "mapper-submitter") == 0, "create the submitter to the mapper");
-        Await(InlineCommandsRun, "the long command buffer of the mapper did not run");
-        Check(sceKernelRaiseException(submitter, SigUsr1) == 0, "raise into the thread that submits to the mapper");
-        Check(scePthreadJoin(submitter, nullptr) == 0, "join the submitter to the mapper");
-    }
+static void SubmitAWaitForItsOwnId(const MapperSubmit& mapper) {
+    struct {
+        Apr::WaitCommand wait = WaitOn(mapperSubmission);
+        Apr::WriteAddressCommand write{};
+    } commands;
+    commands.wait.reference = 0;
+    commands.wait.compare = CompareNotEqual;
+    commands.write.header = {Apr::Opcode::WriteAddress, sizeof(commands.write)};
+    commands.write.address = reinterpret_cast<std::uint64_t>(&mapperLabel);
+    commands.write.value = Written;
+    std::atomic_ref<std::uint64_t>(mapperSubmission).store(0);
+    std::atomic_ref<std::uint64_t>(mapperLabel).store(0);
+    Check(mapper.submit(&commands, sizeof(commands)) == 0, "submit a command buffer to the mapper");
+    Check(std::atomic_ref<std::uint64_t>(mapperLabel).load() == Written, mapper.late);
 }
 
 static void ChangeTheLabelBackDuringASubmission() {
@@ -311,6 +305,6 @@ int main() {
     RaiseBeside(Repeater, WaitForTheFinished, "a handler that waits for a command buffer did not return");
     RaiseBeside(RepeatedSubmitter, SubmitSatisfied, "a handler that submits a command buffer did not return");
     RaiseWhileASubmissionCompletes();
-    for (const auto& submit : MapperSubmits) RaiseWhileTheMapperSubmits(submit);
+    for (const auto& submit : MapperSubmits) SubmitAWaitForItsOwnId(submit);
     return 0;
 }
