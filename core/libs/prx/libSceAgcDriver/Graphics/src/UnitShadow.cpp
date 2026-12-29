@@ -439,8 +439,10 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
             for (std::uint64_t at = piece.address; at < piece.address + piece.size;) {
                 const auto next = std::min(piece.address + piece.size, (at & ~(UnitBytes - 1)) + UnitBytes);
                 const auto bytes = static_cast<std::size_t>(next - at);
-                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
-                else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
+                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) {
+                    const GuestMemory::ImageSaveScope saving;
+                    GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
+                } else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
                 at = next;
             }
         }
