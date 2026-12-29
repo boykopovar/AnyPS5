@@ -16,8 +16,10 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <source_location>
 #include <string>
 #include <string_view>
@@ -591,6 +593,7 @@ void TestReloadBeforeTheEndOfTheOldProcess() {
             if (changesBefore) WKPreferencesSetJavaScriptEnabled(scene.preferences.Get(), false);
             WKPageTerminate(scene.page);
         });
+        Require(!old->settings || old->settings->refCount == 3);
         scene.Load(kLaterHtml);
         WKPageSetUseFixedLayout(scene.page, true);
         RunUntilIdle();
@@ -689,6 +692,31 @@ void TestChangeInsideALaunch() {
     RequireLiveSettings(scene);
 }
 
+std::size_t BlocksOfTheSizeOfSettings() {
+#ifdef _WIN32
+    void* const settings = _ZN3WTF10fastMallocEm(sizeof(Settings));
+    std::size_t count;
+    {
+        const std::lock_guard lock(InspectorTest::libraryHeapMutex);
+        const auto size = std::prev(InspectorTest::libraryAllocations.upper_bound(settings))->second;
+        count = static_cast<std::size_t>(std::ranges::count(InspectorTest::libraryAllocations, size, [](const auto& allocation) { return allocation.second; }));
+    }
+    _ZN3WTF8fastFreeEPv(settings);
+    return count;
+#else
+    return 0;
+#endif
+}
+
+void TestMainRunLoopMakesTheSettings() {
+    const Scene scene;
+    const std::size_t count = BlocksOfTheSizeOfSettings();
+    OnAnotherThread([&] { scene.Load(); });
+    Require(BlocksOfTheSizeOfSettings() == count);
+    RunUntilIdle();
+    Require(BlocksOfTheSizeOfSettings() > count);
+}
+
 void TestLaunchesOfTwoThreads() {
     TestLoadsOfTwoThreads();
     TestReloadBeforeTheEndOfTheOldProcess();
@@ -742,7 +770,7 @@ void TestScrollingAndCompositing() {
         scene.Load();
         RunUntilIdle();
         const SettingsValues& values = scene.ShownSettings().values;
-        const auto isAsync = [&] { return values.asyncFrameScrollingEnabled && values.asyncOverflowScrollingEnabled; };
+        const auto isAsync = [&] { return scene.ShownSettings().values.asyncFrameScrollingEnabled && scene.ShownSettings().values.asyncOverflowScrollingEnabled; };
         Require(isAsync() == startsThreaded);
         Require(values.forceCompositingMode != startsThreaded && values.acceleratedCompositingForFixedPositionEnabled == startsThreaded);
         preferences.Set(u"ThreadedScrollingEnabled", !startsThreaded);
@@ -751,6 +779,14 @@ void TestScrollingAndCompositing() {
         RunUntilIdle();
         Require(isAsync() == startsThreaded);
         Require(values.forceCompositingMode == startsThreaded && values.acceleratedCompositingForFixedPositionEnabled != startsThreaded);
+
+        WKPageTerminate(scene.page);
+        scene.Load();
+        RunUntilIdle();
+        Require(isAsync() != startsThreaded);
+        WKPreferencesSetJavaScriptEnabled(scene.preferences.Get(), false);
+        RunUntilIdle();
+        Require(!scene.ShownSettings().values.scriptEnabled && isAsync() != startsThreaded);
     }
 }
 
@@ -846,7 +882,10 @@ int main() {
         TestLoadAfterARefusedOne();
         TestHeldDocumentOutlivesItsPage();
         TestLastReference();
-        if (countsLibraryHeap) TestPagesFreeTheirSettings();
+        if (countsLibraryHeap) {
+            TestPagesFreeTheirSettings();
+            TestMainRunLoopMakesTheSettings();
+        }
         TestTerminatedProcess();
         TestCallsFromAnotherThread();
         TestLaunchesOfTwoThreads();
