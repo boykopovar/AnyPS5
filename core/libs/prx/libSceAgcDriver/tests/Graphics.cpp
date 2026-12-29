@@ -8881,6 +8881,84 @@ void descriptorPoolTests() {
     Require(mock.live == 0 && mock.descriptorPools.empty(), "descriptor pool cache leaked Vulkan objects");
 }
 
+void releasedDescriptorSetTests() {
+    using namespace AgcDriver::Graphics;
+    struct Restore {
+        bool before = RuntimeSwitches::Set(RuntimeSwitch::NoReleasedSets);
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::NoReleasedSets, before); }
+    } restore;
+    for (const bool released : {true, false}) {
+        RuntimeSwitches::Assign(RuntimeSwitch::NoReleasedSets, !released);
+        mock = MockVulkan{};
+        mock.descriptorPoolLimit = 4;
+        auto context = mockContext();
+        context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 16;
+        context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 128;
+        context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 16;
+        {
+            DescriptorCache cache(context);
+            const auto layoutOf = [&](std::uint32_t count, bool updateAfterBind) {
+                const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                const std::array<std::uint32_t, 5> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count, VK_SHADER_STAGE_COMPUTE_BIT, updateAfterBind ? 1u : 0u};
+                return cache.Layout(key, std::span(&binding, 1), updateAfterBind);
+            };
+            const auto layout = layoutOf(1, false);
+            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+            const auto allocate = [&](VkDescriptorSetLayout from) { return cache.Allocate(from, std::span(&size, 1)); };
+            std::vector<DescriptorCache::SetAllocation> sets;
+            for (unsigned index = 0; index < 8; ++index) sets.push_back(allocate(layout));
+            Require(cache.Counters().pools == 2 && sets[3].pool == sets[0].pool && sets[7].pool == sets[4].pool, "eight sets did not fill two pools of four");
+            std::set<VkDescriptorSet> freed;
+            for (unsigned round = 0; round < 50; ++round) {
+                for (const unsigned index : {1u, 2u, 3u, 5u, 6u, 7u}) {
+                    freed.insert(sets[index].set);
+                    cache.Free(sets[index]);
+                }
+                std::set<VkDescriptorSet> handed;
+                for (const unsigned index : {1u, 2u, 3u, 5u, 6u, 7u}) {
+                    sets[index] = allocate(layout);
+                    handed.insert(sets[index].set);
+                }
+                Require(handed.size() == 6 && !handed.contains(sets[0].set) && !handed.contains(sets[4].set), "a set was handed out while something held it");
+                if (released) Require(handed == freed, "a released set was left unused while a new one was made");
+            }
+            Require(cache.Counters().sets == 308, "sets handed out again were not counted");
+            if (!released) {
+                Require(cache.Counters().pools > 2 && cache.Counters().releasedHits == 0, "the switch did not turn off the released sets");
+                for (const auto& set : sets) cache.Free(set);
+                continue;
+            }
+            Require(cache.Counters().pools == 2 && cache.Counters().releasedHits == 300, "two held sets made the pools grow while released sets were there");
+            Require(sets[1].layout == VK_NULL_HANDLE && sets[1].table == nullptr && sets[1].sizes.empty() && !sets[1].variableCount.has_value(), "a released set carried what its last user wrote");
+            const auto kept = sets[1].set;
+            cache.Free(sets[1]);
+            const auto other = allocate(layoutOf(2, false));
+            Require(other.set != kept && cache.Counters().pools == 3, "a released set served another layout");
+            const auto unknown = allocate(reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{0x7777}));
+            const auto unknownHeld = allocate(reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{0x7777}));
+            cache.Free(unknown);
+            const auto unknownAgain = allocate(reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{0x7777}));
+            Require(unknownAgain.set != unknown.set && cache.Counters().releasedHits == 300, "a set of a layout the cache does not own was handed out again");
+            const auto resets = mock.descriptorPools.at(sets[0].pool).resets;
+            for (const unsigned index : {0u, 2u, 3u}) cache.Free(sets[index]);
+            Require(mock.descriptorPools.at(sets[0].pool).resets == resets + 1, "a pool was not reset after its last set although released sets of it were kept");
+            const auto fresh = allocate(layout);
+            Require(!freed.contains(fresh.set) && fresh.set != sets[0].set && cache.Counters().releasedHits == 300, "a set from before its pool's reset was handed out");
+            for (const auto& set : {other, unknownHeld, unknownAgain, fresh, sets[4], sets[5], sets[6], sets[7]}) cache.Free(set);
+            const auto boundLayout = layoutOf(1, true);
+            const auto bound = [&] { return cache.Allocate(boundLayout, std::span(&size, 1), true); };
+            const auto boundHeld = bound();
+            const auto boundFreed = bound();
+            cache.Free(boundFreed);
+            const auto boundAgain = bound();
+            Require(boundAgain.set == boundFreed.set && boundAgain.pool == boundHeld.pool && boundAgain.updateAfterBind && mock.descriptorPools.at(boundAgain.pool).flags == VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, "a released update-after-bind set was not handed out again from its pool");
+            cache.Free(boundAgain);
+            cache.Free(boundHeld);
+        }
+        Require(mock.live == 0 && mock.descriptorPools.empty(), "released descriptor sets leaked Vulkan objects");
+    }
+}
+
 void descriptorPoolResetFailureTest() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -10089,6 +10167,14 @@ void descriptorCacheTests() {
         cache.Free(chained);
         const auto reused = cache.Allocate(fittingLayout, fitting, true, 0u);
         Require(reused.pool == chained.pool && mock.variableDescriptorCount == 0u, "reusing an update-after-bind pool lost an empty variable image table");
+        const auto counted = cache.Allocate(fittingLayout, fitting, true, 3u);
+        cache.Free(counted);
+        const auto recounted = cache.Allocate(fittingLayout, fitting, true, 2u);
+        Require(recounted.set != counted.set && mock.variableDescriptorCount == 2u, "a released set served another variable image count");
+        const auto counts = cache.Allocate(fittingLayout, fitting, true, 3u);
+        Require(counts.set == counted.set && counts.variableCount == std::optional<std::uint32_t>(3u), "a released set was not handed out again for its variable image count");
+        cache.Free(counts);
+        cache.Free(recounted);
         cache.Free(reused);
         auto rewritten = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
         cache.Recycle(fittingLayout, std::move(rewritten));
@@ -10132,10 +10218,13 @@ void descriptorCacheTests() {
         Require(first.pool == second.pool && mock.poolFlags == VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, "lavapipe chain pools do not enable individual descriptor-set frees");
         cache.Free(first);
         Require(mock.freedDescriptorSets == 1 && mock.descriptorPools.at(first.pool).resets == 0, "freeing one of two live sets reset its chain pool");
+        const auto third = cache.Allocate(layout, sizes);
+        Require(third.set != first.set && cache.Counters().releasedHits == 0, "a set that the device freed was handed out again");
+        cache.Free(third);
         cache.Free(second);
-        Require(mock.freedDescriptorSets == 2 && mock.descriptorPools.at(second.pool).resets == 1, "freeing the last live set did not free it and reset its chain pool");
+        Require(mock.freedDescriptorSets == 3 && mock.descriptorPools.at(second.pool).resets == 1, "freeing the last live set did not free it and reset its chain pool");
         const auto reused = cache.Allocate(layout, sizes);
-        Require(reused.pool == first.pool && mock.descriptorPools.at(reused.pool).attempts == 3, "an emptied lavapipe chain pool was not reused");
+        Require(reused.pool == first.pool && mock.descriptorPools.at(reused.pool).attempts == 4, "an emptied lavapipe chain pool was not reused");
         cache.Free(reused);
     }
     Require(mock.live == 0, "the lavapipe descriptor cache leaked a pool or layout");
@@ -22345,6 +22434,7 @@ int main(int argc, char** argv) {
         InitialContextTests();
         AlphaToCoverageTests();
         descriptorPoolTests();
+        releasedDescriptorSetTests();
         pushConstantTests();
         resourceTests();
         unsetFormatStorageImageTests();
