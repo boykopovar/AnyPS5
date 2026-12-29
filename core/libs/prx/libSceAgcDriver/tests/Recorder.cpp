@@ -23712,7 +23712,6 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
         std::cout << "skipped, host imports unavailable: " << what << " not tested\n";
         return false;
     }
-    if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
     constexpr std::size_t surfaceA = 256 * 256 * 4;
     constexpr std::size_t surfaceB = 128 * 128 * 8;
     constexpr std::size_t keyCount = surfaceB / 256;
@@ -23859,6 +23858,24 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     constexpr std::array<std::uint8_t, 4> blue{0, 0, 255, 255};
     constexpr std::array<std::uint8_t, 8> green{0, 0, 0x00, 0x3c, 0, 0, 0x00, 0x3c};
     constexpr std::array<std::uint8_t, 8> cleared{};
+    if (watched) {
+        recorder.Sync();
+        std::memset(memory, 0x55, surfaceA);
+        std::memset(memory + surfaceA, 0x00, keyCount);
+        auto imageA = StorageTexture::Create(context, detiler, resourceA, 0);
+        draw(imageA, {{1.0f, 0.0f, 0.0f, 1.0f}});
+        imageA->Detach();
+        bool flushed = false;
+        auto handOver = StorageTexture::PrepareCreation(context, resourceB, surfaceB, std::move(imageA), flushed);
+        const auto imageB = StorageTexture::Create(context, detiler, resourceB, 0);
+        imageB->AdoptHandOver(std::move(handOver));
+        Require(!flushed, what + ": B's creation stored A's results although they were handed over");
+        Require(imageB->HasUnstoredResults(), what + ": B may leave the cache in the middle of a recorded pass although it has to store A's results then");
+        imageB->Flush();
+        recorder.Sync();
+        Require(!imageB->HasUnstoredResults(), what + ": B still holds results after they were stored");
+    }
+    if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
     enum class Order { Superseded, ReadFirst, Rewritten, CpuStore, SampledClear };
     enum class Path { Refresh, Creation, Detached };
     struct Outcome {

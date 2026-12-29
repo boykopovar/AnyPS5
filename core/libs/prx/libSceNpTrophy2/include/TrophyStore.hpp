@@ -55,7 +55,7 @@ private:
     using Key = std::pair<std::int32_t, std::uint32_t>;
     using Unlocks = std::map<std::int32_t, std::uint64_t>;
 
-    Unlocks& record(const Key& key);
+    Unlocks& record(const Key& key, bool refresh = false);
     void save(const Key& key, const Unlocks& unlocks) const;
 
     std::filesystem::path directory;
@@ -80,7 +80,7 @@ private:
     using Key = std::pair<std::int32_t, std::uint32_t>;
     using Stats = std::map<std::uint64_t, std::uint64_t>;
 
-    Stats& record(const Key& key);
+    Stats& record(const Key& key, bool refresh = false);
 
     std::filesystem::path directory;
     std::mutex mutex;

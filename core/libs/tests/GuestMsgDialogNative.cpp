@@ -54,6 +54,7 @@ struct UserMessage {
     std::int32_t buttonType;
     std::int32_t pad;
     const char* message;
+    const char* const* buttons = nullptr;
 };
 
 struct UserParam {
@@ -68,6 +69,31 @@ struct UserParam {
 ModalDialogState Session() {
     std::size_t chosen = 0;
     return ModalDialogPoll_nid_postfix(chosen);
+}
+
+void CustomButtons() {
+    char first[] = "Retry";
+    const char* labels[] = {first, "Arrêter"};
+    UserMessage message{9, 0, "Continue?", labels};
+    UserParam param(MsgDialog::ModeUserMsg, &message);
+    MsgDialogResult result{};
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0);
+    Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
+    first[0] = 'X';
+    ModalDialogView view;
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2);
+    Require(view.buttons[0].label == u"Retry" && view.buttons[0].selected);
+    Require(view.buttons[1].label == u"Arrêter" && !view.buttons[1].selected);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 2);
+    labels[1] = nullptr;
+    Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1);
+    Require(sceMsgDialogTerminate() == 0);
+    ModalDialogSetPresenter_nid_postfix(false);
 }
 
 void CancelAndFallbacks() {
@@ -568,6 +594,7 @@ int main() {
     Require(sceMsgDialogProgressBarSetValue(-1, 0xffffffffu) == kErrNotRunning);
 
     ShownDialog();
+    CustomButtons();
     CancelAndFallbacks();
     CloseAndTerminate();
     WithoutFlips();
