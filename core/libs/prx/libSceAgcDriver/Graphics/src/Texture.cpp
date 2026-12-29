@@ -878,6 +878,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             std::shared_ptr<DeviceBuffer> linear;
             std::shared_ptr<DeviceBuffer> repacked;
             if (recorder != nullptr) {
+                if (!sources.empty()) recorder->FlushStoresOverlapping(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
                 commands = recorder->Commands(PassBreak::Upload);
                 if (staging != nullptr || !sources.empty()) {
                     tiled = recorder->UploadScratchBuffer(Recorder::UploadScratch::Tiled, snapshotSize);
@@ -3955,6 +3956,7 @@ void StorageTexture::captureGuestBytes(const std::vector<bool>* layers, bool kee
     }
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!selected[layer]) continue;
+        if (!keepWritten) forgetKeptAtUnwatch(layer);
         layerOriginal[layer] = true;
         cancelStoredSave(layer);
     }
@@ -4510,7 +4512,9 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         }
         // Units another image's results shadow reach the import before the detile reads it in place.
         PublishShadow(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), PublishScope::Whole, PublishReason::Upload);
-        forgetBorrowed(0, trackedLayers);
+        for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
+            if (layers == nullptr || (*layers)[unit]) forgetBorrowed(unit, 1);
+        }
         std::uint64_t uploadedBytes = layers == nullptr ? guestBytes : 0;
         if (layers != nullptr) {
             for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {

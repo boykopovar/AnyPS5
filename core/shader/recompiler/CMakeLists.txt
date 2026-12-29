@@ -44,6 +44,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/StereoGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaOpcode.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaProgram.cpp
@@ -286,6 +287,10 @@ function(add_shader_recompiler target runtimeTarget)
             BdaAbi::WrittenBufferBytes
             BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
+            BuildStereoGeometryShader
+            StereoGeometryRoute
+            SharedStereoGeometryShader
+            SharedStereoGeometryShaderCount
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
             BuildRectListShaders
@@ -386,6 +391,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::PipelineCacheFileName
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::SwitchKey
+            RecompileCacheKey::Build
             PipelineSpecialization::RuntimeDescriptorFields
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
