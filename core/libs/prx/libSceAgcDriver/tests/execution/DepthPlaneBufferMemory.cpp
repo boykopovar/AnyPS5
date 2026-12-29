@@ -613,17 +613,21 @@ struct StoreAtRead {
     std::uint8_t* plane = nullptr;
     std::size_t bytes = 0;
     std::uint32_t reads = 0;
+    std::uint32_t nextUnitReads = 0;
+    std::size_t offset = 0;
 };
 StoreAtRead storeAtRead;
 
 void StoreBeforePlaneRead(std::uint64_t address, std::size_t bytes) {
     const auto plane = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(storeAtRead.plane));
     if (storeAtRead.reads == 0u || address >= plane + storeAtRead.bytes || address + bytes <= plane || --storeAtRead.reads != 0u) return;
-    std::fill_n(storeAtRead.plane, sizeof(float), std::uint8_t{1});
+    std::fill_n(storeAtRead.plane + storeAtRead.offset, sizeof(float), std::uint8_t{1});
+    storeAtRead.reads = std::exchange(storeAtRead.nextUnitReads, 0u);
+    storeAtRead.offset += Block;
     AgcDriver::GuestMemory::BumpCollectEpoch();
 }
 
-void DrawDuringLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil) {
+bool DrawDuringLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, std::uint32_t reads, std::uint32_t nextUnitReads = 0) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
     constexpr std::size_t depthBytes = 4u * Block;
@@ -646,18 +650,21 @@ void DrawDuringLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     };
     if (stencil) static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
     else static_cast<void>(draw(other, false));
-    storeAtRead = {stencil ? stencils : depths, stencil ? Block : depthBytes, stencil ? 1u : 2u};
+    storeAtRead = {stencil ? stencils : depths, stencil ? Block : depthBytes, reads, nextUnitReads};
     AgcDriver::GuestMemory::SetReadGuards(&StoreBeforePlaneRead, &StoreBeforePlaneRead);
     static_cast<void>(draw(target, true));
     AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+    if (nextUnitReads != 0u && storeAtRead.reads + storeAtRead.nextUnitReads != 0u) return false;
     Require(storeAtRead.reads == 0u, "the draw did not load the " + name + ", so no store came in between");
+    const auto stores = static_cast<std::uint32_t>(storeAtRead.offset / Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto samples = draw(target, false);
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address(storeAtRead.plane), storeAtRead.bytes));
     device.WaitIdle();
     std::size_t held = 0;
     for (std::size_t texel = 0; texel < whole; ++texel) held += (stencil ? static_cast<float>(stencils[texel]) / 11.0f : reinterpret_cast<const float*>(depths)[texel] / 0.75f) == 1.0f ? 1u : 0u;
-    Require(samples + 1u >= whole && held + 1u >= whole, std::to_string(samples) + " samples and " + std::to_string(held) + " texels in memory of " + std::to_string(whole) + " hold a draw into the " + name + " whose load met a CPU store of one texel");
+    Require(samples + stores >= whole && held + stores >= whole, std::to_string(samples) + " samples and " + std::to_string(held) + " texels in memory of " + std::to_string(whole) + " hold a draw into the " + name + " whose load met a CPU store of one texel in " + std::to_string(stores) + " blocks");
+    return true;
 }
 
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
@@ -887,7 +894,15 @@ int main(int argc, char** argv) {
         drawBesideQueuedReads();
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
         for (const auto& entry : SliceXors) {
-            for (const bool stencil : {false, true}) DrawDuringLoad(*device, shaders, depth, entry.first, stencil);
+            static_cast<void>(DrawDuringLoad(*device, shaders, depth, entry.first, false, 2u));
+            static_cast<void>(DrawDuringLoad(*device, shaders, depth, entry.first, true, 1u));
+        }
+        if (AgcDriver::GuestMemory::WriteWatched() && std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+            std::uint32_t pairs = 0;
+            for (std::uint32_t reads = 1; reads <= 8u; ++reads) {
+                for (std::uint32_t nextUnitReads = 1; nextUnitReads <= 8u; ++nextUnitReads) pairs += DrawDuringLoad(*device, shaders, depth, SliceXors.front().first, false, reads, nextUnitReads) ? 1u : 0u;
+            }
+            Require(pairs != 0u, "no two CPU stores came during the load of one draw");
         }
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {

@@ -2488,7 +2488,17 @@ public:
 
     struct LoadedUnits {
         std::vector<bool> units;
-        std::uint64_t generation;
+        std::uint64_t generation = 0u;
+        bool inSnapshot = true;
+
+        void Add(const LoadedUnits& next) {
+            units.resize(std::max(units.size(), next.units.size()));
+            for (std::size_t unit = 0; unit < next.units.size(); ++unit) {
+                if (next.units[unit]) units[unit] = true;
+            }
+            generation = next.generation;
+            inSnapshot = inSnapshot && next.inSnapshot;
+        }
     };
 
     void SyncFromMemory(const GuestTextureResource& resource, bool storing = false) {
@@ -2496,10 +2506,10 @@ public:
     }
 
     void SyncForDraw(const GuestTextureResource& resource, bool depthCleared, bool reload) {
-        for (std::uint32_t round = 1;; ++round) {
-            const auto loaded = LoadFromMemory(resource, false, depthCleared, reload);
-            if (!StoredDuringLoad(resource.baseAddress, loaded) || round == MemoryLoadRounds) return;
-            reload = false;
+        LoadedUnits loaded;
+        for (std::uint32_t round = 0; round < MemoryLoadRounds; ++round) {
+            loaded.Add(LoadFromMemory(resource, false, depthCleared, reload));
+            if (!StoredDuringLoad(resource.baseAddress, loaded)) return;
         }
     }
 
@@ -2519,7 +2529,7 @@ public:
         bool missed = false;
         for (std::size_t unit = 0; unit < loaded.units.size(); ++unit) {
             if (!loaded.units[unit] || !StoredSince(address + unit * unitBytes, unitLength(unit), loaded.generation)) continue;
-            if (snapshotHolds(address + unit * unitBytes, unitLength(unit))) unitGeneration[unit] = now;
+            if (loaded.inSnapshot && snapshotHolds(address + unit * unitBytes, unitLength(unit))) unitGeneration[unit] = now;
             else missed = true;
         }
         return missed;
@@ -2583,7 +2593,7 @@ public:
                 }
                 unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
                 written = ++depthWrites;
-                return {std::move(changed), generation};
+                return {std::move(changed), generation, false};
             }
         }
         if (StoresUnits(*mirror)) {
@@ -2612,7 +2622,9 @@ public:
     }
 
     void SyncStencilForDraw(const GuestTextureResource& resource) {
-        for (std::uint32_t round = 1; LoadStencilFromMemory(resource) && StencilStoredDuringLoad(resource.baseAddress) && round < MemoryLoadRounds; ++round) {}
+        for (std::uint32_t round = 0; round < MemoryLoadRounds; ++round) {
+            if (!LoadStencilFromMemory(resource) || !StencilStoredDuringLoad(resource.baseAddress)) return;
+        }
     }
 
     bool StencilStoredDuringLoad(std::uint64_t address) {
