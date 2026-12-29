@@ -701,8 +701,9 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
     auto& dest = voice.Samples(info.dest_buffer_id);
     if (source.size() != dest.size()) throw std::runtime_error("NGS2: custom buffers of different sizes are not implemented");
     const bool sampler = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+    constexpr std::size_t TargetPartitions = 32;
     const auto maxSubmixerPartition = std::bit_floor(voice.rack->system->option.max_grain_samples);
-    const auto partition = sampler ? grain : std::clamp<std::size_t>(std::bit_ceil(conv.impulse.size()), MIN_GRAIN_SAMPLES, maxSubmixerPartition);
+    const auto partition = sampler ? grain : std::clamp<std::size_t>(std::bit_ceil(conv.impulse.size()) / TargetPartitions, MIN_GRAIN_SAMPLES, maxSubmixerPartition);
     EnsureConvolutionPrepared(conv, voice.channels, partition);
     if (sampler) {
         conv.pendingTail = conv.pendingTail > grain ? conv.pendingTail - grain : 0;

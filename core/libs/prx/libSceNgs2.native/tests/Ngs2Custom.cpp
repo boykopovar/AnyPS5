@@ -1225,7 +1225,7 @@ static void TestNativeSamplerConvolution(bool gainBefore, bool shortSource) {
 }
 #endif
 
-static void TestCustomConvolution(std::uint32_t grain, bool routed = false, std::vector<std::uint32_t> sizes = {}) {
+static void TestCustomConvolution(std::uint32_t grain, bool routed = false, std::vector<std::uint32_t> sizes = {}, std::uint32_t lastTap = 0) {
     const auto system = CreateSystem();
     Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
     const auto master = Mastering(system, 2);
@@ -1258,9 +1258,10 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false, std:
     Patch(convVoice, master);
     Event(convVoice, SCE_NGS2_VOICE_EVENT_PLAY);
 
-    std::vector<float> ir(grain + 10, 0.0f);
+    if (lastTap == 0) lastTap = grain + 9;
+    std::vector<float> ir(lastTap + 1, 0.0f);
     ir[10] = 0.5f;
-    ir[grain + 9] = -0.25f;
+    ir.back() = -0.25f;
     Control(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION, Ngs2CustomVoiceConvolutionParam{{}, ir.data(), static_cast<std::uint32_t>(ir.size()), 1.0f, 0.0f});
     const auto* unreadableIr = reinterpret_cast<const float*>(std::uintptr_t{0x10});
     Require(ControlThrows<std::runtime_error>(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION,
@@ -1283,7 +1284,7 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false, std:
         for (std::uint32_t sample = 0; sample < frames; ++sample, ++absolute) {
             float expected = 0.0f;
             if (absolute == impulseSample + 3 + 10) expected = 0.25f;
-            if (absolute == impulseSample + 3 + grain + 9) expected = -0.125f;
+            if (absolute == impulseSample + 3 + lastTap) expected = -0.125f;
             Require(std::fabs(out[sample * 2] - expected) < 1e-3f);
             Require(std::fabs(out[sample * 2 + 1] - expected) < 1e-3f);
         }
@@ -2488,7 +2489,10 @@ int main() {
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
     TestCustomConvolution(Grain, true);
-    for (const bool routed : {false, true}) TestCustomConvolution(512, routed, {512, 64, 320, 256});
+    for (const bool routed : {false, true}) {
+        TestCustomConvolution(512, routed, {512, 64, 320, 256});
+        TestCustomConvolution(512, routed, {512, 64, 320, 256, 512, 512, 448}, 2048);
+    }
     TestUserFxChain();
     TestWideCustomSubmixer();
     TestRackOptions();
