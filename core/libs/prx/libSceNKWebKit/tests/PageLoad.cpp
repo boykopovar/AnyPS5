@@ -6262,6 +6262,118 @@ void TestPresentationOfAnotherThread() {
             restarted.Turn();
             Require(asked.answers == (answersAtTheEnd ? "main" : "") && later.answers == "main");
         }
+
+        for (const bool asksLastOnMain : {true, false}) {
+            Scene both("two presentations asked for before the next one");
+            both.Load("<p>1");
+            both.Turn();
+            ThreadPresentation replaced(both), last(both);
+            if (asksLastOnMain) OnAnotherThread([&replaced] { replaced.Ask(); });
+            else replaced.Ask();
+            if (asksLastOnMain) last.Ask();
+            else OnAnotherThread([&last] { last.Ask(); });
+            both.Turn();
+            both.Turn();
+            Require(replaced.answers.empty() && last.answers == "main");
+        }
+
+        for (const bool asksOnMainToo : {true, false}) {
+            Scene looping("a loop inside an answer that waits for the next presentation");
+            looping.Load("<p>1");
+            looping.Turn();
+            ThreadPresentation outer(looping), ofThread(looping), ofMain(looping);
+            auto& awaited = asksOnMainToo ? ofMain : ofThread;
+            awaited.onAnswer = [] { WKRunLoopStopMain(); };
+            outer.onAnswer = [&] {
+                OnAnotherThread([&ofThread] { ofThread.Ask(); });
+                if (asksOnMainToo) ofMain.Ask();
+                WKRunLoopRunMain();
+            };
+            outer.Ask();
+            looping.Turn();
+            Require(outer.answers == "main" && awaited.answers == "main" && (!asksOnMainToo || ofThread.answers.empty()));
+        }
+
+        HeldCall held;
+        Scene next("a presentation of the next process while a thread still ends the one before");
+        next.Load("<p>1");
+        next.Turn();
+        ThreadPresentation ofEnded(next), ofNext(next);
+        HoldCallsOf(next, held);
+        ofEnded.Ask();
+        Require(held.Run([&next] { WKPageTerminate(next.page); }, [&] {
+            RunUntilIdle();
+            next.Load("<p>2");
+            ofNext.Ask();
+            RunUntilIdle();
+            Require(ofEnded.answers.empty() && ofNext.answers.empty());
+        }));
+        next.Turn();
+        Require(ofEnded.answers == (answersAtTheEnd ? "main" : "") && ofNext.answers == "main");
+
+        for (const bool restartsInside : {true, false}) {
+            Scene again("a presentation asked for inside the last answer of a process");
+            again.Load("<p>1");
+            again.Turn();
+            ThreadPresentation last(again), inside(again);
+            last.onAnswer = [&] {
+                if (restartsInside) again.Load("<p>2");
+                inside.Ask();
+            };
+            last.Ask();
+            if (restartsInside) WKPageTerminate(again.page);
+            else OnAnotherThread([&again] {
+                WKPageTerminate(again.page);
+                again.Load("<p>2");
+            });
+            again.Turn();
+            again.Turn();
+            Require(last.answers == (answersAtTheEnd ? "main" : "") && inside.answers == last.answers);
+        }
+    }
+}
+
+void TestDuePresentationOfAHeldPage() {
+    using Step = void (*)(Scene& scene, ThreadPresentation& next);
+    const Step ask = [](Scene&, ThreadPresentation& next) { next.Ask(); };
+    const Step askOnAnotherThread = [](Scene&, ThreadPresentation& next) { OnAnotherThread([&next] { next.Ask(); }); };
+    const Step load = [](Scene& scene, ThreadPresentation&) { LoadAlternate(scene, "<p>3", "https://example.test/", "https://example.test/last"); };
+    const Step terminate = [](Scene& scene, ThreadPresentation&) { WKPageTerminate(scene.page); };
+    const Step close = [](Scene& scene, ThreadPresentation&) { WKPageClose(scene.page); };
+    const Step release = [](Scene& scene, ThreadPresentation&) { WKRelease(std::exchange(scene.view, nullptr)); };
+    const struct {
+        Step insideTheAnswer;
+        std::vector<Step> afterwards;
+        bool isNextAnswered;
+        bool isNextAnsweredAtTheEnd;
+    } cases[] = {
+        {nullptr, {ask}, true, false}, {nullptr, {askOnAnotherThread}, true, false}, {nullptr, {terminate}, false, false}, {nullptr, {close}, false, false},
+        {nullptr, {askOnAnotherThread, terminate}, false, true}, {nullptr, {askOnAnotherThread, close}, false, true}, {load, {}, false, false}, {terminate, {}, false, false},
+        {close, {}, false, false}, {release, {}, false, false},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto& [insideTheAnswer, afterwards, isNextAnswered, isNextAnsweredAtTheEnd] : cases) {
+            HeldCall held;
+            Scene scene("a due presentation while another thread is inside a call on the page");
+            scene.Load("<p>1");
+            scene.Turn();
+            WKPageSetPageNavigationClient(scene.page, nullptr);
+            ThreadPresentation due(scene), next(scene);
+            if (insideTheAnswer) due.onAnswer = [&] { insideTheAnswer(scene, next); };
+            HoldCallsOf(scene, held);
+            Require(held.Run([&scene] { LoadAlternate(scene, "<p>2", "https://example.test/", "https://example.test/next"); }, [&] {
+                RunUntilIdle();
+                due.Ask();
+                RunUntilIdle();
+                Require(due.answers == "main");
+                for (const Step step : afterwards) step(scene, next);
+                RunUntilIdle();
+            }));
+            scene.Turn();
+            scene.Turn();
+            Require(due.answers == "main" && next.answers == (isNextAnswered || (isNextAnsweredAtTheEnd && sdkVersion >= 0x09000000) ? "main" : ""));
+        }
     }
 }
 
@@ -6297,7 +6409,7 @@ void TestListClearedByAnotherThread() {
             presentation.Ask();
             scene.Turn();
             RequireEvents(scene, "");
-            Require(presentation.answers.empty());
+            Require(presentation.answers == "main");
         }));
         scene.Turn();
         RequireEvents(scene, "\nstart\ncommit\nparsed\nfinish");
@@ -6876,6 +6988,7 @@ int main() {
     TestLoadAfterTheEndOfAProcess();
     TestUnreachableAddressOfAnotherThread();
     TestPresentationOfAnotherThread();
+    TestDuePresentationOfAHeldPage();
     TestListClearedByAnotherThread();
     TestStopsOfAnotherThread();
     TestContentsThatStopForAnotherThread();
