@@ -614,8 +614,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
         result = StreamNotify(ctx, cursor, got);
         if (result < 0) return result;
         if (got == 0) {
-            *read = total;
-            return 0;
+            return GuestCopyOut_nid_no_patch(read, &total, sizeof(total)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
         }
         total += got;
         cursor += got;
@@ -627,8 +626,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
     result = StreamNotify(ctx, &probe, got);
     if (result < 0) return result;
     if (got != 0) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
-    *read = size;
-    return 0;
+    return GuestCopyOut_nid_no_patch(read, &size, sizeof(size)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* skipped) {
@@ -638,7 +636,12 @@ int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* 
         int result = StreamRead(self, handle, buffer, sizeof(buffer), &got);
         if (result >= 0 && got > sizeof(buffer)) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
         if (result >= 0) result = StreamNotify(ctx, buffer, got);
-        if (skipped != nullptr) *skipped += static_cast<std::int64_t>(got);
+        if (skipped != nullptr) {
+            std::int64_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, skipped, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+            current += static_cast<std::int64_t>(got);
+            if (!GuestCopyOut_nid_no_patch(skipped, &current, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+        }
         if (result < 0) return result;
         if (got == 0) return 0;
     }
@@ -657,7 +660,7 @@ int ReadData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, st
         total += got;
     } while (got != 0 && total != size);
     if (result >= 0) result = total == size ? 0 : NP_ERROR_STREAM_SHORT;
-    if (read != nullptr) *read = total;
+    if (read != nullptr && !GuestCopyOut_nid_no_patch(read, &total, sizeof(total))) return NP_ERROR_INVALID_ARGUMENT;
     return result;
 }
 
@@ -667,7 +670,12 @@ int SkipData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t 
     while (size >= 1) {
         std::size_t done = 0;
         result = ReadData(self, handle, ctx, buffer, std::min(static_cast<std::size_t>(size), sizeof(buffer)), &done);
-        if (skipped != nullptr) *skipped += static_cast<std::int64_t>(done);
+        if (skipped != nullptr) {
+            std::int64_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, skipped, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+            current += static_cast<std::int64_t>(done);
+            if (!GuestCopyOut_nid_no_patch(skipped, &current, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+        }
         size -= static_cast<std::int64_t>(done);
         if (result < 0) return result;
     }
@@ -703,7 +711,7 @@ int WriteData(NpStreamWriter* self, void* handle, NpStreamCtx* ctx, const void* 
         total += got;
     }
     if (result >= 0) result = 0;
-    if (written != nullptr) *written = total;
+    if (written != nullptr && !GuestCopyOut_nid_no_patch(written, &total, sizeof(total))) return NP_ERROR_INVALID_ARGUMENT;
     return result;
 }
 
