@@ -180,7 +180,7 @@ int run() {
 
 }
 
-int main() {
+static int RunTests() {
     try {
         return run();
     } catch (const std::exception& error) {
@@ -189,4 +189,8 @@ int main() {
         catch (const std::exception& shutdown) { std::fprintf(stderr, "shutdown: %s\n", shutdown.what()); }
         return 1;
     }
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }
