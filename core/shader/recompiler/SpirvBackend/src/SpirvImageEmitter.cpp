@@ -467,6 +467,25 @@ std::uint32_t SampledComponentZero(SpirvEmitterState& state, IrTextureNumericCla
     throw std::runtime_error("invalid sampled image numeric class");
 }
 
+std::uint32_t ImageConstantComponents(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    if (access.image.table != NoTable) return 0u;
+    const auto& layout = state.program.Metadata().bindings;
+    if (access.mem.resource >= layout.sampledImageStateCount) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + access.mem.resource, 0u);
+    const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + access.mem.resource);
+    return Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, RuntimeAbi::SampledImageComponentShift));
+}
+
+std::uint32_t ApplyImageConstant(SpirvEmitterState& state, std::uint32_t constants, std::uint32_t channel, std::uint32_t bits, bool allConstants) {
+    using Component = PipelineSpecialization::ImageComponentConstant;
+    const auto constant = state.module.AllocateId();
+    state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), constant, constants, ConstantU32(state, channel * PipelineSpecialization::ImageComponentBits), ConstantU32(state, PipelineSpecialization::ImageComponentBits));
+    const auto equals = [&](Component kind) { return Binary(state, spv::OpIEqual, TypeBool(state), constant, ConstantU32(state, static_cast<std::uint32_t>(kind))); };
+    if (!allConstants) return Select(state, TypeU32(state), equals(Component::IntegerOne), ConstantU32(state, 1u), bits);
+    const auto constantBits = Select(state, TypeU32(state), equals(Component::FloatOne), ConstantU32(state, 0x3f800000u), Select(state, TypeU32(state), equals(Component::IntegerOne), ConstantU32(state, 1u), ConstantU32(state, 0u)));
+    return Select(state, TypeU32(state), equals(Component::None), bits, constantBits);
+}
+
 std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t value, IrTextureNumericClass numericClass, bool dref, bool gather) {
     auto& state = ctx.state;
     const auto& mem = access.mem;
@@ -484,6 +503,8 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
         }
         std::uint32_t packed[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
         const auto dmask = EffectiveDmask(mem);
+        const auto constants = dref ? 0u : ImageConstantComponents(ctx, access);
+        const auto channelOf = [&](std::uint32_t index) { return gather ? ImageGatherComponent(dmask) : DmaskComponent(dmask, index); };
         const auto scalar = [&](std::uint32_t index) -> std::uint32_t {
             if (dref) {
                 return value;
@@ -531,20 +552,19 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
                 packed[word] = Binary(state, spv::OpBitwiseOr, TypeU32(state), lowHalf, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), highHalf, ConstantU32(state, 16u)));
             }
         }
+        for (std::uint32_t index = 0; constants != 0u && index < mem.componentCount; index++) {
+            auto& word = packed[index / 2u];
+            const auto shift = ConstantU32(state, (index % 2u) * 16u);
+            const auto half = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, shift), ConstantU32(state, 0xffffu));
+            const auto kept = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, (index % 2u) == 0u ? 0xffff0000u : 0x0000ffffu));
+            word = Binary(state, spv::OpBitwiseOr, TypeU32(state), kept, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), ApplyImageConstant(state, constants, channelOf(index), half, false), shift));
+        }
         const auto result = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, packed[0], packed[1], packed[2], packed[3]);
         return result;
     }
-    std::uint32_t constantComponents = 0u;
-    if (mem.dataBits == 32u && !dref && !gather && access.inst.Opcode() == IrOpcode::ImageSampleRaw && access.image.table == NoTable) {
-        const auto& layout = state.program.Metadata().bindings;
-        if (mem.resource < layout.sampledImageStateCount) {
-            const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + mem.resource);
-            constantComponents = Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, RuntimeAbi::SampledImageComponentShift));
-        } else {
-            constantComponents = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + mem.resource, 0u);
-        }
-    }
+    const bool sample = !gather && access.inst.Opcode() == IrOpcode::ImageSampleRaw;
+    const auto constants = dref ? 0u : ImageConstantComponents(ctx, access);
     const bool selectsDepthBits = access.image.depthBits && mem.imageByElements == 0u;
     std::uint32_t component[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
@@ -565,13 +585,8 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             const auto one = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 7u)));
             component[index] = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 4u)), component[index], Select(state, TypeU32(state), one, ConstantU32(state, 1u), ConstantU32(state, 0u)));
         }
-        if (constantComponents != 0u) {
-            using Component = PipelineSpecialization::ImageComponentConstant;
-            const auto constant = state.module.AllocateId();
-            state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), constant, constantComponents, ConstantU32(state, index * PipelineSpecialization::ImageComponentBits), ConstantU32(state, PipelineSpecialization::ImageComponentBits));
-            const auto equals = [&](Component kind) { return Binary(state, spv::OpIEqual, TypeBool(state), constant, ConstantU32(state, static_cast<std::uint32_t>(kind))); };
-            const auto constantBits = Select(state, TypeU32(state), equals(Component::FloatOne), ConstantU32(state, 0x3f800000u), Select(state, TypeU32(state), equals(Component::IntegerOne), ConstantU32(state, 1u), ConstantU32(state, 0u)));
-            component[index] = Select(state, TypeU32(state), equals(Component::None), component[index], constantBits);
+        if (constants != 0u) {
+            component[index] = ApplyImageConstant(state, constants, gather ? ImageGatherComponent(EffectiveDmask(mem)) : index, component[index], sample);
         }
     }
     const auto result = state.module.AllocateId();
@@ -2574,7 +2589,7 @@ void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const bool uintImage = access.image.numericClass == IrTextureNumericClass::Uint;
     auto condition = ctx.Arg(access.inst, 3);
-    if ((access.mem.imageDimension == RdnaImageDimension::Dim2DArray && access.image.dimension == RdnaImageDimension::Dim1D) || (access.mem.imageDimension == RdnaImageDimension::Dim3D && access.image.dimension == RdnaImageDimension::Dim2D)) {
+    if ((access.mem.imageDimension == RdnaImageDimension::Dim2DArray && access.image.dimension == RdnaImageDimension::Dim1D) || (access.mem.imageDimension == RdnaImageDimension::Dim3D && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D))) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), AddressU32(ctx, access, 2u), ConstantU32(state, 0u)));
     }
     const bool layeredAddress = access.mem.imageDimension == RdnaImageDimension::Dim1DArray || access.mem.imageDimension == RdnaImageDimension::Dim2DArray;
@@ -3392,7 +3407,7 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         gathered = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, resultNumericClass, 4), gathered, component, component, component, component);
     }
-    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && (dimension == RdnaImageDimension::Dim2D || (dimension == RdnaImageDimension::Dim2DArray && setup.layout.offset == NoImageComponent)) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
+    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && (dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DArray) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
         const auto fetched = EmitTwoDimensionalGatherLod(ctx, access, setup);
         const auto supported = GatherLodSupported(ctx, access);
         const auto scalarType = ImageScalarType(state, resultNumericClass);
@@ -5029,13 +5044,12 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     }
     key[Table::InterfaceWord] = BindlessExtract(state, extra, 0u);
     key[Table::InterfaceWord + 1u] = BindlessExtract(state, extra, 1u);
-    key[Table::SamplerClassWord] = BindlessExtract(state, extra, 2u);
-    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? samplerRead[word] : BindlessExtract(state, samplerParameter, word);
+    key[Table::SamplerClassWord] = addressed ? constant(BindlessImageAbi::TableImageKeyClass) : BindlessExtract(state, extra, 2u);
+    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? constant(0u) : BindlessExtract(state, samplerParameter, word);
     const auto slow = negate(both(imageUsable, samplerUsable));
     if (addressed) null = either(null, binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, counts, constant(BindlessSamplerRejected)), constant(0u)));
-    state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
-    EmitIfCondition(state, both(negate(slow), negate(null)), [&] {
-        const auto hash = BindlessHash(state, key);
+    const auto search = [&](const std::array<std::uint32_t, Table::KeyWords>& wanted) {
+        const auto hash = BindlessHash(state, wanted);
         if (full) state.module.AddFunction(spv::OpStore, hashVariable, hash);
         const auto table = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderTableLow), BindlessHeaderWord(state, Table::HeaderTableHigh));
         const auto mask = BindlessHeaderWord(state, Table::HeaderMask);
@@ -5058,7 +5072,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         const auto at = [&](std::uint32_t word) { return BindlessPhysicalLoad(state, table, binary(spv::OpIAdd, u32, bucket, constant(word))); };
         const auto live = equal(at(Table::StateWord), constant(Table::LiveState));
         auto same = live;
-        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) same = both(same, equal(at(word), key[word]));
+        for (std::uint32_t word = 0; word < Table::KeyWords; ++word) same = both(same, equal(at(word), wanted[word]));
         const auto hit = BindlessVector(state, at(Table::SlotWord), at(Table::ModeWord), at(Table::FaultWord), binary(spv::OpIAdd, u32, at(Table::SamplerSlotWord), constant(1u)));
         const auto previous = load(foundVariable, uvec4);
         const auto selector = state.module.AllocateId();
@@ -5070,7 +5084,26 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         state.module.AddFunction(spv::OpStore, stepVariable, binary(spv::OpIAdd, u32, step, constant(1u)));
         state.module.AddFunction(spv::OpBranch, loopHeader);
         EmitLabel(state, merge);
-    });
+    };
+    state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
+    EmitIfCondition(state, both(negate(slow), negate(null)), [&] { search(key); });
+    const auto imageFound = load(foundVariable, uvec4);
+    auto samplerWanted = ConstantBool(state, false);
+    if (addressed) {
+        const auto variant = binary(spv::OpISub, u32, BindlessExtract(state, imageFound, 3u), constant(1u));
+        samplerWanted = both(binary(spv::OpINotEqual, boolean, BindlessExtract(state, imageFound, 3u), constant(0u)), both(equal(BindlessExtract(state, imageFound, 2u), constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, variant, constant(BindlessImageAbi::SamplerVariant::NoSampler)), constant(0u))));
+        std::array<std::uint32_t, Table::KeyWords> samplerKey{};
+        samplerKey.fill(constant(0u));
+        samplerKey[BindlessImageAbi::SamplerVariantWord] = variant;
+        samplerKey[Table::SamplerClassWord] = constant(BindlessImageAbi::TableSamplerKeyClass);
+        for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) samplerKey[Table::SamplerWord + word] = samplerRead[word];
+        EmitIfCondition(state, samplerWanted, [&] {
+            state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
+            search(samplerKey);
+        });
+        for (std::uint32_t word = 0; full && word < Table::SamplerWord; ++word) key[word] = Select(state, u32, samplerWanted, samplerKey[word], key[word]);
+        std::copy_n(samplerRead.begin(), Table::SamplerWords, key.begin() + Table::SamplerWord);
+    }
     const auto found = load(foundVariable, uvec4);
     const auto present = binary(spv::OpINotEqual, boolean, BindlessExtract(state, found, 3u), constant(0u));
     const auto fault = BindlessExtract(state, found, 2u);
@@ -5090,7 +5123,7 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
             state.module.AddFunction(spv::OpStore, claimVariable, unset);
             state.module.AddFunction(spv::OpStore, settledVariable, unset);
             state.module.AddFunction(spv::OpStore, stepVariable, constant(0u));
-            const auto seenHash = load(hashVariable, u32);
+            const auto seenHash = addressed ? binary(spv::OpBitwiseXor, u32, load(hashVariable, u32), tag) : load(hashVariable, u32);
             const auto seenMask = binary(spv::OpISub, u32, seenSlots, constant(1u));
             const auto seenHeader = state.module.AllocateId();
             const auto seenBody = state.module.AllocateId();
@@ -5141,9 +5174,9 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
         });
     }
     const auto ok = equal(status, constant(BindlessOk));
-    const auto slot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, BindlessExtract(state, found, 0u), constant(BindlessImageAbi::SlotMask)), constant(0u));
-    const auto samplerSlot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, binary(spv::OpISub, u32, BindlessExtract(state, found, 3u), constant(1u)), constant(BindlessImageAbi::SlotMask)), constant(0u));
-    const auto result = BindlessVector(state, binary(spv::OpBitwiseOr, u32, binary(spv::OpShiftLeftLogical, u32, status, constant(BindlessStatusShift)), slot), Select(state, u32, ok, BindlessExtract(state, found, 1u), constant(InvalidTableSelector)), words[3], samplerSlot);
+    const auto slot = Select(state, u32, ok, binary(spv::OpBitwiseAnd, u32, BindlessExtract(state, imageFound, 0u), constant(BindlessImageAbi::SlotMask)), constant(0u));
+    const auto samplerSlot = Select(state, u32, addressed ? both(ok, samplerWanted) : ok, binary(spv::OpBitwiseAnd, u32, binary(spv::OpISub, u32, BindlessExtract(state, found, 3u), constant(1u)), constant(BindlessImageAbi::SlotMask)), constant(0u));
+    const auto result = BindlessVector(state, binary(spv::OpBitwiseOr, u32, binary(spv::OpShiftLeftLogical, u32, status, constant(BindlessStatusShift)), slot), Select(state, u32, ok, BindlessExtract(state, imageFound, 1u), constant(InvalidTableSelector)), words[3], samplerSlot);
     state.module.AddFunction(spv::OpReturnValue, result);
     state.module.AddFunction(spv::OpFunctionEnd);
     return function;

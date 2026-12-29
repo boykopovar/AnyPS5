@@ -353,7 +353,7 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
-      - if: runner.os == 'Windows' && steps.toolchain.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      - if: runner.os == 'Windows' && steps.toolchain.outputs.cache-hit != 'true' && github.event_name == 'push'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -893,7 +893,7 @@ jobs:
           git submodule update --init --recursive --depth 1 --jobs 8
       - if: steps.submodule-cache.outputs.cache-hit != 'true'
         run: tar --force-local -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      - if: steps.submodule-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -929,7 +929,7 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
-      - if: steps.toolchain.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      - if: steps.toolchain.outputs.cache-hit != 'true' && github.event_name == 'push'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -979,13 +979,13 @@ jobs:
       - if: steps.seed-cache.outputs.cache-hit != 'true'
         shell: cmd
         run: python tools/configure_seed.py build/CMakeCache.txt configure-seed.cmake
-      - if: steps.seed-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      - if: steps.seed-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: configure-seed.cmake
           key: ${{ steps.seed-cache.outputs.cache-primary-key }}
-      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:

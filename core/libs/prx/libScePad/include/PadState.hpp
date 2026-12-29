@@ -61,6 +61,11 @@ struct PadOutputState {
     std::uint8_t micGain = 0;
 };
 
+struct PadConnection {
+    bool connected = false;
+    std::uint8_t count = 0;
+};
+
 namespace Pad {
 void Initialize();
 bool IsInitialized();
@@ -88,6 +93,8 @@ void SetAngularVelocityDeadband(int port, bool enabled);
 void SetAngularVelocityDeadband(bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
+PadConnection Connection(int port);
+void ResetSettings(int port);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);

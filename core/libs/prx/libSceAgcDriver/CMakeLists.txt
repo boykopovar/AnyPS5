@@ -550,6 +550,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameRecorder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PipelineVariantTraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OpenXr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16FmaProbe.cpp
@@ -559,6 +560,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/LaneOperationProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/StartupProbeCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -715,8 +717,49 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.
 )
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
 
+set(agcStartupProbeVersionInputs
+        Execution/include/Float16ConversionProbe.hpp
+        Execution/src/Float16ConversionProbe.cpp
+        Execution/include/Float16FmaProbe.hpp
+        Execution/src/Float16FmaProbe.cpp
+        Execution/include/Float16NanProbe.hpp
+        Execution/src/Float16NanProbe.cpp
+        Execution/include/Float32FlushControl.hpp
+        Execution/include/FloatFlushProbe.hpp
+        Execution/src/FloatFlushProbe.cpp
+        Execution/include/FloatProbeTolerance.hpp
+        Execution/src/FloatProbeTolerance.cpp
+        Execution/include/FragmentBarycentricProbe.hpp
+        Execution/src/FragmentBarycentricProbe.cpp
+        Execution/include/ImageViewMinLodProbe.hpp
+        Execution/src/ImageViewMinLodProbe.cpp
+        Execution/include/LaneOperationProbe.hpp
+        Execution/src/LaneOperationProbe.cpp
+        Execution/include/StartupProbeCache.hpp
+        Execution/src/StartupProbeCache.cpp
+        Graphics/shaders/BarycentricProbe.vert
+        Graphics/shaders/BarycentricProbe.frag
+)
+set(agcStartupProbeVersionDeps)
+foreach(agcProbeInput IN LISTS agcStartupProbeVersionInputs)
+    list(APPEND agcStartupProbeVersionDeps "${CMAKE_CURRENT_SOURCE_DIR}/${agcProbeInput}")
+endforeach()
+string(JOIN " " agcStartupProbeVersionInputArg ${agcStartupProbeVersionInputs})
+set(agcStartupProbeVersionSource "${CMAKE_CURRENT_BINARY_DIR}/generated/StartupProbeSourceVersion.cpp")
+add_custom_command(
+        OUTPUT "${agcStartupProbeVersionSource}"
+        COMMAND ${CMAKE_COMMAND}
+                "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DOUTPUT=${agcStartupProbeVersionSource}"
+                "-DINPUTS=${agcStartupProbeVersionInputArg}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/StartupProbeVersion.cmake"
+        DEPENDS ${agcStartupProbeVersionDeps} "${CMAKE_CURRENT_SOURCE_DIR}/StartupProbeVersion.cmake"
+        VERBATIM
+)
+
 add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${agcDriverSources}
+        "${agcStartupProbeVersionSource}"
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
@@ -1488,6 +1531,18 @@ if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
     list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths|_private_graphics|_deleted_file)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
+    get_directory_property(agcStartupProbeTests TESTS)
+    set(agcExcludedStartupProbeTests)
+    foreach(agcTest IN LISTS agcStartupProbeTests)
+        if(agcTest MATCHES "^(agc_driver_float16_conversion_probe(_spirv)?|agc_driver_float16_fma_probe(_spirv)?|agc_driver_float16_nan_probe(_spirv)?|agc_driver_gcn_device_startup_probes|agc_driver_lane_operations(_startup)?|agc_startup_probe_cache)$")
+            list(APPEND agcExcludedStartupProbeTests "${agcTest}")
+        endif()
+    endforeach()
+    list(REMOVE_ITEM agcStartupProbeTests ${agcExcludedStartupProbeTests})
+    set_property(TEST ${agcStartupProbeTests} APPEND PROPERTY ENVIRONMENT "APS5_STARTUP_PROBE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/startup-probe-cache")
+    if(agcExcludedStartupProbeTests)
+        set_property(TEST ${agcExcludedStartupProbeTests} APPEND PROPERTY ENVIRONMENT "APS5_STARTUP_PROBE_CACHE=")
+    endif()
 endif()
 
 add_test_executable(agc_run_report_shader_failure_tests EXCLUDE_FROM_ALL tests/RunReportShaderFailure.cpp)

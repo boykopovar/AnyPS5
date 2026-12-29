@@ -52,7 +52,7 @@ constexpr std::uint32_t DstSelIdentity = 0xfacu;
 constexpr std::uint32_t DstSelReversed = 0x977u;
 constexpr std::uint32_t DstSelOneInRed = 0xfa9u;
 
-alignas(256) std::array<std::uint32_t, Threads * 4> Input{};
+alignas(256) std::array<std::uint32_t, Threads * 8> Input{};
 alignas(256) std::array<std::uint32_t, Threads * 4> Output{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
 
@@ -69,6 +69,11 @@ alignas(256) constexpr std::array<std::uint32_t, 10> Gather2DArrayLod{
 alignas(256) constexpr std::array<std::uint32_t, 10> Gather2DLodOffset{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf1500108, 0x00820602, 0xbf8c3f70, 0xe0781000,
     0x80010601, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> Gather2DArrayLodOffset{
+    0x34020084, 0xe0381000, 0x80000201, 0xe0301200, 0x80000601, 0xbf8c3f70, 0xf1500128, 0x00820702,
+    0xbf8c3f70, 0xe0781000, 0x80010701, 0xbf810000,
 };
 
 constexpr std::array<std::uint32_t, 8> Offsets{0x0000u, 0x0002u, 0x0200u, 0x0202u, 0x003fu, 0x3f00u, 0x201fu, 0x3e05u};
@@ -189,11 +194,12 @@ void FillInput(const Variant& variant) {
         const auto lane = LaneOf(tid, variant);
         const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
         const std::array<std::uint32_t, 4> words = variant.offset
-            ? std::array<std::uint32_t, 4>{lane.offset, bits(lane.u), bits(lane.v), bits(lane.lod)}
+            ? std::array<std::uint32_t, 4>{lane.offset, bits(lane.u), bits(lane.v), bits(variant.layers != 0u ? lane.slice : lane.lod)}
             : variant.layers != 0u
                 ? std::array<std::uint32_t, 4>{bits(lane.u), bits(lane.v), bits(lane.slice), bits(lane.lod)}
                 : std::array<std::uint32_t, 4>{bits(lane.u), bits(lane.v), bits(lane.lod), 0u};
         std::copy(words.begin(), words.end(), Input.begin() + tid * 4u);
+        Input[(Threads + tid) * 4u] = bits(lane.lod);
     }
 }
 
@@ -269,7 +275,7 @@ std::span<const std::uint32_t> Code(const Variant& variant) {
         return words;
     }();
     if (variant.gathered == 3u) return alpha;
-    if (variant.layers != 0u) return Gather2DArrayLod;
+    if (variant.layers != 0u) return variant.offset ? std::span<const std::uint32_t>(Gather2DArrayLodOffset) : std::span<const std::uint32_t>(Gather2DArrayLod);
     return variant.offset ? std::span<const std::uint32_t>(Gather2DLodOffset) : std::span<const std::uint32_t>(Gather2DLod);
 }
 
@@ -364,6 +370,11 @@ int main() {
         Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipNone, 0u, AllLevels, 0, 0u, "2D array, MIP_FILTER none", Layers});
         Run(*device, {Format8888UNorm, ClampBorder, ClampBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "2D array, border, transparent black", Layers});
         Run(*device, {Format8888UNorm, ClampBorder, ClampEdge, FilterBilinear, MipPoint, 0u, AllLevels, 0, 0u, "2D array, border on x, opaque white", Layers, BorderOpaqueWhite});
+        Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "2D array, offsets, clamp to edge", Layers, BorderTransparentBlack, true});
+        Run(*device, {Format8888UNorm, ClampWrap, ClampMirror, FilterBilinear, MipPoint, 0u, AllLevels, 0, 0u, "2D array, offsets, wrap and mirror", Layers, BorderTransparentBlack, true});
+        Run(*device, {Format8888UInt, ClampEdge, ClampWrap, FilterPoint, MipPoint, 320u, 704u, -192, 0u, "2D array, offsets, UINT, MIN_LOD 1.25, MAX_LOD 2.75, LOD_BIAS -0.75", Layers, BorderTransparentBlack, true});
+        Run(*device, {Format8888UNorm, ClampBorder, ClampBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "2D array, offsets at texel centres, border, opaque white", Layers, BorderOpaqueWhite, true, true});
+        Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipNone, 0u, AllLevels, 0, 0u, "2D array, offsets, MIP_FILTER none", Layers, BorderTransparentBlack, true});
         std::puts("image 2D explicit-LOD gather tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -3300,13 +3300,16 @@ void CollectWritesForGpuUse(const UnchangedQuery& range, GpuUseObservation& obse
     const auto epoch = CollectEpoch();
     const auto unwatched = UnwatchSerial();
     const auto mapping = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    if (proofThread && epoch != 0 && observation.address == range.address && observation.bytes == range.bytes && observation.generation == range.generation && observation.epoch == epoch && observation.unwatched == unwatched && observation.mapping == mapping) return;
+    const auto since = CollectSince();
+    const bool observed = proofThread && epoch != 0 && observation.epoch != 0 && observation.address == range.address && observation.bytes == range.bytes && observation.generation == range.generation && observation.unwatched == unwatched && observation.mapping == mapping;
+    if (observed && (observation.epoch == epoch || (CollectWalksShared() && since != 0 && observation.walked > since))) return;
+    const auto walked = SteadyNanoseconds();
     const auto collected = CollectWritesUncached(range.address, range.bytes);
     if (!proofThread || epoch == 0 || collected == 0) {
         observation = {};
         return;
     }
-    observation = {range.address, range.bytes, range.generation, epoch, unwatched, mapping};
+    observation = {range.address, range.bytes, range.generation, epoch, unwatched, mapping, walked};
 }
 
 std::uint64_t CollectEpoch() {
@@ -5881,16 +5884,20 @@ Compare CopyMapped(std::uint64_t address, std::span<std::byte> out) {
 #endif
 }
 
-void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
+void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, bool keepGuest) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
+    const auto store = [&](std::uint64_t to, std::span<const std::byte> bytes, std::span<const std::byte> before) {
+        if (keepGuest) WriteChangedKeepingGuest(to, bytes, before);
+        else WriteChanged(to, bytes, before);
+    };
     if (Accessible(reinterpret_cast<const void*>(address), current.size(), true)) {
-        WriteChanged(address, current, original);
+        store(address, current, original);
         return;
     }
     for (const auto& [begin, end] : CommittedRanges(address, current.size(), true)) {
         const auto offset = static_cast<std::size_t>(begin - address);
         const auto length = static_cast<std::size_t>(end - begin);
-        WriteChanged(begin, current.subspan(offset, length), original.subspan(offset, length));
+        store(begin, current.subspan(offset, length), original.subspan(offset, length));
     }
 }
 
