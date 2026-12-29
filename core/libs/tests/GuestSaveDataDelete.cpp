@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "SceTypes.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -147,6 +148,26 @@ int main() {
     Check(sceSaveDataDeleteTransactionResource(0) == 0, "delete transaction resource 0 succeeds after initialization");
     Check(sceSaveDataDeleteTransactionResource(1) == 0, "delete transaction resource 1 succeeds after initialization");
     Check(sceSaveDataDeleteTransactionResource(-1) == 0, "delete transaction resource -1 succeeds after initialization");
+#ifdef _WIN32
+    {
+        const auto half = work / "_sd" / "half";
+        const std::array files{half / "a.bin", half / "b.bin", work / "_sd" / "half.param", work / "_sd" / "half.blocks"};
+        for (const auto& file : files) Write(file);
+        const auto complete = [&files] {
+            return std::ranges::all_of(files, [](const auto& file) { return Read(file) == std::vector<char>{'d', 'a', 't', 'a'}; });
+        };
+        {
+            const HANDLE blocker = CreateFileW(files[1].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(blocker != INVALID_HANDLE_VALUE, "a file of the save is held");
+            Check(Delete("half", sizeof("half")) == static_cast<int>(0x809F000Bu), "deleting a held save fails");
+            CloseHandle(blocker);
+            Check(complete(), "a failed delete keeps the whole save");
+        }
+        Check(Delete("half", sizeof("half")) == 0, "deleting the released save succeeds");
+        for (const auto& file : files) Check(!std::filesystem::exists(file), "the delete removes " + file.filename().string());
+        Check(!std::filesystem::exists(half), "the delete removes the directory");
+    }
+#endif
     SceSaveDataDirName dirName{};
     std::memcpy(dirName.data, "kept", sizeof("kept"));
     SaveDataMount3 mount{};

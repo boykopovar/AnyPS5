@@ -1247,6 +1247,19 @@ static void restoreSave(const std::string& dirName) {
     publish_prepared(publication, {save_root() + "/" + dirName});
 }
 
+static void remove_save_directory(const std::string& path) {
+#ifdef _WIN32
+    TransactionDirectory removed;
+    try {
+        rename_path(path, removed.path + "/save");
+        return;
+    } catch (const std::filesystem::filesystem_error& error) {
+        if (error.code() != std::errc::cross_device_link) throw;
+    }
+#endif
+    RemoveTree(path);
+}
+
 static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
     SaveDataDelete localDel{};
     if (!readGuest(del, localDel) || localDel.dir_name == nullptr) {
@@ -1276,7 +1289,7 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
     try {
         require_plain_paths(dirName, {BACKUP_DIR, BACKUP_STAGING_DIR, BACKUP_OLD_DIR});
         if (path_is_directory(path)) {
-            RemoveTree(path);
+            remove_save_directory(path);
         }
         std::error_code ec;
         std::filesystem::remove(param_path(path), ec);
