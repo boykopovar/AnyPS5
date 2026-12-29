@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -1569,6 +1570,16 @@ void TestSourceAndBytes() {
         WKPageGetSourceForFrame(first.page, WKPageGetMainFrame(second.page), &text, &TakeText);
         first.Turn();
         RequireSame(text, related ? "<p>2" : "", __LINE__);
+    }
+    for (const bool usesDetector : {false, true}) {
+        Scene scene("source of a plain text without an encoding");
+        WKPreferencesSetEncodingDetectorEnabled(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), usesDetector);
+        LoadBytes(scene, "x", "text/plain", nullptr);
+        scene.Turn();
+        Text8 text;
+        WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
+        Require(Stopped([&] { scene.Turn(); }) == (usesDetector ? "WKPageGetSourceForFrame: the encoding detector not implemented" : "no error"));
+        Require(text.text == (usesDetector ? "" : "x"));
     }
 }
 
@@ -3354,6 +3365,17 @@ void TestAnswersAtACommit() {
         Require(!scene.hooks[Start] && WKViewGetPageScaleFactor(scene.view) == 1.0);
     }
     {
+        Scene scene("the contents are asked for right before a commit");
+        Asked contents{scene, "contents"};
+        WKPageLoadPlainTextString(scene.page, Text("1").Get());
+        scene.Turn();
+        scene.TakeEvents();
+        scene.hooks[Start] = [&](Scene&) { contents.Ask(WKPageGetContentsAsString); };
+        WKPageLoadPlainTextString(scene.page, Text("2").Get());
+        scene.Turn();
+        RequireEvents(scene, "\n. wLoad wProg dProg dLoad\nstart\ncontents '' '' 0 '' ''\n. wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+    }
+    {
         Scene scene("a loader client learns of a commit after an answer that ends the process");
         Asked samples{scene, "samples", terminate};
         scene.Load("<title>x</title>");
@@ -4010,6 +4032,48 @@ void TestOrderOfMessagesFromAnotherThread() {
     }
 }
 
+void TestCallbackThatWaitsForTheMainRunLoop() {
+    struct Callback {
+        std::promise<void> begun;
+        std::promise<void> mayReturn;
+
+        static void APS5_VABI Wait(const void* clientInfo) {
+            if (_ZN3WTF13isMainRunLoopEv()) return;
+            auto& callback = *const_cast<Callback*>(static_cast<const Callback*>(clientInfo));
+            callback.begun.set_value();
+            callback.mayReturn.get_future().wait();
+        }
+    };
+    const auto loadFirst = [](const Scene& scene) {
+        WKPageSetPageStateClient(scene.page, nullptr);
+        OnAnotherThread([&] { scene.Load("<p>1", "https://example.test/1"); });
+    };
+    const auto loadSecond = [](const Scene& scene) { scene.Load("<p>2", "https://example.test/2"); };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        Scene expected("a second load on the main thread");
+        loadFirst(expected);
+        loadSecond(expected);
+        expected.Turn();
+
+        Scene scene("a second load that waits inside its callback");
+        loadFirst(scene);
+        Callback callback;
+        WKPageStateClientV0 client{};
+        client.base = {0, &callback};
+        client.didChangeActiveURL = &Callback::Wait;
+        WKPageSetPageStateClient(scene.page, &client.base);
+        std::thread other([&] { loadSecond(scene); });
+        callback.begun.get_future().wait();
+        scene.Turn();
+        RequireEvents(scene, "");
+        callback.mayReturn.set_value();
+        other.join();
+        scene.Turn();
+        RequireEvents(scene, expected.TakeEvents());
+    }
+}
+
 void TestAnswersAndLoadsOfAnotherThread() {
     const std::pair<const char*, Scene::Hook> questions[] = {
         {"contents", [](Scene& scene) { WKPageGetContentsAsString(scene.page, &scene, &AddContents); }},
@@ -4612,6 +4676,7 @@ int main() {
     TestCallsThatStop();
     TestCallsFromAnotherThread();
     TestOrderOfMessagesFromAnotherThread();
+    TestCallbackThatWaitsForTheMainRunLoop();
     TestAnswersAndLoadsOfAnotherThread();
     TestCallsInsideAnswers();
     TestPolicyAnswersOfAnotherThread();
