@@ -10,6 +10,8 @@
 #include <span>
 #include <stdexcept>
 
+#include "prx/libSceVideoOut/include/DualSenseMicrophone.hpp"
+
 namespace DualSenseHaptics {
 
 constexpr std::size_t ReportBytes = 142;
@@ -60,12 +62,13 @@ inline std::array<std::uint8_t, ReportBytes> Report(std::uint8_t sequence, std::
     return report;
 }
 
-inline std::array<std::uint8_t, PowerReportBytes> PowerReport(std::uint8_t sequence) {
+inline std::array<std::uint8_t, PowerReportBytes> PowerReport(std::uint8_t sequence, bool microphoneMuted) {
     std::array<std::uint8_t, PowerReportBytes> report{};
     report[0] = 0x31;
     report[1] = static_cast<std::uint8_t>((sequence & 0x0Fu) << 4u);
     report[2] = 0x10;
     report[4] = 0x02 | 0x20 | 0x40;
+    report[12] = microphoneMuted ? DualSenseMicrophone::MuteControl : 0x00;
     report[42] = 0x01;
     Sign(report);
     return report;

@@ -24,11 +24,15 @@ def run(executable, affinity, scale, select):
         words = line.split()
         if len(words) < 2 or "=" not in words[1]:
             continue
+        if words[0] in rows:
+            raise ValueError(f"{executable}: duplicate benchmark scenario {words[0]!r} on line {line_number}")
         metrics = {}
         for word in words[1:]:
             key, separator, raw = word.partition("=")
             if not separator or not key:
                 raise ValueError(f"{executable}: invalid benchmark output on line {line_number}: {line}")
+            if key in metrics:
+                raise ValueError(f"{executable}: duplicate metric {key!r} in {words[0]!r} on line {line_number}")
             try:
                 value = float(raw)
             except ValueError:
@@ -114,7 +118,7 @@ def main():
     cpu = next((key for key in samples["base"][0][names[0]] if key.startswith("cpu_")), None)
     if cpu is None:
         parser.exit(2, f"benchmark output does not report a cpu_* metric for scenario {names[0]!r}\n")
-    write_stdout(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}\n")
+    write_stdout(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'pairs':>7} {'change/base':>11}\n")
     for name in names:
         for metric in ("wall_ns", cpu, "late_us_p50", "late_us_p99", "early"):
             if metric not in samples["base"][0][name]:
@@ -123,8 +127,9 @@ def main():
             after = [run[name][metric] for run in samples["change"]]
             ratios = [a / b for a, b in zip(after, before) if b]
             ratio = f"{statistics.median(ratios):11.3f}" if ratios else f"{'-':>11}"
+            pairs = f"{len(ratios)}/{len(before)}"
             write_stdout(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
-                         f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio}\n")
+                         f"{statistics.median(after):12.1f} {spread(after):8.1f} {pairs:>7} {ratio}\n")
 
 
 if __name__ == "__main__":
