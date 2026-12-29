@@ -33,6 +33,12 @@ alignas(256) constexpr std::array<std::uint32_t, 9> GcnExport{
     0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 9> GcnExportInstance = [] {
+    auto code = GcnExport;
+    code[0] = 0x7e020d01u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 63> GcnGeometry{
     0x34100082, 0xe0305000, 0x80400908, 0xb0140100, 0xe0305000, 0x14400a08, 0xbf8c0000, 0x061612ff,
     0xbe800000, 0x061812ff, 0x3e800000, 0x7e1a02ff, 0xbe800000, 0x7e1c02ff, 0x3e800000, 0x7e1e0280,
@@ -138,7 +144,7 @@ GeometryConfiguration Points() {
     return geometry;
 }
 
-ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& target, ShaderStage stage, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::uint32_t& pushCursor, const GeometryConfiguration& geometry) {
+ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& target, ShaderStage stage, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::uint32_t& pushCursor, const GeometryConfiguration& geometry, const ShaderRecompiler::ShaderVertexStageInfo& vertexInfo = {}) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     std::optional<ShaderRecompiler::ShaderPixelStageInfo> pixel;
     std::optional<ShaderRecompiler::ShaderVertexStageInfo> vertex;
@@ -151,7 +157,7 @@ ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& t
         info.targetExportMapping.fill(0xe4u);
         pixel = info;
     } else {
-        vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+        vertex = vertexInfo;
         graphics = ShaderRecompiler::GraphicsCompileContext{0u, {}, std::nullopt, std::nullopt, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1}, std::nullopt, false, false, std::nullopt, geometry};
     }
     const auto layout = stage == ShaderStage::Fragment ? PixelPushLayout(pushCursor, target) : ShaderRecompiler::BindingLayout{0, 0, pushCursor, AgcDriver::Graphics::PipelinePushSlotBytes - pushCursor};
@@ -209,35 +215,15 @@ std::string PixelText(const std::array<std::uint8_t, 4>& pixel) {
     return text;
 }
 
-void RequireQuads(AgcDriver::VulkanDevice& device) {
-    const auto target = device.Target();
-    const auto geometry = Points();
-    std::uint32_t cursor = 0;
-    auto exporter = Compile(target, ShaderStage::Vertex, GcnExport, RingUserData, cursor, geometry);
-    auto rerouted = geometry;
-    rerouted.exports[1].target = 0x21u;
-    auto reroutedCursor = cursor;
-    auto reroutedProgram = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, reroutedCursor, rerouted);
-    auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry);
-    Require(reroutedCursor == cursor, "the rerouted geometry program takes other push constants");
-    auto fragment = Compile(target, ShaderStage::Fragment, PixelCode, {}, cursor, geometry);
+void ClearPixels() {
     for (std::size_t i = 0; i < Pixels.size(); i += 4) {
         for (std::size_t c = 0; c < 4; ++c) Pixels[i + c] = std::byte{Background[c]};
     }
-    std::uint32_t offset = 0;
-    const auto push = [&](const ShaderRecompiler::RecompileResult& result) {
-        const auto at = result.pushConstants.empty() ? 0u : offset;
-        offset += static_cast<std::uint32_t>(result.pushConstants.size());
-        return at;
-    };
-    const std::array<AgcDriver::Graphics::CompiledShader, 3> shaders{{
-        {ShaderStage::Vertex, &exporter, push(exporter)},
-        {ShaderStage::Geometry, &program, push(program)},
-        {ShaderStage::Fragment, &fragment, PixelPushOffset(offset, target)},
-    }};
+}
+
+AgcDriver::Graphics::State QuadState(const AgcDriver::Graphics::ShaderStages& stages) {
     AgcDriver::Graphics::State state{};
-    state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0xb0u, 64, 64, std::nullopt, std::nullopt, 1.0f, 64.0f};
-    state.stages.legacyGeometry = geometry;
+    state.stages = stages;
     state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, Pixels.size(), 0xe4u};
     state.colors = {state.color};
     state.hasColorTarget = true;
@@ -258,10 +244,40 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {0.25f, 0.25f, 0.25f, 0.25f};
+    return state;
+}
+
+void RequireQuads(AgcDriver::VulkanDevice& device) {
+    const auto target = device.Target();
+    const auto geometry = Points();
+    std::uint32_t cursor = 0;
+    auto exporter = Compile(target, ShaderStage::Vertex, GcnExport, RingUserData, cursor, geometry);
+    auto rerouted = geometry;
+    rerouted.exports[1].target = 0x21u;
+    auto reroutedCursor = cursor;
+    auto reroutedProgram = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, reroutedCursor, rerouted);
+    auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry);
+    Require(reroutedCursor == cursor, "the rerouted geometry program takes other push constants");
+    auto fragment = Compile(target, ShaderStage::Fragment, PixelCode, {}, cursor, geometry);
+    ClearPixels();
+    std::uint32_t offset = 0;
+    const auto push = [&](const ShaderRecompiler::RecompileResult& result) {
+        const auto at = result.pushConstants.empty() ? 0u : offset;
+        offset += static_cast<std::uint32_t>(result.pushConstants.size());
+        return at;
+    };
+    const std::array<AgcDriver::Graphics::CompiledShader, 3> shaders{{
+        {ShaderStage::Vertex, &exporter, push(exporter)},
+        {ShaderStage::Geometry, &program, push(program)},
+        {ShaderStage::Fragment, &fragment, PixelPushOffset(offset, target)},
+    }};
+    AgcDriver::Graphics::ShaderStages stages{AgcDriver::Graphics::ShaderPath::Vertex, 0xb0u, 64, 64, std::nullopt, std::nullopt, 1.0f, 64.0f};
+    stages.legacyGeometry = geometry;
+    const auto state = QuadState(stages);
     auto reroutedShaders = shaders;
     reroutedShaders[1].program = &reroutedProgram;
-    const auto draw = [&](std::span<const AgcDriver::Graphics::CompiledShader> stages) {
-        device.Draw(state, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true, 0, 0}, stages);
+    const auto draw = [&](std::span<const AgcDriver::Graphics::CompiledShader> programs) {
+        device.Draw(state, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true, 0, 0}, programs);
     };
     const auto requireRefused = [&](const std::string& when) {
         std::string reason;
@@ -364,6 +380,76 @@ AgcDriver::QueueState GeometryQueue() {
     queue.userConfig[0x242] = 1u;
     queue.shader[0xca] = 0u;
     return queue;
+}
+
+AgcDriver::QueueState InstancedGeometryQueue(std::uint32_t components, std::uint32_t stepRate) {
+    auto queue = GeometryQueue();
+    queue.shader[0xca] = components << 24u;
+    queue.context[0x2a8] = stepRate;
+    return queue;
+}
+
+void RequireStepRateDecode() {
+    using AgcDriver::Graphics::DecodeShaderStages;
+    Require(DecodeShaderStages(GeometryQueue()).instanceStepRate == 1u, "a GCN export program without VGT_INSTANCE_STEP_RATE_0 does not step once per instance");
+    for (const std::uint32_t rate : {1u, 2u, 3u, 0xffffffffu}) {
+        for (const std::uint32_t components : {1u, 2u, 3u}) {
+            AgcDriver::Graphics::State state{};
+            state.stages = DecodeShaderStages(InstancedGeometryQueue(components, rate));
+            Require(state.stages.legacyGeometry.has_value() && state.stages.instanceStepRate == rate, "a GCN export program that reads its instance does not take VGT_INSTANCE_STEP_RATE_0");
+            ShaderRecompiler::ShaderVertexStageInfo vertex{};
+            AgcDriver::Graphics::ApplyInstanceStepRate(state, vertex);
+            Require(vertex.instanceStepRate == rate, "the export stage info does not carry VGT_INSTANCE_STEP_RATE_0");
+        }
+    }
+    auto unread = InstancedGeometryQueue(0u, 0u);
+    unread.shader[0x4a] = 3u << 24u;
+    unread.context[0x2a9] = 5u;
+    Require(DecodeShaderStages(unread).instanceStepRate == 1u, "a GCN export program that reads no instance takes the instance step rates");
+    const auto refuses = [](const AgcDriver::QueueState& queue, const std::string& reason) {
+        std::string refusal;
+        try {
+            static_cast<void>(DecodeShaderStages(queue));
+        } catch (const std::exception& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find(reason) != std::string::npos, "a GCN export program's instance step rate was not refused with \"" + reason + "\": " + refusal);
+    };
+    refuses(InstancedGeometryQueue(1u, 0u), "GCN vertex instance step rate 0 of VGT_INSTANCE_STEP_RATE_0 is not implemented");
+    for (const std::uint32_t components : {2u, 3u}) {
+        auto queue = InstancedGeometryQueue(components, 2u);
+        queue.context[0x2a9] = 4u;
+        refuses(queue, "GCN vertex instance step rates other than 1 in VGT_INSTANCE_STEP_RATE_1 are not implemented");
+    }
+}
+
+void RequireInstanceStepRate(AgcDriver::VulkanDevice& device, std::uint32_t stepRate, std::uint32_t firstRed, std::uint32_t secondRed) {
+    constexpr std::uint32_t Instances = 4u;
+    const auto target = device.Target();
+    auto stages = AgcDriver::Graphics::DecodeShaderStages(InstancedGeometryQueue(1u, stepRate));
+    stages.legacyGeometry->exports = Points().exports;
+    const auto& geometry = *stages.legacyGeometry;
+    const auto state = QuadState(stages);
+    ShaderRecompiler::ShaderVertexStageInfo vertexInfo{};
+    AgcDriver::Graphics::ApplyInstanceStepRate(state, vertexInfo);
+    std::uint32_t cursor = 0;
+    const auto exporter = Compile(target, ShaderStage::Vertex, GcnExportInstance, RingUserData, cursor, geometry, vertexInfo);
+    const auto geometryPush = cursor;
+    const auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry, vertexInfo);
+    const auto pixelPush = PixelPushOffset(cursor, target);
+    const auto fragment = Compile(target, ShaderStage::Fragment, PixelCode, {}, cursor, geometry);
+    const std::array<AgcDriver::Graphics::CompiledShader, 3> shaders{{
+        {ShaderStage::Vertex, &exporter, 0u},
+        {ShaderStage::Geometry, &program, program.pushConstants.empty() ? 0u : geometryPush},
+        {ShaderStage::Fragment, &fragment, pixelPush},
+    }};
+    ClearPixels();
+    device.Draw(state, {reinterpret_cast<std::uintptr_t>(Indices.data()), 1u, 2, Instances, 0, true, 0, 0}, shaders);
+    device.WaitIdle();
+    for (const auto [centre, red] : {std::pair{-0.5f, firstRed}, std::pair{0.5f, secondRed}}) {
+        const auto pixel = PixelAt(centre, 0.0f);
+        Require(pixel[0] + 1u >= red && pixel[0] <= red + 1u, "with VGT_INSTANCE_STEP_RATE_0 " + std::to_string(stepRate) + " the quad at " + std::to_string(centre) + " is " + PixelText(pixel) + ", expected red " + std::to_string(red) + ": the export program's v1 is not the instance divided by the step rate");
+    }
 }
 
 void RequireStageDecode() {
@@ -479,6 +565,7 @@ int main() {
         ShaderRecompiler::SetGcnGuestShaders(true);
         RequireCopyLayout();
         RequireStageDecode();
+        RequireStepRateDecode();
         RequireProgramDecode();
         ShaderRecompiler::SetGcnGuestShaders(false);
         auto device = OpenVulkanTestDevice();
@@ -490,6 +577,9 @@ int main() {
         ShaderRecompiler::SetGcnGuestShaders(true);
         RequireGeometryMessages(device->Target());
         RequireQuads(*device);
+        RequireInstanceStepRate(*device, 1u, 80u, 48u);
+        RequireInstanceStepRate(*device, 2u, 144u, 80u);
+        RequireInstanceStepRate(*device, 3u, 208u, 48u);
         ShaderRecompiler::SetGcnGuestShaders(false);
         device.reset();
         std::puts("GCN geometry tests passed");
