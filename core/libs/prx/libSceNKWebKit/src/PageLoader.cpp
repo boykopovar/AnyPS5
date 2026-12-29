@@ -282,6 +282,7 @@
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfRunLoopExports.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
@@ -291,6 +292,7 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
+#include "prx/libSceNKWebKit/src/WtfRunLoopAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -568,7 +570,7 @@ PageLoader::MessageHold::~MessageHold() noexcept(false) {
 }
 
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
-    : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(Link{&page, nullptr})) {
+    : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(&page)) {
     this->process->pages.push_back(&page);
     static_cast<PageGroup&>(*page.configuration->pageGroup).pages.push_back(&page);
     page.preferences = page.configuration->preferences;
@@ -716,18 +718,12 @@ void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFun
             const auto presenting = asked.lock();
             return link->page && !link->page->isClosed && presenting && presenting->running;
         };
-        if (!isAwaited()) {
-            if (ProgramWebKitVersion() == WebKitVersion::V616) callback(nullptr, context);
-            return;
-        }
         link->presentationCallback.emplace(callback, context);
+        if (!isAwaited()) return link->EndPresentation();
         FireTimerOnMainRunLoop([link, isAwaited, timer = ++link->lastPresentationTimer] {
-            link->heldMessages.push_back([link, isAwaited, timer] {
-                if (!isAwaited() || link->lastPresentationTimer != timer) return;
-                const auto protectedPage = Retained<Page>::Share(link->page);
-                link->Present();
-            });
-            link->DeliverHeldMessage();
+            if (link->waitingTasks || !isAwaited() || link->lastPresentationTimer != timer) return;
+            const auto protectedPage = Retained<Page>::Share(link->page);
+            link->Present();
         });
     });
 }
@@ -954,8 +950,13 @@ void PageLoader::dispatchInOrder(std::function<void()> message) {
 }
 
 void PageLoader::runInOrder(std::function<void()> task) {
-    if (_ZN3WTF13isMainRunLoopEv()) task();
-    else dispatchInOrder(std::move(task));
+    if (_ZN3WTF13isMainRunLoopEv() && !link->waitingTasks) return task();
+    ++link->waitingTasks;
+    dispatchInOrder([link = link, task = std::move(task)] {
+        --link->waitingTasks;
+        task();
+    });
+    WtfAbi::WakeUpRunLoop(*_ZN3WTF7RunLoop4mainEv());
 }
 
 std::function<void()> PageLoader::deliveryOf(Message message) const {

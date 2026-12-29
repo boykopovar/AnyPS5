@@ -202,6 +202,8 @@ private:
     using Message = std::function<void(PageLoader&)>;
 
     struct Link {
+        explicit Link(Page* page) : page(page) {}
+
         Page* page;
         Load document;
         DecodedDocument emptyDocument;
@@ -210,6 +212,7 @@ private:
         std::size_t pendingDeliveries = 0;
         std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
         std::uint64_t lastPresentationTimer = 0;
+        std::atomic<std::size_t> waitingTasks = 0;
 
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
