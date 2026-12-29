@@ -922,6 +922,7 @@ void StoreIntoTrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const s
     Require(log.find("not writable") == std::string::npos, "BDA store heap mirror: the write-back of " + what + " refused a read-trapped page:\n" + log);
     RequireAccepted(log, "a store into a page of " + what + " that was read-trapped before the write-back");
     RequireStored(heap, Trapped, "a store into a page of " + what + " that was read-trapped before the write-back");
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: " + what + " with a page read-trapped before the write-back was not heap mirrored");
     Require(Resident(heap) == resident, "BDA store heap mirror: " + what + " is " + (resident ? "copy-backed" : "resident"));
 }
 
