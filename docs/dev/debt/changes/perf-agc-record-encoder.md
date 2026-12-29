@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Cached raw command pointers beside the command encoder](../../../core/libs/prx/libSceAgcDriver/Graphics/src/CommandEncoder.cpp) (libSceAgcDriver) - the encoder keeps commands in submission order by intercepting the device table and by settling at `Context::Function` lookups (`BeforeCommandLookup`). A `vkCmd*` pointer taken from `context.deviceProc` or cached before the encoder patched the table bypasses both: called inside an open encoding window it records ahead of the window's queued commands, and from another thread it skips the `Defers` refusal. Every such site today runs outside a window or settles first (listed in the pull request). `DepthToStoragePass::Record` (DepthSurface.cpp) is correct only while no window opens on its path. Calls outside a window and raw calls into a batch whose replay failed still reach the driver; `Submit` never submits that batch. The end design routes every command-buffer call through one recording interface, with raw pointers private to the replay.
