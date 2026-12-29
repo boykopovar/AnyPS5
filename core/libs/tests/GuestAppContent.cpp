@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <fstream>
 #include <array>
+#include <atomic>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
@@ -24,6 +26,41 @@ static constexpr int ErrorBusy = static_cast<int>(0x80D90003);
 static constexpr int ErrorNotMounted = static_cast<int>(0x80D90004);
 static constexpr int ErrorGetStoreCountry = static_cast<int>(0x80D91000);
 static void Require(bool value) { if (!value) std::abort(); }
+
+static void QuerySpaceWhileFilesChange(const AppContentMountPoint& mount, const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory / "kept");
+    { std::ofstream file(directory / "kept" / "data.bin"); file << std::string(64 * 1024, 'k'); }
+    std::atomic<bool> stop = false;
+    std::atomic<unsigned> rounds = 0;
+    std::thread writer([&] {
+        while (!stop) {
+            for (int index = 0; index < 8; ++index) {
+                const auto folder = directory / ("part" + std::to_string(index));
+                std::error_code error;
+                std::filesystem::create_directory(folder, error);
+                { std::ofstream file(folder / "chunk.tmp"); file << "chunk"; }
+                { std::ofstream file(directory / ("chunk" + std::to_string(index))); file << "chunk"; }
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::create_directory(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(folder / "chunk.tmp", error);
+                std::filesystem::remove(folder, error);
+            }
+            ++rounds;
+        }
+    });
+    while (rounds == 0) std::this_thread::yield();
+    const unsigned firstRound = rounds;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (unsigned queries = 0; queries < 20 || rounds < firstRound + 10 || std::chrono::steady_clock::now() < deadline; ++queries) {
+        std::size_t available = 0;
+        Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0);
+        Require(available <= 2048 - 64 && available >= 2048 - 64 - 16);
+    }
+    stop = true;
+    writer.join();
+    Require(sceAppContentDownloadDataFormat(&mount) == 0);
+}
 
 int main() {
     static std::array<std::byte, 64> process{};
@@ -219,6 +256,7 @@ int main() {
     Require(sceAppContentDownload2Expand(1024 * 1024) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
     Require(download2Space == 2048);
+    QuerySpaceWhileFilesChange(download2Mount, download2Data);
     AppContentMountPoint download1Mount{};
     std::memcpy(download1Mount.data, "/download1", 11);
     const auto download1Data = ResolvePath_nid_no_patch("/download1");
