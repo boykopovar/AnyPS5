@@ -1283,17 +1283,10 @@ static bool ThrowsInvalidArgument(TFunction function) {
     return false;
 }
 
-template<class TFunction>
-static bool ThrowsLogicError(TFunction function) {
-    try {
-        function();
-    } catch (const std::invalid_argument&) {
-        return false;
-    } catch (const std::logic_error&) {
-        return true;
-    }
-    return false;
-}
+struct FullResponse : NKWebKit::WebCoreAbi::ResourceResponseStatusLayout {
+    std::array<std::byte, 280 - sizeof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout)> rest;
+};
+static_assert(sizeof(FullResponse) == 280);
 
 static std::uintptr_t gBodyWriteWatchStart = 0;
 static std::uintptr_t gBodyWriteWatchEnd = 0;
@@ -1410,7 +1403,7 @@ static void TestGuestPointers() {
     req.httpBody = nullptr;
 
     {
-        NKWebKit::WebCoreAbi::ResourceResponseStatusLayout response302{};
+        FullResponse response302{};
         response302.httpStatusCode = 302;
         auto postMethod = Make("POST");
         String postText(&postMethod);
@@ -1741,7 +1734,7 @@ static void TestReleasedSubstrings() {
 }
 
 static void TestRedirectStatusAndFlag() {
-    NKWebKit::WebCoreAbi::ResourceResponseStatusLayout response{};
+    FullResponse response{};
     response.httpStatusCode = 302;
     std::memset(reinterpret_cast<unsigned char*>(&response) + offsetof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout, httpStatusCode) + sizeof(short), 0x7f, 2);
     auto method = Make("POST");
