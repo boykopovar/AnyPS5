@@ -5738,7 +5738,7 @@ void TestStateClientOfAnotherThread() {
 }
 
 struct EndedByAnotherThread {
-    explicit EndedByAnotherThread(const void* page) : page(page) {
+    EndedByAnotherThread(const void* page, std::atomic<int>& callbacksLeft) : page(page), callbacksLeft(callbacksLeft) {
         WKPageNavigationClientV3 client{};
         client.base = {3, this};
         client.webProcessDidTerminate = &LoadAgain;
@@ -5751,17 +5751,18 @@ struct EndedByAnotherThread {
         WKPageLoadPlainTextString(page, Text("2").Get());
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
         while (!ended.starts && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+        --ended.callbacksLeft;
     }
 
     static void APS5_VABI Start(const void*, const void*, const void*, const void* clientInfo) {
         auto& ended = *const_cast<EndedByAnotherThread*>(static_cast<const EndedByAnotherThread*>(clientInfo));
+        if (ended.callbacksLeft) ended.isOvertaken = true;
         ++ended.starts;
-        if (ended.isEnding) ended.isOvertaken = true;
     }
 
     const void* page;
+    std::atomic<int>& callbacksLeft;
     std::atomic<int> starts{0};
-    std::atomic<bool> isEnding{false};
     std::atomic<bool> isOvertaken{false};
 };
 
@@ -5772,12 +5773,11 @@ void TestProcessesEndedByAnotherThread() {
         Scene second("process ended by another thread", false, first.page);
         for (const auto* scene : {&first, &second}) WKPageLoadPlainTextString(scene->page, Text("1").Get());
         RunUntilIdle();
-        EndedByAnotherThread clients[] = {EndedByAnotherThread(first.page), EndedByAnotherThread(second.page)};
-        for (auto& client : clients) client.isEnding = true;
+        std::atomic<int> callbacksLeft{2};
+        EndedByAnotherThread clients[] = {{first.page, callbacksLeft}, {second.page, callbacksLeft}};
         std::atomic<bool> hasReturned{false};
         std::thread other([&] {
             WKPageTerminate(first.page);
-            for (auto& client : clients) client.isEnding = false;
             hasReturned = true;
         });
         for (bool isLast = false; !isLast;) {
@@ -5785,6 +5785,7 @@ void TestProcessesEndedByAnotherThread() {
             RunUntilIdle();
         }
         other.join();
+        Require(!callbacksLeft);
         for (const auto& client : clients) Require(client.starts == 1 && !client.isOvertaken && ContentsOf(client.page) == "'2'");
     }
 }
