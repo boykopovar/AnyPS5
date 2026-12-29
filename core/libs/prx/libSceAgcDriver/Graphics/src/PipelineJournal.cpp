@@ -80,7 +80,7 @@ constexpr std::size_t fieldCount() {
     }
 }
 
-static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 42, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 43, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::ShaderInvocation>() == 15, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 32, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 
@@ -2145,12 +2145,13 @@ static std::filesystem::path NativeJournalPath(const std::filesystem::path& path
 
 namespace {
 
-struct ComputeJournalScan {
+struct JournalRecipeScan {
     bool complete = false;
     std::vector<JournalComputePipeline> pipelines;
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> graphics;
 };
 
-ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sameSourceVersion) {
+JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sameSourceVersion) {
     Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     Require(file.good(), "cannot open the pipeline journal");
@@ -2166,6 +2167,9 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
     std::map<std::pair<ShaderRecompiler::PipelineIdentity, bool>, std::set<std::uint64_t>> finished;
     auto cursor = padded(sizeof(FileHeader));
     bool validRecords = true;
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> graphics;
+    std::set<std::pair<ShaderRecompiler::PipelineIdentity, ShaderRecompiler::ShaderStage>> moduleStages;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, ShaderRecompiler::ShaderStage>> graphicsStages;
     for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
         RecordHeader record{};
         file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
@@ -2175,7 +2179,8 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
         constexpr std::size_t MaxZstdFrameHeaderBytes = 18u;
         std::array<std::byte, ModuleHeaderBytes + MaxZstdFrameHeaderBytes> prefix{};
         std::uint64_t hash = 0;
-        if (!readSpanPayload(file, record, prefix, nullptr, hash) || hash != record.payloadHash) break;
+        std::vector<std::byte> graphicsPayload;
+        if (!readSpanPayload(file, record, prefix, sameSourceVersion ? nullptr : &graphicsPayload, hash) || hash != record.payloadHash) break;
         const auto payload = std::span<const std::byte>(prefix).first(static_cast<std::size_t>(std::min<std::uint64_t>(record.payloadBytes, prefix.size())));
         if (record.kind == ModuleRecord) {
             if (payload.size() < ModuleHeaderBytes) break;
@@ -2183,6 +2188,7 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const auto stage = static_cast<ShaderRecompiler::ShaderStage>(reader.Raw<std::uint32_t>());
             const auto bytes = reader.Raw<std::uint32_t>();
+            moduleStages.emplace(identity, stage);
             if (stage == ShaderRecompiler::ShaderStage::Compute) {
                 const auto frame = payload.subspan(ModuleHeaderBytes);
                 if (frame.empty() || bytes == 0 || ZSTD_getFrameContentSize(frame.data(), frame.size()) != bytes) break;
@@ -2196,10 +2202,19 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
             if (reader.Done()) finished[{identity, pushConstants}].insert(ShaderRecompiler::ShaderDiskCache::BuildVersionFor(header.sourceVersion, frontTag(payload)));
         } else if (record.kind == ComputeRecord) {
             validRecords = false;
+        } else if (!sameSourceVersion) {
+            GraphicsPipelineRecipe recipe;
+            const auto encoded = recipeBytes(graphicsPayload);
+            if (encoded.empty() || !DecodeGraphicsPipelineRecipe(encoded, recipe)) validRecords = false;
+            else {
+                for (const auto& stage : recipe.stages) graphicsStages.emplace_back(stage.identity, stage.stage);
+                graphics[{encoded.begin(), encoded.end()}].insert(ShaderRecompiler::ShaderDiskCache::BuildVersionFor(header.sourceVersion, frontTag(graphicsPayload)));
+            }
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
-    ComputeJournalScan result{validRecords && cursor == size, {}};
+    JournalRecipeScan result{validRecords && cursor == size, {}, std::move(graphics)};
+    if (std::ranges::any_of(graphicsStages, [&](const auto& stage) { return !moduleStages.contains(stage); })) result.complete = false;
     for (const auto& [key, buildVersions] : finished) {
         const auto module = modules.find(key.first);
         if (module == modules.end()) {
@@ -2216,12 +2231,12 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
 }
 
 std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
-    auto scan = readComputeJournal(NativeJournalPath(path), true);
+    auto scan = readJournalRecipes(NativeJournalPath(path), true);
     Require(scan.complete, "the pipeline journal scan was incomplete");
     return std::move(scan.pipelines);
 }
 
-std::optional<std::vector<JournalComputePipeline>> ReadJournalComputeRecipes(const std::filesystem::path& path) {
+std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path) {
     try {
 #ifdef _WIN32
         std::error_code error;
@@ -2230,9 +2245,9 @@ std::optional<std::vector<JournalComputePipeline>> ReadJournalComputeRecipes(con
 #else
         const auto& native = path;
 #endif
-        auto scan = readComputeJournal(native, false);
+        auto scan = readJournalRecipes(native, false);
         if (!scan.complete) return std::nullopt;
-        return std::move(scan.pipelines);
+        return JournalPipelineRecipes{std::move(scan.pipelines), std::move(scan.graphics)};
     } catch (const std::exception&) {
         return std::nullopt;
     }

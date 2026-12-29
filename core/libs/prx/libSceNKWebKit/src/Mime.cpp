@@ -82,6 +82,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/MimeTypeSets.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -91,8 +93,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -225,6 +230,12 @@ NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> MakeFixedVector(st
     return res;
 }
 
+const void* ReturnMimeTypes(void* result, const NKWebKit::WtfAbi::CaseInsensitiveStringSet& (*set)(), std::initializer_list<const char*> items) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return &set();
+    if (!result) throw std::invalid_argument("null result of a MIME type list");
+    return std::construct_at(static_cast<NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral>*>(result), MakeFixedVector(items));
+}
+
 std::mutex g_schemeMutex;
 std::vector<std::string> g_localSchemes = {"file"};
 std::vector<std::string> g_secureSchemes = {"https", "about", "data", "wss"};
@@ -296,10 +307,22 @@ static const char* const kJavaScriptTypes[] = {
     "text/x-javascript"
 };
 
-bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+bool EqualsListedType(const NKWebKit::WtfAbi::StringImpl* impl, std::string_view type) {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? EqualIgnoringASCIICase(impl, type) : EqualLettersIgnoringASCIICase(impl, type);
+}
+
+bool HasJavaScriptTypeLetters(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kJavaScriptTypes) {
         if (EqualLettersIgnoringASCIICase(impl, t)) return true;
+    }
+    return false;
+}
+
+bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+    if (!impl) return false;
+    for (const char* t : kJavaScriptTypes) {
+        if (EqualsListedType(impl, t)) return true;
     }
     return false;
 }
@@ -399,7 +422,7 @@ static const char* const kUnsupportedTextTypes[] = {
 bool IsUnsupportedTextMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kUnsupportedTextTypes) {
-        if (EqualLettersIgnoringASCIICase(impl, t)) return true;
+        if (EqualsListedType(impl, t)) return true;
     }
     return false;
 }
@@ -593,7 +616,7 @@ constexpr std::string_view kSystemPreviewMIMETypes[] = {
 
 bool IsSystemPreviewMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (std::string_view literal : kSystemPreviewMIMETypes) {
-        if (EqualLettersIgnoringASCIICase(impl, literal)) return true;
+        if (EqualsListedType(impl, literal)) return true;
     }
     return false;
 }
@@ -714,8 +737,8 @@ void APS5_VABI _ZN7WebCore20LegacySchemeRegistry58registerURLSchemeAsAllowingDat
     AddScheme(g_databaseAccessSchemes, scheme.impl);
 }
 
-NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> APS5_VABI _ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv() {
-    return MakeFixedVector({"application/pdf", "text/pdf"});
+const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv(void* result) {
+    return ReturnMimeTypes(result, NKWebKit::WebCoreAbi::PdfMimeTypeSet, {"application/pdf", "text/pdf"});
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry13isXMLMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
@@ -787,13 +810,25 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6St
     return IsSupportedJSONMIMEType(mimeType.impl);
 }
 
-NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> APS5_VABI _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv() {
-    return MakeFixedVector({
+const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv(void* result) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616)
+        return ReturnMimeTypes(result, NKWebKit::WebCoreAbi::SupportedImageMimeTypeSet, {
+            "image/apng",
+            "image/bmp",
+            "image/gif",
+            "image/jpeg",
+            "image/jpg",
+            "image/png",
+            "image/vnd.microsoft.icon",
+            "image/webp",
+            "image/x-icon",
+            "image/x-xbitmap"
+        });
+    return ReturnMimeTypes(result, NKWebKit::WebCoreAbi::SupportedImageMimeTypeSet, {
         "image/apng",
         "image/bmp",
         "image/gif",
         "image/jpeg",
-        "image/jpg",
         "image/png",
         "image/vnd.microsoft.icon",
         "image/webp",
@@ -806,8 +841,8 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6S
     return IsSupportedImageMIMEType(mimeType.impl);
 }
 
-NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> APS5_VABI _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv() {
-    return MakeFixedVector({
+const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv(void* result) {
+    return ReturnMimeTypes(result, NKWebKit::WebCoreAbi::UnsupportedTextMimeTypeSet, {
         "text/calendar",
         "text/directory",
         "text/ldif",
@@ -826,8 +861,8 @@ NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> APS5_VABI _ZN7WebC
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl) return false;
-    return EqualLettersIgnoringASCIICase(mimeType.impl, "application/pdf")
-        || EqualLettersIgnoringASCIICase(mimeType.impl, "text/pdf")
+    return EqualsListedType(mimeType.impl, "application/pdf")
+        || EqualsListedType(mimeType.impl, "text/pdf")
         || IsPostScriptMIMEType(mimeType.impl);
 }
 
@@ -944,7 +979,7 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(co
     if (IsSupportedImageMIMEType(mimeType.impl)) return true;
     if (IsSupportedNonImageMIMEType(mimeType.impl)) return true;
     if (!mimeType.impl || mimeType.impl->length == 0) return false;
-    if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
+    if (HasJavaScriptTypeLetters(mimeType.impl)) return IsSupportedJavaScriptMIMEType(mimeType.impl) || StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/");
     if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
     if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) return !IsUnsupportedTextMIMEType(mimeType.impl);
     if (NormalizeImageMIMEType(mimeType.impl)[0] != '\0' || EqualIgnoringASCIICase(mimeType.impl, "image/webp")) return false;
@@ -984,6 +1019,11 @@ namespace NKWebKit::WebCoreAbi {
 bool ShouldTreatURLSchemeAsNoAccess(const WtfAbi::StringImpl* scheme) {
     std::lock_guard lock(g_schemeMutex);
     return HasScheme(g_noAccessSchemes, scheme);
+}
+
+bool ShouldTreatURLSchemeAsSecure(const WtfAbi::StringImpl* scheme) {
+    std::lock_guard lock(g_schemeMutex);
+    return HasScheme(g_secureSchemes, scheme);
 }
 
 bool ShouldPartitionCacheForURLScheme(const WtfAbi::StringImpl* scheme) {

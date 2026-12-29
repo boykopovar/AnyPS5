@@ -1424,8 +1424,17 @@ int SocketSendFlags(Socket& socket, int flags) {
 #endif
 }
 #ifdef _WIN32
+bool InternetDatagram(const Socket& socket) {
+    return socket.type == 2 && (socket.family == 2 || socket.family == 28);
+}
+bool WithoutLocalAddress(const Socket& socket) {
+    sockaddr_storage name{};
+    socklen_t size = sizeof(name);
+    return ::getsockname(socket.value, reinterpret_cast<sockaddr*>(&name), &size) != 0 && WSAGetLastError() == WSAEINVAL;
+}
 bool ReceiveWouldBlock(const Socket& socket) {
     if (socket.type == 1) return PeerConnected(socket);
+    if (InternetDatagram(socket)) return true;
     sockaddr_storage name{};
     socklen_t size = sizeof(name);
     return ::getsockname(socket.value, reinterpret_cast<sockaddr*>(&name), &size) == 0;
@@ -1853,7 +1862,17 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
 #ifndef _WIN32
     if (FailsWithKeptError(socket, flags)) return -1;
 #endif
-    std::int64_t received = CountReceive(socket, flags, receive);
+    const auto attempt = [&] {
+        std::int64_t result = CountReceive(socket, flags, receive);
+#ifdef _WIN32
+        if (result < 0 && WSAGetLastError() == WSAEINVAL && InternetDatagram(socket)) {
+            if (WithoutLocalAddress(socket)) WSASetLastError(WSAEWOULDBLOCK);
+            else result = CountReceive(socket, flags, receive);
+        }
+#endif
+        return result;
+    };
+    std::int64_t received = attempt();
     while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
         if (WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
@@ -1863,7 +1882,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
 #endif
             break;
         }
-        received = ReceiveEnded(socket) ? 0 : CountReceive(socket, flags, receive);
+        received = ReceiveEnded(socket) ? 0 : attempt();
     }
     return received;
 }

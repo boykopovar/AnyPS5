@@ -1997,6 +1997,21 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing operand"):
                     check_compile.syntax_arguments(bad, Path.cwd(), source)
 
+    def test_clang_compilation_database_fragments_are_not_syntax_check_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory).resolve()
+            source = build / "unit.c"
+            flags = ["-c", "unit.c", "-o", "unit.o", "-gen-cdb-fragment-path"]
+            (build / "flags.rsp").write_text(" ".join([*flags, "-other"]), encoding="utf-8")
+            for arguments in (["clang", *flags, "fragments"], ["clang", "@flags.rsp"]):
+                with self.subTest(arguments=arguments):
+                    entry = {"directory": str(build), "file": "unit.c", "arguments": arguments}
+                    self.assertEqual(check_compile.compilation_output(entry), "unit.o")
+                    self.assertEqual(check_compile.syntax_arguments(arguments, build, source),
+                                     ["clang", "-fsyntax-only", str(source)])
+            with self.assertRaisesRegex(ValueError, "missing operand"):
+                check_compile.syntax_arguments(["clang", "-gen-cdb-fragment-path"], build, source)
+
     def test_syntax_arguments_skip_gcc_auxiliary_report_options(self):
         compiler = shutil.which("gcc")
         if not compiler:

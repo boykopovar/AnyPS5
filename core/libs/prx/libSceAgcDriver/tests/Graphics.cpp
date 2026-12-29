@@ -1,4 +1,6 @@
 #include "AllocationCounter.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -5383,13 +5385,16 @@ void multisampleTests() {
         for (const auto input : {ShaderRecompiler::PixelInput::PerspectiveCentroid, ShaderRecompiler::PixelInput::LinearCentroid, ShaderRecompiler::PixelInput::PerspectiveSample, ShaderRecompiler::PixelInput::LinearSample, ShaderRecompiler::PixelInput::Ancillary, ShaderRecompiler::PixelInput::SampleCoverage}) expectFailure([&] { DecodeState(withInputs(eqaaStencil, {input})); }, "fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input");
         refuses([](auto& refused) { refused.context[0x203] = 0x150u; refused.context[0x1c4] = 9u; }, "fewer samples than the rasterizer with a depth or sample-mask export");
         refuses([](auto& refused) { refused.context[0x201] = 0x02052202u; }, "fewer samples than the rasterizer with overrasterization");
-        refuses([](auto& refused) { refused.context[0x200] = 0x007007c3u; }, "fewer samples than the rasterizer with a depth test and Z interpolation");
+        refuses([](auto& refused) { refused.context[0x200] = 0x007007c3u; refused.context[0x201] = 0x00092202u; }, "fewer samples than the rasterizer with a depth test and source Z interpolation");
         refuses([](auto& refused) { refused.context[0x292] = 2u; }, "a multisampled depth target rasterized without MSAA_ENABLE with Z interpolation");
         auto testedWithoutInterpolation = eqaaStencil;
         testedWithoutInterpolation.context[0x200] = 0x007007c3u;
         testedWithoutInterpolation.context[0x201] = 0x00012202u;
         state = DecodeState(testedWithoutInterpolation);
         Require(state.samples == 2 && state.depthTest, "a depth test into a two-sample depth target under a four-sample rasterizer without Z interpolation was refused");
+        testedWithoutInterpolation.context[0x201] = 0x00052202u;
+        state = DecodeState(testedWithoutInterpolation);
+        Require(state.samples == 2 && state.depthTest && state.leadingSamples, "a depth test into a two-sample depth target under a four-sample rasterizer with INTERPOLATE_COMP_Z did not rasterize the two stored samples");
         auto eightSamples = eqaaStencil;
         eightSamples.context[0x2f8] = 0x00300003u;
         eightSamples.context[0x010] = 0x8000018bu;
@@ -5797,6 +5802,16 @@ void multisampleTests() {
     auto packed = rasterizedResolve;
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (6u << 2u);
     expectFailure([&] { DecodeColorMetadataPass(packed); }, "CB resolves of 10_11_11 unorm color targets");
+    auto nibbles = rasterizedResolve;
+    for (const auto offset : {0x31cu, 0x32bu}) nibbles.context[offset] = (nibbles.context[offset] & ~0x41f7cu) | (19u << 2u) | (2u << 11u);
+    const auto nibblePass = DecodeColorMetadataPass(nibbles);
+    Require(nibblePass.has_value() && nibblePass->mode == ColorMetadataPass::Mode::Resolve && nibblePass->source.has_value() && nibblePass->source->packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && nibblePass->targets.size() == 1, "a CB resolve of a 4_4_4_4 unorm target was refused");
+    auto oneSample = nibbles;
+    oneSample.context[0x31d] = 0x1000u;
+    oneSample.context[0x292] &= ~1u;
+    expectFailure([&] { DecodeColorMetadataPass(oneSample); }, "4_4_4_4 unorm color target that stores one sample");
+    nibbles.context[0x32b] |= 0x40000u;
+    expectFailure([&] { DecodeColorMetadataPass(nibbles); }, "4_4_4_4 unorm color targets of different layouts or ROUND_MODE");
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (7u << 2u) | (7u << 8u) | (2u << 11u) | 0x40000u;
     const auto floatPass = DecodeColorMetadataPass(packed);
     Require(floatPass.has_value() && floatPass->mode == ColorMetadataPass::Mode::Resolve && floatPass->source.has_value() && floatPass->source->packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && floatPass->source->samples == 2 && floatPass->targets.size() == 1, "a CB resolve of an 11_11_10 float target was refused");
@@ -6139,6 +6154,41 @@ void eqaaColorTargetTests() {
     queue = eqaa();
     queue.context[0x3a0] = 0x100u;
     expectFailure([&] { DecodeState(queue); }, "invalid FMASK address extension");
+    {
+        const auto plain = [&] {
+            auto uncompressed = eqaa();
+            uncompressed.context[0x31c] = 0x00009028u;
+            uncompressed.context[0x201] = 0x00052202u;
+            for (std::uint32_t pixel = 0; pixel < 4; ++pixel) uncompressed.context[0x2fe + pixel * 4u] = 0x22eea66au;
+            for (const auto offset : {0x31fu, 0x398u, 0x321u, 0x3a0u}) uncompressed.context.erase(offset);
+            return uncompressed;
+        };
+        auto uncompressed = plain();
+        std::vector<AgcDriver::Graphics::RegisterRead> plainReads;
+        {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&plainReads);
+            state = DecodeState(uncompressed);
+        }
+        for (const auto read : plainReads) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a register the decode of an uncompressed EQAA target reads: " + std::to_string(read.offset));
+        Require(state.samples == 2 && state.leadingSamples && state.colors.size() == 1 && state.colors[0].samples == 2 && state.colors[0].coverageSamples == 2 && state.colors[0].eqaaFragments == 0 && state.colors[0].fmaskAddress == 0 && state.colors[0].cmaskAddress == 0, "a 4-sample 2-fragment target without FMASK (PPSA24156) did not decode as a two-sample target drawn at the leading samples");
+        Require(state.customSampleLocations && state.sampleLocations[0] == 0x6au && state.sampleLocations[1] == 0xa6u && state.sampleLocations[2] == 0u, "a 4-sample 2-fragment target without FMASK did not take coverage samples 0 and 1's locations");
+        Require(AgcDriver::Graphics::DrawRejection(uncompressed, false).empty(), "the precheck refused a draw into a 4-sample 2-fragment target without FMASK");
+        uncompressed.context[0x31d] = 0x00013000u;
+        uncompressed.context[0x2f8] = 0x00300003u;
+        for (std::uint32_t pixel = 0; pixel < 4; ++pixel) uncompressed.context[0x2ff + pixel * 4u] = 0x9773f95bu;
+        state = DecodeState(uncompressed);
+        Require(state.samples == 4 && state.colors[0].samples == 4, "an 8-sample 4-fragment target without FMASK did not decode as a four-sample target");
+        const auto refuses = [&](auto change, std::string_view reason) {
+            auto refused = plain();
+            change(refused);
+            expectFailure([&] { DecodeState(refused); }, reason);
+        };
+        refuses([](auto& refused) { refused.context[0x31c] = 0x10009028u; }, "fewer fragments than samples (EQAA) are supported only with FMASK");
+        refuses([](auto& refused) { refused.context[0x31d] = 0x00013000u; }, "a color target's sample count differs from the rasterizer's");
+        refuses([](auto& refused) { refused.context[0x292] = 2u; }, "a color target's sample count differs from the rasterizer's");
+        refuses([](auto& refused) { refused.context[0x293] = 0x10000u; }, "fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
+        refuses([](auto& refused) { refused.context[0x2dc] = 0x0000aa01u; }, "fewer samples than the rasterizer is unsupported with alpha-to-coverage");
+    }
 
     queue = eqaa();
     queue.context[0x0] = 0;
@@ -6149,6 +6199,12 @@ void eqaaColorTargetTests() {
     queue.context[0x3b1] = queue.context[0x3b0];
     queue.context[0x3b9] = queue.context[0x3b8];
     const auto pass = DecodeColorMetadataPass(queue);
+    auto plainResolve = queue;
+    plainResolve.context[0x31c] = 0x00008028u;
+    const auto plainPass = DecodeColorMetadataPass(plainResolve);
+    Require(plainPass.has_value() && plainPass->mode == ColorMetadataPass::Mode::Resolve && plainPass->source.has_value() && plainPass->source->samples == 2 && plainPass->source->eqaaFragments == 0, "a CB resolve of a 4-sample 2-fragment target without FMASK did not decode with its two stored samples");
+    plainResolve.context[0x31d] = 0x00013000u;
+    expectFailure([&] { DecodeColorMetadataPass(plainResolve); }, "CB resolve from a target whose sample count differs from the rasterizer's");
     Require(pass.has_value() && pass->mode == ColorMetadataPass::Mode::Resolve && pass->source.has_value() && pass->source->samples == 4 && pass->source->eqaaFragments == 2 && pass->targets.size() == 1 && pass->targets[0].samples == 1 && pass->targets[0].eqaaFragments == 0, "a CB resolve of an EQAA target did not decode with the target's coverage samples");
 
     ColorTarget target{};
@@ -6365,7 +6421,7 @@ void multisampledDepthTests() {
     Require(DecodeState(queue).colors[0].fmaskAddress == 0u, "an uncompressed one-fragment color target noted an FMASK address");
     queue = oneFragment();
     queue.context[0x31d] = 0xa000;
-    expectFailure([&] { DecodeState(queue); }, "fewer fragments than samples (EQAA) are supported only with FMASK");
+    expectFailure([&] { DecodeState(queue); }, "a color target's sample count differs from the rasterizer's");
     queue = oneFragment();
     queue.context[0x31d] = 0x8000;
     expectFailure([&] { DecodeState(queue); }, "color targets with more fragments than samples are unsupported");
@@ -12277,6 +12333,99 @@ void staticDiscardPipelineTests() {
     }
     ClearPipelineLibraries(context.device);
     Require(mock.live == 0, "static discard pipeline tests leaked Vulkan objects");
+}
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::shared_ptr<const ShaderRecompiler::RecompileResult> PatchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
+        return Driver::patchDataWords(variant, words);
+    }
+};
+
+}
+
+namespace {
+
+void relocatedStageInputTests() {
+    using namespace AgcDriver::Graphics;
+    using ShaderRecompiler::ShaderStage;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-relocated-stage-inputs-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_INPUTS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_INPUTS", "1", 1);
+#endif
+    Require(PipelineInputsEnabled(), "the input store is disabled for the relocated stage fixture");
+    std::filesystem::create_directories(PipelineInputsPath().parent_path());
+    const auto replay = StartPipelineJournalReplay({}, 0x5eed'0000'0000'0004ull, {});
+    Require(replay != nullptr, "the replay of the absent journal did not start");
+    replay->Wait();
+
+    const std::array code{0xbf810000u};
+    const std::array memory{ShaderRecompiler::MemoryRegion{0x3000, std::as_bytes(std::span(code))}};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderStage::Vertex, 0x3000, code, 0, {}};
+    request.context.waveSize = 32;
+    request.graphics.emplace();
+    auto compiled = std::make_shared<ShaderRecompiler::RecompileResult>();
+    compiled->runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    compiled->spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 1u, 0u};
+    compiled->bindings.emplace_back().guestDescriptor = std::vector<std::uint32_t>(8u, 1u);
+    const auto source = RecordGraphicsPipelineStageInput(request, memory, compiled, nullptr);
+    Require(source != nullptr && source != compiled, "the stage was not captured with its request");
+
+    AgcDriver::DriverDetail::DispatchVariant variant;
+    variant.compiled = source;
+    variant.flatBinding = 0;
+    variant.dataPositions = {1u};
+    variant.dataSlots = {3u};
+    const std::vector<std::uint32_t> words{10u, 11u};
+    const auto patched = AgcDriver::DriverDetail::DriverTestAccess::PatchDataWords(variant, words);
+    Require(patched->bindings.front().guestDescriptor == std::vector<std::uint32_t>{1u, 1u, 1u, 11u, 1u, 1u, 1u, 1u}, "a data hit did not take the current data words");
+    variant.descriptorPatches = {{0u, 5u, 77u}};
+    AgcDriver::DriverDetail::Driver::applyShaderDataPatches(variant, &words);
+    Require(!variant.PatchesPending() && variant.compiled != source && variant.compiled->bindings.front().guestDescriptor == std::vector<std::uint32_t>{1u, 1u, 1u, 11u, 1u, 77u, 1u, 1u},
+            "a relocated stage did not take its moved user words and the current data words together");
+    Require(source->bindings.front().guestDescriptor == std::vector<std::uint32_t>(8u, 1u), "patching a stage changed its source");
+
+    const std::shared_ptr<Pipeline> pipeline(std::make_shared<int>(), nullptr);
+    const auto record = [&](const ShaderRecompiler::RecompileResult& program, VkPrimitiveTopology topology) {
+        State state{};
+        state.topology = topology;
+        const std::array<CompiledShader, 1> shaders{{{ShaderStage::Vertex, &program, 0}}};
+        RecordGraphicsPipelineInputs({}, state, {}, PipelineSetLayouts{}, shaders, VK_IMAGE_LAYOUT_GENERAL, pipeline);
+    };
+    record(*patched, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    record(*variant.compiled, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+    FlushPipelineInputs();
+    const auto stored = ReadPipelineInputs(PipelineInputsPath());
+    Require(stored.headerValid && !stored.recordErrors && stored.requests.size() == 1 && stored.graphics.size() == 2, "the two draws did not record one request and two recipes");
+    for (const auto& graphics : stored.graphics) {
+        GraphicsPipelineRecipe recipe;
+        Require(DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && graphics.stages.size() == 1 && graphics.stages.front().request == stored.requests.front().id, "a patched stage lost the request of its source");
+        const bool relocated = recipe.state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        Require(graphics.stages.front().substitution == (relocated ? PipelineInputSubstitution::Copied : PipelineInputSubstitution::None),
+                relocated ? "a relocated stage was recorded as an exact match of its source's request" : "a data hit was recorded as a copied stage");
+    }
 }
 
 void pipelineLibraryNarrowKeyTests() {
@@ -21608,6 +21757,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-journal" || std::string_view(argv[1]) == "--pipeline-journal-long-paths" || std::string_view(argv[1]) == "--pipeline-journal-extended-paths")) {
             pipelineJournalTests(std::string_view(argv[1]) != "--pipeline-journal", std::string_view(argv[1]) == "--pipeline-journal-extended-paths");
             std::cout << "pipeline journal recipe, record and replay tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-inputs-relocated-stage") {
+            relocatedStageInputTests();
+            std::puts("relocated stage input tests passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-narrow-keys") {

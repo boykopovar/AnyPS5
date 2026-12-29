@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -113,7 +115,11 @@ struct JournalComputePipeline {
     std::uint64_t device = 0;
     std::vector<std::uint64_t> buildVersions;
 };
-[[nodiscard]] std::optional<std::vector<JournalComputePipeline>> ReadJournalComputeRecipes(const std::filesystem::path& path);
+struct JournalPipelineRecipes {
+    std::vector<JournalComputePipeline> compute;
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> graphics;
+};
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
 [[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
 void ReportPipelineJournal() noexcept;

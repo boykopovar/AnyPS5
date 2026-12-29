@@ -9,6 +9,7 @@
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 #include "SceTypes.hpp"
 
 #include <array>
@@ -114,7 +115,7 @@ std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
     if (!initialized) {
         return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? Hmd2::NotInitialized : Hmd2::ParameterNull;
     }
-    localInfo.status = Hmd2::DeviceStatus::NotDetected;
+    localInfo.status = AgcDriverOpenXrSessionActive_nid_no_patch() ? Hmd2::DeviceStatus::Ready : Hmd2::DeviceStatus::NotDetected;
     if (ApplicationCompiledSdkVersion() < Hmd2::UserIdSdkVersion) localInfo.userId = -1;
     localInfo.panelWidth = 4000;
     localInfo.panelHeight = 2040;
@@ -148,8 +149,12 @@ Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionQuerySeeThroughBufferSizeAlign() {
 }
 
 std::int32_t APS5_VABI sceHmd2Initialize(const void* param) {
-    (void)param;
-    return Hmd::UnsupportedFeature;
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) return Hmd::UnsupportedFeature;
+    std::lock_guard lock(stateMutex);
+    if (initialized) return Hmd2::AlreadyInitialized;
+    if (!param) return Hmd2::ParameterNull;
+    initialized = true;
+    return 0;
 }
 
 std::int32_t APS5_VABI sceHmd2GetFieldOfView(std::int32_t handle, Hmd2::FieldOfView* fieldOfView) {
@@ -250,7 +255,7 @@ int APS5_VABI sceHmd2ReprojectionBeginFrame(std::uint64_t frameId) {
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -259,7 +264,7 @@ int APS5_VABI sceHmd2ReprojectionDisableMirroring() {
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -268,7 +273,7 @@ int APS5_VABI sceHmd2ReprojectionDisableVrMode() {
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -277,7 +282,7 @@ int APS5_VABI sceHmd2ReprojectionEnableMirroring(const Hmd2::MirroringParameter*
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -287,7 +292,7 @@ int APS5_VABI sceHmd2ReprojectionEnableVrMode(std::uint64_t mode) {
     if (mode != Hmd2::OutputMode89_91Hz && mode != Hmd2::OutputMode119_88Hz) {
         return Hmd2::VideoOutInvalidValue;
     }
-    return Hmd2::VideoOutNoDevice;
+    return AgcDriverOpenXrSessionActive_nid_no_patch() ? 0 : Hmd2::VideoOutNoDevice;
 }
 
 Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionGetMirroringDisplayBufferSizeAlign() {
@@ -356,7 +361,7 @@ int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption*
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -384,7 +389,7 @@ int APS5_VABI sceHmd2ReprojectionSetRenderConfig(std::uint64_t flags, std::uint6
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
     if ((flags & ~(1ull | (1ull << 32))) != 0 || reserved != 0 || reserved2 != 0) return Hmd2::ParameterInvalid;
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
