@@ -3,6 +3,8 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -19,6 +21,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -871,6 +874,114 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     return 0;
 }
 
+struct RecordedWrite {
+    const char* name;
+    bool byImage;
+    bool saved;
+    bool cleared;
+};
+
+std::optional<bool> EvictBehindRecordedWrite(GuestSurface& surface, const AgcDriver::Graphics::Context& context, const RecordedWrite& write) {
+    using AgcDriver::Graphics::HostImportFor;
+    using AgcDriver::Graphics::RecordMemoryBarrier;
+    constexpr VkAccessFlags AnyAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    constexpr std::array values{1.0f, 2.0f, 3.0f};
+    const auto address = surface.Address();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::Recorder recorder(context);
+    recorder.Activate();
+    std::memset(surface.Data() + UnitBytes, 0, UnitBytes);
+    FillGuest(surface, 0, Texels(UnitBytes, 14));
+    auto resource = StorageSurface(address, Width);
+    if (write.cleared) {
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dccAddress = address + UnitBytes;
+    }
+    const auto image = StorageTexture::Create(context, *context.detiler, resource, 0);
+    Require(image->GuestBytes() == UnitBytes, "eviction behind a recorded write: the image is not one 64 KiB unit");
+    recorder.Sync();
+    const auto record = [&](const std::function<void(VkCommandBuffer)>& command) {
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, AnyAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+        command(commands);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, AnyAccess);
+    };
+    const auto draw = [&](float value) {
+        record([&](VkCommandBuffer commands) {
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const VkClearColorValue color{{value, 0.0f, 0.0f, 1.0f}};
+            recorder.Keep(image);
+            context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+        });
+        image->MarkDirty();
+    };
+    if (write.saved) {
+        draw(values[0]);
+        StorageTexture::FlushAllPending("idle");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto* import = HostImportFor(context, address, UnitBytes);
+    while (import != nullptr && !AgcDriver::GuestMemory::Watched(address, UnitBytes) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        import = HostImportFor(context, address, UnitBytes);
+    }
+    if (import == nullptr || !AgcDriver::GuestMemory::Watched(address, UnitBytes)) return std::nullopt;
+    const auto word = [&] {
+        float value = 0.0f;
+        std::memcpy(&value, surface.Data(), sizeof(value));
+        return value;
+    };
+    const auto before = word();
+    if (write.byImage) {
+        draw(values[1]);
+        image->WriteBack();
+    } else {
+        record([&](VkCommandBuffer commands) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &values[1], sizeof(bits));
+            context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, AgcDriver::Graphics::HostImportOffset(*import, address), UnitBytes, bits);
+        });
+        recorder.NotePendingWrite(address, UnitBytes);
+        AgcDriver::GuestMemory::MarkWritten(address, UnitBytes);
+    }
+    draw(values[2]);
+    Require(recorder.PendingWriteOverlaps(address, UnitBytes) && word() == before, "eviction behind a recorded write: the older write is not waiting in the recorder");
+    Require(StorageTexture::FindPending(address, UnitBytes) == image, "eviction behind a recorded write: the newest results are not pending");
+    image->Evict("cache eviction");
+    std::vector<float> stored(UnitBytes / sizeof(float));
+    AgcDriver::GuestMemory::Read(address, std::as_writable_bytes(std::span(stored)));
+    const auto newest = std::ranges::count(stored, values[2]);
+    const auto older = std::ranges::count(stored, values[1]);
+    std::printf("eviction behind a recorded write, %s: %td of %zu texels hold the newest results, %td the older ones\n", write.name, newest, stored.size(), older);
+    recorder.Sync();
+    return static_cast<std::size_t>(newest) == stored.size();
+}
+
+int EvictBehindRecordedWrites(GuestSurface& surface) {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    constexpr RecordedWrite writes[]{
+        {"a direct store of the image", true, false, false},
+        {"a direct store of an image with saved guest bytes", true, true, false},
+        {"a buffer write under the image", false, false, false},
+        {"a buffer write under an image with saved guest bytes", false, true, false},
+        {"a buffer write under a fast-cleared image", false, false, true},
+    };
+    bool stored = true;
+    for (const auto& write : writes) {
+        const auto newest = EvictBehindRecordedWrite(surface, device->graphicsContext(), write);
+        device->WaitIdle();
+        if (!newest) {
+            std::puts("eviction behind a recorded write skipped: the guest surface has no write-watched host import");
+            return VulkanTestSkipped;
+        }
+        stored = stored && *newest;
+    }
+    Require(stored, "eviction behind a recorded write: the eviction of an image lost its newest results");
+    std::puts("eviction behind a recorded write test passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -888,6 +999,7 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--two-pending-write-back") return TwoPendingWriteBack(surface);
         if (argc > 1 && std::string(argv[1]) == "--overlapping-pending-order") return OverlappingPendingOrder(surface, false);
         if (argc > 1 && std::string(argv[1]) == "--overlapping-pending-order-imported") return OverlappingPendingOrder(surface, true);
+        if (argc > 1 && std::string(argv[1]) == "--evict-behind-recorded-write") return EvictBehindRecordedWrites(surface);
 
         Produce(surface);
         IdleStore();
