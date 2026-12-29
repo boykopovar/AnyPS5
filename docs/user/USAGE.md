@@ -651,7 +651,9 @@ Set `ANYPS5_MUTE_ON_FOCUS_LOSS=1` to mute the audio while the display window has
 
 The keys work while the display window has focus. Not measured on a real audio device or on a console.
 
-Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the app with an error naming the variable.
+Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. `sceAudioInGetSilentState` reports the mute meanwhile. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the app with an error naming the variable.
+
+The mute button of a DualSense mutes the controller's microphone and turns on its orange light; a second press undoes both. While the controller of player 1 is muted, the title also gets silent microphone samples, whichever host microphone it records from, and `sceAudioInGetSilentState` reports the mute. A controller starts unmuted each time it connects. If a muted controller disconnects, the microphone stays silent until a controller connects again. The sound the title plays is not affected. An `SDLButton:misc1` line in [the input mapping](INPUT_MAPPING.md) replaces this: `SDLButton:misc1 = None` turns the mute button off.
 
 ### GPU selection
 
