@@ -16,8 +16,8 @@ void Require(bool condition) {
 void TestPreInitializationBounds() {
     for (int handle : {-1000, -100, -2, -1, 0, 1, 2, 3, 4, 10, 32, 33, 100, PAD_REMOTE_HANDLE, PAD_SPECIAL_HANDLE, 9999}) {
         for (bool enable : {false, true}) {
-            Require(scePadSetAngularVelocityDeadbandState(handle, enable) == PAD_ERROR_INVALID_HANDLE);
-            Require(scePadSetAngularVelocityBiasCorrectionState(handle, enable) == PAD_ERROR_INVALID_HANDLE);
+            Require(scePadSetAngularVelocityDeadbandState(handle, enable) == PAD_ERROR_NOT_INITIALIZED);
+            Require(scePadSetAngularVelocityBiasCorrectionState(handle, enable) == PAD_ERROR_NOT_INITIALIZED);
         }
     }
 
@@ -181,8 +181,8 @@ void TestClosedStandardHandleBehavior() {
     const int handle1 = 2;
 
     Require(scePadClose_nid_postfix(handle1) == PAD_OK);
-    Require(scePadSetAngularVelocityDeadbandState(handle1, true) == PAD_OK);
-    Require(scePadSetAngularVelocityDeadbandState(handle1, false) == PAD_OK);
+    Require(scePadSetAngularVelocityDeadbandState(handle1, true) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetAngularVelocityDeadbandState(handle1, false) == PAD_ERROR_INVALID_HANDLE);
 
     for (int invalid : {-100, -1, 0, 3, 4, 10, 32, 33, 9999}) {
         Require(scePadSetAngularVelocityDeadbandState(invalid, true) == PAD_ERROR_INVALID_HANDLE);
@@ -190,8 +190,11 @@ void TestClosedStandardHandleBehavior() {
     }
 
     Require(scePadClose_nid_postfix(handle0) == PAD_OK);
-    Require(scePadSetAngularVelocityDeadbandState(handle0, true) == PAD_OK);
-    Require(scePadSetAngularVelocityDeadbandState(handle0, false) == PAD_OK);
+    Require(scePadSetAngularVelocityDeadbandState(handle0, true) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetAngularVelocityDeadbandState(handle0, false) == PAD_ERROR_INVALID_HANDLE);
+
+    Require(scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_STANDARD, 0, nullptr) == handle0);
+    Require(scePadOpen_nid_postfix(0x10000001, PAD_PORT_TYPE_STANDARD, 0, nullptr) == handle1);
 }
 
 void TestBiasCorrectionBehavior() {

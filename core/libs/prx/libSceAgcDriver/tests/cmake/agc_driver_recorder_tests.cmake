@@ -718,6 +718,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_draw_index_flush PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_draw_snapshot_bindings COMMAND agc_driver_recorder_tests --draw-snapshot-bindings-only)
+    set_tests_properties(agc_draw_snapshot_bindings PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(agc_draw_snapshot_bindings PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_draw_inputs_in_place COMMAND agc_driver_recorder_tests --draw-inputs-in-place-only)
     add_test(NAME agc_pending_write_snapshot COMMAND agc_driver_recorder_tests --pending-write-snapshot-only)
     set_tests_properties(agc_pending_write_snapshot PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
@@ -880,6 +886,16 @@ if(BUILD_TESTING)
             ENVIRONMENT "APS5_ASYNC_SUBMIT=1;APS5_BATCH_FENCES=1")
     if(WIN32)
         set_property(TEST agc_driver_async_timeline_return agc_driver_async_timeline_return_fences APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_async_submit_toggle COMMAND agc_driver_recorder_tests --async-submit-toggle-only)
+    set_tests_properties(agc_driver_async_submit_toggle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "APS5_ASYNC_SUBMIT=1" ENVIRONMENT_MODIFICATION "APS5_BATCH_FENCES=unset:")
+    if(WIN32)
+        set_property(TEST agc_driver_async_submit_toggle APPEND PROPERTY
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

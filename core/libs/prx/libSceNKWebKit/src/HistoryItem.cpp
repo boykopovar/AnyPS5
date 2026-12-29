@@ -53,10 +53,11 @@ using NKWebKit::WtfAbi::StringImpl;
 using WebCore::IntPoint;
 
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr unsigned kStringImplBufferOwned = 3u;
-constexpr unsigned kStringImplTerminatingFlagsMask = 48u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
 
 struct PlannedStringState {
@@ -164,8 +165,9 @@ void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedStri
         return;
     }
     const unsigned flags = planned[index].hashAndFlags;
-    if ((flags & kStringImplTerminatingFlagsMask) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
+    if ((flags & kStringImplFlagSymbol) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if ((flags & kStringImplFlagAtom) != 0u) ValidateReadableStringImpl(impl, function);
     planned[index].destroyed = true;
     if ((flags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);

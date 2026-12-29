@@ -499,6 +499,10 @@ void WakeUpRunLoop(RunLoop& loop) {
     WakeUp(loop);
 }
 
+void StartMainRunLoopTimer(VoidFunction& function) {
+    DispatchAfter<DispatchTimer>(mainRunLoop, 0, &function, __func__);
+}
+
 }  // namespace NKWebKit::WtfAbi
 
 extern "C" {

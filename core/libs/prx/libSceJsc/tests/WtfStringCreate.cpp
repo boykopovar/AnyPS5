@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 using Jsc::WtfAbi::ASCIILiteral;
@@ -294,13 +295,6 @@ void TestAppend() {
     String nullLatin;
     _ZN3WTF6String6appendEPKhj(&nullLatin, Latin1("zz"), 0);
     Check(IsEmptyStatic(nullLatin), __LINE__);
-
-    String atom = Make8("atom");
-    atom.impl->hashAndFlags |= Jsc::WtfAbi::StringImplFlagAtom;
-    StringImpl* atomImpl = atom.impl;
-    Check(Throws<std::logic_error>([&] { _ZN3WTF6String6appendEh(&atom, 's'); }), __LINE__);
-    Check(atom.impl == atomImpl && Equals8(atom, "atom") && atom.impl->refCount == 2, __LINE__);
-    atom.impl->hashAndFlags &= ~Jsc::WtfAbi::StringImplFlagAtom;
 }
 
 struct DestroyCall {
@@ -318,14 +312,23 @@ void RecordDestroy(StringImpl* impl) {
     destroyCall.replacedBy = destroyTarget->impl;
 }
 
+template<typename Function> bool StopsWithoutNKWebKit(Function function) {
+    try {
+        function();
+    } catch (const std::logic_error& error) {
+        return std::string_view(error.what()).ends_with("require libSceNKWebKit");
+    }
+    return false;
+}
+
 void TestRegisteredDestroy() {
-    for (const unsigned flags : {Jsc::WtfAbi::StringImplFlagSymbol, Jsc::WtfAbi::StringImplMaskBufferOwnership}) {
+    for (const unsigned flags : {Jsc::WtfAbi::StringImplFlagAtom, Jsc::WtfAbi::StringImplFlagSymbol, Jsc::WtfAbi::StringImplMaskBufferOwnership}) {
         String text = Make8("text");
         StringImpl* const impl = text.impl;
         const unsigned plainFlags = impl->hashAndFlags;
         impl->hashAndFlags |= flags;
-        Check(Throws<std::logic_error>([&] { _ZN3WTF6String6appendEh(&text, 's'); }), __LINE__);
-        Check(text.impl == impl && impl->refCount == 2, __LINE__);
+        Check(StopsWithoutNKWebKit([&] { _ZN3WTF6String6appendEh(&text, 's'); }), __LINE__);
+        Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
 
         destroyCall = {};
         destroyTarget = &text;
