@@ -156,14 +156,27 @@ int main() {
         Require(result == success || result == timedout);
     }
     farSignaler.join();
-    constexpr std::int64_t wrapSeconds = 4294967296;
-    const auto wrappedDeadline = std::chrono::system_clock::now() + std::chrono::milliseconds(30);
-    const auto wrappedNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(wrappedDeadline.time_since_epoch()).count();
-    const Xtime wrappedTime{wrappedNanos / 1000000000 + wrapSeconds, wrappedNanos % 1000000000};
+    constexpr auto wrap = std::chrono::microseconds(std::int64_t{1} << 32);
     int wrapped = success;
-    while (wrapped == success) wrapped = _Cnd_timedwait_nid_postfix(&condition, &mutex, &wrappedTime);
-    const auto wrappedLate = std::chrono::system_clock::now() - wrappedDeadline;
-    Require(wrapped == timedout && wrappedLate >= std::chrono::milliseconds(0) && wrappedLate < std::chrono::seconds(5));
+    for (int attempt = 0; attempt < 5 && wrapped != timedout; ++attempt) {
+        const auto wrappedDeadline = std::chrono::system_clock::now() + std::chrono::milliseconds(200);
+        const auto wrappedNanos = std::chrono::duration_cast<std::chrono::nanoseconds>((wrappedDeadline + wrap).time_since_epoch()).count();
+        const Xtime wrappedTime{wrappedNanos / 1000000000, wrappedNanos % 1000000000};
+        std::atomic<bool> returned = false;
+        std::thread watchdog([&] {
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!returned && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            while (!returned) {
+                Require(_Cnd_broadcast_nid_postfix(&condition) == success);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+        wrapped = _Cnd_timedwait_nid_postfix(&condition, &mutex, &wrappedTime);
+        returned = true;
+        watchdog.join();
+        Require(wrapped == success || (wrapped == timedout && std::chrono::system_clock::now() >= wrappedDeadline));
+    }
+    Require(wrapped == timedout);
 
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, nullptr); });
