@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBKERNEL_PTHREAD_MUTEX_HPP
 
 #include "SceTypes.hpp"
+#include "prx/libkernel/Pthread/include/RecursiveTimedMutex.hpp"
 #include <cstdint>
 #include <mutex>
 
@@ -12,7 +13,7 @@ public:
     static bool IsOwned(const PthreadMutex* mutex);
     static int LoadAttribute(const PthreadMutexattr* attr, PthreadMutexattr& handle);
     static bool SpinAcquire(PthreadMutex mutex, std::timed_mutex& native);
-    static bool SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native);
+    static bool SpinAcquire(PthreadMutex mutex, RecursiveTimedMutex& native);
     static bool ProbeSlot(const PthreadMutex* mutex, PthreadMutex* value = nullptr);
     static int Unlock(PthreadMutex* mutex);
 

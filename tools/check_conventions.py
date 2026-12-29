@@ -128,6 +128,13 @@ _NON_NEWLINE = re.compile(r"[^\n]+")
 
 
 
+def grep(*args):
+    result = subprocess.run(["git", "grep", "--no-color", *args], capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.stdout
+
+
 def git(*args, text=True):
     try:
         result = subprocess.run(
@@ -464,10 +471,10 @@ class Check:
     def unknown_nids(self, unknowns, symbols):
         if not unknowns and not symbols:
             return
-        result = subprocess.run(["git", "grep", "--no-color", "-InE", "--full-name", NID_SOURCES, self.head, "--", ":(top)core/libs/prx"], capture_output=True, encoding="utf-8", errors="replace")
+        output = grep("-InE", "--full-name", NID_SOURCES, self.head, "--", ":(top)core/libs/prx")
         tree_unknowns, tree_symbols = defaultdict(list), defaultdict(list)
         need_symbols = bool(unknowns)
-        for line in result.stdout.split("\n"):
+        for line in output.split("\n"):
             if not line:
                 continue
             if not need_symbols and "unknown" not in line.lower():
@@ -739,11 +746,8 @@ class Check:
 
     def environment_source_paths(self, ref, tokens, extensions=CPP):
         patterns = [arg for token in tokens for arg in ("-e", token)]
-        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests"],
-                                capture_output=True, encoding="utf-8", errors="replace")
-        if result.returncode not in (0, 1):
-            result.check_returncode()
-        paths = {entry.partition(":")[2] for entry in result.stdout.split("\0") if entry}
+        output = grep("--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests")
+        paths = {entry.partition(":")[2] for entry in output.split("\0") if entry}
         return {path for path in paths if PurePosixPath(path).suffix in extensions}
 
     def switch_literals(self, paths, load):
@@ -766,7 +770,7 @@ class Check:
 
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"
-        added, removed, dropped = {}, set(), set()
+        added, removed = {}, set()
         path, number, in_hunk = "", 0, False
         for line in git("diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
                         "--find-renames", "--dst-prefix=b/", self.base, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests", f":(top){doc}").split("\n"):
@@ -775,11 +779,8 @@ class Check:
             elif line.startswith("@@"):
                 number = int(re.search(r"\+(\d+)", line).group(1)) - 1
                 in_hunk = True
-            elif in_hunk:
-                if path == doc:
-                    if line.startswith("-"):
-                        dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
-                elif line.startswith("+"):
+            elif in_hunk and path != doc:
+                if line.startswith("+"):
                     number += 1
                     for reader, match in env_reference.line_reads(line[1:]):
                         if reader != "SwitchOn":
@@ -789,6 +790,10 @@ class Check:
                                    if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
+        base_has_doc = git("ls-tree", "--full-tree", "--name-only", self.base, "--", doc).strip() == doc
+        base_documented = set(env_reference.documented_names(git("show", f"{self.base}:{doc}"))) if base_has_doc else set()
+        documented = set(env_reference.documented_names(self.show(doc))) if doc in self.tree else set()
+        dropped = base_documented - documented
         changed_cpp = {path for path in self.status.keys() | self.renamed_from
                        if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
         if changed_cpp:
@@ -821,10 +826,8 @@ class Check:
         verify_in_source = removed | dropped
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
-            result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
-                                     self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests"],
-                                    capture_output=True, encoding="utf-8", errors="replace")
-            for line in result.stdout.split("\n"):
+            output = grep("-nF", "--full-name", *patterns, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests")
+            for line in output.split("\n"):
                 reads.update(match.group("name") for reader, match in env_reference.line_reads(line)
                              if reader != "SwitchOn" and match.group("name") not in verify_in_source)
         missing = verify_in_source - reads
@@ -841,10 +844,8 @@ class Check:
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
             reads.update(env_reference.reads_with_includes(
                 map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
-        pattern = env_reference.documented_pattern(env_reference.PREFIXES)
-        documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:
-            documented |= set(pattern.findall(git("show", f"{self.target}:{doc}"))) - dropped
+            documented |= set(env_reference.documented_names(git("show", f"{self.target}:{doc}"))) - dropped
         for name, (source, line) in sorted(added.items()):
             if name not in documented:
                 self.report("env-reference", source, line, f"{name} is read here but has no row in {doc}")

@@ -152,6 +152,13 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["frame_ms"]["max"], 20)
         self.assertEqual(self.summarize(data)["metrics"]["frame_ms"]["max"], 1000)
 
+    def test_bad_selection_names_the_affected_attempt(self):
+        runs = self.abba()
+        runs[2]["intervals"] = [1, 1]
+        with self.assertRaisesRegex(ValueError, "B2: .*outside retained coverage"):
+            benchmark_compare.compare_benchmark_runs(self.write_series(runs))
+
+
     def test_selection_requires_retained_complete_bounds(self):
         loaded = benchmark_compare.load_benchmark(self.write_capture())
         for selection in ((-1, 1), (0, 0), (0, -1), (1, 1), (0, 2), (True, 1), (0, True), (0.5, 1)):
@@ -206,6 +213,17 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(metrics["fps"], 2000)
         self.assertEqual(metrics["mean_frame_ms"], 0)
         self.assertEqual(metrics["frame_ms"]["max"], 0)
+
+    def test_saturation_only_censors_quantiles_in_the_saturated_tail(self):
+        frames = [0, 0] + [10000] * 89 + [20000] * 7 + [4294967295] * 2
+        result = self.summarize(benchmark_capture([benchmark_interval(frames, end=10000)]))
+        metrics = result["metrics"]
+        self.assertEqual(metrics["frame_ms"], {"p50": 10, "p90": 10, "p99": None, "max": None})
+        self.assertIsNone(metrics["mean_frame_ms"])
+        self.assertEqual(metrics["zero_frames"], 2)
+        self.assertEqual(metrics["saturated_frames"], 2)
+        self.assertAlmostEqual(metrics["fps"], 0.01)
+
 
     def test_saturation_censors_raw_metrics_but_keeps_wall_fps(self):
         result = self.summarize(benchmark_capture([benchmark_interval([1000, 4294967295], end=4300)]))

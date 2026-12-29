@@ -127,8 +127,14 @@ void verify(const Machine& start, const Machine& end, std::uint8_t destination, 
     for (const auto slot : end.RedZone) require(slot == LoweringExecution::kSentinel, describe + " overwrote the red zone");
 }
 
+Vector lowDwords(Vector counts) {
+    for (auto& count : counts) count &= 0xFFFFFFFFull;
+    return counts;
+}
+
 void execution() {
     const bool native = LoweringExecution::HostExecutes(Bytes{0xC4, 0xE2, 0x7D, 0x47, 0xC0});
+    const bool rosetta = LoweringExecution::HostTranslatedByRosetta();
     const std::array<std::array<std::uint8_t, 3>, 8> registers{{{0, 1, 2}, {3, 3, 4}, {5, 6, 5}, {7, 7, 7}, {15, 14, 13}, {8, 12, 9}, {13, 15, 13}, {10, 10, 11}}};
     for (const auto& form : kForms) {
         for (const bool vector256 : {false, true}) {
@@ -145,7 +151,9 @@ void execution() {
                     if (native) {
                         auto hardware = start;
                         Runner(instruction).Run(hardware);
-                        require(hardware.Ymm == machine.Ymm, describe + " differs from the host AVX2 instruction");
+                        auto truncated = machine.Ymm;
+                        if (rosetta && form.Quadword) truncated[destination] = shifted(form, vector256, start.Ymm[source], lowDwords(start.Ymm[counts]));
+                        require(hardware.Ymm == machine.Ymm || hardware.Ymm == truncated, describe + " differs from the host AVX2 instruction");
                     }
                 }
                 auto machine = VectorExecution::Initial();
@@ -156,6 +164,7 @@ void execution() {
             }
         }
     }
+    if (native && rosetta) std::cout << "the host VPSRLVQ and VPSLLVQ run under Rosetta 2, which may read only the low 32 bits of each count: either result was accepted from the host, the lowering was checked against the model\n";
 }
 
 void pageEndMemory() {

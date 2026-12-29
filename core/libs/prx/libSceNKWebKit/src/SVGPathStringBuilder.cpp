@@ -138,11 +138,6 @@ void Construct(SVGPathStringBuilder* self) {
     auto& object = Checked(self, "SVGPathStringBuilder");
     object.vtable = &Vtable[2];
     new (&object.stringBuilder) StringBuilder{};
-    object.stringBuilder.characters8 = nullptr;
-    object.stringBuilder.overflowed = false;
-    object.stringBuilder.shouldCrashOnOverflow = true;
-    object.stringBuilder.length = 0;
-    object.stringBuilder.is8Bit = true;
 }
 
 }  // namespace
@@ -172,7 +167,7 @@ void APS5_VABI _ZN7WebCore20SVGPathStringBuilderD0Ev(SVGPathStringBuilder* self)
 
 String APS5_VABI _ZN7WebCore20SVGPathStringBuilder6resultEv(SVGPathStringBuilder* self) {
     auto& builder = Checked(self, "result").stringBuilder;
-    unsigned size = static_cast<unsigned>(builder.length);
+    unsigned size = builder.length;
     if (!size) return String();
     NKWebKit::WtfAbi::Resize(builder, size - 1);
     return NKWebKit::WtfAbi::ToString(builder);
