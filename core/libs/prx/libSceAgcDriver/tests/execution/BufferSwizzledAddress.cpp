@@ -93,7 +93,7 @@ std::uint32_t Spread(const Case& test) {
 }
 
 std::uint32_t Index(const Case& test, std::uint32_t thread, std::uint32_t wave) {
-    if (test.gcn) return (test.idxen ? thread : 0u) + (test.addTid ? thread % wave : 0u);
+    if (test.gcn) return (test.idxen ? thread << Spread(test) : 0u) + (test.addTid ? thread % wave : 0u);
     if (test.idxen) return thread << Spread(test);
     return test.addTid ? thread % wave : 0u;
 }
@@ -106,7 +106,7 @@ std::uint32_t Swizzled(const Case& test, std::uint32_t index, std::uint32_t offs
 std::uint32_t Address(const Case& test, std::uint32_t thread, std::uint32_t wave, std::uint32_t component) {
     const auto index = Index(test, thread, wave);
     const auto offset = (test.offen ? test.offset : 0u) + test.immediate;
-    if (test.gcn) return Swizzled(test, index, offset + component * 4u);
+    if (test.gcn && test.swizzle) return Swizzled(test, index, offset + component * 4u);
     if (!test.swizzle || !(test.idxen || test.addTid)) return index * test.stride + offset + component * 4u;
     if (test.idxen) return Swizzled(test, index, offset) + component * 4u;
     return Swizzled(test, index, offset + component * 4u);
@@ -174,7 +174,8 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
     const void* memoryUnderTest = test.store ? static_cast<const void*>(Target.data()) : static_cast<const void*>(Source.data());
     void* results = Output.data();
     if (test.gcn) {
-        std::copy(Source.begin(), Source.end(), LowBlock());
+        const auto& bytes = test.store ? Target : Source;
+        std::copy(bytes.begin(), bytes.end(), LowBlock());
         memoryUnderTest = LowBlock();
         results = LowBlock() + SourceBytes;
     }
@@ -195,12 +196,13 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
     device.Dispatch(result, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
     if (test.gcn) AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(results), std::as_writable_bytes(std::span(Output)), 4);
+    if (test.gcn && test.store) AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(LowBlock()), std::as_writable_bytes(std::span(Target)), 4);
 }
 
 void Report(const Case& test, std::uint32_t wave, std::uint32_t position, std::uint32_t actual, std::uint32_t expected) {
     if (++Failures > 24u) return;
-    std::fprintf(stderr, "wave=%u store=%d opcode=%u idxen=%d offen=%d offset=%u immediate=%u stride=%u indexStride=%u addTid=%d swizzle=%d at=%u actual=%08x expected=%08x\n",
-                 wave, test.store, test.store ? test.op.store : test.op.load, test.idxen, test.offen, test.offset, test.immediate, test.stride, test.indexStride, test.addTid, test.swizzle, position, actual, expected);
+    std::fprintf(stderr, "gcn=%d wave=%u store=%d opcode=%u idxen=%d offen=%d offset=%u immediate=%u stride=%u indexStride=%u addTid=%d swizzle=%d at=%u actual=%08x expected=%08x\n",
+                 test.gcn, wave, test.store, test.store ? test.op.store : test.op.load, test.idxen, test.offen, test.offset, test.immediate, test.stride, test.indexStride, test.addTid, test.swizzle, position, actual, expected);
 }
 
 void VerifyLoad(const Case& test, std::uint32_t wave) {
@@ -283,6 +285,24 @@ void AddWithoutIndex(std::vector<Case>& cases) {
     cases.push_back(Load(Dword, true, true, 4u, 16u, 0u, true, 0u, false));
 }
 
+Case StoreAddTid(Op op, bool idxen, std::uint32_t offset, std::uint32_t indexStride, bool swizzle = true) {
+    return {op, true, idxen, true, offset, 0u, 16u, indexStride, true, swizzle, true};
+}
+
+void AddGcnAddTid(std::vector<Case>& cases) {
+    for (const auto indexStride : {0u, 1u, 3u}) {
+        cases.push_back(Gcn(Load(Dword, true, true, 8u, 16u, indexStride, true)));
+        cases.push_back(Gcn(Load(Dword, false, true, 4u, 16u, indexStride, true)));
+        cases.push_back(Gcn(Load(Dwordx2, true, true, 4u, 16u, indexStride, true)));
+        cases.push_back(StoreAddTid(Dword, true, 4u, indexStride));
+        cases.push_back(StoreAddTid(Dword, false, 8u, indexStride));
+        cases.push_back(StoreAddTid(Dwordx2, false, 4u, indexStride));
+    }
+    cases.push_back(Gcn(Load(Dword, true, true, 4u, 16u, 0u, true, 0u, false)));
+    cases.push_back(Gcn(Load(Dword, false, true, 4u, 16u, 0u, true, 0u, false)));
+    cases.push_back(StoreAddTid(Dword, true, 4u, 0u, false));
+}
+
 std::vector<Case> Cases() {
     std::vector<Case> cases;
     AddLoads(cases);
@@ -299,6 +319,7 @@ std::vector<Case> Cases() {
     cases.push_back(Gcn(Load(Dword, true, true, 4u, 16u, 0u, true)));
     cases.push_back(Gcn(Load(Dwordx2, true, true, 4u, 16u, 0u)));
     cases.push_back(Gcn(Load(Dword, false, true, 4u, 16u, 0u)));
+    AddGcnAddTid(cases);
     return cases;
 }
 }

@@ -138,11 +138,15 @@ bool faultCheckCovered(SpirvEmitterState& state, std::vector<std::uint32_t> key,
     return false;
 }
 
+bool addTidIndexes(const SpirvEmitterState& state, const MemoryInfo& memory) {
+    return state.program.Resources().stage != IrShaderStage::TessellationControl && ((memory.idxen && !GcnGuestShaders()) || state.program.Resources().addTidLanes);
+}
+
 std::vector<std::uint32_t> faultCheckKey(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t check) {
     const auto* handle = instruction.Argument(0)->Resolve();
     const auto& memory = context.Memory(instruction);
     const bool based = memory.gpuDescriptor || BufferAccessOf(instruction.Opcode()) == BufferAccess::Atomic;
-    return {check, memory.resource, memory.gpuDescriptor ? 1u : 0u, based ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), context.Arg(*handle, 0u), context.Arg(*handle, 1u), context.Arg(*handle, 2u), context.Arg(*handle, 3u)};
+    return {check, memory.resource, memory.gpuDescriptor ? 1u : 0u, based ? 1u : 0u, addTidIndexes(context.state, memory) ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), context.Arg(*handle, 0u), context.Arg(*handle, 1u), context.Arg(*handle, 2u), context.Arg(*handle, 3u)};
 }
 
 template<typename TOperation>
@@ -241,11 +245,13 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
         const auto addTid = cachedWord3 ? known(&RuntimeBufferFields::addTid) : nonzero(state, field(state, word3, 23u, 1u));
         const bool gcn = GcnGuestShaders();
         if (!memory.idxen && !gcn) swizzled = both(state, swizzled, addTid);
-        if (state.program.Resources().stage == IrShaderStage::Compute) {
-            const auto lane = state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize() ?
-                Binary(state, spv::OpBitwiseAnd, u32, EmitLocalInvocationIndex(state), ConstantU32(state, state.program.WaveSize() - 1u)) : EmitSubgroupLocalInvocationId(state);
-            if (gcn) index = Binary(state, spv::OpIAdd, u32, index, Select(state, u32, addTid, lane, ConstantU32(state, 0u)));
-            else if (!memory.idxen) index = Select(state, u32, addTid, lane, index);
+        const auto stage = state.program.Resources().stage;
+        if (addTidIndexes(state, memory)) {
+            if (gcn || !memory.idxen) {
+                const auto lane = stage == IrShaderStage::Compute && state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize() ?
+                    Binary(state, spv::OpBitwiseAnd, u32, EmitLocalInvocationIndex(state), ConstantU32(state, state.program.WaveSize() - 1u)) : EmitSubgroupLocalInvocationId(state);
+                index = gcn ? Binary(state, spv::OpIAdd, u32, index, Select(state, u32, addTid, lane, ConstantU32(state, 0u))) : Select(state, u32, addTid, lane, index);
+            }
         } else {
             invalid = Binary(state, spv::OpLogicalOr, TypeBool(state), invalid, addTid);
         }

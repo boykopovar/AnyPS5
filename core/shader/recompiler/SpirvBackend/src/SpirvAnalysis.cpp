@@ -1,5 +1,6 @@
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "RdnaDecoder/RdnaInstruction.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
@@ -487,7 +488,8 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                     requirements.coherentAddresses = requirements.coherentAddresses || (memory.coherent && memory.gpuDescriptor);
                     const bool pair = inst->Opcode() == IrOpcode::LoadBufferU32x2 || inst->Opcode() == IrOpcode::StoreBufferU32x2;
                     requirements.coherentBufferPairs = requirements.coherentBufferPairs || (pair && memory.coherent && !memory.gpuDescriptor);
-                    requirements.subgroupLocalInvocationId = requirements.subgroupLocalInvocationId || program.Resources().stage == IrShaderStage::Compute;
+                    const auto stage = program.Resources().stage;
+                    requirements.subgroupLocalInvocationId = requirements.subgroupLocalInvocationId || stage == IrShaderStage::Compute || (stage != IrShaderStage::TessellationControl && program.Resources().addTidLanes && memory.kind == ResourceKind::Buffer && (!memory.idxen || GcnGuestShaders()));
                 }
             }
             const auto bufferAccess = BufferAccessOf(inst->Opcode());
