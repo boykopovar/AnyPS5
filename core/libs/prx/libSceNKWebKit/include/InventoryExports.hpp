@@ -249,7 +249,6 @@ int APS5_VABI WKPageSelectFindMatch();
 int APS5_VABI WKPageSetCaretVisible();
 int APS5_VABI WKPageSetIgnoresViewportScaleLimits();
 int APS5_VABI WKPageSetMaintainsInactiveSelection();
-int APS5_VABI WKPageSetPageContextMenuClient();
 int APS5_VABI WKPageSetPageFindClient();
 int APS5_VABI WKPageSetPageFindMatchesClient();
 int APS5_VABI WKPageSetPageFormClient();

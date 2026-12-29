@@ -493,6 +493,7 @@ std::uint32_t APS5_VABI WKPageRunJavaScriptAlertResultListenerGetTypeID();
 std::uint32_t APS5_VABI WKPageRunJavaScriptConfirmResultListenerGetTypeID();
 std::uint32_t APS5_VABI WKPageRunJavaScriptPromptResultListenerGetTypeID();
 void APS5_VABI WKPageSetPageAndTextZoomFactors(const void* pageRef, double pageZoomFactor, double textZoomFactor);
+void APS5_VABI WKPageSetPageContextMenuClient(const void* pageRef, const void* client);
 void APS5_VABI WKPageSetPageLength(const void* pageRef, double length);
 void APS5_VABI WKPageSetPageZoomFactor(const void* pageRef, double zoomFactor);
 void APS5_VABI WKPageSetPaginationBehavesLikeColumns(const void* pageRef, bool behavesLikeColumns);
