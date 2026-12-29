@@ -9,6 +9,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_skipped_dispatch_prebuild_registered PROPERTIES
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=0;ANYPS5_SHADER_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/skipped dispatch prebuild cache;APS5_SYNC_SHADER_PREPARE=1;APS5_NO_GPU_INDIRECT=1;APS5_PREBUILD_THREADS=4" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     list(APPEND tests agc_driver_skipped_dispatch_prebuild_registered)
+    add_test(NAME agc_driver_skipped_dispatch_prebuild_lifted_offsets COMMAND agc_driver_skipped_dispatch_prebuild_tests --lifted-offsets)
+    set_tests_properties(agc_driver_skipped_dispatch_prebuild_lifted_offsets PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_LIFT_OFFSET_TWINS=1;APS5_NO_GPU_INDIRECT=1;APS5_PREBUILD_THREADS=4" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    list(APPEND tests agc_driver_skipped_dispatch_prebuild_lifted_offsets)
     add_test(NAME agc_driver_skipped_dispatch_prebuild_queued_label COMMAND agc_driver_skipped_dispatch_prebuild_tests --queued-label-refusal)
     set_tests_properties(agc_driver_skipped_dispatch_prebuild_queued_label PROPERTIES
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
