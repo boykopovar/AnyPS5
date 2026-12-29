@@ -61,6 +61,7 @@ enum class RuntimeSwitch : std::size_t {
     NoTableCompareSkip,
     NoJoinRetiresDirectImports,
     NoDepthUnitRead,
+    NoPendingRangeProof,
     Count,
 };
 
