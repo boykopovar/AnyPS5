@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Fios {
@@ -286,9 +287,21 @@ bool WaitsForCaller(const State& state, const Op& op) {
 }
 
 void WaitUntilFinishedLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
-    const auto waiting = Global().endlessWaits.emplace(std::this_thread::get_id(), op).first;
-    Global().finished.Wait(lock, [&] { return op->callbackFinished && !op->callbackExecuting; });
-    Global().endlessWaits.erase(waiting);
+    auto& waits = Global().endlessWaits;
+    const auto thread = std::this_thread::get_id();
+    const auto outer = std::exchange(waits[thread], op);
+    const auto restore = [&] {
+        if (!lock.owns_lock()) lock.lock();
+        if (outer) waits[thread] = outer;
+        else waits.erase(thread);
+    };
+    try {
+        Global().finished.Wait(lock, [&] { return op->callbackFinished && !op->callbackExecuting; });
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
 }
 
 void* APS5_VABI FiosWorkerEntry_nid_no_patch(void*) {
