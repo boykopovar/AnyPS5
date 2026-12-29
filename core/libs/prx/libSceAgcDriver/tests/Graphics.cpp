@@ -9379,6 +9379,48 @@ void dispatchMoveTests() {
         auto shaped = relocated;
         shaped.bindings[0].guestDescriptor.resize(4);
         refuses(shaped, 0, Refusal::Shape, "a dispatch with another binding shape was served");
+
+        const auto withEmpty = [&](std::array<std::uint32_t, 4> second) {
+            auto program = built;
+            std::copy(second.begin(), second.end(), program.bindings[0].guestDescriptor.begin() + 4);
+            return program;
+        };
+        const auto emptyBase = [&](const void* where) {
+            auto words = vsharp(where, 0);
+            return std::array<std::uint32_t, 4>{words[0], words[1], words[2], words[3]};
+        };
+        const auto builtEmpty = withEmpty(emptyBase(guestMovedFirst.data()));
+        const CompiledShader builtEmptyShader{ShaderRecompiler::ShaderStage::Compute, &builtEmpty, 0};
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        ShaderResources emptyResources(context, builtEmptyShader);
+        auto movedEmpty = withEmpty(emptyBase(guestMovedSecond.data()));
+        const CompiledShader movedEmptyShader{ShaderRecompiler::ShaderStage::Compute, &movedEmpty, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) == ShaderResources::ContentKey(movedEmptyShader, false, true), "moving the base of an empty buffer changed the movable content key");
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, false) != ShaderResources::ContentKey(movedEmptyShader, false, false), "the fixed content key ignored a moved empty buffer");
+        ShaderResources::MoveProof emptyProof;
+        const auto sameEmpty = emptyResources.MovedDispatchBuffers(movedEmptyShader, &recorder, 0, emptyProof);
+        Require(sameEmpty.has_value() && sameEmpty->empty() && emptyProof.refusal == Refusal::None, "an empty buffer with another base was not an exact hit");
+        auto zeroBase = withEmpty(emptyBase(guestMovedSecond.data()));
+        zeroBase.bindings[0].guestDescriptor[4] = 0;
+        zeroBase.bindings[0].guestDescriptor[5] = 0;
+        zeroBase.bindings[0].guestDescriptor[6] = 16;
+        const CompiledShader zeroBaseShader{ShaderRecompiler::ShaderStage::Compute, &zeroBase, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) == ShaderResources::ContentKey(zeroBaseShader, false, true), "an empty buffer with a zero base and another size changed the movable content key");
+        emptyProof = {};
+        const auto sameZeroBase = emptyResources.MovedDispatchBuffers(zeroBaseShader, &recorder, 0, emptyProof);
+        Require(sameZeroBase.has_value() && sameZeroBase->empty() && emptyProof.refusal == Refusal::None, "an empty buffer with a zero base and another size was not an exact hit");
+        auto filled = withEmpty(emptyBase(guestMovedFirst.data()));
+        const auto realWords = vsharp(guestMovedSecond.data(), 24);
+        std::copy(realWords.begin(), realWords.end(), filled.bindings[0].guestDescriptor.begin() + 4);
+        const CompiledShader filledShader{ShaderRecompiler::ShaderStage::Compute, &filled, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) != ShaderResources::ContentKey(filledShader, false, true), "a filled buffer matched the movable content key of an empty one");
+        ShaderResources::MoveProof refusedEmpty;
+        const auto missing = emptyResources.MovedDispatchBuffers(filledShader, &recorder, 0, refusedEmpty);
+        Require(!missing.has_value() && refusedEmpty.refusal == Refusal::NotGuest, "an empty buffer template accepted a filled buffer");
+        ShaderResources filledResources(context, filledShader);
+        refusedEmpty = {};
+        const auto dropped = filledResources.MovedDispatchBuffers(builtEmptyShader, &recorder, 0, refusedEmpty);
+        Require(!dropped.has_value() && refusedEmpty.refusal == Refusal::Written, "a filled buffer template accepted an emptied buffer");
         recorder.Sync();
     }
     {
