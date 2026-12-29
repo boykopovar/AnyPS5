@@ -502,39 +502,46 @@ bool apply_memory_journal(std::fstream& memory, const std::string& path, const s
         return false;
     }
     std::error_code ec;
-    if (!std::filesystem::remove(journal, ec)) {
+    bool removed = std::filesystem::remove(journal, ec);
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 20 && !removed && ec == std::errc::permission_denied; ++attempt) {
+        Sleep(5);
+        removed = std::filesystem::remove(journal, ec);
+    }
+#endif
+    if (!removed) {
         return false;
     }
     flush_path(memoryPath.parent_path().string(), true);
     return true;
 }
 
-void replay_memory_journal(std::int32_t user_id, std::uint32_t slot) {
+bool replay_memory_journal(std::int32_t user_id, std::uint32_t slot) try {
     const std::string journal = mem_path(user_id, slot, "journal");
     std::error_code ec;
     const bool pending = std::filesystem::exists(journal, ec);
     if (ec) {
-        throw std::runtime_error("SaveData: cannot check memory journal " + journal);
+        return false;
     }
     if (!pending) {
-        return;
+        return true;
     }
     const std::string path = mem_path(user_id, slot, "bin");
     std::vector<char> bytes;
     std::size_t size = 0;
     if (!read_file_all(journal, bytes) || !file_size_of(path, &size)) {
-        throw std::runtime_error("SaveData: cannot replay memory journal " + journal);
+        return false;
     }
     const auto pendingWrites = decode_memory_journal(journal, bytes, size);
     std::fstream memory(path, std::ios::binary | std::ios::in | std::ios::out);
     if (!memory) {
-        throw std::runtime_error("SaveData: cannot open " + path + " to replay memory journal " + journal);
+        return false;
     }
     flush_path(journal, false);
     flush_path(std::filesystem::path(journal).parent_path().string(), true);
-    if (!apply_memory_journal(memory, path, journal, pendingWrites.writes, pendingWrites.param)) {
-        throw std::runtime_error("SaveData: cannot finish memory journal " + journal);
-    }
+    return apply_memory_journal(memory, path, journal, pendingWrites.writes, pendingWrites.param);
+} catch (const std::filesystem::filesystem_error&) {
+    return false;
 }
 
 std::string param_path(const std::string& real_path) {
@@ -1641,7 +1648,7 @@ static int getSaveDataMemory2(SaveDataMemoryGet2* get_param, int* traceUser = nu
         *traceSlot = localParam.slot_id;
     }
     std::lock_guard<std::mutex> lk(g_mem_mutex);
-    replay_memory_journal(localParam.user_id, localParam.slot_id);
+    if (!replay_memory_journal(localParam.user_id, localParam.slot_id)) return SAVE_DATA_ERROR_INTERNAL;
     const std::string path = mem_path(localParam.user_id, localParam.slot_id, "bin");
     std::size_t size = 0;
     if (!file_size_of(path, &size)) {
@@ -2098,7 +2105,10 @@ static int setSaveDataMemory2(const SaveDataMemorySet2* set_param, SetMemoryTrac
         return SAVE_DATA_ERROR_NOT_INITIALIZED;
     }
     std::lock_guard<std::mutex> lk(g_mem_mutex);
-    replay_memory_journal(localSet.user_id, localSet.slot_id);
+    if (!replay_memory_journal(localSet.user_id, localSet.slot_id)) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
     const std::string path = mem_path(localSet.user_id, localSet.slot_id, "bin");
     std::size_t size = 0;
     if (!file_size_of(path, &size)) {
@@ -2211,7 +2221,7 @@ static int setupSaveDataMemory2(const SaveDataMemorySetup2* setup_param, SaveDat
         }
     }
     std::lock_guard<std::mutex> lk(g_mem_mutex);
-    replay_memory_journal(localParam.user_id, localParam.slot_id);
+    if (!replay_memory_journal(localParam.user_id, localParam.slot_id)) return SAVE_DATA_ERROR_INTERNAL;
     const std::string path = mem_path(localParam.user_id, localParam.slot_id, "bin");
     std::size_t existed = 0;
     const bool have = file_size_of(path, &existed);
@@ -2284,7 +2294,7 @@ int APS5_VABI sceSaveDataSyncSaveDataMemory(const void* sync_param) {
     if (sync.option > SAVE_DATA_MEMORY_SYNC_BLOCKING) throw std::runtime_error("sceSaveDataSyncSaveDataMemory: unknown option " + std::to_string(sync.option));
     {
         std::lock_guard<std::mutex> lk(g_mem_mutex);
-        replay_memory_journal(sync.user_id, sync.slot_id);
+        if (!replay_memory_journal(sync.user_id, sync.slot_id)) return SAVE_DATA_ERROR_INTERNAL;
         std::size_t size = 0;
         if (!file_size_of(mem_path(sync.user_id, sync.slot_id, "bin"), &size)) {
             return SAVE_DATA_ERROR_MEMORY_NOT_READY;
