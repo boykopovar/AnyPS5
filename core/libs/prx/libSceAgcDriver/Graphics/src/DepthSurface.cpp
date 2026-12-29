@@ -1282,12 +1282,12 @@ public:
             const auto aliases = MultisampleColorTargetsOver(range.address, range.bytes);
             if (aliases.empty() || (index == 2u && sampling.unprovenStencil && stencilClearGeneration == 0u)) continue;
             const bool uniform = uniformPlaneTarget(target);
-            if (index == 0u && clearGeneration != 0u && ownedAliases(aliases, target.samples) && (binding || sameAliases(clearAliases, aliases, false))) {
-                underClear = aliases;
-                continue;
-            }
             if (index == 0u && sameAliases(sampling.depthAliases, aliases, true)) {
                 if (clearGeneration != 0u) underClear = sampling.depthAliases;
+                continue;
+            }
+            if (index == 0u && clearGeneration != 0u && ownedAliases(aliases, target.samples) && (binding || sameAliases(clearAliases, aliases, false))) {
+                underClear = aliases;
                 continue;
             }
             if (index == 1u && clearGeneration != 0u && storedOverAliases(aliases)) {

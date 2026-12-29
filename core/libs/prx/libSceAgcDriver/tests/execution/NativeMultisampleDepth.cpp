@@ -5468,6 +5468,10 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
         run({clear, Step::Sample, Step::Whole, Step::Sample}, true, "a fill that repeats the clear of both colour targets after a proven depth clear");
         run({clear, Step::Whole, Step::Sample}, true, "a fill that repeats the clear of both colour targets between a depth clear and the check that proves it");
         run({clear, Step::Whole, Step::Sample, Step::Whole, Step::Sample, clear, Step::Whole, Step::Sample}, true, "fills that repeat the clear of both colour targets around a second depth clear");
+        run({Step::Whole, clear, Step::Sample, Step::Whole, Step::Sample}, true, "fills that repeat the clear of both colour targets before a depth clear and after the check that proves it");
+        run({Step::Whole, clear, Step::Sample, Step::Whole, Step::Sample, Step::Draw}, false, "a draw to a colour target after fills on both sides of a depth clear");
+        run({Step::Whole, clear, Step::Sample, Step::Over}, false, "a fill over part of the plane after a fill and a proven depth clear");
+        run({Step::Whole, clear, Step::Sample, Step::Other}, false, "a fill of another value after a fill and a proven depth clear");
         run({clear, Step::Whole, Step::Sample, Step::Draw}, false, "a draw to a colour target after a fill between a depth clear and the check that proves it");
         run({clear, Step::Whole, Step::Sample, Step::Other}, false, "a fill of another value after a fill between a depth clear and the check that proves it");
         run({clear, Step::Other}, false, "a fill of another value between a depth clear and the check that proves it");
