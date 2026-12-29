@@ -636,6 +636,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     bool specializedImageSelectors = false;
 };
 
@@ -1196,6 +1197,7 @@ struct CompiledShaderArtifact {
     std::vector<FragmentParameter> fragmentParameters;
     BarycentricEmulation barycentricEmulation;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     std::vector<std::uint32_t> stencilReferences;
     bool stencilReplaySafe = false;
     bool bdaWrites = false;
@@ -1332,6 +1334,9 @@ struct MeshOutputUse {
     std::uint32_t clipDistances = 0;
     std::uint32_t cullDistances = 0;
     bool layer = false;
+    bool layerLocation = false;
+    bool pointSize = false;
+    bool viewportIndex = false;
 };
 
 struct MeshOutputBudget {
