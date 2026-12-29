@@ -145,6 +145,14 @@ int main() {
     InitializeHeap();
     Require(BN_dup_nid_postfix(nullptr) == nullptr);
 
+    Bignum* negativeNine = FromHex("-9");
+    const unsigned char nine = 9;
+    Require(BN_bin2bn_nid_disambig1_nid_postfix(&nine, 0, negativeNine) == negativeNine);
+    Require(negativeNine->top == 0 && negativeNine->neg == 0);
+    Require(BN_bin2bn_nid_disambig1_nid_postfix(&nine, 1, negativeNine) == negativeNine && negativeNine->neg == 0);
+    Require(BN_bin2bn_nid_disambig1_nid_postfix(&nine, -1, negativeNine) == nullptr);
+    BN_free_nid_postfix(negativeNine);
+
     Bignum* source = FromHex("-1234567890ABCDEF0FEDCBA0987654321");
     Bignum* copy = BN_dup_nid_postfix(source);
     Require(copy != nullptr && copy != source && copy->d != source->d);

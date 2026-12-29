@@ -1,7 +1,9 @@
 #include "BdaAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
+#include "Optimization/SrtWalker/SrtEvaluator.hpp"
 #include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Recompiler.hpp"
 
@@ -95,6 +97,12 @@ void TapeKnowsEveryOperation() {
         {"UGreaterThanEqual32", IrOpcode::UGreaterThanEqual32, {5u, 5u}, 1u},
         {"UGreaterThanEqual32", IrOpcode::UGreaterThanEqual32, {4u, 5u}, 0u},
         {"UGreaterThanEqual32", IrOpcode::UGreaterThanEqual32, {0x80000000u, 1u}, 1u},
+        {"SMax32", IrOpcode::SMax32, {4u, 8u}, 8u},
+        {"SMax32", IrOpcode::SMax32, {0xffffffffu, 1u}, 1u},
+        {"SMax32", IrOpcode::SMax32, {0x80000000u, 0xffffffffu}, 0xffffffffu},
+        {"UMax32", IrOpcode::UMax32, {4u, 8u}, 8u},
+        {"UMax32", IrOpcode::UMax32, {0xffffffffu, 1u}, 0xffffffffu},
+        {"UMax32", IrOpcode::UMax32, {0x7fffffffu, 0x80000000u}, 0x80000000u},
         {"BitCount32", IrOpcode::BitCount32, {0xf00000ffu}, 12u},
         {"BitCount32", IrOpcode::BitCount32, {0u}, 0u},
         {"FindILsb32", IrOpcode::FindILsb32, {0x80000100u}, 8u},
@@ -110,6 +118,9 @@ void TapeKnowsEveryOperation() {
     for (const auto& operation : operations) {
         IrResourcePlan plan;
         FillPlan(plan, operation);
+        auto* result = plan.descriptorSources[0].dwords[0];
+        Require(SrtWalker().ValidateRuntimeValue(plan, result), std::string(operation.name) + ": the runtime validator refused the operation");
+        Require(Detail::Evaluator::MayEvaluate(plan, result), std::string(operation.name) + ": MayEvaluate refused the operation");
         const auto* tape = Detail::SrtTape::For(plan);
         Require(tape != nullptr, std::string(operation.name) + ": the plan has no tape");
         const SrtRuntime runtime{};
@@ -123,6 +134,48 @@ void TapeKnowsEveryOperation() {
         Require(tape->Run(plan, runtime, results, flat, active), std::string(operation.name) + ": the compiled walk refused the operation");
         Require(results.at(0).dwords[0] == operation.expected, std::string(operation.name) + ": the compiled walk returned " + std::to_string(results.at(0).dwords[0]));
     }
+}
+
+void ScalarBufferReadAlignsOffsetAndImmediate() {
+    static constexpr std::array<std::uint32_t, 4> data{10u, 11u, 12u, 13u};
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data.data()));
+    IrResourcePlan plan;
+    plan.valueStorage.Reserve(16);
+    plan.denseValueIds = true;
+    plan.srtPlanComplete = true;
+    plan.memoryInfo.resize(1);
+    plan.memoryInfo[0].kind = ResourceKind::ScalarBuffer;
+    plan.memoryInfo[0].offset = 1u;
+    const auto emit = [&](IrOpcode opcode, IrType type, std::vector<IrValue*> arguments) {
+        auto* value = plan.valueStorage.Create(opcode, type, static_cast<std::uint32_t>(plan.valueStorage.Size()));
+        for (auto* argument : arguments) value->AddArgument(argument);
+        return value;
+    };
+    const auto word = [&](std::uint32_t bits) {
+        auto* value = emit(IrOpcode::Void, IrType::U32, {});
+        value->SetImmediateU32(bits);
+        return value;
+    };
+    auto* handle = emit(IrOpcode::GetBufferResource, IrType::U32x4, {word(static_cast<std::uint32_t>(address)), word(static_cast<std::uint32_t>(address >> 32u)), word(sizeof(data)), word(0x31016facu)});
+    auto* read = emit(IrOpcode::ReadConstBuffer, IrType::U32, {handle, word(3u)});
+    read->SetFlags(MemoryFlags{0u, 0u});
+    plan.descriptorSources.resize(1);
+    plan.descriptorSources[0].dwordCount = 1u;
+    plan.descriptorSources[0].dwords[0] = read;
+    plan.materializationSources = {0u};
+    SrtRuntime runtime{};
+    runtime.readMemory = &ReadDirect;
+    std::vector<DescriptorValue> results;
+    std::vector<std::uint32_t> flat;
+    std::vector<std::uint8_t> active;
+    const std::vector<std::uint32_t> sources{0u};
+    Require(Detail::EvaluateRuntimeSourcesImpl(plan, sources, runtime, results, flat, true, {}, active), "the Evaluator refused the scalar buffer read");
+    Require(results.at(0).dwords[0] == data[0], "the Evaluator read " + std::to_string(results.at(0).dwords[0]));
+    const auto* tape = Detail::SrtTape::For(plan);
+    Require(tape != nullptr, "the scalar buffer read has no tape");
+    results.clear();
+    Require(tape->Run(plan, runtime, results, flat, active), "the compiled walk refused the scalar buffer read");
+    Require(results.at(0).dwords[0] == data[0], "the compiled walk read " + std::to_string(results.at(0).dwords[0]));
 }
 
 std::string BuildError(std::uint32_t index) {
@@ -180,6 +233,7 @@ int main() {
     try {
         SkippedBufferIsNotRead();
         TapeKnowsEveryOperation();
+        ScalarBufferReadAlignsOffsetAndImmediate();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%.400s\n", error.what());
         return 1;

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -16,6 +17,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -34,6 +36,7 @@ constexpr std::uint32_t OutputLane = 64;
 constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::size_t SmallBlockBytes = 65536;
 constexpr std::size_t LargeBlockBytes = std::size_t{32} << 20u;
+constexpr std::size_t BudgetBlockBytes = std::size_t{64} << 20u;
 
 std::size_t BlockBytes = SmallBlockBytes;
 constexpr std::uint32_t PromoteAfter = 8;
@@ -129,6 +132,17 @@ void StoreAfterStamp(std::uint64_t begin, std::uint64_t end, bool copied) {
     RacedStores.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Budget(std::uint64_t fitting) {
+    for (std::uint64_t block = 1; block <= fitting + 1; ++block) {
+        Data = NewBlock();
+        SetInputs(100);
+        const auto name = "block " + std::to_string(block);
+        for (std::uint32_t build = 1; build <= PromoteAfter; ++build) Build(100, name + ", build " + std::to_string(build) + " before promotion");
+        const auto counts = Build(100, name + ", the promoting build");
+        check(counts.resident == std::min(block, fitting) && counts.promoted == (block <= fitting ? 1u : 0u), name + " of 64 MiB left " + std::to_string(counts.resident) + " resident ranges with " + std::to_string(counts.promoted) + " promoted, but the budget has room for " + std::to_string(fitting));
+    }
+}
+
 std::atomic<std::uint32_t> SkippedStores = 0;
 
 void StoreAfterSkip(std::uint64_t begin, std::uint64_t end, bool copied) {
@@ -138,13 +152,24 @@ void StoreAfterSkip(std::uint64_t begin, std::uint64_t end, bool copied) {
     SkippedStores.fetch_add(1, std::memory_order_relaxed);
 }
 
+std::atomic<std::uint32_t> UncollectedStores = 0;
+
+void StoreUncollected(std::uint64_t begin, std::uint64_t end, bool copied) {
+    if (copied || begin != reinterpret_cast<std::uintptr_t>(Data) || end != begin + BlockBytes) return;
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(Data[lane]).store(600 + lane, std::memory_order_relaxed);
+    UncollectedStores.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         const bool large = argc == 2 && std::string(argv[1]) == "--large";
+        const std::uint64_t budgetBlocks = argc == 3 && std::string(argv[1]) == "--budget" ? std::strtoull(argv[2], nullptr, 10) : 0;
         if (large) BlockBytes = LargeBlockBytes;
+        if (budgetBlocks != 0) BlockBytes = BudgetBlockBytes;
         bool discrete = false;
+        std::uint64_t deviceLocal = 0;
 #ifdef _WIN32
         _putenv_s("APS5_NO_ADAPTIVE_STAGING", "1");
         _putenv_s("APS5_NO_RESOURCE_CACHE", "1");
@@ -160,13 +185,26 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
             discrete = probe->graphicsContext().memoryPolicy.residentOnlyStaging;
+            const auto memory = probe->graphicsContext().BudgetMemory();
+            if (const auto heap = AgcDriver::Graphics::LargestDeviceLocalHeap(memory)) deviceLocal = memory.memoryHeaps[*heap].size;
         }
         if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoResidentRanges)) {
             std::puts("skipped, resident ranges are disabled: resident ranges not tested");
             return VulkanTestSkipped;
         }
 
+        if (budgetBlocks != 0 && (!discrete || deviceLocal / 16u < budgetBlocks * BlockBytes)) {
+            std::puts("skipped, the GPU has no separate VRAM or too little of it: the resident budget not tested");
+            return VulkanTestSkipped;
+        }
+
         Register(CopySelfCode.data(), sizeof(CopySelfCode));
+        if (budgetBlocks != 0) {
+            Budget(budgetBlocks);
+            LibcRunShutdown_nid_postfix();
+            std::puts("resident ranges budget tests passed");
+            return 0;
+        }
         Data = NewBlock();
 
         SetInputs(100);
@@ -217,7 +255,7 @@ int main(int argc, char** argv) {
         check(counts.skipped == (skips ? 1u : 0u) && counts.copied == (skips ? 0u : 1u), "the second build after the raced store reported skipped " + std::to_string(counts.skipped) + ", copied " + std::to_string(counts.copied) + (skips ? ", expected 1 / 0" : ", expected 0 / 1"));
         std::puts("resident ranges: a store landing after the stamp and before the copy executed reached the GPU and never left stale bytes in the resident buffer");
 
-        if (skips && AgcDriver::GuestMemory::WriteWatched() && GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(Data), BlockBytes)) {
+        if (skips && AgcDriver::GuestMemory::WriteWatched() && AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(Data), BlockBytes) != 0) {
             AgcDriver::Graphics::SetResidentCopyHookForTests(StoreAfterSkip);
             counts = Build(400, "the build whose skipped copy-in raced a store");
             AgcDriver::Graphics::SetResidentCopyHookForTests(nullptr);
@@ -227,6 +265,17 @@ int main(int argc, char** argv) {
             counts = Build(500, "the build after the store raced a skipped copy-in");
             check(counts.copied == 1 && counts.skipped == 0 && invalidatedByMark + counts.invalidated == 1, "the build after the store raced a skipped copy-in reported copied " + std::to_string(counts.copied) + ", skipped " + std::to_string(counts.skipped) + ", invalidated " + std::to_string(invalidatedByMark + counts.invalidated) + " across the two builds, expected 1 / 0 / 1");
             std::puts("resident ranges: a store landing after a skipped copy-in's check and before the mark invalidated the resident copy");
+            counts = Build(500, "the build before the uncollected store");
+            check(counts.skipped == 1 && counts.copied == 0 && counts.invalidated == 0, "the build before the uncollected store reported skipped " + std::to_string(counts.skipped) + ", copied " + std::to_string(counts.copied) + ", invalidated " + std::to_string(counts.invalidated) + ", expected 1 / 0 / 0");
+            AgcDriver::Graphics::SetResidentCopyHookForTests(StoreUncollected);
+            counts = Build(500, "the build whose skipped copy-in raced a store that no walk collected");
+            AgcDriver::Graphics::SetResidentCopyHookForTests(nullptr);
+            check(UncollectedStores.load() == 1, "the resident skip hook ran " + std::to_string(UncollectedStores.load()) + " times, expected 1");
+            check(counts.skipped == 1 && counts.copied == 0, "the build whose skipped copy-in raced a store that no walk collected reported skipped " + std::to_string(counts.skipped) + ", copied " + std::to_string(counts.copied) + ", expected 1 / 0");
+            const auto invalidatedBeforeUse = counts.invalidated;
+            counts = Build(600, "the build after the uncollected store");
+            check(counts.copied == 1 && counts.skipped == 0 && invalidatedBeforeUse + counts.invalidated == 1, "the build after the uncollected store reported copied " + std::to_string(counts.copied) + ", skipped " + std::to_string(counts.skipped) + ", invalidated " + std::to_string(invalidatedBeforeUse + counts.invalidated) + " across the two builds, expected 1 / 0 / 1");
+            std::puts("resident ranges: a store that no walk had collected at the mark invalidated the resident copy at the next build");
         } else {
             std::puts("resident ranges: the block is not write-watched on this device (imports are compared): a store racing a skipped copy-in not tested");
         }

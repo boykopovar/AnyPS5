@@ -37,13 +37,16 @@ FETCH_REFS = 100
 PR_PAGE_SIZE = 100
 MAX_PR_PAGES = 1000
 PR_PAGE_JOBS = 8
+DIFF_PAIRS = 100
 BASE_REF = "refs/pr/base"
+LOCAL_AUTHOR = object()
 PROGRESS_EVERY = 100
 PAIR_PROGRESS_EVERY = 1000
 MAX_REPORT_CHARS = 60000
 EXPORT_PATHS = ("core/libs/prx/*.cpp", ":(exclude,icase)**/test/**", ":(exclude,icase)**/tests/**")
 _REPO_ROOTS = {}
 GIT_CONFIG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def _repository_root():
@@ -69,7 +72,7 @@ def _repository_root():
     return root
 
 
-def git(*args):
+def git(*args, input=None):
     cwd = Path.cwd()
     root = _repository_root()
     args = list(args)
@@ -98,6 +101,7 @@ def git(*args):
         ["git", "-c", "core.quotePath=false", *GIT_CONFIG, *args],
         cwd=root,
         capture_output=True,
+        input=None if input is None else input.encode("utf-8"),
     )
     result.stdout = result.stdout.decode("utf-8", errors="replace")
     result.stderr = result.stderr.decode("utf-8", errors="replace")
@@ -352,12 +356,16 @@ def open_prs(base):
             progress(f"pull request pagination changed ({error}); retrying once")
     prs = {}
     for number, pr in rows.items():
+        user = pr.get("user")
+        author = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(author, str) or not author:
+            author = None
         prs[number] = {
             "ref": f"refs/pr/{number}",
             "sha": pr["head"]["sha"],
             "branch": pr["head"]["ref"],
             **({"head_repo": head_repo["full_name"]} if (head_repo := pr["head"].get("repo")) else {}),
-            "author": pr["user"]["login"],
+            "author": author,
             "title": pr.get("title") or "",
             "depends": depends_on(pr["body"]),
             "fixes": fixes(pr["body"]),
@@ -371,7 +379,12 @@ def fetch(base, prs):
 
 
 def base_commit(base):
-    return git("ls-remote", "--exit-code", f"https://github.com/{REPO}.git", f"refs/heads/{base}").split()[0]
+    try:
+        return git("ls-remote", "--exit-code", f"https://github.com/{REPO}.git", f"refs/heads/{base}").split()[0]
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 2:
+            raise
+        raise ValueError(f"{REPO} has no branch {base!r}; --base takes a branch name on GitHub, such as main") from None
 
 
 def missing_commits(commits):
@@ -594,8 +607,47 @@ def production_source(path):
     return path.suffix == ".cpp" and not any(part.lower() in {"test", "tests"} for part in path.parts[2:-1])
 
 
-def export_diffs(old, new):
-    diff = git("diff", "--find-renames", "-l1000", "-U0", "--no-color", old, new, "--", *EXPORT_PATHS)
+def diff_many(pairs, *options):
+    if not pairs:
+        return []
+    names = sorted({name for pair in pairs for name in pair if not OBJECT_ID.fullmatch(name)})
+    ids = dict(zip(names, git("rev-parse", *(f"{name}^{{commit}}" for name in names)).split())) if names else {}
+    lines = "".join(f"{ids.get(new, new)} {ids.get(old, old)}\n" for old, new in pairs)
+    output = git("diff-tree", "--stdin", "--always", "-r", *options, input=lines)
+    records = []
+    if "-z" in options:
+        tokens = output.split("\0")
+        index = 0
+        while index < len(tokens) and tokens[index]:
+            fields = []
+            index += 1
+            while index < len(tokens) and tokens[index] and not OBJECT_ID.fullmatch(tokens[index]):
+                fields += tokens[index:index + 2]
+                index += 2
+            records.append("".join(field + "\0" for field in fields))
+    else:
+        for line in output.split("\n")[:-1]:
+            if OBJECT_ID.fullmatch(line):
+                records.append([])
+            else:
+                records[-1].append(line + "\n")
+        records = ["".join(lines) for lines in records]
+    if len(records) != len(pairs):
+        raise RuntimeError(f"git diff-tree returned {len(records)} diffs for {len(pairs)} pull requests")
+    return records
+
+
+def patch_options():
+    try:
+        algorithm = git("config", "--get", "diff.algorithm").strip()
+    except subprocess.CalledProcessError:
+        algorithm = ""
+    return ("--textconv", *((f"--diff-algorithm={algorithm}",) if algorithm else ()))
+
+
+def export_diffs(old, new, diff=None):
+    if diff is None:
+        diff = git("diff", "--find-renames", "-l1000", "-U0", "--no-color", old, new, "--", *EXPORT_PATHS)
     source, in_hunk, relocated = None, False, set()
     for line in diff.split("\n"):
         line = line.removesuffix("\r")
@@ -785,7 +837,7 @@ def pull_file_data(pr):
     pages = json_pages(gh("api", "--paginate", f"repos/{REPO}/pulls/{number}/files?per_page=100"))
     if "sha" in pr:
         verify_snapshot(json.loads(gh("api", f"repos/{REPO}/pulls/{number}")))
-    files, added, existing, patches = set(), set(), set(), []
+    files, destinations, added, existing, patches = set(), set(), set(), set(), []
     entries = 0
     for page_items in pages:
         for item in page_items:
@@ -794,6 +846,9 @@ def pull_file_data(pr):
             status = item.get("status")
             if not isinstance(path, str) or not path or not isinstance(status, str):
                 raise ValueError(f"pull request {number} returned an invalid file entry")
+            if path in destinations:
+                raise ValueError(f"pull request {number} returned duplicate file entry for {path}")
+            destinations.add(path)
             files.add(path)
             old_path = item.get("previous_filename")
             if status == "renamed":
@@ -855,15 +910,21 @@ def scan(pr):
     pr["removed_exports"] = source_changed_exports(identity_diff, "-")
 
 
-def probe(pr, bases=None):
+def probe(pr, bases=None, prefetched=None):
     ref = pr["ref"]
-    base = bases[ref] if bases is not None and ref in bases else merge_base(ref, bases)
+    if prefetched is None:
+        base = bases[ref] if bases is not None and ref in bases else merge_base(ref, bases)
+        changes = patch = None
+    else:
+        base, changes, patch = prefetched
     if base is None:
         files, _, existing, diff = pull_file_data(pr)
         if not any(path.startswith("core/libs/prx/") and path.endswith(".cpp") for path in files):
             return files, (set(), {}), existing
         return files, (exports(diff), source_changed_exports(diff, "+")), existing
-    changes = git("diff", "--name-status", "--no-renames", "-z", base, pr["ref"]).split("\0")
+    if changes is None:
+        changes = git("diff", "--name-status", "--no-renames", "-z", base, pr["ref"])
+    changes = changes.split("\0")
     files, existing = set(), set()
     for status, path in zip(changes[::2], changes[1::2]):
         files.add(path)
@@ -871,8 +932,22 @@ def probe(pr, bases=None):
             existing.add(path)
     if not any(path.startswith("core/libs/prx/") and path.endswith(".cpp") for path in files):
         return files, (set(), {}), existing
-    diff, identity_diff = export_diffs(base, pr["ref"])
+    diff, identity_diff = export_diffs(base, pr["ref"], patch)
     return files, (exports(diff), source_changed_exports(identity_diff, "+")), existing
+
+
+def prefetch_diffs(prs, executor, base_of):
+    found = list(executor.map(base_of, prs))
+    pairs = [(base, pr["ref"]) for pr, (base, _) in zip(prs, found) if base is not None]
+    options = patch_options()
+
+    def diff_chunk(chunk):
+        return zip(diff_many(chunk, "--name-status", "--no-renames", "-z"),
+                   diff_many(chunk, "-p", *options, "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
+
+    chunks = [pairs[start:start + DIFF_PAIRS] for start in range(0, len(pairs), DIFF_PAIRS)]
+    diffs = iter([diff for part in executor.map(diff_chunk, chunks) for diff in part])
+    return found, [(base, *next(diffs)) if base is not None else (None, None, None) for base, _ in found]
 
 
 def related(branches, executor, use_cache):
@@ -895,16 +970,20 @@ def related(branches, executor, use_cache):
     cached = load_export_cache(cache_path, version) if cache_path else {}
     resolved, chosen = {}, {}
 
-    def inspect(item):
-        number, pr = item
-        item = dict(pr, _number=number)
+    def base_of(pr):
         if not cache_path:
-            return probe(item), {}
+            return merge_base(pr["ref"]), {}
         ref = pr["ref"]
         bases = {ref: cached[ref]} if ref in cached else {}
-        return probe(item, bases), bases
+        return bases[ref] if ref in bases else merge_base(ref, bases), bases
 
-    probes = executor.map(inspect, others.items())
+    found, prefetched = prefetch_diffs(list(others.values()), executor, base_of)
+
+    def inspect(item):
+        (number, pr), known, (_, bases) = item
+        return probe(dict(pr, _number=number), prefetched=known), bases
+
+    probes = executor.map(inspect, zip(others.items(), prefetched, found))
     for index, ((n, pr), (result, bases)) in enumerate(zip(others.items(), probes), 1):
         files, (names, added), existing = result
         resolved.update(bases)
@@ -988,6 +1067,16 @@ def dependencies(prs, number):
     return found
 
 
+def different_authors(first, second):
+    return not (isinstance(first, str) and isinstance(second, str) and first == second)
+
+
+def author_label(author):
+    if author is LOCAL_AUTHOR:
+        return "local branch"
+    return author if isinstance(author, str) and author else "unknown author"
+
+
 def overlaps(prs, a, b):
     pa, pb = prs[a], prs[b]
     da, db = dependencies(prs, a), dependencies(prs, b)
@@ -995,7 +1084,7 @@ def overlaps(prs, a, b):
         return None
     shared = [prs[n] for n in da & db]
     found = {"added": (pa["added"] & pb["added"]).difference(*(pr["added"] for pr in shared))}
-    if pa["author"] != pb["author"]:
+    if different_authors(pa["author"], pb["author"]):
         found["conflicts"] = conflicts(pa, pb)
         same_exports = (pa.get("exports", set()) & pb.get("exports", set())).difference(*(pr.get("exports", set()) for pr in shared))
         shared_keys = set().union(*(pr.get("added_exports", {}) for pr in shared))
@@ -1028,7 +1117,7 @@ def compare_all(prs, pairs, jobs):
         try:
             merging = {}
             for a, b in pairs:
-                if prs[a].get("author") != prs[b].get("author") and prs[a].get("files", set()) & prs[b].get("files", set()):
+                if different_authors(prs[a].get("author"), prs[b].get("author")) and prs[a].get("files", set()) & prs[b].get("files", set()):
                     merging[a, b] = executor.submit(overlaps, prs, a, b)
                 elif found := overlaps(prs, a, b):
                     rows[a][b] = rows[b][a] = found
@@ -1250,12 +1339,13 @@ def canonical(name):
     return NID_DISAMBIG.sub("", nid_names.strip_nid_postfix(name))
 
 
-def body_exports(pr, files, names):
+def body_exports(pr, files, names, base=None):
     paths = sorted(path for path in files if path.endswith(".cpp") and library_for_path(path) in names
                    and not any(part.lower() in {"test", "tests"} for part in Path(path).parts))
     if not paths:
         return set()
-    base = merge_base(pr["ref"])
+    if base is None:
+        base = merge_base(pr["ref"])
     if base is None:
         raise RuntimeError(f"cannot inspect function bodies for pull request {pr.get('_number', '?')} without a merge base")
     found = set()
@@ -1303,16 +1393,18 @@ def pull_requests_with(names, prs, jobs):
                 bodies.setdefault(library, {}).setdefault(canonical(name), set()).update(requested)
 
     def inspect(item):
-        number, pr = item
+        (number, pr), known = item
         pr["_number"] = number
         try:
-            files, (exported, added), existing = probe(pr)
-            return files, (exported | body_exports(pr, existing, bodies), added), existing
+            files, (exported, added), existing = probe(pr, prefetched=known)
+            return files, (exported | body_exports(pr, existing, bodies, known[0]), added), existing
         finally:
             pr.pop("_number", None)
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
-        for index, (number, (_files, (exported, added), _existing)) in enumerate(zip(prs, executor.map(inspect, prs.items())), 1):
+        _, prefetched = prefetch_diffs(list(prs.values()), executor, lambda pr: (merge_base(pr["ref"]), {}))
+        inspected = executor.map(inspect, zip(prs.items(), prefetched))
+        for index, (number, (_files, (exported, added), _existing)) in enumerate(zip(prs, inspected), 1):
             touched = {canonical(name) for name in exported}
             for (_library, nid), defined in added.items():
                 touched.update(canonical(name) for name in defined)
@@ -1376,7 +1468,7 @@ def lookup_report(names, found, status, prs, blob):
             lines.append("  main: no matching PS5 export")
         numbers = sorted(found.get(name, ()))
         if numbers:
-            lines.extend(f"  open: {pull(blob, number)} by {prs[number]['author']}: {prs[number].get('title', '')}" for number in numbers)
+            lines.extend(f"  open: {pull(blob, number)} by {author_label(prs[number].get('author'))}: {prs[number].get('title', '')}" for number in numbers)
         else:
             lines.append("  open: no matching PS5 export changes")
     return "\n".join(lines) + "\n"
@@ -1420,7 +1512,7 @@ def check_branches(args, heads, prs, blob):
     for name, sha in heads.items():
         identity = (name, args.head_repo) if args.head_repo else push_head(name)
         selected = without_own_pull_request(own(prs, sha), *identity)
-        selected[0] = {"ref": sha, "author": None, "depends": set()}
+        selected[0] = {"ref": sha, "author": LOCAL_AUTHOR, "depends": set()}
         branches.append(selected)
     progress(f"checking {len(heads)} branches against {BASE_REF} and the fetched pull request snapshot")
     options = {"use_cache": False} if args.no_cache else {}

@@ -190,13 +190,25 @@ int SupportModules(void* library, const FT_Module_Class* first, const FT_Module_
 }
 
 int RemoveModule(void* library, const char* name) {
-    auto* guest = static_cast<GuestLibrary*>(library);
-    const auto host = guest ? guest->host : nullptr;
+    const auto host = ReadGuestHost(library);
     if (!host) return 0x21;
     FT_Module module = FT_Get_Module(host, name);
     if (!module) return 0;
+    auto* guest = static_cast<GuestLibrary*>(library);
+    alignas(GuestLibrary) unsigned char libraryBytes[sizeof(GuestLibrary)];
+    const int savedErrno = errno;
+    const bool copiedLibrary = GuestCopyIn_nid_no_patch(libraryBytes, guest, sizeof(libraryBytes));
+    errno = savedErrno;
+    if (!copiedLibrary) return 0x21;
     for (const auto& face : guest->faces) {
-        if (face->host && reinterpret_cast<FT_Module>(face->host->driver) == module)
+        FT_Face faceHost = nullptr;
+        if (face) {
+            const int faceErrno = errno;
+            const bool copiedFace = GuestCopyIn_nid_no_patch(&faceHost, &face->host, sizeof(faceHost));
+            errno = faceErrno;
+            if (!copiedFace) return 0x21;
+        }
+        if (faceHost && reinterpret_cast<FT_Module>(faceHost->driver) == module)
             return FT_Err_Invalid_Argument;
     }
     return FT_Remove_Module(host, module);

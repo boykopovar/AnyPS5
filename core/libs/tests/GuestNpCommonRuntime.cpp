@@ -1,5 +1,7 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 
 #include <algorithm>
@@ -211,6 +213,37 @@ void UseAllocator(const NpAllocator& allocator) {
     Require(block != nullptr && block[63] == 0x5A, "reallocation keeps the contents");
     allocator.release(block, allocator.context);
     allocator.release(nullptr, allocator.context);
+}
+
+std::size_t AvailableFlexibleMemory() {
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0, "the flexible memory budget is readable");
+    return available;
+}
+
+void TestRefusedMemoryHeaps() {
+    const auto available = AvailableFlexibleMemory();
+    void* other = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&other, 0x4000, 3, 0, "np-other") == 0, "another mapping is made");
+    *static_cast<int*>(other) = 71;
+    const auto remaining = AvailableFlexibleMemory();
+    const std::string longName(32, 'n');
+    for (void* const address : {static_cast<void*>(nullptr), other}) {
+        NpMemoryHeap heap {};
+        heap.memory.address = address;
+        const auto refused = [&](std::uint64_t size, const char* name, int error, int code) {
+            errno = 0;
+            Require(sceNpMemoryHeapInit(&heap, size, name) == error && errno == code, "a memory heap reports why it was refused");
+            Require(heap.memory.address == address && heap.memory.size == 0 && heap.heap.mspace == nullptr, "a refused memory heap is left alone");
+            Require(AvailableFlexibleMemory() == remaining, "a refused memory heap keeps no memory");
+            Require(*static_cast<int*>(other) == 71, "a refused memory heap leaves other mappings alone");
+        };
+        refused(0x10000, longName.c_str(), SCE_KERNEL_ERROR_ENAMETOOLONG, 63);
+        refused(0x10000, nullptr, SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(0x10000, reinterpret_cast<const char*>(0x10), SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(remaining + 0x4000, "np-test", SCE_KERNEL_ERROR_ENOMEM, 0);
+    }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(other), 0x4000) == 0 && AvailableFlexibleMemory() == available, "the other mapping is released");
 }
 
 void TestHeaps() {
@@ -842,11 +875,13 @@ void TestRingBuf() {
 }
 
 template <typename Call>
-bool RefusesGuestMemory(Call call) {
+bool FaultsOnGuestMemory(Call call) {
     try {
         call();
     } catch (const std::invalid_argument&) {
-        return true;
+        return false;
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "sce::np::RingBuf") != nullptr && std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
 }
@@ -859,58 +894,58 @@ void TestRingBufGuestPointers() {
     std::size_t blockSize = 0;
     char out[8] = {};
     errno = 71;
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBufC1Ev(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBufD1Ev(ring); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ctorEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf7DestroyEv(ring); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5ClearEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(ring, out, sizeof(out)); }),
-        "an unmapped ring buffer is refused by its lifecycle members");
-    Require(RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf7IsEmptyEv(ring); }) && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetDataSizeEv(ring); })
-            && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetFreeSizeEv(ring); }),
-        "an unmapped ring buffer is refused by its queries");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(ring, &blockSize); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(ring, 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(ring, &blockSize); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf14CheckinForReadEm(ring, 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(ring, "a", 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(ring, out, 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(ring, 0, out, 1); }),
-        "an unmapped ring buffer is refused by its data members");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, nullptr); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryD1Ev(memory); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4dtorEv(memory); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory7DestroyEv(memory); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }),
-        "an unmapped memory ring buffer is refused");
-    Require(errno == 71, "refusing unmapped ring buffers keeps errno");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBufC1Ev(ring); }) && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBufD1Ev(ring); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ctorEv(ring); }) && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf7DestroyEv(ring); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5ClearEv(ring); }) && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(ring, out, sizeof(out)); }),
+        "an unmapped ring buffer faults in its lifecycle members");
+    Require(FaultsOnGuestMemory([&] { _ZNK3sce2np7RingBuf7IsEmptyEv(ring); }) && FaultsOnGuestMemory([&] { _ZNK3sce2np7RingBuf11GetDataSizeEv(ring); })
+            && FaultsOnGuestMemory([&] { _ZNK3sce2np7RingBuf11GetFreeSizeEv(ring); }),
+        "an unmapped ring buffer faults in its queries");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(ring, &blockSize); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(ring, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(ring, &blockSize); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf14CheckinForReadEm(ring, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(ring, "a", 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(ring, out, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(ring, 0, out, 1); }),
+        "an unmapped ring buffer faults in its data members");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, nullptr); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemoryD1Ev(memory); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4dtorEv(memory); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory7DestroyEv(memory); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }),
+        "an unmapped memory ring buffer faults");
+    Require(errno == 71, "faulting on unmapped ring buffers keeps errno");
 
     std::uint8_t storage[8] = {};
     NpRingBuf local {};
     _ZN3sce2np7RingBufC1Ev(&local);
     Require(_ZN3sce2np7RingBuf4InitEPvm(&local, storage, sizeof(storage)) == 0, "a ring buffer takes host storage");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&local, bytes, 3); }) && _ZNK3sce2np7RingBuf7IsEmptyEv(&local),
-        "an unmapped source is refused before anything is queued");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&local, size); }),
-        "an unmapped write block size is refused");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&local, bytes, 3); }) && _ZNK3sce2np7RingBuf7IsEmptyEv(&local),
+        "an unmapped source faults before anything is queued");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&local, size); }),
+        "an unmapped write block size faults");
     Require(_ZN3sce2np7RingBuf5WriteEPKvm(&local, "abc", 3) == 0, "a ring buffer queues three bytes");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&local, bytes, 2); }) && _ZNK3sce2np7RingBuf11GetDataSizeEv(&local) == 3,
-        "an unmapped destination is refused before anything is consumed");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&local, 0, bytes, 2); }), "an unmapped peek destination is refused");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&local, size); }),
-        "an unmapped read block size is refused");
-    Require(_ZN3sce2np7RingBuf4ReadEPvm(&local, out, 3) == 0 && std::memcmp(out, "abc", 3) == 0, "the refused calls left the data in place");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&local, bytes, 2); }) && _ZNK3sce2np7RingBuf11GetDataSizeEv(&local) == 3,
+        "an unmapped destination faults before anything is consumed");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&local, 0, bytes, 2); }), "an unmapped peek destination faults");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&local, size); }),
+        "an unmapped read block size faults");
+    Require(_ZN3sce2np7RingBuf4ReadEPvm(&local, out, 3) == 0 && std::memcmp(out, "abc", 3) == 0, "the faulting calls left the data in place");
 
     NpRingBuf unmappedStorage {};
     _ZN3sce2np7RingBufC1Ev(&unmappedStorage);
     Require(_ZN3sce2np7RingBuf4InitEPvm(&unmappedStorage, bytes, 8) == 0, "a ring buffer records storage without touching it");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&unmappedStorage, "abc", 3); })
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&unmappedStorage, "abc", 3); })
             && _ZNK3sce2np7RingBuf7IsEmptyEv(&unmappedStorage),
-        "unmapped storage is refused before anything is queued");
+        "unmapped storage faults before anything is queued");
 
     NpRingBufMemory unmappedAllocator {};
     _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&unmappedAllocator, reinterpret_cast<NpAllocatorEx*>(0x10));
-    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(&unmappedAllocator, 4); }) && unmappedAllocator.ringBuf.buf == nullptr,
-        "an unmapped allocator is refused");
-    Require(errno == 71, "refusing unmapped guest memory keeps errno");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(&unmappedAllocator, 4); }) && unmappedAllocator.ringBuf.buf == nullptr,
+        "an unmapped allocator faults");
+    Require(errno == 71, "faulting on unmapped guest memory keeps errno");
 }
 
 void TestRingBufBounds() {
@@ -2908,6 +2943,7 @@ int main(int argc, char** argv) {
     TestSharedEventFlags();
     TestThreads();
     TestConditionWakeups();
+    TestRefusedMemoryHeaps();
     TestHeaps();
     TestObjects();
     TestAllocatorEx();

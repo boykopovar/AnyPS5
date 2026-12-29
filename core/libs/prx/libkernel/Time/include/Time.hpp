@@ -11,6 +11,12 @@
 using RealtimeClockHookForTesting = int (*)(KernelTimespec*);
 #endif
 
+struct KernelGuestInstant {
+    std::uint64_t processTime = 0;
+    std::uint64_t processTimeCounter = 0;
+    std::uint64_t tsc = 0;
+};
+
 extern "C" {
 
     std::uint64_t APS5_VABI sceKernelGetProcessTime();
@@ -38,15 +44,23 @@ extern "C" {
 #endif
 #ifdef APS5_SLEEP_HOLD_TESTING
     std::uint64_t HeldGuestSleepsForTesting();
+    std::uint64_t GuestSleepHoldEntriesForTesting();
     std::uint64_t HoldingGuestSleepsForTesting();
     std::uint64_t ChainHoldingGuestSleepsForTesting();
+    void SetBeforeGuestSleepWatchHookForTesting(void (*hook)());
+    std::uint64_t LastHeldSleepPausedCreditForTesting();
+    bool GuestSleepWatchesLinkedForTesting();
+    std::uint64_t GuestClockResumeWaitersForTesting();
+    void SetGuestSleepWatchHooksForTesting(void (*locked)(), void (*teardown)());
 #endif
 
     bool KernelGuestClockPauseEnabled_nid_no_patch();
     void KernelPauseGuestClock_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
     std::uint64_t KernelGuestClockNanos_nid_no_patch();
+    std::uint64_t KernelGuestClockNanosAt_nid_no_patch(std::int64_t steadyNanos);
     std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
+    void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant);
     std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
     void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable);
     void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause));
@@ -61,22 +75,19 @@ extern "C" {
 
 }
 
+constexpr std::uint64_t TicksFromNanos(std::uint64_t nanos, std::uint64_t frequency) {
+    constexpr std::uint64_t secondNanos = 1000000000ULL;
+    const std::uint64_t rest = nanos % secondNanos;
+    return nanos / secondNanos * frequency + rest * (frequency / secondNanos) + rest * (frequency % secondNanos) / secondNanos;
+}
+
 inline bool KernelTraceWaitEnabled() {
     static const bool enabled = std::getenv("APS5_TRACE_WAITS") != nullptr;
     return enabled;
 }
 
 template <class TSleep>
-void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
-    if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
-        sleep(nanos);
-        return;
-    }
-    KernelNotifyGuestSleepObserver_nid_no_patch(false);
-    auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
-    const auto start = KernelGuestClockNanos_nid_no_patch();
-    const auto target = start + std::min(nanos, UINT64_MAX - start);
-    auto remaining = nanos;
+void SleepGuestToDeadline(std::uint64_t target, std::uint64_t remaining, std::uint64_t pausedBefore, bool cancellable, TSleep sleep) {
     bool held = false;
     for (;;) {
         sleep(remaining);
@@ -94,6 +105,30 @@ void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
         if (now >= target) return;
         remaining = target - now;
     }
+}
+
+template <class TSleep>
+void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
+    if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
+        sleep(nanos);
+        return;
+    }
+    KernelNotifyGuestSleepObserver_nid_no_patch(false);
+    const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+    const auto start = KernelGuestClockNanos_nid_no_patch();
+    SleepGuestToDeadline(start + std::min(nanos, UINT64_MAX - start), nanos, pausedBefore, cancellable, sleep);
+}
+
+template <class TSleep>
+void SleepGuestUntil(std::uint64_t deadline, bool cancellable, TSleep sleep) {
+    const auto remainingAt = [deadline](std::uint64_t now) { return deadline > now ? deadline - now : 0; };
+    if (!KernelGuestClockPauseEnabled_nid_no_patch()) {
+        sleep(remainingAt(KernelGuestClockNanos_nid_no_patch()));
+        return;
+    }
+    KernelNotifyGuestSleepObserver_nid_no_patch(false);
+    const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+    SleepGuestToDeadline(deadline, remainingAt(KernelGuestClockNanos_nid_no_patch()), pausedBefore, cancellable, sleep);
 }
 
 #endif

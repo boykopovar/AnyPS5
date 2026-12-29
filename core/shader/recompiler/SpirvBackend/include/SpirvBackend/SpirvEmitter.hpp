@@ -29,6 +29,7 @@ struct SpirvTargetOptions {
     bool registrationModules = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     std::array<std::uint32_t, 3> maxWorkgroupSize{};
@@ -66,7 +67,11 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct SpirvEmitInfo {
@@ -77,6 +82,7 @@ struct SpirvEmitInfo {
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    bool orderedAppend = false;
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
 };

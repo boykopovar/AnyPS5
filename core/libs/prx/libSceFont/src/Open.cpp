@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@
 
 #include "prx/libSceFont/include/FontInternal.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 namespace {
 
@@ -39,6 +41,12 @@ struct OpenRequest {
     std::uint32_t subFontIndex;
     std::int32_t uniqueId;
 };
+
+bool RetainFontObject(FontObj* node) {
+    std::uint32_t refcount = 0;
+    if (!CopyInGuest(refcount, &node->refcount) || refcount == std::numeric_limits<std::uint32_t>::max()) return false;
+    return CopyOutGuest(&node->refcount, refcount + 1);
+}
 
 FontHandle PrepareHandle(FontLibNative* library, FontHandle existing) {
     if (existing) {
@@ -165,9 +173,12 @@ int OpenFontInContext(const OpenRequest& request, std::uint32_t libraryLock, Fon
         rc = SCE_FONT_ERROR_FONT_OPEN_MAX;
         if ((lockWord & COUNT_MASK) != COUNT_MASK) {
             if (FontObj* node = FindSubFont(fontObj, request.subFontIndex)) {
-                ++node->refcount;
-                fontObj = node;
-                rc = SCE_FONT_OK;
+                if (RetainFontObject(node)) {
+                    fontObj = node;
+                    rc = SCE_FONT_OK;
+                } else {
+                    rc = SCE_FONT_ERROR_FATAL;
+                }
             } else {
                 needOpen = true;
             }
@@ -215,7 +226,10 @@ int BeginOpen(FontLibrary library, FontHandle* pFontHandle, std::uint32_t& libra
 }
 
 std::shared_ptr<const std::vector<unsigned char>> ReadFileBytes(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
+    std::error_code error;
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(path, error);
+    if (error) return nullptr;
+    std::ifstream file(nativePath, std::ios::binary);
     if (!file) return nullptr;
     std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     if (file.bad()) return nullptr;
@@ -405,9 +419,10 @@ static int OpenFontInstanceLocal(FontHandle fontHandle, FontHandle setupFont, Fo
                 rc = SCE_FONT_ERROR_FONT_OPEN_MAX;
             } else if (!node) {
                 rc = SCE_FONT_ERROR_FATAL;
-            } else {
-                ++node->refcount;
+            } else if (RetainFontObject(node)) {
                 ++updated;
+            } else {
+                rc = SCE_FONT_ERROR_FATAL;
             }
             std::atomic_ref<std::uint32_t>(*lockWord).store(updated & ~LOCK_BIT, std::memory_order_release);
         }

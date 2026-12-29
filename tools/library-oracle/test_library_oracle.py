@@ -1,8 +1,10 @@
 import hashlib
 import io
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -58,11 +60,47 @@ class ReplayTests(unittest.TestCase):
                 self.assertIn("--timeout: must be a positive number of seconds", errors.getvalue())
                 fetch.assert_not_called()
 
+    def test_the_timeout_ceiling_is_checked_before_fetch(self):
+        from contextlib import redirect_stderr
+        self.assertEqual(library_oracle.positive_seconds("0.25"), 0.25)
+        for value in (str(threading.TIMEOUT_MAX + 1), "1e100"):
+            with self.subTest(value=value):
+                errors = io.StringIO()
+                with mock.patch.object(library_oracle, "fetch") as fetch, redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    library_oracle.main(["rtc", "--replay", "replay", "--timeout", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--timeout: must be no greater than", errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+                fetch.assert_not_called()
+
+    def test_a_subprocess_timeout_overflow_has_a_concise_diagnostic(self):
+        with self.assertRaises(SystemExit) as raised:
+            library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, Script(OverflowError()))
+        self.assertEqual(str(raised.exception), "x.golden.tsv: timeout 5 s cannot be represented by subprocess on this platform")
+
     def test_an_escaping_exception_is_recorded_with_its_message(self):
         run = Script(Done(3, "", "RUN\te\nterminate called after throwing an instance of 'std::runtime_error'\n  what():  bad packet\n"),
                      Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
         findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
         self.assertEqual(findings, {"e": ("throw", "bad packet")})
+
+    def test_exception_details_before_the_last_started_case_do_not_leak(self):
+        run = Script(Done(3, "", "RUN\tfirst\nwhat(): earlier case failed\nRUN\tsecond\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"second": ("crash", "exit code 3")})
+
+    def test_exception_details_after_the_last_started_case_are_attributed(self):
+        run = Script(Done(3, "", "RUN\tfirst\nRUN\tsecond\nwhat(): second case failed\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"second": ("throw", "second case failed")})
+
+    def test_timeout_remains_dominant_over_exception_details(self):
+        run = Script(subprocess.TimeoutExpired("replay", 5, output=b"", stderr=b"RUN\tsecond\nwhat(): still running\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"second": ("hang", "timed out after 5 s")})
 
     def test_a_caught_exception_is_recorded_as_a_throw(self):
         run = Script(Done(0, "DIFF\tg\tsceAgcCbBranch(dcb:1024) threw 'reserved bits are set'\nSUMMARY\tcompared 1\tmismatched 1\tskipped 0\n", "RUN\tg\n"))
@@ -73,6 +111,65 @@ class ReplayTests(unittest.TestCase):
         run = Script(Done(139, "", "loader error\n"))
         with self.assertRaises(SystemExit):
             library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+
+    def test_a_missing_replay_executable_stops_before_fetching(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "library_oracle_replay"
+            with patch.object(library_oracle, "fetch") as fetch, \
+                    self.assertRaisesRegex(SystemExit, f"no library_oracle_replay at {re.escape(str(missing))}; build it with: cmake --build "):
+                library_oracle.main(["rtc", "--build", directory, "--replay", str(missing)])
+            fetch.assert_not_called()
+
+
+class ReplayDiscoveryTests(unittest.TestCase):
+    def test_prefers_the_host_native_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            native = build / "Release" / "library_oracle_replay"
+            foreign = build / "Debug" / "library_oracle_replay.exe"
+            native.parent.mkdir()
+            foreign.parent.mkdir()
+            native.write_bytes(b"native")
+            foreign.write_bytes(b"foreign")
+            for platform, expected in (("win32", foreign), ("linux", native)):
+                with self.subTest(platform=platform), mock.patch.object(library_oracle.sys, "platform", platform):
+                    self.assertEqual(library_oracle.default_replay(build), expected)
+
+    def test_accepts_one_cross_build_candidate(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.sys, "platform", "linux"):
+            candidate = Path(directory) / "library_oracle_replay.exe"
+            candidate.write_bytes(b"cross-build")
+            self.assertEqual(library_oracle.default_replay(Path(directory)), candidate)
+
+    def test_lists_ambiguous_candidates_and_requests_an_explicit_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            candidates = [build / name / "library_oracle_replay" for name in ("Debug", "Release")]
+            for candidate in candidates:
+                candidate.parent.mkdir()
+                candidate.write_bytes(b"runner")
+            with mock.patch.object(library_oracle.sys, "platform", "linux"), self.assertRaises(SystemExit) as raised:
+                library_oracle.default_replay(build)
+            self.assertIn("multiple library_oracle_replay candidates", str(raised.exception))
+            self.assertIn("Debug", str(raised.exception))
+            self.assertIn("Release", str(raised.exception))
+            self.assertIn("pass --replay", str(raised.exception))
+
+    def test_explicit_replay_path_overrides_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "chosen-replay"
+            golden = Path(directory) / "rtc.golden.tsv"
+            binary.write_bytes(b"runner")
+            golden.write_text("case\tmeasurement\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "default_replay") as discover, \
+                    mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", return_value=({}, "compared 1")) as replay, \
+                    mock.patch.object(library_oracle, "case_ids", return_value={"case"}), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None):
+                self.assertEqual(library_oracle.main(["rtc", "--build", directory, "--replay", str(binary)]), 0)
+            discover.assert_not_called()
+            self.assertEqual(replay.call_args.args[0], binary)
 
 
 class LibcComparisonTests(unittest.TestCase):
@@ -126,6 +223,50 @@ class LibcComparisonTests(unittest.TestCase):
                     self.assertEqual(case["stdout"], bad.stdout.decode().splitlines())
                     self.assertEqual(case["stderr"], bad.stderr.decode().splitlines())
 
+    def test_timeout_preserves_partial_output_and_marks_remaining_cases_not_run(self):
+        rows = self.row + self.row.replace("libc_a", "libc_b") + self.row.replace("libc_a", "libc_c")
+        missing = Done(0, "MISSING\tlibc_a\tstrlen\nMISSING\tlibc_b\tstrlen\nMISSING\tlibc_c\tstrlen\n"
+                       "SUMMARY\tcompared 0\tmismatched 0\tskipped 3\n", "")
+        timeout = subprocess.TimeoutExpired("replay", 30, output=b"RUN\tlibc_b\npartial stdout\n",
+                                            stderr=b"RUN\tlibc_b\npartial stderr\n")
+        run = Script(missing, Done(0, self.summary, "RUN\tlibc_a\n"), timeout)
+        result = self.compare(run, rows)
+        self.assertEqual(len(run.commands), 3)
+        self.assertEqual(result["cases"], [
+            dict(id="libc_a", outcome="passed", exit=0),
+            dict(id="libc_b", outcome="timeout", exit=None,
+                 stdout=["RUN\tlibc_b", "partial stdout"], stderr=["RUN\tlibc_b", "partial stderr"]),
+            dict(id="libc_c", outcome="not_run", exit=None),
+        ])
+
+    def test_cli_prints_timeout_records_and_returns_nonzero(self):
+        import json
+        from contextlib import redirect_stderr, redirect_stdout
+
+        result = dict(fixture="a" * 64, module="b" * 64, replay="c" * 64, cases=[
+            dict(id="libc_a", outcome="passed", exit=0),
+            dict(id="libc_b", outcome="timeout", exit=None, stdout=["partial"], stderr=[]),
+            dict(id="libc_c", outcome="not_run", exit=None),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            binary = build / "tools/library-oracle" / ("library_oracle_replay.exe" if check_libc.os.name == "nt"
+                                                            else "library_oracle_replay")
+            module = build / "core/libs/libs/unpatched/libc.prx"
+            binary.parent.mkdir(parents=True)
+            module.parent.mkdir(parents=True)
+            binary.write_bytes(b"runner")
+            module.write_bytes(b"module")
+            output, errors = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", ["check_libc.py", "--build", directory]), \
+                    mock.patch.object(check_libc.oracle, "fetch", return_value=Path("fixture.tsv")), \
+                    mock.patch.object(check_libc, "compare", return_value=result), \
+                    redirect_stdout(output), redirect_stderr(errors):
+                status = check_libc.main()
+        self.assertEqual(status, 1)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(json.loads(output.getvalue()), result)
+
     def test_a_changed_module_cannot_pass(self):
         def replay(command, **kwargs):
             module = Path(command[1]) / "libc.prx"
@@ -148,12 +289,39 @@ class LibcComparisonTests(unittest.TestCase):
 
 class KnownTests(unittest.TestCase):
     def test_classify_separates_new_known_and_now_matching_findings(self):
-        known = {"a": ("diff", "#1"), "b": ("crash", "#2"), "c": ("diff", "#3"), "e": ("crash", "#4"), "s": ("skip", "env")}
-        findings = {"a": ("diff", "x"), "b": ("diff", "y"), "d": ("hang", "z"), "e": ("hang", "w")}
+        known = {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", ""), "c": ("diff", "#3", "ret=0x3"), "e": ("crash", "#4", ""), "s": ("skip", "env", "")}
+        findings = {"a": ("diff", "f() ret console=0x0 anyps5=0x1"), "b": ("diff", "y"), "d": ("hang", "z"), "e": ("hang", "w")}
         new, expected, stale = library_oracle.classify(known, findings, {"a", "b", "c", "d", "e"})
         self.assertEqual([case for case, *_ in new], ["b", "d"])
         self.assertEqual([case for case, *_ in expected], ["a", "e"])
         self.assertEqual(stale, [("c", "diff", "#3")])
+
+    def test_a_known_difference_covers_only_its_own_values(self):
+        size = "scePthreadAttrGetstacksize(ref:kx_attr_init.0,out:8)"
+        cases = (("a1=0000100000000000", " a1 console=0000010000000000 anyps5=0000100000000000", True),
+                 ("a1=0000100000000000", " a1 console=0000010000000000 anyps5=0000200000000000", False),
+                 ("a1=0000100000000000", " ret console=0x0 anyps5=0x16 a1 console=0000010000000000 anyps5=0000100000000000", False),
+                 ("a1=0000100000000000", " ret console=0x0 anyps5=0x16", False),
+                 ("retn=ptr+8 a1=00", " retn console=null anyps5=ptr+8 a1 console=01 anyps5=00", True),
+                 ("retn=ptr+8 a1=00", " retn console=null anyps5=ptrrr8 a1 console=01 anyps5=00", False),
+                 ("ret=*", " ret console=0x693020 anyps5=0x7f00", True),
+                 ("ret=*", " ret console=0x693020 anyps5=0x7f00 a0 console=01 anyps5=00", False),
+                 ("ret=*", " a0 console=01 anyps5=00", False),
+                 ("", " ret console=0x0 anyps5=0x16", False))
+        for values, difference, accepted in cases:
+            with self.subTest(values=values, difference=difference):
+                new, expected, _ = library_oracle.classify({"a": ("diff", "why", values)}, {"a": ("diff", size + difference)}, {"a"})
+                self.assertEqual((len(new), len(expected)), (0, 1) if accepted else (1, 0))
+
+    def test_write_known_records_the_values_and_keeps_a_wildcard_that_still_fits(self):
+        findings = {"a": ("diff", "f(i:1) ret console=0x0 anyps5=0x1 a1 console=01 anyps5=00"), "b": ("diff", "g() ret console=0x5 anyps5=0x6"),
+                    "c": ("diff", "h() a0 console=01 anyps5=02")}
+        known = {"b": ("diff", "void", "ret=*"), "c": ("diff", "void", "ret=*")}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            library_oracle.write_known(path, known, findings, set(findings))
+            self.assertEqual(path.read_text(encoding="utf-8"), "a\tdiff\t\tret=0x1 a1=00\nb\tdiff\tvoid\tret=*\nc\tdiff\tvoid\ta0=02\n")
+            self.assertEqual(library_oracle.classify(library_oracle.load_known(path), findings, set(findings))[0], [])
 
     def test_write_known_keeps_reasons_and_skips(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,10 +334,10 @@ class KnownTests(unittest.TestCase):
     def test_a_byte_order_mark_is_not_part_of_the_first_case(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known.tsv"
-            path.write_text("a\tdiff\t#1\nb\tcrash\t#2\n", encoding="utf-8-sig")
+            path.write_text("a\tdiff\t#1\tret=0x1\nb\tcrash\t#2\n", encoding="utf-8-sig")
             known = library_oracle.load_known(path)
-            self.assertEqual(known, {"a": ("diff", "#1"), "b": ("crash", "#2")})
-            new, expected, stale = library_oracle.classify(known, {"a": ("diff", "x")}, {"a"})
+            self.assertEqual(known, {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", "")})
+            new, expected, stale = library_oracle.classify(known, {"a": ("diff", "f() ret console=0x0 anyps5=0x1")}, {"a"})
             self.assertEqual((new, [case for case, *_ in expected]), ([], ["a"]))
 
     def test_an_unknown_kind_is_refused(self):
@@ -184,37 +352,58 @@ class KnownTests(unittest.TestCase):
             path = Path(directory) / "known.tsv"
             path.write_text("libc-pass\tdiff\tnow matches\nlibc-change\tdiff\tkeep reason\nkernel-case\tcrash\tunrun reason\nskipped-case\tskip\tenvironment\n",
                             encoding="utf-8")
+            replay_binary = Path(directory) / "library_oracle_replay"
+            replay_binary.write_bytes(b"")
             golden = Path(directory) / "libc.golden.tsv"
             golden.write_text("libc-pass\tcase\nlibc-change\tcase\nlibc-new\tcase\nskipped-case\tcase\n", encoding="utf-8")
             findings = {"libc-change": ("throw", "new detail"), "libc-new": ("diff", "new finding")}
             with mock.patch.object(library_oracle, "fetch", return_value=golden) as fetch, \
                  mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 3")) as replay, \
                  mock.patch("sys.stdout", new_callable=io.StringIO):
-                result = library_oracle.main(["libc", "--known", str(path), "--replay", "unused", "--write-known"])
+                result = library_oracle.main(["libc", "--known", str(path), "--replay", str(replay_binary), "--write-known"])
             self.assertEqual(result, 0)
             self.assertEqual(fetch.call_args.args[0], "libc")
             self.assertEqual(replay.call_args.args[3], {"skipped-case"})
             self.assertEqual(library_oracle.load_known(path), {
-                "kernel-case": ("crash", "unrun reason"),
-                "libc-change": ("throw", "keep reason"),
-                "libc-new": ("diff", ""),
-                "skipped-case": ("skip", "environment"),
+                "kernel-case": ("crash", "unrun reason", ""),
+                "libc-change": ("throw", "keep reason", ""),
+                "libc-new": ("diff", "", ""),
+                "skipped-case": ("skip", "environment", ""),
             })
 
     def test_write_known_without_replayed_cases_preserves_existing_findings(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known.tsv"
-            known = {"unrun": ("crash", "reason"), "skip": ("skip", "environment")}
+            known = {"unrun": ("diff", "reason", "ret=0x1"), "skip": ("skip", "environment", "")}
             library_oracle.write_known(path, known, {}, set())
             self.assertEqual(library_oracle.load_known(path), known)
 
     def test_the_committed_known_file_parses(self):
         known = library_oracle.load_known(library_oracle.HERE / "known.tsv")
         self.assertTrue(known)
-        self.assertTrue(all(reason for _, reason in known.values()))
+        self.assertTrue(all(reason for _, reason, _ in known.values()))
+        self.assertEqual([case for case, (kind, _, values) in known.items() if (kind == "diff") != bool(values)], [])
 
 
 class FetchTests(unittest.TestCase):
+    def test_a_local_family_is_read_from_the_repository_without_a_download(self):
+        opener = mock.Mock()
+        for family, path in library_oracle.LOCAL.items():
+            self.assertNotIn(family, library_oracle.FAMILIES)
+            self.assertEqual(library_oracle.fetch(family, Path("no-cache"), opener), path)
+            ids = library_oracle.case_ids(path)
+            self.assertTrue(ids)
+            self.assertTrue(all(case.startswith(f"{family}_") for case in ids))
+        opener.assert_not_called()
+
+    def test_every_local_call_fits_the_replay(self):
+        for path in library_oracle.LOCAL.values():
+            rows = [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+            self.assertEqual(len(rows), len({row[0] for row in rows}))
+            self.assertTrue(all(len(row) >= 8 and len(row[3].split(",")) <= 16 for row in rows))
+        rows = [line.split("\t") for line in library_oracle.LOCAL["agcargs"].read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+        self.assertTrue(all(len(row[3].split(",")) > 6 for row in rows))
+
     def test_fetch_checks_the_pinned_digest_and_caches(self):
         data = b"# console-oracle golden v1\n"
         calls = []
@@ -290,7 +479,8 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_a_file_another_run_stores_during_a_failed_download_is_used(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()), \
+                mock.patch.object(library_oracle.time, "sleep"):
             path = Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv"
 
             def opener(url, timeout):
@@ -383,6 +573,15 @@ class ModuleTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.replay_binary = Path(directory.name) / "library_oracle_replay"
+        self.replay_binary.write_bytes(b"")
+        environment = mock.patch.dict(library_oracle.os.environ, CI="")
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_write_known_reports_a_non_ascii_path_as_utf8(self):
         from contextlib import redirect_stdout
         from unittest.mock import patch
@@ -405,17 +604,45 @@ class OutputTests(unittest.TestCase):
         error = library_oracle.urllib.error.URLError("timed out")
         with mock.patch.object(library_oracle, "fetch", side_effect=error), mock.patch.object(library_oracle, "replay") as replay, \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            self.assertEqual(library_oracle.main(["libc", "--replay", "replay", "--skip-offline"]), 77)
+            self.assertEqual(library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"]), 77)
             self.assertEqual(stdout.getvalue(), "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>\n")
             with self.assertRaises(library_oracle.urllib.error.URLError):
-                library_oracle.main(["libc", "--replay", "replay"])
+                library_oracle.main(["libc", "--replay", str(self.replay_binary)])
             replay.assert_not_called()
+
+    def test_ci_retries_an_unavailable_download_and_then_fails(self):
+        error = library_oracle.urllib.error.URLError("timed out")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep") as sleep, \
+                mock.patch.object(library_oracle, "replay") as replay, mock.patch("sys.stdout", new_callable=io.StringIO):
+            for ci, attempts in (("true", 3), ("", 1)):
+                opener = mock.Mock(side_effect=error)
+                sleep.reset_mock()
+                with self.subTest(ci=ci), mock.patch.dict(library_oracle.os.environ, CI=ci, LIBRARY_ORACLE_CACHE=directory), \
+                        mock.patch.object(library_oracle.fetch, "__defaults__", (opener,)):
+                    arguments = ["libc", "--replay", str(self.replay_binary), "--skip-offline"]
+                    if ci:
+                        with self.assertRaises(library_oracle.urllib.error.URLError):
+                            library_oracle.main(arguments)
+                    else:
+                        self.assertEqual(library_oracle.main(arguments), 77)
+                    self.assertEqual(opener.call_count, attempts)
+                    self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5][:attempts - 1])
+            replay.assert_not_called()
+
+    def test_ci_uses_a_download_that_succeeds_on_a_retry(self):
+        data = b"# console-oracle golden v1\n"
+        opener = mock.Mock(side_effect=[ConnectionResetError("reset"), io.BytesIO(data)])
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep"), \
+                mock.patch.dict(library_oracle.os.environ, CI="true"), \
+                mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()):
+            self.assertEqual(library_oracle.fetch("rtc", Path(directory), opener).read_bytes(), data)
+        self.assertEqual(opener.call_count, 2)
 
     def test_a_wrong_digest_fails_even_when_offline_skips(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
                 mock.patch.object(library_oracle.fetch, "__defaults__", (lambda url, timeout: io.BytesIO(b"changed"),)), \
                 self.assertRaises(SystemExit) as raised:
-            library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
+            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"])
         self.assertIn("do not match the pinned digest", str(raised.exception))
 
     def run_main(self, families, replies, arguments=()):
@@ -429,7 +656,7 @@ class OutputTests(unittest.TestCase):
                     mock.patch.object(library_oracle, "replay", side_effect=[reply for reply in replies if reply]), \
                     mock.patch.object(library_oracle, "missing_warning", return_value=None), \
                     mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-                status = library_oracle.main([*families, "--replay", "replay", "--known", str(known), *arguments])
+                status = library_oracle.main([*families, "--replay", str(self.replay_binary), "--known", str(known), *arguments])
         return status, stdout.getvalue()
 
     def test_a_family_that_cannot_be_downloaded_does_not_hide_a_mismatch(self):
@@ -444,6 +671,27 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(self.run_main(["libc", "rtc"], (matches, None), ["--skip-offline", "--write-known"])[0], 77)
         self.assertEqual(self.run_main(["libc", "rtc"], (matches, matches), ["--skip-offline", "--write-known"])[0], 0)
 
+    def test_conflicting_case_ids_name_both_families_in_either_order(self):
+        first = ({"shared": ("diff", "first outcome")}, "compared 1 mismatched 1 skipped 0")
+        second = ({"shared": ("throw", "second outcome")}, "compared 1 mismatched 1 skipped 0")
+        for families, replies, expected in ((["libc", "rtc"], (first, second), ("libc", "rtc")),
+                                            (["rtc", "libc"], (second, first), ("rtc", "libc"))):
+            with self.subTest(families=families), mock.patch.object(library_oracle, "write_known") as write, \
+                    self.assertRaises(SystemExit) as raised:
+                self.run_main(families, replies, ["--write-known"])
+            self.assertIn("shared", str(raised.exception))
+            self.assertIn(expected[0], str(raised.exception))
+            self.assertIn(expected[1], str(raised.exception))
+            write.assert_not_called()
+
+    def test_unique_case_ids_keep_the_existing_multi_family_report(self):
+        first = ({"libc_case": ("diff", "first outcome")}, "compared 1 mismatched 1 skipped 0")
+        second = ({"rtc_case": ("throw", "second outcome")}, "compared 1 mismatched 1 skipped 0")
+        status, output = self.run_main(["libc", "rtc"], (first, second))
+        self.assertEqual(status, 1)
+        self.assertIn("NEW diff\tlibc_case\tfirst outcome", output)
+        self.assertIn("NEW throw\trtc_case\tsecond outcome", output)
+
     def test_comparing_no_case_fails(self):
         for found in ({}, {"known": ("missing", "sceMissing")}):
             status, output = self.run_main(["libc"], ((found, "compared 0 mismatched 0 skipped 0"),))
@@ -454,13 +702,62 @@ class OutputTests(unittest.TestCase):
             write.assert_not_called()
         self.assertEqual(self.run_main(["libc"], (({"known": ("missing", "sceMissing")}, "compared 1 mismatched 0 skipped 0"),))[0], 0)
 
+    def test_write_known_refuses_a_replay_that_cannot_read_a_call(self):
+        found = {"a": ("badspec", "0x1,0x2"), "known": ("diff", "x")}
+        with mock.patch.object(library_oracle, "write_known") as write:
+            status, output = self.run_main(["libc"], ((found, "compared 1 mismatched 1 skipped 1"),), ["--write-known"])
+            write.assert_not_called()
+        self.assertEqual(status, 1)
+        self.assertIn("cannot read the arguments of 1 calls, the first is a;", output)
+
     def test_a_damaged_cache_file_that_cannot_be_replaced_fails(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
                 mock.patch.object(library_oracle.fetch, "__defaults__", (mock.Mock(side_effect=library_oracle.urllib.error.URLError("timed out")),)), \
                 self.assertRaises(SystemExit) as raised:
             (Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv").write_bytes(b"damaged")
-            library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
+            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"])
         self.assertIn("cannot be read or does not match the pinned digest, and could not be downloaded again", str(raised.exception))
+
+
+class FamilySelectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.replay_binary = Path(directory.name) / "library_oracle_replay"
+        self.replay_binary.write_bytes(b"")
+
+    def test_duplicate_families_fail_before_fetch_replay_or_write(self):
+        from contextlib import redirect_stderr
+        with tempfile.TemporaryDirectory() as directory:
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            errors = io.StringIO()
+            with mock.patch.object(library_oracle, "fetch") as fetch, \
+                    mock.patch.object(library_oracle, "replay") as replay, \
+                    mock.patch.object(library_oracle, "write_known") as write, redirect_stderr(errors), \
+                    self.assertRaises(SystemExit) as raised:
+                library_oracle.main(["libc", "libc", "--replay", str(self.replay_binary), "--known", str(known), "--write-known"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("duplicate families: libc", errors.getvalue())
+            fetch.assert_not_called()
+            replay.assert_not_called()
+            write.assert_not_called()
+
+    def test_distinct_families_run_in_requested_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "rtc.tsv"
+            second = Path(directory) / "libc.tsv"
+            first.write_text("first\tcall\n", encoding="utf-8")
+            second.write_text("second\tcall\n", encoding="utf-8")
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "fetch", side_effect=[first, second]) as fetch, \
+                    mock.patch.object(library_oracle, "replay", side_effect=[({}, "compared 1"), ({}, "compared 1")]), \
+                    mock.patch.object(library_oracle, "case_ids", side_effect=[{"first"}, {"second"}]), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                library_oracle.main(["rtc", "libc", "--replay", str(self.replay_binary), "--known", str(known)])
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], ["rtc", "libc"])
 
 
 if __name__ == "__main__":

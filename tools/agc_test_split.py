@@ -763,24 +763,41 @@ def split_text(text, execution=()):
         if all(index in deleted or not lines[index].strip() or lines[index].lstrip().startswith("#") for index in body):
             deleted.update(range(leading(lines, block.header.first), block.end.last + 1))
     at = leading(lines, plan.roots[plan.include].first) if plan.include < len(plan.roots) else len(lines)
+    literal = bracket_body_lines(text)
     kept = []
     for index, line in enumerate(lines):
         if index == at:
-            kept.extend([""] + INCLUDE + [""])
+            kept.extend((item, False) for item in ["", *INCLUDE, ""])
         if index not in deleted:
-            kept.append(line)
+            kept.append((line, index in literal))
     if at >= len(lines):
-        kept.extend([""] + INCLUDE)
+        kept.extend((item, False) for item in ["", *INCLUDE])
     residual = []
-    for line in kept:
-        if not line.strip() and (not residual or not residual[-1].strip() or opener(residual[-1])):
+    for line, is_literal in kept:
+        if is_literal:
+            residual.append((line, True))
             continue
-        if closer(line) and residual and not residual[-1].strip():
+        last, last_literal = residual[-1] if residual else ("", False)
+        if not line.strip() and (not residual or (not last_literal and (not last.strip() or opener(last)))):
+            continue
+        if closer(line) and residual and not last_literal and not last.strip():
             residual.pop()
-        residual.append(line)
-    while residual and not residual[-1].strip():
+        residual.append((line, False))
+    while residual and not residual[-1][1] and not residual[-1][0].strip():
         residual.pop()
-    return "\n".join(residual) + "\n", {name: fragment_text(lines, members) for name, members in units.items()}
+    return "\n".join(line for line, _ in residual) + "\n", {name: fragment_text(lines, members) for name, members in units.items()}
+
+
+def bracket_body_lines(text):
+    protected = set()
+    position = 0
+    while (opening := BRACKET.search(text, position)) is not None:
+        close = text.find("]" + opening[1] + "]", opening.end())
+        if close < 0:
+            break
+        protected.update(range(text.count("\n", 0, opening.end()), text.count("\n", 0, close) + 1))
+        position = close + len(opening[1]) + 2
+    return protected
 
 
 def migrated(text, execution=()):
@@ -827,7 +844,10 @@ def fragment_path(name):
 
 
 def command_refactor(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     changed = refactor(text)
     if changed == text:
         sys.exit(f"{LISTS} already registers its default tests through agc_add_default_test")
@@ -836,7 +856,10 @@ def command_refactor(root):
 
 
 def command_split(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     if is_split(text):
         sys.exit(f"{LISTS} already includes {FRAGMENTS}")
     lists, fragments = migrated(text, execution_targets(root))
@@ -906,7 +929,10 @@ def command_resolve(root):
     def read(path):
         file = root / path
         if file.exists():
-            return file.read_text(encoding="utf-8")
+            try:
+                return file.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise SplitError(f"{path}: {error}") from error
         return "" if path in deleted_fragments else None
 
     try:
@@ -976,6 +1002,8 @@ def main(argv=None):
     except SplitError as error:
         sys.exit(f"{LISTS}: {error}")
     except OSError as error:
+        sys.exit(f"{LISTS}: {error}")
+    except UnicodeDecodeError as error:
         sys.exit(f"{LISTS}: {error}")
 
 

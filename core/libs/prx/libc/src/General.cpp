@@ -4,6 +4,7 @@
 #include <atomic>
 #include <array>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -58,6 +59,7 @@
 #endif
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -112,11 +114,22 @@ struct RestoreErrno {
     ~RestoreErrno() { errno = value; }
 };
 
+#ifdef _WIN32
+bool OnHostStack(std::uintptr_t start, std::size_t bytes) {
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto low = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
+    const auto high = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+    if (start < low || start >= high || bytes > high - start) return false;
+    return !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(start), bytes) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(start, bytes);
+}
+#endif
+
 bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bool prepare = true) {
     const RestoreErrno restore;
     if (prepare) GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
 #ifdef _WIN32
     if (GuestArena::GuestArenaCopyOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
+    if (OnHostStack(reinterpret_cast<std::uintptr_t>(source), bytes) && GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
     SIZE_T copied = 0;
     return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
 #elif defined(__linux__)
@@ -318,7 +331,7 @@ std::string JoinNames(const std::vector<std::string>& names) {
 
 std::filesystem::path Child(std::filesystem::path parent, const std::string& name) {
     parent /= "";
-    parent += name;
+    parent += GuestFileName::ToHost(name);
     return parent;
 }
 
@@ -353,7 +366,7 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
         }
         const bool last = module != ModuleLookup::None && std::next(part) == relative.end();
         const auto relinked = RelinkedModuleName(candidate);
-        NameMatch names[] = {{*part}, {relinked.filename().string()}};
+        NameMatch names[] = {{GuestFileName::ToHost(*part)}, {relinked.filename().string()}};
         error = MatchNames(root, std::span(names, last ? 2 : 1));
         if (names[0].ambiguous) throw GuestPathAmbiguityError("Ambiguous case-insensitive guest path: " + candidate.string());
         const bool matched = !error && names[0].path;
@@ -410,6 +423,7 @@ WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
     return *state;
 }
+thread_local const char* g_resolutionBase = nullptr;
 std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state, const std::vector<std::string>& names, const AliasState& aliases) {
     const auto relative = TrimSlashes(JoinNames(names).c_str());
     PathProvider provide = nullptr;
@@ -609,7 +623,7 @@ struct GuestSpelling {
 };
 static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host, const AliasState& aliases) {
     std::optional<std::string> rootGuest;
-    if (const auto relative = HostRelative(host, state.root)) { const auto spelling = relative->generic_string(); if (spelling.find('\\') == std::string::npos) rootGuest = spelling; }
+    if (const auto relative = HostRelative(host, state.root)) { const auto spelling = GuestFileName::FromHost(relative->generic_string()); if (spelling.find('\\') == std::string::npos) rootGuest = spelling; }
     const auto shadowed = [&aliases](const std::string& guest) {
         const auto path = TrimSlashes(guest.c_str());
         for (const auto& prefix : aliases.blocked) if (HasPrefix(path, prefix)) return true;
@@ -627,7 +641,7 @@ static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, con
         const auto relative = HostRelative(host, aliasRoot);
         if (!relative) continue;
         if (guest && aliasRoot.native().size() <= longest) continue;
-        const auto candidate = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
+        const auto candidate = relative->empty() ? prefix : prefix + "/" + GuestFileName::FromHost(relative->generic_string());
         const auto forward = selected(candidate);
         if (!forward || *forward != prefix || candidate.find('\\') != std::string::npos) continue;
         longest = aliasRoot.native().size();
@@ -668,7 +682,7 @@ std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, 
     const auto relative = HostRelative(physical, state.root);
     if (!relative) return std::nullopt;
     std::vector<std::string> parent;
-    for (const auto& part : *relative) if (!part.empty()) parent.push_back(part.generic_string());
+    for (const auto& part : *relative) if (!part.empty()) parent.push_back(GuestFileName::FromHost(part.generic_string()));
     if (!parent.empty()) parent.pop_back();
     return parent;
 }
@@ -738,7 +752,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     if (std::filesystem::path input(text); input.has_root_name()) return PathOrRelinkedModule(input, module);
 #endif
     if (text.empty() || text.front() != '/') {
-        const auto current = state.current.lexically_relative(state.root).generic_string();
+        const auto current = g_resolutionBase ? std::string(g_resolutionBase) : GuestFileName::FromHost(state.current.lexically_relative(state.root).generic_string());
         text = (current == "." ? std::string() : current) + "/" + text;
     }
     std::vector<std::string> names;
@@ -1222,9 +1236,11 @@ extern "C" std::uint64_t PathAliasGeneration_nid_no_patch() {
 }
 
 extern "C" void RecordWrittenPath_nid_no_patch(const std::filesystem::path& path) {
+    auto recorded = path.lexically_normal();
+    if (!recorded.has_filename() && recorded.has_relative_path()) recorded = recorded.parent_path();
     auto& registry = Written();
     std::lock_guard lock(registry.mutex);
-    registry.dirty[path.lexically_normal()] = true;
+    registry.dirty[recorded] = true;
 }
 
 extern "C" std::vector<std::filesystem::path> WrittenPaths_nid_no_patch() {
@@ -1236,38 +1252,67 @@ extern "C" std::vector<std::filesystem::path> WrittenPaths_nid_no_patch() {
 }
 
 extern "C" void SyncWrittenPaths_nid_no_patch() {
+    struct PendingPath {
+        std::map<std::filesystem::path, bool>::iterator entry;
+        bool dirty;
+        bool missing = false;
+        bool failed = false;
+    };
     auto& registry = Written();
     std::lock_guard serial(registry.syncMutex);
     const auto start = Now();
-    WriteMark mark;
-    std::vector<std::pair<std::filesystem::path, bool>> entries;
+    const auto mark = registry.mark;
+    std::vector<PendingPath> pending;
     {
         std::lock_guard lock(registry.mutex);
-        mark = registry.mark;
-        registry.mark = start;
-        for (auto& [path, dirty] : registry.dirty) {
-            entries.emplace_back(path, dirty);
-            dirty = false;
+        pending.reserve(registry.dirty.size());
+        for (auto entry = registry.dirty.begin(); entry != registry.dirty.end(); ++entry) {
+            pending.push_back({entry, entry->second});
+            entry->second = false;
         }
     }
+    std::exception_ptr failure;
+    const auto attempt = [&failure](PendingPath& item, const auto& action) {
+        try {
+            action();
+        } catch (const std::exception&) {
+            item.failed = true;
+            if (!failure) failure = std::current_exception();
+        }
+    };
     std::set<std::filesystem::path> flushed;
-    std::vector<std::filesystem::path> missing;
-    for (const auto& [path, dirty] : entries) {
-        const auto time = WriteTime(path);
-        if (!time) missing.push_back(path);
-        if (!dirty && !(time && NotBefore(*time, mark))) continue;
-        if (time && flushed.insert(path).second) FlushPath(path);
-        for (auto ancestor = path.parent_path(); ancestor.has_relative_path() && !flushed.contains(ancestor) && ChangedSince(ancestor, mark);
-             ancestor = ancestor.parent_path()) {
-            flushed.insert(ancestor);
-            FlushPath(ancestor);
+    for (auto& item : pending) {
+        const auto& path = item.entry->first;
+        bool changed = true;
+        attempt(item, [&] {
+            const auto time = WriteTime(path);
+            item.missing = !time;
+            changed = item.dirty || (time && NotBefore(*time, mark));
+            if (changed && time && flushed.insert(path).second) FlushPath(path);
+        });
+        if (!changed) continue;
+        bool parentRequired = item.dirty;
+        attempt(item, [&] {
+            for (auto ancestor = path.parent_path(); changed && ancestor.has_relative_path() && !flushed.contains(ancestor);
+                 ancestor = ancestor.parent_path()) {
+                attempt(item, [&] {
+                    changed = std::exchange(parentRequired, false) || ChangedSince(ancestor, mark);
+                    if (!changed) return;
+                    flushed.insert(ancestor);
+                    FlushPath(ancestor);
+                });
+            }
+        });
+    }
+    {
+        std::lock_guard lock(registry.mutex);
+        for (const auto& item : pending) {
+            if (item.failed) item.entry->second = true;
+            else if (item.missing && !item.entry->second) registry.dirty.erase(item.entry);
         }
+        if (!failure) registry.mark = start;
     }
-    std::lock_guard lock(registry.mutex);
-    for (const auto& path : missing) {
-        const auto entry = registry.dirty.find(path);
-        if (entry != registry.dirty.end() && !entry->second) registry.dirty.erase(entry);
-    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
@@ -1280,6 +1325,10 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     std::erase_if(aliases.entries, [&](const auto& entry) { return SameName(entry.first, prefix); });
     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
     aliases.blocked.push_back(prefix);
+}
+
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept {
+    return std::exchange(g_resolutionBase, base);
 }
 
 static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
@@ -1297,7 +1346,7 @@ extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) 
 }
 
 static bool GuestRelativePath(const char* path, std::string& text) {
-    text.assign(path);
+    text = GuestFileName::ToHost(path);
     for (auto& character : text) if (character == '\\') character = '/';
     const std::filesystem::path native(text);
     if (native.has_root_name() || native.has_root_directory()) return false;
@@ -1532,6 +1581,7 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
+    if (OnHostStack(start, bytes) && GuestArena::GuestArenaStoreGuarded_nid_no_patch(start, source, bytes)) return true;
     auto* target = static_cast<std::uint8_t*>(destination);
     const auto* from = static_cast<const std::uint8_t*>(source);
     for (auto address = start; address < start + bytes;) {
@@ -1753,7 +1803,7 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
             errno = error ? DirectoryFailure(error) : 2; return nullptr;
         }
         const auto relative = state.current.lexically_relative(state.root);
-        const auto path = relative == "." ? std::string("/") : "/" + relative.generic_string();
+        const auto path = relative == "." ? std::string("/") : "/" + GuestFileName::FromHost(relative.generic_string());
         const auto required = path.size() + 1;
         if (buffer) {
             if (size < required) { errno = 34; return nullptr; }

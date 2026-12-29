@@ -53,7 +53,7 @@ def arguments(argv):
         sub.add_argument("--compact", action="store_true")
         if name != "timeline":
             sub.add_argument("--sanitize", action="store_true")
-        sub.add_argument("--output", type=Path, required=name in ("timeline", "capture"),
+        sub.add_argument("--output", type=Path, required=name in ("timeline", "capture", "readiness"),
                          help="new capture directory, new HTML timeline or new JSON file")
         if name in ("aggregate", "evidence"):
             sub.add_argument("path", type=Path)
@@ -79,7 +79,7 @@ def arguments(argv):
             sub.set_defaults(thread=[], address=None, length="1")
         if name == "list":
             sub.add_argument("--additional", action="store_true")
-        if name == "capture":
+        if name in ("capture", "readiness"):
             sub.add_argument("--exe", type=Path, required=True)
             sub.add_argument("--cwd", type=Path)
             sub.add_argument("--arg", action="append", default=[], help="repeat --arg=VALUE for each argument")
@@ -87,13 +87,14 @@ def arguments(argv):
             sub.add_argument("--duration", type=int, default=30, help="seconds or frames")
             sub.add_argument("--delay", type=int, default=0, help="seconds or frames")
             sub.add_argument("--timeout", type=float, default=120, help="wall seconds before terminating launched process")
-            sub.add_argument("--cancel-file", type=Path, help="create to terminate launched process")
+            if name == "capture":
+                sub.add_argument("--cancel-file", type=Path, help="create to terminate launched process")
         if name in ("analyze", "summary", "findings", "compare", "timeline"):
             sub.add_argument("path", type=Path)
             sub.add_argument("--thread", action="append", default=[])
         if name in ("analyze", "summary", "findings", "compare"):
             sub.add_argument("--address")
-            sub.add_argument("--length", default="1")
+            sub.add_argument("--length")
             sub.add_argument("--top", type=int, default=10)
             sub.add_argument("--budget-ms", type=float)
             if name != "summary":
@@ -109,6 +110,17 @@ def arguments(argv):
                 if name == "analyze":
                     sub.add_argument("--section", choices=engine.SECTIONS)
     options = parser.parse_args(argv)
+    if options.command in ("analyze", "summary", "findings", "compare"):
+        if options.length is None:
+            options.length = "1"
+        elif options.address is None:
+            parser.error("--length needs --address")
+        if options.address is not None:
+            import memory_trace_address as memory
+            try:
+                memory.parse_range(options.address, options.length)
+            except ValueError as error:
+                parser.error(str(error))
     if options.command == "guide":
         if options.against and (not options.input or options.topic not in (None, "compare")):
             parser.error("--against needs --input and the compare topic or no topic")
@@ -124,6 +136,8 @@ def arguments(argv):
 
 
 def execute(options):
+    if options.command == "readiness":
+        return engine.check_readiness(options)
     if options.command == "guide":
         return engine.diagnostic_guide(options)
     if options.command in ("aggregate", "history", "evidence"):
@@ -163,7 +177,7 @@ def diagnostics_main(argv):
         compact = options.compact or options.command == "summary"
         text = json.dumps(result, allow_nan=False, sort_keys=True, indent=None if compact else 2,
                           separators=(",", ":") if compact else None)
-        if options.output and options.command not in ("capture", "timeline"):
+        if options.output and options.command not in ("capture", "timeline", "readiness"):
             with options.output.open("x", encoding="utf8") as stream:
                 print(text, file=stream)
         write_stdout(text + "\n")

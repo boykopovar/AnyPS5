@@ -239,9 +239,6 @@ bool Driver::sameVertexInfo(const ShaderRecompiler::ShaderVertexStageInfo& a, co
 bool Driver::sameDecode(const DrawDecode& a, const DrawDecode& b) {
     const auto& s = a.state;
     const auto& t = b.state;
-    const auto sameColor = [](const Graphics::ColorTarget& x, const Graphics::ColorTarget& y) {
-        return x.address == y.address && x.extent.width == y.extent.width && x.extent.height == y.extent.height && x.format == y.format && x.bytes == y.bytes && x.componentMapping == y.componentMapping && x.tileMode == y.tileMode && x.elementBytes == y.elementBytes && x.dccAddress == y.dccAddress && x.dccAlphaOnMsb == y.dccAlphaOnMsb && x.slot == y.slot && x.exportIndex == y.exportIndex && x.partialWriteMask == y.partialWriteMask && x.staged == y.staged && x.stagedMask == y.stagedMask && x.stagedFormat == y.stagedFormat && x.mergeBlend == y.mergeBlend;
-    };
     const auto sameBlend = [](const VkPipelineColorBlendAttachmentState& x, const VkPipelineColorBlendAttachmentState& y) {
         return x.blendEnable == y.blendEnable && x.srcColorBlendFactor == y.srcColorBlendFactor && x.dstColorBlendFactor == y.dstColorBlendFactor && x.colorBlendOp == y.colorBlendOp && x.srcAlphaBlendFactor == y.srcAlphaBlendFactor && x.dstAlphaBlendFactor == y.dstAlphaBlendFactor && x.alphaBlendOp == y.alphaBlendOp && x.colorWriteMask == y.colorWriteMask;
     };
@@ -256,9 +253,9 @@ bool Driver::sameDecode(const DrawDecode& a, const DrawDecode& b) {
         return x->inputControlPoints == y->inputControlPoints && x->outputControlPoints == y->outputControlPoints && x->domain == y->domain && x->partitioning == y->partitioning && x->outputTopology == y->outputTopology && x->patchesPerGroup == y->patchesPerGroup && x->primitiveGroupSize == y->primitiveGroupSize && x->breakAtInstance == y->breakAtInstance && x->mergedHull == y->mergedHull;
     };
     if (s.stages.path != t.stages.path || s.stages.registerValue != t.stages.registerValue || s.stages.vertexWaveSize != t.stages.vertexWaveSize || s.stages.fragmentWaveSize != t.stages.fragmentWaveSize || s.stages.hullWaveSize != t.stages.hullWaveSize || !sameMesh(s.stages.mesh, t.stages.mesh) || !sameMesh(s.stages.tessellationGeometry, t.stages.tessellationGeometry) || !sameTess(s.stages.tessellation, t.stages.tessellation)) return false;
-    if (!sameColor(s.color, t.color) || s.colors.size() != t.colors.size() || s.blends.size() != t.blends.size()) return false;
+    if (s.color != t.color || s.colors.size() != t.colors.size() || s.blends.size() != t.blends.size()) return false;
     for (std::size_t i = 0; i < s.colors.size(); ++i) {
-        if (!sameColor(s.colors[i], t.colors[i])) return false;
+        if (s.colors[i] != t.colors[i]) return false;
     }
     for (std::size_t i = 0; i < s.blends.size(); ++i) {
         if (!sameBlend(s.blends[i], t.blends[i])) return false;
@@ -278,6 +275,10 @@ bool Driver::sameDecode(const DrawDecode& a, const DrawDecode& b) {
         if (x.binary.stage != y.binary.stage || x.binary.codeAddress != y.binary.codeAddress || x.userDataBase != y.userDataBase || x.firstUserSgpr != y.firstUserSgpr || x.userData != y.userData || x.snapshot != y.snapshot || x.codeOffset != y.codeOffset || x.tailContinuation != y.tailContinuation) return false;
     }
     if (p.targetExportPacking != q.targetExportPacking || p.dualSourceBlend != q.dualSourceBlend || p.reversedBlend != q.reversedBlend || p.targetMerges != q.targetMerges || p.alphaToCoverage != q.alphaToCoverage || p.rasterPrimitive != q.rasterPrimitive || p.ditheredAlphaToCoverage != q.ditheredAlphaToCoverage || p.ditheredAlphaSamples != q.ditheredAlphaSamples || p.singleSampleDither != q.singleSampleDither || p.quadPixelMask != q.quadPixelMask || p.quadSampleMask != q.quadSampleMask || p.iteratesSamples != q.iteratesSamples || p.positionLocation != q.positionLocation || p.sampleLocations != q.sampleLocations || p.sampleOrder != q.sampleOrder) return false;
+    if (s.depth != t.depth || s.depthTest != t.depthTest || s.depthWrite != t.depthWrite || s.depthCopySource != t.depthCopySource || s.depthCompare != t.depthCompare || s.depthBoundsTest != t.depthBoundsTest || s.minDepthBounds != t.minDepthBounds || s.maxDepthBounds != t.maxDepthBounds || s.depthBias != t.depthBias || s.depthBiasUnits != t.depthBiasUnits || s.depthBiasConstant != t.depthBiasConstant || s.depthBiasSlope != t.depthBiasSlope || s.depthBiasClamp != t.depthBiasClamp || s.depthBiasPerFace != t.depthBiasPerFace || s.backDepthBiasConstant != t.backDepthBiasConstant || s.backDepthBiasSlope != t.backDepthBiasSlope || s.stencilTest != t.stencilTest || s.stencilReplayReference != t.stencilReplayReference || s.depthScale != t.depthScale || s.depthOffset != t.depthOffset || s.depthClampMin != t.depthClampMin || s.depthClampMax != t.depthClampMax || s.depthRemap != t.depthRemap) return false;
+    if (std::memcmp(&s.stencilFront, &t.stencilFront, sizeof(VkStencilOpState)) != 0 || std::memcmp(&s.stencilBack, &t.stencilBack, sizeof(VkStencilOpState)) != 0) return false;
+    if (s.quadList != t.quadList || s.dualSourceBlend != t.dualSourceBlend || s.reversedBlend != t.reversedBlend || s.renderLayers != t.renderLayers || s.meshLayerBase != t.meshLayerBase || s.meshLayerCount != t.meshLayerCount || s.layerExports != t.layerExports || s.primitiveRestart != t.primitiveRestart || s.alphaToCoverage != t.alphaToCoverage || s.ditheredAlphaToCoverage != t.ditheredAlphaToCoverage || s.ditheredAlphaSamples != t.ditheredAlphaSamples || s.singleSampleDither != t.singleSampleDither || s.leadingSamples != t.leadingSamples || s.provokingVertexMode != t.provokingVertexMode || s.sampleLocations != t.sampleLocations || s.customSampleLocations != t.customSampleLocations || s.sampleLocationGrid != t.sampleLocationGrid || s.paClVsOutCntl != t.paClVsOutCntl || s.vertexPoints != t.vertexPoints || s.pointSize != t.pointSize || s.pointSizeMin != t.pointSizeMin || s.pointSizeMax != t.pointSizeMax) return false;
+    if (s.stages.minTessellationLevel != t.stages.minTessellationLevel || s.stages.maxTessellationLevel != t.stages.maxTessellationLevel || s.stages.legacyVertex != t.stages.legacyVertex || p.layerExported != q.layerExported) return false;
     if (s.samples != t.samples || s.mergedCoverage != t.mergedCoverage || s.truncatedCoverage != t.truncatedCoverage || s.depthAnchorSamples != t.depthAnchorSamples || s.depthAnchorMap != t.depthAnchorMap || s.quadSampleMask != t.quadSampleMask || s.pixelEarlyZ != t.pixelEarlyZ || s.pixelKill != t.pixelKill) return false;
     return true;
 }

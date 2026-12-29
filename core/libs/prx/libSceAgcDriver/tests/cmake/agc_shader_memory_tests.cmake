@@ -2,6 +2,7 @@ add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
+        Execution/src/ProfileOutput.cpp
         Graphics/src/RuntimeSwitches.cpp
         Execution/src/PerformanceTraceThread.cpp
         Graphics/src/GuestTextureResource.cpp
@@ -21,6 +22,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_base_formatted_read_extent PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_MASKED_RESULT_MEMO=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_shader_base_formatted_read_extent PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_shader_mesh_heap_limits COMMAND agc_shader_memory_tests --mesh-heap-limits)
+    set_tests_properties(agc_shader_mesh_heap_limits PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_shader_mesh_heap_limits PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_shader_shared_runtime_image_modes COMMAND agc_shader_memory_tests --shared-runtime-image-modes)
     if(WIN32)
@@ -42,6 +48,7 @@ if(BUILD_TESTING)
         ENVIRONMENT "APS5_TRACE_TABLE_REPEATS=0;APS5_TRACE_SUMMARY_EVERY=1"
         FAIL_REGULAR_EXPRESSION "\\[table-repeats\\]")
     add_test(NAME agc_shader_bindless COMMAND agc_shader_memory_tests --bindless)
+    add_test(NAME agc_shader_bindless_lazy COMMAND agc_shader_memory_tests --bindless-lazy)
     add_test(NAME agc_shader_bindless_tables_resolved COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_bindless_tables_verified COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_table_binding_growth COMMAND agc_shader_memory_tests --table-binding-growth)
@@ -51,10 +58,12 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_table_registration_result PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
     add_test(NAME agc_shader_shared_table_resolution COMMAND agc_shader_memory_tests --shared-table-resolution)
     add_test(NAME agc_shader_table_decode_memo_guest_mode COMMAND agc_shader_memory_tests --table-decode-memo-guest-mode)
+    add_test(NAME agc_shader_gcn_table_descriptor_base COMMAND agc_shader_memory_tests --gcn-table-descriptor-base)
     add_test(NAME agc_shader_shared_table_resolution_inputs COMMAND agc_shader_memory_tests --shared-table-resolution-inputs)
     add_test(NAME agc_shader_shared_table_resolution_inputs_verified COMMAND agc_shader_memory_tests --shared-table-resolution-inputs)
     set_tests_properties(agc_shader_shared_table_resolution_inputs_verified PROPERTIES ENVIRONMENT "APS5_VERIFY_TABLE_RESOLUTION_REUSE=1")
     set_tests_properties(agc_shader_bindless PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    set_tests_properties(agc_shader_bindless_lazy PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_LAZY=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:;APS5_NO_BINDLESS_UNREAD_TABLES=unset:;APS5_NO_TABLE_SNAPSHOT_REUSE=unset:;APS5_IMAGE_TABLE_STRICT=unset:;APS5_IMAGE_TABLE_KEY_SCAN=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     set_tests_properties(agc_shader_bindless_tables_resolved PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RESOLVE_UNBOUND_IMAGE_TABLES=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     set_tests_properties(agc_shader_bindless_tables_verified PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_TABLE_RESOLUTION_REUSE=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     add_test(NAME agc_shader_selected_records_image_limit COMMAND agc_shader_memory_tests --selected-records-image-limit)
@@ -191,6 +200,7 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_shader_memory_coherent_atomic_loads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_shader_memory agc_shader_memory_coherent_atomic_loads APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_DESCRIPTOR_FIELDS=unset:")
 
 endif()
 

@@ -4,7 +4,9 @@
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
 #include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
+#include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
+#include "prx/libSceAgc/Predication/include/Predication.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -252,7 +254,19 @@ void testNopPad() {
     check(AgcDriver::Pm4::PacketWords(0xffff1000u) == 1, "the one-dword NOP is not one dword");
     for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(std::vector<std::uint32_t>{0xffff1000u}, queue);
     expectFailure([] { AgcDriver::Pm4::Validate(std::vector<std::uint32_t>{0xffff1000u, 0}, 0); }, "filler size");
-    for (const auto header : {0xffff1001u, 0xffff1002u}) check(AgcDriver::Pm4::PacketWords(header) == 0x4001, "a NOP with count 0x3fff and header flags is not sized by its count");
+    check(AgcDriver::Pm4::PacketWords(0xffff1002u) == 0x4001, "a NOP with count 0x3fff and header flags is not sized by its count");
+    for (const std::uint32_t count : {1u, 2u, 5u}) {
+        std::array<std::uint32_t, 8> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        sceAgcSetPacketPredication(sceAgcSetNop(&buffer, count), 1);
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
+        check((packet[0] & 1u) != 0 && AgcDriver::Pm4::PacketWords(packet[0]) == count, "a predicated NOP has another size than its builder wrote");
+        for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
+        AgcDriver::QueueState state;
+        execute(state, packet);
+    }
     AgcDriver::Pm4::Validate(makePacket(0x10, {0}), 0);
     std::vector<std::uint32_t> largest(0x4000, 0);
     largest[0] = 0xfffe1000u;
@@ -373,7 +387,9 @@ void testValidationMessages() {
     check(validationMessage(makePacket(0x10, {0x68750000u}), 0) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed");
     check(validationMessage(makePacket(0x10, {0x687500ffu, 1}), 0x20) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed on a compute queue");
     check(validationMessage(makePacket(0x10, {0x68740000u}), 0).empty(), "a NOP close to the typed user-data tag was rejected");
-    check(validationMessage(makePacket(0x10, {0}, 1), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0}, 3), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0, 0, 0, 0, 0}, 0x5d), 0) == "unsupported NOP header flags", "a predicated flip was accepted as a NOP");
+    check(validationMessage(makePacket(0x10, {0, 0, 0}, 0x19), 0) == "unsupported NOP header flags", "a predicated rendering wait was accepted as a NOP");
     check(validationMessage(makePacket(0x10, {0}, 2), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
     check(validationMessage(makePacket(0x10, {0}, 4), 0) == "custom packet has no implemented contract in the reference dispatch table", "an unknown custom NOP message changed");
     check(validationMessage(makePacket(0x7a, {0x10000010, 1}), 0) == "indexed register bank selection is not implemented", "indexed bank message changed");
@@ -520,9 +536,12 @@ void testContextAndBases() {
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x26, {0x1000, 0x10000}), 0); }, "unsupported index base alignment or address bits");
     execute(state, makePacket(0x13, {32}));
     execute(state, makePacket(0x26, {0x1000, 1}));
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x2a, {4}), 0); }, "unsupported index-type swap mode");
     execute(state, makePacket(0x2a, {1}));
     execute(state, makePacket(0x2f, {3}));
     check(state.indexBufferSize == 32 && state.indexBase == 0x100001000ull && state.indexType == 1 && state.instanceCount == 3, "draw setup state lost");
+    execute(state, makePacket(0x2a, {0x400}));
+    check(state.indexType == 0, "index type modifiers were not masked");
     execute(state, makePacket(0x10, {0x00636261}, 0x2c));
     check(state.markers.back() == "abc", "marker text lost");
     execute(state, makePacket(0x10, {0}, 0x30));
@@ -618,10 +637,12 @@ void testIndexedDraw() {
     const auto explicitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x27, {4, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 4, 0}), state);
     check(explicitDraw.indexed && explicitDraw.firstVertex == 0xd4d4 && explicitDraw.indexAddress == address, "DRAW_INDEX_2 ignored GE_INDX_OFFSET");
     const auto clippedOffsetDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {3, 2, 6, 0}), state);
-    check(clippedOffsetDraw.indexAddress == state.indexBase + 4 && clippedOffsetDraw.indexCount == 3, "DRAW_INDEX_OFFSET_2 read past MAX_SIZE");
+    check(clippedOffsetDraw.indexAddress == state.indexBase + 4 && clippedOffsetDraw.indexCount == 6 && clippedOffsetDraw.GuestIndexCount() == 3, "DRAW_INDEX_OFFSET_2 did not keep INDEX_COUNT with a MAX_SIZE read limit");
     const auto clippedExplicitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x27, {2, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 5, 0}), state);
-    check(clippedExplicitDraw.indexAddress == address && clippedExplicitDraw.indexCount == 2, "DRAW_INDEX_2 read past MAX_SIZE");
-    check(AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {0, 0, 4, 0}), state).indexCount == 0, "DRAW_INDEX_OFFSET_2 with MAX_SIZE 0 read indices");
+    check(clippedExplicitDraw.indexAddress == address && clippedExplicitDraw.indexCount == 5 && clippedExplicitDraw.GuestIndexCount() == 2, "DRAW_INDEX_2 did not keep INDEX_COUNT with a MAX_SIZE read limit");
+    check(clippedExplicitDraw.PatchIndexCount(5) == 5 && clippedExplicitDraw.PatchIndexCount(2) == 2 && clippedExplicitDraw.PatchIndexCount(3) == 2, "a patch draw past MAX_SIZE with a partial patch in INDEX_COUNT did not keep only the indices inside MAX_SIZE");
+    const auto emptyLimitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {0, 0, 4, 0}), state);
+    check(emptyLimitDraw.indexCount == 4 && emptyLimitDraw.GuestIndexCount() == 0, "DRAW_INDEX_OFFSET_2 with MAX_SIZE 0 read indices");
     state.userConfig.erase(0x24a);
     expectFailure([&] { AgcDriver::Pm4::ResolveDraw(packet, state); }, "GE_INDX_OFFSET");
     state.userConfig[0x24a] = 0;
@@ -759,6 +780,45 @@ void testIndirectDraw() {
     expectFailure([&] { AgcDriver::Pm4::ReadDrawCount(*local.indirect); }, "count address");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 16, 2}), 0); }, "invalid indirect draw count address");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 20, 0}), 0); }, "invalid indirect draw count address");
+}
+
+void testMultiDrawStartIndex() {
+    alignas(4) std::array<std::uint16_t, 8> indices{};
+    alignas(16) std::array<std::uint32_t, 15> records{3, 1, 4, 11, 12, 3, 1, 1, 13, 14, 3, 1, 5, 15, 16};
+    AgcDriver::QueueState state;
+    state.indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+    state.indexBufferSize = static_cast<std::uint32_t>(indices.size());
+    state.indexType = 0;
+    state.drawIndirectBase = reinterpret_cast<std::uintptr_t>(records.data());
+    const auto build = [&](std::uint64_t modifier) {
+        std::array<std::uint32_t, 16> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        sceAgcDcbDrawIndexIndirectMulti(&buffer, 0, 0, 3, nullptr, 20, modifier);
+        return std::vector<std::uint32_t>(words.begin() + 3, words.begin() + 13);
+    };
+    const auto packet = build(2);
+    const auto message = validationMessage(packet, 0);
+    if (!message.empty()) throw std::runtime_error("a built indexed multi draw that names a start-index register was refused: " + message);
+    const auto draw = AgcDriver::Pm4::ResolveDraw(packet, state);
+    check(draw.indirect->startIndexEnabled && draw.indirect->startIndexLocation == 0x8cu, "an indexed multi draw did not decode its start-index register");
+    check(draw.indirect->baseVertexLocation == 0x280u && draw.indirect->startInstanceLocation == 0x280u && draw.indirect->drawIndexLocation == 0x280u && !draw.indirect->drawIndexEnabled && !draw.indirect->countIndirect && draw.indirect->count == 3, "a start-index register changed the other fields of an indexed multi draw");
+    for (std::uint32_t record = 0; record < 3; ++record) check(AgcDriver::Pm4::ReadDrawArguments(*draw.indirect, record).firstVertexOrIndex == records[record * 5 + 2], "an indexed multi draw read the wrong start index");
+    const auto plain = AgcDriver::Pm4::ResolveDraw(build(0), state);
+    check(!plain.indirect->startIndexEnabled && plain.indirect->startIndexLocation == 0x280u, "an indexed multi draw without modifier bit 1 decoded a start-index write");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x00210280u, 0x280, 0x10000280u, 3, 0, 0, 20, 0}), 0); }, "register location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x10000280u, 0x280, 3, 0, 0, 20, 0}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x280, 0x20000280u, 3, 0, 0, 20, 0}), 0); }, "control bits");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x008c0280u, 0x280, 0x280, 3, 0, 0, 16, 2}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x280, 0x10000280u, 3, 0, 0, 16, 2}), 0); }, "control bits");
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    struct Restore {
+        ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } restore;
+    AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x4c, 0x280, 0x280, 3, 0, 0, 20, 0}), 0);
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x280, 0x280, 3, 0, 0, 20, 0}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x10000280u, 3, 0, 0, 20, 0}), 0); }, "control bits");
 }
 
 void testMultiDrawUnusedFields() {
@@ -972,7 +1032,6 @@ void testImmediateHighDword() {
     };
     for (const bool compute : {false, true}) {
         for (const std::uint8_t twoDwords : {0, 1}) {
-            if (!compute && twoDwords == 0) continue;
             const auto stores = run([&](CommandBuffer* buffer) {
                 const auto target = reinterpret_cast<std::uint64_t>(data.data());
                 if (compute) sceAgcAcbCopyData(buffer, 2, 0, target, 5, 0, immediate, twoDwords, 1);
@@ -1207,6 +1266,17 @@ void testTagMarkers() {
         check(!state.userConfig.contains(0x342u), "a tag marker wrote register state");
     }
     check(!AgcDriver::Pm4::IsTagMarker(makePacket(0x79, {0x343u, 0xc6000005u}, 4)), "a write to another register was a tag marker");
+    for (const auto prefix : {0xce000000u, 0xce200003u, 0xce208142u}) {
+        AgcDriver::QueueState reset;
+        execute(reset, makePacket(0x26, {0x1000, 1}));
+        execute(reset, makePacket(0x2f, {3}));
+        execute(reset, makePacket(0x10, {0x00636261}, 0x2c));
+        execute(reset, makePacket(0x79, {0x342u, (prefix & 0xcf600000u) | 0x800000u}, 4));
+        check(reset.indexBase == 0x100001000ull && reset.instanceCount == 3 && !reset.markers.empty(), "a queue reset suffix tag cleared queue state");
+        execute(reset, makePacket(0x79, {0x342u, prefix}, 4));
+        check(reset.indexBase == 0 && reset.instanceCount != 3 && reset.markers.empty() && reset.context == AgcDriver::InitialContextRegisters(),
+              "a queue reset tag left queue state in place");
+    }
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x79, {0x343u, 0xc6000005u}), 0x20u); }, "graphics packet in compute queue");
 }
 
@@ -2362,6 +2432,25 @@ void testPredicatedSubmission() {
     Packet chained{chain.data(), static_cast<std::uint32_t>(chain.size()), 0, {}};
     expectFailure([&] { sceAgcDriverSubmitDcb(&chained); }, "predicated command buffer chains");
     AgcDriverWaitIdle_nid_postfix();
+}
+
+void testPredicatedNopIgnoresPredicate() {
+    constexpr std::uint32_t zPass = 1u << 16u;
+    alignas(16) std::array<std::uint64_t, 2 * AgcDriver::Pm4::SampleDumpBlocks> counters{};
+    alignas(16) std::uint32_t written = 0;
+    std::vector<std::uint32_t> commands;
+    for (const auto& packet : {
+        makePacket(0x46, {0x138, 0x400, 0}),
+        makePacket(0x20, {zPass | 0x100u, low(counters.data()), high(counters.data())}),
+        makePacket(0x10, {0}, 1),
+        makePacket(0x20, {0, 0, 0}),
+        makePacket(0x46, {0x138, 0x400 | (0xffffu << 11u), 0}),
+        makePacket(0x37, {0x100, low(&written), high(&written), 7})
+    }) commands.insert(commands.end(), packet.begin(), packet.end());
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "predicated NOP submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    check(written == 7, "a predicated NOP stopped the packets that follow it");
 }
 
 std::vector<std::uint32_t> condWrite(std::uint32_t control, const std::uint32_t& poll, std::uint32_t reference, std::uint32_t mask, std::uint32_t& target, std::uint32_t value) {
@@ -4120,6 +4209,19 @@ int main(int argc, char** argv) {
             std::puts("PM4 asynchronous memory failure propagated to idle, suspend, submit and shutdown");
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "shared-gds-pages") {
+            AgcDriver::Pm4::RequestImportableGds(true);
+            const auto gds = AgcDriver::Pm4::GdsAddress();
+            if (!AgcDriver::Pm4::GdsShared()) {
+                std::puts("shared memory is unavailable, so the shared GDS mapping is not checked");
+                return 77;
+            }
+            constexpr std::size_t unit = 0x10000;
+            const auto covered = (AgcDriver::Pm4::GdsBindingBytes + unit - 1) & ~(unit - 1);
+            check(AgcDriver::GuestMemory::Accessible(reinterpret_cast<const void*>(gds), covered, true), "the shared GDS mapping does not cover the whole 64 KiB unit that holds its binding, so a host import of it runs past the end of its file");
+            std::puts("PM4 shared GDS pages test passed");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "priority-refused") {
             testRefusedWorkerPriority();
             std::puts("PM4 refused queue worker priority propagated to idle and shutdown");
@@ -4167,6 +4269,7 @@ int main(int argc, char** argv) {
         testAutoDraw();
         testIndirectDrawRange();
         testIndirectDraw();
+        testMultiDrawStartIndex();
         testMultiDrawUnusedFields();
         testEmptyRegisterRange();
         testIndexAttributesIndirect();
@@ -4204,6 +4307,7 @@ int main(int argc, char** argv) {
         testRegisterListReadAgainAtExecution();
         testIndexAttributesReadAtExecution();
         testPredicatedSubmission();
+        testPredicatedNopIgnoresPredicate();
         testConditionalSubmission();
         testRejectionReportUsesTheSubmissionQueue();
         testSuspendPointWritesQueuedLabels();
