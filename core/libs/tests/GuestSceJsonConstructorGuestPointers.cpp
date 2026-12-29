@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -40,6 +41,16 @@ bool Faults(TCall&& call) {
         call();
     } catch (const GuestFaultError&) {
         return true;
+    }
+    return false;
+}
+
+template<typename TCall>
+bool FaultsAs(TCall&& call, const char* function) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::string(error.what()).find(function) != std::string::npos;
     }
     return false;
 }
@@ -170,10 +181,10 @@ int main() {
 
     auto* unmappedInitializer = reinterpret_cast<Initializer*>(pages.unmapped);
     auto* unmappedParameter = reinterpret_cast<InitParameter*>(pages.unmapped);
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(nullptr, &parameter); }));
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&initializer, nullptr); }));
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(unmappedInitializer, &parameter); }));
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&initializer, unmappedParameter); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(nullptr, &parameter); }, "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&initializer, nullptr); }, "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(unmappedInitializer, &parameter); }, "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&initializer, unmappedParameter); }, "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch"));
     CHECK(!initializer.initialized);
     CHECK(_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr);
     CHECK(liveAllocations == 0);
@@ -190,7 +201,7 @@ int main() {
     SetPageWritable(pages.readOnly, pages.pageSize, true);
     PlaceObject(pages.readOnly, pending);
     SetPageWritable(pages.readOnly, pages.pageSize, false);
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(reinterpret_cast<Initializer*>(pages.readOnly), &parameter); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(reinterpret_cast<Initializer*>(pages.readOnly), &parameter); }, "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch"));
     CHECK(!LoadObject<Initializer>(pages.readOnly).initialized);
     CHECK(_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr);
     CHECK(liveAllocations == 0);
@@ -210,7 +221,7 @@ int main() {
     std::memcpy(straddlingParameter, pages.mapped + 32, 8);
     Initializer straddlingParameterInitializer {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&straddlingParameterInitializer);
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&straddlingParameterInitializer, reinterpret_cast<InitParameter*>(straddlingParameter)); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&straddlingParameterInitializer, reinterpret_cast<InitParameter*>(straddlingParameter)); }, "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch"));
     CHECK(!straddlingParameterInitializer.initialized);
     CHECK(_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr);
     CHECK(liveAllocations == 0);
@@ -302,25 +313,25 @@ int main() {
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(reinterpret_cast<Value*>(mappedValue));
 
     auto* unmappedValue = reinterpret_cast<Value*>(pages.unmapped);
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(nullptr, true); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(unmappedValue, true); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(unmappedValue, 1); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(unmappedValue, 2); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(unmappedValue, 3.5); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(unmappedValue, TypeBoolean); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(unmappedValue); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(nullptr, true); }, "_ZN3sce4Json5Value3setEb_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(unmappedValue, true); }, "_ZN3sce4Json5Value3setEb_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(unmappedValue, 1); }, "_ZN3sce4Json5Value3setEl_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(unmappedValue, 2); }, "_ZN3sce4Json5Value3setEm_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(unmappedValue, 3.5); }, "_ZN3sce4Json5Value3setEd_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(unmappedValue, TypeBoolean); }, "_ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(unmappedValue); }, "_ZN3sce4Json5Value5clearEv_nid_no_patch"));
 
     SetPageWritable(pages.readOnly, pages.pageSize, true);
     PlaceObject(pages.readOnly, hostValue);
     SetPageWritable(pages.readOnly, pages.pageSize, false);
     auto* readOnlyValue = reinterpret_cast<Value*>(pages.readOnly);
     const Value readOnlyBefore = LoadObject<Value>(pages.readOnly);
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(readOnlyValue, true); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(readOnlyValue, 1); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(readOnlyValue, 2); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(readOnlyValue, 3.5); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(readOnlyValue, TypeInteger); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(readOnlyValue); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(readOnlyValue, true); }, "_ZN3sce4Json5Value3setEb_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(readOnlyValue, 1); }, "_ZN3sce4Json5Value3setEl_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(readOnlyValue, 2); }, "_ZN3sce4Json5Value3setEm_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(readOnlyValue, 3.5); }, "_ZN3sce4Json5Value3setEd_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(readOnlyValue, TypeInteger); }, "_ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(readOnlyValue); }, "_ZN3sce4Json5Value5clearEv_nid_no_patch"));
     CHECK(std::memcmp(pages.readOnly, &readOnlyBefore, sizeof(Value)) == 0);
 
     auto* straddlingValue = pages.mapped + pages.pageSize - 8;
@@ -328,17 +339,17 @@ int main() {
     const unsigned char straddlingBefore[8] = {
         straddlingValue[0], straddlingValue[1], straddlingValue[2], straddlingValue[3],
         straddlingValue[4], straddlingValue[5], straddlingValue[6], straddlingValue[7]};
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), true); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), 1); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), 2); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), 3.5); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), TypeReal); }));
-    CHECK(Faults([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(reinterpret_cast<Value*>(straddlingValue)); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), true); }, "_ZN3sce4Json5Value3setEb_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), 1); }, "_ZN3sce4Json5Value3setEl_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), 2); }, "_ZN3sce4Json5Value3setEm_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), 3.5); }, "_ZN3sce4Json5Value3setEd_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(reinterpret_cast<Value*>(straddlingValue), TypeReal); }, "_ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(reinterpret_cast<Value*>(straddlingValue)); }, "_ZN3sce4Json5Value5clearEv_nid_no_patch"));
     CHECK(std::memcmp(straddlingValue, straddlingBefore, 8) == 0);
     std::memset(pages.mapped + pages.pageSize - 8, 0xa5, 8);
 
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(nullptr); }));
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(unmappedInitializer); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(nullptr); }, "_ZN3sce4Json11Initializer9terminateEv_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(unmappedInitializer); }, "_ZN3sce4Json11Initializer9terminateEv_nid_no_patch"));
     CHECK(initializer.initialized);
     CHECK(_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr);
 
@@ -353,7 +364,7 @@ int main() {
     SetPageWritable(pages.readOnly, pages.pageSize, true);
     PlaceObject(pages.readOnly, live);
     SetPageWritable(pages.readOnly, pages.pageSize, false);
-    CHECK(Faults([&] { _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(reinterpret_cast<Initializer*>(pages.readOnly)); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(reinterpret_cast<Initializer*>(pages.readOnly)); }, "_ZN3sce4Json11Initializer9terminateEv_nid_no_patch"));
     CHECK(LoadObject<Initializer>(pages.readOnly).initialized);
     CHECK(initializer.initialized);
     CHECK(_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr);
