@@ -349,6 +349,8 @@ def triage_record(report, *, validate_red_zone=True):
                       ("none", "missing-function", "unsupported-shader", "unsupported-format", "crash", "assert", "other")),
         triage_choice(stop, "stop.reason", ("guest-exit", "quit-requested", "runtime-stop", "crash", "unclean-unknown", "other")),
     )
+    if (outcome[0] == "clean") != (outcome[2] == "none"):
+        raise ValueError("contradictory run outcome: a clean exit must have stop.kind 'none', and only a clean exit may")
     if not report["coverage"]["milestones"] and outcome[1] != "unknown":
         raise ValueError("report contains a recorded stage with coverage.milestones off")
     if "functions" not in report["missing"]:

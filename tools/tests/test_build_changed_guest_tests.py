@@ -1427,6 +1427,22 @@ class NinjaBuildTimings(unittest.TestCase):
                     self.assertEqual([line for line in output.getvalue().splitlines() if "Ninja step:" in line], expected)
 
 
+class CtestReferenceTests(unittest.TestCase):
+    def test_dotted_aliases_resolve_by_their_full_name(self):
+        targets = {"host": "host", "client": "client", "client.debug": "client.debug"}
+        tests = [
+            {"name": "dotted", "command": ["/build/client.debug"]},
+            {"name": "dotted_exe", "command": ["/build/client.debug.exe"]},
+            {"name": "host_wrapper", "command": ["/build/host", "/build/client.debug"]},
+            {"name": "plain", "command": ["/build/client"]},
+        ]
+        with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
+            dotted = build_changed_guest_tests.ctest_resolutions(Path("build"), targets, {"client.debug"})
+            plain = build_changed_guest_tests.ctest_resolutions(Path("build"), targets, {"client"})
+        self.assertEqual(set(dotted), {"dotted", "dotted_exe", "host_wrapper"})
+        self.assertEqual(set(plain), {"plain"})
+
+
 if __name__ == "__main__":
     with contextlib.redirect_stdout(io.StringIO()):
         unittest.main()
