@@ -1735,7 +1735,10 @@ void TestStencilWriteBeyondPlane(const Context& context) {
     const auto stencilBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 1u));
     GuestBlock depth(depthBytes);
     GuestBlock stencil(4u * stencilBytes);
+    static int storageTag = 0;
     auto storageContext = context;
+    storageContext.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    storageContext.formatProperties = formatPropertiesWithStorage;
     TextureDetiler detiler(storageContext);
     storageContext.detiler = &detiler;
     DepthTarget target{depth.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
@@ -1764,7 +1767,10 @@ void TestRetireStaleSurfaceWithoutWrittenUnits(const Context& context) {
     const auto stencilBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 1u));
     GuestBlock depth(depthBytes);
     GuestBlock stencil(stencilBytes);
+    static int storageTag = 0;
     auto storageContext = context;
+    storageContext.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    storageContext.formatProperties = formatPropertiesWithStorage;
     TextureDetiler detiler(storageContext);
     storageContext.detiler = &detiler;
     DepthTarget target{depth.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};

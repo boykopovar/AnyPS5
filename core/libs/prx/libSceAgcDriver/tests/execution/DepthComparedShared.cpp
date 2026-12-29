@@ -292,7 +292,10 @@ void Run(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& 
     memory.CheckTracking(kind + " after its CPU updates");
 }
 
-void BaselineRetry(const Context& context, DirectMemory& memory) {
+void BaselineRetry(const Context& context, DirectMemory& memory, bool seeded) {
+    alignas(256) static std::array<std::uint32_t, 32768 / sizeof(std::uint32_t)> htile{};
+    Require(HtileMetadataBytes(Extent) == sizeof(htile), "the retry HTILE does not cover the depth plane");
+    std::fill(htile.begin(), htile.end(), 0xffffffffu);
     memory.FillUnit(0, 0.5f);
     memory.FillUnit(1, 0.75f);
     Require(AgcDriver::GuestMemory::ImportWatched(memory.Address(), Bytes, [] { return true; }), "cannot prepare the retry depth plane");
@@ -300,6 +303,7 @@ void BaselineRetry(const Context& context, DirectMemory& memory) {
     memory.CheckTracking("baseline retry");
     DepthTarget target{memory.Address(), 0, Extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0};
     target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    if (!seeded) target.htileAddress = reinterpret_cast<std::uint64_t>(htile.data());
     {
         struct Interrupted {};
         struct ResetReadGuard {
@@ -318,10 +322,14 @@ void BaselineRetry(const Context& context, DirectMemory& memory) {
     }
     const auto before = StorageTexture::OwnRefreshWork();
     Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "the depth bind could not be retried");
-    Require(StorageTexture::OwnRefreshWork() == before, "baseline retry mistook unchanged guest depth for a CPU write");
+    const auto retried = StorageTexture::OwnRefreshWork();
+    if (seeded) Require(retried > before, "the retried first bind did not seed the surface from guest memory");
+    else Require(retried == before, "baseline retry mistook unchanged guest depth for a CPU write");
+    DepthSurfaceView(context, target, false);
+    Require(StorageTexture::OwnRefreshWork() == retried, "an unchanged bind after the retry copied the plane again");
     memory.FillUnit(1, 0.25f, true);
     DepthSurfaceView(context, target, false);
-    Require(StorageTexture::OwnRefreshWork() > before, "the retry baseline missed a later CPU write");
+    Require(StorageTexture::OwnRefreshWork() > retried, "the retry baseline missed a later CPU write");
 }
 
 void LargeUnit(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, DirectMemory& memory) {
@@ -521,7 +529,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         SetImportWatch(context, ImportWatch::Watch);
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--baseline-retry") {
-            BaselineRetry(context, shared);
+            BaselineRetry(context, shared, false);
+            BaselineRetry(context, owners, true);
             return 0;
         }
         if (mode == "--writeback-device" || mode == "--writeback-discard" || mode == "--writeback-order") {

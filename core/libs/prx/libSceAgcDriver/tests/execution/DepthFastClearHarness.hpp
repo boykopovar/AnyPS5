@@ -43,6 +43,7 @@ struct Surface {
     std::uint8_t clearStencil = 0;
     std::uint32_t swizzle = 0;
     std::uint32_t vrsEncoding = 0;
+    std::uint32_t pipeBankXor = 0;
     std::optional<AgcDriver::Graphics::TextureTileMode> gcnTileMode;
 };
 
@@ -139,6 +140,7 @@ inline AgcDriver::Graphics::State TargetState(const Surface& surface, const Draw
     state.depth->depthSwizzle = surface.swizzle;
     state.depth->gcnTileMode = surface.gcnTileMode;
     state.depth->htileVrsEncoding = surface.vrsEncoding;
+    state.depth->pipeBankXor = surface.pipeBankXor;
     state.depthTest = options.depthTest;
     state.depthWrite = options.depthWrite;
     state.depthCompare = options.depthCompare;
