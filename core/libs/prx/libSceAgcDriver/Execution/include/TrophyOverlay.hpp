@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -12,14 +13,15 @@
 namespace AgcDriver {
 
 bool TrophyNoticesEnabled(const char* value);
-OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent);
+OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent, bool hostFonts = true);
 bool TrophyText(OverlayLayout& layout, std::u32string_view points, int x, int y, int size, std::uint32_t color);
 
 class TrophyOverlay {
 public:
     TrophyOverlay();
     ~TrophyOverlay();
-    const OverlayLayout* Current(VkExtent2D extent, bool obstructed, bool performanceVisible);
+    const OverlayLayout* Current(VkExtent2D extent, bool obstructed, bool performanceVisible, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    void Enqueue(const NpTrophy2Unlock& unlock, const std::filesystem::path& package = {}, std::uint64_t offset = 0, std::uint64_t size = 0) noexcept;
 
 private:
     struct Notice {
@@ -28,7 +30,6 @@ private:
         std::uint64_t offset = 0;
         std::uint64_t size = 0;
     };
-    void Enqueue(const NpTrophy2Unlock& unlock, const std::filesystem::path& package = {}, std::uint64_t offset = 0, std::uint64_t size = 0) noexcept;
     std::mutex mutex;
     std::deque<Notice> pending;
     std::atomic<bool> waiting{false};

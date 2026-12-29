@@ -917,6 +917,46 @@ void keyboardHdrTest(const Context& context, PerformanceOverlay& keyboard) {
     std::printf("keyboard HDR10: accent border at PQ codes %d/%d/%d, nothing changed outside the %dx%d panel\n", static_cast<int>(word & 0x3ffu), static_cast<int>((word >> 10u) & 0x3ffu), static_cast<int>((word >> 20u) & 0x3ffu), bounds.width, bounds.height);
 }
 
+void noticeColorTest(const Context& context, PerformanceOverlay& notices) {
+    constexpr std::array<int, 3> source{64, 128, 192};
+    const auto linear = [](double value) { return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4); };
+    const auto pq = [](double nits) {
+        const double p = std::pow(nits / 10000.0, 0.1593017578125);
+        return std::pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    };
+    const std::array light{linear(source[0] / 255.0), linear(source[1] / 255.0), linear(source[2] / 255.0)};
+    const std::array hdr{
+        pq(203.0 * (0.627404 * light[0] + 0.329283 * light[1] + 0.043313 * light[2])),
+        pq(203.0 * (0.069097 * light[0] + 0.919540 * light[1] + 0.011362 * light[2])),
+        pq(203.0 * (0.016391 * light[0] + 0.088013 * light[1] + 0.895595 * light[2])),
+    };
+    const VkExtent2D extent{64, 64};
+    const VkClearColorValue clear{};
+    AgcDriver::OverlayLayout notice;
+    notice.bounds = {16, 16, 32, 32};
+    notice.rects = {{16, 16, 16, 32, 0xffc08040u}, {32, 16, 16, 32, 0xffffffffu}};
+    for (const auto format : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_A2B10G10R10_UNORM_PACK32}) {
+        const bool hdr10 = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        VkFormatProperties properties{};
+        context.formatProperties(context.physical, format, &properties);
+        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0) {
+            std::printf("format %d cannot be blended into here; notice colours not exercised\n", static_cast<int>(format));
+            continue;
+        }
+        OverlayRect bounds{};
+        const auto drawn = clearAndKeyboard(context, &notices, nullptr, format, hdr10 ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, {}, &bounds, nullptr, &notice);
+        const auto colour = drawn[32 * extent.width + 24];
+        const auto white = drawn[32 * extent.width + 40];
+        for (int index = 0; index < 3; ++index) {
+            const auto read = [&](std::uint32_t word) { return hdr10 ? static_cast<int>((word >> (10 * index)) & 0x3ffu) : channel(word, 16 - 8 * index); };
+            const int expected = hdr10 ? static_cast<int>(std::lround(hdr[index] * 1023.0)) : source[index];
+            Require(std::abs(read(colour) - expected) <= 1, "a notice colour in format " + std::to_string(format) + " is " + std::to_string(read(colour)) + ", not " + std::to_string(expected));
+            Require(std::abs(read(white) - (hdr10 ? 594 : 255)) <= 1, "a white notice in format " + std::to_string(format) + " is " + std::to_string(read(white)));
+        }
+        std::printf("notice colours: format %d matches within 1 code\n", static_cast<int>(format));
+    }
+}
+
 void keyboardUnderOverlayTest(const Context& context, PerformanceOverlay& keyboard, PerformanceOverlay& overlay) {
     const VkExtent2D extent{400, 300};
     VkClearColorValue clear{};
@@ -1202,6 +1242,7 @@ int main(int argc, char** argv) {
             PerformanceOverlay overlay(context, 1);
             keyboardTest(context, keyboard);
             keyboardHdrTest(context, keyboard);
+            noticeColorTest(context, keyboard);
             keyboardUnderOverlayTest(context, keyboard, overlay);
         }
         {

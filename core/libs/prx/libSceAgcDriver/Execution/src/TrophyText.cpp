@@ -21,9 +21,24 @@ bool TrophyText(OverlayLayout& layout, std::u32string_view points, int x, int y,
     if (!length || length >= root.size()) return false;
     const auto directory = std::string(root.data()) + "/Fonts/";
     const std::array paths{bold ? "segoeuib.ttf" : "segoeui.ttf", "YuGothM.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf", "seguiemj.ttf"};
+#elif defined(__APPLE__)
+    const std::string directory = "/System/Library/Fonts/";
+    const std::array paths{bold ? "Supplemental/Arial Bold.ttf" : "Supplemental/Arial.ttf", "Hiragino Sans GB.ttc", "AppleSDGothicNeo.ttc", "Apple Symbols.ttf"};
 #else
     const std::string directory = "/usr/share/fonts/";
-    const std::array paths{bold ? "truetype/dejavu/DejaVuSans-Bold.ttf" : "truetype/dejavu/DejaVuSans.ttf", "opentype/noto/NotoSansCJK-Regular.ttc", "truetype/noto/NotoSansSymbols2-Regular.ttf"};
+    const std::array paths{
+        bold ? "truetype/dejavu/DejaVuSans-Bold.ttf" : "truetype/dejavu/DejaVuSans.ttf",
+        bold ? "dejavu-sans-fonts/DejaVuSans-Bold.ttf" : "dejavu-sans-fonts/DejaVuSans.ttf",
+        bold ? "TTF/DejaVuSans-Bold.ttf" : "TTF/DejaVuSans.ttf",
+        bold ? "truetype/DejaVuSans-Bold.ttf" : "truetype/DejaVuSans.ttf",
+        bold ? "truetype/noto/NotoSans-Bold.ttf" : "truetype/noto/NotoSans-Regular.ttf",
+        bold ? "noto/NotoSans-Bold.ttf" : "noto/NotoSans-Regular.ttf",
+        "opentype/noto/NotoSansCJK-Regular.ttc",
+        "noto-cjk/NotoSansCJK-Regular.ttc",
+        "google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        "truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "noto/NotoSansSymbols2-Regular.ttf",
+    };
 #endif
     FT_Library library = nullptr;
     if (FT_Init_FreeType(&library)) return false;

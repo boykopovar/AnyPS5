@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
+#include "Decoder/Png.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -306,6 +308,87 @@ std::size_t glyphRuns(const std::string& line) {
     return runs;
 }
 
+void trophyFallbackAndIconTests() {
+    NpTrophy2Unlock unlock{};
+    unlock.trophyName = "A trophy name that is much too long for one line of the card";
+    unlock.gameTitle = "\xe6\x97\xa5\xe6\x9c\xac";
+    for (const VkExtent2D extent : {VkExtent2D{1280, 720}, VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
+        const auto card = AgcDriver::DrawTrophy(unlock, extent, false);
+        std::size_t text = 0;
+        for (const auto& rect : card.rects) {
+            require(rect.x >= card.bounds.x && rect.y >= card.bounds.y && rect.x + rect.width <= card.bounds.x + card.bounds.width && rect.y + rect.height <= card.bounds.y + card.bounds.height, "the built-in font drew outside the card");
+            text += rect.color == 0xfff5efebu ? 1 : 0;
+        }
+        require(text != 0, "the built-in font drew no trophy name");
+    }
+    constexpr std::uint32_t size = 336;
+    std::vector<std::uint8_t> pixels;
+    for (std::uint32_t y = 0; y < size; ++y) {
+        for (std::uint32_t x = 0; x < size; ++x) {
+            const auto value = static_cast<std::uint8_t>((x + y) % 2 ? 255 : 0);
+            pixels.insert(pixels.end(), {value, value, value, 255});
+        }
+    }
+    const auto png = Decoder::Png::Encode(pixels, size, size, 4);
+    unlock.icon = std::string_view(reinterpret_cast<const char*>(png.data()), png.size());
+    const auto card = AgcDriver::DrawTrophy(unlock, {1920, 1080}, false);
+    std::size_t gray = 0;
+    for (const auto& rect : card.rects) {
+        if (rect.x < 1398 || rect.x >= 1482 || rect.y < 50 || rect.y >= 134 || rect.color == 0xff0c0807u) continue;
+        const auto level = rect.color & 0xffu;
+        require(level >= 127 && level <= 128, "the trophy icon was not averaged down");
+        gray += rect.color >> 24 == 255 ? 1 : 0;
+    }
+    require(gray > 6500 && gray < 84 * 84, "the trophy icon does not fill its rounded square");
+}
+
+void trophyTimingTests() {
+    using namespace std::chrono_literals;
+    const VkExtent2D extent{1280, 720};
+    const VkExtent2D resized{1920, 1080};
+    auto now = std::chrono::steady_clock::time_point{} + 1h;
+    AgcDriver::TrophyOverlay overlay;
+    const auto next = [&](VkExtent2D size) {
+        for (int attempt = 0; attempt < 5000; ++attempt) {
+            if (const auto* card = overlay.Current(size, false, false, now)) return card;
+            std::this_thread::sleep_for(1ms);
+        }
+        throw std::runtime_error("no trophy notice was shown");
+    };
+    require(overlay.Current(extent, false, false, now) == nullptr, "a trophy notice was shown before any unlock");
+    NpTrophy2Unlock unlock{};
+    for (int id = 0; id < 40; ++id) {
+        unlock.trophyId = id;
+        overlay.Enqueue(unlock);
+    }
+    const auto* card = next(extent);
+    require(card->opacity == 0.0f && card->offsetX > 0, "a trophy notice does not start faded out and to the side");
+    now += 1s;
+    card = overlay.Current(extent, false, false, now);
+    require(card && card->opacity == 1.0f && card->offsetX == 0, "a trophy notice did not settle");
+    require(overlay.Current(extent, true, false, now) == nullptr, "a trophy notice covered another panel");
+    now += 1min;
+    require(overlay.Current(extent, true, false, now) == nullptr, "a trophy notice covered another panel later");
+    card = overlay.Current(extent, false, false, now);
+    require(card && card->opacity == 1.0f, "the panel used up the trophy notice's time");
+    card = next(resized);
+    require(card->bounds.width == 500 && card->opacity == 1.0f, "a resized window did not redraw the trophy notice");
+    now += 3500ms;
+    card = overlay.Current(resized, false, false, now);
+    require(card && card->opacity > 0.0f && card->opacity < 1.0f, "a trophy notice did not fade out at its original time after a resize");
+    now += 200ms;
+    int shown = 1;
+    for (; shown < 32; ++shown) {
+        card = next(resized);
+        require(card->opacity == 0.0f, "a queued trophy notice did not start its own fade");
+        now += 5s;
+    }
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        require(overlay.Current(resized, false, false, now) == nullptr, "more than 32 trophy notices were queued");
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
 void layoutTests() {
     require(!AgcDriver::TrophyNoticesEnabled(nullptr) && !AgcDriver::TrophyNoticesEnabled("") && !AgcDriver::TrophyNoticesEnabled("0"), "trophy notices defaulted on");
     require(AgcDriver::TrophyNoticesEnabled("1"), "trophy notices did not turn on");
@@ -540,6 +623,8 @@ int main(int argc, char** argv) try {
     nameTests();
     listTests();
     layoutTests();
+    trophyFallbackAndIconTests();
+    trophyTimingTests();
     paintTests();
     cornerTests();
     priorityTests();

@@ -39,6 +39,7 @@ target_include_directories(agc_pad_status_overlay_tests PRIVATE
 )
 target_link_libraries(agc_pad_status_overlay_tests PRIVATE
         libSceAgcDriver
+        decoder_png
         libc
 )
 set_target_properties(agc_pad_status_overlay_tests PROPERTIES CXX_EXTENSIONS OFF)

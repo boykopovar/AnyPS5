@@ -380,6 +380,27 @@ int main() try {
     chime.Play();
     chime.Mix(&other, other.data(), 16000, 16000, 1);
     require(*std::max_element(other.begin(), other.end()) > 2000, "a later notice plays on integer output");
+    std::vector<float> loud(96000, 0.99f);
+    chime.Play();
+    chime.Mix(&loud, loud.data(), 48000, 48000, 2);
+    require(*std::max_element(loud.begin(), loud.end()) == 1.0f && *std::min_element(loud.begin(), loud.end()) < 0.99f, "the bell stays within full scale on a loud float stream");
+    auto loudS16 = constantS16(48000, 1, 32700);
+    chime.Play();
+    chime.Mix(&loudS16, loudS16.data(), 48000, 48000, 1);
+    require(*std::max_element(loudS16.begin(), loudS16.end()) == 32767 && *std::min_element(loudS16.begin(), loudS16.end()) > 0, "the bell wrapped a loud integer stream");
+    std::vector<float> surround(8 * 4800);
+    chime.Play();
+    chime.Mix(&surround, surround.data(), 48000, 4800, 8);
+    bool front = false;
+    for (std::size_t i = 0; i < surround.size(); ++i) {
+        if (i % 8 < 2) front = front || surround[i] != 0;
+        else require(surround[i] == 0, "the bell reached a channel other than front left and right");
+    }
+    require(front, "the bell is missing from the front channels");
+    TrophyChime idle;
+    std::vector<float> untouched(960, 0.25f);
+    idle.Mix(&untouched, untouched.data(), 48000, 480, 2);
+    require(untouched == std::vector<float>(960, 0.25f), "an idle bell changed the stream");
     filterPassesTheTitleBufferAtUnity();
     filterLeavesTheTitleBufferUntouched();
     filterWorksInPlaceOnTheScratchBuffer();

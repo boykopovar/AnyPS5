@@ -39,7 +39,7 @@ static unsigned TrophyCup(double x, double y, unsigned grade) {
     return 0x0c0807;
 }
 
-OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
+OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent, bool hostFonts) {
     OverlayLayout layout;
     if (extent.width < 32 || extent.height < 32) return layout;
     const auto scale = std::min(extent.width / 1920.0, extent.height / 1080.0);
@@ -63,17 +63,33 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
     const auto beforeIcon = layout.rects.size();
     if (icon && icon->width && icon->height) {
         const auto side = std::min(icon->width, icon->height);
-        constexpr int samples = 84;
+        const int samples = std::clamp(px(84), 1, 168);
+        const auto edge = [&](int n) { return n * px(84) / samples; };
+        const auto span = [&](int n, std::uint32_t origin) {
+            const auto begin = static_cast<std::uint32_t>(std::uint64_t{side} * n / samples);
+            const auto end = static_cast<std::uint32_t>(std::uint64_t{side} * (n + 1) / samples);
+            return std::pair{origin + begin, origin + std::max(begin + 1, end)};
+        };
         for (int y = 0; y < samples; ++y) {
+            const auto [top0, top1] = span(y, (icon->height - side) / 2);
             for (int x = 0; x < samples; ++x) {
-                const int dx = std::max(0, std::abs(2 * x + 1 - samples) - 60);
-                const int dy = std::max(0, std::abs(2 * y + 1 - samples) - 60);
-                if (dx * dx + dy * dy > 24 * 24) continue;
-                const auto sx = (icon->width - side) / 2 + (2 * x + 1) * side / (2 * samples);
-                const auto sy = (icon->height - side) / 2 + (2 * y + 1) * side / (2 * samples);
-                const auto* p = icon->pixels.data() + 4 * (sy * icon->width + sx);
-                if (!p[3]) continue;
-                rect(14 + x, 14 + y, 1, 1, p[0] | (p[1] << 8) | (p[2] << 16) | (std::uint32_t{p[3]} << 24));
+                const double dx = std::max(0.0, std::abs((x + 0.5) * 84 / samples - 42) - 30);
+                const double dy = std::max(0.0, std::abs((y + 0.5) * 84 / samples - 42) - 30);
+                const double cover = std::clamp((12 - std::hypot(dx, dy)) * samples / 84 + 0.5, 0.0, 1.0);
+                const auto [left0, left1] = span(x, (icon->width - side) / 2);
+                std::array<std::uint64_t, 4> sum{};
+                for (auto sy = top0; sy < top1; ++sy) {
+                    for (auto sx = left0; sx < left1; ++sx) {
+                        const auto* p = icon->pixels.data() + 4 * (std::size_t{sy} * icon->width + sx);
+                        for (int c = 0; c < 3; ++c) sum[c] += std::uint64_t{p[c]} * p[3];
+                        sum[3] += p[3];
+                    }
+                }
+                const auto pixels = std::uint64_t{top1 - top0} * (left1 - left0);
+                const auto alpha = static_cast<std::uint32_t>(std::lround(cover * sum[3] / pixels));
+                if (!alpha) continue;
+                const auto mean = [&](int c) { return static_cast<std::uint32_t>((sum[c] + sum[3] / 2) / sum[3]); };
+                layout.rects.push_back({left + px(14) + edge(x), top + px(14) + edge(y), edge(x + 1) - edge(x), edge(y + 1) - edge(y), mean(0) | (mean(1) << 8) | (mean(2) << 16) | (alpha << 24)});
             }
         }
     }
@@ -84,7 +100,7 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
         for (auto& c : points) {
             if (c < 32 || c == 127) c = U' ';
         }
-        if (TrophyText(layout, points, x, y, size, color)) return;
+        if (hostFonts && TrophyText(layout, points, x, y, size, color)) return;
         const auto capacity = [&](int step) { return static_cast<std::size_t>((480 - x) / (KeyboardMetrics::Advance * step)); };
         if (size > 2 && points.size() > capacity(size)) size = 2;
         if (points.size() > capacity(size)) {
@@ -154,16 +170,15 @@ TrophyOverlay::~TrophyOverlay() {
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 }
 
-const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, bool performanceVisible) {
+const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, bool performanceVisible, std::chrono::steady_clock::time_point now) {
     using namespace std::chrono_literals;
     if (obstructed) {
-        if (!shown.rects.empty() && !paused) paused = std::chrono::steady_clock::now();
+        if (!shown.rects.empty() && !paused) paused = now;
         return nullptr;
     }
     bool resized = false;
     if (!shown.rects.empty()) {
         resized = preparedExtent.width != extent.width || preparedExtent.height != extent.height;
-        const auto now = std::chrono::steady_clock::now();
         if (paused) {
             expires += now - *paused;
             paused.reset();
@@ -192,7 +207,7 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, 
             return nullptr;
         }
         if (expires == std::chrono::steady_clock::time_point{}) {
-            expires = std::chrono::steady_clock::now() + 4600ms;
+            expires = now + 4600ms;
             if (!shown.rects.empty()) PlayTrophyChime_nid_no_patch();
         }
         return nullptr;
