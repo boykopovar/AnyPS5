@@ -5947,7 +5947,13 @@ void multisampleTests() {
     const auto eliminatePass = DecodeColorMetadataPass(queue);
     Require(eliminatePass.has_value() && eliminatePass->mode == ColorMetadataPass::Mode::EliminateFastClear && eliminatePass->targets.size() == 1 && eliminatePass->targets[0].samples == 4 && eliminatePass->targets[0].cmaskAddress == cmaskAddress && eliminatePass->targets[0].cmaskFastClear && eliminatePass->targets[0].dccAddress != 0, "a fast-clear eliminate of a 4x multisampled target with CMASK and DCC did not decode");
     queue.context[0x202] = 0x00cc0060;
-    expectFailure([&] { DecodeColorMetadataPass(queue); }, "CB DCC decompress over a multisampled color target");
+    const auto decompressPass = DecodeColorMetadataPass(queue);
+    Require(decompressPass.has_value() && decompressPass->mode == ColorMetadataPass::Mode::DccDecompress && decompressPass->targets.size() == 1 && decompressPass->targets[0].samples == 4 && decompressPass->targets[0].dccAddress != 0, "a DCC decompress of a 4x multisampled target did not decode");
+    queue = multisampled();
+    queue.context[0x2f8] = 0;
+    queue.context[0x0] = 0;
+    queue.context[0x202] = 0x00cc0060;
+    expectFailure([&] { DecodeColorMetadataPass(queue); }, "DCC decompress of a multisampled target without a DCC address");
     queue = makeState();
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0050;
