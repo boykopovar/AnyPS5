@@ -306,8 +306,8 @@ int main() {
     Require(panned_inf_out.size() == 2 && panned_inf_out[0] == 0 && panned_inf_out[1] == 16384,
             "hard right pan over left infinity sanitizes zero-multiplied NaN");
 
-    const auto placed = [](const AudioOut2ObjectPlacement& placement, float gain, float spread, float left, float right, const char* message) {
-        const auto result = Audio3dInternal::ObjectGain(placement, gain, spread, 1.0f);
+    const auto placed = [](const AudioOut2ObjectPlacement& placement, float gain, float spread, float left, float right, const char* message, float spreadRadius = 1.0f) {
+        const auto result = Audio3dInternal::ObjectGain(placement, gain, spread, spreadRadius);
         Require(std::fabs(result.left - left) < 1e-4f && std::fabs(result.right - right) < 1e-4f, message);
     };
     const float center = 0.70710678f;
@@ -322,6 +322,8 @@ int main() {
     placed({AudioOut2Position{std::numeric_limits<float>::max(), 0.0f, 0.0f}}, 1.0f, 0.0f, 0.0f, 1.0f, "the largest position keeps its direction");
     placed({AudioOut2Position{1.0f, 0.0f, 0.0f}}, 1.0f, 1.0f, center, center, "full spread plays in the centre");
     placed({AudioOut2Position{1.0f, 0.0f, 0.0f}}, 1.0f, 0.5f, center / 2, (1.0f + center) / 2, "half spread is halfway to the centre");
+    placed({AudioOut2Position{1.0f, 0.0f, 0.0f}}, 1.0f, 1.0f, center / 2, (1.0f + center) / 2, "full spread with half the radius is halfway to the centre", 0.5f);
+    placed({AudioOut2Position{1.0f, 0.0f, 0.0f}, 3}, 1.0f, 1.0f, center, center, "an unknown passthrough value keeps position and spread");
     placed({AudioOut2Position{1.0f, 0.0f, 0.0f}, 1}, 0.6f, 1.0f, 0.6f, 0.0f, "passthrough ignores position and spread");
     const auto side = AudioOut2DecodeAmbisonicsChannel(AUDIO_OUT2_AMBISONICS_ACN_FLAG | 1);
     Require(side.left > 0.1f, "the side channel plays on the left");

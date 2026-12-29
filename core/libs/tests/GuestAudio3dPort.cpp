@@ -1156,8 +1156,7 @@ void CheckObjectRouting() {
         if (frame[0] != 0 || frame[1] != 0) frames.push_back(frame);
     }
     Require(frames.size() == std::size(cases) * parameters.granularity, "the capture contains every routed frame");
-    const float scale = static_cast<float>(frames[0][1]) / cases[0].right;
-    Require(scale > 1000.0f, cases[0].message);
+    constexpr float scale = 32767.0f;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& entry = cases[index / parameters.granularity];
         Require(std::fabs(frames[index][0] - entry.left * scale) <= 2.0f && std::fabs(frames[index][1] - entry.right * scale) <= 2.0f, entry.message);

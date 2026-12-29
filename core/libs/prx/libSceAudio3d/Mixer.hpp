@@ -40,7 +40,7 @@ inline float ReadSample(const Source& source, std::uint32_t frame, std::uint32_t
 
 inline AudioOut2StereoGain ObjectGain(const AudioOut2ObjectPlacement& placement, float gain, float spread, float spreadRadius) {
     auto placed = AudioOut2ObjectGain(placement);
-    if (placement.position && placement.passthrough == 0 && !AudioOut2IsAmbisonicsChannel(placement.ambisonics)) {
+    if (AudioOut2PansByPosition(placement)) {
         const auto center = AudioOut2PanDirection({0.0f, 0.0f, 1.0f});
         const float amount = std::clamp(spread * spreadRadius, 0.0f, 1.0f);
         placed.left += (center.left - placed.left) * amount;
