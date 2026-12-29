@@ -1579,6 +1579,7 @@ private:
         if (tessellation.primitiveGroupSize == 0u) Fail(stage == IrShaderStage::TessellationControl ? "the hull program uses its relative patch index as data, but GE_CNTL.PRIM_GRP_SIZE is 0 or not programmed" : "the domain program uses its relative patch index as data, but GE_CNTL.PRIM_GRP_SIZE is 0 or not programmed", 0u);
         if (tessellation.instancePatches == 0u || restartsPerInstance()) return;
         if (!tessellation.drawParameters) Fail(stage == IrShaderStage::TessellationEvaluation ? "the domain program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups, which needs the device's shaderDrawParameters" : "the hull program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups, which needs the device's shaderDrawParameters", 0u);
+        if (stage == IrShaderStage::TessellationEvaluation && !leavesInstanceLocation()) Fail("the domain program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups, but the control points and patch constants it reads leave no location for the instance", 0u);
     }
 
     IrValue& groupedPatch(IrValue& base) {
@@ -1940,13 +1941,16 @@ private:
         return group != 0u && (patches % group == 0u || (group % tessellation.patchesPerGroup == 0u && patches % tessellation.patchesPerGroup == 0u));
     }
 
+    [[nodiscard]] bool leavesInstanceLocation() const {
+        const auto vectors = [](std::uint32_t bytes) { return (bytes + 15u) / 16u; };
+        return vectors(controlStride) + vectors(patchStride) + vectors(sharedStride) <= PatchInstanceLocation;
+    }
+
     [[nodiscard]] bool forwardsInstance() const {
-        return tessellation.drawParameters && tessellation.instancePatches != 0u && tessellation.primitiveGroupSize != 0u && !restartsPerInstance();
+        return tessellation.drawParameters && tessellation.instancePatches != 0u && tessellation.primitiveGroupSize != 0u && !restartsPerInstance() && localStride != 0u && leavesInstanceLocation();
     }
 
     void forwardInstance() {
-        const auto vectors = [](std::uint32_t bytes) { return (bytes + 15u) / 16u; };
-        if (vectors(controlStride) + vectors(patchStride) + vectors(sharedStride) > PatchInstanceLocation) Fail("the hull program's outputs leave no location for the instance its domain program numbers patches with", 0u);
         IrBlock* entry = program.BlockOrder().front();
         IrValue* first = entry->Instructions().empty() ? nullptr : entry->Instructions().front();
         const auto place = [&](IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments) -> IrValue& {
