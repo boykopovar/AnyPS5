@@ -1391,7 +1391,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     }
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
 #ifdef _WIN32
     const auto largest = stream->LargestRead(bytes);
     const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
