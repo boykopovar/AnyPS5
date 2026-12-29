@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <immintrin.h>
 #include <mutex>
 #include <thread>
@@ -261,7 +262,77 @@ void ConcurrentCase() {
     reader.Done();
 }
 
-void GpuBarrierCase(bool mixed, bool cpuAfter) {
+enum class GpuBarrier { ComputeOnly, Mixed, CpuAfter, Shutdown, ShutdownBeforeCpu, SubmitAfterStop, SubmitWithoutWait, SingleDispatch };
+
+struct ComputeWait {
+    ISequence* sequence;
+    const void* lateShader;
+    std::uint32_t& gate;
+    bool skipWait;
+    bool gateAtReturn = false;
+    std::atomic<bool> submit{false};
+    std::atomic<bool> submitted{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> returned{false};
+};
+
+void APS5_VABI WaitForCompute(void* argument, std::uint32_t) {
+    auto& wait = *static_cast<ComputeWait*>(argument);
+    wait.entered.store(true);
+    if (wait.lateShader != nullptr || wait.skipWait) {
+        Await(wait.submit);
+        if (wait.lateShader != nullptr) Require(wait.sequence->DispatchCompute(wait.lateShader, nullptr, 1, 1, 1, nullptr) == 0);
+        wait.submitted.store(true);
+        if (wait.skipWait) return;
+    }
+    Require(wait.sequence->Wait() == 0);
+    wait.gateAtReturn = std::atomic_ref<std::uint32_t>(wait.gate).load() == 1;
+    wait.returned.store(true);
+}
+
+void ShutdownWithComputeWait(Fixture& fixture, ISequence* sequence, std::uint32_t& gate, GpuBarrier mode, const void* shader) {
+    Context skipped;
+    if (mode == GpuBarrier::ShutdownBeforeCpu) Require(sequence->Dispatch(Job, &skipped, 1, nullptr) == 0);
+    if (mode == GpuBarrier::Shutdown) Require(sequence->SyncPoint() == 0);
+    ISequence* consumer = fixture.Create(nullptr);
+    ISequence* marker = fixture.Create(nullptr);
+    const bool skipWait = mode == GpuBarrier::SubmitWithoutWait || mode == GpuBarrier::SingleDispatch;
+    ComputeWait wait{sequence, mode == GpuBarrier::SubmitAfterStop || mode == GpuBarrier::SubmitWithoutWait ? shader : nullptr, gate, skipWait};
+    Require(consumer->Dispatch(WaitForCompute, &wait, 1, nullptr) == 0);
+    Await(wait.entered);
+    Context canceled;
+    Require(marker->Dispatch(Job, &canceled, 1, nullptr) == 0);
+    std::promise<bool> stopped;
+    auto gateAtStop = stopped.get_future();
+    std::thread shutdown([&] {
+        fixture.Stop();
+        stopped.set_value(std::atomic_ref<std::uint32_t>(gate).load() == 1);
+    });
+    if (wait.lateShader != nullptr || wait.skipWait) {
+        Require(marker->Wait() == 0);
+        wait.submit.store(true);
+        Await(wait.submitted);
+    }
+    const bool stoppedBeforeGpu = gateAtStop.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    std::atomic_ref<std::uint32_t>(gate).store(1);
+    shutdown.join();
+    Require(stoppedBeforeGpu && !gateAtStop.get());
+    Require(skipWait || (wait.returned.load() && !wait.gateAtReturn));
+    alignas(256) Label fence{};
+    alignas(256) std::array<std::uint32_t, 32> words{};
+    CommandBuffer tail{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    Require(sceAgcCbReleaseMem(&tail, 0x2f, 0x200, 1, 3, &fence, 1, 1, 0, 0, 0, 0) != nullptr);
+    const Packet packet{words.data(), static_cast<std::uint32_t>(tail.cursor_up - words.data()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(0x21, &packet) == 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (fence.value != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(fence.value == 1);
+    Require(!canceled.entered.load() && !skipped.entered.load());
+}
+
+void GpuBarrierCase(GpuBarrier mode) {
+    const bool mixed = mode == GpuBarrier::Mixed;
+    const bool cpuAfter = mode == GpuBarrier::CpuAfter;
     Fixture fixture;
     ISequence* sequence = fixture.Create(nullptr, true);
     alignas(256) static const std::array<std::uint32_t, 1> code{0xbf810000u};
@@ -287,12 +358,20 @@ void GpuBarrierCase(bool mixed, bool cpuAfter) {
         Await(context.entered);
     }
     Require(sequence->DispatchCompute(shader.data(), nullptr, 1, 1, 1, nullptr) == 0);
+    if (mode == GpuBarrier::SubmitAfterStop || mode == GpuBarrier::SubmitWithoutWait || mode == GpuBarrier::SingleDispatch) {
+        ShutdownWithComputeWait(fixture, sequence, gate, mode, shader.data());
+        return;
+    }
     Require(sequence->SyncPoint() == 0);
     if (cpuAfter) {
         Require(sequence->Dispatch(Job, &context, 1, nullptr) == 0);
         Require(sequence->SyncPoint() == 0);
     }
     Require(sequence->DispatchCompute(shader.data(), nullptr, 1, 1, 1, nullptr) == 0);
+    if (mode == GpuBarrier::Shutdown || mode == GpuBarrier::ShutdownBeforeCpu) {
+        ShutdownWithComputeWait(fixture, sequence, gate, mode, shader.data());
+        return;
+    }
     context.released.store(true);
     std::atomic_ref<std::uint32_t>(gate).store(1);
     Require(sequence->Wait() == 0);
@@ -374,9 +453,14 @@ int main(int argc, char** argv) {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
-        GpuBarrierCase(false, false);
-        GpuBarrierCase(false, true);
-        GpuBarrierCase(true, false);
+        GpuBarrierCase(GpuBarrier::ComputeOnly);
+        GpuBarrierCase(GpuBarrier::CpuAfter);
+        GpuBarrierCase(GpuBarrier::Mixed);
+        GpuBarrierCase(GpuBarrier::Shutdown);
+        GpuBarrierCase(GpuBarrier::ShutdownBeforeCpu);
+        GpuBarrierCase(GpuBarrier::SubmitAfterStop);
+        GpuBarrierCase(GpuBarrier::SubmitWithoutWait);
+        GpuBarrierCase(GpuBarrier::SingleDispatch);
         AgcDriverShutdown_nid_postfix();
         std::puts("job manager GPU profiler tests passed");
         return 0;

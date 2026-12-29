@@ -184,6 +184,7 @@
 #include "prx/libSceNKWebKit/include/TransformationMatrixBlendExports.hpp"
 #include "prx/libSceNKWebKit/include/LengthValueExports.hpp"
 #include "prx/libSceNKWebKit/include/TransformOperationExports.hpp"
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/include/FloatRectFitExports.hpp"
 #include "prx/libSceNKWebKit/include/PatternExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"

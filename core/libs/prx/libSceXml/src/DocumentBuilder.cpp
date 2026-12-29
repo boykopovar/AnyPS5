@@ -2,8 +2,10 @@
 
 #include "prx/libSceXml/src/Document.hpp"
 #include "prx/libSceXml/src/DomParser.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -40,9 +42,29 @@ struct BuilderState {
     void* documentBlock = nullptr;
 };
 
-BuilderState* StateOf(const XmlHandle* self) {
+void* LoadHandleImpl(const XmlHandle* self, const char* function) {
+    XmlHandle local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, self, sizeof(local));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": reading an unreadable object");
+    return local.impl;
+}
+
+void StoreHandleImpl(XmlHandle* self, void* impl, const char* function) {
+    const XmlHandle local{impl};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(self, &local, sizeof(local));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": writing to an unwritable object");
+}
+
+BuilderState* StateOf(void* impl, const char* function) {
     BuilderState* state = nullptr;
-    std::memcpy(&state, self->impl, sizeof(state));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&state, impl, sizeof(state));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": reading an unreadable builder block");
     return state;
 }
 
@@ -60,12 +82,18 @@ bool SameOptions(const ParseOptions& a, const ParseOptions& b) {
 
 int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::initialize: null object");
-    if (self->impl != nullptr) return AlreadyInitialized;
-    if (initializer == nullptr || initializer->impl == nullptr) return ErrorNotInitialized;
-    const auto* parameter = static_cast<const XmlInitParameter*>(initializer->impl);
+    if (LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::initialize") != nullptr) return AlreadyInitialized;
+    if (initializer == nullptr) return ErrorNotInitialized;
+    void* initImpl = LoadHandleImpl(initializer, "sce::Xml::Dom::DocumentBuilder::initialize");
+    if (initImpl == nullptr) return ErrorNotInitialized;
+    XmlInitParameter parameter{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&parameter, initImpl, sizeof(parameter));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: reading an unreadable initializer");
     auto* state = new BuilderState;
-    state->allocator = parameter->allocator;
-    state->userData = parameter->userData;
+    state->allocator = parameter.allocator;
+    state->userData = parameter.userData;
     for (std::size_t block = 0; block < BlockSizes.size(); ++block) {
         void* pointer = state->allocator->vtable->allocate(state->allocator, BlockSizes[block], state->userData);
         if (pointer != nullptr) {
@@ -86,34 +114,54 @@ int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer) {
         state->initializeFailed = true;
         break;
     }
-    std::memcpy(state->blocks[0], &state, sizeof(state));
-    self->impl = state->blocks[0];
+    const int writeErrno = errno;
+    const bool wroteBlock = GuestCopyOut_nid_no_patch(state->blocks[0], &state, sizeof(state));
+    errno = writeErrno;
+    if (!wroteBlock) {
+        for (std::size_t block : ReleaseOrder) Release(state, block);
+        delete state;
+        throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: writing to an unwritable builder block");
+    }
+    StoreHandleImpl(self, state->blocks[0], "sce::Xml::Dom::DocumentBuilder::initialize");
     return state->initializeFailed ? ErrorNoMemory : 0;
 }
 
 void BuilderDestroy(XmlHandle* self) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::~DocumentBuilder: null object");
-    if (self->impl == nullptr) return;
-    BuilderState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::~DocumentBuilder");
+    if (impl == nullptr) return;
+    BuilderState* state = StateOf(impl, "sce::Xml::Dom::DocumentBuilder::~DocumentBuilder");
     if (state->generation) state->generation->alive = false;
     if (state->documentBlock != nullptr) state->allocator->vtable->deallocate(state->allocator, state->documentBlock, state->userData);
     for (std::size_t block : ReleaseOrder) Release(state, block);
     delete state;
-    self->impl = nullptr;
+    StoreHandleImpl(self, nullptr, "sce::Xml::Dom::DocumentBuilder::~DocumentBuilder");
 }
 
 int BuilderTerminate(XmlHandle* self) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::terminate: null object");
-    if (self->impl == nullptr) return ErrorNotInitialized;
+    if (LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::terminate") == nullptr) return ErrorNotInitialized;
     BuilderDestroy(self);
     return 0;
 }
 
 int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::parse: null object");
-    if (self->impl == nullptr) return ErrorNotInitialized;
-    if (text == nullptr || text->buffer == nullptr || text->size == 0) return ErrorInvalidParameter;
-    BuilderState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::parse");
+    if (impl == nullptr) return ErrorNotInitialized;
+    if (text == nullptr) return ErrorInvalidParameter;
+    XmlString localText{};
+    const int savedErrno = errno;
+    const bool copiedText = GuestCopyIn_nid_no_patch(&localText, text, sizeof(localText));
+    errno = savedErrno;
+    if (!copiedText) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: reading an unreadable string");
+    if (localText.buffer == nullptr || localText.size == 0) return ErrorInvalidParameter;
+    std::string chunk(localText.size, '\0');
+    const int readErrno = errno;
+    const bool copiedBytes = GuestCopyIn_nid_no_patch(chunk.data(), localText.buffer, localText.size);
+    errno = readErrno;
+    if (!copiedBytes) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: reading an unreadable buffer");
+    BuilderState* state = StateOf(impl, "sce::Xml::Dom::DocumentBuilder::parse");
     if (state->initializeFailed) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: parsing after a failed 13.42 initialize is not measured");
     if (state->failed) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: the builder stopped at an unmeasured case; terminate it first");
     if (!state->inProgress) {
@@ -134,7 +182,7 @@ int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
             throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: options changed during a document");
         }
     }
-    state->input.append(text->buffer, text->size);
+    state->input.append(chunk);
     ParseResult result;
     try {
         result = Parse(reinterpret_cast<const std::uint8_t*>(state->input.data()), state->input.size(), state->documentOptions, last);
@@ -153,9 +201,10 @@ int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
 
 XmlHandle* BuilderGetDocument(XmlHandle* result, XmlHandle* self) {
     if (self == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::getDocument: null object");
-    result->impl = nullptr;
-    if (self->impl == nullptr) return result;
-    BuilderState* state = StateOf(self);
+    StoreHandleImpl(result, nullptr, "sce::Xml::Dom::DocumentBuilder::getDocument");
+    void* impl = LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::getDocument");
+    if (impl == nullptr) return result;
+    BuilderState* state = StateOf(impl, "sce::Xml::Dom::DocumentBuilder::getDocument");
     if (state->initializeFailed) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::getDocument: a document after a failed 13.42 initialize is not measured");
     if (state->failed) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::getDocument: the builder stopped at an unmeasured case; terminate it first");
     if (!state->generation) return result;
@@ -169,8 +218,9 @@ XmlHandle* BuilderGetDocument(XmlHandle* result, XmlHandle* self) {
 
 void BuilderSetOption(XmlHandle* self, BuilderOption option, bool value) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder: null object");
-    if (self->impl == nullptr) return;
-    BuilderState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder");
+    if (impl == nullptr) return;
+    BuilderState* state = StateOf(impl, "sce::Xml::Dom::DocumentBuilder");
     switch (option) {
     case BuilderOption::ResolveEntity:
         state->options.resolveEntity = value;
