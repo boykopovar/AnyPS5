@@ -141,9 +141,9 @@ constexpr std::uint32_t TableHeader(std::uint32_t table) {
 }
 
 constexpr std::optional<std::uint32_t> ScalarBufferDword(std::uint32_t offset, std::uint32_t immediate, std::uint64_t size) {
-    const std::uint64_t address = static_cast<std::uint64_t>(offset) + immediate;
+    const std::uint64_t address = static_cast<std::uint64_t>(offset & ~3u) + (immediate & ~3u);
     if (address > 0xffffffffull) return std::nullopt;
-    const std::uint32_t dword = static_cast<std::uint32_t>(address) & ~3u;
+    const std::uint32_t dword = static_cast<std::uint32_t>(address);
     if (static_cast<std::uint64_t>(dword) + 4u > size) return std::nullopt;
     return dword;
 }
@@ -166,7 +166,7 @@ constexpr std::uint32_t KeyRecords(std::uint32_t maxKey, std::uint32_t stride) {
 }
 
 constexpr std::uint32_t ScalarBufferRecords(std::uint32_t addend, std::uint32_t stride, std::uint32_t immediate, std::uint64_t size) {
-    const std::uint64_t start = static_cast<std::uint64_t>(addend) + immediate;
+    const std::uint64_t start = static_cast<std::uint64_t>(addend & ~3u) + (immediate & ~3u);
     const std::uint64_t rounded = size & ~std::uint64_t{3u};
     const std::uint64_t limit = rounded < 0x100000000ull ? rounded : 0x100000000ull;
     if (stride == 0u || start >= limit) return 0u;

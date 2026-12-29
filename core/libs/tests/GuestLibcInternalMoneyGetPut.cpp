@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <type_traits>
 #ifdef _WIN32
@@ -358,6 +359,80 @@ void CheckWideMoneyPutConstruction() {
     Require(threwObject && threwInfo, "money_put<wchar_t> constructor rejects a null object or _Locinfo");
 }
 
+void CheckRemainingWideMoneyConstruction() {
+    using Constructor = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+    using LocinfoConstructor = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    using Getcat = std::size_t (APS5_VABI*)(GuestLocale::Facet**, const GuestLocale::Implementation* const*);
+    using Rep = GuestLocale::OutputIterator (APS5_VABI*)(GuestLocale::OutputIterator, std::uint16_t, std::size_t);
+    const std::string get = "_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE";
+    const std::string put = "_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE";
+    GuestLocale::LocinfoStorage info{};
+    GuestLocale::Facet reference{&g_testFacet, 0, 0};
+    Export<Constructor>((get + "C2Em_nid_postfix").c_str())(&reference, 0);
+    const GuestLocale::FacetVtable* const getVtable = reference.vtable;
+    Export<LocinfoConstructor>((put + "C2ERKSt8_Locinfom_nid_postfix").c_str())(&reference, &info, 0);
+    const GuestLocale::FacetVtable* const putVtable = reference.vtable;
+    Require(getVtable != putVtable, "money_get and money_put have their own vtables");
+
+    for (const std::string& name : {get + "C1Em", put + "C1Em", put + "C2Em"}) {
+        const auto construct = Export<Constructor>((name + "_nid_postfix").c_str());
+        GuestLocale::Facet facet{&g_testFacet, 9, 7};
+        construct(&facet, 3);
+        Require(facet.vtable == (name.starts_with(get) ? getVtable : putVtable), "the default constructor installs the vtable of its family");
+        CheckWideFacetLifecycle(facet, 3);
+        bool threw = false;
+        try {
+            construct(nullptr, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "the default constructor rejects a null object");
+    }
+    for (const std::string& name : {get + "C1ERKSt8_Locinfom", get + "C2ERKSt8_Locinfom", put + "C1ERKSt8_Locinfom"}) {
+        const auto construct = Export<LocinfoConstructor>((name + "_nid_postfix").c_str());
+        GuestLocale::Facet facet{&g_testFacet, 9, 7};
+        construct(&facet, &info, 4);
+        Require(facet.vtable == (name.starts_with(get) ? getVtable : putVtable), "the _Locinfo constructor installs the vtable of its family");
+        CheckWideFacetLifecycle(facet, 4);
+        int rejected = 0;
+        try {
+            construct(nullptr, &info, 0);
+        } catch (const std::invalid_argument&) {
+            ++rejected;
+        }
+        try {
+            construct(&facet, nullptr, 0);
+        } catch (const std::invalid_argument&) {
+            ++rejected;
+        }
+        Require(rejected == 2, "the _Locinfo constructor rejects a null object or _Locinfo");
+    }
+
+    const auto getcat = Export<Getcat>((put + "7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix").c_str());
+    Require(getcat(nullptr, nullptr) == 3, "money_put _Getcat reports the monetary category");
+    GuestLocale::Facet existing{&g_testFacet, 1, 0};
+    GuestLocale::Facet* slot = &existing;
+    Require(getcat(&slot, nullptr) == 3 && slot == &existing, "money_put _Getcat keeps a facet");
+    slot = nullptr;
+    Require(getcat(&slot, nullptr) == 3 && slot != nullptr && slot->references == 0, "money_put _Getcat constructs a facet");
+    GuestLocale::Facet built{&g_testFacet, 0, 0};
+    Export<Constructor>((put + "C1Em_nid_postfix").c_str())(&built, 0);
+    Require(slot->vtable == built.vtable && slot->vtable == putVtable, "money_put _Getcat and the constructor install the same vtable");
+    slot->vtable->deleteObject(slot);
+
+    const auto rep = Export<Rep>((put + "4_RepES3_wm_nid_postfix").c_str());
+    GuestLocale::OutputIterator failed = rep(GuestLocale::OutputIterator{}, u'x', 0);
+    Require(!failed.failed, "_Rep with count 0 writes nothing");
+    failed = rep(GuestLocale::OutputIterator{}, u'x', 3);
+    Require(failed.failed, "_Rep fails the iterator without a stream buffer");
+    std::uint16_t area[4]{};
+    char* next = reinterpret_cast<char*>(area);
+    char* end = reinterpret_cast<char*>(area + 2);
+    WideTestStreambuf stream{{&g_wideStreambufVtable, {}, &next, {}, &end}, {}, 8, 0};
+    const GuestLocale::OutputIterator written = rep(GuestLocale::OutputIterator{false, &stream.buffer}, 0x20ac, 3);
+    Require(!written.failed && area[0] == 0x20ac && area[1] == 0x20ac && area[2] == 0 && stream.overflowed.size() == 1 && stream.overflowed[0] == 0x20ac, "_Rep writes the element count times");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -391,6 +466,7 @@ int main(int argc, char** argv) {
     CheckWidePutHelperEdges();
     CheckWideMoneyGetConstruction();
     CheckWideMoneyPutConstruction();
+    CheckRemainingWideMoneyConstruction();
 
     std::puts("libc internal money_get and money_put checks passed");
     return 0;

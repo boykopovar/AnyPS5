@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -14,6 +15,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
@@ -55,6 +58,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -64,6 +68,7 @@ using TestSupport::FetchTexels;
 
 constexpr std::uint32_t Side = 256;
 constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t FormatBc5UNorm = 177;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
@@ -2498,6 +2503,105 @@ bool TestStorageBudgetOversized(Context context) {
     return true;
 }
 
+struct SampleZeroColorPipelines {
+    VkDevice device;
+    ~SampleZeroColorPipelines() { ClearSampleZeroColors(device); }
+};
+
+std::optional<std::uint32_t> sampleCopyCount(const Context& context) {
+    for (const auto count : {2u, 4u, 8u}) {
+        if (SampleOrderStorageFormat(context, VK_FORMAT_R32_UINT, sizeof(std::uint32_t), count) == VK_FORMAT_R32_UINT) return count;
+    }
+    std::puts("skipped, the device has no multisampled R32_UINT storage images");
+    return std::nullopt;
+}
+
+bool TestStorageBudgetSampleCopy(Context context) {
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto samples = sampleCopyCount(context);
+    if (!samples) return false;
+    const auto heap = prepareStorageHeap(context);
+    const SampleZeroColorPipelines pipelines{context.device};
+    Block block(context);
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto live = [&] { return StorageTexture::LiveBudgetBytes(context.device, heap); };
+    const auto admit = [&](std::size_t surface) {
+        const auto image = CachedStorageSurface(context, Resource(block.Surface(surface)));
+        requireOnHeap(image, heap, "storage image");
+        recorder.Sync();
+        gpu.unlock();
+        gpu.lock();
+        return image->BudgetBytes();
+    };
+    const auto each = admit(0);
+    admit(1);
+    const auto beforeCopy = live();
+    const auto cachedBefore = TextureCacheUsage().storageBytes;
+    auto copied = StorageTexture::FindLive(block.Surface(1), SurfaceBytes);
+    copied->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    const auto withCopy = live();
+    Require(withCopy > beforeCopy, "the multisampled copy of a cached storage image is missing from the live storage bytes of its heap");
+    Require(TextureCacheUsage().storageBytes == cachedBefore + copied->SampleZeroBytes(), "the storage image cache does not count the multisampled copy an image got after it was cached");
+    copied.reset();
+    OverrideCacheBudgetForTest(withCopy - 1u);
+    Require(recorder.ReapForSubmission() == nullptr, "the submit-time reclaim failed after a cached storage image gained a multisampled copy");
+    Require(!storageCached(block.Surface(0)) && storageCached(block.Surface(1)), "a multisampled copy put the heap over its storage budget, and the next submission did not release the least recently used cached image");
+    OverrideCacheBudgetForTest(0);
+    admit(2);
+    OverrideCacheBudgetForTest(2u * each);
+    admit(3);
+    Require(!storageCached(block.Surface(1)), "a heap over its storage budget did not evict its least recently used image, which has a multisampled copy");
+    Require(storageCached(block.Surface(2)) && storageCached(block.Surface(3)), "the multisampled copy of an evicted storage image was not counted as released, and one more image was evicted");
+    OverrideCacheBudgetForTest(0);
+    Require(TextureCacheUsage().storageBytes == 2u * each, "the storage image cache still counts the multisampled copy of an evicted image");
+    const auto uncached = StorageTexture::FindLive(block.Surface(3), SurfaceBytes);
+    ClearCachedTextures(context.device);
+    recorder.Sync();
+    const auto kept = recorder.OpenKeptBytes();
+    const std::array<std::uint32_t, 4> zero{};
+    const char* refusal = "";
+    Require(!uncached->Cached() && uncached->FillClear(zero, StorageTexture::WholeImage, refusal), std::string("an uncached storage image was not cleared in the open batch: ") + refusal);
+    const auto charged = [&] { return recorder.OpenKeptBytes() - kept; };
+    Require(charged() == uncached->BudgetBytes(), "an uncached storage image is charged " + std::to_string(charged()) + " bytes to its batch, not its " + std::to_string(uncached->BudgetBytes()));
+    uncached->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    for (const auto bytes : {uncached->HeldBytes(), uncached->HeldBytes(), uncached->BudgetBytes()}) {
+        recorder.KeepBytes(uncached.get(), static_cast<std::size_t>(bytes));
+        Require(charged() == uncached->BudgetBytes() + uncached->SampleZeroBytes(), "an uncached storage image that got a multisampled copy while its batch was open is charged " + std::to_string(charged()) + " bytes, not once with the copy");
+    }
+    recorder.Sync();
+    std::puts("storage budget multisampled copy tests passed");
+    return true;
+}
+
+bool TestStorageBudgetSampleCopyHost(Context context) {
+    const auto samples = sampleCopyCount(context);
+    if (!samples) return false;
+    const auto heap = prepareStorageHeap(context);
+    const SampleZeroColorPipelines pipelines{context.device};
+    Block block(context);
+    auto uncached = uncachedDeviceStorage(context, block, 4, 2, heap);
+    reportStorageHeapFull(context, true);
+    const auto oldest = cachedHostStorage(context, block.Surface(0), heap);
+    if (!oldest) {
+        std::puts("skipped, the device placed no storage image in a host heap");
+        return false;
+    }
+    reportStorageHeapFull(context, false);
+    oldest->lock()->SampleZeroAttachment(VK_FORMAT_R32_UINT, 0, 0, *samples);
+    Require(oldest->lock()->HeldBytesOn(heap) == oldest->lock()->SampleZeroBytes() && oldest->lock()->SampleZeroBytes() != 0, "the multisampled copy of a host-heap storage image is not on the device-local heap");
+    const auto each = uncached.front()->BudgetBytes();
+    requireOnHeap(CachedStorageSurface(context, Resource(block.Surface(1))), heap, "second storage image");
+    OverrideCacheBudgetForTest(3u * each);
+    requireOnHeap(CachedStorageSurface(context, Resource(block.Surface(2))), heap, "third storage image");
+    Require(!storageCached(block.Surface(0)) && storageCached(block.Surface(2)), "a device-local heap over its storage budget did not evict its least recently used image, whose multisampled copy is on that heap");
+    Require(!storageCached(block.Surface(1)) && StorageTexture::LiveBudgetBytes(context.device, heap) <= 3u * each, "the host-heap bytes of an evicted storage image were counted as released on the device-local heap, which stayed over its storage budget");
+    OverrideCacheBudgetForTest(0);
+    uncached.clear();
+    std::puts("storage budget host-heap image with a multisampled copy tests passed");
+    return true;
+}
+
 bool TestStorageEntriesHost(Context context) {
     const auto heap = prepareStorageHeap(context);
     Block block(context);
@@ -2648,6 +2752,11 @@ void storageReclaimTests(Context context) {
 
 struct RecoveryProbe {
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
+    std::unordered_set<VkDeviceMemory> live;
+    std::size_t peak = 0;
+    std::size_t limit = 0;
+    std::size_t past = 0;
+    bool unmatched = false;
     std::uint64_t released = 0;
     unsigned requests = 0;
     unsigned failures = 0;
@@ -2670,12 +2779,143 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateForTest(VkDevice device, const VkMemoryAl
         ++recovery.failures;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    return reinterpret_cast<PFN_vkAllocateMemory>(recovery.deviceProc(device, "vkAllocateMemory"))(device, info, allocator, memory);
+    const auto result = reinterpret_cast<PFN_vkAllocateMemory>(recovery.deviceProc(device, "vkAllocateMemory"))(device, info, allocator, memory);
+    if (result == VK_SUCCESS) {
+        if (recovery.limit != 0 && recovery.live.size() >= recovery.limit) ++recovery.past;
+        if (!recovery.live.insert(*memory).second) recovery.unmatched = true;
+        recovery.peak = std::max(recovery.peak, recovery.live.size());
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL FreeForTest(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    reinterpret_cast<PFN_vkFreeMemory>(recovery.deviceProc(device, "vkFreeMemory"))(device, memory, allocator);
+    if (memory != VK_NULL_HANDLE && recovery.live.erase(memory) == 0) recovery.unmatched = true;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL RecoveryProc(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(AllocateForTest);
+    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(FreeForTest);
     return recovery.deviceProc(device, name);
+}
+
+void CheckAllocationLimit(Context context) {
+    recovery = RecoveryProbe{};
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = 1;
+    VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    info.allocationSize = 4096;
+    info.memoryTypeIndex = context.MemoryType(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    recovery.pressure = true;
+    const auto failed = MemoryAccounting::Allocate(context, info, "failed allocation", &memory);
+    recovery.pressure = false;
+    Require(failed == VK_ERROR_OUT_OF_DEVICE_MEMORY && recovery.failures == 1, "the failed allocation did not reach the allocator");
+    Check(MemoryAccounting::Allocate(context, info, "deferred allocation", &memory), "allocate deferred memory");
+    auto deferred = context;
+    deferred.deviceProc = DeferDestructionToIdle(context.device, context.deviceProc);
+    MemoryAccounting::Free(deferred, memory);
+    const auto limited = [&] { return MemoryAccounting::Allocate(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory"), context.device, 1, info, &memory); };
+    const auto result = limited();
+    if (result == VK_SUCCESS) MemoryAccounting::Free(context, memory);
+    Check(MemoryAccounting::Allocate(context, info, "past the limit", &memory), "allocate outside the pool at the limit");
+    MemoryAccounting::Free(context, memory);
+    DestroyDeferredObjects(context.device);
+    Require(result == VK_ERROR_TOO_MANY_OBJECTS, "a queued free returned a Vulkan allocation slot before destruction");
+    Check(limited(), "reuse a slot after deferred destruction");
+    MemoryAccounting::Free(context, memory);
+    Require(!recovery.unmatched && recovery.live.empty(), "deferred destruction left unmatched Vulkan allocations or frees");
+}
+
+void RunAllocationLimit(Context context) {
+    constexpr std::uint32_t limit = 8;
+    recovery = RecoveryProbe{};
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = limit;
+    context.cacheReclaim = ReleaseTextureCaches;
+    context.bufferPool.reset();
+    Block block(context);
+    std::memset(reinterpret_cast<void*>(block.Surface(1)), 0x37, SurfaceBytes);
+    const auto held = Sampled(context, block.Surface(0));
+    Require(held->AllocationBytes() != 0, "the held snapshot owns no memory");
+    const auto before = recovery.live;
+    ClearCachedTextures(context.device);
+    Require(held->Released() && recovery.live == before, "eviction freed a snapshot still held outside the cache");
+    const auto pinned = Sampled(context, block.Surface(1));
+    const std::weak_ptr<Texture> oldest = Sampled(context, block.Surface(2));
+    for (std::size_t i = 3; i < Surfaces; ++i)
+        Sampled(context, block.Surface(i));
+    Require(recovery.peak <= limit, "vkAllocateMemory reached " + std::to_string(recovery.peak) + " live allocations under a limit of " + std::to_string(limit));
+    Require(oldest.expired(), "allocation pressure did not reclaim the idle snapshot");
+    const auto texels = FetchTexels(context, *pinned, Side);
+    Require(std::all_of(texels.begin(), texels.end(), [](auto value) { return value == 0x37373737u; }), "allocation pressure changed the pinned snapshot");
+    Require(recovery.peak <= limit, "reading the pinned snapshot exceeded the allocation limit");
+    std::printf("sampled allocation limit %u, peak %zu live Vulkan allocations\n", limit, recovery.peak);
+}
+
+void RunPinnedAllocationLimit(Context context) {
+    constexpr std::uint32_t limit = 8;
+    static_assert(Surfaces > limit);
+    recovery = RecoveryProbe{};
+    recovery.limit = limit;
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = limit;
+    context.cacheReclaim = ReleaseTextureCaches;
+    context.bufferPool.reset();
+    Block block(context);
+    std::vector<std::shared_ptr<Texture>> pinned;
+    for (std::size_t i = 0; i < Surfaces; ++i) {
+        std::memset(reinterpret_cast<void*>(block.Surface(i)), static_cast<int>(i + 1), SurfaceBytes);
+        pinned.push_back(Sampled(context, block.Surface(i)));
+    }
+    Require(recovery.live.size() > limit, "the pinned snapshots did not pass the allocation limit");
+    for (std::size_t i = 0; i < Surfaces; ++i) {
+        const auto expected = static_cast<std::uint32_t>(i + 1) * 0x01010101u;
+        const auto texels = FetchTexels(context, *pinned[i], Side);
+        Require(std::all_of(texels.begin(), texels.end(), [&](auto value) { return value == expected; }), "a snapshot pinned past the allocation limit has wrong texels");
+    }
+    const auto peak = recovery.peak;
+    pinned.clear();
+    ClearCachedTextures(context.device);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    recovery.past = 0;
+    for (std::size_t i = 0; i < Surfaces; ++i) Sampled(context, block.Surface(i));
+    Require(recovery.past == 0, "the allocation limit was not applied again after the pinned snapshots were released: " + std::to_string(recovery.past) + " allocations past it");
+    std::printf("pinned allocation limit %u, peak %zu live Vulkan allocations while pinned\n", limit, peak);
+}
+
+void RunPresentedAllocationLimit(Context context) {
+    constexpr std::uint32_t limit = 8;
+    constexpr unsigned presents = 4;
+    static_assert(Surfaces > limit);
+    recovery = RecoveryProbe{};
+    recovery.limit = limit;
+    recovery.deviceProc = context.deviceProc;
+    context.deviceProc = RecoveryProc;
+    context.limits.maxMemoryAllocationCount = limit;
+    context.cacheReclaim = ReleaseTextureCaches;
+    context.bufferPool.reset();
+    Block block(context);
+    std::vector<std::weak_ptr<Texture>> used(Surfaces);
+    for (unsigned present = 0; present < presents; ++present) {
+        Recorder::CountPresent();
+        for (std::size_t i = 0; i < Surfaces; ++i) {
+            const auto texture = Sampled(context, block.Surface(i));
+            Require(present == 0 || used[i].lock() == texture, "a texture used in every present was created again at the allocation limit");
+            used[i] = texture;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    Require(recovery.past != 0, "the working set did not pass the allocation limit");
+    for (unsigned present = 0; present < 3; ++present) Recorder::CountPresent();
+    recovery.past = 0;
+    Sampled(context, block.Surface(0), Side / 2u);
+    Require(std::any_of(used.begin(), used.end(), [](const auto& texture) { return texture.expired(); }), "textures unused for two presents were kept at the allocation limit");
+    Require(recovery.past == 0, "an allocation went past the limit although older textures were idle");
+    std::printf("presented allocation limit %u, peak %zu live Vulkan allocations over %u presents\n", limit, recovery.peak, presents);
 }
 
 void recoveryTests(Context context, const std::string& mode) {
@@ -3182,6 +3422,19 @@ void lookupMemoProofTests(const Context& context, const std::string& mode) {
         Require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations, "adding a guest allocation did not move the allocation generation");
         dropped(surfaces[3]->Address(), "a guest allocation was added");
     }
+    if (mode == "lookup-memo-proofs-unorm-view") {
+        ClearCachedTextures(context.device);
+        Recorder::CountPresent();
+        const auto words = Descriptor(surfaces[0]->Address(), Side, Format8888Srgb);
+        const auto srgb = CachedSampledTexture(context, words);
+        Require(srgb != nullptr && CachedSampledTexture(context, words) == srgb, "the second sRGB lookup of an unchanged descriptor returned another texture");
+        const auto before = FullSampledLookups();
+        const auto unorm = CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D, true);
+        Require(unorm != nullptr && unorm != srgb, "a UNORM view lookup of an sRGB descriptor returned the sRGB texture");
+        Require(FullSampledLookups() != before, "a UNORM view lookup of an sRGB descriptor was served from the memo of the sRGB lookup");
+        Require(CachedSampledTexture(context, words) == srgb, "the sRGB lookup after a UNORM view lookup returned another texture");
+        Require(CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D, true) == unorm, "the second UNORM view lookup returned another texture");
+    }
     if (mode == "lookup-memo-proofs-import") {
         if (context.hostImportAlignment != 0) {
             remembered(surfaces[4]->Address(), "host import");
@@ -3351,7 +3604,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy" || mode == "budget-storage-sample-copy-host";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -3366,7 +3619,7 @@ int main(int argc, char** argv) {
         const bool resources = mode == "resource-admission" || mode == "resource-oversized" || mode == "resource-clear" || mode == "resource-evicted-epoch";
         const bool disableStorageImageMultisample = mode == "without-storage-image-multisample";
         const bool recover = mode == "recover-sampled" || mode == "recover-storage" || mode == "recover-srgb" || mode == "recover-repack";
-        const bool largeSurfaces = recover || mode == "surface-import";
+        const bool largeSurfaces = recover || mode == "surface-import" || mode == "allocation-limit";
         const char* auditInterval = mode == "collect-refusals" ? "0" : "250";
 #ifdef _WIN32
         if (!dynamicBudget) _putenv_s("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1");
@@ -3421,23 +3674,37 @@ int main(int argc, char** argv) {
         }
         TextureDetiler detiler(context);
         context.detiler = &detiler;
+        if (mode == "allocation-limit") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            RunAllocationLimit(context);
+            Require(!recovery.unmatched && recovery.live.empty(), "sampled texture pressure left unmatched Vulkan allocations or frees");
+            RunPinnedAllocationLimit(context);
+            Require(!recovery.unmatched && recovery.live.empty(), "pinned snapshots left unmatched Vulkan allocations or frees");
+            RunPresentedAllocationLimit(context);
+            Require(!recovery.unmatched && recovery.live.empty(), "the presented working set left unmatched Vulkan allocations or frees");
+            CheckAllocationLimit(context);
+            return 0;
+        }
         if (mode == "budget-heap") {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             TestSampledBudgetHeap(context);
             ClearCachedTextures(context.device);
             return 0;
         }
-        if (mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized") {
+        if (mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy" || mode == "budget-storage-sample-copy-host") {
             bool ran = false;
             try {
                 if (mode == "budget-storage-oversized") {
                     ran = TestStorageBudgetOversized(context);
+                } else if (mode == "budget-storage-sample-copy") {
+                    ran = TestStorageBudgetSampleCopy(context);
                 } else {
                     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
                     if (mode == "budget-storage-heap") ran = TestStorageBudgetHeap(context);
                     if (mode == "budget-storage-cached-host") ran = TestStorageBudgetCachedHost(context);
                     if (mode == "budget-storage-forced-host") ran = TestStorageBudgetForcedHost(context);
                     if (mode == "budget-storage-entries-host") ran = TestStorageEntriesHost(context);
+                    if (mode == "budget-storage-sample-copy-host") ran = TestStorageBudgetSampleCopyHost(context);
                 }
             } catch (const PlacementSkip& skip) {
                 std::puts(skip.message.c_str());

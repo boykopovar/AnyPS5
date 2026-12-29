@@ -582,7 +582,7 @@ void VideoOutDriver::Shutdown() {
 
 int VideoOutDriver::Open(int busType) {
     std::unique_lock lock(mutex);
-    const int handle = busType + 1;
+    const int handle = busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN ? VIDEO_OUT_HMD_HANDLE : busType + 1;
     std::shared_ptr<VideoOutConfig> previous;
     for (std::shared_ptr<VideoOutConfig> settled;; settled = previous) {
         {

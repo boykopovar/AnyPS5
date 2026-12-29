@@ -3,6 +3,7 @@
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include "ExecutionHelpers.hpp"
+#include "ImplicitSampleFixture.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -51,12 +52,18 @@ std::array<std::uint32_t, 5> Expected(std::uint32_t lane, std::uint32_t waveSize
     return {stored ? 1u : 0u, lane, lane == (wide ? 45u : 13u) ? 7u : 0u, dppWritten ? lane ^ 1u : 0u, vcc ? 1u : 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code) {
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code, bool sampled = false) {
+    constexpr std::uint32_t SampleSlot = 5;
     const std::uint32_t threads = waveSize * Waves;
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(output.begin(), output.end(), userData.begin() + 4);
+    if (sampled) {
+        AddImplicitSampleUserData(userData);
+        code = WithImplicitSample(code, SampleSlot * 4u);
+    }
+    const std::string name = "narrow subgroup lanes wave" + std::to_string(waveSize) + (sampled ? " with an implicit sample" : "");
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -76,10 +83,11 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<cons
         const auto expected = Expected(lane, waveSize);
         for (std::size_t slot = 0; slot < expected.size(); ++slot) {
             const auto actual = Output[tid * Slots + slot];
-            Require(actual == expected[slot], "narrow subgroup lanes wave" + std::to_string(waveSize) + " thread " + std::to_string(tid) + " (lane " + std::to_string(lane) + ") " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
+            Require(actual == expected[slot], name + " thread " + std::to_string(tid) + " (lane " + std::to_string(lane) + ") " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
         }
+        if (sampled) Require(Output[tid * Slots + SampleSlot] == ExpectedImplicitSample(device.Target()), name + " thread " + std::to_string(tid) + " image_sample is " + Hex(Output[tid * Slots + SampleSlot]) + ", expected " + Hex(ExpectedImplicitSample(device.Target())));
     }
-    std::printf("narrow subgroup lanes wave%u: %u threads in %u waves%s on %u-lane host subgroups passed\n", waveSize, threads, Waves, oneLane ? " at one lane per invocation" : "", device.Target().subgroupSize);
+    std::printf("%s: %u threads in %u waves%s on %u-lane host subgroups passed\n", name.c_str(), threads, Waves, oneLane ? " at one lane per invocation" : "", device.Target().subgroupSize);
 }
 
 }
@@ -94,6 +102,8 @@ int main() {
         }
         Run(*device, 32u, Wave32Code);
         Run(*device, 64u, Wave64Code);
+        Run(*device, 32u, Wave32Code, true);
+        Run(*device, 64u, Wave64Code, true);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

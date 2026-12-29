@@ -191,6 +191,23 @@ accepts `1.0` versus `1.125` but reports `1.0` versus `1.25`. The limit is absol
 floating-point field, so check that the same tolerance makes sense for all recorded units. Integers still
 compare exactly. A change from `1` to `1.0` changes the parsed type and still counts as a divergence.
 
+### Turning an AudioOut capture into a test
+
+The generator accepts a single signed 16-bit stereo stream (format 1). For a successful
+`sceAudioOutOpen`, the fourth argument (grain) must be between 1 and 8192 inclusive.
+Record Init, Open, Output and Close in
+`audio.jsonl`. Tag the successful Open result with `$handle` and reuse that tag for Output and
+Close. Use a tagged `$pointer` for a sample buffer or `null` for a null argument.
+
+```sh
+python3 tools/behavior_replay.py audio.jsonl --generate audio_case.cpp
+```
+
+Inspect the generated calls and result checks before registering the case in CTest. The scaffold
+uses the handle returned by the local Open call and substitutes silence for captured sample data.
+It cannot check the original audio content. Generation requires a new filename, so use a second path
+to compare a fresh scaffold with a hand-edited test.
+
 ## Citing it
 
 In the pull request and in the library's [debt](debt/) entry, say:
