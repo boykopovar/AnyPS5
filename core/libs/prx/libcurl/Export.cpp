@@ -1507,7 +1507,11 @@ CURLcode CurlFormData_nid_no_patch(CURL* easy, curl_mimepart* form, curl_httppos
 }
 
 CURLcode CurlFormFile_nid_no_patch(curl_mimepart* part, const char* filename) {
-    return SetPartFile(part, filename);
+    try {
+        return SetPartFile(part, filename);
+    } catch (const std::length_error&) {
+        return CURLE_READ_ERROR;
+    }
 }
 
 int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_pushheaders* headers, void* opaque) {

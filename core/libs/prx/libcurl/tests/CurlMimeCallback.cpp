@@ -715,6 +715,45 @@ static void TestMimeHeadersOwned() {
     Require(headerTracker.Snapshot() == baseline);
 }
 
+static size_t APS5_VABI DiscardForm(void*, const char*, size_t length) {
+    return length;
+}
+
+static void TestFormFileWithLongName() {
+    const auto baseline = headerTracker.Snapshot();
+    const std::string longName(1024, 'n');
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    for (const auto option : {CURLFORM_FILE, CURLFORM_FILECONTENT}) {
+        guest_curl_httppost* form = nullptr;
+        guest_curl_httppost* last = nullptr;
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "file", option, longName.c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+        const auto beforeGet = headerTracker.Snapshot();
+        Require(curl_formget_nid_postfix(form, nullptr, DiscardForm) == CURLE_READ_ERROR);
+        Require(headerTracker.Snapshot() == beforeGet);
+        {
+            Server server;
+            ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+            Require(curl_easy_perform_nid_postfix(easy) == CURLE_READ_ERROR);
+            Require(server.Request().empty());
+        }
+        curl_formfree_nid_postfix(form);
+
+        form = nullptr;
+        last = nullptr;
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "field", CURLFORM_COPYCONTENTS, "sent afterwards", CURLFORM_END) == CURL_FORMADD_OK);
+        {
+            Server server;
+            ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+            Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+            Require(server.Request().find("name=\"field\"\r\n\r\nsent afterwards\r\n--") != std::string::npos);
+        }
+        curl_formfree_nid_postfix(form);
+    }
+    curl_easy_cleanup_nid_postfix(easy);
+    Require(headerTracker.Snapshot() == baseline);
+}
+
 int main() {
 #ifdef _WIN32
     WSADATA data;
@@ -736,6 +775,7 @@ int main() {
         CURL_GLOBAL_DEFAULT, TrackMalloc, TrackFree, TrackRealloc, TrackStrdup, TrackCalloc) == CURLE_OK);
     TestMimeHeadersBorrowed();
     TestMimeHeadersOwned();
+    TestFormFileWithLongName();
     curl_global_cleanup_nid_postfix();
     Require(headerTracker.Snapshot().empty());
 #ifdef _WIN32
