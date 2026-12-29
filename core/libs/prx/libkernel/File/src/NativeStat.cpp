@@ -10,6 +10,7 @@
 #include <compare>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -280,7 +281,7 @@ struct LinkMode {
 };
 
 struct LinkModes {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::map<LinkIdentity, LinkMode> modes;
     std::atomic<bool> used{false};
 };
@@ -319,14 +320,13 @@ bool IdentifyLink(const std::filesystem::path& path, const NativeStat& st, LinkI
 }
 
 void ApplyLinkMode(const std::filesystem::path& path, const NativeStat& st, FileStat* sb) {
-    auto& links = ChangedLinks();
-    if ((sb->st_mode & FileTypeMask) != SymbolicLinkType || !links.used.load(std::memory_order_acquire)) return;
+    if ((sb->st_mode & FileTypeMask) != SymbolicLinkType) return;
     const int savedErrno = errno;
     LinkIdentity identity{};
     const bool identified = IdentifyLink(path, st, identity);
     errno = savedErrno;
     if (!identified) return;
-    const std::lock_guard lock(links.mutex);
+    const auto& links = ChangedLinks();
     const auto found = links.modes.find(identity);
     if (found == links.modes.end()) return;
     const auto& changed = found->second.changed;
@@ -377,17 +377,24 @@ bool FillFileStatFromDescriptor(int fd, FileStat* sb) {
 }
 
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
+#ifndef __APPLE__
+    auto& links = ChangedLinks();
+    std::shared_lock lock(links.mutex, std::defer_lock);
+    if (links.used.load(std::memory_order_acquire)) lock.lock();
+#endif
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
     CopyNativeStat(st, sb);
 #ifndef __APPLE__
-    ApplyLinkMode(nativePath, st, sb);
+    if (lock) ApplyLinkMode(nativePath, st, sb);
 #endif
     return true;
 }
 
 #ifndef __APPLE__
 bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode) {
+    auto& links = ChangedLinks();
+    const std::lock_guard lock(links.mutex);
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
     if ((st.st_mode & FileTypeMask) != SymbolicLinkType) {
@@ -403,8 +410,6 @@ bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode) {
     LinkIdentity identity{};
     if (!IdentifyLink(nativePath, st, identity)) return false;
     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    auto& links = ChangedLinks();
-    const std::lock_guard lock(links.mutex);
     links.modes.insert_or_assign(identity, LinkMode{mode, {now / 1000000000, now % 1000000000}});
     links.used.store(true, std::memory_order_release);
     return true;
@@ -413,7 +418,8 @@ bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode) {
 #ifndef _WIN32
 int KeepLinkMode(const std::filesystem::path& nativePath, const std::function<int()>& change) {
     auto& links = ChangedLinks();
-    if (!links.used.load(std::memory_order_acquire)) return change();
+    const std::lock_guard lock(links.mutex);
+    if (links.modes.empty()) return change();
     NativeStat before{};
     LinkIdentity previous{};
     const bool identified = DoLstat(nativePath, &before) == 0 && (before.st_mode & FileTypeMask) == SymbolicLinkType &&
@@ -425,7 +431,6 @@ int KeepLinkMode(const std::filesystem::path& nativePath, const std::function<in
     LinkIdentity current{};
     if (DoLstat(nativePath, &after) == 0 && after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
         IdentifyLink(nativePath, after, current) && current != previous) {
-        const std::lock_guard lock(links.mutex);
         links.modes.erase(current);
         if (auto entry = links.modes.extract(previous)) {
             entry.key() = current;
