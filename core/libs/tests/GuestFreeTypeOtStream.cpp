@@ -662,6 +662,48 @@ void ReadFieldsTests() {
     }
 }
 
+void GuestPointerTests() {
+    const auto throwsNotImplemented = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    auto* unmappedStream = reinterpret_cast<GuestStreamRec*>(std::uintptr_t{0x10});
+    auto* unmappedBytes = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
+    auto* unmappedError = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    std::array<std::uint8_t, 8> data{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<std::uint8_t, 8> out{};
+    int error = 0;
+
+    Require(throwsNotImplemented([&] { FT_Stream_OpenMemory_nid_postfix(unmappedStream, data.data(), data.size()); }), "OpenMemory rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_Seek_nid_postfix(unmappedStream, 0); }), "Seek rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_Skip_nid_postfix(unmappedStream, 1); }), "Skip rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_Pos_nid_postfix(unmappedStream); }), "Pos rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_Read_nid_postfix(unmappedStream, out.data(), 4); }), "Read rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_ReadAt_nid_postfix(unmappedStream, 0, out.data(), 4); }), "ReadAt rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_TryRead_nid_postfix(unmappedStream, out.data(), 4); }), "TryRead rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_EnterFrame_nid_postfix(unmappedStream, 4); }), "EnterFrame rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_ExitFrame_nid_postfix(unmappedStream); }), "ExitFrame rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_GetChar_nid_postfix(unmappedStream); }), "GetChar rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_GetUShort_nid_postfix(unmappedStream); }), "GetUShort rejects unmapped stream");
+    Require(throwsNotImplemented([&] { FT_Stream_ReadUShort_nid_postfix(unmappedStream, &error); }), "ReadUShort rejects unmapped stream");
+
+    MemoryFixture memory({1, 2, 3, 4, 5, 6, 7, 8});
+    Require(throwsNotImplemented([&] { FT_Stream_Read_nid_postfix(&memory.stream, unmappedBytes, 4); }), "Read rejects unmapped destination buffer");
+    Require(throwsNotImplemented([&] { FT_Stream_TryRead_nid_postfix(&memory.stream, unmappedBytes, 4); }), "TryRead rejects unmapped destination buffer");
+    Require(throwsNotImplemented([&] { FT_Stream_ReadUShort_nid_postfix(&memory.stream, unmappedError); }), "ReadUShort rejects unmapped error pointer");
+    Require(throwsNotImplemented([&] { FT_Stream_ReadULong_nid_postfix(&memory.stream, unmappedError); }), "ReadULong rejects unmapped error pointer");
+
+    static const GuestStreamRec readOnlyStream{nullptr, 8, 0, {}, {}, nullptr, nullptr, nullptr, nullptr, nullptr};
+    auto* roStream = const_cast<GuestStreamRec*>(&readOnlyStream);
+    Require(throwsNotImplemented([&] { FT_Stream_OpenMemory_nid_postfix(roStream, data.data(), data.size()); }), "OpenMemory rejects read-only stream");
+    Require(throwsNotImplemented([&] { FT_Stream_Seek_nid_postfix(roStream, 2); }), "Seek rejects read-only stream");
+    Require(throwsNotImplemented([&] { FT_Stream_ExitFrame_nid_postfix(roStream); }), "ExitFrame rejects read-only stream");
+}
+
 }
 
 int main() {
@@ -672,6 +714,7 @@ int main() {
     SkipTests();
     FrameTests();
     ReadFieldsTests();
+    GuestPointerTests();
     std::puts("Guest FreeType Ot stream tests passed");
     return 0;
 }

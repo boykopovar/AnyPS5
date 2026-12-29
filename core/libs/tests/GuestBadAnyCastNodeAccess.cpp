@@ -73,6 +73,17 @@ static void CheckNothrow(bool condition, const char* label) {
     ++failures;
 }
 
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void TestNothrowNewCatchAll() {
     const std::array<void*, 10> none{};
     ApplicationHeapRegister_nid_no_patch(none.data());
@@ -126,6 +137,8 @@ int main() {
     std::strcpy(source, "copied message");
     Run({"bad_any_cast keeps its own copy", badAnyCast, source, &_ZTISt8bad_cast_nid_postfix, &_ZTISt11logic_error_nid_postfix, 2,
         "St12bad_any_cast|St8bad_cast|copied message"});
+    CheckNothrow(Faults([] { _ZSt19_Throw_bad_any_castPKc_nid_postfix(nullptr); }, "_Throw_bad_any_cast"), "bad_any_cast with a null message faults");
+    CheckNothrow(Faults([] { _ZSt22_Throw_bad_node_accessPKc_nid_postfix(nullptr); }, "_Throw_bad_node_access"), "_Bad_node_access with a null message faults");
     TestNothrowNewCatchAll();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -400,6 +400,7 @@ void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
 Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = false) {
     static Pad::InputCommandFile::Input lastInjected;
     auto injected = InjectedCommands().Poll(now);
+    if (!titleRead || slots[0].state.intercepted) InjectedCommands().Capture(now);
     if (auto* script = Script()) {
         if (titleRead) script->Start(now);
         Pad::InputScript::Report report;
