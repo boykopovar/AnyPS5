@@ -18866,6 +18866,16 @@ int main(int argc, char** argv) {
             verifyTableRepeatCounter();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--bindless-table-notices") {
+            verifyBindlessTablePushReuse();
+            verifyBindlessTablePushRace();
+            verifyBindlessTablePushRace(true);
+#ifdef _WIN32
+            verifyBindlessTableHeldArming();
+#endif
+            std::cout << "Bindless image tables that are read are reused through the push channel\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--heap-off-table-notices") {
             verifyHeapOffTableNotices();
             std::cout << "With the heap off, reading an image table subscribes to nothing and arms no page\n";
@@ -19075,13 +19085,7 @@ int main(int argc, char** argv) {
             verifySplitWaterfallImageTable();
             verifyBindlessSharedPageAccess();
             verifyBindlessHeapLowering();
-            verifyBindlessTablePushReuse();
-            verifyBindlessTablePushRace();
-            verifyBindlessTablePushRace(true);
             verifyBindlessGcnHeapLowering();
-#ifdef _WIN32
-            verifyBindlessTableHeldArming();
-#endif
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -19224,13 +19228,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
-        verifyBindlessTablePushReuse();
-        verifyBindlessTablePushRace();
-        verifyBindlessTablePushRace(true);
         verifyBindlessGcnHeapLowering();
-#ifdef _WIN32
-        verifyBindlessTableHeldArming();
-#endif
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();
