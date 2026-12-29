@@ -72,7 +72,9 @@ const std::uint8_t* CmsgData(const GuestCmsghdr* cmsg) {
 
 GuestRthdr ReadRthdr(const GuestCmsghdr* cmsg, const char* name) {
     GuestRthdr header;
-    if (!cmsg || !GuestCopyIn_nid_no_patch(&header, CmsgData(cmsg), sizeof(header))) GuestFault_nid_no_patch(name);
+    const auto address = reinterpret_cast<std::uintptr_t>(cmsg);
+    if (address == 0 || address > UINTPTR_MAX - CmsgHeaderBytes) GuestFault_nid_no_patch(name);
+    if (!GuestCopyIn_nid_no_patch(&header, CmsgData(cmsg), sizeof(header))) GuestFault_nid_no_patch(name);
     return header;
 }
 

@@ -24,7 +24,8 @@ static bool Faults(Action action) {
 
 static void CheckUnreadableHeaders() {
     auto* const unmapped = reinterpret_cast<GuestCmsghdr*>(std::uintptr_t{0x10});
-    for (GuestCmsghdr* const cmsg : {static_cast<GuestCmsghdr*>(nullptr), unmapped}) {
+    auto* const wrapping = reinterpret_cast<GuestCmsghdr*>(UINTPTR_MAX - 7);
+    for (GuestCmsghdr* const cmsg : {static_cast<GuestCmsghdr*>(nullptr), unmapped, wrapping}) {
         Require(Faults([&] { inet6_rthdr_lasthop_nid_postfix(cmsg, 0); }));
         Require(Faults([&] { inet6_rthdr_segments_nid_postfix(cmsg); }));
         Require(Faults([&] { inet6_rthdr_getaddr_nid_postfix(cmsg, 1); }));
