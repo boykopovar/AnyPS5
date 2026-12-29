@@ -142,7 +142,7 @@ public:
         return frame;
     }
 
-    std::uint32_t HeldUntil(std::uint64_t since, std::uint64_t until, std::uint32_t buttons) {
+    std::uint32_t HeldUntil(std::uint64_t since, std::uint64_t until, std::uint32_t buttons, const auto& extend) {
         if (!started || since < origin || until < since) return 0;
         const auto length = scriptEnd + loopUs;
         std::uint32_t held = 0;
@@ -153,7 +153,8 @@ public:
             auto covered = since - origin;
             while (covered < until - origin) {
                 const auto position = loopUs ? covered % length : covered;
-                const auto span = std::max(remaining(fixed, position), remaining(appended, covered));
+                const auto scripted = std::max(remaining(fixed, position), remaining(appended, covered));
+                const auto span = extend(origin + covered, std::min(scripted, until - origin - covered), bit);
                 if (!span) break;
                 covered += std::min(span, until - origin - covered);
             }

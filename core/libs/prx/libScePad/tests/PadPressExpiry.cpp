@@ -163,6 +163,51 @@ void CheckScriptDialog() {
     Expect("new scripted press after an unsampled release", Cross);
 }
 
+void CheckMixedDialog() {
+    constexpr auto path = "pad-mixed.commands";
+    auto* file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fclose(file);
+    const auto origin = nowUs;
+    Expect("mixed start", 0);
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 1 2\n80 51 %u\n131 180 %u\n", Cross, Cross | Circle);
+    std::fclose(file);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    if (dialog.buttons != (Cross | Circle)) {
+        ++failures;
+        std::fprintf(stderr, "mixed dialog expected both buttons, got %x\n", dialog.buttons);
+    }
+    nowUs = origin + 350000;
+    Expect("only Circle had a gap between script and command", Circle);
+    nowUs = origin + 450000;
+    Expect("Cross returned to the script without a gap", 0);
+    nowUs = origin + 550000;
+    PadData samples[8]{};
+    const int count = Pad::Read(samples, 8);
+    bool circle = false;
+    for (int index = 0; index < count; ++index) {
+        circle |= (samples[index].buttons & Circle) != 0;
+        if (samples[index].buttons & Cross) {
+            ++failures;
+            std::fprintf(stderr, "buffered command replayed a captured Cross\n");
+        }
+    }
+    if (!circle) {
+        ++failures;
+        std::fprintf(stderr, "buffered command lost the new Circle press\n");
+    }
+}
+
 void CheckInteractions() {
     Tap(R2, 189);
     nowUs += 100001;
@@ -375,8 +420,9 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 
 int main(int argc, char**) {
     Pad::Initialize();
-    if (argc == 2) {
-        CheckScriptDialog();
+    if (argc == 2 || argc == 3) {
+        if (argc == 3) CheckMixedDialog();
+        else CheckScriptDialog();
         return failures == 0 ? 0 : 1;
     }
     CheckStaleMotionReplay(false);

@@ -400,9 +400,15 @@ void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
 
 Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = false) {
     static Pad::InputCommandFile::Input lastInjected;
+    auto* script = Script();
+    std::uint32_t held = 0;
+    if (script && injectedHeldThroughCapture) {
+        held = script->HeldUntil(scriptSampleAt, now, injectedHeldThroughCapture,
+            [](std::uint64_t at, std::uint64_t span, std::uint32_t button) { return InjectedCommands().ExtendCapture(at, span, button); });
+    }
     auto injected = InjectedCommands().Poll(now);
     if (!titleRead || slots[0].state.intercepted) InjectedCommands().Capture(now);
-    if (auto* script = Script()) {
+    if (script) {
         if (titleRead) script->Start(now);
         Pad::InputScript::Report report;
         const auto frame = script->Sample(now, &report);
@@ -426,20 +432,21 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
         lastInjected = injected;
         slots[0].timestamp = now;
     }
+    if (!titleRead) return injected;
+    if (slots[0].state.intercepted) injectedHeldThroughCapture = injected.buttons;
+    else {
+        injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now) | (held & injected.buttons);
+        if (held & injected.buttons) InjectedCommands().Capture(now, held & injected.buttons);
+    }
+    injectedHeldAt = now;
+    injected.buttons &= ~injectedHeldThroughCapture;
     return injected;
 }
 
 Pad::InputCommandFile::Input InjectedTitleInput(std::uint64_t now) {
     auto* script = Script();
     if (InjectedCommands().Empty() && !script) return {};
-    const auto captured = injectedHeldThroughCapture & scriptFrame.buttons;
-    const auto held = script && captured && !slots[0].state.intercepted ? script->HeldUntil(scriptSampleAt, now, captured) : 0u;
-    auto injected = InjectedInput(now, true);
-    if (slots[0].state.intercepted) injectedHeldThroughCapture |= injected.buttons;
-    else injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now) | (held & scriptFrame.buttons);
-    injectedHeldAt = now;
-    injected.buttons &= ~injectedHeldThroughCapture;
-    return injected;
+    return InjectedInput(now, true);
 }
 
 std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
