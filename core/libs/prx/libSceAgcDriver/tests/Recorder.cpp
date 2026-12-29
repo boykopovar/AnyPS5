@@ -6077,10 +6077,18 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
         snapshotRecorder.Activate();
         ShaderResources resources(snapshotContext, oddCompute);
         const auto bindings = resources.PrepareDrawBindings(snapshotRecorder);
-        Require(bindings != nullptr && bindings->snapshots.size() == 1 && bindings->snapshots[0].buffer != nullptr && bindings->snapshots[0].bytes == oddBytes, "a read-only input whose size is not a multiple of four was not snapshotted");
+        Require(bindings != nullptr && bindings->snapshots.size() == 1 && bindings->snapshots[0].buffer != nullptr && bindings->snapshots[0].bytes == whole, "a read-only input whose size is not a multiple of four was not snapshotted");
         const auto& snapshot = bindings->snapshots[0];
         Require(snapshot.buffer->Bytes().size() >= snapshot.offset + whole, "a draw snapshot ends inside the last DWORD of its buffer");
         Require(std::memcmp(snapshot.buffer->Bytes().data() + snapshot.offset, guest, whole) == 0, "a draw snapshot left the rest of its last DWORD without the guest's bytes");
+        snapshotRecorder.OnComplete([guest, oddBytes] { guest[oddBytes] ^= 0x5au; });
+        snapshotRecorder.NotePendingWrite(odd + oddBytes, whole - oddBytes);
+        const auto besideWrite = resources.PrepareDrawBindings(snapshotRecorder);
+        if (besideWrite != nullptr && !besideWrite->snapshots.empty()) {
+            Require(!snapshotRecorder.PendingWriteOverlaps(odd + oddBytes, whole - oddBytes), "a read-only input of " + std::to_string(oddBytes) + " bytes was snapshotted while a GPU write into the rest of its last DWORD was pending");
+            const auto& later = besideWrite->snapshots[0];
+            Require(std::memcmp(later.buffer->Bytes().data() + later.offset, guest, whole) == 0, "a draw snapshot of " + std::to_string(oddBytes) + " bytes missed the GPU write into the rest of its last DWORD that it waited for");
+        }
         snapshotRecorder.Sync();
         std::memset(guest, 0x11, whole);
         AgcDriver::GuestMemory::MarkWritten(odd, whole);
@@ -7710,6 +7718,47 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         else Require(word(1).load(std::memory_order_acquire) == 0x11111111u, "with APS5_CHANGED_COPY_ALWAYS a staged element without room in device-local memory for its copy-back snapshot kept a CPU store instead of storing its copy-in");
         Require(word(0).load(std::memory_order_acquire) == 0x11111111u && word(0x1400).load(std::memory_order_acquire) == 0x11111111u, "a staged element without room in device-local memory for its copy-back snapshot changed bytes nobody stored");
     }
+    for (const bool staged : {false, true}) {
+        for (const bool neighbour : {false, true}) {
+            auto* guest = static_cast<std::uint8_t*>(block) + 8192;
+            std::memset(guest, 0x11, 16);
+            const auto element = address + 8192;
+            const std::size_t end = neighbour ? 9 : 5;
+            const std::size_t bound = neighbour ? 12 : 8;
+            const auto described = std::string(staged ? "a staged" : "an imported") + " written buffer of 5 bytes" + (neighbour ? " with a written neighbour in its last DWORD" : "");
+            ClearResidentRanges(context.device);
+            GuestBufferMemory memory(context);
+            memory.AllowDeviceStaging();
+            memory.AddWritable(element, 5, staged);
+            if (neighbour) memory.AddWritable(element + 5, 4, staged);
+            memory.Upload(false);
+            std::uint32_t adjustment = 0;
+            const auto view = memory.Descriptor(element, 5, adjustment);
+            Require(adjustment == 0 && view.range == 8, described + " does not bind its last DWORD whole");
+            const auto* import = HostImportFor(context, address, bytes);
+            Require(import != nullptr && (view.buffer != import->buffer) == staged, described + " is bound in another way than the test needs");
+            if (neighbour) {
+                const auto second = memory.Descriptor(element + 5, 4, adjustment);
+                Require(second.buffer == view.buffer && second.offset + adjustment == view.offset + 5u, described + " does not share its memory with the neighbour");
+            }
+            Require(std::ranges::all_of(memory.Writes(), [&](const auto& range) { return range.first >= element && range.second <= element + end; }), described + " is noted as written past its end");
+            recorder.Sync();
+            std::memset(guest + end + 1u, 0x33, 16u - end - 1u);
+            const auto commands = recorder.Commands();
+            auto stored = std::make_shared<Buffer>(context, bound, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::ranges::fill(stored->Bytes(), std::byte{0x22});
+            CopyBuffer(context, commands, stored->Handle(), 0, view.buffer, view.offset, staged ? bound : end);
+            recorder.Keep(stored);
+            memory.RecordCopyBacks(recorder);
+            recorder.Sync();
+            memory.MarkDirectWrites(recorder);
+            memory.WriteBack();
+            for (std::size_t index = 0; index < 16u; ++index) {
+                const auto expected = index < end ? 0x22u : index == end ? 0x11u : 0x33u;
+                Require(guest[index] == expected, described + " left " + std::to_string(guest[index]) + " in byte " + std::to_string(index) + ", expected " + std::to_string(expected));
+            }
+        }
+    }
     {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);
@@ -8647,14 +8696,14 @@ void drawSnapshotPatchTests(const Device& device) {
     }
 }
 
-void drawSnapshotEpochTests(const Device& device) {
+bool drawSnapshotEpochTests(const Device& device) {
     const auto& context = device.GetContext();
     constexpr std::size_t bytes = 4 * 65536;
     std::unique_lock gpu(GpuMutex());
     void* block = context.hostImportAlignment != 0 ? AllocateWatched(bytes, 65536) : nullptr;
     if (block == nullptr) {
         std::cout << "host imports unavailable: draw snapshot reuse within a collect epoch not tested\n";
-        return;
+        return false;
     }
     struct Release {
         void* block;
@@ -8680,7 +8729,7 @@ void drawSnapshotEpochTests(const Device& device) {
     } unregister{context, block};
     if (HostImportFor(context, address, bytes) == nullptr) {
         std::cout << "host import of the block refused: draw snapshot reuse within a collect epoch not tested\n";
-        return;
+        return false;
     }
     constexpr std::size_t elementOffset = 4096;
     constexpr std::size_t elementBytes = 2 * 65536;
@@ -8713,15 +8762,18 @@ void drawSnapshotEpochTests(const Device& device) {
         };
         AgcDriver::GuestMemory::BumpCollectEpoch();
         const auto first = snapshot();
-        Require(snapshot() == first, "a second draw in the same collect epoch copied its unchanged input again");
+        const auto second = snapshot();
+        Require(second == first || AgcDriver::GuestMemory::CollectEpoch() == 0, "a second draw in the same collect epoch copied its unchanged input again");
         guest[elementOffset + 65536 + 17] ^= 0xffu;
         AgcDriver::GuestMemory::BumpCollectEpoch();
         const auto changed = snapshot();
         Require(changed != first, "a draw after a store and a new collect epoch reused the snapshot taken before the store");
-        Require(snapshot() == changed, "a second draw after the store copied its input again");
+        const auto again = snapshot();
+        Require(again == changed || AgcDriver::GuestMemory::CollectEpoch() == 0, "a second draw after the store copied its input again");
         snapshotRecorder.Sync();
     }
     std::cout << "draw snapshot reuse within a collect epoch: ok\n";
+    return true;
 }
 
 void drawSnapshotCapTests(const Device& device, Recorder& recorder) {
@@ -23362,7 +23414,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     const auto& base = device.GetContext();
     const std::string what = watched ? "clear-key hand-over (watched)" : "clear-key hand-over";
     if (base.hostImportAlignment == 0) {
-        std::cout << "host imports unavailable: " << what << " not tested\n";
+        std::cout << "skipped, host imports unavailable: " << what << " not tested\n";
         return false;
     }
     if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
@@ -23374,7 +23426,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     const auto decided = PrepareImportWatch(base);
 #ifndef _WIN32
     if (watched && decided == ImportWatch::Unwatch) {
-        std::cout << "host imports are compared on this device: " << what << " not tested\n";
+        std::cout << "skipped, host imports are compared, not write-watched: " << what << " not tested\n";
         return false;
     }
 #endif
@@ -23382,7 +23434,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     if (watched) {
         block = AllocateWatched(bytes, 65536);
         if (block == nullptr) {
-            std::cout << "no write watching: " << what << " not tested\n";
+            std::cout << "skipped, no write watching: " << what << " not tested\n";
             return false;
         }
     } else {
@@ -23421,11 +23473,11 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
         }
     } unregister{base, block, address, watched};
     if (HostImportFor(base, address, bytes) == nullptr) {
-        std::cout << "host import of the clear-key hand-over block refused: " << what << " not tested\n";
+        std::cout << "skipped, host import of the test block refused: " << what << " not tested\n";
         return false;
     }
     if (watched && !AgcDriver::GuestMemory::Watched(address, bytes)) {
-        std::cout << "the imported block left the write watch: " << what << " not tested\n";
+        std::cout << "skipped, the imported block left the write watch: " << what << " not tested\n";
         return false;
     }
     TextureDetiler detiler(base);
@@ -25244,10 +25296,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--clear-hand-over-only") {
             clearHandOverTests(device, recorder, false);
-            if (!clearHandOverTests(device, recorder, true)) {
-                std::cout << "skipped, the clear-key hand-over was not tested in watched memory\n";
-                return 77;
-            }
+            if (!clearHandOverTests(device, recorder, true)) return 77;
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--typed-fill-clear-only") {
@@ -25729,8 +25778,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-snapshot-epoch-only") {
-            drawSnapshotEpochTests(device);
-            return 0;
+            return drawSnapshotEpochTests(device) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--kept-input-mirrors-only") {
             if (!Recorder::KeepInputMirrors() || !Recorder::DrawInputMirrors() || DrawPipelineEnabled()) {

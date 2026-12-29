@@ -630,7 +630,7 @@ bool IsOid(std::span<const unsigned char> value, std::span<const unsigned char> 
 LibreSsl3Bignum* DecodeBn(std::span<const unsigned char> value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return nullptr;
     return reinterpret_cast<LibreSsl3Bignum*>(
-        BN_bin2bn_nid_postfix(value.data(), static_cast<int>(value.size()), nullptr));
+        LibreSslBinToBignum_nid_no_patch(value.data(), static_cast<int>(value.size()), nullptr));
 }
 
 bool EncodeBn(const LibreSsl3Bignum* value, std::vector<unsigned char>& bytes) {
@@ -1009,7 +1009,7 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
             PutError(ErrLibEc, EcRDecodeError);
             return nullptr;
         }
-        Bignum* privBn = BN_bin2bn_nid_postfix(
+        Bignum* privBn = LibreSslBinToBignum_nid_no_patch(
             privOctet.content.data(), static_cast<int>(privOctet.content.size()), nullptr);
         if (!privBn) {
             EC_KEY_free_nid_postfix(ec);
