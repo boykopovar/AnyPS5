@@ -127,12 +127,15 @@ void PageLoadState::Reset() {
     afterReset.canGoBack = data.canGoBack;
     afterReset.canGoForward = data.canGoForward;
     afterReset.certificateInfo = std::move(data.certificateInfo);
+    afterReset.resourceDirectory = std::move(data.resourceDirectory);
     data = std::move(afterReset);
     lastUnreachableURL.reset();
 }
 
-void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request) {
-    uncommittedChanges().pendingAPIRequest = std::move(request);
+void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request, std::optional<std::string> resourceDirectory) {
+    auto& data = uncommittedChanges();
+    data.pendingAPIRequest = std::move(request);
+    data.resourceDirectory = std::move(resourceDirectory);
 }
 
 void PageLoadState::ClearPendingAPIRequest() {
@@ -148,6 +151,10 @@ void PageLoadState::DidStartProvisionalLoad(const std::string& url, std::optiona
     data.state = State::Provisional;
     data.provisionalURL = url;
     SetUnreachableURL(std::move(unreachableURL));
+}
+
+void PageLoadState::DidReceiveServerRedirectForProvisionalLoad(const std::string& url) {
+    uncommittedChanges().provisionalURL = url;
 }
 
 void PageLoadState::DidFailProvisionalLoad() {
@@ -172,6 +179,10 @@ void PageLoadState::DidFinishLoad() {
 
 void PageLoadState::DidDisplayInsecureContent() {
     uncommittedChanges().hasInsecureContent = true;
+}
+
+void PageLoadState::DidFailLoad() {
+    uncommittedChanges().state = State::Finished;
 }
 
 void PageLoadState::SetTitle(std::optional<std::u16string> title) {

@@ -134,6 +134,16 @@ void LoadAlternateString(const void* pageRef, const void* stringRef, const void*
     loader.LoadAlternateHTML(text.data, text.encoding, AddressOf(baseURLRef, function), unreachableURL, function);
 }
 
+void LoadURL(const void* pageRef, const void* urlRef, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    loader.LoadURL(AddressOf(urlRef, function), function);
+}
+
+void LoadURLRequest(const void* pageRef, const void* urlRequestRef, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    loader.LoadURL(AddressOf(NKWebKit::Cast<NKWebKit::URLRequest>(urlRequestRef, function)->url.Get(), function), function);
+}
+
 void LoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
     const auto resourceDirectory = resourceDirectoryURLRef ? std::optional(AddressOf(resourceDirectoryURLRef, function)) : std::nullopt;
@@ -265,6 +275,26 @@ void APS5_VABI WKPageLoadData(const void* pageRef, const void* dataRef, const vo
 
 void APS5_VABI WKPageLoadDataWithUserData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const void*) {
     LoadData(pageRef, dataRef, mimeTypeRef, encodingRef, baseURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadURL(const void* pageRef, const void* urlRef) {
+    LoadURL(pageRef, urlRef, __func__);
+}
+
+void APS5_VABI WKPageLoadURLWithUserData(const void* pageRef, const void* urlRef, const void*) {
+    LoadURL(pageRef, urlRef, __func__);
+}
+
+void APS5_VABI WKPageLoadURLWithShouldOpenExternalURLsPolicy(const void* pageRef, const void* urlRef, bool) {
+    LoadURL(pageRef, urlRef, __func__);
+}
+
+void APS5_VABI WKPageLoadURLRequest(const void* pageRef, const void* urlRequestRef) {
+    LoadURLRequest(pageRef, urlRequestRef, __func__);
+}
+
+void APS5_VABI WKPageLoadURLRequestWithUserData(const void* pageRef, const void* urlRequestRef, const void*) {
+    LoadURLRequest(pageRef, urlRequestRef, __func__);
 }
 
 void APS5_VABI WKPageLoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef) {

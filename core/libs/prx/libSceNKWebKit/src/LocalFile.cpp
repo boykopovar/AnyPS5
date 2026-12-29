@@ -29,7 +29,7 @@
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
-#include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -46,13 +46,6 @@ constexpr std::size_t kReadSize = std::size_t{1} << 16;
 
 LoadError CurlError(std::int32_t code, const char16_t* description) {
     return {u"CurlErrorDomain", code, description};
-}
-
-std::string Utf8(const WtfAbi::StringView& view) {
-    std::u16string text;
-    text.reserve(view.length);
-    for (unsigned index = 0; index < view.length; ++index) text.push_back(WtfAbi::CodeUnitAt(view, index));
-    return EncodeUtf8(text);
 }
 
 bool HasParentSegment(std::string_view path) {
@@ -99,14 +92,14 @@ bool IsLocalFile(const WtfAbi::URL& url) {
 std::optional<std::string> PathOfLocalFile(const WtfAbi::URL& url) {
     const WtfAbi::String path = _ZNK3WTF3URL14fileSystemPathEv(&url);
     if (!path.impl) return std::nullopt;
-    return Utf8(WtfAbi::ViewOf(path.impl));
+    return Text(WtfAbi::ViewOf(path.impl));
 }
 
 std::string MimeTypeOfLocalFile(const WtfAbi::URL& url) {
-    const auto encodedPath = Utf8(_ZNK3WTF3URL4pathEv(&url));
+    const auto encodedPath = Text(_ZNK3WTF3URL4pathEv(&url));
     const WtfAbi::String path = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>(encodedPath.c_str()));
     const WtfAbi::String mimeType = _ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(path);
-    return Utf8(WtfAbi::ViewOf(mimeType.impl));
+    return Text(WtfAbi::ViewOf(mimeType.impl));
 }
 
 LocalFile ReadLocalFile(const WtfAbi::URL& url, const char* caller) {

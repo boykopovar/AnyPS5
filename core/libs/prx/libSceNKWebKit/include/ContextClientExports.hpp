@@ -63,6 +63,7 @@ struct WKContextClientBase {
 
 using WKContextUnusedCallback = void (APS5_VABI*)();
 using WKContextNavigationDataCallback = void (APS5_VABI*)(const void* context, const void* page, const void* navigationData, const void* frame, const void* clientInfo);
+using WKContextServerRedirectCallback = void (APS5_VABI*)(const void* context, const void* page, const void* sourceURL, const void* destinationURL, const void* sourceFrame, const void* clientInfo);
 using WKContextHistoryTitleCallback = void (APS5_VABI*)(const void* context, const void* page, const void* title, const void* url, const void* frame, const void* clientInfo);
 using WKContextPopulateVisitedLinksCallback = void (APS5_VABI*)(const void* context, const void* clientInfo);
 using WKContextDidCreateConnectionCallback = void (APS5_VABI*)(const void* context, const void* connection, const void* clientInfo);
@@ -73,7 +74,7 @@ struct WKContextHistoryClientV0 {
     WKContextClientBase base;
     WKContextNavigationDataCallback didNavigateWithNavigationData;
     WKContextUnusedCallback didPerformClientRedirect;
-    WKContextUnusedCallback didPerformServerRedirect;
+    WKContextServerRedirectCallback didPerformServerRedirect;
     WKContextHistoryTitleCallback didUpdateHistoryTitle;
     WKContextPopulateVisitedLinksCallback populateVisitedLinks;
 };

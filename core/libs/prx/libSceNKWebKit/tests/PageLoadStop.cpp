@@ -1,0 +1,226 @@
+#include "prx/libSceNKWebKit/tests/PageLoadServer.hpp"
+
+#include <algorithm>
+
+namespace {
+
+using namespace PageLoadServer;
+
+void TestCutOff() {
+    server->Serve("cut", {PartOf("<title>Cut</title>x", false)});
+    NetworkScene scene;
+    RequireText(scene.RunURL("cut"), AskedFor("cut") + "\nresponse shown | cut cut - - 0.10\ncommit | cut - cut - 0.18"
+        "\nbroken CurlErrorDomain 18 'Transferred a partial file' cut | cut - cut - 1.00");
+    Require(TitleOf(scene) == "Cut" && SourceOf(scene) == "<title>Cut</title>x");
+    RequireText(AnswersOf(scene), "source '' data '' ");
+    const auto& document = *NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+    Require(NKWebKit::Dom::FirstElementChild(*NKWebKit::Dom::HeadOf(document)) && NKWebKit::Dom::BodyOf(document)->firstChild);
+    scene.onAction = [](Scene&, const void* listener) { WKFramePolicyListenerIgnore(listener); };
+    scene.LoadURL("b.html");
+    RunUntilIdle();
+    RequireText(scene.Take(), "\naction | b.html - cut b.html 0.10");
+    const auto events = scene.RunURL("a.html");
+    RequirePart(events, "\naction | a.html - cut a.html 0.10\nparsed | a.html - cut a.html 0.10\nstart ");
+    Require(events.ends_with("\nfinish | a.html - a.html - 1.00"));
+    RequireText(AnswersOf(scene), "source '<title>A</title><p>a' data '<title>A</title><p>a' ");
+
+    scene.RunURL("cut");
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    RequireText(scene.Take(), "\nparsed | cut - cut - 1.00");
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    RequireText(scene.Take(), "");
+}
+
+void TestSource() {
+    server->Serve("slow", {PartOf("<title>Slow</title>", true)});
+    server->Serve("silent", {{"", true}});
+    NetworkScene scene;
+    scene.LoadURL("slow");
+    scene.RunUntil({"\ncommit"});
+    RequireText(AnswersOf(scene), "source '<title>Slow</title>' data '<title>Slow</title>' ");
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    RequireText(AnswersOf(scene), "source '' data '' ");
+    scene.Take();
+
+    const std::string shown = "'<title>A</title><p>a' ";
+    scene.RunURL("a.html");
+    scene.onAction = [](Scene&, const void*) {};
+    scene.LoadURL("silent");
+    RunUntilIdle();
+    RequireText(AnswersOf(scene), "source " + shown + "data " + shown);
+    WKFramePolicyListenerUse(scene.listeners.back());
+    scene.RunUntil({"\nstart"});
+    RequireText(AnswersOf(scene), "source '' data " + shown);
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    RequireText(AnswersOf(scene), "source " + shown + "data " + shown);
+
+    scene.onResponse = [](Scene&, const void*) {};
+    scene.Load("file:///page/in/b.html", "file:///page/");
+    RunUntilIdle();
+    RequireText(AnswersOf(scene), "source '' data " + shown);
+}
+
+void TestStop() {
+    server->Serve("slow", {PartOf("<title>Slow</title>", true)});
+    server->Serve("silent", {{"", true}});
+    const std::string stopped = "\nparsed | slow - slow - 0.18\nbroken WebKitErrorDomain 302 'Load request cancelled' slow | slow - slow - 1.00";
+    {
+        NetworkScene scene;
+        scene.LoadURL("slow");
+        scene.RunUntil({"\ncommit"});
+        RequireText(scene.Take(), AskedFor("slow") + "\nresponse shown | slow slow - - 0.10\ncommit | slow - slow - 0.18");
+        Require(TitleOf(scene) == "Slow");
+        WKPageStopLoading(scene.page);
+        RunUntilIdle();
+        RequireText(scene.Take(), stopped);
+        Require(SourceOf(scene) == "<title>Slow</title>");
+    }
+    {
+        NetworkScene scene;
+        scene.LoadURL("slow");
+        scene.RunUntil({"\ncommit"});
+        scene.Take();
+        const auto events = scene.RunURL("a.html");
+        RequirePart(events, stopped.substr(0, stopped.find('|')));
+        RequirePart(events, "\nbroken WebKitErrorDomain 302 'Load request cancelled' slow | ");
+        if (events.find("\nfinish") == std::string::npos) scene.RunUntil({"\nfinish"});
+        Require(TitleOf(scene) == "A");
+    }
+    {
+        NetworkScene scene;
+        scene.LoadURL("silent");
+        scene.RunUntil({"\nstart"});
+        WKPageStopLoading(scene.page);
+        RunUntilIdle();
+        RequireText(scene.Take(), AskedFor("silent") + "\nfail WebKitErrorDomain 302 'Load request cancelled' silent | - - - - 0.10");
+    }
+    {
+        NetworkScene scene;
+        scene.LoadURL("slow");
+        scene.RunUntil({"\ncommit"});
+        scene.Take();
+        WKPageClose(scene.page);
+        RunUntilIdle();
+        RequireText(scene.Take(), "");
+    }
+}
+
+void TestStateChanges() {
+    server->Serve("cut", {PartOf("<title>Cut</title>x", false)});
+    server->Serve("slow", {PartOf("<title>Slow</title>", true)});
+    server->Serve("file", {RedirectTo("file:///page/a.html")});
+    const auto namesOf = [](const std::string& events) {
+        std::string names;
+        for (std::size_t at = 0; at < events.size();) {
+            const auto end = std::min(events.find('\n', at + 1), events.size());
+            names += events.substr(at + 1, std::min(events.find(' ', at), end) - at - 1) + " ";
+            at = end;
+        }
+        return names;
+    };
+    const auto refused = UnusedAddress();
+    for (const auto& [address, expected] : {std::pair{refused, "loading action start network loading fail loading start commit network parsed loading finish "},
+             std::pair{std::string("cut"), "loading action start network response commit loading broken network "},
+             std::pair{std::string("file"), "loading action start network network loading fail "}}) {
+        if (address == "file" && Program() >= ProgramSdk::Sdk900) continue;
+        if (address == refused && Program() != ProgramSdk::Sdk800) continue;
+        NetworkScene scene;
+        scene.ListenToState();
+        const auto events = scene.RunURL(address);
+        RequireText(namesOf(events), expected);
+        if (address != refused) continue;
+        RequirePart(events, FailedWith("CurlErrorDomain 7 'Couldn't connect to server'", refused).substr(0, 60));
+        RequirePart(SourceOf(scene), "ERROR: 0x00000007<BR>");
+    }
+    NetworkScene scene;
+    scene.ListenToState();
+    scene.LoadURL("slow");
+    scene.RunUntil({"\ncommit"});
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    RequireText(namesOf(scene.Take()), "loading action start network response commit parsed network loading broken ");
+}
+
+void TestLateData() {
+    server->Serve("late", {{PartOf("<title>Late</title>", true).text, true, "<p>more"}});
+    server->Serve("later", {{"", true, PageOf("<title>Later</title>", "Content-Type: text/html\r\nSet-Cookie: later=1\r\n").text}});
+    {
+        NetworkScene scene;
+        scene.ListenToHistory();
+        scene.LoadURL("late");
+        scene.RunUntil({"\ncommit"});
+        server->SendRest();
+        WKPageStopLoading(scene.page);
+        RunUntilIdle();
+        const auto events = scene.Take();
+        Require(events.ends_with("\nbroken WebKitErrorDomain 302 'Load request cancelled' late | late - late - 1.00"));
+        Require(events.find("\ntitle Late of late") != std::string::npos && events.find("\ntitle Late of late") == events.rfind("\ntitle "));
+        RequireText(SourceOf(scene), "<title>Late</title>");
+        RequireText(StateOf(scene), "\nstate | late - late - 1.00");
+    }
+    {
+        NetworkScene scene;
+        scene.LoadURL("later");
+        scene.RunUntil({"\nstart"});
+        WKPageStopLoading(scene.page);
+        server->SendRest();
+        RunUntilIdle();
+        Require(scene.Take().ends_with("\nfail WebKitErrorDomain 302 'Load request cancelled' later | - - - - 0.10"));
+        server->TakeRequests();
+        scene.RunURL("a.html");
+        Require(server->TakeRequests().front().find("later=1") == std::string::npos);
+    }
+}
+
+void TestLateTitle() {
+    server->Serve("half", {{PartOf("<title>Ha", false).text, false, "lf</title>x"}});
+    NetworkScene scene;
+    scene.LoadURL("half");
+    scene.RunUntil({"\ncommit"});
+    for (int tries = 0; tries < 100 && scene.events.find("\nbroken") == std::string::npos; ++tries) {
+        server->SendRest();
+        RunUntilIdle();
+    }
+    scene.RunUntil({"\nbroken"});
+    RequireText(TitleOf(scene), "Half");
+}
+
+void TestHeldText() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n", text = "<title>Held</title><p>x";
+    server->Serve("held", {{head + text, true}});
+    server->Serve("heldcut", {{head + text}});
+    const auto requireNoText = [&text](NetworkScene& scene) {
+        RequireText(TitleOf(scene), "");
+        RequireText(SourceOf(scene), text);
+        RequireText(AnswersOf(scene), "source '' data '' ");
+        const auto* shown = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument();
+        Require(shown->content.document && !shown->content.title);
+        Require(!NKWebKit::Dom::FirstElementChild(*NKWebKit::Dom::HeadOf(*shown->content.document)) && !NKWebKit::Dom::BodyOf(*shown->content.document)->firstChild);
+        RequireText(StateOf(scene).substr(0, 8), "\nstate |");
+    };
+    {
+        NetworkScene scene;
+        RequireText(scene.RunURL("heldcut"), AskedFor("heldcut") + "\nresponse shown | heldcut heldcut - - 0.10\ncommit | heldcut - heldcut - 0.19"
+            "\nbroken CurlErrorDomain 18 'Transferred a partial file' heldcut | heldcut - heldcut - 1.00");
+        requireNoText(scene);
+    }
+    NetworkScene scene;
+    scene.ListenToHistory();
+    scene.LoadURL("held");
+    scene.RunUntil({"\ncommit"});
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    const auto events = scene.Take();
+    Require(events.ends_with("\nbroken WebKitErrorDomain 302 'Load request cancelled' held | held - held - 1.00") && events.find("\ntitle") == std::string::npos);
+    requireNoText(scene);
+}
+
+}  // namespace
+
+int main() {
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateTitle, &TestHeldText});
+}

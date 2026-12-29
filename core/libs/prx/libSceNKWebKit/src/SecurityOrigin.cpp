@@ -599,6 +599,10 @@ bool MatchesOriginAccessEntry(const SecurityOriginView& origin, const String& do
 
 namespace NKWebKit::WebCoreAbi {
 
+bool IsPotentiallyTrustworthy(const WtfAbi::URL& url) {
+    return ShouldTreatAsPotentiallyTrustworthy(Concatenate({_ZNK3WTF3URL8protocolEv(&url)}), _ZNK3WTF3URL4hostEv(&url));
+}
+
 void SecurityOrigin::deref() const {
     if (refCount.fetch_sub(1) != 1) return;
     Destroy(const_cast<SecurityOrigin*>(this));

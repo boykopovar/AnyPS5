@@ -68,15 +68,18 @@ public:
     const std::optional<std::string>& CommittedURL() const { return committed.url; }
     const std::optional<std::string>& PendingAPIRequestURL() const { return committed.pendingAPIRequest.url; }
     std::uint64_t PendingAPIRequestID() const { return committed.pendingAPIRequest.navigationID; }
+    const std::optional<std::string>& ResourceDirectory() const { return committed.resourceDirectory; }
 
-    void SetPendingAPIRequest(PendingAPIRequest request);
+    void SetPendingAPIRequest(PendingAPIRequest request, std::optional<std::string> resourceDirectory = std::nullopt);
     void ClearPendingAPIRequest();
     void SetUnreachableURL(std::optional<std::string> unreachableURL);
     void DidStartProvisionalLoad(const std::string& url, std::optional<std::string> unreachableURL);
+    void DidReceiveServerRedirectForProvisionalLoad(const std::string& url);
     void DidFailProvisionalLoad();
     void DidCommitLoad(Retained<CertificateInfo> certificateInfo);
     void DidFinishLoad();
     void DidDisplayInsecureContent();
+    void DidFailLoad();
     void SetTitle(std::optional<std::u16string> title);
     void SetCanGoBack(bool canGoBack);
     void SetCanGoForward(bool canGoForward);
@@ -90,6 +93,7 @@ private:
     struct Data {
         State state = State::Finished;
         PendingAPIRequest pendingAPIRequest;
+        std::optional<std::string> resourceDirectory;
         std::optional<std::string> provisionalURL;
         std::optional<std::string> url;
         bool hasInsecureContent = false;

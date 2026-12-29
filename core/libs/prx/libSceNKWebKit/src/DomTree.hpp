@@ -99,6 +99,8 @@ struct LoadedPage {
     OriginSettings originSettings;
     bool isHttpEquivEnabled{true};
     std::vector<std::string> secureSchemes{};
+    String contentLanguage{};
+    bool hasContentSecurityPolicy{};
 };
 
 struct ParserEnvironment {

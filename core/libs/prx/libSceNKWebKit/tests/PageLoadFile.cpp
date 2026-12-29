@@ -1,281 +1,14 @@
-#include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
-#include "prx/libSceNKWebKit/src/PageLoader.hpp"
-#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
-#include "prx/libc/include/General.hpp"
+#include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
+#include <array>
 #include <functional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
-#include <system_error>
 #include <utility>
-#include <vector>
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace {
 
-void Check(bool value, int line) {
-    if (value) return;
-    std::fprintf(stderr, "libSceNKWebKit file load check failed at line %d for program %08x\n", line, *reinterpret_cast<const std::uint32_t*>(ProgramSdk::processParameters.data() + 0x14));
-    std::abort();
-}
-
-#define Require(value) Check((value), __LINE__)
-
-void ExpectText(const std::string& actual, std::string_view expected, int line) {
-    if (actual == expected) return;
-    std::fprintf(stderr, "libSceNKWebKit file load differs at line %d\n--- expected\n%.*s\n--- actual\n%s\n", line, static_cast<int>(expected.size()), expected.data(), actual.c_str());
-    Check(false, line);
-}
-
-#define RequireText(actual, expected) ExpectText(actual, expected, __LINE__)
-#define RequirePart(text, part) ((text).find(part) == std::string::npos ? ExpectText(text, part, __LINE__) : void())
-
-class Owned {
-public:
-    explicit Owned(const void* object) : object(object) {}
-    Owned(const Owned&) = delete;
-    Owned& operator=(const Owned&) = delete;
-    ~Owned() { if (object) WKRelease(object); }
-    const void* Get() const { return object; }
-
-private:
-    const void* object;
-};
-
-std::string TextOf(const Owned& stringRef) {
-    if (!stringRef.Get()) return "null";
-    std::vector<char> buffer(WKStringGetMaximumUTF8CStringSize(stringRef.Get()));
-    WKStringGetUTF8CString(stringRef.Get(), buffer.data(), buffer.size());
-    return buffer.data();
-}
-
-std::string AddressOf(const Owned& urlRef) {
-    if (!urlRef.Get()) return "-";
-    auto text = TextOf(Owned(WKURLCopyString(urlRef.Get())));
-    constexpr std::string_view folder = "file:///page/";
-    return text.starts_with(folder) ? text.substr(folder.size()) : text;
-}
-
-void RunUntilIdle() {
-    static int turns;
-    static std::uintptr_t lastRun;
-    turns = 100;
-    struct Step {
-        static void APS5_VABI Run(void* context) {
-            if (reinterpret_cast<std::uintptr_t>(context) != lastRun) return;
-            if (--turns) WKRunLoopCallOnMainThread(&Run, context);
-            else WKRunLoopStopMain();
-        }
-    };
-    WKRunLoopCallOnMainThread(&Step::Run, reinterpret_cast<void*>(++lastRun));
-    WKRunLoopRunMain();
-}
-
-template <typename TCall>
-std::string Stopped(TCall&& call) {
-    try {
-        call();
-    } catch (const std::runtime_error& error) {
-        return error.what();
-    }
-    return "no error";
-}
-
-struct Scene {
-    using Answer = std::function<void(Scene& scene, const void* listener)>;
-
-    explicit Scene(const Scene* related = nullptr) : context(related ? WKRetain(related->context.Get()) : WKContextCreate()) {
-        const Owned configuration(WKPageConfigurationCreate());
-        WKPageConfigurationSetContext(configuration.Get(), context.Get());
-        WKPageConfigurationSetRelatedPage(configuration.Get(), related ? related->page : nullptr);
-        view = WKViewCreate(configuration.Get());
-        page = WKViewGetPage(view);
-        Listen();
-    }
-    Scene(const Scene&) = delete;
-    Scene& operator=(const Scene&) = delete;
-
-    ~Scene() {
-        for (const auto* listener : listeners) WKRelease(listener);
-        WKRelease(view);
-        RunUntilIdle();
-    }
-
-    void Listen();
-    void ListenToPolicy(bool hasV0, bool hasV1);
-    void ListenToHistory();
-    void ListenToDiagnostics();
-
-    void Load(const char* address, const char* directory = "file:///page/") {
-        const Owned addressRef(WKURLCreateWithUTF8CString(address)), directoryRef(directory ? WKURLCreateWithUTF8CString(directory) : nullptr);
-        WKPageLoadFile(page, addressRef.Get(), directoryRef.Get());
-    }
-
-    void Add(const std::string& text) {
-        char progress[16];
-        std::snprintf(progress, sizeof(progress), " %.2f", WKPageGetEstimatedProgress(page));
-        events += "\n" + text + " | " + AddressOf(Owned(WKPageCopyActiveURL(page))) + " " + AddressOf(Owned(WKPageCopyProvisionalURL(page))) + " "
-            + AddressOf(Owned(WKPageCopyCommittedURL(page))) + " " + AddressOf(Owned(WKPageCopyPendingAPIRequestURL(page))) + progress;
-    }
-
-    void Ask(const std::string& text, const void* listener, Answer& answer) {
-        listeners.push_back(WKRetain(listener));
-        Add(text);
-        if (const auto chosen = std::exchange(answer, nullptr)) chosen(*this, listener);
-        else WKFramePolicyListenerUse(listener);
-    }
-
-    std::string Take() { return std::exchange(events, {}); }
-
-    std::string Run(const char* address, const char* directory = "file:///page/") {
-        Load(address, directory);
-        RunUntilIdle();
-        return Take();
-    }
-
-    Owned context;
-    const void* view = nullptr;
-    const void* page = nullptr;
-    std::vector<const void*> listeners;
-    Answer onAction;
-    Answer onResponse;
-    std::function<void(Scene& scene)> onStart;
-    std::string events;
-};
-
-Scene& SceneOf(const void* clientInfo) { return *const_cast<Scene*>(static_cast<const Scene*>(clientInfo)); }
-
-void APS5_VABI DecideAction(const void*, const void*, const void* listener, const void* userData, const void* clientInfo) {
-    Require(!userData);
-    auto& scene = SceneOf(clientInfo);
-    scene.Ask("action", listener, scene.onAction);
-}
-
-void APS5_VABI DecideResponse(const void* page, const void* response, const void* listener, const void* userData, const void* clientInfo) {
-    auto& scene = SceneOf(clientInfo);
-    Require(page == scene.page && !userData && WKGetTypeID(response) == WKNavigationResponseGetTypeID());
-    scene.Ask(WKNavigationResponseCanShowMIMEType(response) ? "response shown" : "response not shown", listener, scene.onResponse);
-}
-
-void APS5_VABI Started(const void*, const void*, const void*, const void* clientInfo) {
-    auto& scene = SceneOf(clientInfo);
-    scene.Add("start");
-    if (const auto hook = std::exchange(scene.onStart, nullptr)) hook(scene);
-}
-
-void APS5_VABI Committed(const void*, const void*, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("commit"); }
-void APS5_VABI Parsed(const void*, const void*, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("parsed"); }
-void APS5_VABI Finished(const void*, const void*, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("finish"); }
-
-void APS5_VABI Failed(const void*, const void*, const void* error, const void*, const void* clientInfo) {
-    SceneOf(clientInfo).Add("fail " + TextOf(Owned(WKErrorCopyDomain(error))) + " " + std::to_string(WKErrorGetErrorCode(error)) + " '"
-        + TextOf(Owned(WKErrorCopyLocalizedDescription(error))) + "' " + AddressOf(Owned(WKErrorCopyFailingURL(error))));
-}
-
-void Scene::Listen() {
-    WKPageNavigationClientV3 client{};
-    client.base = {3, this};
-    client.decidePolicyForNavigationAction = &DecideAction;
-    client.decidePolicyForNavigationResponse = &DecideResponse;
-    client.didStartProvisionalNavigation = &Started;
-    client.didCommitNavigation = &Committed;
-    client.didFinishDocumentLoad = &Parsed;
-    client.didFinishNavigation = &Finished;
-    client.didFailProvisionalNavigation = &Failed;
-    WKPageSetPageNavigationClient(page, &client.base);
-}
-
-std::string ResponseText(const Scene& scene, const void* frame, const void* response, const void* request) {
-    Require(frame == WKPageGetMainFrame(scene.page));
-    Require(WKGetTypeID(response) == WKURLResponseGetTypeID() && WKGetTypeID(request) == WKURLRequestGetTypeID());
-    Require(WKURLResponseHTTPStatusCode(response) == 200 && WKURLResponseGetExpectedContentLength(response) == 0 && !WKURLResponseIsAttachment(response));
-    Require(TextOf(Owned(WKURLResponseCopySuggestedFilename(response))).empty());
-    return AddressOf(Owned(WKURLResponseCopyURL(response))) + " " + TextOf(Owned(WKURLResponseCopyMIMEType(response))) + " for " + AddressOf(Owned(WKURLRequestCopyURL(request)))
-        + " of " + AddressOf(Owned(WKURLRequestCopyFirstPartyForCookies(request)));
-}
-
-void APS5_VABI DecideResponseV0(const void*, const void* frame, const void* response, const void* request, const void* listener, const void* userData, const void* clientInfo) {
-    Require(!userData);
-    auto& scene = SceneOf(clientInfo);
-    scene.Ask("v0 " + ResponseText(scene, frame, response, request), listener, scene.onResponse);
-}
-
-void APS5_VABI DecideResponseV1(const void*, const void* frame, const void* response, const void* request, bool canShow, const void* listener, const void* userData, const void* clientInfo) {
-    Require(!userData);
-    auto& scene = SceneOf(clientInfo);
-    scene.Ask("v1 " + ResponseText(scene, frame, response, request) + (canShow ? " shown" : " not shown"), listener, scene.onResponse);
-}
-
-void Scene::ListenToPolicy(bool hasV0, bool hasV1) {
-    WKPagePolicyClientV2 client{};
-    client.base = {2, this};
-    if (hasV0) client.decidePolicyForResponse_deprecatedForUseWithV0 = &DecideResponseV0;
-    if (hasV1) client.decidePolicyForResponse = &DecideResponseV1;
-    WKPageSetPagePolicyClient(page, &client.base);
-}
-
-void APS5_VABI Navigated(const void*, const void* page, const void* data, const void* frame, const void* clientInfo) {
-    auto& scene = SceneOf(clientInfo);
-    Require(page == scene.page && frame == WKPageGetMainFrame(page));
-    const Owned request(WKNavigationDataCopyOriginalRequest(data));
-    scene.Add("navigated " + AddressOf(Owned(WKNavigationDataCopyNavigationDestinationURL(data))) + " from " + AddressOf(Owned(WKURLRequestCopyURL(request.Get()))));
-}
-
-void APS5_VABI HistoryTitled(const void*, const void*, const void* title, const void* url, const void*, const void* clientInfo) {
-    SceneOf(clientInfo).Add("title " + TextOf(Owned(WKRetain(title))) + " of " + AddressOf(Owned(url ? WKRetain(url) : nullptr)));
-}
-
-void Scene::ListenToHistory() {
-    WKContextHistoryClientV0 client{};
-    client.base = {0, this};
-    client.didNavigateWithNavigationData = &Navigated;
-    client.didUpdateHistoryTitle = &HistoryTitled;
-    WKContextSetHistoryClient(context.Get(), &client.base);
-}
-
-void APS5_VABI Logged(const void*, const void* message, const void* description, const void* clientInfo) {
-    Require(TextOf(Owned(WKRetain(message))) == "telemetryPageLoad");
-    SceneOf(clientInfo).events += "\nlog " + TextOf(Owned(WKRetain(description)));
-}
-
-void Scene::ListenToDiagnostics() {
-    const WKPageDiagnosticLoggingClientV0 client{{0, this}, &Logged};
-    WKPageSetPageDiagnosticLoggingClient(page, &client.base);
-}
-
-std::string ItemsOf(const Scene& scene) {
-    const auto* list = WKPageGetBackForwardList(scene.page);
-    const auto* item = WKBackForwardListGetCurrentItem(list);
-    if (!item) return "none";
-    return std::to_string(WKBackForwardListGetBackListCount(list)) + " " + AddressOf(Owned(WKBackForwardListItemCopyURL(item))) + " from " + AddressOf(Owned(WKBackForwardListItemCopyOriginalURL(item)));
-}
-
-std::string TitleOf(const Scene& scene) { return TextOf(Owned(WKPageCopyTitle(scene.page))); }
-
-std::string SourceOf(const Scene& scene) {
-    const auto* shown = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument();
-    return shown ? std::string(shown->source.bytes.begin(), shown->source.bytes.end()) : "none";
-}
-
-std::string StateOf(Scene& scene) {
-    scene.Add("state");
-    return scene.Take();
-}
+using namespace PageLoadScene;
 
 void Ignore(Scene&, const void* listener) { WKFramePolicyListenerIgnore(listener); }
 void Wait(Scene&, const void*) {}
@@ -359,6 +92,7 @@ void TestTypes() {
              std::pair{"file:///page/a.unknown", "\nv1 a.unknown application/octet-stream for a.unknown of a.unknown not shown"}}) {
         scene.onResponse = &Ignore;
         const auto events = scene.Run(address);
+        Require(scene.response == "200 0 ''");
         Require(events.find(question) != std::string::npos && events.find("\nfail WebKitErrorDomain 102 'Frame load interrupted' a.") != std::string::npos);
     }
     scene.Load("file:///page/a.png");
@@ -440,6 +174,37 @@ void TestLateAnswers() {
         Scene scene;
         scene.onResponse = [](Scene& at, const void*) { WKPageStopLoading(at.page); };
         RequireText(scene.Run("file:///page/a.html"), kAsked + interrupted);
+    }
+    {
+        Scene scene;
+        scene.Run("file:///page/in/b.html");
+        const auto shown = SourceOf(scene);
+        scene.onResponse = &Wait;
+        scene.Run("file:///page/a.html");
+        RequireText(AnswersOf(scene), "source '' data '" + shown + "' ");
+        WKFramePolicyListenerUse(scene.listeners.back());
+        RunUntilIdle();
+        RequireText(AnswersOf(scene), "source '" + SourceOf(scene) + "' data '" + SourceOf(scene) + "' ");
+        Require(TitleOf(scene) == "A");
+    }
+    {
+        Scene scene;
+        scene.Run("file:///page/in/b.html");
+        const auto before = SourceOf(scene);
+        scene.onResponse = &Wait;
+        scene.Run("file:///page/a.html");
+        WKFramePolicyListenerUse(scene.listeners.back());
+        std::array<std::string, 10> answers;
+        for (auto& answer : answers) {
+            AskForContent(scene, answer);
+            WKRunLoopCallOnMainThread([](void*) APS5_VABI { WKRunLoopStopMain(); }, nullptr);
+            WKRunLoopRunMain();
+        }
+        RunUntilIdle();
+        const auto after = SourceOf(scene);
+        RequireText(answers.front(), "source '' data '" + before + "' ");
+        RequireText(answers.back(), "source '" + after + "' data '" + after + "' ");
+        for (const auto& answer : answers) Require(answer != "source '" + after + "' data '" + before + "' ");
     }
     for (const Scene::Answer& answer : {Scene::Answer(&Wait), Scene::Answer([](Scene& at, const void*) { at.Load("file:///page/in/b.html"); })}) {
         Scene scene;
@@ -550,6 +315,26 @@ void TestAccessThatIsKept() {
     }
     {
         Scene scene;
+        Require(scene.Run("file:///page/a.html").ends_with(kShown));
+        WKPageTerminate(scene.page);
+        RunUntilIdle();
+        scene.Take();
+        Require(scene.Run("file:///page/a%20b.html", inner).ends_with(" 1.00"));
+    }
+    {
+        Scene scene;
+        Require(scene.Run("file:///page/in/b.html", inner).ends_with(" 1.00"));
+        WKPageTerminate(scene.page);
+        RunUntilIdle();
+        scene.Take();
+        const Owned outside(WKURLCreateWithUTF8CString("file:///page/a.html"));
+        WKPageLoadURL(scene.page, outside.Get());
+        RunUntilIdle();
+        RequireText(StateOf(scene), "\nstate | a.html - - a.html 0.10");
+        RequireText(scene.Run("file:///page/a.html", inner), "");
+    }
+    {
+        Scene scene;
         scene.Run("file:///page/none.html");
         Scene related(&scene);
         Require(related.Run("file:///page/a.html", inner).ends_with(kShown));
@@ -584,11 +369,15 @@ void TestHost() {
     Scene scene;
     scene.ListenToHistory();
     scene.ListenToPolicy(false, true);
+    if (ProgramSdk::Sdk900 <= Program()) {
+        scene.Load("file://server/page/a.html", nullptr);
+        return Require(Stopped(&RunUntilIdle) == "NKWebKit page load: a file address with a host not implemented");
+    }
     const auto events = scene.Run("file://server/page/a.html", nullptr);
-    RequirePart(events, "\nstart | file://server/page/a.html file://server/page/a.html - - 0.10\nv1 a.html text/html for a.html of file://server/page/a.html shown | ");
+    RequirePart(events, "\nstart | file://server/page/a.html file://server/page/a.html - - 0.10\nv1 a.html text/html for a.html of a.html shown | a.html a.html - - 0.10");
     RequirePart(events, "\nnavigated a.html from file://server/page/a.html | ");
     RequirePart(events, "\ntitle A of file://server/page/a.html | ");
-    RequirePart(events, "\nfinish | file://server/page/a.html - file://server/page/a.html - 1.00");
+    RequirePart(events, "\nfinish | a.html - a.html - 1.00");
     Require(ItemsOf(scene) == "0 a.html from file://server/page/a.html");
 }
 
@@ -625,46 +414,6 @@ void TestCustomEncoding() {
     WKPageSetCustomTextEncodingName(scene.page, name.Get());
     Require(Stopped([&] { scene.Load("file:///page/a.html"); }) == "WKPageLoadFile: a custom text encoding not implemented");
 }
-
-class Folder {
-public:
-    Folder() {
-#ifdef _WIN32
-        const auto process = GetCurrentProcessId();
-#else
-        const auto process = getpid();
-#endif
-        root = std::filesystem::temp_directory_path() / ("nkwebkit-page-load-file-" + std::to_string(process));
-        std::filesystem::create_directories(root / "in");
-        const auto text = root.u8string();
-        AddPathAlias_nid_no_patch("/page", reinterpret_cast<const char*>(text.c_str()));
-        Write("a.html", "<title>A</title><p>a");
-        Write("in/b.html", "<title>B</title><p>b");
-        Write("a b.html", "<title>Space</title>");
-        Write(u8"\u00e4.html", "<title>Umlaut</title>");
-        Write("empty.html", "");
-        Write("long.html", "<p>" + std::string(200'000, 'x') + "<title>End</title>");
-        Write("a.txt", "<title>text</title>");
-        Write("a.png", "x");
-        Write("a.unknown", "x");
-    }
-    Folder(const Folder&) = delete;
-    Folder& operator=(const Folder&) = delete;
-    ~Folder() {
-        std::error_code error;
-        std::filesystem::remove_all(root, error);
-    }
-
-private:
-    void Write(const std::filesystem::path& name, const std::string& text) const {
-        std::ofstream output(root / name, std::ios::binary);
-        output << text;
-        output.close();
-        Require(output.good());
-    }
-
-    std::filesystem::path root;
-};
 
 }  // namespace
 

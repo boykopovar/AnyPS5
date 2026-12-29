@@ -106,6 +106,8 @@ Context& ContextOf(const void* clientInfo) { return *const_cast<Context*>(static
 
 void APS5_VABI Unused() { std::abort(); }
 
+void APS5_VABI RedirectedByServer(const void*, const void*, const void*, const void*, const void*, const void*) { std::abort(); }
+
 void APS5_VABI ConnectionClosed(const void* connection, const void* clientInfo) {
     auto& target = ContextOf(clientInfo);
     Require(WKGetTypeID(connection) == WKConnectionGetTypeID());
@@ -172,7 +174,7 @@ void Context::ListenToConnections(int version) {
 }
 
 void Context::ListenToHistory(bool populates, int version) {
-    const WKContextHistoryClientV0 client{{version, this}, &NavigatedWithData, &Unused, &Unused, &HistoryTitleChanged, populates ? &VisitedLinksWanted : nullptr};
+    const WKContextHistoryClientV0 client{{version, this}, &NavigatedWithData, &Unused, &RedirectedByServer, &HistoryTitleChanged, populates ? &VisitedLinksWanted : nullptr};
     WKContextSetHistoryClient(context.Get(), &client.base);
 }
 

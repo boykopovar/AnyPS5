@@ -49,7 +49,7 @@ void AskForData(const void* frameRef, void* context, WKResultErrorFunction callb
     if (!callback) return;
     if (!loader) return callback(nullptr, ErrorWithoutAnswer().Get(), context);
     loader->AskForDocument(loader, [context, callback, choose](bool isFromWebPage, const NKWebKit::PageLoader::AskedDocument& document) {
-        const auto data = isFromWebPage ? NKWebKit::Make<NKWebKit::Data>(document.load ? choose(*document.load) : std::vector<std::uint8_t>()) : nullptr;
+        const auto data = isFromWebPage ? NKWebKit::Make<NKWebKit::Data>(document.load && !document.hasLostData ? choose(*document.load) : std::vector<std::uint8_t>()) : nullptr;
         const auto error = isFromWebPage ? nullptr : ErrorWithoutAnswer();
         callback(data.Get(), error.Get(), context);
     }, false);
@@ -62,8 +62,9 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
 }
 
 std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, const char* function) {
-    const auto& [load, provisionalLoad, emptyDocument, hasUserStyle] = document;
+    const auto& [load, provisionalLoad, emptyDocument, hasUserStyle, hasLostData] = document;
     if (!load && !provisionalLoad) return {};
+    if (provisionalLoad ? provisionalLoad->readsAddress : hasLostData) return {};
     const auto& decoded = load ? load->content.decoded : emptyDocument;
     NKWebKit::RequireEncoding(decoded, load ? load->settings : NKWebKit::DocumentSettings(), function);
     if (provisionalLoad) return *NKWebKit::Decode(provisionalLoad->source.bytes, decoded.decodedAs);

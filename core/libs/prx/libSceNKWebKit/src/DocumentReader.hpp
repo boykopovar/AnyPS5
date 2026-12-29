@@ -18,6 +18,8 @@ struct DocumentSource {
     WebCoreAbi::OwnedUrl url;
     bool isMarkup = false;
     std::u16string mimeType;
+    std::u16string contentLanguage{};
+    bool hasContentSecurityPolicy = false;
 };
 
 struct LoadedDocument {
