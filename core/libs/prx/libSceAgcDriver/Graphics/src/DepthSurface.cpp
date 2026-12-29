@@ -4856,6 +4856,7 @@ std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, st
     auto writes = recorder.PendingWritesOver(address, bytes);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwritten{{address, address + bytes}};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
     std::optional<std::uint32_t> landed;
     for (const auto& write : writes) {
         if (unwritten.empty()) break;
@@ -4867,6 +4868,7 @@ std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, st
                 continue;
             }
             covered = true;
+            if (write.finished) stored.emplace_back(std::max(from, write.begin), std::min(to, write.end));
             if (from < write.begin) rest.emplace_back(from, write.begin);
             if (write.end < to) rest.emplace_back(write.end, to);
         }
@@ -4876,7 +4878,8 @@ std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, st
         landed = static_cast<std::uint32_t>(write.word);
     }
     if (!landed.has_value()) return std::nullopt;
-    for (const auto& [from, to] : unwritten) {
+    stored.insert(stored.end(), unwritten.begin(), unwritten.end());
+    for (const auto& [from, to] : stored) {
         if (from % 4u != 0 || to % 4u != 0) return std::nullopt;
         const auto* words = reinterpret_cast<const volatile std::uint32_t*>(from);
         for (std::uint64_t index = 0; index < (to - from) / 4u; ++index) {
@@ -5045,6 +5048,11 @@ void noteHiZNativeBind(const Context& context, const DepthTarget& target) {
     reportHiZPatches();
 }
 
+bool memoryShows(const HtileMaskClear& clear, std::uint64_t address, std::size_t bytes) {
+    const std::span words(reinterpret_cast<const volatile std::uint32_t*>(address), bytes / 4u);
+    return std::ranges::all_of(words, [&](std::uint32_t word) { return ((word ^ clear.value) & ~clear.mask) == 0u; });
+}
+
 std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
     const auto newest = recorder.NewestWriteNote(address, bytes);
     if (newest == 0) return std::nullopt;
@@ -5054,6 +5062,7 @@ std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std:
         if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= address && write.clear.address + write.clear.bytes >= address + bytes) clear = write.clear;
     }
     if (clear.has_value() && clear->fromHiZPatch && (RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState) || recorder.PendingWriteSettled(address, bytes))) return std::nullopt;
+    if (clear.has_value() && recorder.PendingWriteSettled(address, bytes) && !memoryShows(*clear, address, bytes)) return std::nullopt;
     return clear;
 }
 

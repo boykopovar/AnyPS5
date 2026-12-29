@@ -625,24 +625,24 @@ std::optional<std::vector<std::byte>> cmaskAfterPendingFills(const Recorder& rec
     auto writes = recorder.PendingWritesOver(address, bytes);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::uint32_t> words(bytes / 4u);
-    std::vector<bool> landed(words.size(), false);
+    std::vector<const Recorder::PendingWrite*> landed(words.size(), nullptr);
     for (const auto& write : writes) {
         const auto from = std::max(write.begin, address) & ~std::uint64_t{3};
         const auto to = std::min(write.end, address + bytes);
         for (auto at = from; at < to; at += 4u) {
             const auto index = static_cast<std::size_t>((at - address) / 4u);
-            if (landed[index]) continue;
+            if (landed[index] != nullptr) continue;
             if (write.word < 0 || at < write.begin || at + 4u > write.end) return std::nullopt;
             words[index] = static_cast<std::uint32_t>(write.word);
-            landed[index] = true;
+            landed[index] = &write;
         }
     }
-    if (std::find(landed.begin(), landed.end(), false) != landed.end()) {
+    if (std::ranges::any_of(landed, [](const auto* write) { return write == nullptr || write->finished; })) {
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return std::nullopt;
         GuestMemory::GuardRead(address, bytes);
         const auto* guest = reinterpret_cast<const volatile std::uint32_t*>(address);
         for (std::size_t index = 0; index < words.size(); ++index) {
-            if (!landed[index]) words[index] = guest[index];
+            if (landed[index] == nullptr || landed[index]->finished) words[index] = guest[index];
         }
     }
     std::vector<std::byte> mask(bytes);
