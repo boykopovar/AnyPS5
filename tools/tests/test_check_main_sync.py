@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,15 +23,18 @@ IDENTITY = {
 
 
 class Repo:
-    def __init__(self, path):
+    def __init__(self, path, template=None):
         self.path = path
+        if template is not None:
+            shutil.copytree(template, path, symlinks=True, dirs_exist_ok=True)
+            return
         self.git("init", "-q", "-b", "main")
         self.write("shared.txt", "one\ntwo\nthree\n")
         self.write("other.txt", "x\n")
         self.commit("initial")
 
     def git(self, *args):
-        subprocess.run(["git", "-c", "tag.gpgsign=false", "-C", str(self.path), *args], check=True, capture_output=True, env={**os.environ, **IDENTITY})
+        subprocess.run(["git", "-c", "tag.gpgsign=false", "-c", "maintenance.auto=false", "-C", str(self.path), *args], check=True, capture_output=True, env={**os.environ, **IDENTITY})
 
     def write(self, name, text):
         (self.path / name).write_text(text, encoding="utf-8")
@@ -53,9 +57,15 @@ def run_tool(path, *args):
 
 
 class CheckMainSyncFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Repo(Path(directory.name)).path
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.repo = Repo(Path(self.directory.name))
+        self.repo = Repo(Path(self.directory.name), self.template)
 
 
     def tearDown(self):

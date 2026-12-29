@@ -1,5 +1,5 @@
 #include "prx/libharfbuzz/libharfbuzz.hpp"
-#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <hb.h>
 #include <hb-icu.h>
@@ -80,14 +80,20 @@ void APS5_VABI hb_buffer_guess_segment_properties_nid_postfix(hb_buffer_t* buffe
 
 hb_glyph_info_t* APS5_VABI hb_buffer_get_glyph_infos_nid_postfix(hb_buffer_t* buffer, unsigned* length) {
     if (!buffer) throw std::runtime_error(__func__);
-    GuestArena::HostWrite write(length, length ? sizeof(*length) : 0);
-    return hb_buffer_get_glyph_infos(buffer, length);
+    if (length != nullptr && !GuestWritable_nid_no_patch(length, sizeof(*length))) GuestFault_nid_no_patch(__func__);
+    unsigned localLength = 0;
+    hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buffer, &localLength);
+    if (length != nullptr && !GuestCopyOut_nid_no_patch(length, &localLength, sizeof(localLength))) GuestFault_nid_no_patch(__func__);
+    return infos;
 }
 
 hb_glyph_position_t* APS5_VABI hb_buffer_get_glyph_positions_nid_postfix(hb_buffer_t* buffer, unsigned* length) {
     if (!buffer) throw std::runtime_error(__func__);
-    GuestArena::HostWrite write(length, length ? sizeof(*length) : 0);
-    return hb_buffer_get_glyph_positions(buffer, length);
+    if (length != nullptr && !GuestWritable_nid_no_patch(length, sizeof(*length))) GuestFault_nid_no_patch(__func__);
+    unsigned localLength = 0;
+    hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer, &localLength);
+    if (length != nullptr && !GuestCopyOut_nid_no_patch(length, &localLength, sizeof(localLength))) GuestFault_nid_no_patch(__func__);
+    return positions;
 }
 
 void APS5_VABI hb_buffer_reset_nid_postfix(hb_buffer_t* buffer) {

@@ -1,11 +1,11 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -25,7 +25,7 @@ template <typename Call>
 bool Faults(Call call) {
     try {
         call();
-    } catch (const std::runtime_error& error) {
+    } catch (const GuestFaultError& error) {
         return std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
@@ -39,10 +39,17 @@ void TestTimedwaitPrecedence() {
     Require(pthread_cond_init_nid_postfix(&cond, nullptr) == 0);
 
     const KernelTimespec validPast{0, 0};
-    Require(pthread_cond_timedwait_nid_postfix(nullptr, &mutex, &validPast) == PosixEinval);
-    Require(pthread_cond_timedwait_nid_postfix(&cond, nullptr, &validPast) == PosixEinval);
+    const auto* unreadable = reinterpret_cast<const KernelTimespec*>(std::uintptr_t{0x10});
+    Require(Faults([&] { pthread_cond_timedwait_nid_postfix(nullptr, &mutex, &validPast); }));
+    Require(Faults([&] { pthread_cond_timedwait_nid_postfix(&cond, nullptr, &validPast); }));
+    Require(Faults([&] { pthread_cond_timedwait_nid_postfix(nullptr, nullptr, &validPast); }));
+    Require(pthread_cond_timedwait_nid_postfix(nullptr, &mutex, nullptr) == PosixEinval);
+    Require(pthread_cond_timedwait_nid_postfix(&cond, nullptr, nullptr) == PosixEinval);
     Require(pthread_cond_timedwait_nid_postfix(&cond, &mutex, nullptr) == PosixEinval);
     Require(pthread_cond_timedwait_nid_postfix(nullptr, nullptr, nullptr) == PosixEinval);
+    Require(pthread_cond_timedwait_nid_postfix(nullptr, &mutex, unreadable) == PosixEinval);
+    Require(pthread_cond_timedwait_nid_postfix(&cond, nullptr, unreadable) == PosixEinval);
+    Require(pthread_cond_timedwait_nid_postfix(&cond, &mutex, unreadable) == PosixEinval);
 
     const KernelTimespec invalidTimespecs[] = {
         {-1, 0},
@@ -57,6 +64,8 @@ void TestTimedwaitPrecedence() {
     };
 
     for (const auto& ts : invalidTimespecs) {
+        Require(pthread_cond_timedwait_nid_postfix(nullptr, &mutex, &ts) == PosixEinval);
+        Require(pthread_cond_timedwait_nid_postfix(&cond, nullptr, &ts) == PosixEinval);
         Require(pthread_cond_timedwait_nid_postfix(&cond, &mutex, &ts) == PosixEinval);
     }
 
@@ -67,6 +76,13 @@ void TestTimedwaitPrecedence() {
     for (const auto& ts : invalidTimespecs) {
         Require(pthread_cond_timedwait_nid_postfix(&cond, &mutex, &ts) == PosixEinval);
     }
+
+    Require(Faults([&] { pthread_cond_timedwait_nid_postfix(nullptr, &mutex, &validPast); }));
+    Require(Faults([&] { pthread_cond_timedwait_nid_postfix(&cond, nullptr, &validPast); }));
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(nullptr, &mutex, 1000); }));
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(&cond, nullptr, 1000); }));
+    Require(Faults([&] { pthread_cond_wait_nid_postfix(nullptr, &mutex); }));
+    Require(Faults([&] { pthread_cond_wait_nid_postfix(&cond, nullptr); }));
 
     Require(pthread_cond_timedwait_nid_postfix(&cond, &mutex, &validPast) == PosixEtimedout);
     Require(pthread_cond_timedwait_nid_postfix(&cond, &mutex, &validPast) == PosixEtimedout);
