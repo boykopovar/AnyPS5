@@ -315,7 +315,7 @@ void Sha512Update(Sha512Context& c, const void* input, std::size_t length) {
     }
 }
 
-int Sha512Final(unsigned char* digest, Sha512Context& c, const char* function) {
+int Sha512Final(unsigned char* digest, Sha512Context& c, Sha512Context* guestContext, const char* function) {
     constexpr std::size_t blockSize = 128;
     auto* buffer = reinterpret_cast<unsigned char*>(c.data);
     std::size_t n = c.num;
@@ -329,6 +329,7 @@ int Sha512Final(unsigned char* digest, Sha512Context& c, const char* function) {
     StoreBig64(buffer + 112, c.Nh);
     StoreBig64(buffer + 120, c.Nl);
     Sha512Block(c, buffer);
+    if (guestContext) WriteContext(guestContext, c, function);
     if (!digest) return 0;
     if (c.mdLength != Sha384Length && c.mdLength != Sha512Length) return 0;
     unsigned char output[Sha512Length]{};
@@ -337,10 +338,11 @@ int Sha512Final(unsigned char* digest, Sha512Context& c, const char* function) {
     return 1;
 }
 
-int Sha256Final(unsigned char* digest, Sha256Context& c, const char* function) {
+int Sha256Final(unsigned char* digest, Sha256Context& c, Sha256Context* guestContext, const char* function) {
     RequireDigest(digest, function);
     RequireBuffered(c.num, 64, function);
     Final32(c, true, Sha256Block);
+    if (guestContext) WriteContext(guestContext, c, function);
     if (c.mdLength > Sha256Length) return 0;
     unsigned char output[Sha256Length]{};
     for (std::size_t i = 0; i < c.mdLength / 4; ++i) StoreBig32(output + 4 * i, c.h[i]);
@@ -384,8 +386,8 @@ int APS5_VABI MD4_Final_nid_postfix(unsigned char* digest, Md4Context* context) 
     StoreLittle32(output + 4, c.B);
     StoreLittle32(output + 8, c.C);
     StoreLittle32(output + 12, c.D);
-    WriteDigest(digest, output, sizeof(output), __func__);
     WriteContext(context, c, __func__);
+    WriteDigest(digest, output, sizeof(output), __func__);
     return 1;
 }
 
@@ -422,8 +424,8 @@ int APS5_VABI MD5_Final_nid_postfix(unsigned char* digest, Md5Context* context) 
     StoreLittle32(output + 4, c.B);
     StoreLittle32(output + 8, c.C);
     StoreLittle32(output + 12, c.D);
-    WriteDigest(digest, output, sizeof(output), __func__);
     WriteContext(context, c, __func__);
+    WriteDigest(digest, output, sizeof(output), __func__);
     return 1;
 }
 
@@ -458,8 +460,8 @@ int APS5_VABI SHA1_Final_nid_postfix(unsigned char* digest, Sha1Context* context
     Final32(c, true, Sha1Block);
     unsigned char output[20]{};
     for (int i = 0; i < 5; ++i) StoreBig32(output + 4 * i, c.h[i]);
-    WriteDigest(digest, output, sizeof(output), __func__);
     WriteContext(context, c, __func__);
+    WriteDigest(digest, output, sizeof(output), __func__);
     return 1;
 }
 
@@ -501,16 +503,12 @@ int APS5_VABI SHA224_Update_nid_postfix(Sha256Context* context, const void* data
 
 int APS5_VABI SHA256_Final_nid_postfix(unsigned char* digest, Sha256Context* context) {
     Sha256Context c = ReadContext(context, __func__);
-    const int result = Sha256Final(digest, c, __func__);
-    WriteContext(context, c, __func__);
-    return result;
+    return Sha256Final(digest, c, context, __func__);
 }
 
 int APS5_VABI SHA224_Final_nid_postfix(unsigned char* digest, Sha256Context* context) {
     Sha256Context c = ReadContext(context, __func__);
-    const int result = Sha256Final(digest, c, __func__);
-    WriteContext(context, c, __func__);
-    return result;
+    return Sha256Final(digest, c, context, __func__);
 }
 
 unsigned char* APS5_VABI SHA256_nid_postfix(const unsigned char* data, std::size_t length, unsigned char* digest) {
@@ -530,7 +528,7 @@ unsigned char* APS5_VABI SHA256_nid_postfix(const unsigned char* data, std::size
         for (std::size_t i = 0; i < Sha256Length / 4; ++i) StoreBig32(buffer + 4 * i, c.h[i]);
         return buffer;
     }
-    Sha256Final(digest, c, __func__);
+    Sha256Final(digest, c, nullptr, __func__);
     return digest;
 }
 
@@ -583,9 +581,7 @@ int APS5_VABI SHA384_Update_nid_postfix(Sha512Context* context, const void* data
 int APS5_VABI SHA512_Final_nid_postfix(unsigned char* digest, Sha512Context* context) {
     Sha512Context c = ReadContext(context, __func__);
     RequireBuffered(c.num, 128, __func__);
-    const int result = Sha512Final(digest, c, __func__);
-    WriteContext(context, c, __func__);
-    return result;
+    return Sha512Final(digest, c, context, __func__);
 }
 
 int APS5_VABI SHA384_Final_nid_postfix(unsigned char* digest, Sha512Context* context) {
