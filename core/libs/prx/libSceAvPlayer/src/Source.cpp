@@ -701,7 +701,11 @@ private:
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
-        if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
+        if (!started || paused || audio.stream < 0 || (reposition && reposition->announce)) return false;
+        if (speed != NormalSpeed) {
+            if (speed > 0 && video.stream < 0 && !looping) dropLateAudio();
+            return false;
+        }
         auto& frames = audio.frames;
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty() || cancelledLoop(frames.front().epoch)) {
@@ -1012,8 +1016,9 @@ private:
                     std::lock_guard lock(mutex);
                     if (reposition != requested) continue;
                     reposition.reset();
-                    if (result < 0 && deferredLoopError) {
+                    if (result < 0 && (requested->announce || deferredLoopError)) {
                         deferredLoopError = false;
+                        minEpoch = ++demuxEpoch;
                         events.OnError();
                         finish(DemuxState::Error);
                         continue;
