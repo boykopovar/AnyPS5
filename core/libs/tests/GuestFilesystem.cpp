@@ -2172,6 +2172,24 @@ int main() {
             Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
             Require(close_nid_postfix(fd) == 0);
         }
+        for (const int create : {0, SCE_KERNEL_O_CREAT}) {
+            const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
+            Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
+            const int fd = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | create, 0644);
+            Require(fd >= 0 && std::filesystem::file_size(lockedFile) == 0);
+            Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
+            Require(close_nid_postfix(fd) == 0);
+        }
+        Require(open_nid_postfix(missingName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == -1 && *__error_nid_postfix() == 2);
+        {
+            const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
+            Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
+#ifdef _WIN32
+            Require(chmod_nid_postfix(lockedName.c_str(), 0444) == 0);
+            Require(open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == -1 && *__error_nid_postfix() == 13);
+            Require(std::filesystem::file_size(lockedFile) == 6 && chmod_nid_postfix(lockedName.c_str(), 0644) == 0);
+#endif
+        }
         constexpr int readTruncateShared = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK;
         const int probe = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY, 0);
         Require(probe >= 0 && close_nid_postfix(probe) == 0);
