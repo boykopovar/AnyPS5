@@ -124,6 +124,15 @@ int main() {
     set.param = &param;
     Require(sceSaveDataSetSaveDataMemory2(&set) == static_cast<int>(0x809F000Bu));
     Require(std::filesystem::is_regular_file(journalPath));
+    const auto pendingJournal = Read(journalPath);
+    SaveDataMemorySync sync{};
+    sync.user_id = userId;
+    sync.option = 1;
+    Require(sceSaveDataGetSaveDataMemory2(&get) == static_cast<int>(0x809F000Bu));
+    Require(sceSaveDataSetSaveDataMemory2(&set) == static_cast<int>(0x809F000Bu));
+    Require(sceSaveDataSetupSaveDataMemory2(&setup, &result) == static_cast<int>(0x809F000Bu));
+    Require(sceSaveDataSyncSaveDataMemory(&sync) == static_cast<int>(0x809F000Bu));
+    Require(Read(journalPath) == pendingJournal);
     Require(std::filesystem::remove(paramPath));
     Write(paramPath, oldParam);
     Write(memoryPath, expected);

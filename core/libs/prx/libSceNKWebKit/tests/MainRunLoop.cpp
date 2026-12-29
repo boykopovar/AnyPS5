@@ -1,0 +1,42 @@
+#include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/tests/ThreadRunLoop.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+namespace {
+
+void Require(bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "libSceNKWebKit main run loop: %s\n", what);
+    std::abort();
+}
+
+void APS5_VABI Stop(void* context) {
+    *static_cast<std::thread::id*>(context) = std::this_thread::get_id();
+    WKRunLoopStopMain();
+}
+
+}  // namespace
+
+int main() {
+    Require(!_ZN3WTF12isMainThreadEv(), "a main thread exists before WebKit is used");
+    const auto* text = WKStringCreateWithUTF8CString("x");
+    Require(_ZN3WTF12isMainThreadEv(), "the thread that creates the first object is not the main thread");
+
+    std::thread::id ranOn;
+    WKRunLoopCallOnMainThread(&Stop, &ranOn);
+    bool otherIsMain = true;
+    std::thread([&] {
+        WKRelease(WKStringCreateWithUTF8CString("y"));
+        WKRunLoopInitializeMain();
+        otherIsMain = _ZN3WTF12isMainThreadEv();
+        NKWebKit::Tests::RunLoopOfThisThread();
+    }).join();
+    Require(!otherIsMain, "a second thread became the main thread");
+    Require(ranOn == std::thread::id(), "a second thread took a task of the main run loop");
+    WKRunLoopRunMain();
+    Require(ranOn == std::this_thread::get_id(), "the main thread did not run the waiting task");
+    WKRelease(text);
+}

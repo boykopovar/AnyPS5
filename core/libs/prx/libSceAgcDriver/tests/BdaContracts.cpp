@@ -620,6 +620,17 @@ void RunBdaContractTests() {
     AgcDriver::Graphics::Require(SpirvFaultReportOnly(MakeBdaTestShader(0x1000, 32), 0, 1) && SpirvFaultReportOnly(MakeBdaDwordReadTestShader(0x1000, 4, false, false), 0, 1) && SpirvFaultReportOnly(MakeBdaFaultSequenceTestShader({BdaAbi::FaultReason::Unmapped, BdaAbi::FaultReason::Unaligned}), 0, 1), "a BDA read program, which writes only the fault report, was given a full fault buffer");
     AgcDriver::Graphics::Require(!SpirvFaultReportOnly(MakeBdaStoreTestShader(0x1000, 7, 32, false), 0, 1) && !SpirvFaultReportOnly(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0, 1), "a BDA store program, which records written pages, was given a report-only fault buffer");
     AgcDriver::Graphics::Require(!SpirvFaultReportOnly(MakeBdaTestShader(0x1000, 32), 0, 3) && !SpirvFaultReportOnly(headerOnly, 0, 1) && !SpirvFaultReportOnly(truncated, 0, 1) && !SpirvFaultReportOnly(unparsed, 0, 1), "a module without the fault buffer, or one that cannot be read, was taken for a report-only one");
+    const auto countOpArrayLength = [](std::span<const std::uint32_t> module) {
+        std::uint32_t count = 0u;
+        for (std::size_t at = 5u; at < module.size();) {
+            const auto words = module[at] >> 16u;
+            AgcDriver::Graphics::Require(words != 0u && at + words <= module.size(), "malformed shader while counting page-table length queries");
+            if ((module[at] & 0xffffu) == spv::OpArrayLength) ++count;
+            at += words;
+        }
+        return count;
+    };
+    AgcDriver::Graphics::Require(countOpArrayLength(MakeBdaTestShader(0x1000, 32)) == 1u, "every BDA lookup function validated the page-table header again");
     const std::array<std::uint32_t, 3> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     SpirvTargetOptions target{0x00401000u, 0x00010300u, 32, BdaAbi::Version, capabilities, extensions};
@@ -627,6 +638,36 @@ void RunBdaContractTests() {
     program.Resources().stage = IrShaderStage::Compute;
     program.Info().usesDma = true;
     ValidateBdaTarget(program, target);
+    const std::array<std::uint32_t, 2> wordCapabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses};
+    const std::array<std::string_view, 1> wordExtensions{"SPV_KHR_physical_storage_buffer"};
+    ValidateBdaTarget(program, SpirvTargetOptions{0x00401000u, 0x00010300u, 32, BdaAbi::Version, wordCapabilities, wordExtensions});
+    const auto declaresBytes = [](const std::vector<std::uint32_t>& words) {
+        for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
+            const auto opcode = words[offset] & 0xffffu;
+            if (opcode == spv::OpCapability && words[offset + 1] == spv::CapabilityStorageBuffer8BitAccess) return true;
+            if (opcode == spv::OpTypeInt && words[offset + 2] == 8u) return true;
+        }
+        return false;
+    };
+    for (const bool bytePointers : {true, false}) {
+        SetBdaTestBytePointers(bytePointers);
+        const std::array<std::pair<std::vector<std::uint32_t>, bool>, 4> shaders{{{MakeBdaTestShader(0x1001, 8), false}, {MakeBdaTestShader(0x1001, 16), false}, {MakeBdaStoreTestShader(0x1001, 7, 8, false), true}, {MakeBdaWriteTestShader(0x1001, 7, 32, true), true}}};
+        for (const auto& [shader, stores] : shaders) {
+            AgcDriver::Graphics::Require(declaresBytes(shader) == bytePointers, bytePointers ? "a BDA byte access did not use 8-bit pointers on a target with StorageBuffer8BitAccess" : "a BDA byte access declared 8-bit storage on a target without StorageBuffer8BitAccess");
+            AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(shader) == stores, "a BDA byte access was misread by the address store scan");
+        }
+    }
+    const auto loadsAtomically = [](const std::vector<std::uint32_t>& words) {
+        for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
+            if ((words[offset] & 0xffffu) == spv::OpAtomicLoad) return true;
+        }
+        return false;
+    };
+    for (const bool bytePointers : {true, false}) {
+        SetBdaTestBytePointers(bytePointers);
+        AgcDriver::Graphics::Require(loadsAtomically(MakeBdaTestShader(0x1001, 8)) == !bytePointers, bytePointers ? "a BDA read through an 8-bit pointer became atomic" : "a BDA byte read of a shared 32-bit word is not atomic");
+    }
+    SetBdaTestBytePointers(true);
     target.bdaAbiVersion = 0;
     reject([&] { ValidateBdaTarget(program, target); }, "ABI version");
     target.bdaAbiVersion = BdaAbi::Version;
@@ -676,7 +717,7 @@ void RunBdaContractTests() {
     auto invalid = encoded;
     invalid[0] = invalid[0] == 'A' ? 'B' : 'A';
     reject([&] { static_cast<void>(serializer.Deserialize(invalid)); }, "request signature");
-    reject([&] { static_cast<void>(serializer.Deserialize("NVNQQWMAAAA=")); }, "serialization version");
+    reject([&] { static_cast<void>(serializer.Deserialize("NVNQQf////8=")); }, "serialization version");
     const auto ordered = [](std::initializer_list<BdaAbi::Range> ranges) { return BdaAbi::RangesOrdered(ranges.begin(), ranges.size()); };
     AgcDriver::Graphics::Require(ordered({}) && ordered({{0x1000, 0x2000, 1, 1, 0}, {0x2000, 0x2000, 1, 1, 0}, {0x2000, 0x3000, 1, 1, 0}, {0x4000, 0x5000, 1, 1, 0}}), "ascending BDA ranges were refused");
     AgcDriver::Graphics::Require(ordered({{0x1000, 0x3000, 1, 1, 0}, {0x2f00, 0x3100, 1, 1, 0}}), "BDA ranges ascending by begin and overlapping were refused");

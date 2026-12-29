@@ -301,8 +301,10 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     for (std::uint64_t offset = 0; offset < symSize; offset += 24) {
         auto name = string(Io::ReadU32(bytes, symOffset + offset));
         const auto library = Io::ReadU16(bytes, symOffset + offset + 6) == 0 ? Domain::ImportModule(name, importModules, neededLibraries, ownModules) : std::string{};
+        std::string unmatchedModule;
         if (Io::ReadU16(bytes, symOffset + offset + 6) == 0 && library.empty()) {
-            if (auto declared = Domain::DeclaredImportModule(name, importModules, ownModules); !declared.empty()) image.Dynamic.UnmatchedImportModules.insert(std::move(declared));
+            unmatchedModule = Domain::DeclaredImportModule(name, importModules, ownModules);
+            if (!unmatchedModule.empty()) image.Dynamic.UnmatchedImportModules.insert(unmatchedModule);
         }
         const auto qualifiedName = name;
         name = name.substr(0, name.find('#'));
@@ -311,7 +313,7 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         const auto section = Io::ReadU16(bytes, symOffset + offset + 6);
         const auto value = Io::ReadU64(bytes, symOffset + offset + 8);
         const auto size = Io::ReadU64(bytes, symOffset + offset + 16);
-        const GuestSymbol symbol{name, info, visibility, section, value, size, library, qualifiedName};
+        const GuestSymbol symbol{name, info, visibility, section, value, size, library, qualifiedName, unmatchedModule};
         if (offset == 0 && (Io::ReadU32(bytes, symOffset) != 0 || info != 0 || visibility != 0 || section != 0 || value != 0 || size != 0 || !name.empty())) fail("Invalid null symbol");
         if (offset == 0) {
             image.Symbols.push_back({{}, 0, 0, 0, 0, 0});

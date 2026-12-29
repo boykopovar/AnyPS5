@@ -216,7 +216,11 @@ int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std
 
 bool PollEdge(KernelEqueueEvent* e) {
     auto& watch = *static_cast<EdgeWatch::Watch*>(e->filter.data);
-    if (watch.TakeEdge()) {
+    const auto edge = watch.TakeEdge();
+    if (!edge) {
+        return false;
+    }
+    if (*edge) {
         watch.armed = true;
     }
     if (!watch.armed) {
@@ -224,7 +228,11 @@ bool PollEdge(KernelEqueueEvent* e) {
     }
     std::int64_t data = 0;
     bool eof = false;
-    if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
+    bool ready = GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof);
+    if (!*edge && watch.TakeEdge() == true) {
+        ready = GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof);
+    }
+    if (!ready) {
         if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident)) || (e->event.filter == EVFILT_WRITE && !GuestSockets::Sendable(static_cast<int>(e->event.ident)))) {
             watch.armed = false;
             return false;
@@ -246,19 +254,25 @@ void ResetEdge(KernelEqueueEvent* e) {
     e->triggered = false;
 }
 
-void WatchEdges(KernelEqueueEvent& event, bool socket) {
+bool WatchEdges(KernelEqueueEvent& event, bool socket) {
     const int descriptor = static_cast<int>(event.event.ident);
     auto watch = EdgeWatch::Watch::Open(socket ? GuestSockets::NativeDescriptor(descriptor) : descriptor, descriptor, event.event.filter == EVFILT_WRITE);
+    if (!watch) {
+        return false;
+    }
     event.filter.data = watch.get();
     event.filter.waitDescriptor = watch->Descriptor();
     event.filter.owner = std::move(watch);
     event.filter.pollFunc = PollEdge;
     event.filter.resetFunc = ResetEdge;
+    return true;
 }
 
 bool PollKqueue(KernelEqueueEvent* e) {
     const auto pending = e->filter.watched->CountTriggeredEvents();
-    e->event.data = static_cast<std::intptr_t>(pending);
+    if (pending != 0) {
+        e->event.data = static_cast<std::intptr_t>(pending);
+    }
     return pending != 0;
 }
 
@@ -311,6 +325,7 @@ int AddKqueueKnote(const KernelEqueueRef& queue, const KernelEqueueRef& watched,
     if (KqueueReaches(watched, queue.get(), visited)) {
         NotImplemented_nid_no_patch("kevent: EVFILT_READ on a kqueue that watches the kqueue being registered on");
     }
+    watched->MarkWatched();
     KernelEqueueEvent event{};
     event.event = change;
     event.event.flags = flags;
@@ -391,8 +406,8 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     auto event = EqueueDescriptorEvent(descriptor, change.filter, flags, change.udata);
     event.lowWater = lowWater;
     event.lowWaterAlwaysMet = LowWaterAlwaysMet(change);
-    if ((flags & EV_CLEAR) != 0) {
-        WatchEdges(event, socket);
+    if ((flags & EV_CLEAR) != 0 && !WatchEdges(event, socket)) {
+        return GUEST_EBADF;
     }
     change.fflags = 0;
     change.data = 0;
@@ -615,6 +630,14 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
     }));
 }
 
+#ifdef _WIN32
+void DropReplacedWatch(const KernelEqueueRef& queue, const KernelEvent& change) {
+    queue->DeleteEvent(change.ident, change.filter, [](const KernelEqueueEvent& event) {
+        return event.filter.pollFunc == PollEdge && static_cast<const EdgeWatch::Watch*>(event.filter.data)->Replaced();
+    });
+}
+#endif
+
 int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& change) {
     if ((change.flags & (EV_ENABLE | EV_DISABLE)) == (EV_ENABLE | EV_DISABLE)) {
         return GUEST_EINVAL;
@@ -662,6 +685,11 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             return error;
         }
     }
+#ifdef _WIN32
+    if ((change.flags & EV_ADD) != 0 && (change.filter == EVFILT_READ || change.filter == EVFILT_WRITE)) {
+        DropReplacedWatch(queue, change);
+    }
+#endif
     const KernelEvent requested = change;
     while (!queue->HasEvent(change.ident, change.filter)) {
         if ((change.flags & EV_ADD) == 0) {
@@ -786,6 +814,21 @@ static bool AioKnoteOf(const KernelEqueueEvent& event, std::uint64_t token) {
     return static_cast<const AioNote*>(event.filter.data)->token == token;
 }
 
+void QueueReadyNotesOfWatchedKqueues(std::uintptr_t ident) {
+    if (!KernelEqueuePrivate::AnyWatched()) {
+        return;
+    }
+    const int guestErrno = *__error_nid_postfix();
+    const int hostErrno = errno;
+    for (const auto& queue : AllKqueues()) {
+        if (queue->Watched()) {
+            queue->QueueReadyNotes(ident);
+        }
+    }
+    errno = hostErrno;
+    *__error_nid_postfix() = guestErrno;
+}
+
 int KqueueAddAio_nid_no_patch(int descriptor, std::uintptr_t ident, std::uint16_t flags, void* udata, std::uint64_t token) {
     const auto queue = FindKqueue(descriptor);
     if (!queue) {
@@ -875,6 +918,7 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
     if (nchanges > 0 && changelist == nullptr) {
         return PosixFailure(GUEST_EFAULT);
     }
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     int errors = 0;
     KernelEvent changes[KQ_NEVENTS];
     for (int copied = 0; copied < nchanges;) {
@@ -889,6 +933,7 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
                 continue;
             }
             change.flags = static_cast<std::uint16_t>(change.flags & ~EV_SYSFLAGS);
+            QueueReadyNotesOfWatchedKqueues(change.ident);
             const int error = Register(queue, descriptor, change);
             if (error == 0 && (change.flags & EV_RECEIPT) == 0) {
                 continue;

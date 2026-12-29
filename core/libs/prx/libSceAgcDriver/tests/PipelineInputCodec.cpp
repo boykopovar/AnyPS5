@@ -714,10 +714,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         loadedBatch.portableGraphics.size() == 1,
         "batch appended portable records did not round trip");
 
+    SetPipelineInputsReadLimitForTest(std::size_t{8} << 20u);
     std::vector<std::vector<std::byte>> records;
     records.reserve(9);
     {
-        std::vector<std::byte> largeMemory(std::size_t{45} << 20u, std::byte{0});
+        std::vector<std::byte> largeMemory(std::size_t{45} << 14u, std::byte{0});
         for (unsigned i = 0; i < 8; ++i) {
             largeMemory[0] = static_cast<std::byte>(i);
             const std::array regions{MemoryRegion{0x7000, largeMemory}};
@@ -727,7 +728,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         }
     }
     PipelineInputRequest legacyRequest{};
-    legacyRequest.request.assign(std::size_t{40} << 20u, 'L');
+    legacyRequest.request.assign(std::size_t{40} << 14u, 'L');
     legacyRequest.id = PipelineRequestInputId(legacyRequest);
     records.push_back(EncodePipelineInputRequest(legacyRequest));
     const auto budgetPath = directory / "portable-budget";
@@ -737,9 +738,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     Require(budgeted.headerValid && budgeted.records == 9 && budgeted.requests.size() == 1 &&
         budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
         budgeted.skipped.size() == 1 &&
-        budgeted.skipped.contains("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
-        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1,
-        "portable records displaced a legacy request under the 512 MiB budget");
+        budgeted.skipped.contains("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
+        budgeted.skipped.at("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") == 1 &&
+        SkipsOnlyPortableInputs(budgeted, "unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
+        !SkipsOnlyPortableInputs(budgeted, "unreadable: torn tail"),
+        "portable records displaced a legacy request under the 8 MiB budget");
 
     const auto sizedCompute = [&](char tag, std::size_t bytes) {
         auto input = computeA;
@@ -753,17 +756,17 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         request.id = PipelineRequestInputId(request);
         return request;
     };
-    constexpr std::size_t chunk = std::size_t{64} << 20u;
-    constexpr auto budgetSkip = "unreadable: pipeline input records exceed the 512 MiB a read holds in memory";
+    constexpr std::size_t chunk = std::size_t{64} << 14u;
+    constexpr auto budgetSkip = "unreadable: pipeline input records exceed the 8 MiB a read holds in memory";
 
     {
         std::vector<std::vector<std::byte>> records;
         for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
-        const auto displaced = sizedCompute('C', std::size_t{40} << 20u);
-        const auto retained = sizedCompute('A', std::size_t{10} << 20u);
+        const auto displaced = sizedCompute('C', std::size_t{40} << 14u);
+        const auto retained = sizedCompute('A', std::size_t{10} << 14u);
         records.push_back(EncodePortableComputeInput(displaced));
         records.push_back(EncodePortableComputeInput(retained));
-        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 20u)));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 14u)));
         records.push_back(EncodePortableComputeInput(retained));
         const auto path = directory / "portable-displaced-retained";
         WriteRecords(path, records);
@@ -777,11 +780,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     {
         std::vector<std::vector<std::byte>> records;
         for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
-        const auto displaced = sizedCompute('D', std::size_t{50} << 20u);
-        const auto deferred = sizedCompute('R', std::size_t{30} << 20u);
+        const auto displaced = sizedCompute('D', std::size_t{50} << 14u);
+        const auto deferred = sizedCompute('R', std::size_t{30} << 14u);
         records.push_back(EncodePortableComputeInput(displaced));
         records.push_back(EncodePortableComputeInput(deferred));
-        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 20u)));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 14u)));
         records.push_back(EncodePortableComputeInput(deferred));
         const auto path = directory / "portable-budget-rejected-retained";
         WriteRecords(path, records);
@@ -793,7 +796,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     }
 
     {
-        const auto retained = sizedCompute('K', std::size_t{1} << 20u);
+        const auto retained = sizedCompute('K', std::size_t{1} << 14u);
         std::vector<std::vector<std::byte>> records;
         records.push_back(EncodePortableComputeInput(retained));
         records.push_back(EncodePortableComputeInput(retained));
@@ -805,6 +808,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
             !loaded.skipped.contains(budgetSkip),
             "a retained portable record repeated in the store was not skipped as a duplicate");
     }
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
 }
 
 void SetInputStoreLimit(const char* mebibytes) {
@@ -946,12 +950,118 @@ void CheckBothFamilies(const std::filesystem::path& directory) {
     Require(AppendPortableComputeInput(current, large), "a portable record was refused below the size limit");
 }
 
+void CheckPortablePipelineBound(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const ShaderBinary computeBinary{ShaderStage::Compute, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const ShaderBinary vertexBinary{ShaderStage::Vertex, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    const auto abi = ShaderCodeSha256(std::array{43u});
+    const auto compute = [&](std::uint32_t variant, PipelineIdentity output) {
+        const std::array data{variant};
+        const std::array memory{MemoryRegion{0x70000, std::as_bytes(std::span(data))}};
+        RecompileRequest request{};
+        request.shader = computeBinary;
+        request.context.waveSize = 64;
+        request.context.compute.emplace();
+        request.context.memory = memory;
+        return MakePortableComputeInput(request, computeBinary, abi, true, false, output);
+    };
+    const auto stage = [&](std::uint32_t instances, PipelineIdentity output) {
+        RecompileRequest request{};
+        request.shader = vertexBinary;
+        request.context.waveSize = 32;
+        request.graphics.emplace();
+        request.graphics->draw.instanceCount = instances;
+        return MakePortableStageInput(request, {vertexBinary, PortableShaderSource::Registered, ShaderCodeSha256(code), abi}, {}, false, output);
+    };
+    const auto recipe = [](const PortableStageInput& input, VkPrimitiveTopology topology) {
+        GraphicsPipelineRecipe graphics{};
+        graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}};
+        graphics.state.topology = topology;
+        const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, input.id, 0}};
+        return MakePortableGraphicsRecipe(graphics, refs);
+    };
+    constexpr PipelineIdentity output{5u, 7u};
+    std::size_t refused = 0;
+
+    const auto computePath = directory / "portable-compute-bound";
+    const std::array first{compute(1u, output), compute(2u, output), compute(3u, output)};
+    Require(AppendPortableInputs(computePath, first, {}, {}, &refused) == 2 && refused == 1, "one batch passed the per-pipeline limit");
+    const std::array later{compute(4u, output), compute(5u, {5u, 8u}), compute(6u, {}), compute(7u, {}), compute(8u, {})};
+    Require(AppendPortableInputs(computePath, later, {}, {}, &refused) == 4 && refused == 1,
+        "the per-pipeline limit missed a stored record or counted a record without an output");
+    Require(AppendPortableInputs(computePath, std::span(first).first(2), {}, {}, &refused) == 0 && refused == 0, "a duplicate was counted as refused");
+
+    const auto graphicsPath = directory / "portable-graphics-bound";
+    const std::array stages{stage(1u, output), stage(2u, output), stage(3u, output)};
+    const std::array recipes{recipe(stages[0], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST), recipe(stages[1], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST),
+        recipe(stages[2], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)};
+    Require(AppendPortableInputs(graphicsPath, {}, stages, recipes, &refused) == 4 && refused == 2,
+        "a third stage tuple of one graphics pipeline was recorded");
+    const std::array other{recipe(stages[2], VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)};
+    Require(AppendPortableInputs(graphicsPath, {}, std::span(stages).last(1), other, &refused) == 2 && refused == 0,
+        "the first recipe of another graphics pipeline lost its stage to the module limit");
+    const auto loaded = ReadPipelineInputs(graphicsPath);
+    Require(loaded.skipped.empty() && loaded.portableStages.size() == 3 && loaded.portableGraphics.size() == 3 &&
+        std::ranges::all_of(loaded.portableGraphics, [&](const auto& entry) {
+            return std::ranges::find(loaded.portableStages, entry.stages.front().stageInputId, &PortableStageInput::id) != loaded.portableStages.end();
+        }), "a stored graphics recipe refers to a refused stage");
+}
+
 void RehashRecordHeader(std::vector<std::byte>& record) {
     constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
     const auto hash = ShaderRecompiler::HashBytes(std::span<const std::byte>(record.data(), hashedBytes));
     std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
+}
+
+void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler::SpirvTarget::*member) {
+    using ShaderRecompiler::SpirvTarget;
+    const auto field = [&](const PipelineInputTarget& fields) {
+        return std::ranges::find_if(fields, [&](const auto& entry) { return entry.first == name; });
+    };
+    SpirvTarget enabled{};
+    enabled.*member = true;
+    const auto withField = PipelineInputTargetFields(enabled);
+    const auto recorded = field(withField);
+    Require(recorded != withField.end() && recorded->second == 1u, "the recorded target dropped " + name);
+    SpirvTarget restored{};
+    bool gcnGuestShaders = false;
+    const auto applied = ApplyPipelineInputTarget(withField, restored, gcnGuestShaders);
+    Require(applied.empty() && restored.*member, "a recorded target with " + name + " was restored without it: '" + applied + "'");
+
+    const auto withoutField = PipelineInputTargetFields(SpirvTarget{});
+    Require(field(withoutField) == withoutField.end(), "a target without " + name + " recorded the field, which changes the ID of its record");
+    SpirvTarget applyTo{};
+    applyTo.*member = true;
+    Require(ApplyPipelineInputTarget(withoutField, applyTo, gcnGuestShaders).empty() && !(applyTo.*member),
+            "a record without " + name + " kept it from the target it was applied to");
+
+    auto malformed = withField;
+    malformed[static_cast<std::size_t>(std::distance(withField.begin(), recorded))].second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target " + name,
+            "a malformed " + name + " field was accepted");
+}
+
+void CheckTargetRecordedBeforeFusedFma() {
+    using ShaderRecompiler::SpirvTarget;
+    bool gcnGuestShaders = false;
+    const auto without = [](PipelineInputTarget fields, std::string_view name) {
+        Require(std::erase_if(fields, [&](const auto& entry) { return entry.first == name; }) == 1u, "a target field was not recorded: " + std::string(name));
+        return fields;
+    };
+    const auto fields = PipelineInputTargetFields(SpirvTarget{});
+    SpirvTarget applyTo{};
+    applyTo.float16FusedFma = true;
+    const auto older = ApplyPipelineInputTarget(without(fields, "float16FusedFma"), applyTo, gcnGuestShaders);
+    Require(older.empty() && !applyTo.float16FusedFma, "a record made before the fused f16 FMA field was refused or kept the field: '" + older + "'");
+    Require(ApplyPipelineInputTarget(without(fields, "float16HostNans"), applyTo, gcnGuestShaders) == "incompatible: input missing: target float16HostNans",
+            "a record without the host NaN field was accepted");
+    auto malformed = fields;
+    std::ranges::find_if(malformed, [](const auto& entry) { return entry.first == "float16FusedFma"; })->second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, applyTo, gcnGuestShaders) == "unreadable: malformed target float16FusedFma", "a malformed fused f16 FMA field was accepted");
 }
 
 int main() try {
@@ -1043,6 +1153,17 @@ int main() try {
     const auto graphicsFile = root / "graphics-inputs";
     GraphicsPipelineRecipe recipe{};
     recipe.stages.push_back({ShaderRecompiler::ShaderStage::Vertex, {17u, 19u}, 0, false});
+    auto clamped = recipe;
+    clamped.state.depth.emplace();
+    clamped.state.depthBias = true;
+    clamped.state.depthBiasClamp = 1.0f;
+    const auto clampKey = PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped));
+    clamped.state.depthBiasClamp = 2.0f;
+    Require(clampKey == PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped)),
+                 "equivalent nonzero depth bias clamps consumed separate input caps");
+    clamped.state.depthBiasClamp = 0.0f;
+    Require(clampKey != PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped)),
+                 "clamped and unclamped pipelines shared an input cap");
     PipelineInputGraphics graphics;
     graphics.recipeFormat = PipelineInputsRecipeVersion;
     graphics.recipe = EncodeGraphicsPipelineRecipe(recipe);
@@ -1136,7 +1257,11 @@ int main() try {
     CheckPortableOutput(root);
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
+    CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
+    CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
+    CheckPortablePipelineBound(root);
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
@@ -1197,7 +1322,7 @@ int main() try {
         const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
-        Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
+        Require(held.recordErrors && held.skipped.contains(reason) && !SkipsOnlyPortableInputs(held, reason) && !held.requests.empty() && held.requests.size() < 8u &&
                      held.requests.front().imageViews.size() == wide.imageViews.size(),
                      "the reader retained image views past its memory limit instead of reporting the limit");
         Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),

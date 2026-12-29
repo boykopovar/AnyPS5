@@ -12,12 +12,12 @@ namespace {
 
 using ShaderRecompiler::ShaderStage;
 
-constexpr std::uint32_t Threads = 256;
+constexpr std::uint32_t MaxThreads = 256;
 constexpr std::uint32_t Inputs = 4;
 constexpr std::uint32_t Results = 16;
 constexpr std::uint32_t Combinations = 4096;
-alignas(256) std::array<std::uint32_t, Threads * Inputs> Input{};
-alignas(256) std::array<std::uint32_t, Threads * Results> Output{};
+alignas(256) std::array<std::uint32_t, MaxThreads * Inputs> Input{};
+alignas(256) std::array<std::uint32_t, MaxThreads * Results> Output{};
 
 alignas(256) constexpr std::array<std::uint32_t, 26> PackedCode{
     0x34020084u, 0x34060085u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
@@ -70,8 +70,12 @@ std::uint32_t Half(std::uint32_t combination, std::uint32_t operand) {
     return Halves[(combination >> (operand * 4u)) & 15u];
 }
 
+std::uint32_t WorkgroupSize(const ShaderRecompiler::SpirvTarget& target) {
+    return target.maxWorkgroupSize[0] >= MaxThreads && target.maxWorkgroupInvocations >= MaxThreads ? MaxThreads : 128u;
+}
+
 void FillRows(std::uint32_t first) {
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+    for (std::uint32_t tid = 0; tid < MaxThreads; ++tid) {
         const std::uint32_t low = (first + tid) % Combinations;
         const std::uint32_t high = Combinations - 1u - low;
         for (std::uint32_t operand = 0; operand < Inputs; ++operand) {
@@ -97,7 +101,7 @@ ShaderRecompiler::RecompileResult Compile(ShaderRecompiler::SpirvTarget target, 
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{WorkgroupSize(target), 1, 1}, 0u, {false, false, false}, false, 1};
     target.float16HostNans = hostNans;
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -115,14 +119,15 @@ ShaderRecompiler::RecompileResult Compile(ShaderRecompiler::SpirvTarget target, 
 
 Float16NanProbeResult ProbeFloat16HostNans(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     Float16NanProbeResult result;
+    const auto threads = WorkgroupSize(target);
     const std::array<std::optional<ShaderRecompiler::ShaderFloatMode>, 3> modes{std::nullopt, ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, true}, ShaderRecompiler::ShaderFloatMode{0xc0u, false, false, true}};
     for (const auto& mode : modes) {
         const auto packedSelected = Compile(target, false, mode, PackedCode);
         const auto packedHost = Compile(target, true, mode, PackedCode);
-        for (std::uint32_t first = 0; first < Combinations; first += Threads) {
+        for (std::uint32_t first = 0; first < Combinations; first += threads) {
             const auto selected = Run(device, packedSelected, PackedCode, first);
             const auto host = Run(device, packedHost, PackedCode, first);
-            for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            for (std::uint32_t tid = 0; tid < threads; ++tid) {
                 for (std::uint32_t index = 0; index < PackedResults; ++index) {
                     ++result.compared;
                     if (selected[tid * PackedResults + index] != host[tid * PackedResults + index]) ++result.mismatches;
@@ -132,10 +137,10 @@ Float16NanProbeResult ProbeFloat16HostNans(VulkanDevice& device, const ShaderRec
         }
         const auto scalarSelected = Compile(target, false, mode, ScalarCode);
         const auto scalarHost = Compile(target, true, mode, ScalarCode);
-        for (std::uint32_t first = 0; first < Combinations; first += Threads) {
+        for (std::uint32_t first = 0; first < Combinations; first += threads) {
             const auto scalarExact = Run(device, scalarSelected, ScalarCode, first);
             const auto scalar = Run(device, scalarHost, ScalarCode, first);
-            for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            for (std::uint32_t tid = 0; tid < threads; ++tid) {
                 for (std::uint32_t index = ScalarFmaFirst; index <= ScalarFmaLast; ++index) {
                     const std::uint32_t expected = scalarExact[tid * Results + index];
                     const std::uint32_t actual = scalar[tid * Results + index];

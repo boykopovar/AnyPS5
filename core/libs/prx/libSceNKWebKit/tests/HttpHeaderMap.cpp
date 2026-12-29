@@ -25,6 +25,7 @@
 
 
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,12 +35,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -68,8 +72,10 @@ struct Map {
     Vector<Uncommon> uncommon;
 };
 
-struct Literal {
+struct Name {
     const char* characters;
+    unsigned length;
+    bool is8Bit;
 };
 
 static_assert(sizeof(Map) == 32);
@@ -84,7 +90,7 @@ using RemoveString = bool (APS5_VABI *)(Map*, const String&);
 using Get = String (APS5_VABI *)(const Map*, int);
 using ContainsEnum = bool (APS5_VABI *)(const Map*, int);
 using ContainsString = bool (APS5_VABI *)(const Map*, const String&);
-using NameString = Literal (APS5_VABI *)(int);
+using NameString = Name (APS5_VABI *)(int);
 using IsolatedCopy = Map (APS5_VABI *)(const Map*);
 
 const auto construct1 = std::bit_cast<Construct>(&_ZN7WebCore13HTTPHeaderMapC1Ev);
@@ -100,7 +106,7 @@ const auto containsString = std::bit_cast<ContainsString>(&_ZNK7WebCore13HTTPHea
 const auto nameString = std::bit_cast<NameString>(&_ZN7WebCore20httpHeaderNameStringENS_14HTTPHeaderNameE);
 const auto isolatedCopy = std::bit_cast<IsolatedCopy>(&_ZNK7WebCore13HTTPHeaderMap12isolatedCopyEv);
 
-constexpr std::array<const char*, 95> expectedNames {
+constexpr std::array<const char*, 95> allNames {
     "Accept",
     "Accept-Charset",
     "Accept-Encoding",
@@ -198,6 +204,16 @@ constexpr std::array<const char*, 95> expectedNames {
     "X-XSS-Protection",
 };
 
+const std::vector<std::string_view> namesSince616 {"Clear-Site-Data", "Reporting-Endpoints", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site"};
+const std::vector<std::string_view> namesSince613 {
+    "Cross-Origin-Embedder-Policy",
+    "Cross-Origin-Embedder-Policy-Report-Only",
+    "Cross-Origin-Opener-Policy",
+    "Cross-Origin-Opener-Policy-Report-Only",
+    "Report-To",
+    "Service-Worker-Navigation-Preload",
+};
+
 void Require(bool condition, const char* message, std::source_location location = std::source_location::current()) {
     if (!condition) {
         std::fprintf(stderr, "HTTPHeaderMap line %u: %s\n", location.line(), message);
@@ -271,13 +287,20 @@ struct Guarded {
     }
 };
 
-void TestNames() {
+void TestNames(std::uint32_t sdkVersion, const std::vector<std::string_view>& missingNames, int contentType, int userAgent) {
+    ProgramSdkVersion::Set(sdkVersion);
+    std::vector<const char*> expectedNames;
+    std::ranges::remove_copy_if(allNames, std::back_inserter(expectedNames), [&](const char* name) { return std::ranges::find(missingNames, name) != missingNames.end(); });
+    const int count = static_cast<int>(expectedNames.size());
+    Require(count == static_cast<int>(allNames.size() - missingNames.size()), "missing names are known");
+    Require(!std::strcmp(expectedNames[contentType], "Content-Type") && !std::strcmp(expectedNames[userAgent], "User-Agent"), "published numbers");
     Guarded guarded;
     auto& map = guarded.map;
     auto value = Text("value");
-    for (int i = 0; i < 95; ++i) {
+    for (int i = 0; i < count; ++i) {
         const auto literal = nameString(i);
         Require(literal.characters && !std::strcmp(literal.characters, expectedNames[i]), "enum/name pair");
+        Require(literal.length == std::strlen(expectedNames[i]) && literal.is8Bit, "name length");
         Require(nameString(i).characters == literal.characters, "static literal lifetime");
         auto canonical = Text(expectedNames[i]);
         std::string mixed(expectedNames[i]);
@@ -304,9 +327,59 @@ void TestNames() {
         Require(!removeEnum(&map, i) && !removeString(&map, canonical), "missing removal");
         guarded.Check();
     }
+    for (const auto missing : missingNames) {
+        const auto name = Text(std::string(missing).c_str());
+        set(&map, name, value);
+        Require(!map.common.size && map.uncommon.size == 1, "a name that this WebKit does not list is uncommon");
+        Require(containsString(&map, name) && removeString(&map, name), "unlisted name");
+    }
     RequireThrows([] { nameString(-1); });
-    RequireThrows([] { nameString(95); });
+    RequireThrows([count] { nameString(count); });
     RequireThrows([] { nameString(std::numeric_limits<int>::max()); });
+}
+
+void TestRequestAndResponse(std::uint32_t sdkVersion, int listed) {
+    ProgramSdkVersion::Set(sdkVersion);
+    using SetField = void (APS5_VABI *)(void*, int, const String*);
+    using HasField = bool (APS5_VABI *)(const void*, int);
+    using GetField = String (APS5_VABI *)(const void*, int);
+    const auto setRequest = std::bit_cast<SetField>(&_ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE);
+    const auto addRequest = std::bit_cast<SetField>(&_ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE);
+    const auto addNewRequest = std::bit_cast<SetField>(&_ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE);
+    const auto hasRequest = std::bit_cast<HasField>(&_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE);
+    const auto getRequest = std::bit_cast<GetField>(&_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE);
+    const auto setResponse = std::bit_cast<SetField>(&_ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE);
+    const auto addResponse = std::bit_cast<SetField>(&_ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE);
+    const auto getResponse = std::bit_cast<GetField>(&_ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE);
+    NKWebKit::WebCoreAbi::ResourceRequestBase request{};
+    request.resourceRequestUpdated = true;
+    const auto& requestHeaders = *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
+    NKWebKit::WebCoreAbi::ResourceResponseBase response{};
+    const auto first = Text("first");
+    const auto second = Text("second");
+    for (int i = 0; i < listed; ++i) {
+        const auto name = nameString(i);
+        const String text = Text(name.characters);
+        Require(!hasRequest(&request, i), "missing request field");
+        addNewRequest(&request, i, &first);
+        addNewRequest(&request, i, &second);
+        Expect(_ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(&requestHeaders, text), u"first");
+        addRequest(&request, i, &second);
+        Expect(getRequest(&request, i), u"first, second");
+        setRequest(&request, i, &second);
+        Expect(getRequest(&request, i), u"second");
+        Require(hasRequest(&request, i), "request field");
+        setResponse(&response, i, &first);
+        addResponse(&response, i, &second);
+        Expect(_ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(&response.httpHeaderFields, text), u"first, second");
+        Expect(getResponse(&response, i), u"first, second");
+    }
+    for (const int unknown : {-1, listed}) {
+        RequireThrows([&] { setRequest(&request, unknown, &first); });
+        RequireThrows([&] { addRequest(&request, unknown, &first); });
+        RequireThrows([&] { setResponse(&response, unknown, &first); });
+        RequireThrows([&] { getResponse(&response, unknown); });
+    }
 }
 
 void TestValuesAndDuplicates() {
@@ -476,7 +549,7 @@ void TestGrowth() {
     unsigned commonCapacity = 0;
     unsigned uncommonCapacity = 0;
     for (unsigned i = 0; i < 240; ++i) {
-        auto known = Text(expectedNames[i % 95]);
+        auto known = Text(allNames[i % 95]);
         auto unknown = Text(("X-Growth-" + std::to_string(i)).c_str());
         if (i == commonCapacity) commonCapacity = std::max(6u, commonCapacity + commonCapacity / 4 + 1);
         if (i == uncommonCapacity) uncommonCapacity += uncommonCapacity / 4 + 1;
@@ -641,7 +714,14 @@ bool ProbeExports() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && !std::strcmp(argv[1], "--probe-exports")) return ProbeExports() ? 0 : 1;
-        TestNames();
+        auto namesSince610 = namesSince613;
+        namesSince610.insert(namesSince610.end(), namesSince616.begin(), namesSince616.end());
+        TestNames(0x03200000, namesSince610, 25, 75);
+        TestNames(0x08000000, namesSince616, 25, 81);
+        TestNames(0x09000000, {}, 26, 86);
+        TestRequestAndResponse(0x03200000, 84);
+        TestRequestAndResponse(0x08000000, 90);
+        TestRequestAndResponse(0x09000000, 95);
         TestValuesAndDuplicates();
         TestNullValues();
         TestUncommon();
