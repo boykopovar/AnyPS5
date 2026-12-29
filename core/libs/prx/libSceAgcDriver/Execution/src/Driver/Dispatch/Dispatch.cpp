@@ -1014,7 +1014,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
 
             std::string reason = error.what();
-            if (const auto newline = reason.find('\n'); newline != std::string::npos) reason.resize(newline);
             if (SkipRefusedDispatches()) {
                 ReportRefusedDispatch(address, reason);
                 return;
