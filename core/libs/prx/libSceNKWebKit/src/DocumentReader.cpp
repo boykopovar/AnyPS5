@@ -45,6 +45,12 @@ const Dom::Element* TitleElementOf(const Dom::Document& document) {
     return nullptr;
 }
 
+bool IsInBody(const Dom::Node& node) {
+    for (const Dom::Node* parent = node.parentNode; parent; parent = parent->parentNode)
+        if (Dom::HasElementName(*parent, Dom::ElementName::HTML_body)) return true;
+    return false;
+}
+
 std::u16string WithCollapsedSpaces(const std::u16string& text) {
     std::u16string result;
     bool space = false;
@@ -76,7 +82,11 @@ LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings
         result.document = Html::ParseTextDocument(*result.decoded.text, {true, false, caller, page}, source.url);
         return result;
     }
-    result.document = Html::ParseDocument(*result.decoded.text, {true, settings.isScriptingEnabled, caller, page}, source.url);
+    const auto check = [settings, caller](const Dom::Document& document) {
+        CheckDocument(document, settings, caller);
+        if (TitleOf(document) && IsInBody(*TitleElementOf(document))) NotImplemented_nid_no_patch((caller + ": a document with a title that a frameset removes").c_str());
+    };
+    result.document = Html::ParseDocument(*result.decoded.text, {true, settings.isScriptingEnabled, caller, page, check}, source.url);
     CheckDocument(*result.document, settings, caller);
     result.title = TitleOf(*result.document);
     result.insecureContent = Dom::UnsupportedStateOf(*result.document).insecureContent;

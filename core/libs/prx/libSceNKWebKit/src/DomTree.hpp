@@ -7,6 +7,7 @@
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -105,6 +106,7 @@ struct ParserEnvironment {
     bool isScriptingEnabled{false};
     std::string caller;
     std::optional<LoadedPage> page{};
+    std::function<void(const Document& document)> willRemoveBody{};
 };
 
 enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };

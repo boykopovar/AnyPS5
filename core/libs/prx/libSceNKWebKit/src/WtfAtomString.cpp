@@ -149,6 +149,8 @@ struct AtomEqual {
     }
 };
 
+thread_local bool hasTableEnded = false;
+
 class AtomTable {
 public:
     AtomTable() = default;
@@ -160,6 +162,7 @@ public:
             for (StringImpl* impl : released) FreeStringImpl(impl);
         }
         unmarkAtoms();
+        hasTableEnded = true;
     }
 
     StringImpl* Find(const StringView& view) const {
@@ -211,7 +214,9 @@ private:
 struct AtomTableTag;
 
 AtomTable& CurrentAtomTable() {
-    return HostThreadLocal<AtomTable, AtomTableTag>();
+    if (!hasTableEnded) return HostThreadLocal<AtomTable, AtomTableTag>();
+    thread_local AtomTable* const lateTable = new AtomTable;
+    return *lateTable;
 }
 
 String Retained(StringImpl* impl) {
