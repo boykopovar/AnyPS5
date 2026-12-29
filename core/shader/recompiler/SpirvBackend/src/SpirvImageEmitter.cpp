@@ -3392,7 +3392,7 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         gathered = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, resultNumericClass, 4), gathered, component, component, component, component);
     }
-    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && (dimension == RdnaImageDimension::Dim2D || (dimension == RdnaImageDimension::Dim2DArray && setup.layout.offset == NoImageComponent)) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
+    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && (dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DArray) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
         const auto fetched = EmitTwoDimensionalGatherLod(ctx, access, setup);
         const auto supported = GatherLodSupported(ctx, access);
         const auto scalarType = ImageScalarType(state, resultNumericClass);
