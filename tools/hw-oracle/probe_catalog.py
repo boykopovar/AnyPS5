@@ -42,7 +42,7 @@ def parse_word(value, context):
         number = value
     elif isinstance(value, str) and (DECIMAL_WORD.fullmatch(value) or HEX_WORD.fullmatch(value)):
         try:
-            number = int(value, 0)
+            number = int(value, 10 if DECIMAL_WORD.fullmatch(value) else 16)
         except ValueError as error:
             raise ValueError(f"{context} must be an unsigned 32-bit integer or numeric string") from error
     else:

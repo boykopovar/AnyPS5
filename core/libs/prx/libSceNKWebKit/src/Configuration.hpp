@@ -83,7 +83,6 @@ public:
     bool rubberBandsAtTop = true;
     double pageZoomFactor = 1.0;
     double textZoomFactor = 1.0;
-    bool supportsTextZoom = true;
     bool isClosed = false;
     bool activeDOMObjectsAndAnimationsSuspended = false;
     std::optional<std::u16string> title;
@@ -94,7 +93,7 @@ public:
     std::optional<std::u16string> applicationNameForUserAgent;
     std::optional<std::u16string> customUserAgent;
     std::optional<std::u16string> customTextEncodingName;
-    bool backgroundExtendsBeyondPage = false;
+    bool backgroundExtendsBeyondPage = true;
     std::vector<std::string> loadedSubresourceDomains;
     bool userMediaStateCleared = false;
     bool wheelEventTestMonitorCleared = false;
@@ -109,7 +108,7 @@ public:
     std::uint32_t mutedState = 0;
     bool mayStartMediaWhenInWindow = true;
     std::uint32_t mediaState = 0;
-    bool allowsRemoteInspection = false;
+    bool allowsRemoteInspection = true;
     Retained<URL> pendingAPIRequestURL;
     Retained<PageConfiguration> configuration;
     Retained<Object> preferences;

@@ -461,10 +461,8 @@ ThickLayout ComputeThickLayout(TextureTileMode tileMode, std::uint32_t format, s
 namespace {
 
 std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, std::uint32_t mipCount, bool pow2Pad, bool volume) {
-    if (!volume) return pow2Pad && mipCount > 1u ? std::bit_ceil(slices) : slices;
-    if (level == 0) return slices;
-    const auto levelSlices = std::max(slices >> level, 1u);
-    return pow2Pad ? std::bit_ceil(levelSlices) : levelSlices;
+    const auto levelSlices = volume ? std::max(slices >> level, 1u) : slices;
+    return pow2Pad && mipCount > 1u ? std::bit_ceil(levelSlices) : levelSlices;
 }
 
 bool GcnMultisampleTiled(TextureTileMode tileMode) {
@@ -724,8 +722,8 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
         auto levelWidth = std::max(descriptor.gcnPitch >> level, 1u);
         auto levelHeight = std::max(descriptor.height >> level, 1u);
         auto levelDepth = std::max(depth >> level, 1u);
-        if (descriptor.gcnPow2Pad && level != 0) {
-            levelWidth = std::bit_ceil(levelWidth);
+        if (descriptor.gcnPow2Pad && descriptor.mipCount > 1u) {
+            if (level != 0) levelWidth = std::bit_ceil(levelWidth);
             levelHeight = std::bit_ceil(levelHeight);
             levelDepth = std::bit_ceil(levelDepth);
         }
