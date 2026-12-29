@@ -654,8 +654,7 @@ bool DrawDuringLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     AgcDriver::GuestMemory::SetReadGuards(&StoreBeforePlaneRead, &StoreBeforePlaneRead);
     static_cast<void>(draw(target, true));
     AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
-    if (nextUnitReads != 0u && storeAtRead.reads + storeAtRead.nextUnitReads != 0u) return false;
-    Require(storeAtRead.reads == 0u, "the draw did not load the " + name + ", so no store came in between");
+    if (storeAtRead.reads + storeAtRead.nextUnitReads != 0u) return false;
     const auto stores = static_cast<std::uint32_t>(storeAtRead.offset / Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto samples = draw(target, false);
@@ -894,8 +893,12 @@ int main(int argc, char** argv) {
         drawBesideQueuedReads();
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
         for (const auto& entry : SliceXors) {
-            static_cast<void>(DrawDuringLoad(*device, shaders, depth, entry.first, false, 2u));
-            static_cast<void>(DrawDuringLoad(*device, shaders, depth, entry.first, true, 1u));
+            for (const bool stencil : {false, true}) {
+                if (DrawDuringLoad(*device, shaders, depth, entry.first, stencil, stencil ? 1u : 2u)) continue;
+                const auto missed = std::string("no CPU read during a draw's load of the ") + (stencil ? "stencil" : "depth") + " plane of slice " + std::to_string(entry.first);
+                Require(std::getenv("APS5_NO_HOST_IMPORT") == nullptr, missed);
+                std::puts((missed + ": a CPU store in between is not exercised").c_str());
+            }
         }
         if (AgcDriver::GuestMemory::WriteWatched() && std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             std::uint32_t pairs = 0;
