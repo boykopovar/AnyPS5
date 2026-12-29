@@ -130,15 +130,20 @@ void WaitFor(Done done, const char* message) {
     }
 }
 
-void CheckRecordedWorkReleasesTitle(Slot& slot, bool rewind) {
+struct Commands {
+    std::vector<std::uint32_t> graphics;
+    std::vector<std::uint32_t> parked;
+    std::vector<std::vector<std::uint32_t>> writes;
+};
+
+void CheckRecordedWorkReleasesTitle(Slot& slot, Commands& commands, bool rewind) {
     const std::string park = rewind ? "a REWIND" : "a WAIT_REG_MEM";
     slot = Slot{};
     slot.descriptor = {Low(slot.output.data()), High(slot.output.data()) & 0xffffu, sizeof(slot.output), 0x31016facu};
-    std::vector<std::uint32_t> graphics;
+    auto& [graphics, parked, writes] = commands;
     WriteData(graphics, &slot.graphics, 1);
     Submit(0, graphics);
     WaitFor([&] { return slot.graphics == 1; }, "submission room: queue 0 did not run its submission");
-    std::vector<std::uint32_t> parked;
     const std::array<std::uint32_t, 3> userData{Low(slot.descriptor.data()), High(slot.descriptor.data()), 1u};
     Dispatch(parked, SpinCode.data(), userData);
     const auto control = parked.size() + 1;
@@ -148,7 +153,7 @@ void CheckRecordedWorkReleasesTitle(Slot& slot, bool rewind) {
     Submit(0x20, parked);
     const volatile void* awaited = rewind ? &parked[control] : &slot.label;
     WaitFor([&] { return Awaited(awaited); }, "submission room: queue 0x20 did not reach its wait on the title");
-    std::vector<std::vector<std::uint32_t>> writes(Submissions);
+    writes.resize(Submissions);
     const auto started = std::chrono::steady_clock::now();
     for (std::size_t index = 0; index < Submissions; ++index) {
         WriteData(writes[index], &slot.written[index], 1);
@@ -180,16 +185,18 @@ int main() {
         if (!probe) return VulkanTestSkipped;
         probe.reset();
         GuestBlock block;
-        for (const bool rewind : {false, true}) CheckRecordedWorkReleasesTitle(block.Data(), rewind);
+        std::array<Commands, 2> commands;
+        bool passed = true;
+        try {
+            for (const bool rewind : {false, true}) CheckRecordedWorkReleasesTitle(block.Data(), commands[rewind ? 1u : 0u], rewind);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            passed = false;
+        }
         AgcDriverShutdown_nid_postfix();
-        return 0;
+        return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
-        try {
-            AgcDriverShutdown_nid_postfix();
-        } catch (const std::exception& shutdown) {
-            std::cerr << shutdown.what() << '\n';
-        }
         return 1;
     }
 }
