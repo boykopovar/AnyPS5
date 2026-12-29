@@ -45,6 +45,10 @@ target_include_directories(agc_driver_graphics_tests PRIVATE
         ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
 )
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(agc_driver_graphics_tests PRIVATE $<$<CONFIG:Release>:-O1>)
+endif()
+
 target_link_libraries(agc_driver_graphics_tests PRIVATE
         libSceAgcDriver
         libc

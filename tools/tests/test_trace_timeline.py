@@ -243,6 +243,22 @@ class TimelineTests(unittest.TestCase):
         self.assertAlmostEqual(first["w"], 500.0)
         self.assertEqual(tiny["w"], 1.0)
 
+    def test_clipped_bars_keep_full_duration_and_name_the_clipped_edges(self):
+        items = [complete(1, "Long", 0, 10000), complete(1, "Inner", 4000, 1000), complete(1, "Head", 0, 4000)]
+        slices = trace_timeline.window_slices(trace_of(items), 3000, 6000)
+        laid = trace_timeline.layout(slices, 3000, 6000, 1000)
+        long_bar = next(bar for bar in laid["bars"] if bar["name"] == "Long")
+        inner = next(bar for bar in laid["bars"] if bar["name"] == "Inner")
+        head = next(bar for bar in laid["bars"] if bar["name"] == "Head")
+        self.assertEqual((long_bar["ms"], long_bar["full_ms"], long_bar["clipped"]), (3.0, 10.0, "both"))
+        self.assertEqual((head["ms"], head["full_ms"], head["clipped"]), (1.0, 4.0, "left"))
+        self.assertEqual((inner["ms"], inner["full_ms"], inner["clipped"]), (1.0, 1.0, None))
+        self.assertAlmostEqual(long_bar["w"], 1000.0)
+        rendered = trace_timeline.svg(laid)
+        self.assertIn("Long (3.000 ms visible of 10.000 ms, clipped at both edges), tid 1", rendered)
+        self.assertIn("Head (1.000 ms visible of 4.000 ms, clipped at its left edge), tid 1", rendered)
+        self.assertIn("Inner (1.000 ms), tid 1", rendered)
+
     def test_layout_orders_rows_by_thread_name(self):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000)
         self.assertEqual(laid["threads"], [("presenter", 0), ("queue worker", trace_timeline.ROW_HEIGHT)])

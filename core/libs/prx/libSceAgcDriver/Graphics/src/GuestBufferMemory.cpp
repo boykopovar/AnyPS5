@@ -8507,7 +8507,6 @@ constexpr std::uint32_t ResidentPromoteAfter = 8;
 constexpr std::uint32_t ResidentRefused = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint64_t ResidentMinBytes = 65536;
 constexpr std::uint64_t ResidentShadowMaxBytes = std::uint64_t{16} << 20;
-constexpr std::uint64_t ResidentBudgetBytes = std::uint64_t{256} << 20;
 ResidentCopyHook residentCopyHook = nullptr;
 
 std::uint64_t residentShadowBytes(const ResidentRanges& residents) {
@@ -8607,7 +8606,7 @@ std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t beg
         if (only) heat = ResidentRefused;
         return nullptr;
     };
-    if (residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > ResidentBudgetBytes) return refuse();
+    if (residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > context.memoryPolicy.residentBudget) return refuse();
     const auto topology = guestTopology(begin, end);
     if (!singleGuestView(topology, begin, end)) {
         ++residents.refusedAliased;

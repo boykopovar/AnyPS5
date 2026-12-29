@@ -66,8 +66,10 @@
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,13 +78,38 @@
 
 namespace NKWebKit {
 
+class FirstError;
 class Page;
 
 struct WebProcess {
+    using Answer = std::function<void(bool isFromWebPage)>;
+
+    WebProcess() = default;
+    WebProcess(const WebProcess&) = delete;
+    WebProcess& operator=(const WebProcess&) = delete;
+    ~WebProcess();
+
     bool launched = false;
     bool running = false;
     std::int32_t identifier = 0;
+    Retained<Object> context;
     std::vector<Page*> pages;
+    std::size_t shutdownPreventingScopes = 0;
+    bool hasCommittedLoad = false;
+    bool hasCommittedLoadBesidesAbout = false;
+    std::optional<std::string> site;
+
+    std::uint64_t Ask(Answer answer);
+    void AnswerQuestion(std::uint64_t question);
+    void AnswerOpenQuestions();
+    void End();
+    void MaybeShutDown() {
+        if (pages.empty() && shutdownPreventingScopes == 0) End();
+    }
+
+private:
+    std::map<std::uint64_t, Answer> openQuestions;
+    std::uint64_t lastQuestion = 0;
 };
 
 struct DocumentLoad {
@@ -91,6 +118,7 @@ struct DocumentLoad {
     std::string mimeType;
     std::optional<std::u16string> title;
     bool usesDefaultEncoding = false;
+    bool isReadAtEnd = false;
     bool isEmpty = false;
     bool usesNetwork = false;
 };
@@ -112,12 +140,15 @@ public:
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
+    void AskWebPage(WebProcess::Answer answer, bool endsWithCommit);
+    void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
     void RequireNoPages(const char* function) const;
     std::shared_ptr<WebProcess> EnsureRunningProcess(const char* function);
     std::vector<Page*> RelatedPages() const;
     std::int32_t ProcessIdentifier() const;
+    Object& Context() const;
 
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
@@ -130,20 +161,31 @@ private:
         Page* page;
     };
 
+    struct Question {
+        std::uint64_t identifier;
+        WebProcess::Answer answer;
+        bool endsWithCommit;
+    };
+
     bool hasRunningProcess() const;
     void post(std::function<void(PageLoader&)> message);
+    void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
+    void answerQuestion(std::uint64_t question, bool isFromWebPage);
+    void endQuestions();
+    void endQuestionsWithCommit();
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
     void resetStateAfterProcessExited();
-    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch);
+    static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
+    bool swapsProcess(const std::string& address) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
-    void didCreateMainFrame();
+    void didCreateMainFrame(bool isFocused);
     void decidePolicyForNavigationAction(const Load& load);
     void didStartProgress();
     void didFinishProgress();
@@ -169,11 +211,14 @@ private:
     std::optional<WKPageLoaderClientV6> loaderClient;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
+    bool isWebPageClosed = false;
     bool lostDocument = false;
     bool lostPagedDocument = false;
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;
+    std::vector<Question> openQuestions;
+    std::uint64_t lastQuestion = 0;
 
     Load policyLoad;
     Load provisionalLoad;

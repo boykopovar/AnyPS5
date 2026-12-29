@@ -15,6 +15,20 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <chrono>
+#include <thread>
+#endif
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -140,6 +154,25 @@ bool Recorded(const char* guest) {
     return std::find(paths.begin(), paths.end(), ResolvePath_nid_no_patch(guest).lexically_normal()) != paths.end();
 }
 
+#ifdef _WIN32
+void CheckBriefLock(int context, int handle) {
+    const HANDLE reader = CreateFileW(StatePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Require(reader != INVALID_HANDLE_VALUE, "open the record as another program does");
+    std::thread release([reader] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CloseHandle(reader);
+    });
+    int platinum = -1, result = -1;
+    try {
+        result = sceNpTrophyUnlockTrophy(context, handle, 0, &platinum);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+    }
+    release.join();
+    Require(result == 0 && Read(StatePath) == "0\n1\n", "a reader that closed the record soon after lost the unlock");
+}
+#endif
+
 void TestSyncedRecord(int handle) {
     std::filesystem::remove_all(StatePath.parent_path());
     SyncWrittenPaths_nid_no_patch();
@@ -148,6 +181,9 @@ void TestSyncedRecord(int handle) {
     Require(!Recorded("/_trophy/trophy03.1"), "registration recorded a write");
     int platinum = -1;
     Require(sceNpTrophyUnlockTrophy(context, handle, 1, &platinum) == 0 && Read(StatePath) == "1\n", "store the synced unlock");
+#ifdef _WIN32
+    CheckBriefLock(context, handle);
+#endif
     Require(Recorded("/_trophy/trophy03.1"), "sceKernelSync does not flush the unlock record");
     Require(Recorded("/_trophy"), "sceKernelSync does not flush the new trophy directory");
     Require(sceNpTrophyDestroyContext(context) == 0, "destroy the synced record context");
