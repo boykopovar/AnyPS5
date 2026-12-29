@@ -156,12 +156,16 @@ std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
 
 std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size, std::uint32_t scModeCntl1) {
     if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpContextControl, {0x80000000u, 0x80000000u});
+    std::array<std::uint32_t, HwInitPacketWords> local{};
+    auto* at = Emit(local.data(), OpContextControl, {0x80000000u, 0x80000000u});
     at = Emit(at, OpClearState, {0});
     at = Emit(at, OpAcquireMem, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
     at = DefaultState(at, scModeCntl1);
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    const GuestArena::HostWrite scope(cmd, sizeof(local));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 constexpr std::array<std::uint32_t, 124> BaseHardwareState350 = [] {
