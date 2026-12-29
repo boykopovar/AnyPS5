@@ -1,5 +1,6 @@
 #include <relinker/pipeline/RedZoneFraming.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
+#include <codegen/CodegenException.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <iterator>
@@ -27,7 +28,15 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
     std::vector<Codegen::RedZoneDisplacement> displacements;
     Codegen::RedZoneStoreGuards storeGuards;
     for (const auto& header : headers) if (header.Type == 1) storeGuards.TableSegments.push_back(header);
-    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, true, tableSegments, &storeGuards);
+    std::vector<Codegen::TrampolineSite> framed;
+    try {
+        framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, true, tableSegments, &storeGuards);
+    } catch (const Codegen::CodegenException& error) {
+        if (required) throw;
+        ++coverage.ImagesWithoutBounds;
+        message("Red-zone framing: " + label + " is not framed: " + error.what() + '\n');
+        return {};
+    }
     for (const auto& moved : displacements) {
         if (moved.Offset > bytes.size() || moved.Bytes.size() > bytes.size() - moved.Offset)
             throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);

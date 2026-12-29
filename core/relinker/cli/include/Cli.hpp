@@ -21,6 +21,7 @@ struct Args {
     bool toRosettaReportHostFeatures = false;
     bool toAvx = false;
     bool frameRedZone = false;
+    bool noFrameRedZone = false;
     bool writeRegistry = false;
     bool toWindows = false;
     bool toMacos = false;
@@ -49,6 +50,8 @@ struct Args {
     std::set<std::string> executableModules;
     std::vector<std::string> moduleDirectories;
     std::vector<std::string> executables;
+
+    bool FramesRedZone() const { return toWindows && !noFrameRedZone; }
 };
 
 Args ParseArgs(int argc, char* argv[]);

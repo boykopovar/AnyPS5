@@ -18,6 +18,7 @@ struct ConversionOptions {
     bool ToRosettaReportHostFeatures = false;
     bool ToAvx = false;
     bool FrameRedZone = false;
+    bool RequireRedZoneBounds = false;
     bool SkipSyscallCheck = false;
     bool TrapSdkSyscallStubs = false;
     bool FunctionSymbolRoots = false;

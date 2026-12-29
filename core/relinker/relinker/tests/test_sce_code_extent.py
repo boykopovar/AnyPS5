@@ -443,7 +443,10 @@ def main():
             run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
                 expected_output=red_zone_framed(2 if switch or gap_data else 1))
             assert red_zone_record(work / ("sce-red-zone-" + name + ".out")) == (1, 0, 0), name
-        run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows"])
+        run(relinker, work, "sce-red-zone-by-default", red_zone_fixture(False, False), flags=["--windows"],
+            expected_output=red_zone_framed(1))
+        assert red_zone_record(work / "sce-red-zone-by-default.out") == (1, 0, 0)
+        run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows", "--no-frame-red-zone"])
         assert red_zone_record(work / "sce-red-zone-without-framing.out") is None
         run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
             flags=["--windows", "--to-intel", "--frame-red-zone"],
