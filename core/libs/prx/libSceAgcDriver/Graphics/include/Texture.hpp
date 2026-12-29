@@ -749,6 +749,23 @@ private:
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage);
+    struct SharedReadTrap {
+        SharedReadTrap(std::uint64_t address, std::size_t bytes);
+        SharedReadTrap(const SharedReadTrap&) = delete;
+        SharedReadTrap& operator=(const SharedReadTrap&) = delete;
+        ~SharedReadTrap();
+        void Release() const;
+
+        std::uint64_t address;
+        std::size_t bytes;
+        mutable std::atomic<bool> released{false};
+    };
+
+    void releaseOwnReadTrap(bool shared = false) const;
+    void takeReadTraps(const StorageTexture& source, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& superseded) const;
+    bool guardsReads() const;
+    bool takenOwnReadTrap() const;
+    bool sharesReadTrap(const StorageTexture& other) const;
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
@@ -1095,6 +1112,8 @@ private:
     bool holdsSlot = false;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
+    mutable std::atomic<bool> holdsTakenTraps{false};
+    mutable std::vector<std::shared_ptr<const SharedReadTrap>> takenReadTraps;
     mutable std::uint64_t readTrapGeneration = 0;
     bool drawnWhole = false;
     bool drawingTarget = false;
