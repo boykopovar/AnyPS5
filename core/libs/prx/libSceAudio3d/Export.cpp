@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
@@ -152,6 +153,7 @@ struct Audio3dPort {
     std::uint32_t next_object_id = 0;
     std::uint64_t next_pcm_seq = 0;
     std::uint64_t flushing_pcm_seq = 0;
+    GuestAudio3dTest::FlushGate* flush_gate = nullptr;
     float late_reverb_level = 0.0f;
     float downmix_spread_radius = 1.0f;
     std::map<std::uint32_t, Audio3dObject> objects;
@@ -452,6 +454,7 @@ int APS5_VABI sceAudio3dTerminate() {
 int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
     const int result = [&] {
         std::unique_lock lock(g_mutex);
+        if (auto* gate = std::exchange(g_port.flush_gate, nullptr)) gate->advance.release();
         for (;;) {
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
             if (g_port.parameter_buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
@@ -860,6 +863,7 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
             handle = g_port.audio_out_handle = opened;
             g_port.audio_out_generation = generation;
         }
+        GuestAudio3dTest::FlushGate* gate = nullptr;
         {
             std::lock_guard lock(g_mutex);
             associated.reserve(g_port.audio_out_ports.size());
@@ -875,6 +879,7 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
                 g_port.flushing_mixed = mixed.size();
             }
             g_port.flushing_pcm_seq = g_port.next_pcm_seq;
+            gate = g_port.flush_gate;
         }
         const auto finish = [&](bool completed, bool staleMixedOutput) {
             std::lock_guard lock(g_mutex);
@@ -899,6 +904,10 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
         int submitted = 0;
         bool staleMixedOutput = false;
         try {
+            if (gate != nullptr) {
+                gate->snapshot.release();
+                if (!gate->advance.try_acquire_for(std::chrono::seconds(10))) throw std::runtime_error("Audio3d: timed out waiting for the test advance");
+            }
             if (handle != 0) {
                 submitted = SubmitFrames(handle, generation, mixed, true);
                 staleMixedOutput = submitted == AUDIO_OUT_ERROR_INVALID_PORT;
@@ -1210,4 +1219,9 @@ int APS5_VABI sceAudio3dGetSpeakerArrayMixCoefficients2(AudioOut2SpeakerArrayHan
     return sceAudioOut2GetSpeakerArrayCoefficients(handle, pos, spread, coefficients, num_coefficients, height_aware, downmix_spread_radius);
 }
 
+}
+
+void GuestAudio3dTest::SetFlushGate_nid_no_patch(FlushGate* gate) {
+    std::lock_guard lock(g_mutex);
+    g_port.flush_gate = gate;
 }

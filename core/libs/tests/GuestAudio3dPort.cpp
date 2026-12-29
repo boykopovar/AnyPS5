@@ -3,7 +3,6 @@
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -1026,17 +1025,6 @@ void CheckFlushRetainsConcurrentObjectPcm(bool advanceDuringFlush) {
     std::uint32_t obj = 0;
     Require(sceAudio3dObjectReserve(0, &obj) == 0 && obj == 1, "reserve object for concurrent flush");
 
-    const int audioOutHandle = sceAudioOutOpen(SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
-    Require(audioOutHandle > 0 && sceAudioOutClose(audioOutHandle) == 0,
-            "identify the audio out handle for concurrent flush");
-
-    Require(sceAudio3dPortAdvance(0) == 0, "advance warmup frame");
-    Require(sceAudio3dPortFlush(0) == 0, "flush warmup frame");
-
-    std::uint64_t beforeTime = 0;
-    Require(sceAudioOutGetLastOutputTime(audioOutHandle, &beforeTime) == 0 && beforeTime != 0,
-            "read output time after warmup flush");
-
     for (std::uint32_t i = 0; i < silentFrames; ++i) {
         Require(sceAudio3dPortAdvance(0) == 0, "advance silent frame before concurrent flush");
     }
@@ -1050,32 +1038,14 @@ void CheckFlushRetainsConcurrentObjectPcm(bool advanceDuringFlush) {
     const Audio3dPcm postDesc{1, postFlushPcm.data(), parameters.granularity};
     const Audio3dAttribute postAttr{1, 0, &postDesc, sizeof(postDesc)};
 
-    std::atomic<bool> flushFinished{false};
+    GuestAudio3dTest::FlushGate gate;
+    GuestAudio3dTest::SetFlushGate_nid_no_patch(&gate);
     int flushResult = -1;
-    std::thread flushThread([&] {
-        flushResult = sceAudio3dPortFlush(0);
-        flushFinished.store(true, std::memory_order_release);
-    });
-
-    std::uint64_t currentTime = beforeTime;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (currentTime == beforeTime && std::chrono::steady_clock::now() < deadline) {
-        Require(sceAudioOutGetLastOutputTime(audioOutHandle, &currentTime) == 0,
-                "poll output time during concurrent flush");
-        if (currentTime == beforeTime) {
-            std::this_thread::yield();
-        }
-    }
-    Require(currentTime != beforeTime, "concurrent flush must enter AudioOut submission");
-
-    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &postAttr) == 0, "queue object pcm during flush submission");
-    Require(!flushFinished.load(std::memory_order_acquire),
-            "post-flush object pcm must be enqueued before flush finishes");
-    std::uint32_t level = 0;
-    Require(sceAudio3dPortGetQueueLevel(0, &level, nullptr) == 0 && level == silentFrames,
-            "flush must still be in flight after concurrent object pcm enqueue");
-
-    if (advanceDuringFlush) Require(sceAudio3dPortAdvance(0) == 0, "advance with a spare slot during flush");
+    std::thread flushThread([&] { flushResult = sceAudio3dPortFlush(0); });
+    Require(gate.snapshot.try_acquire_for(std::chrono::seconds(5)), "flush must take its object pcm snapshot");
+    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &postAttr) == 0, "queue object pcm after the flush snapshot");
+    RequireLevel(silentFrames, advanceDuringFlush ? 1 : 0, "the flush holds the queued frames until advance enters");
+    Require(sceAudio3dPortAdvance(0) == (advanceDuringFlush ? 0 : NOT_READY), "advance during flush requires a spare slot");
     flushThread.join();
     Require(flushResult == 0, "concurrent flush must succeed");
 
