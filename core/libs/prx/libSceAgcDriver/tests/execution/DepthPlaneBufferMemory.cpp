@@ -474,7 +474,7 @@ public:
     QueuedRead(std::uint64_t address, std::size_t bytes) {
         Queue().Enqueue([this] {
             running.release();
-            static_cast<void>(finish.try_acquire_for(std::chrono::seconds(30)));
+            finish.acquire();
         }, {});
         running.acquire();
         Queue().Enqueue([] {}, {}, 0, {}, {{address, address + bytes}});

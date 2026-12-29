@@ -1174,6 +1174,7 @@ void CheckDeferredSharedImports() {
     Require(MarkWritten(second, 4) != 0, "GPU write next to fresh pages failed");
     Require(UnchangedSinceCollected(second, 4, before), "fresh neighbors were stamped as new CPU writes over a collected page");
     Require(StoredOver(second + 8 * 4096, 4096, before), "fresh neighbor history was lost");
+    Require(!CpuStoredSince(second, Block, before), "fresh neighbors of a GPU write were reported as CPU stores");
     const std::array<std::uint64_t, 1> generations{before};
     std::array<std::uint8_t, 1> changed{};
     std::array<std::uint8_t, 1> cpu{};

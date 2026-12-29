@@ -369,7 +369,7 @@ void DrawDuringReload(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     Require(planeStore.reads >= 2u, "the bind that draws did not reload the plane");
     if (leavesWatch) AgcDriver::GuestMemory::Unwatch(address, Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    Draw(device, shaders, taking, {}, extent, pixels);
+    Draw(device, shaders, taking, {.depthCompare = VK_COMPARE_OP_EQUAL, .minDepth = 0.75f, .maxDepth = 0.75f}, extent, pixels);
     std::size_t lost = 0;
     for (std::size_t at = 0; at < static_cast<std::size_t>(extent.width) * extent.height; ++at) lost += std::to_integer<std::uint8_t>(pixels[at * 4u]) != 255u;
     Require(lost == 0u, "PS4 depth tile mode " + std::to_string(static_cast<int>(second)) + ": " + std::to_string(lost) + " of " + std::to_string(extent.width * extent.height) + " texels lost the draw of a bind that reloaded the plane while the guest stored into it" + (leavesWatch ? ", once the plane left the write watch" : ""));

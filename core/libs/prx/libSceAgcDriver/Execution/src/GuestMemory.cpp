@@ -2480,7 +2480,7 @@ void noteWrittenRun(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end, s
     if (runs.kind == StampKind::Driver) runs.tracker.noteWalkStore(begin, end, generation);
     else if (changed && runs.kind != StampKind::ImportWindow) {
         runs.tracker.noteCpuStore(begin, end, generation);
-        runs.tracker.noteProvenStore(begin, end, generation);
+        if (runs.kind != StampKind::Fresh) runs.tracker.noteProvenStore(begin, end, generation);
     }
     else runs.tracker.noteCpuTouch(begin, end, generation);
 }
