@@ -1424,6 +1424,33 @@ class SymbolizeSamplesTests(unittest.TestCase):
                     {"name": "libSceAgcDriver.prx", "candidate_accepted": timestamp == TIMESTAMP,
                      "identity_recorded": True, "identity_matches": timestamp == TIMESTAMP}])
 
+    def test_tied_inclusive_rankings_are_stable_across_hash_seeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            samples = Path(directory) / "samples.txt"
+            samples.write_text("B;leaf 1\nA;leaf 1\n", encoding="utf-8")
+            command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", directory,
+                       "--top", "2"]
+            outputs = []
+            reports = []
+            for seed in ("1", "2", "3", "42", "123"):
+                environment = os.environ.copy()
+                environment["PYTHONHASHSEED"] = seed
+                result = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(result.stdout)
+                result = subprocess.run(command + ["--json"], capture_output=True, text=True,
+                                        env=environment, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reports.append(json.loads(result.stdout))
+
+        self.assertTrue(all(output == outputs[0] for output in outputs))
+        self.assertIn("leaf", outputs[0])
+        self.assertTrue(all(report == reports[0] for report in reports))
+        self.assertEqual(reports[0]["self"], [{"symbol": "leaf", "count": 2}])
+        self.assertEqual(reports[0]["inclusive"], [{"symbol": "leaf", "count": 2},
+                                                   {"symbol": "A", "count": 1}])
+
+
     def test_hex_and_ascii_digit_predicates(self):
         for value in ("0", "ff", "0x1F", "0XaB", "DEADbeef"):
             self.assertTrue(symbolize_samples.is_hex(value), value)
@@ -1974,6 +2001,22 @@ class WindowHelperTests(unittest.TestCase):
         self.assertEqual(report["samples"], 4)
         self.assertEqual(report["self"], [{"symbol": "WORK", "count": 3}])
         self.assertEqual(report["modules"], [])
+
+    def test_top_sample_report_exposes_omitted_self_symbol_coverage(self):
+        samples = symbolize_samples.Samples()
+        samples.total["samples"] = 100
+        samples.self_counts = collections.Counter({("a.dll", "0x10"): 50,
+                                                   ("b.dll", "0x20"): 25,
+                                                   ("c.dll", "0x30"): 5})
+        samples.inclusive = samples.self_counts.copy()
+
+        lines = symbolize_samples.summarize(FakeSymbolizer(), samples, top=1)
+        report = symbolize_samples.json_report(FakeSymbolizer(), samples, top=1)
+
+        self.assertIn("self ranking omitted: 2 symbols (30 samples)", lines)
+        self.assertEqual(report["samples"], 100)
+        self.assertEqual(report["self_omitted"], {"symbols": 2, "samples": 30})
+        self.assertEqual(sum(row["count"] for row in report["self"]) + report["self_omitted"]["samples"], 80)
 class HeaderWindowTests(unittest.TestCase):
     def test_read_headers_marks_a_repeated_module_name_as_ambiguous(self):
         for repeated in (

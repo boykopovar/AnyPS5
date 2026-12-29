@@ -25,6 +25,8 @@ enum class WaitKind {
     Sema,
     EventFlag,
     SyncOnAddress,
+    RwReader,
+    RwWriter,
 };
 
 struct Worker {
@@ -42,6 +44,24 @@ struct Worker {
 static std::atomic<bool> handlerEntered{false};
 static std::atomic<bool> handlerMayExit{false};
 static std::uint64_t syncWord = 0;
+
+static constexpr int UmtxRwRdlock = 12;
+static constexpr int UmtxRwWrlock = 13;
+static constexpr int UmtxRwUnlock = 14;
+
+struct Urwlock {
+    std::uint32_t state;
+    std::uint32_t flags;
+    std::uint32_t blockedReaders;
+    std::uint32_t blockedWriters;
+    std::uint32_t spare[4];
+};
+
+static Urwlock rwlock{};
+
+static void RwlockOp(int operation) {
+    Check(_umtx_op_nid_postfix(&rwlock, operation, 0, nullptr, nullptr) == 0, "rwlock operation");
+}
 
 static void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
@@ -64,6 +84,9 @@ static void* APS5_VABI Waiter(void* opaque) {
         Check(sceKernelWaitSema(worker.sema, worker.need, nullptr) == 0, "semaphore wait");
     } else if (worker.kind == WaitKind::EventFlag) {
         Check(sceKernelWaitEventFlag(worker.flag, 1, worker.waitMode, nullptr, nullptr) == 0, "event flag wait");
+    } else if (worker.kind == WaitKind::RwReader || worker.kind == WaitKind::RwWriter) {
+        RwlockOp(worker.kind == WaitKind::RwReader ? UmtxRwRdlock : UmtxRwWrlock);
+        RwlockOp(UmtxRwUnlock);
     } else {
         const int result = sceKernelSyncOnAddressWait(worker.address, 0, nullptr, nullptr);
         Check(result == 0 || result == SCE_KERNEL_ERROR_EAGAIN, "sync-on-address wait");
@@ -95,6 +118,56 @@ static void ExitFromHandler(Worker& worker) {
 }
 
 static void Join(Worker& worker) { Check(scePthreadJoin(worker.thread, nullptr) == 0, "join"); }
+
+static void StartRwlockWaiter(Worker& worker, WaitKind kind, std::uint32_t count = 1) {
+    worker.kind = kind;
+    Start(worker);
+    std::atomic_ref<std::uint32_t> blocked(kind == WaitKind::RwWriter ? rwlock.blockedWriters : rwlock.blockedReaders);
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (blocked.load() != count) {
+        Check(std::chrono::steady_clock::now() < deadline, "the thread did not wait for the rwlock");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+static void RwlockWriterExit() {
+    Worker exiting, reader;
+    RwlockOp(UmtxRwRdlock);
+    StartRwlockWaiter(exiting, WaitKind::RwWriter);
+    StartRwlockWaiter(reader, WaitKind::RwReader);
+    EnterHandler(exiting);
+    ExitFromHandler(exiting);
+    Await(reader.woke, "a reader kept waiting behind the exited writer");
+    Join(reader);
+    Join(exiting);
+    RwlockOp(UmtxRwUnlock);
+    Check(rwlock.state == 0 && rwlock.blockedWriters == 0 && rwlock.blockedReaders == 0, "rwlock not idle");
+}
+
+static void RwlockWokenWriterExit() {
+    Worker exiting, writer;
+    RwlockOp(UmtxRwRdlock);
+    StartRwlockWaiter(exiting, WaitKind::RwWriter);
+    StartRwlockWaiter(writer, WaitKind::RwWriter, 2);
+    EnterHandler(exiting);
+    RwlockOp(UmtxRwUnlock);
+    ExitFromHandler(exiting);
+    Await(writer.woke, "the wake did not pass to the remaining writer");
+    Join(writer);
+    Join(exiting);
+    Check(rwlock.state == 0 && rwlock.blockedWriters == 0, "the exited writer still counts as waiting");
+}
+
+static void RwlockReaderExit() {
+    Worker exiting;
+    RwlockOp(UmtxRwWrlock);
+    StartRwlockWaiter(exiting, WaitKind::RwReader);
+    EnterHandler(exiting);
+    ExitFromHandler(exiting);
+    Join(exiting);
+    Check(rwlock.blockedReaders == 0, "the exited reader still counts as waiting");
+    RwlockOp(UmtxRwUnlock);
+}
 
 static void SemaQueued() {
     KernelSema sem = nullptr;
@@ -168,7 +241,17 @@ static void SemaSignaled() {
     Check(sceKernelDeleteSema(sem) == 0, "delete semaphore");
 }
 
-static void EventFlagSignaled() {
+extern "C" int APS5_Test_GetEventFlagWaiterCount(KernelEventFlag handle);
+
+static void AwaitFlagWaiters(KernelEventFlag flag, int expected) {
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (APS5_Test_GetEventFlagWaiterCount(flag) != expected) {
+        Check(std::chrono::steady_clock::now() < deadline, "the thread did not wait for the event flag");
+        std::this_thread::yield();
+    }
+}
+
+static void CheckEventFlagHandoff(bool partialClear) {
     KernelEventFlag flag = nullptr;
     Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
     Worker exiting, waiting;
@@ -176,16 +259,22 @@ static void EventFlagSignaled() {
     exiting.flag = waiting.flag = flag;
     exiting.waitMode = waiting.waitMode = 0x22;
     Start(exiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitFlagWaiters(flag, 1);
     EnterHandler(exiting);
     Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
+    if (partialClear) Check(sceKernelClearEventFlag(flag, 1) == 0, "keep the granted bit");
     Start(waiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitFlagWaiters(flag, 2);
     ExitFromHandler(exiting);
     Await(waiting.woke, "the event flag bits taken by the exiting waiter were lost");
     Join(waiting);
     Join(exiting);
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void EventFlagSignaled() {
+    CheckEventFlagHandoff(false);
+    CheckEventFlagHandoff(true);
 }
 
 static void SemaHeadExitWakesNext() {
@@ -265,23 +354,30 @@ static void EventFlagClearedBeforeGrant() {
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
 }
 
-static void EventFlagCleared() {
+static void CheckEventFlagClear(std::uint32_t mode, std::uint64_t pattern, std::uint64_t mask, std::uint64_t expected) {
     KernelEventFlag flag = nullptr;
     Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
     Worker exiting;
     exiting.kind = WaitKind::EventFlag;
     exiting.flag = flag;
-    exiting.waitMode = 0x22;
+    exiting.waitMode = mode;
     Start(exiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitFlagWaiters(flag, 1);
     EnterHandler(exiting);
-    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
-    Check(sceKernelClearEventFlag(flag, 0) == 0, "clear event flag");
+    Check(sceKernelSetEventFlag(flag, pattern) == 0, "set event flag");
+    Check(sceKernelClearEventFlag(flag, mask) == 0, "clear event flag");
     ExitFromHandler(exiting);
     Join(exiting);
     std::uint64_t remaining = 0;
-    Check(sceKernelPollEventFlag(flag, 1, 2, &remaining) == SCE_KERNEL_ERROR_EBUSY, "a clear did not keep the cleared bits out");
+    const auto result = sceKernelPollEventFlag(flag, pattern, 2, &remaining);
+    Check(result == (expected ? 0 : SCE_KERNEL_ERROR_EBUSY) && remaining == expected, "unexpected bits after a clear");
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void EventFlagCleared() {
+    CheckEventFlagClear(0x22, 1, 0, 0);
+    CheckEventFlagClear(0x12, 3, 2, 2);
+    CheckEventFlagClear(0x22, 1, UINT64_MAX, 1);
 }
 
 static void SyncOnAddressWoken() {
@@ -307,6 +403,9 @@ int main(int argc, char** argv) {
     const std::string_view name = argv[1];
     if (name == "sema_queued") SemaQueued();
     else if (name == "evf_queued") EventFlagQueued();
+    else if (name == "rw_writer") RwlockWriterExit();
+    else if (name == "rw_woken_writer") RwlockWokenWriterExit();
+    else if (name == "rw_reader") RwlockReaderExit();
     else if (name == "sync_queued") SyncOnAddressQueued();
     else if (name == "sema_signaled") SemaSignaled();
     else if (name == "sema_head_exit") SemaHeadExitWakesNext();

@@ -24,6 +24,9 @@ struct FilesystemForwards_nid_no_patch {
     int (APS5_VABI* posixStat)(const char*, FileStat*);
     int (APS5_VABI* posixRmdir)(const char*);
     bool (*pathIdentity)(const char*, File::FileIdentity*);
+    int (APS5_VABI* posixLstat)(const char*, FileStat*);
+    int (APS5_VABI* ftruncate)(int, std::int64_t);
+    int (APS5_VABI* posixMkdir)(const char*, std::uint16_t);
 };
 
 extern "C" void RegisterFilesystemForwards_nid_no_patch(const FilesystemForwards_nid_no_patch* forwards);
