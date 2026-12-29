@@ -89,16 +89,12 @@ bool IsTemporaryMountPoint(const AppContentMountPoint& mountPoint) {
     return std::strncmp(mountPoint.data, TEMPORARY_MOUNT_POINT, sizeof(mountPoint.data)) == 0;
 }
 
-std::atomic<std::uint64_t> download0QuotaMiB{0};
-std::once_flag download0QuotaOnce;
 std::atomic<std::uint64_t> download1QuotaBytes{0};
 std::atomic<std::uint64_t> download2QuotaBytes{0};
 
 std::atomic<std::uint64_t>& Download0QuotaMiB() {
-    std::call_once(download0QuotaOnce, [] {
-        download0QuotaMiB.store(GetAppDownloadDataSizeMiB_nid_postfix());
-    });
-    return download0QuotaMiB;
+    static std::atomic<std::uint64_t> quota{GetAppDownloadDataSizeMiB_nid_postfix()};
+    return quota;
 }
 
 int UpdateDownloadQuota(const char* mountPoint, std::atomic<std::uint64_t>& quota, std::uint64_t requested, bool expand) {
@@ -285,13 +281,20 @@ int APS5_VABI sceAppContentGetAddcontInfoList(uint32_t serviceLabel, AppContentA
     const auto& entries = AddonEntries();
     std::uint32_t hits = static_cast<std::uint32_t>(entries.size());
     const int savedErrno = errno;
+    if (!GuestWritable_nid_no_patch(hitNum, sizeof(hits))) {
+        return SCE_APP_CONTENT_ERROR_PARAMETER;
+    }
     if (list && listNum > 0) {
         const auto count = std::min<std::size_t>(listNum, entries.size());
         if (count > 0) {
+            const std::size_t listBytes = count * sizeof(AppContentAddcontInfo);
+            if (!GuestWritable_nid_no_patch(list, listBytes)) {
+                return SCE_APP_CONTENT_ERROR_PARAMETER;
+            }
             std::vector<AppContentAddcontInfo> infos;
             infos.reserve(count);
             for (std::size_t i = 0; i < count; ++i) infos.push_back(entries[i].info);
-            if (!GuestCopyOut_nid_no_patch(list, infos.data(), infos.size() * sizeof(AppContentAddcontInfo))) {
+            if (!GuestCopyOut_nid_no_patch(list, infos.data(), listBytes)) {
                 errno = savedErrno;
                 return SCE_APP_CONTENT_ERROR_PARAMETER;
             }

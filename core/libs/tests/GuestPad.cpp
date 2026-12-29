@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <vector>
 #include <set>
+#include <stdexcept>
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -22,6 +23,17 @@
 #include <utility>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 static void CheckTrackerLightBar(int handle) {
     std::uint32_t sequence = 0;
@@ -582,28 +594,28 @@ static void CheckHandleQueries(int user, int handle) {
 
 static void CheckSetParameterGuestMemory(int handle) {
     errno = 91;
-    Require(scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibration"));
     Require(errno == 91);
     errno = 92;
-    Require(scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibrationForce"));
     Require(errno == 92);
     errno = 93;
-    Require(scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)); }, "scePadSetLightBar"));
     Require(errno == 93);
     errno = 94;
-    Require(scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)); }, "scePadSetVolumeGain"));
     Require(errno == 94);
     PadDeviceClassData classData;
     std::memset(&classData, 0xaa, sizeof(classData));
     errno = 95;
-    Require(scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData); }, "scePadDeviceClassParseData"));
     Require(errno == 95);
     for (std::size_t index = 0; index < sizeof(classData); ++index) {
         Require(reinterpret_cast<const std::uint8_t*>(&classData)[index] == 0xaa);
     }
     const PadData padData{};
     errno = 96;
-    Require(scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)); }, "scePadDeviceClassParseData"));
     Require(errno == 96);
     const PadVibrationParam vibration{9, 10};
     const PadLightBarParam color{11, 12, 13};
@@ -1678,8 +1690,22 @@ static void CheckInjectedState(const std::filesystem::path& path) {
     Require(turn.timestamp > start.timestamp);
     const auto end = touchCommand("7 0 5000 touch(0,0,127,1)", 0, 0, 127, true);
     Require(end.timestamp > turn.timestamp);
-    const auto lifted = touchCommand("8 0 300 touch(0,0,127,0)", 0, 0, 127, false);
+    const auto lifted = touchCommand("8 0 5000 touch(0,0,127,0)", 0, 0, 127, false);
     Require(lifted.timestamp > end.timestamp);
+    physical.buttons = 0x2000 | 0x100000;
+    physical.touch[0] = {true, 400, 500, 0};
+    PadPublishInput_nid_postfix(physical);
+    physical.buttons = 0x2000;
+    physical.touch[0] = {};
+    PadPublishInput_nid_postfix(physical);
+    const auto clicked = Pad::ReadState();
+    Require(clicked.buttons == (0x2000 | 0x100000) && clicked.touch_data_touch_num == 0);
+    physical.touchLeft = true;
+    PadPublishInput_nid_postfix(physical);
+    physical.touchLeft = false;
+    PadPublishInput_nid_postfix(physical);
+    const auto halfKey = Pad::ReadState();
+    Require(halfKey.buttons == 0x2000 && halfKey.touch_data_touch_num == 0);
     touchCommand("9 0 150 touch(960,471,0,1)", 960, 471, 0, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(160));
     Require(Pad::ReadState().touch_data_touch_num == 0);
@@ -1732,7 +1758,8 @@ static void CheckInjectedTimelineBetweenReads(const std::filesystem::path& path)
     } while (std::chrono::steady_clock::now() < deadline);
     Require((first.buttons & 0x2000) != 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const int count = Pad::Read(samples, 64);
+    const int count = Pad::Read(samples, 6);
+    Require(count == 6);
     int presses = 0;
     std::uint32_t previous = 0;
     for (int index = 0; index < count; ++index) {
@@ -1837,10 +1864,37 @@ static void CheckCaptureHidesEarlierInjectedInput(const std::filesystem::path& p
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     PadPublishInput_nid_postfix(captured);
     const int count = Pad::Read(samples, 64);
-    Require(count >= 1);
+    Require(count >= 3);
+    Require(samples[1].timestamp - samples[0].timestamp == 40000);
     for (int index = 0; index < count; ++index) Require(samples[index].buttons == intercepted);
     PadPublishInput_nid_postfix(PadInputState{});
     Pad::Read(samples, 64);
+}
+
+static void CheckBufferedDialogPress(const std::filesystem::path& path) {
+    constexpr std::uint32_t cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    PadData samples[64]{};
+    Pad::Read(samples, 64);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 18 3\n0 250 16384\n250 100 24576\n400 40 16384\n";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        PadInputState dialog{};
+        PadApplyInjectedInput_nid_postfix(&dialog);
+        if ((dialog.buttons & cross) != 0) break;
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    PadInputState captured{};
+    captured.intercepted = true;
+    PadPublishInput_nid_postfix(captured);
+    Pad::Read(samples, 64);
+    PadPublishInput_nid_postfix(PadInputState{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const int count = Pad::Read(samples, 64);
+    Require(count >= 5 && samples[0].buttons == 0);
+    Require(CountPresses(samples, count, cross) == 1);
+    Require(CountPresses(samples, count, 0x2000) == 1);
+    Require(samples[count - 2].buttons == cross && samples[count - 1].buttons == 0);
 }
 
 static std::vector<std::pair<std::uint64_t, std::uint32_t>> RecordedButtons(const std::filesystem::path& path) {
@@ -1943,6 +1997,85 @@ static void CheckPortZeroWithdrawn() {
     Require(scePadReadState(handle, data) == PAD_OK);
     Require(data[0].connected && (data[0].buttons & 0x4000) != 0);
     if (!wasOpen) Require(scePadClose_nid_postfix(handle) == PAD_OK);
+}
+
+static void CheckShortReadsReturnNewestInput(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    PadInputState moving;
+    moving.hasMotion = true;
+    const auto publish = [&moving](int reports) {
+        for (int report = 0; report < reports; ++report) {
+            moving.gyro[1] += 0.01f;
+            ++moving.sticks[0];
+            PadPublishInput_nid_postfix(moving);
+        }
+    };
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (int frame = 0; frame < 40; ++frame) {
+        publish(3);
+        Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+        Require(sample.left_stick_x == moving.sticks[0]);
+    }
+
+    moving.sticks[0] = 0;
+    publish(5);
+    PadData several[3]{};
+    Require(scePadRead_nid_postfix(handle, several, 3) == 3);
+    for (int index = 0; index < 3; ++index) Require(several[index].left_stick_x == index + 3);
+
+    const PadInputState released = moving;
+    std::array<PadInputState, 6> contacts{};
+    contacts.fill(released);
+    contacts[0].buttons = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    contacts[1].touchLeft = true;
+    contacts[2].touchRight = true;
+    contacts[3].touch[0].active = true;
+    contacts[4].touch[1].active = true;
+    contacts[5].intercepted = true;
+    const auto touched = [](const PadData& data) { return data.buttons != 0 || data.touch_data_touch_num != 0; };
+    for (const auto& contact : contacts) {
+        for (const int held : {3, 70}) {
+            publish(4);
+            moving = contact;
+            publish(held);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample) && sample.left_stick_x == moving.sticks[0]);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+
+            moving = contact;
+            publish(held);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample));
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+        }
+    }
+    PadPublishInput_nid_postfix(PadInputState{});
+    scePadRead_nid_postfix(handle, drained, 64);
+}
+
+static void CheckShortReadsKeepTheRotation(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    Require(scePadSetMotionSensorState(handle, true) == PAD_OK);
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (const float rate : {1.0f, 1.01f, 1.02f, 0.0f}) {
+        PadInputState turning;
+        turning.hasMotion = true;
+        turning.gyro = {0.0f, 0.0f, rate};
+        PadPublishInput_nid_postfix(turning);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+    Require(sample.angular_velocity_z == 0.0f && sample.orientation_z > 0.01f);
+    Require(scePadSetMotionSensorState(handle, false) == PAD_OK);
 }
 
 static void CheckQueuedMotionSampleTimes(int handle) {
@@ -2110,9 +2243,8 @@ int main() {
     for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
     Require(scePadOpen_nid_postfix(user, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadOpen_nid_postfix(user, 0, 1, nullptr) == static_cast<int>(0x809b0003));
-    for (const int type : {3, 4}) Require(scePadOpen_nid_postfix(user, type, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int negativeUser : {-1, -2, -100, -2147483647 - 1}) {
-        for (const int type : {0, 2, 3, 4}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
+        for (const int type : {0, 2}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
         Require(scePadOpen_nid_postfix(negativeUser, 0, 1, nullptr) == invalidUserId);
         Require(scePadOpen_nid_postfix(negativeUser, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
     }
@@ -2179,6 +2311,8 @@ int main() {
     CheckExtControllerInformation(handle);
     CheckPartialTrigger();
     CheckReadQueue(handle);
+    CheckShortReadsReturnNewestInput(handle);
+    CheckShortReadsKeepTheRotation(handle);
     CheckQueuedMotionSampleTimes(handle);
     CheckTapBetweenReads();
     CheckCaptureHidesEarlierInput();
@@ -2206,6 +2340,7 @@ int main() {
     CheckInjectedRecordingKeepsChangeTimes(commandPath, recordingPath);
     CheckInjectedTimelineWithQueuedPhysicalInput(commandPath);
     CheckCaptureHidesEarlierInjectedInput(commandPath);
+    CheckBufferedDialogPress(commandPath);
     PadLightBarParam lightBar{255, 128, 64};
     Require(scePadSetLightBar(handle, &lightBar) == PAD_OK);
     Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_ARG);

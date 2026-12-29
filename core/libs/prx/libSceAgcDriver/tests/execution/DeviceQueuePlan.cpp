@@ -70,6 +70,27 @@ void check(const WindowCase& test) {
     Require(expected, std::string("device queue plan with a window, ") + test.name + ": got " + describe(plan));
 }
 
+struct HeadsetCase {
+    const char* name;
+    std::vector<VkQueueFamilyProperties> families;
+    bool settles;
+    std::uint32_t mainCount;
+    bool headset;
+    std::uint32_t headsetIndex;
+    bool present;
+    bool settle;
+    std::uint32_t settleFamily;
+};
+
+void check(const HeadsetCase& test) {
+    for (const bool sparse : {false, true}) {
+        const auto plan = AgcDriver::PlanDeviceQueues(test.families, 0, test.settles, sparse, true, true);
+        const bool expected = plan.mainCount == test.mainCount && plan.headset == test.headset && (!test.headset || plan.headsetIndex == test.headsetIndex) && plan.present == test.present && plan.settle == test.settle && (!test.settle || plan.settleFamily == test.settleFamily);
+        const bool apart = !plan.headset || (plan.headsetIndex != 0 && !(plan.present && plan.presentIndex == plan.headsetIndex) && !(plan.settle && plan.settleFamily == 0 && plan.settleIndex == plan.headsetIndex));
+        Require(expected && apart, std::string("device queue plan with a headset, ") + test.name + ": got " + describe(plan) + ", headset " + (plan.headset ? std::to_string(plan.headsetIndex) : std::string("none")));
+    }
+}
+
 }
 
 int main() {
@@ -95,6 +116,14 @@ int main() {
             {"sparse-only family preferred, with a window", {family(Graphics | Sparse, 16), family(VK_QUEUE_TRANSFER_BIT | Sparse, 2), family(Sparse, 1)}, true, 3, true, 2, true, 0, 1, 2, 0},
         };
         for (const auto& test : windowCases) check(test);
+        const std::vector<HeadsetCase> headsetCases{
+            {"one queue", {family(Graphics | Sparse, 1)}, false, 1, false, 0, false, false, 0},
+            {"two queues, the headset before the presentation queue", {family(Graphics | Sparse, 2)}, false, 2, true, 1, false, false, 0},
+            {"two queues, the headset before the settle queue", {family(Graphics | Sparse, 2)}, true, 2, true, 1, false, false, 0},
+            {"two queues and settle on another family", {family(Graphics | Sparse, 2), family(VK_QUEUE_TRANSFER_BIT, 1)}, true, 2, true, 1, false, true, 1},
+            {"sixteen queues", {family(Graphics | Sparse, 16)}, true, 4, true, 3, true, true, 0},
+        };
+        for (const auto& test : headsetCases) check(test);
         std::puts("device queue plan tests passed");
         return 0;
     } catch (const std::exception& error) {

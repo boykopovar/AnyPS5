@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestTimeZoneName.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
@@ -132,14 +134,6 @@ std::tm toHostTm(const GuestTm& guest) {
     host.tm_wday = guest.tm_wday;
     host.tm_yday = guest.tm_yday;
     host.tm_isdst = guest.tm_isdst;
-#ifndef _WIN32
-    host.tm_gmtoff = static_cast<long>(guest.tm_gmtoff);
-#ifdef __APPLE__
-    host.tm_zone = const_cast<char*>(guest.tm_zone);
-#else
-    host.tm_zone = guest.tm_zone;
-#endif
-#endif
     return host;
 }
 
@@ -631,6 +625,28 @@ char* GuestZoneName(int index) {
 }
 }
 
+std::string GuestLocale::FormatTimeConversion(const GuestTm& time, const char* format, char conversion) {
+    std::optional<ZoneScope> zone;
+    if (conversion == 'z' || conversion == 'Z' ||
+        ((conversion == 'c' || conversion == 'x' || conversion == 'X') &&
+         &conversionFormats() != &cConversionFormats())) {
+        zone.emplace();
+        tzset_nid_postfix();
+    }
+
+    std::string text(64, '\0');
+    for (;;) {
+        FormatBuffer<char> buffer{text.data(), text.size()};
+        formatTime(buffer, format, time);
+        if (!buffer.full) {
+            text.resize(buffer.offset);
+            return text;
+        }
+        if (text.size() > text.max_size() / 2) throw std::length_error("time_put conversion exceeds string capacity");
+        text.resize(text.size() * 2);
+    }
+}
+
 extern "C" {
 
 char* tzname_nid_postfix[2] = {GuestZoneName(0), GuestZoneName(1)};
@@ -675,14 +691,22 @@ int64_t APS5_VABI libc_time_nid_postfix(int64_t* timer) {
     return t;
 }
 
-int64_t APS5_VABI time_nid_postfix(int64_t* timer) {
+int64_t APS5_VABI time_nid_no_patch(int64_t* timer) {
     return libc_time_nid_postfix(timer);
 }
 
-int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
+int64_t APS5_VABI time_nid_postfix(int64_t* timer) {
+    return time_nid_no_patch(timer);
+}
+
+int64_t APS5_VABI _Xtime_get_ticks_nid_no_patch() {
     std::int64_t micros{};
     ReadRealtimeMicroseconds(micros);
     return micros;
+}
+
+int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
+    return _Xtime_get_ticks_nid_no_patch();
 }
 
 std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix() {
@@ -701,6 +725,10 @@ std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_poi
     std::int64_t value{};
     if (!GuestCopyIn_nid_no_patch(&value, microseconds, sizeof(value))) throw std::invalid_argument("system_clock::to_time_t: unreadable time point");
     return value / 1000000;
+}
+
+std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock11from_time_tEl_nid_postfix(std::int64_t seconds) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(seconds) * 1000000u);
 }
 
 int APS5_VABI timespec_get_nid_postfix(KernelTimespec* ts, int base) {
@@ -730,8 +758,12 @@ double APS5_VABI libc_difftime_nid_postfix(int64_t time1, int64_t time0) {
     return -static_cast<double>(static_cast<uint64_t>(time0) - static_cast<uint64_t>(time1));
 }
 
-double APS5_VABI difftime_nid_postfix(int64_t time1, int64_t time0) {
+double APS5_VABI difftime_nid_no_patch(int64_t time1, int64_t time0) {
     return libc_difftime_nid_postfix(time1, time0);
+}
+
+double APS5_VABI difftime_nid_postfix(int64_t time1, int64_t time0) {
+    return difftime_nid_no_patch(time1, time0);
 }
 
 GuestTm* APS5_VABI libc_gmtime_nid_postfix(const int64_t* timer) {
@@ -747,11 +779,15 @@ GuestTm* APS5_VABI libc_localtime_nid_postfix(const int64_t* timer) {
     return localtime_s_nid_postfix(timer, &result);
 }
 
-GuestTm* APS5_VABI localtime_nid_postfix(const int64_t* timer) {
+GuestTm* APS5_VABI localtime_nid_no_patch(const int64_t* timer) {
     return libc_localtime_nid_postfix(timer);
 }
 
-GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
+GuestTm* APS5_VABI localtime_nid_postfix(const int64_t* timer) {
+    return localtime_nid_no_patch(timer);
+}
+
+GuestTm* APS5_VABI localtime_s_nid_no_patch(const int64_t* timer, GuestTm* result) {
     if (timer == nullptr || result == nullptr) {
         SonyInvokeConstraintHandler("localtime_s: bad argument", nullptr, EINVAL);
         return nullptr;
@@ -777,13 +813,6 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
     }
     host.tm_year = static_cast<int>(year);
     copyCalendarFields(host, local);
-    long standardBias = 0;
-    long daylightBias = 0;
-    _get_timezone(&standardBias);
-    _get_dstbias(&daylightBias);
-    const bool daylight = host.tm_isdst > 0;
-    local.tm_gmtoff = -static_cast<std::int64_t>(standardBias + (daylight ? daylightBias : 0));
-    local.tm_zone = GuestZoneName(daylight ? 1 : 0);
 #else
     const std::time_t t = static_cast<std::time_t>(seconds);
     if (localtime_r(&t, &host) == nullptr) {
@@ -791,14 +820,16 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
         return nullptr;
     }
     copyCalendarFields(host, local);
-    local.tm_gmtoff = host.tm_gmtoff;
-    local.tm_zone = host.tm_zone;
 #endif
     errno = callerError;
     return copyTmOut(result, local);
 }
 
-GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
+GuestTm* APS5_VABI localtime_s_nid_postfix(const std::int64_t* timer, GuestTm* result) {
+    return localtime_s_nid_no_patch(timer, result);
+}
+
+GuestTm* APS5_VABI gmtime_s_nid_no_patch(const int64_t* timer, GuestTm* result) {
     if (timer == nullptr || result == nullptr) {
         SonyInvokeConstraintHandler("gmtime_s: bad argument", nullptr, EINVAL);
         return nullptr;
@@ -808,13 +839,19 @@ GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
     GuestTm local{};
     if (!utcCalendarFields(seconds, local)) return nullptr;
     local.tm_isdst = -1;
-    local.tm_gmtoff = 0;
-    local.tm_zone = "UTC";
     return copyTmOut(result, local);
 }
 
-GuestTm* APS5_VABI gmtime_nid_postfix(const int64_t* timer) {
+GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
+    return gmtime_s_nid_no_patch(timer, result);
+}
+
+GuestTm* APS5_VABI gmtime_nid_no_patch(const int64_t* timer) {
     return libc_gmtime_nid_postfix(timer);
+}
+
+GuestTm* APS5_VABI gmtime_nid_postfix(const int64_t* timer) {
+    return gmtime_nid_no_patch(timer);
 }
 
 int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
@@ -886,8 +923,12 @@ int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
     return time;
 }
 
-int64_t APS5_VABI mktime_nid_postfix(GuestTm* timeptr) {
+int64_t APS5_VABI mktime_nid_no_patch(GuestTm* timeptr) {
     return libc_mktime_nid_postfix(timeptr);
+}
+
+int64_t APS5_VABI mktime_nid_postfix(GuestTm* timeptr) {
+    return mktime_nid_no_patch(timeptr);
 }
 
 int64_t APS5_VABI timelocal_nid_postfix(GuestTm* timeptr) {
@@ -945,8 +986,12 @@ char* APS5_VABI ctime_nid_postfix(const int64_t* timer) {
     return unknown;
 }
 
-size_t APS5_VABI strftime_nid_postfix(char* str, size_t count, const char* format, const GuestTm* timeptr) {
+size_t APS5_VABI strftime_nid_no_patch(char* str, size_t count, const char* format, const GuestTm* timeptr) {
     return libc_strftime_nid_postfix(str, count, format, timeptr);
+}
+
+size_t APS5_VABI strftime_nid_postfix(char* str, size_t count, const char* format, const GuestTm* timeptr) {
+    return strftime_nid_no_patch(str, count, format, timeptr);
 }
 
 size_t APS5_VABI wcsftime_nid_postfix(std::uint16_t* str, size_t count, const std::uint16_t* format, const GuestTm* timeptr) {

@@ -46,7 +46,7 @@ void APS5_VABI DestroyWideMessages_nid_no_patch(GuestLocale::Facet*) {}
 
 void APS5_VABI DeleteWideMessages_nid_no_patch(GuestLocale::Facet* self) {
     if (self == nullptr) throw std::invalid_argument("messages<wchar_t> delete: null facet");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainWideMessages_nid_no_patch(GuestLocale::Facet* self) {
@@ -117,12 +117,12 @@ std::size_t Getcat(GuestLocale::Facet** facet, const GuestLocale::Implementation
                 ~FacetGuard() noexcept {
                     if (pointer != nullptr) {
                         try {
-                            _ZdlPv_nid_postfix(pointer);
+                            _ZdlPv_nid_no_patch(pointer);
                         } catch (...) {
                         }
                     }
                 }
-            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            } guard{_Znwm_nid_no_patch(sizeof(GuestLocale::Facet))};
             ConstructNamed(guard.pointer, name, vtable, 0, function);
             auto* object = static_cast<GuestLocale::Facet*>(guard.pointer);
             if (!CopyOut(facet, object)) throw std::invalid_argument(std::string(function) + ": unwritable facet pointer");

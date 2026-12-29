@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstdint>
@@ -444,11 +445,12 @@ static bool SameBytes(const void* data, const char* hex) {
 }
 
 template <typename TCall>
-static bool Throws(TCall call) {
+static bool Faults(TCall call) {
+    *__error_nid_postfix() = 13;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const GuestFaultError&) {
+        return *__error_nid_postfix() == 13;
     }
     return false;
 }
@@ -504,16 +506,16 @@ static void CheckNullPointers() {
     const unsigned char quad[16] = {1, 2, 3, 4};
     unsigned char bytes[16]{};
     char text[64];
-    Require(Throws([&] { __inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(2, nullptr, text, sizeof(text)); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(2, quad, nullptr, 16); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(2, nullptr, text, 0); }));
-    Require(Throws([&] { __inet_ntop_nid_postfix(28, nullptr, text, 1); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(2, nullptr, text, 0); }));
-    Require(Throws([&] { inet_ntop_nid_postfix(28, nullptr, text, 1); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(2, nullptr, text, sizeof(text)); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(2, quad, nullptr, 16); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(28, nullptr, text, sizeof(text)); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(28, loopback, nullptr, 46); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(2, nullptr, text, 0); }));
+    Require(Faults([&] { __inet_ntop_nid_postfix(28, nullptr, text, 1); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(2, nullptr, text, 0); }));
+    Require(Faults([&] { inet_ntop_nid_postfix(28, nullptr, text, 1); }));
     for (Ntop ntop : {__inet_ntop_nid_postfix, inet_ntop_nid_postfix}) {
         *__error_nid_postfix() = 0;
         Require(ntop(28, loopback, nullptr, 3) == nullptr && *__error_nid_postfix() == 28);
@@ -522,12 +524,12 @@ static void CheckNullPointers() {
         *__error_nid_postfix() = 0;
         Require(ntop(2, quad, nullptr, 0) == nullptr && *__error_nid_postfix() == 28);
     }
-    Require(Throws([&] { __inet_pton_nid_postfix(2, nullptr, bytes); }));
-    Require(Throws([&] { __inet_pton_nid_postfix(28, nullptr, bytes); }));
-    Require(Throws([&] { __inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
-    Require(Throws([&] { __inet_pton_nid_postfix(28, "::1", nullptr); }));
-    Require(Throws([&] { inet_pton_nid_postfix(2, nullptr, bytes); }));
-    Require(Throws([&] { inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(2, nullptr, bytes); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(28, nullptr, bytes); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
+    Require(Faults([&] { __inet_pton_nid_postfix(28, "::1", nullptr); }));
+    Require(Faults([&] { inet_pton_nid_postfix(2, nullptr, bytes); }));
+    Require(Faults([&] { inet_pton_nid_postfix(2, "1.2.3.4", nullptr); }));
     *__error_nid_postfix() = 0;
     Require(__inet_pton_nid_postfix(2, "1.2.3", nullptr) == 0 && *__error_nid_postfix() == 0);
     Require(__inet_pton_nid_postfix(28, "zzz", nullptr) == 0 && *__error_nid_postfix() == 0);
@@ -574,20 +576,16 @@ static void CheckUnusablePointers() {
         for (const void* source : badSources) {
             for (const int family : {2, 28}) {
                 for (const std::uint32_t size : {0u, 1u, 64u}) {
-                    *__error_nid_postfix() = 0;
-                    Require(ntop(family, source, text, size) == nullptr && *__error_nid_postfix() == 14);
-                    *__error_nid_postfix() = 0;
-                    Require(ntop(family, source, badDestinations[0], size) == nullptr && *__error_nid_postfix() == 14);
+                    Require(Faults([&] { ntop(family, source, text, size); }));
+                    Require(Faults([&] { ntop(family, source, badDestinations[0], size); }));
                 }
             }
             *__error_nid_postfix() = 0;
             Require(ntop(9999, source, text, sizeof(text)) == nullptr && *__error_nid_postfix() == 47);
         }
         for (char* destination : badDestinations) {
-            *__error_nid_postfix() = 0;
-            Require(ntop(2, quad, destination, 8) == nullptr && *__error_nid_postfix() == 14);
-            *__error_nid_postfix() = 0;
-            Require(ntop(28, loopback, destination, 4) == nullptr && *__error_nid_postfix() == 14);
+            Require(Faults([&] { ntop(2, quad, destination, 8); }));
+            Require(Faults([&] { ntop(28, loopback, destination, 4); }));
             *__error_nid_postfix() = 0;
             Require(ntop(2, quad, destination, 7) == nullptr && *__error_nid_postfix() == 28);
             *__error_nid_postfix() = 0;
@@ -607,11 +605,9 @@ static void CheckUnusablePointers() {
         Require(ntop(28, loopback, padded, 16) == padded && std::strcmp(padded, "::1") == 0 && *__error_nid_postfix() == 13);
         Require(padded[4] == 0 && padded[15] == 0);
         std::memset(writable, 'Z', Page);
-        *__error_nid_postfix() = 0;
-        Require(ntop(28, loopback, padded, 17) == nullptr && *__error_nid_postfix() == 14);
+        Require(Faults([&] { ntop(28, loopback, padded, 17); }));
         Require(std::strcmp(padded, "::1") == 0);
-        *__error_nid_postfix() = 0;
-        Require(ntop(2, quad, quadEnd + 4, 8) == nullptr && *__error_nid_postfix() == 14);
+        Require(Faults([&] { ntop(2, quad, quadEnd + 4, 8); }));
         std::memcpy(guarded - 4, quad, sizeof(quad));
         Require(ntop(2, guarded - 4, text, sizeof(text)) == text && std::strcmp(text, "1.2.3.4") == 0);
     }
@@ -642,15 +638,12 @@ static void CheckUnusablePtonPointers() {
     Require(mprotect_nid_postfix(guarded, Page, 0) == 0);
     for (Pton pton : {__inet_pton_nid_postfix, inet_pton_nid_postfix}) {
         for (int family : {2, 28}) {
-            *__error_nid_postfix() = 0;
-            Require(pton(family, badSource, address) == -1 && *__error_nid_postfix() == 14);
+            Require(Faults([&] { pton(family, badSource, address); }));
         }
         *__error_nid_postfix() = 0;
         Require(pton(9999, badSource, badDestination) == -1 && *__error_nid_postfix() == 47);
-        *__error_nid_postfix() = 0;
-        Require(pton(2, "1.2.3.4", badDestination) == -1 && *__error_nid_postfix() == 14);
-        *__error_nid_postfix() = 0;
-        Require(pton(28, "::1", badDestination) == -1 && *__error_nid_postfix() == 14);
+        Require(Faults([&] { pton(2, "1.2.3.4", badDestination); }));
+        Require(Faults([&] { pton(28, "::1", badDestination); }));
         *__error_nid_postfix() = 13;
         Require(pton(2, "1.2.3", badDestination) == 0 && *__error_nid_postfix() == 13);
         Require(pton(28, "zzz", badDestination) == 0 && *__error_nid_postfix() == 13);
@@ -660,19 +653,15 @@ static void CheckUnusablePtonPointers() {
         std::memcpy(guarded - 4, "::1", 4);
         Require(pton(28, guarded - 4, address) == 1 && address[15] == 1);
         guarded[-1] = '1';
-        *__error_nid_postfix() = 0;
-        Require(pton(2, guarded - 1, address) == -1 && *__error_nid_postfix() == 14);
-        *__error_nid_postfix() = 0;
-        Require(pton(28, guarded - 1, address) == -1 && *__error_nid_postfix() == 14);
+        Require(Faults([&] { pton(2, guarded - 1, address); }));
+        Require(Faults([&] { pton(28, guarded - 1, address); }));
         *__error_nid_postfix() = 13;
         Require(pton(2, "1.2.3.4", guarded - 4) == 1 && *__error_nid_postfix() == 13);
         Require(static_cast<unsigned char>(guarded[-4]) == 1 && static_cast<unsigned char>(guarded[-1]) == 4);
         Require(pton(28, "::1", guarded - 16) == 1 && *__error_nid_postfix() == 13);
         Require(static_cast<unsigned char>(guarded[-16]) == 0 && static_cast<unsigned char>(guarded[-1]) == 1);
-        *__error_nid_postfix() = 0;
-        Require(pton(2, "1.2.3.4", guarded - 2) == -1 && *__error_nid_postfix() == 14);
-        *__error_nid_postfix() = 0;
-        Require(pton(28, "::1", guarded - 8) == -1 && *__error_nid_postfix() == 14);
+        Require(Faults([&] { pton(2, "1.2.3.4", guarded - 2); }));
+        Require(Faults([&] { pton(28, "::1", guarded - 8); }));
     }
     Require(munmap_nid_postfix(memory, 2 * Page) == 0);
 }

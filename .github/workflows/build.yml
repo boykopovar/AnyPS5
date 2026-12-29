@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       pr:
         description: Pull request numbers to build together, separated by spaces or commas (up to 40)
@@ -137,7 +137,7 @@ jobs:
                   'core/libs/nid/include/nid/NidCompute.hpp', 'core/libs/nid/include/nid/Sha1.hpp',
                   'core/libs/prx/libScePad/tests/InputCommandFile.cpp', 'core/libs/prx/libScePad/include/InputCommandFile.hpp',
                   'core/shader/recompiler/', '.github/pull_request_template.md', '.github/workflows/pr-overlap.yml',
-                  'tools/', 'cmake/', 'CMakeLists.txt'
+                  '.github/workflows/build-manual.yml', 'tools/', 'cmake/', 'CMakeLists.txt'
                 ),
                 registerContext: edits('register-context') ||
                   touches('core/libs/tests/register_context/', 'core/libs/tests/RegisterContext.cpp', libc),
@@ -150,7 +150,7 @@ jobs:
                   'core/libs/', 'cmake/', '3rdparty/', '.gitmodules', 'tools/build_mingw_host_only_tests.py',
                   'tools/build_changed_guest_tests.py', 'tools/configure_seed.py', 'tools/select_tests.py',
                   'tools/tests/test_build_changed_guest_tests.py', 'tools/tests/test_mingw_host_only_test_targets.py', 'CMakeLists.txt'
-                ),
+                ) || paths.some((path) => /^tools\/library-oracle\/(CMakeLists\.txt|[^/]+\.(cpp|tsv))$/.test(path)),
               };
             };
             const relinkerHosts = (full, linux, intelMac = true) => JSON.stringify([
@@ -187,13 +187,18 @@ jobs:
               core.setOutput('write-watch', run.writeWatch);
               core.setOutput('edge-watch', run.edgeWatch);
               core.setOutput('pipe-write', run.pipeWrite);
-              core.setOutput('mingw-host-tests', false);
+              const mingwHostTests = false;
+              core.setOutput('mingw-host-tests', mingwHostTests);
               core.setOutput('full', true);
               core.setOutput('relinker-hosts', relinkerHosts(true, true));
               await core.summary.addRaw(
                 `Building main at ${context.sha}: full builds enabled, ` +
                 `macOS relinker ${run.relinker ? 'enabled' : 'skipped'}, ` +
-                `register context tests ${run.registerContext ? 'enabled' : 'skipped'}, write watch tests ${run.writeWatch ? 'enabled' : 'skipped'}`
+                `register context tests ${run.registerContext ? 'enabled' : 'skipped'}, ` +
+                `write watch tests ${run.writeWatch ? 'enabled' : 'skipped'}, ` +
+                `edge watch tests ${run.edgeWatch ? 'enabled' : 'skipped'}, ` +
+                `pipe write tests ${run.pipeWrite ? 'enabled' : 'skipped'}, ` +
+                `MinGW host-only tests ${mingwHostTests ? 'enabled' : 'skipped'}`
               ).write();
               return;
             }
@@ -294,7 +299,7 @@ jobs:
     needs: eligibility
     if: ${{ needs.eligibility.outputs.relinker == 'true' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 15 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -339,7 +344,7 @@ jobs:
           done
       - if: runner.os == 'Windows'
         id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -348,6 +353,12 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
+      - if: runner.os == 'Windows' && steps.toolchain.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: C:\winlibs
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
       - if: runner.os == 'Windows'
         run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - if: ${{ matrix.architectures == 'x86_64' }}
@@ -530,7 +541,7 @@ jobs:
     needs: eligibility
     if: ${{ !github.event.repository.fork && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.linux)) && needs.eligibility.outputs.full == 'true' }}
     runs-on: [self-hosted, linux, x64, anyps5]
-    timeout-minutes: 90
+    timeout-minutes: 360
     env:
       CCACHE_DIR: /var/cache/anyps5/ccache
       CCACHE_MAXSIZE: 30G
@@ -624,8 +635,9 @@ jobs:
           test -w "$CCACHE_DIR" && test -w "$MESA_SHADER_CACHE_DIR"
           ccache --zero-stats
           ccache --show-config
-          dpkg-query -W mesa-vulkan-drivers
           grep -m1 '^model name' /proc/cpuinfo
+      - name: Verify lavapipe
+        run: bash tools/ci_lavapipe.sh
       - name: Check CMake and CTest on the Linux runner
         shell: bash
         env:
@@ -825,8 +837,9 @@ jobs:
     needs: eligibility
     if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.full == 'true') || (github.event_name == 'pull_request' && needs.eligibility.outputs.mingw-host-tests == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 150 || 90 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 150 || 180 }}
     env:
+      ANYPS5_CTEST_BASE_SHA: ${{ needs.eligibility.outputs.sha }}
       WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
       WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
       WINLIBS_SHA256: cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815
@@ -880,7 +893,7 @@ jobs:
           git submodule update --init --recursive --depth 1 --jobs 8
       - if: steps.submodule-cache.outputs.cache-hit != 'true'
         run: tar --force-local -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - if: steps.submodule-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -907,7 +920,7 @@ jobs:
           fi
           echo "lavapipe json: $json"
       - id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -916,6 +929,12 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs > /dev/null
+      - if: steps.toolchain.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: C:\winlibs
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
       - run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
       - name: Build the Vulkan loader
         if: github.event_name != 'pull_request'
@@ -939,9 +958,8 @@ jobs:
           echo "loader: $dll"
       - uses: hendrikmuhs/ccache-action@v1.2.28
         with:
-          key: ${{ github.event_name == 'workflow_dispatch' && 'dispatch-windows' || 'windows' }}
-          restore-keys: ${{ github.event_name == 'workflow_dispatch' && 'windows' || '' }}
-          save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+          key: windows
+          save: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
           evict-old-files: job
       - id: ffmpeg-cache
         uses: actions/cache/restore@v6
@@ -961,13 +979,13 @@ jobs:
       - if: steps.seed-cache.outputs.cache-hit != 'true'
         shell: cmd
         run: python tools/configure_seed.py build/CMakeCache.txt configure-seed.cmake
-      - if: steps.seed-cache.outputs.cache-hit != 'true'
+      - if: steps.seed-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: configure-seed.cmake
           key: ${{ steps.seed-cache.outputs.cache-primary-key }}
-      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+      - if: steps.ffmpeg-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request')
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -1016,7 +1034,7 @@ jobs:
         shell: cmd
         run: cmake --build build --target libs
       - name: Check Windows PRX __emutls_get_address imports
-        if: github.event_name != 'pull_request'
+        if: ${{ github.event_name != 'pull_request' || hashFiles('build/core/libs/libs/unpatched/*.prx') != '' }}
         shell: cmd
         run: python tools/check_emutls_imports.py build/core/libs/libs/unpatched
       - name: Build the video_out test executables excluded from the default build

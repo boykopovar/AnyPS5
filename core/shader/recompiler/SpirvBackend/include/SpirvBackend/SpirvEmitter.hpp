@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "TexelOffsetLimits.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -22,6 +23,7 @@ struct SpirvTargetOptions {
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
+    TexelOffsetLimits texelOffsetLimits{};
     bool shaderImageMinLod = false;
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
@@ -29,6 +31,7 @@ struct SpirvTargetOptions {
     bool registrationModules = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     std::array<std::uint32_t, 3> maxWorkgroupSize{};
@@ -64,8 +67,14 @@ struct SpirvTargetOptions {
     bool narrowReadFirstLaneExchange = true;
     bool narrowWaveExchange = true;
     bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
+    bool sharedInt64Atomics = false;
+    bool laneFromInvocationIndex = false;
 };
 
 struct SpirvEmitInfo {
@@ -76,6 +85,7 @@ struct SpirvEmitInfo {
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    bool orderedAppend = false;
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
 };

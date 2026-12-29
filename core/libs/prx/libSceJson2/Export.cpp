@@ -292,12 +292,15 @@ void APS5_VABI RttiFreeMemory(void*, void* memory, void* context) {
     RttiCallbacks().free(memory, context);
 }
 
+void PrintNotification(int error, std::size_t size) {
+    if (error == JsonErrorOutOfMemory) std::printf("[libSceJson] Allocation Fail. size = %zu\n", size);
+    else std::printf("[libSceJson] unknown notification[%#x]\n", static_cast<unsigned>(error));
+}
+
 void APS5_VABI RttiNotifyError(void*, int error, std::size_t size, void* context) {
     const auto callback = RttiCallbacks().notify;
     if (callback) callback(error, size, context);
-    else if (error == JsonErrorOutOfMemory)
-        std::printf("[libSceJson] Allocation Fail. size = %zu\n", size);
-    else std::printf("[libSceJson] unknown notification[%#x]\n", static_cast<unsigned>(error));
+    else PrintNotification(error, size);
 }
 
 void* const RttiAllocatorVtable[] = {
@@ -2666,7 +2669,7 @@ public:
             };
             return Collection(position, '{', '}',
                 [](ObjectLink* link) { return NextObjectLink(link); },
-                [this, &value](ObjectLink* link) { Escape(link->pair.key); Character(':'); return SerializeValue(link->pair.value, &value); });
+                [this, &value](ObjectLink* link) { Escape(link->pair.key, true); Character(':'); return SerializeValue(link->pair.value, &value); });
         }
         return 0;
     }
@@ -2686,13 +2689,14 @@ private:
         ClearText(buffer);
         return result;
     }
-    void Escape(const String& string) {
+    void Escape(const String& string, bool objectKey = false) {
         Character('"');
         const auto view = View(string);
         const char* data = view.data();
         const std::size_t size = view.size();
         for (std::size_t i = 0; i < size;) {
             const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (objectKey && c == 0) break;
             if (CallbackSafeChar[c]) {
                 if (const std::size_t copied = AppendToSpareCapacityWhileSafe(buffer, data + i, size - i, CallbackSafeChar)) {
                     i += copied;
@@ -2800,10 +2804,16 @@ double ParseDecimal(std::string_view text) {
         if (cursor < text.size() && (text[cursor] == '+' || text[cursor] == '-')) divide = text[cursor++] == '-';
         if (!digit(cursor)) return 0;
         std::uint32_t exponent = 0;
-        while (digit(cursor)) exponent = exponent * 10 + static_cast<unsigned>(text[cursor++] - '0');
+        while (digit(cursor)) {
+            const auto next = static_cast<std::uint32_t>(text[cursor++] - '0');
+            constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
+            exponent = exponent > (limit - next) / 10 ? limit : exponent * 10 + next;
+        }
         while (exponent-- && magnitude != 0 && !std::isinf(magnitude)) {
+            const double previous = magnitude;
             if (divide) magnitude /= 10.0;
             else magnitude *= 10.0;
+            if (magnitude == previous) break;
         }
     }
     return magnitude * sign;
@@ -2981,7 +2991,6 @@ private:
         if (peek() >= 0 && peek() == '.') {
             integral = false;
             append(static_cast<char>(take()));
-            if (peek() < 0 || peek() < '0' || peek() > '9') return false;
             while (peek() >= 0 && peek() >= '0' && peek() <= '9') append(static_cast<char>(take()));
         }
         if (peek() >= 0 && (peek() == 'e' || peek() == 'E')) {
@@ -4434,9 +4443,8 @@ void APS5_VABI _ZN3sce4Json5Value5clearEv(Value* self) {
 
 void APS5_VABI _ZN3sce4Json12MemAllocator11notifyErrorEimPv(void* self, int error, std::size_t size, void* userData) {
     (void)self;
-    (void)error;
-    (void)size;
     (void)userData;
+    PrintNotification(error, size);
 }
 
 int APS5_VABI _ZN3sce4Json5Value21setNullAccessCallBackEPFRKS1_NS0_9ValueTypeEPS2_PvES6_(Value* self, NullAccessCallback callback, void* context) {

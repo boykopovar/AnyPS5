@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
@@ -99,6 +100,14 @@ constexpr int OcspArchiveCutoffNid = 370;
 constexpr int HoldInstructionCodeNid = 430;
 constexpr int InhibitAnyPolicyNid = 748;
 constexpr int SubjectAltNameNid = 85;
+constexpr int IssuerAltNameNid = 86;
+constexpr int CertificatePoliciesNid = 89;
+constexpr int AuthorityKeyIdentifierNid = 90;
+constexpr int AuthorityInfoAccessNid = 177;
+constexpr int SubjectInfoAccessNid = 398;
+constexpr int PrivateKeyUsagePeriodNid = 84;
+constexpr int BasicConstraintsNid = 87;
+constexpr int ExtendedKeyUsageNid = 126;
 constexpr int UndefinedNid = 0;
 constexpr int UnregisteredExtensionNid = 30000;
 
@@ -275,6 +284,95 @@ void CheckObject() {
     Require(ValueBytes(ExtensionAt(certificate, 0)) == Expected({0x06, 0x03, 0x55, 0x1D, 0x13}));
 }
 
+void CheckBasicConstraints() {
+    Certificate certificate;
+    LibreSslBasicConstraints absent{-1, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &absent, 1, DefaultFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == Expected({0x30, 0x00}));
+
+    LibreSslBasicConstraints ca{1, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &ca, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x03, 0x01, 0x01, 0x01}));
+
+    const unsigned char pathBytes[] = {0x03};
+    Asn1String path = StringValue(2, pathBytes, 1);
+    LibreSslBasicConstraints both{0, &path};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &both, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x03, 0x02, 0x01, 0x03}));
+
+    const unsigned char zeroBytes[] = {0x00};
+    Asn1String zero = StringValue(2, zeroBytes, 1);
+    LibreSslBasicConstraints pathOnly{-1, &zero};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &pathOnly, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 3)) == Expected({0x30, 0x03, 0x02, 0x01, 0x00}));
+
+    LibreSslBasicConstraints decodedTrue{0xff, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &decodedTrue, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 4)) == Expected({0x30, 0x03, 0x01, 0x01, 0xff}));
+    LibreSslBasicConstraints notCa{0, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, &notCa, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 5)) == Expected({0x30, 0x00}));
+
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, BasicConstraintsNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+void CheckPrivateKeyUsagePeriod() {
+    Certificate certificate;
+    const char before[] = "20260101000000Z";
+    const char after[] = "20270101000000Z";
+    Asn1String notBefore = StringValue(24, reinterpret_cast<const unsigned char*>(before), sizeof(before) - 1);
+    Asn1String notAfter = StringValue(24, reinterpret_cast<const unsigned char*>(after), sizeof(after) - 1);
+    LibreSslPrivateKeyUsagePeriod period{&notBefore, &notAfter};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &period, 0, DefaultFlag) == 1);
+    std::vector<unsigned char> expected{0x30, 0x22, 0x80, 0x0f};
+    expected.insert(expected.end(), before, before + sizeof(before) - 1);
+    expected.push_back(0x81);
+    expected.push_back(0x0f);
+    expected.insert(expected.end(), after, after + sizeof(after) - 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == expected);
+
+    LibreSslPrivateKeyUsagePeriod empty{nullptr, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &empty, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x00}));
+
+    LibreSslPrivateKeyUsagePeriod afterOnly{nullptr, &notAfter};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, &afterOnly, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 2)) == Expected({0x30, 0x11, 0x81, 0x0f, '2', '0', '2', '7', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'}));
+
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, PrivateKeyUsagePeriodNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+void CheckExtendedKeyUsage() {
+    Certificate certificate;
+    const unsigned char serverAuth[] = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+    const unsigned char clientAuth[] = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02};
+    LibreSslAsn1Object server{nullptr, nullptr, 0, sizeof(serverAuth), const_cast<unsigned char*>(serverAuth), 0};
+    LibreSslAsn1Object client{nullptr, nullptr, 0, sizeof(clientAuth), const_cast<unsigned char*>(clientAuth), 0};
+    void* elements[] = {&server, &client};
+    LibreSslStack usages{2, reinterpret_cast<char**>(elements), 0, 2, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, &usages, 0, DefaultFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 0)) == Expected({0x30, 0x14, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02}));
+
+    LibreSslStack empty{0, nullptr, 0, 0, nullptr};
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, &empty, 0, AppendFlag) == 1);
+    Require(ValueBytes(ExtensionAt(certificate, 1)) == Expected({0x30, 0x00}));
+
+    LibreSslStack invalid{1, nullptr, 30, 1, nullptr};
+    RequireInvalidArgument([&] {
+        X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, &invalid, 0, AppendFlag);
+    });
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, ExtendedKeyUsageNid, nullptr, 0, AppendFlag) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(144));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
 void CheckNonce() {
     Certificate certificate;
     const unsigned char nonce[] = {0x01, 0x02, 0x03};
@@ -391,29 +489,127 @@ void CheckFlags() {
 
 void CheckUnsupportedOrdering() {
     Certificate certificate;
-    const unsigned char sanOid[] = {0x55, 0x1D, 0x11};
-    LibreSslAsn1Object sanObject{nullptr, nullptr, SubjectAltNameNid, 3, sanOid, 0};
-    Asn1String sanValue = StringValue(4, nullptr, 0);
-    LibreSsl3X509Extension sanExtension{&sanObject, 1, &sanValue};
-    Require(X509_add_ext_nid_postfix(&certificate.x509, &sanExtension, -1) == 1);
+    const unsigned char policiesOid[] = {0x55, 0x1D, 0x20};
+    LibreSslAsn1Object policiesObject{nullptr, nullptr, CertificatePoliciesNid, 3, policiesOid, 0};
+    Asn1String policiesValue = StringValue(4, nullptr, 0);
+    LibreSsl3X509Extension policiesExtension{&policiesObject, 1, &policiesValue};
+    Require(X509_add_ext_nid_postfix(&certificate.x509, &policiesExtension, -1) == 1);
     Require(certificate.Count() == 1);
 
     ClearErrors();
-    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, SubjectAltNameNid, &sanValue, 0, DefaultFlag) == 0);
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, CertificatePoliciesNid, &policiesValue, 0, DefaultFlag) == 0);
     Require(certificate.Count() == 1);
     Require(ERR_get_error_nid_postfix() == ErrorCode(145));
 
-    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, SubjectAltNameNid, &sanValue, 0, KeepExistingFlag) == 1);
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, CertificatePoliciesNid, &policiesValue, 0, KeepExistingFlag) == 1);
     Require(certificate.Count() == 1);
     Require(ERR_get_error_nid_postfix() == 0);
 
-    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, SubjectAltNameNid, &sanValue, 0, DeleteFlag) == 1);
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, CertificatePoliciesNid, &policiesValue, 0, DeleteFlag) == 1);
     Require(certificate.Count() == 0);
 
     RequireNotImplemented([&] {
-        X509_add1_ext_i2d_nid_postfix(&certificate.x509, SubjectAltNameNid, &sanValue, 0, DefaultFlag);
+        X509_add1_ext_i2d_nid_postfix(&certificate.x509, CertificatePoliciesNid, &policiesValue, 0, DefaultFlag);
     });
     Require(certificate.Count() == 0);
+}
+
+LibreSslStack StackOf(std::vector<char*>& items) {
+    LibreSslStack stack{};
+    stack.num = static_cast<int>(items.size());
+    stack.data = items.data();
+    return stack;
+}
+
+std::vector<unsigned char> Added(int nid, void* value) {
+    Certificate certificate;
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, nid, value, 0, DefaultFlag) == 1);
+    Require(certificate.Count() == 1);
+    return ValueBytes(ExtensionAt(certificate, 0));
+}
+
+void CheckGeneralNames() {
+    const unsigned char host[] = {'a', '.', 'd', 'e'};
+    const unsigned char address[] = {10, 0, 0, 1};
+    const unsigned char oid[] = {0x2A, 0x03};
+    const unsigned char x400[] = {0xA3, 0x02, 0x05, 0x00};
+    Asn1String hostValue = StringValue(22, host, 4);
+    Asn1String addressValue = StringValue(4, address, 4);
+    Asn1String x400Value = StringValue(0x30, x400, 4);
+    LibreSslAsn1Object object{nullptr, nullptr, 0, 2, oid, 0};
+    LibreSslGeneralName email{1, &hostValue};
+    LibreSslGeneralName dns{2, &hostValue};
+    LibreSslGeneralName other{3, &x400Value};
+    LibreSslGeneralName uri{6, &hostValue};
+    LibreSslGeneralName ip{7, &addressValue};
+    LibreSslGeneralName rid{8, &object};
+    std::vector<char*> items{reinterpret_cast<char*>(&email), reinterpret_cast<char*>(&dns),
+        reinterpret_cast<char*>(&other), reinterpret_cast<char*>(&uri), reinterpret_cast<char*>(&ip),
+        reinterpret_cast<char*>(&rid)};
+    LibreSslStack names = StackOf(items);
+    const auto expected = Expected({0x30, 0x20, 0x81, 0x04, 'a', '.', 'd', 'e', 0x82, 0x04, 'a', '.', 'd', 'e',
+        0xA3, 0x02, 0x05, 0x00, 0x86, 0x04, 'a', '.', 'd', 'e', 0x87, 0x04, 10, 0, 0, 1, 0x88, 0x02, 0x2A, 0x03});
+    Require(Added(SubjectAltNameNid, &names) == expected);
+    Require(Added(IssuerAltNameNid, &names) == expected);
+
+    std::vector<char*> none;
+    LibreSslStack empty = StackOf(none);
+    Require(Added(SubjectAltNameNid, &empty) == Expected({0x30, 0x00}));
+
+    Certificate certificate;
+    for (const int type : {0, 4, 5}) {
+        LibreSslGeneralName unsupported{type, &hostValue};
+        std::vector<char*> one{reinterpret_cast<char*>(&unsupported)};
+        LibreSslStack stack = StackOf(one);
+        RequireNotImplemented([&] {
+            X509_add1_ext_i2d_nid_postfix(&certificate.x509, SubjectAltNameNid, &stack, 0, DefaultFlag);
+        });
+    }
+    std::vector<char*> missing{nullptr};
+    LibreSslStack broken = StackOf(missing);
+    RequireInvalidArgument([&] {
+        X509_add1_ext_i2d_nid_postfix(&certificate.x509, SubjectAltNameNid, &broken, 0, DefaultFlag);
+    });
+    Require(certificate.Count() == 0);
+}
+
+void CheckAuthorityKeyIdentifier() {
+    const unsigned char key[] = {0xAA, 0xBB};
+    const unsigned char host[] = {'c', 'a'};
+    const unsigned char number[] = {0x80};
+    Asn1String keyId = StringValue(4, key, 2);
+    Asn1String hostValue = StringValue(22, host, 2);
+    Asn1String serial = StringValue(2, number, 1);
+    LibreSslGeneralName dns{2, &hostValue};
+    std::vector<char*> items{reinterpret_cast<char*>(&dns)};
+    LibreSslStack issuer = StackOf(items);
+    struct {
+        Asn1String* keyId;
+        LibreSslStack* issuer;
+        Asn1String* serial;
+    } full{&keyId, &issuer, &serial}, keyOnly{&keyId, nullptr, nullptr}, none{nullptr, nullptr, nullptr};
+    Require(Added(AuthorityKeyIdentifierNid, &full) == Expected({0x30, 0x0E, 0x80, 0x02, 0xAA, 0xBB,
+        0xA1, 0x04, 0x82, 0x02, 'c', 'a', 0x82, 0x02, 0x00, 0x80}));
+    Require(Added(AuthorityKeyIdentifierNid, &keyOnly) == Expected({0x30, 0x04, 0x80, 0x02, 0xAA, 0xBB}));
+    Require(Added(AuthorityKeyIdentifierNid, &none) == Expected({0x30, 0x00}));
+}
+
+void CheckAccessDescriptions() {
+    const unsigned char oid[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01};
+    const unsigned char url[] = {'u'};
+    Asn1String urlValue = StringValue(22, url, 1);
+    LibreSslAsn1Object method{nullptr, nullptr, 0, 8, oid, 0};
+    LibreSslGeneralName location{6, &urlValue};
+    struct {
+        LibreSslAsn1Object* method;
+        LibreSslGeneralName* location;
+    } description{&method, &location};
+    std::vector<char*> items{reinterpret_cast<char*>(&description)};
+    LibreSslStack descriptions = StackOf(items);
+    const auto expected = Expected({0x30, 0x0F, 0x30, 0x0D, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01,
+        0x86, 0x01, 'u'});
+    Require(Added(AuthorityInfoAccessNid, &descriptions) == expected);
+    Require(Added(SubjectInfoAccessNid, &descriptions) == expected);
 }
 
 void CheckFailures() {
@@ -489,10 +685,16 @@ int main() {
     CheckStrings();
     CheckIntegers();
     CheckObject();
+    CheckPrivateKeyUsagePeriod();
+    CheckBasicConstraints();
+    CheckExtendedKeyUsage();
     CheckNonce();
     CheckFlags();
     CheckAppendSkipsObjectLookup();
     CheckUnsupportedOrdering();
+    CheckGeneralNames();
+    CheckAuthorityKeyIdentifier();
+    CheckAccessDescriptions();
     CheckFailures();
 
     Require(allocations.empty());

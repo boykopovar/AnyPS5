@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_changed_guest_tests
+import select_tests
 
 
 def run_result(stdout=""):
@@ -259,6 +260,71 @@ class GuestTestTargets(unittest.TestCase):
         self.assertEqual(self.selections(self.fixture([guest]), ["core/relinker/codegen/src/Amd64OnlyConverter.cpp"]), [])
 
 
+class ChangedCTestVerdicts(unittest.TestCase):
+    fragment = "core/libs/prx/libSceAgcDriver/tests/cmake/readback_tests.cmake"
+    base = "a" * 40
+    before = (
+        "if(BUILD_TESTING)\n"
+        '    add_test(NAME label_off COMMAND target)\n'
+        '    set_tests_properties(label_off PROPERTIES ENVIRONMENT "MODE=off" '
+        'PASS_REGULAR_EXPRESSION "first message" TIMEOUT 60)\n'
+        '    set_tests_properties(label_on PROPERTIES PASS_REGULAR_EXPRESSION "third message")\n'
+        "endif()\n"
+    )
+    after = before.replace('"first message"', '"first message;second (message)"')
+
+    def verdicts(self, after, base_content=None, paths=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fragment = root / self.fragment
+            fragment.parent.mkdir(parents=True)
+            fragment.write_text(after, encoding="utf-8")
+            with mock.patch.object(build_changed_guest_tests.subprocess, "run",
+                                   return_value=run_result(self.before if base_content is None else base_content)):
+                return select_tests.changed_verdict_tests(root, paths or [self.fragment], self.base)
+
+    def test_selects_only_named_verdict_changes(self):
+        self.assertEqual(self.verdicts(self.after), {"label_off"})
+
+    def test_unknown_syntax_and_nonverdict_edits_keep_broad_selection(self):
+        for after in (
+            self.after.replace("TIMEOUT 60", "TIMEOUT 90"),
+            self.after.replace("COMMAND target", "COMMAND other"),
+            self.after.replace('"first message;second (message)"', '"${selected_matcher}"'),
+            self.after.replace('set_tests_properties(label_off ', 'set_tests_properties(label_off;label_on '),
+            self.after.replace('set_tests_properties(label_off ', '# set_tests_properties(label_off '),
+            'set(OTHER [=[\n' + self.after + ']=])\n',
+        ):
+            with self.subTest(after=after):
+                self.assertFalse(self.verdicts(after))
+        self.assertFalse(self.verdicts(self.after, paths=[self.fragment, "core/libs/lib.cpp"]))
+
+    def test_command_looking_text_in_bracket_string_is_not_a_verdict(self):
+        def wrap(content):
+            return 'set(OTHER [=[\n' + content + ']=])\n'
+        self.assertFalse(self.verdicts(wrap(self.after), base_content=wrap(self.before)))
+
+    def test_nested_argument_looking_like_a_property_command_is_not_a_verdict(self):
+        def wrap(content):
+            return "custom_call(\n" + content + ")\n"
+        self.assertFalse(self.verdicts(wrap(self.after), base_content=wrap(self.before)))
+
+    def test_named_verdict_includes_fixture_consumers_and_missing_name_falls_back(self):
+        tests = [
+            {"name": "unrelated"},
+            {"name": "label_off", "properties": [{"name": "FIXTURES_SETUP", "value": ["readback"]}]},
+            {"name": "consumer", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["readback"]}]},
+        ]
+        with mock.patch.object(select_tests, "ctest_tests", return_value=tests):
+            self.assertEqual(select_tests.verdict_test_names(Path("build"), {"label_off"}),
+                             {"label_off", "consumer"})
+            self.assertFalse(select_tests.verdict_test_names(Path("build"), {"label_off", "missing"}))
+            for prop in ("DEPENDS", "FIXTURES_CLEANUP"):
+                with self.subTest(property=prop):
+                    tests[0]["properties"] = [{"name": prop, "value": ["readback"]}]
+                    self.assertFalse(select_tests.verdict_test_names(Path("build"), {"unrelated"}))
+
+
 class PhaseReport(unittest.TestCase):
     def report(self, label, seconds, detail=""):
         with mock.patch.object(build_changed_guest_tests.time, "perf_counter", return_value=10.0 + seconds):
@@ -426,6 +492,60 @@ class Main(unittest.TestCase):
         changed.write_text("\n".join(changed_lines), encoding="utf-8")
         return build_changed_guest_tests.main([str(build), str(changed)])
 
+    def test_both_windows_steps_use_the_verdict_selection(self):
+        fixture = self.target("fixture", "SHARED_LIBRARY")
+        fixture["artifacts"] = [{"path": "modules/fixture.prx"}]
+        unrelated = self.target("unrelated", "MODULE_LIBRARY")
+        unrelated["artifacts"] = [{"path": "modules/unrelated.prx"}]
+        build = self.fixture([
+            self.target("guest_np_common_tests", fragment="libc.prx"),
+            self.target("guest_pad_tests", fragment="libc.prx"),
+            fixture, unrelated,
+        ])
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test(cleanup "cmake" "-DLIB={build.as_posix()}/modules/fixture.prx" "-P" "cleanup.cmake")\n'
+            f'add_test(guest_pad "{build.as_posix()}/tests/guest_pad_tests.exe" "{build.as_posix()}/modules/unrelated.prx")\n',
+            encoding="utf-8")
+        root = Path(self.temporary.name)
+        fragment = root / ChangedCTestVerdicts.fragment
+        fragment.parent.mkdir(parents=True)
+        before = ('set_tests_properties(guest_np_common_build PROPERTIES '
+                  'PASS_REGULAR_EXPRESSION "first")\n')
+        fragment.write_text(before.replace('"first"', '"second"'), encoding="utf-8")
+        changed = root / "changed.txt"
+        changed.write_text(ChangedCTestVerdicts.fragment + "\n", encoding="utf-8")
+        commands = []
+        selections = []
+
+        def execute(command, **_):
+            commands.append(command)
+            if command[0] == "git":
+                return run_result(before)
+            if runs_selected_tests(command):
+                selections.append(Path(command[command.index("-I") + 1]).read_text())
+            if "--show-only=json-v1" in command:
+                listing = json.loads(self.listing())
+                listing["tests"][0]["properties"] = [{"name": "FIXTURES_REQUIRED", "value": ["modules"]}]
+                listing["tests"].append({"name": "cleanup", "properties": [{"name": "FIXTURES_CLEANUP", "value": ["modules"]}]})
+                if "-I" in command:
+                    listing["tests"] = [listing["tests"][0], listing["tests"][-1]]
+                return run_result(json.dumps(listing))
+            return run_result()
+
+        with (
+            mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute),
+            mock.patch.dict(build_changed_guest_tests.os.environ, {"ANYPS5_CTEST_BASE_SHA": ChangedCTestVerdicts.base}),
+        ):
+            host_code = build_changed_guest_tests.host_only.main([str(build), str(changed)])
+            self.assertFalse(any(cmd[0] == "cmake" for cmd in commands))
+            code = build_changed_guest_tests.main([str(build), str(changed)])
+
+        self.assertEqual(host_code, 0)
+        self.assertEqual(code, 0)
+        self.assertEqual(selections, ["0,0,0,1\n"])
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in commands if cmd[0] == "cmake"]
+        self.assertEqual(builds, [["libs"], ["fixture", "guest_np_common_tests"]])
+
     def test_mixed_argument_bearing_and_argumentless_tests_all_run(self):
         build = self.fixture([
             self.target("guest_np_common_tests", source="core/libs/tests/GuestNp.cpp", fragment="libc.prx"),
@@ -538,6 +658,37 @@ class Main(unittest.TestCase):
             self.assertEqual(self.main(build, ["core/libs/prx/libSceXml/src/Xml.cpp"]), 0)
         self.assertEqual(selections, [])
 
+    def test_a_change_a_measured_library_is_built_from_runs_the_library_oracle(self):
+        libc = {**self.target("libc", "SHARED_LIBRARY", "core/libs/prx/libc/src/Strings.cpp"), "dependencies": [{"id": "shared_code"}]}
+        shared_code = self.target("shared_code", "STATIC_LIBRARY", "core/libs/shared/src/Text.cpp")
+        other = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/src/Pad.cpp")
+        replay = {**self.target("library_oracle_replay", source="tools/library-oracle/replay.cpp"), "dependencies": [{"id": "libc"}]}
+        build = self.fixture([libc, shared_code, other, replay])
+        listing = json.dumps({"tests": [
+            {"name": "library_oracle", "command": ["C:/python.exe", "test_library_oracle.py"]},
+            {"name": "library_oracle_libc", "command": ["C:/python.exe", "library_oracle.py", "libc", "--replay", "C:/b/tests/library_oracle_replay.exe"]},
+            {"name": "library_oracles", "command": ["C:/python.exe", "x.py"]},
+        ]})
+        ran, built = [], []
+
+        def execute(cmd, **_):
+            if runs_selected_tests(cmd):
+                ran.append(Path(cmd[cmd.index("-I") + 1]).read_text())
+            if "--build" in cmd:
+                built.extend(cmd[cmd.index("--target") + 1:])
+            return run_result(listing if "--show-only=json-v1" in cmd else "")
+
+        for path, runs in (("core/libs/prx/libc/src/Strings.cpp", True), ("core/libs/shared/src/Text.cpp", True), ("core/libs/prx/libc/CMakeLists.txt", True),
+                           ("core/libs/tests/test_public_headers.py", True), ("core/libs/nid/src/PeNidPatcher.cpp", True),
+                           ("tools/library-oracle/replay.cpp", True), ("tools/library-oracle/known.tsv", True), ("core/libs/prx/libScePad/src/Pad.cpp", False), ("core/libs/tests/Guest.cpp", False)):
+            with self.subTest(path=path), mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                    mock.patch.object(build_changed_guest_tests, "script_test_patterns", return_value=[]):
+                ran.clear()
+                built.clear()
+                self.assertEqual(self.main(build, [path]), 0)
+                self.assertEqual(ran, ["0,0,0,1,2\n"] if runs else [])
+                self.assertEqual("library_oracle_replay" in built, runs)
+
     def test_a_missing_public_header_registration_is_an_error(self):
         build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
         listing = json.dumps({"tests": [{"name": "guest_pad", "command": ["C:/b/tests/guest_pad_tests.exe"]}]})
@@ -609,16 +760,21 @@ class Main(unittest.TestCase):
     def test_changed_python_wrapper_matches_its_absolute_source_path(self):
         root = Path(self.temporary.name).resolve()
         script = "core/libs/prx/libc/tests/GuestLibcxxVerboseAbort.py"
+        absolute = (root / script).as_posix()
+        other = (root / "other" / Path(script).name).as_posix()
         tests = [
-            {"name": "guest_libcxx", "command": ["python", (root / script).as_posix(), "/b/guest_libcxx_tests"]},
-            {"name": "same_filename", "command": ["python", (root / "other" / Path(script).name).as_posix()]},
+            {"name": "guest_libcxx", "command": ["python", absolute, "/b/guest_libcxx_tests"]},
+            {"name": "same_filename", "command": ["python", other]},
+            {"name": "cmake_wrapper", "command": ["cmake", "-DSERVER=" + absolute, "-P", "run.cmake"]},
+            {"name": "other_wrapper", "command": ["cmake", "-DSERVER=" + other, "-P", "run.cmake"]},
+            {"name": "relative_wrapper", "command": ["cmake", "-DSERVER=" + script, "-P", "run.cmake"]},
             {"name": "guest_pad", "command": ["/b/guest_pad_tests"]},
         ]
         changes = [script, "core/libs/tests/Guest.cpp", "tools/Guest.py"]
         wrappers = build_changed_guest_tests.changed_python_wrappers(root, changes)
         self.assertEqual(wrappers, {root / script})
         with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
-            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1])
+            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1, 3])
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja")
                          and (shutil.which("gcc") or shutil.which("cc")), "requires CMake, CTest, Ninja and a C compiler")
@@ -949,6 +1105,30 @@ int main(int argc, char **argv) {
         self.assertNotIn("libs", flattened)
         self.assertIn("guest_pad_tests", flattened)
         self.assertTrue([cmd for cmd in calls if cmd[0] == "ctest" and "--show-only=json-v1" not in cmd])
+
+    def test_changed_product_library_selects_runtime_loaders(self):
+        source = "core/libs/prx/libc/src/specifics/windows/CrashReport.cpp"
+        libc = self.target("libc", "SHARED_LIBRARY", source)
+        libc["artifacts"] = [{"path": "libs/unpatched/libc.prx"}]
+        pad = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
+        pad["artifacts"] = [{"path": "libs/unpatched/libScePad.prx"}]
+        loader = self.target("windows_crash_text_tests", source="core/libs/tests/WindowsCrashText.cpp")
+        ordered = self.target("ordered_tests")
+        for target in (loader, ordered):
+            target["dependencies"] = [{"id": "libc"}]
+        build = self.fixture([libc, pad, loader, ordered])
+        program = (build / "tests/windows_crash_text_tests.exe").as_posix()
+        library = (build / "libs/unpatched/libc.prx").as_posix()
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test("windows_crash_text" "{program}" "{library}")\n'
+            f'add_test("windows_crash_in_page" "{program}" "{library}" "in-page")\n'
+            f'add_test("pad" "{program}" "{build.as_posix()}/libs/unpatched/libScePad.prx")\n'
+            f'add_test("ordered" "{build.as_posix()}/tests/ordered_tests.exe")\n', encoding="utf-8")
+        root, targets = build_changed_guest_tests.host_only.read_reply(build.resolve())
+        self.assertEqual(build_changed_guest_tests.core_lib_test_targets(root, targets, [source]), [])
+        required = build_changed_guest_tests.shared_library_test_inputs(build, root, targets, [source])
+        self.assertEqual(required, {"windows_crash_text": {"libc", "windows_crash_text_tests"},
+                                    "windows_crash_in_page": {"libc", "windows_crash_text_tests"}})
 
     def test_a_product_source_change_builds_only_its_owning_library(self):
         product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")

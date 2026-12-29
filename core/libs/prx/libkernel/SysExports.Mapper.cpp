@@ -1,7 +1,10 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel/Apr/include/AmmExportCommands.hpp"
+#include "prx/libkernel/Apr/include/SubmissionDelivery.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <cerrno>
@@ -9,6 +12,8 @@
 #include <cstring>
 
 namespace {
+
+constexpr int PageTablePoolThresholdLimit = 9827;
 
 bool ProbeWritable(void* pointer, std::size_t size) {
     if (!pointer) return true;
@@ -30,6 +35,7 @@ int APS5_VABI sceKernelCallIndirectBuffer(std::uint32_t priority, void* base, st
 
 int APS5_VABI sceKernelCallIndirectBuffer2(std::uint32_t priority, void* base, std::uint64_t bytes, KernelMapperSubmitResult* result, std::uint32_t* id) {
     if (!ProbeWritable(result, sizeof(*result)) || !ProbeWritable(id, sizeof(*id))) return SCE_KERNEL_ERROR_EFAULT;
+    const SubmissionDelivery delivery;
     const auto submitted = CallIndirectBuffer(__func__, priority, base, bytes);
     if (result) {
         const KernelMapperSubmitResult zero{0, 0};
@@ -41,6 +47,7 @@ int APS5_VABI sceKernelCallIndirectBuffer2(std::uint32_t priority, void* base, s
 
 int APS5_VABI sceKernelCallIndirectBuffer3(std::uint32_t priority, void* base, std::uint64_t bytes, std::uint32_t* id) {
     if (!ProbeWritable(id, sizeof(*id))) return SCE_KERNEL_ERROR_EFAULT;
+    const SubmissionDelivery delivery;
     const auto submitted = CallIndirectBuffer(__func__, priority, base, bytes);
     if (id && !GuestCopyOut_nid_no_patch(id, &submitted, sizeof(submitted))) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
@@ -59,6 +66,14 @@ int APS5_VABI sceKernelMapperGetParam(std::uint64_t* param) {
     std::uint64_t values[7]{MapperParamBytes};
     AmmVirtualAddressRanges_nid_no_patch(&values[1], &values[2], &values[3], &values[4]);
     if (!GuestCopyOut_nid_no_patch(param, values, static_cast<std::size_t>(bytes))) GuestFault_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
+    if (threshold < 0 || threshold > PageTablePoolThresholdLimit) {
+        *__error_nid_no_patch() = EINVAL;
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
     return 0;
 }
 

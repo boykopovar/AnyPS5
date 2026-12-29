@@ -1,5 +1,6 @@
 import os
 import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,16 @@ import check_test_registration
 
 
 class CheckTestRegistrationTests(unittest.TestCase):
+    def test_cache_decode_errors_name_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            cache.write_bytes(b"\xff\xfe")
+            for function in (check_test_registration.ninja, check_test_registration.skipped_libraries,
+                             check_test_registration.source_directory):
+                with self.subTest(function=function.__name__), self.assertRaises(ValueError) as caught:
+                    function(directory)
+                self.assertIn(str(cache), str(caught.exception))
+
     def test_cpp_source_blanks_comments_and_keeps_line_breaks(self):
         text = "int a; // note\n/* block */ int b;\n"
         masked = check_test_registration.cpp_source(text)
@@ -69,6 +80,22 @@ class CheckTestRegistrationTests(unittest.TestCase):
         lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
+
+    def test_workflow_run_lines_joins_bash_line_continuations_within_a_step(self):
+        content = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - name: x\n        run: |\n          python3 \\\n            tools/test_one.py \\\n            Main\n"
+            "          echo a\\\\\n"
+            "      - name: y\n        run: |\n          python3 \\\n            tools/test_two.py\n"
+            "          echo b\n"
+        )
+        lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
+        self.assertEqual(lines, [
+            "python3 tools/test_one.py Main",
+            "echo a\\\\",
+            "python3 tools/test_two.py",
+            "echo b",
+        ])
 
     def test_workflow_run_lines_ignores_disabled_jobs_and_steps(self):
         content = (

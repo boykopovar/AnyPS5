@@ -111,7 +111,11 @@ def skips(path, require_tests=False):
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name!r}")
         skipped = case.find("skipped")
-        ctest_skip = skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
+        if skipped is not None and (status == "fail" or case.find("failure") is not None or case.find("error") is not None):
+            raise ValueError(f"{path}: testcase {name!r} is both skipped and failed")
+        if len(case.findall("skipped")) > 1:
+            raise ValueError(f"{path}: testcase {name!r} has more than one skipped record")
+        ctest_skip =skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
         if status == "disabled" or (status == "notrun" and not ctest_skip):
             raise ValueError(f"{path}: testcase {name!r} is {status} and was not run")
         if skipped is None:
@@ -174,7 +178,7 @@ def report(args, found):
     else:
         unexpected = [name for name, output in found if not device_limitations(output, (DEVICE_LIMITATION,)) and not high_refresh_limitation(output)
                       and not (name == "guest_environment_binding_unload" and environment_loader_retention(output)) and not no_reserved_core(name, output)]
-        expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, or guest_environment_binding_unload reporting loader retention"
+        expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, guest_environment_binding_unload reporting loader retention"
     if args.json:
         grouped = {}
         for name, output in found:
