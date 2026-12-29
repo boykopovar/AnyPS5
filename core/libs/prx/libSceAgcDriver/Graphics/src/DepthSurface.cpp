@@ -2481,8 +2481,21 @@ public:
 
     static constexpr std::uint32_t MemoryLoadRounds = 4;
 
-    void SyncFromMemory(const GuestTextureResource& resource, bool storing = false, bool depthCleared = false, bool reload = false) {
-        for (std::uint32_t round = 1; LoadFromMemory(resource, storing, depthCleared, reload) && round < MemoryLoadRounds; ++round) reload = false;
+    struct LoadedUnits {
+        std::vector<bool> units;
+        std::uint64_t generation;
+    };
+
+    void SyncFromMemory(const GuestTextureResource& resource, bool storing = false) {
+        static_cast<void>(LoadFromMemory(resource, storing, false, false));
+    }
+
+    void SyncForDraw(const GuestTextureResource& resource, bool depthCleared, bool reload) {
+        for (std::uint32_t round = 1;; ++round) {
+            const auto loaded = LoadFromMemory(resource, false, depthCleared, reload);
+            if (!StoredDuringLoad(resource.baseAddress, loaded) || round == MemoryLoadRounds) return;
+            reload = false;
+        }
     }
 
     static std::uint64_t CollectStores(std::uint64_t address, std::size_t bytes) {
@@ -2495,19 +2508,19 @@ public:
         return GuestMemory::WrittenSince(address, bytes, generation) || GuestMemory::CpuStoredSince(address, bytes, generation);
     }
 
-    bool StoredDuringLoad(std::uint64_t address, const std::vector<bool>& loaded, std::uint64_t generation) {
-        if (!anyUnit(loaded)) return false;
+    bool StoredDuringLoad(std::uint64_t address, const LoadedUnits& loaded) {
+        if (!anyUnit(loaded.units)) return false;
         const auto now = CollectStores(address, static_cast<std::size_t>(planeBytes));
         bool missed = false;
-        for (std::size_t unit = 0; unit < loaded.size(); ++unit) {
-            if (!loaded[unit] || !StoredSince(address + unit * unitBytes, unitLength(unit), generation)) continue;
+        for (std::size_t unit = 0; unit < loaded.units.size(); ++unit) {
+            if (!loaded.units[unit] || !StoredSince(address + unit * unitBytes, unitLength(unit), loaded.generation)) continue;
             if (snapshotHolds(address + unit * unitBytes, unitLength(unit))) unitGeneration[unit] = now;
             else missed = true;
         }
         return missed;
     }
 
-    bool LoadFromMemory(const GuestTextureResource& resource, bool storing, bool depthCleared, bool reload) {
+    LoadedUnits LoadFromMemory(const GuestTextureResource& resource, bool storing, bool depthCleared, bool reload) {
         StorePendingImages(resource);
         Syncing guard{syncing};
         std::uint64_t generation = 0;
@@ -2530,7 +2543,7 @@ public:
             commitGuestSnapshot(changed, observed);
             unitGeneration.assign(unitGeneration.size(), generation);
             unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
-            return StoredDuringLoad(resource.baseAddress, changed, generation);
+            return {std::move(changed), generation};
         }
         StorageTexture::NoteRefreshWork();
         if (clearing) {
@@ -2565,7 +2578,7 @@ public:
                 }
                 unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
                 written = ++depthWrites;
-                return StoredDuringLoad(resource.baseAddress, changed, generation);
+                return {std::move(changed), generation};
             }
         }
         if (StoresUnits(*mirror)) {
@@ -2578,7 +2591,7 @@ public:
         commitGuestSnapshot(changed, observed);
         unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         written = ++depthWrites;
-        return StoredDuringLoad(resource.baseAddress, changed, generation);
+        return {std::move(changed), generation};
     }
 
     void DropMirror() {
@@ -2590,10 +2603,15 @@ public:
     }
 
     void SyncStencilFromMemory(const GuestTextureResource& resource) {
-        for (std::uint32_t round = 1; LoadStencilFromMemory(resource) && round < MemoryLoadRounds; ++round) {}
+        static_cast<void>(LoadStencilFromMemory(resource));
     }
 
-    bool StencilStoredDuringLoad(std::uint64_t address, std::size_t bytes) {
+    void SyncStencilForDraw(const GuestTextureResource& resource) {
+        for (std::uint32_t round = 1; LoadStencilFromMemory(resource) && StencilStoredDuringLoad(resource.baseAddress) && round < MemoryLoadRounds; ++round) {}
+    }
+
+    bool StencilStoredDuringLoad(std::uint64_t address) {
+        const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto now = CollectStores(address, bytes);
         if (!StoredSince(address, bytes, stencilGeneration)) return false;
         if (stencilBaseline.size() != bytes || !GuestMemory::EqualsCommittedUnsynced(address, stencilBaseline)) return true;
@@ -2642,7 +2660,7 @@ public:
             throw;
         }
         written = ++depthWrites;
-        return StencilStoredDuringLoad(resource.baseAddress, bytes);
+        return true;
     }
 
     std::shared_ptr<StorageTexture> StoreStencilPlane(const GuestTextureResource& resource) {
@@ -6354,11 +6372,11 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (!created) surface->NoteHtileClear(htileCleared);
     cleared = cleared || (htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u || ((surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && !surface->depthFill.has_value());
     settleUntouchedPages(*surface);
-    if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, created && retiled);
+    if (mirrorable(target)) surface->SyncForDraw(mirrorResource(target), created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, created && retiled);
     const bool stencilCleared = created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
     if (surface->StencilMirrorable()) {
         if (!stencilResized) surface->StoreForeignStencil(stencilCleared);
-        surface->SyncStencilFromMemory(stencilResource(target));
+        surface->SyncStencilForDraw(stencilResource(target));
     }
     surface->TakeStencilStorage(stencilCleared);
     surface->ApplyFastClear();

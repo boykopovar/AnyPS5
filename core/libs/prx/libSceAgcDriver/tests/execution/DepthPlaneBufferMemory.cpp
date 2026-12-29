@@ -609,6 +609,57 @@ void ReadBetweenStoreAndDraw(AgcDriver::VulkanDevice& device, const DepthFastCle
     Require(stored == LoadThreads, "a draw queued between a plain store into the stencil plane of slice " + std::to_string(slice) + " and a newer draw read " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored bytes");
 }
 
+struct StoreAtRead {
+    std::uint8_t* plane = nullptr;
+    std::size_t bytes = 0;
+    std::uint32_t reads = 0;
+};
+StoreAtRead storeAtRead;
+
+void StoreBeforePlaneRead(std::uint64_t address, std::size_t bytes) {
+    const auto plane = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(storeAtRead.plane));
+    if (storeAtRead.reads == 0u || address >= plane + storeAtRead.bytes || address + bytes <= plane || --storeAtRead.reads != 0u) return;
+    std::fill_n(storeAtRead.plane, sizeof(float), std::uint8_t{1});
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
+void DrawDuringLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    auto* depths = static_cast<std::uint8_t*>(AllocateWatched(depthBytes));
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface target{address(depths), address(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    auto other = target;
+    other.slice = 0u;
+    other.stencil = address(AllocateWatched(Block));
+    const auto name = std::string(stencil ? "stencil" : "depth") + " plane of slice " + std::to_string(slice);
+    const auto draw = [&](const Surface& surface, bool writes) {
+        const auto compare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL;
+        DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil && writes, .depthCompare = compare, .stencilTest = stencil};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, compare, 0xffu, writes ? 0xffu : 0u, 11u};
+        options.minDepth = options.maxDepth = 0.75f;
+        return Draw(device, shaders, surface, options, extent, pixels);
+    };
+    if (stencil) static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
+    else static_cast<void>(draw(other, false));
+    storeAtRead = {stencil ? stencils : depths, stencil ? Block : depthBytes, stencil ? 1u : 2u};
+    AgcDriver::GuestMemory::SetReadGuards(&StoreBeforePlaneRead, &StoreBeforePlaneRead);
+    static_cast<void>(draw(target, true));
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+    Require(storeAtRead.reads == 0u, "the draw did not load the " + name + ", so no store came in between");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto samples = draw(target, false);
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address(storeAtRead.plane), storeAtRead.bytes));
+    device.WaitIdle();
+    std::size_t held = 0;
+    for (std::size_t texel = 0; texel < whole; ++texel) held += (stencil ? static_cast<float>(stencils[texel]) / 11.0f : reinterpret_cast<const float*>(depths)[texel] / 0.75f) == 1.0f ? 1u : 0u;
+    Require(samples + 1u >= whole && held + 1u >= whole, std::to_string(samples) + " samples and " + std::to_string(held) + " texels in memory of " + std::to_string(whole) + " hold a draw into the " + name + " whose load met a CPU store of one texel");
+}
+
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
     constexpr VkExtent2D extent{256, 256};
     constexpr VkExtent2D narrower{255, 256};
@@ -835,6 +886,9 @@ int main(int argc, char** argv) {
         }
         drawBesideQueuedReads();
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
+        for (const auto& entry : SliceXors) {
+            for (const bool stencil : {false, true}) DrawDuringLoad(*device, shaders, depth, entry.first, stencil);
+        }
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
             std::puts("guest memory is not write-watched here: a buffer write into the depth plane is not exercised");
