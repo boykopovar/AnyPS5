@@ -658,7 +658,9 @@ def test_references(root, symbol, graph):
             for path in lines.keys() & graph["closures"][target]:
                 matches[path].append({"output": target, "tests": sorted(names[target])})
     return {"symbol": symbol, "references": [
-        {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None}
+        {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None,
+         "argument_tests": (sorted(name for name, test in graph["tests"].items()
+                                    if path in test.get("arguments", [])) if graph is not None else None)}
         for path in sorted(lines)],
         "limits": "Text matches in tracked core/**/tests/**/*.{c,cpp,h,hpp} include comments and strings. "
                   "Saved executable inputs do not establish execution or behavioral coverage."}

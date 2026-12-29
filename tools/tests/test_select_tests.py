@@ -1027,18 +1027,24 @@ class ReferenceTests(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             subprocess.run(["git", "add", "core"], cwd=root, check=True)
             (root / "core/libs/tests/untracked.cpp").write_text("probe();", encoding="utf-8")
-            graph = {"tests": {"z": {"target": "bin/run"}, "a": {"target": "bin/run"},
-                               "other": {"target": "other"}, "script": {"target": None}},
+            graph = {"tests": {"z": {"target": "bin/run", "arguments": []},
+                               "a": {"target": "bin/run", "arguments": []},
+                               "other": {"target": "other", "arguments": []},
+                               "script": {"target": None, "arguments": [shared]},
+                               "unrelated_wrapper": {"target": None, "arguments": ["core/libs/tests/Other.cpp"]}},
                      "closures": {"bin/run": [shared, shared], "other": [shared]}}
             report = select_tests.test_references(root, "probe", graph)
             self.assertEqual(report["references"], [
-                {"path": local, "lines": [1], "executables": []},
+                {"path": local, "lines": [1], "executables": [], "argument_tests": []},
                 {"path": shared, "lines": [1, 3], "executables": [
-                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}]}])
+                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}],
+                 "argument_tests": ["script"]}])
             self.assertEqual(select_tests.test_references(root, "absent", graph)["references"], [])
-            self.assertIsNone(select_tests.test_references(root, "probe", None)["references"][0]["executables"])
+            unknown = select_tests.test_references(root, "probe", None)["references"][0]
+            self.assertIsNone(unknown["executables"])
+            self.assertIsNone(unknown["argument_tests"])
             for test in graph["tests"].values():
-                test.update(registered=[], arguments=[], sets=[], requires=[], depends=[])
+                test.update(registered=[], sets=[], requires=[], depends=[])
             saved = root / "graph.json"
             saved.write_text(json.dumps(graph), encoding="utf-8")
             subprocess.run(["git", "config", "grep.column", "true"], cwd=root, check=True)
@@ -1082,10 +1088,12 @@ class ReferenceTests(unittest.TestCase):
                      "closures": {"bin/unit": [header, c_source], "bin/other": [header]}}
             report = select_tests.test_references(root, "probe", graph)
             self.assertEqual(report["references"], [
-                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}]},
-                {"path": c_header, "lines": [1], "executables": []},
+                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}],
+                 "argument_tests": []},
+                {"path": c_header, "lines": [1], "executables": [], "argument_tests": []},
                 {"path": header, "lines": [1], "executables": [
-                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}]}])
+                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}],
+                 "argument_tests": []}])
 
 
 class GitChangedPathTests(unittest.TestCase):
