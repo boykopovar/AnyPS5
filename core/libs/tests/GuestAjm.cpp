@@ -2498,6 +2498,12 @@ void TestResampleOpus(std::uint32_t context) {
     DecodeSideband first{};
     RunDecode(context, resumed, OPUS_STEREO, sizeof(OPUS_STEREO), pcm.data(), pcm.size() * sizeof(std::int16_t), first);
     Require(first.result == 0 && first.outputWritten == 512 * 2 * 2 && GetResampleInfo(context, resumed).samples == 960 - 512);
+    ResampleInfo pending{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, resumed, 2.0f, 0, result) == 0);
+    Require(sceAjmBatchJobGetResampleInfo(&info, resumed, &pending) == 0);
+    Submit(context, info);
+    Require(result[0] == 0 && pending.result == 0 && pending.ratio == 2.0f && pending.samples == 960 - 512);
     std::vector<std::int16_t> rest(pcm.begin(), pcm.end());
     const auto tail = Stream(context, resumed, OPUS_STEREO + first.inputConsumed, sizeof(OPUS_STEREO) - static_cast<std::size_t>(first.inputConsumed), 2, 512, 2.0f);
     const std::vector<std::int16_t> later(reference.pcm.begin() + 512 * 2, reference.pcm.end());
