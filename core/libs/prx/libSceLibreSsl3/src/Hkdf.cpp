@@ -76,6 +76,7 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
     const std::size_t digestLength = RequireDigestSize(digest);
     unsigned char block[MaxDigestSize];
     int result = 0;
+    bool unwritable = false;
     HmacContext hmac;
     HMAC_CTX_init_nid_postfix(&hmac);
     if (HMAC_Init_ex_nid_postfix(&hmac, prk, static_cast<int>(prkLength), digest, nullptr)) {
@@ -94,6 +95,7 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
             }
             const std::size_t count = remaining > digestLength ? digestLength : remaining;
             if (!GuestCopyOut_nid_no_patch(out + (outLength - remaining), block, count)) {
+                unwritable = true;
                 result = 0;
                 break;
             }
@@ -106,6 +108,7 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
     }
     HMAC_CTX_cleanup_nid_postfix(&hmac);
     Cleanse(block, sizeof(block));
+    if (unwritable) GuestFault_nid_no_patch("HKDF");
     return result;
 }
 
