@@ -12,11 +12,11 @@ namespace {
 std::uint32_t readbackElementBytes(VkFormat format) {
     switch (format) {
         case VK_FORMAT_R8_UINT: return 1u;
-        case VK_FORMAT_R16_UINT: return 2u;
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_D16_UNORM: return 2u;
         case VK_FORMAT_R32_UINT: case VK_FORMAT_D32_SFLOAT: return 4u;
         case VK_FORMAT_R32G32_UINT: return 8u;
         case VK_FORMAT_R32G32B32A32_UINT: return 16u;
-        default: Require(false, "multisample readback requires an unsigned element view or D32 depth"); return 0u;
+        default: Require(false, "multisample readback requires an unsigned element view or D16 or D32 depth"); return 0u;
     }
 }
 
@@ -87,7 +87,7 @@ void TextureDetiler::DispatchMultisampleReadback(VkCommandBuffer commands, VkFor
     Require(groupsX != 0u, "device has no multisample readback workgroups");
     const auto groupsY = (groups + groupsX - 1u) / groupsX;
     Require(groupsY <= context.limits.maxComputeWorkGroupCount[1] && groupsX * groupsY * 64u <= std::numeric_limits<std::uint32_t>::max(), "multisample readback dispatch exceeds device limits");
-    const auto pipeline = multisampleReadbackPipeline(elementBytes, format == VK_FORMAT_D32_SFLOAT);
+    const auto pipeline = multisampleReadbackPipeline(elementBytes, format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT);
     const auto set = allocateFrom(readbackDescriptorSets, readbackDescriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64u}}, "vkCreateDescriptorPool multisample readback", "vkAllocateDescriptorSets multisample readback", "vkResetDescriptorPool multisample readback");
     const VkDescriptorBufferInfo buffer{destination, offset, bytes};
     const VkDescriptorImageInfo image{VK_NULL_HANDLE, arrayView, VK_IMAGE_LAYOUT_GENERAL};

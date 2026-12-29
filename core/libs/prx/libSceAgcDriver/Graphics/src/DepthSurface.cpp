@@ -588,10 +588,18 @@ const char* readDepthPlane(const Context& context, const DepthTarget& target, co
     const auto& plane = state.initial.front();
     std::vector<std::byte> tiled(plane.bytes);
     GuestMemory::Read(plane.address, std::span(tiled));
-    const auto linearBytes = static_cast<std::size_t>(layout.LinearBytes());
+    const auto elements = static_cast<std::size_t>(layout.LinearBytes() / aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT));
+    const auto linearBytes = elements * sizeof(float);
     auto samples = std::make_shared<Buffer>(context, linearBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto linear = samples->Bytes().first(linearBytes);
-    layout.DetileHoisted(tiled, linear);
+    if (target.format == VK_FORMAT_D16_UNORM) {
+        std::vector<std::uint16_t> stored(elements);
+        layout.DetileHoisted(tiled, std::as_writable_bytes(std::span(stored)));
+        for (std::size_t index = 0u; index < elements; ++index) {
+            const auto depth = static_cast<float>(stored[index]) / 65535.0f;
+            std::memcpy(linear.data() + index * sizeof(depth), &depth, sizeof(depth));
+        }
+    } else layout.DetileHoisted(tiled, linear);
     std::uint32_t first = 0u;
     std::memcpy(&first, linear.data(), sizeof(first));
     bool uniform = true;
@@ -693,7 +701,8 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
         if (target.extent.width % depthTiles.blockWidth != 0u) return refuse("PS4 native multisample depth pitch is not a whole number of macro tiles");
         if (GcnMultisampleTextureLayout(depthMode, 4u, target.samples, target.extent.width, target.extent.height).Bytes() != multisampledPlaneBytes(target, 4u) || GcnMultisampleTextureLayout(stencilMode, 1u, target.samples, target.extent.width, target.extent.height).Bytes() != multisampledPlaneBytes(target, 1u)) return refuse("PS4 native multisample depth slice size differs from its tile layout");
     }
-    state.initial = {{target.address, static_cast<std::size_t>(multisampledPlaneBytes(target, target.format == VK_FORMAT_D16_UNORM ? 2u : 4u)), 0u}, {target.htileAddress, static_cast<std::size_t>(DepthHtileBytes(target)), 0u}};
+    const auto depthElementBytes = aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    state.initial = {{target.address, static_cast<std::size_t>(multisampledPlaneBytes(target, depthElementBytes)), 0u}, {target.htileAddress, static_cast<std::size_t>(DepthHtileBytes(target)), 0u}};
     if (stencil) state.initial.push_back({target.stencilAddress, static_cast<std::size_t>(multisampledPlaneBytes(target, 1u)), 0u});
     for (const auto& range : state.initial) {
         if (range.address > std::numeric_limits<std::uint64_t>::max() - range.bytes) return refuse("native depth import range overflows");
@@ -751,8 +760,8 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     const float depthClear = state.aliasDepth.value_or(target.clearDepth);
     const bool rawDepth = target.htileDepthOnly && !target.gcn && !state.depthAlias && !state.aliasDepth && std::ranges::all_of(metadata, [](std::uint32_t word) { return (word & 15u) == 15u; });
     if (rawDepth) {
-        if (target.format == VK_FORMAT_D16_UNORM || HostDepthFormat(context, target.format) != target.format) return refuse("native multisample depth import from expanded HTILE requires a D32 host image of the guest format");
-        const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
+        if (HostDepthFormat(context, target.format) != target.format) return refuse("native multisample depth import from expanded HTILE requires a host image of the guest format");
+        const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, depthElementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
         if (layout.Bytes() != state.initial.front().bytes) return refuse("native multisample depth plane layout differs from its guarded range");
         if (const auto* reason = readDepthPlane(context, target, layout, state)) return refuse(reason);
     }
@@ -2691,7 +2700,7 @@ private:
     std::exception_ptr publicationFailure;
 
     void capturePublication() {
-        if ((target.format != VK_FORMAT_D32_SFLOAT_S8_UINT && target.format != VK_FORMAT_D32_SFLOAT) || context.detiler == nullptr) return;
+        if ((target.format != VK_FORMAT_D32_SFLOAT_S8_UINT && target.format != VK_FORMAT_D32_SFLOAT && target.format != VK_FORMAT_D16_UNORM) || context.detiler == nullptr) return;
         try {
             const auto lease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
             CheckCurrent();
@@ -2711,8 +2720,9 @@ private:
     }
 
     std::unique_ptr<Buffer> readBackSamples(VkImageAspectFlagBits aspect, std::uint64_t elements) {
-        const bool depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
-        const auto linearBytes = (elements * (depth ? 4u : 1u) + 3u) & ~std::uint64_t{3u};
+        const auto elementBytes = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? aspectCopyBytes(hostFormat, aspect) : 1u;
+        const auto format = elementBytes == 1u ? VK_FORMAT_R8_UINT : elementBytes == 2u ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT;
+        const auto linearBytes = (elements * elementBytes + 3u) & ~std::uint64_t{3u};
         Require(linearBytes <= context.limits.maxStorageBufferRange, "native multisample depth publication exceeds the device's readback range");
         auto linear = std::make_unique<Buffer>(context, static_cast<std::size_t>(linearBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         VkImageView arrayView = VK_NULL_HANDLE;
@@ -2726,7 +2736,7 @@ private:
             CommandBatch batch(context);
             constexpr VkAccessFlags writes = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, writes, VK_ACCESS_SHADER_READ_BIT);
-            context.detiler->DispatchMultisampleReadback(batch.Handle(), depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8_UINT, linear->Handle(), 0u, linearBytes, arrayView, target.extent.width, target.extent.height, 1u, target.samples, 0u, static_cast<std::uint32_t>(elements));
+            context.detiler->DispatchMultisampleReadback(batch.Handle(), format, linear->Handle(), 0u, linearBytes, arrayView, target.extent.width, target.extent.height, 1u, target.samples, 0u, static_cast<std::uint32_t>(elements));
             RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
             batch.SubmitAndWait();
         } catch (...) {
@@ -4500,7 +4510,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
     const bool stencilOwner = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
-    const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT) && publication.size() == (stencilOwner && htile ? 3u : 2u);
+    const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT || target.format == VK_FORMAT_D16_UNORM) && publication.size() == (stencilOwner && htile ? 3u : 2u);
     if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
         publishable && hostFormat == target.format &&
         sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
@@ -4548,7 +4558,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     std::array<std::vector<std::byte>, 3> result;
     for (std::size_t index = 0u; index < publication.size(); ++index) {
         if (htile && index == 1u) continue;
-        const auto elementBytes = index == 0u ? 4u : 1u;
+        const auto elementBytes = index == 0u ? aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT) : 1u;
         const auto aspect = index == 0u ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
         const auto publish = [&](const auto& layout) {
             Require(layout.Bytes() == publication[index].range.bytes, "native multisample depth publication layout differs from its guarded range");
