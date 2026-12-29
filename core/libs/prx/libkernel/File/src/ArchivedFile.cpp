@@ -37,7 +37,7 @@ void FillNode(const AppArchiveNode& node, FileStat* sb) {
     sb->st_nlink = node.Directory ? 2 : 1;
     sb->st_size = static_cast<std::int64_t>(node.Size);
     sb->st_blocks = static_cast<std::int64_t>((node.Size + 511) / 512);
-    if (node.Directory) sb->st_blksize = 0x10000;
+    sb->st_blksize = File::GuestFilesystemBlockSize;
 }
 
 }
@@ -89,6 +89,11 @@ std::optional<std::int64_t> SeekArchivedFile(int fd, std::int64_t offset, int wh
     AppArchiveNode node{};
     std::uint64_t current = 0;
     if (!AppArchiveDescriptor_nid_no_patch(fd, &node, &current)) return std::nullopt;
+    if (whence == SeekData || whence == SeekHole) {
+        if (offset < 0 || static_cast<std::uint64_t>(offset) >= node.Size) return -ENXIO;
+        if (whence == SeekHole) offset = static_cast<std::int64_t>(node.Size);
+        whence = 0;
+    }
     if (offset > 0 && (whence == 1 || whence == 2)) {
         const std::uint64_t base = whence == 1 ? current : node.Size;
         if (base > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - static_cast<std::uint64_t>(offset)) {

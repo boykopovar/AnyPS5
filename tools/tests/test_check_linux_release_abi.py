@@ -23,6 +23,46 @@ def make_archive(path, files):
 
 
 class Tests(unittest.TestCase):
+    def test_version_needs_rejects_incomplete_and_extra_provider_records(self):
+        incomplete = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libc.so.6 Cnt: 2\n"
+            "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n")
+        extra = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libc.so.6 Cnt: 1\n"
+            "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n"
+            "  0x0020: Name: GLIBC_2.43 Flags: none Version: 3\n")
+        complete = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libc.so.6 Cnt: 2\n"
+            "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n"
+            "  0x0020: Name: GLIBC_2.43 Flags: none Version: 3\n")
+        with self.assertRaisesRegex(ValueError, "libc.so.6 declares 2 version requirements but listed 1"):
+            tuple(check_linux_release_abi.version_needs(incomplete))
+        with self.assertRaisesRegex(ValueError, "libc.so.6 declares 1 version requirements but listed 2"):
+            tuple(check_linux_release_abi.version_needs(extra))
+        self.assertEqual(tuple(check_linux_release_abi.version_needs(complete)),
+                         (("libc.so.6", "GLIBC_2.38"), ("libc.so.6", "GLIBC_2.43")))
+
+    def test_incomplete_version_needs_reaches_cli_with_archive_and_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libc.prx": b"runtime"})
+            listing = (
+                "Version needs section '.gnu.version_r' contains 1 entry:\n"
+                "  000000: Version: 1 File: libc.so.6 Cnt: 2\n"
+                "  0x0010: Name: GLIBC_2.38 Flags: none Version: 2\n")
+            errors = io.StringIO()
+            with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                    patch.object(sys, "stderr", errors), patch.object(sys, "stdout", io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    check_linux_release_abi.main([str(bundle)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"{bundle}:libs/libc.prx", errors.getvalue())
+            self.assertIn("libc.so.6 declares 2 version requirements but listed 1", errors.getvalue())
+
     def test_limits_use_requirements_and_accept_existing_abi_variants(self):
         listing = """Version definition section '.gnu.version_d' contains 1 entry:
   0x0030: Rev: 1 Flags: none Index: 2 Cnt: 1 Name: GLIBCXX_3.4.99
@@ -121,6 +161,46 @@ Version needs section '.gnu.version_r' contains 2 entries:
                 stdout.detach()
                 stderr.detach()
 
+    def test_bad_archive_names_the_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "bad.tar.gz"
+            archive.write_bytes(b"not a gzip")
+            with self.assertRaises(ValueError) as raised:
+                check_linux_release_abi.check_archive(archive, root / "runtime.elf")
+            self.assertIn(str(archive), str(raised.exception))
+            self.assertIn("not a gzip file", str(raised.exception))
+
+    def test_duplicate_runtime_destinations_are_rejected_before_second_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, records in enumerate((("libs/a.prx", "libs/a.prx"),
+                                             ("libs/a.prx", "./libs/a.prx"))):
+                archive = root / f"duplicate-{index}.tar.gz"
+                with tarfile.open(archive, "w:gz") as output:
+                    for member_name in records:
+                        payload = member_name.encode()
+                        member = tarfile.TarInfo(member_name)
+                        member.size = len(payload)
+                        output.addfile(member, io.BytesIO(payload))
+                with self.subTest(records=records), patch.object(
+                        check_linux_release_abi, "read_version_info",
+                        return_value="No version information found in this file.") as read_elf:
+                    with self.assertRaisesRegex(ValueError, "duplicate runtime destination") as raised:
+                        check_linux_release_abi.check_archive(archive, root / "runtime.elf")
+                    self.assertIn(records[0], str(raised.exception))
+                    self.assertIn(records[1], str(raised.exception))
+                    self.assertEqual(read_elf.call_count, 1)
+
+            distinct = root / "distinct.tar.gz"
+            make_archive(distinct, {"libs/a.prx": b"a", "libs/b.so": b"b"})
+            separate = root / "separate.tar.gz"
+            make_archive(separate, {"libs/a.prx": b"a"})
+            with patch.object(check_linux_release_abi, "read_version_info",
+                              return_value="No version information found in this file."):
+                self.assertEqual(check_linux_release_abi.check_archive(distinct, root / "runtime.elf"), (2, []))
+                self.assertEqual(check_linux_release_abi.check_archive(separate, root / "runtime.elf"), (1, []))
+
     def test_no_runtime_libraries_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -165,6 +245,86 @@ Version needs section '.gnu.version_r' contains 2 entries:
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn(f"{incompatible}:libs/libexample.prx: requires {version} from {provider}", result.stderr)
                     self.assertEqual(result.stdout.count("checked 1 runtime libraries"), 2)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_main_with_closed_stdout(self, listing):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libc.prx": b"guest runtime"})
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            stream = os.fdopen(write_fd, "w", encoding="utf-8")
+            errors = io.StringIO()
+            try:
+                with patch.object(check_linux_release_abi, "read_version_info", return_value=listing), \
+                        patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                    code = check_linux_release_abi.main([str(bundle)])
+                return code, errors.getvalue()
+            finally:
+                stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        clean = "No version information found in this file."
+        problem = (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1 File: libm.so.6 Cnt: 1\n"
+            "  0x0010: Name: GLIBC_2.43 Flags: none Version: 2\n"
+        )
+        for listing, expected in ((clean, 0), (problem, 1)):
+            with self.subTest(expected=expected):
+                code, errors = self.run_main_with_closed_stdout(listing)
+                self.assertEqual(code, expected)
+                if expected:
+                    self.assertIn("GLIBC_2.43", errors)
+                else:
+                    self.assertEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = check_linux_release_abi.sys.stdout
+        try:
+            check_linux_release_abi.sys.stdout = None
+            check_linux_release_abi.write_stdout("output")
+        finally:
+            check_linux_release_abi.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = check_linux_release_abi.sys.stdout
+        try:
+            broken = BrokenPipe()
+            check_linux_release_abi.sys.stdout = broken
+            with patch.object(check_linux_release_abi.os, "open", side_effect=OSError(24, "too many open files")):
+                check_linux_release_abi.write_stdout("output")
+            self.assertIsNot(check_linux_release_abi.sys.stdout, broken)
+            check_linux_release_abi.sys.stdout.flush()
+        finally:
+            check_linux_release_abi.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = check_linux_release_abi.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            check_linux_release_abi.sys.stdout = broken
+            with patch.object(check_linux_release_abi.os, "open", return_value=devnull), \
+                    patch.object(check_linux_release_abi.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                check_linux_release_abi.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(check_linux_release_abi.sys.stdout, broken)
+            check_linux_release_abi.sys.stdout.flush()
+        finally:
+            check_linux_release_abi.sys.stdout = original
 
 
 if __name__ == "__main__":

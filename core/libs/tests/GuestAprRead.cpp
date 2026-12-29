@@ -566,8 +566,8 @@ void TestCompletionStore() {
     const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, commands.data()};
     std::jthread consumer([&](std::stop_token stop) {
         for (unsigned round = 1; !stop.stop_requested(); ++round) {
-            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) {}
-            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) {}
+            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) std::this_thread::yield();
+            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) std::this_thread::yield();
             if (stop.stop_requested()) return;
             completion.store(0, std::memory_order_release);
             consumed.store(round, std::memory_order_release);
@@ -739,8 +739,11 @@ void TestNativeReads() {
         reinterpret_cast<std::uint64_t>(output.data() + 32), 4, 0x201});
     Append(memory, wide);
     Append(memory, last);
+    const auto wideScatterAddress = reinterpret_cast<std::uintptr_t>(output.data() + 64);
+    Append(memory, std::array<std::uint32_t, 5>{0x8000001fu | static_cast<std::uint32_t>(wideScatterAddress >> 32u) << 8u, 6u,
+        static_cast<std::uint32_t>(wideScatterAddress), 2u, 1u});
     const auto bytes = static_cast<std::uint32_t>(memory.size() - 1);
-    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 7, bytes, memory.data() + 1};
+    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 8, bytes, memory.data() + 1};
     std::uint32_t result = 0xFFFFFFFFu;
     std::uint32_t id = 0;
     Require(sceKernelAprSubmitCommandBufferAndGetResult(&buffer, 7, &result, &id) == 0 && result == 0 && id != 0,
@@ -757,6 +760,7 @@ void TestNativeReads() {
     for (std::size_t index = 0; index < 4; ++index) expected[index + 32] = FileByte(0x201 + index);
     for (std::size_t index = 0; index < widePayload.size(); ++index) expected[index + 40] = static_cast<std::uint8_t>(widePayload[index]);
     for (std::size_t index = 0; index < 5; ++index) expected[index + 56] = FileByte(0x40002 + index);
+    for (std::size_t index = 0; index < widePayload.size(); ++index) expected[index + 64] = static_cast<std::uint8_t>(widePayload[index]);
     Require(output == expected, "mixed native and host reads lost their cursor, copied commands, or destination bounds");
 
     const auto address = reinterpret_cast<std::uintptr_t>(output.data() + 1);

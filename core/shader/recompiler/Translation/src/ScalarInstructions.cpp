@@ -12,7 +12,7 @@ bool TranslationContext::sU32Mask(const RdnaInstruction& inst, IrOpcode logicalO
     const bool involved = program.Resources().stage == IrShaderStage::Pixel || execOrVcc(destination) || execOrVcc(sourceAt(inst, 0u)) || (binary && execOrVcc(sourceAt(inst, 1u)));
     const bool exact = maskLanesExact(sourceAt(inst, 0u)) && (!binary || maskLanesExact(sourceAt(inst, 1u)));
     if (program.WaveSize() != 32u || !involved || !exact || (destination.kind != RdnaOperandKind::ScalarRegister && !execOrVcc(destination))) return word();
-    IrU1 lane = binary ? u64MaskBinary(inst, logicalOpcode, negateRhs, negateResult) : readMask(sourceAt(inst, 0u));
+    IrU1 lane = binary ? maskBinary(inst, logicalOpcode, negateRhs, negateResult, false) : readMask(sourceAt(inst, 0u));
     if (!binary && negateResult) lane = IrU1(ir.LogicalNot(lane.Value()));
     IrU1 valid = readMaskValid(sourceAt(inst, 0u));
     if (binary) valid = IrU1(ir.LogicalAnd(valid.Value(), readMaskValid(sourceAt(inst, 1u)).Value()));
@@ -135,7 +135,7 @@ bool TranslationContext::emitScalar(const RdnaInstruction& inst) {
         return true;
     }
     case RdnaOpcode::SWaitcnt:
-        emitWaitcnt();
+        emitWaitcnt((inst.rawWords[0] >> 23u) == 0x177u);
         return true;
     case RdnaOpcode::SAndSaveexecB32:
         sSaveexec(inst, IrOpcode::LogicalAnd, false, false, false);

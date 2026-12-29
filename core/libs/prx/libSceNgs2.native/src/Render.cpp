@@ -44,6 +44,7 @@ static bool RepeatBlockData(Ngs2Block& block) {
     if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
     block.numRepeated++;
     block.dataCursor = 0;
+    block.pcmCursor = 0;
     return true;
 }
 
@@ -845,8 +846,14 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
         }
         voice.peakMeterHistory[channel][voice.peakMeterCursor] = value;
     }
-    voice.peakMeterCursor = (voice.peakMeterCursor + 1) % blocks;
     voice.peakMeterCount = std::min<std::uint32_t>(voice.peakMeterCount + 1, blocks);
+    std::uint32_t frames = 0;
+    if (voice.peakMeterMode == 2) {
+        voice.peakMeterFrames.resize(blocks);
+        voice.peakMeterFrames[voice.peakMeterCursor] = grain;
+        for (std::uint32_t block = 0; block < voice.peakMeterCount; block++) frames += voice.peakMeterFrames[block];
+    }
+    voice.peakMeterCursor = (voice.peakMeterCursor + 1) % blocks;
     float height = 0.0f;
     const bool customMastering = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING;
     if (customMastering) voice.masteringChannelPeaks.resize(voice.channels);
@@ -858,7 +865,7 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
             }
         } else {
             for (std::uint32_t block = 0; block < voice.peakMeterCount; block++) channelPeak += voice.peakMeterHistory[channel][block];
-            channelPeak = std::sqrt(channelPeak / static_cast<float>(voice.peakMeterCount * grain));
+            channelPeak = std::sqrt(channelPeak / static_cast<float>(frames));
         }
         if (customMastering) voice.masteringChannelPeaks[channel] = channelPeak;
         height = std::max(height, channelPeak);
@@ -1093,7 +1100,7 @@ static bool HasMasteringMap(std::uint32_t channels, std::uint32_t outputChannels
 }
 
 static float MasteringOutputLevel(std::uint32_t channels, std::uint32_t channel, std::uint32_t outputChannels, std::uint32_t dest, bool customMastering) {
-    if (PS4_LIBRARY && customMastering) return channel == dest ? 1.0f : 0.0f;
+    if (customMastering && (PS4_LIBRARY || HasMasteringMap(channels, outputChannels))) return channel == dest ? 1.0f : 0.0f;
     if (channels == outputChannels) return PS4_LIBRARY || HasDefaultMap(channels) ? static_cast<float>(channel == dest) : OddCountLevel(channels, channel, channels, dest);
     if (channels == 1 && !PS4_LIBRARY) return dest == 0 ? 1.0f : 0.0f;
     return Ngs2DefaultLevel(channels, channel, outputChannels, dest);
@@ -1260,7 +1267,9 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             for (auto& voice : rack->voices) voice.renderedMasteringGain = voice.masteringGain;
         }
     }
-    for (auto* rack : system.racks) {
+    const auto rackCount = system.racks.size();
+    for (std::size_t rackIndex = 0; rackIndex < rackCount; ++rackIndex) {
+        auto* rack = system.racks[rackIndex];
         for (auto& value : rack->voices) {
             auto* voice = &value;
             if (voice->state == Ngs2PlayState::Stopped) voice->state = Ngs2PlayState::Empty;

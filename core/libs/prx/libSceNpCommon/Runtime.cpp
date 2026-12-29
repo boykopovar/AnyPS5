@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -122,18 +123,22 @@ bool IsAsciiLetter(char c) {
 }
 
 bool IsOnlineIdText(const char* text) {
-    const std::size_t length = std::strlen(text);
-    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(text[0])) return false;
-    return std::all_of(text + 1, text + length, [](char c) {
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(text, NP_ONLINE_ID_MAX + 1, copied) != 0) return false;
+    const std::size_t length = copied.size();
+    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(copied[0])) return false;
+    return std::all_of(copied.begin() + 1, copied.end(), [](char c) {
         return IsAsciiLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
 }
 
 constexpr int NP_ERROR_BUFFER_TOO_SMALL = static_cast<int>(0x80558008);
+constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
 
 int ReadClock(RtcTick* time, int result) {
     if (result >= 0) return 0;
-    time->tick = 0;
+    const RtcTick zero{};
+    GuestCopyOut_nid_no_patch(time, &zero, sizeof(zero));
     return result;
 }
 
@@ -281,31 +286,90 @@ constexpr char NP_GLOBAL_HEAP_NAME[] = "NpCommonGlobalHeap";
 constexpr std::size_t NP_IPC_CLIENT_HEAP_SIZE = 0x10000;
 constexpr char NP_IPC_CLIENT_HEAP_NAME[] = "NpCommonIpcClientHeap";
 
+bool CopyGuestHeap(NpHeap& local, const NpHeap* heap) {
+    if (heap == nullptr) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, heap, sizeof(local));
+    errno = savedErrno;
+    return copied;
+}
+
+bool StoreGuestHeap(NpHeap* heap, const NpHeap& local) {
+    if (heap == nullptr) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(heap, &local, sizeof(local));
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyGuestMemoryHeap(NpMemoryHeap& local, const NpMemoryHeap* heap) {
+    if (heap == nullptr) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, heap, sizeof(local));
+    errno = savedErrno;
+    return copied;
+}
+
+bool StoreGuestMemoryHeap(NpMemoryHeap* heap, const NpMemoryHeap& local) {
+    if (heap == nullptr) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(heap, &local, sizeof(local));
+    errno = savedErrno;
+    return copied;
+}
+
+bool GuestHeapWritable(void* heap, std::size_t size) {
+    if (heap == nullptr) return false;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(heap, size);
+    errno = savedErrno;
+    return writable;
+}
+
+NpHeap LoadGuestHeap(const NpHeap* heap, const char* function) {
+    NpHeap local{};
+    if (!CopyGuestHeap(local, heap)) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+NpMemoryHeap LoadGuestMemoryHeap(const NpMemoryHeap* heap, const char* function) {
+    NpMemoryHeap local{};
+    if (!CopyGuestMemoryHeap(local, heap)) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+void RequireGuestHeapWritable(void* heap, std::size_t size, const char* function) {
+    if (!GuestHeapWritable(heap, size)) GuestFault_nid_no_patch(function);
+}
+
 void* APS5_VABI HeapAllocate(std::size_t size, void* context) {
-    auto* heap = static_cast<NpHeap*>(context);
-    return heap->mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(heap->mspace, size) : nullptr;
+    const NpHeap local = LoadGuestHeap(static_cast<const NpHeap*>(context), __func__);
+    return local.mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(local.mspace, size) : nullptr;
 }
 
 void* APS5_VABI HeapReallocate(void* pointer, std::size_t size, void* context) {
-    auto* heap = static_cast<NpHeap*>(context);
-    return heap->mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(heap->mspace, pointer, size) : nullptr;
+    const NpHeap local = LoadGuestHeap(static_cast<const NpHeap*>(context), __func__);
+    return local.mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(local.mspace, pointer, size) : nullptr;
 }
 
 void APS5_VABI HeapRelease(void* pointer, void* context) {
-    auto* heap = static_cast<NpHeap*>(context);
-    if (heap->mspace != nullptr && pointer != nullptr) sceLibcMspaceFree_nid_postfix(heap->mspace, pointer);
+    const NpHeap local = LoadGuestHeap(static_cast<const NpHeap*>(context), __func__);
+    if (local.mspace != nullptr && pointer != nullptr) sceLibcMspaceFree_nid_postfix(local.mspace, pointer);
 }
 
 void* APS5_VABI MemoryHeapAllocate(std::size_t size, void* context) {
-    return HeapAllocate(size, &static_cast<NpMemoryHeap*>(context)->heap);
+    const NpMemoryHeap local = LoadGuestMemoryHeap(static_cast<const NpMemoryHeap*>(context), __func__);
+    return local.heap.mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(local.heap.mspace, size) : nullptr;
 }
 
 void* APS5_VABI MemoryHeapReallocate(void* pointer, std::size_t size, void* context) {
-    return HeapReallocate(pointer, size, &static_cast<NpMemoryHeap*>(context)->heap);
+    const NpMemoryHeap local = LoadGuestMemoryHeap(static_cast<const NpMemoryHeap*>(context), __func__);
+    return local.heap.mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(local.heap.mspace, pointer, size) : nullptr;
 }
 
 void APS5_VABI MemoryHeapRelease(void* pointer, void* context) {
-    HeapRelease(pointer, &static_cast<NpMemoryHeap*>(context)->heap);
+    const NpMemoryHeap local = LoadGuestMemoryHeap(static_cast<const NpMemoryHeap*>(context), __func__);
+    if (local.heap.mspace != nullptr && pointer != nullptr) sceLibcMspaceFree_nid_postfix(local.heap.mspace, pointer);
 }
 
 std::uint64_t AlignKernelMemory(std::uint64_t size) {
@@ -314,42 +378,92 @@ std::uint64_t AlignKernelMemory(std::uint64_t size) {
 }
 
 int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name) {
-    memory->reserved = 0;
-    memory->size = size;
-    return sceKernelMapNamedFlexibleMemory(&memory->address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
+    NpKernelMemory local{};
+    if (!GuestCopyIn_nid_no_patch(&local, memory, sizeof(local))) return NP_ERROR_INVALID_ARGUMENT;
+    local.reserved = 0;
+    local.size = size;
+    const int result = sceKernelMapNamedFlexibleMemory(&local.address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
+    if (!GuestCopyOut_nid_no_patch(memory, &local, sizeof(local))) {
+        if (result >= 0 && local.address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(local.address), size);
+        return NP_ERROR_INVALID_ARGUMENT;
+    }
+    return result;
 }
 
 void UnmapKernelMemory(NpKernelMemory* memory) {
-    if (memory->address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(memory->address), memory->size);
-    memory->address = nullptr;
+    NpKernelMemory local{};
+    if (!GuestCopyIn_nid_no_patch(&local, memory, sizeof(local))) return;
+    if (local.address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(local.address), local.size);
+    local.address = nullptr;
+    GuestCopyOut_nid_no_patch(memory, &local, sizeof(local));
+}
+
+bool MappedWithRefusedName(int result) {
+    return result == SCE_KERNEL_ERROR_ENAMETOOLONG || result == SCE_KERNEL_ERROR_EFAULT;
 }
 
 int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
-    heap->mspace = sceLibcMspaceCreate_nid_postfix(name, base, size, 0);
-    return heap->mspace != nullptr ? 0 : NP_ERROR_HEAP_CREATE;
+    NpHeap local = LoadGuestHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
+    local.mspace = sceLibcMspaceCreate_nid_postfix(name, base, size, 0);
+    if (local.mspace == nullptr) {
+        const NpHeap cleared{};
+        if (!StoreGuestHeap(heap, cleared)) GuestFault_nid_no_patch(__func__);
+        return NP_ERROR_HEAP_CREATE;
+    }
+    if (!StoreGuestHeap(heap, local)) {
+        sceLibcMspaceDestroy_nid_postfix(local.mspace);
+        return NP_ERROR_HEAP_CREATE;
+    }
+    return 0;
 }
 
 void DestroyHeap(NpHeap* heap) {
-    if (heap->mspace == nullptr) return;
-    sceLibcMspaceDestroy_nid_postfix(heap->mspace);
-
-    heap->mspace = nullptr;
+    NpHeap local = LoadGuestHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
+    if (local.mspace == nullptr) return;
+    void* const mspace = local.mspace;
+    local.mspace = nullptr;
+    if (!StoreGuestHeap(heap, local)) GuestFault_nid_no_patch(__func__);
+    sceLibcMspaceDestroy_nid_postfix(mspace);
 }
 
 int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     if (heap == nullptr) return NP_ERROR_NULL_OBJECT;
-    int result = MapKernelMemory(&heap->memory, AlignKernelMemory(size), name);
+    NpMemoryHeap local = LoadGuestMemoryHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
+    int result = MapKernelMemory(&local.memory, AlignKernelMemory(size), name);
+    if (MappedWithRefusedName(result)) {
+        const int savedErrno = errno;
+        UnmapKernelMemory(&local.memory);
+        errno = savedErrno;
+    }
     if (result < 0) return result;
-    result = InitHeap(&heap->heap, heap->memory.address, heap->memory.size, name);
-    if (result >= 0) return result;
-    UnmapKernelMemory(&heap->memory);
-    *heap = {};
-    return result;
+    local.heap.mspace = sceLibcMspaceCreate_nid_postfix(name, local.memory.address, local.memory.size, 0);
+    if (local.heap.mspace == nullptr) {
+        UnmapKernelMemory(&local.memory);
+        const NpMemoryHeap cleared{};
+        if (!StoreGuestMemoryHeap(heap, cleared)) GuestFault_nid_no_patch(__func__);
+        return NP_ERROR_HEAP_CREATE;
+    }
+    if (!StoreGuestMemoryHeap(heap, local)) {
+        sceLibcMspaceDestroy_nid_postfix(local.heap.mspace);
+        UnmapKernelMemory(&local.memory);
+        return NP_ERROR_HEAP_CREATE;
+    }
+    return 0;
 }
 
 void DestroyMemoryHeap(NpMemoryHeap* heap) {
-    DestroyHeap(&heap->heap);
-    UnmapKernelMemory(&heap->memory);
+    NpMemoryHeap local = LoadGuestMemoryHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
+    void* const mspace = local.heap.mspace;
+    NpKernelMemory memory = local.memory;
+    local.heap.mspace = nullptr;
+    local.memory.address = nullptr;
+    if (!StoreGuestMemoryHeap(heap, local)) GuestFault_nid_no_patch(__func__);
+    if (mspace != nullptr) sceLibcMspaceDestroy_nid_postfix(mspace);
+    UnmapKernelMemory(&memory);
 }
 
 NpAllocator MemoryHeapAllocator(NpMemoryHeap* heap) {
@@ -411,7 +525,7 @@ void* const NpMemoryStreamWriterVtable[] = {
 };
 constexpr int NP_ERROR_STREAM_SHORT = static_cast<int>(0x80559E10);
 constexpr std::size_t NP_STREAM_CHUNK = 0x100;
-constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
+
 
 bool CopyIn(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
@@ -939,6 +1053,7 @@ int APS5_VABI sceNpHeapGetStat(const NpHeap* heap, NpHeapStat* stat) {
     const bool read = GuestCopyIn_nid_no_patch(&local, heap, sizeof(local));
     errno = savedErrno;
     if (!read) return NP_ERROR_INVALID_ARGUMENT;
+    if (local.mspace == nullptr) return EINVAL;
     MallocManagedSize stats {};
     stats.size = sizeof(stats);
     stats.version = 1;
@@ -1037,15 +1152,19 @@ char* APS5_VABI _sceNpAllocatorExStrndup(NpAllocatorEx* allocator, const char* t
 }
 
 void* APS5_VABI _sceNpHeapMalloc(NpHeap* heap, std::size_t size) {
-    return heap->mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(heap->mspace, size) : nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    return local.mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(local.mspace, size) : nullptr;
 }
 
 void* APS5_VABI _sceNpHeapRealloc(NpHeap* heap, void* pointer, std::size_t size) {
-    return heap->mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(heap->mspace, pointer, size) : nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    return local.mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(local.mspace, pointer, size) : nullptr;
 }
 
 void APS5_VABI _sceNpHeapFree(NpHeap* heap, void* pointer) {
-    if (pointer != nullptr && heap->mspace != nullptr) sceLibcMspaceFree_nid_postfix(heap->mspace, pointer);
+    if (pointer == nullptr) return;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    if (local.mspace != nullptr) sceLibcMspaceFree_nid_postfix(local.mspace, pointer);
 }
 
 void* APS5_VABI _sceNpHeapMalloc_nid_postfix(NpHeap* heap, std::size_t size) {
@@ -1061,13 +1180,14 @@ void APS5_VABI _sceNpHeapFree_nid_postfix(NpHeap* heap, void* pointer) {
 }
 
 char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
-    if (heap->mspace == nullptr) return nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    if (local.mspace == nullptr) return nullptr;
     std::size_t length = 0;
     if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
-    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, length + 1));
+    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(local.mspace, length + 1));
     if (copy == nullptr) return nullptr;
     if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
-        sceLibcMspaceFree_nid_postfix(heap->mspace, copy);
+        sceLibcMspaceFree_nid_postfix(local.mspace, copy);
         return nullptr;
     }
     copy[length] = '\0';
@@ -1075,13 +1195,14 @@ char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
 }
 
 char* APS5_VABI _sceNpHeapStrndup(NpHeap* heap, const char* text, std::size_t maxLength) {
-    if (heap->mspace == nullptr) return nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    if (local.mspace == nullptr) return nullptr;
     std::size_t length = 0;
     if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
-    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, length + 1));
+    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(local.mspace, length + 1));
     if (copy == nullptr) return nullptr;
     if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
-        sceLibcMspaceFree_nid_postfix(heap->mspace, copy);
+        sceLibcMspaceFree_nid_postfix(local.mspace, copy);
         return nullptr;
     }
     copy[length] = '\0';
@@ -1089,24 +1210,28 @@ char* APS5_VABI _sceNpHeapStrndup(NpHeap* heap, const char* text, std::size_t ma
 }
 
 void* APS5_VABI _sceNpAllocatorMalloc(NpAllocator* allocator, std::size_t size) {
-    return allocator->allocate(size, allocator->context);
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
+    return callbacks.allocate(size, callbacks.context);
 }
 
 void* APS5_VABI _sceNpAllocatorRealloc(NpAllocator* allocator, void* pointer, std::size_t size) {
-    return allocator->reallocate(pointer, size, allocator->context);
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
+    return callbacks.reallocate(pointer, size, callbacks.context);
 }
 
 void APS5_VABI _sceNpAllocatorFree(NpAllocator* allocator, void* pointer) {
-    allocator->release(pointer, allocator->context);
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
+    callbacks.release(pointer, callbacks.context);
 }
 
 char* APS5_VABI _sceNpAllocatorStrdup(NpAllocator* allocator, const char* text) {
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
     std::size_t length = 0;
     if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
-    auto* copy = static_cast<char*>(allocator->allocate(length + 1, allocator->context));
+    auto* copy = static_cast<char*>(callbacks.allocate(length + 1, callbacks.context));
     if (copy == nullptr) return nullptr;
     if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
-        allocator->release(copy, allocator->context);
+        callbacks.release(copy, callbacks.context);
         return nullptr;
     }
     copy[length] = '\0';
@@ -1114,12 +1239,13 @@ char* APS5_VABI _sceNpAllocatorStrdup(NpAllocator* allocator, const char* text) 
 }
 
 char* APS5_VABI _sceNpAllocatorStrndup(NpAllocator* allocator, const char* text, std::size_t maxLength) {
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
     std::size_t length = 0;
     if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
-    auto* copy = static_cast<char*>(allocator->allocate(length + 1, allocator->context));
+    auto* copy = static_cast<char*>(callbacks.allocate(length + 1, callbacks.context));
     if (copy == nullptr) return nullptr;
     if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
-        allocator->release(copy, allocator->context);
+        callbacks.release(copy, callbacks.context);
         return nullptr;
     }
     copy[length] = '\0';
@@ -1283,27 +1409,33 @@ NpTime* APS5_VABI _ZN3sce2np4Time7AddDaysEl(NpTime* self, std::int64_t days) {
 
 bool APS5_VABI _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(const NpTime* self, const NpTime* since, std::int64_t timeout,
     std::int64_t* remaining) {
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceMicroSeconds");
     const auto limit = static_cast<std::uint64_t>(timeout);
-    const std::uint64_t elapsed = self->tick - since->tick;
-    const bool timedOut = timeout < 0 || self->tick < since->tick || limit <= elapsed;
+    const std::uint64_t elapsed = selfTick - sinceTick;
+    const bool timedOut = timeout < 0 || selfTick < sinceTick || limit <= elapsed;
     WriteOptionalGuest(remaining, timedOut ? std::int64_t{0} : static_cast<std::int64_t>(limit - elapsed));
     return timedOut;
 }
 
 bool APS5_VABI _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(const NpTime* self, const NpTime* since, std::uint32_t timeout,
     std::uint32_t* remaining) {
-    const std::uint64_t elapsed = self->tick - since->tick;
-    const bool before = self->tick < since->tick;
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t elapsed = selfTick - sinceTick;
+    const bool before = selfTick < sinceTick;
     WriteOptionalGuest(remaining, before || elapsed > timeout ? std::uint32_t{0} : timeout - static_cast<std::uint32_t>(elapsed));
     return before || timeout <= elapsed;
 }
 
 bool APS5_VABI _ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(const NpTime* self, const NpTime* since, std::int64_t timeout,
     std::int64_t* remaining) {
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceSeconds");
     bool timedOut = true;
     std::uint64_t left = 0;
-    if (timeout >= 0 && self->tick >= since->tick) {
-        const std::uint64_t elapsed = self->tick - since->tick;
+    if (timeout >= 0 && selfTick >= sinceTick) {
+        const std::uint64_t elapsed = selfTick - sinceTick;
         const std::uint64_t limit = static_cast<std::uint64_t>(timeout) * 1000000;
         timedOut = limit <= elapsed;
         left = (elapsed <= limit ? limit - elapsed : 0) / 1000000;

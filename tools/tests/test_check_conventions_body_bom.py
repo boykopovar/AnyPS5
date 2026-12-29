@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,22 +14,29 @@ BODY = (
 
 
 class BodyBomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Path(directory.name)
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", *args],
+                cwd=cls.template, capture_output=True, text=True, check=True,
+            )
+
+        git("init", "-q")
+        (cls.template / "README.md").write_text("# Example\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "docs: add readme")
+
     def run_checker(self, body, arguments=None, event=None):
         checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
-                     "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            git("init", "-q")
-            (root / "README.md").write_text("# Example\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "docs: add readme")
+            shutil.copytree(self.template, root, dirs_exist_ok=True)
             (root / "body.md").write_bytes(body)
             if event is not None:
                 (root / "event.json").write_bytes(event)
