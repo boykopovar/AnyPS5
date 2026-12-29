@@ -238,6 +238,7 @@ void Run() {
         RequireFilled(redrawn, program.texel, what);
         Flip();
     }
+    Draw(known, redrawn.data());
     const auto skipped = WhileShadersWait([&] {
         program = NewPixelProgram();
         Draw(program, redrawn.data(), depth.data(), LessEqual);
