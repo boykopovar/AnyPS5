@@ -5717,10 +5717,10 @@ bool stencilWrittenSinceBaseline(DepthSurface& surface, std::uint64_t begin, std
     return surface.StencilWrittenSinceBaseline(begin, bytes);
 }
 
-std::vector<bool> unitsLeftToGuest(const StorageTexture& mirror) {
-    auto left = mirror.StoredUnits();
-    left.flip();
-    return left;
+bool stencilLeftToGuest(const DepthSurface& surface, const StorageTexture& mirror, std::uint64_t begin, std::size_t bytes) {
+    const auto& stored = mirror.StoredUnits();
+    if (std::find(stored.begin(), stored.end(), false) == stored.end()) return false;
+    return GuestMemory::CollectWritesUncached(begin, bytes) == 0u || !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, surface.stencilGeneration);
 }
 
 void storeStaleStencil(DepthSurface& surface) {
@@ -5736,7 +5736,7 @@ void storeStaleStencil(DepthSurface& surface) {
     forgetStaleRange(staleStencilRange(surface));
     if (!storeMirror(*mirror, begin, end, "stencil plane store")) return;
     GuestMemory::CollectWrites(begin, bytes);
-    surface.NoteStencilStored(GuestMemory::TrackerGeneration(), anyUnit(unitsLeftToGuest(*mirror)));
+    surface.NoteStencilStored(GuestMemory::TrackerGeneration(), stencilLeftToGuest(surface, *mirror, begin, bytes));
 }
 
 void retireDepth(DepthSurface& surface) {
@@ -6826,7 +6826,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     for (const auto& entry : storedStencils) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
         GuestMemory::CollectWrites(entry.begin, static_cast<std::size_t>(entry.end - entry.begin));
-        entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration(), anyUnit(unitsLeftToGuest(*entry.mirror)));
+        entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration(), stencilLeftToGuest(*entry.surface, *entry.mirror, entry.begin, static_cast<std::size_t>(entry.end - entry.begin)));
     }
     for (auto& entry : stored) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
