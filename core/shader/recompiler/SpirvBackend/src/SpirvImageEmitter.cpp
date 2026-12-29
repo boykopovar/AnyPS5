@@ -431,12 +431,16 @@ std::uint32_t DrefValueF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
     return AddressF32(ctx, access, layout.dref);
 }
 
-std::uint32_t CompareReferenceF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t reference) {
-    auto& state = ctx.state;
+std::uint32_t CompareReferenceFormat(SpirvEmitterState& state, const ImageEmitAccess& access) {
     const auto u32 = TypeU32(state);
-    const auto format = state.registrationModules
+    return state.registrationModules
         ? Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, RuntimeImageDword(state, access.mem.resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 1u), ConstantU32(state, 20u)), ConstantU32(state, 0x1ffu))
         : state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+}
+
+std::uint32_t CompareReferenceF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t reference) {
+    auto& state = ctx.state;
+    const auto format = CompareReferenceFormat(state, access);
     const auto f32 = TypeF32(state);
     const auto scaled = Binary(state, spv::OpFMul, f32, reference, ConstantF32Value(state, 65535.0f));
     const auto roundedCode = EmitGlsl<GLSLstd450FClamp, IrType::F32>(state, EmitGlsl<GLSLstd450RoundEven, IrType::F32>(state, scaled), ConstantF32Value(state, 0.0f), ConstantF32Value(state, 65535.0f));
@@ -1854,7 +1858,7 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
     const bool compared = setup.dref;
     auto reference = compared ? CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout)) : 0u;
     if (compared) {
-        const auto format = state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+        const auto format = CompareReferenceFormat(state, access);
         const auto unorm = Binary(state, spv::OpIEqual, boolean, format, ConstantU32(state, static_cast<std::uint32_t>(IrBufferFormat::Format16UNorm)));
         const auto one = ConstantF32Value(state, 1.0f);
         const auto below = Select(state, f32, Binary(state, spv::OpFOrdLessThan, boolean, reference, ZeroF32(state)), ZeroF32(state), reference);

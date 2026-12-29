@@ -45,6 +45,18 @@ constexpr std::uint32_t CompareGreater = 4;
 alignas(256) std::array<std::uint32_t, Threads * 8> Input{};
 alignas(256) std::array<std::uint32_t, Threads * 4> Output{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
+constexpr std::uint32_t TargetWidth = 64;
+constexpr std::uint32_t TargetHeight = 16;
+alignas(256) std::array<std::uint8_t, TargetWidth * TargetHeight * 4> Pixels{};
+
+alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{
+    0xe0382000, 0x80000005, 0xbf8c3f70, 0xf800020f, 0x03020100, 0xf80008cf, 0x03020100, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 10> PixelGatherCompareLod{
+    0x7e040200, 0x7e060201, 0x7e080202, 0x7e0a0203, 0xf1300108, 0x00820602, 0xbf8c3f70, 0xf800180f,
+    0x09080706, 0xbf810000,
+};
 
 alignas(256) constexpr std::array<std::uint32_t, 10> GatherCompareLod{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf1300108, 0x00820602, 0xbf8c3f70, 0xe0781000,
@@ -224,13 +236,18 @@ bool Passes(std::uint32_t compare, std::uint32_t reference, std::uint32_t texel)
     return (compare & relation) != 0u;
 }
 
+float Reference(std::uint32_t tid, const Variant& variant) {
+    if (variant.outOfRange) return tid % 2u == 0u ? -0.5f : 1.5f;
+    return Depth(ReferenceCode(tid, variant));
+}
+
 void FillInput(const Variant& variant) {
     Input.fill(0u);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto lane = LaneOf(tid, variant);
         std::vector<std::uint32_t> words;
         if (variant.offset) words.push_back(lane.offset);
-        for (const auto value : {variant.outOfRange ? (tid % 2u == 0u ? -0.5f : 1.5f) : Depth(ReferenceCode(tid, variant)), lane.u, lane.v}) words.push_back(std::bit_cast<std::uint32_t>(value));
+        for (const auto value : {Reference(tid, variant), lane.u, lane.v}) words.push_back(std::bit_cast<std::uint32_t>(value));
         if (variant.layers != 0u) words.push_back(std::bit_cast<std::uint32_t>(lane.slice));
         words.push_back(std::bit_cast<std::uint32_t>(lane.lod));
         for (std::size_t word = 0; word < words.size(); ++word) Input[(tid + (word / 4u) * Threads) * 4u + word % 4u] = words[word];
@@ -284,6 +301,71 @@ void Run(AgcDriver::VulkanDevice& device, const Variant& variant) {
     }
 }
 
+void Draw(AgcDriver::VulkanDevice& device, const Variant& variant, std::uint32_t wave, std::uint32_t tid) {
+    static constexpr std::array<std::array<float, 4>, 3> Triangle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
+    FillTexels(variant);
+    Pixels.fill(0x55u);
+    const auto target = device.Target();
+    const auto vertices = reinterpret_cast<std::uintptr_t>(Triangle.data());
+    const std::vector<std::uint32_t> vertexUserData{static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>((vertices >> 32u) & 0xffffu) | (16u << 16u), 3u, 0x01016facu};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    ShaderRecompiler::RecompileRequest vertex{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {wave, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory}, target, {0, 0, 0, 64}
+    };
+    vertex.useCache = false;
+    const auto vertexResult = ShaderRecompiler::Recompile(vertex);
+    const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
+
+    ShaderRecompiler::ShaderPixelStageInfo pixel{};
+    pixel.wave32 = wave == 32u;
+    pixel.interpolatorCount = 1;
+    pixel.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PerspectiveCenter);
+    pixel.hasPerspectiveCenterVgpr = true;
+    pixel.targetOutputMode[0] = 9;
+    pixel.targetExportMapping.fill(0xe4u);
+    const auto lane = LaneOf(tid, variant);
+    const auto texture = TextureDescriptor(variant);
+    const auto sampler = SamplerDescriptor(variant);
+    std::vector<std::uint32_t> pixelUserData(20, 0u);
+    pixelUserData[0] = std::bit_cast<std::uint32_t>(Reference(tid, variant));
+    pixelUserData[1] = std::bit_cast<std::uint32_t>(lane.u);
+    pixelUserData[2] = std::bit_cast<std::uint32_t>(lane.v);
+    pixelUserData[3] = std::bit_cast<std::uint32_t>(lane.lod);
+    std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 8);
+    std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 16);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(PixelGatherCompareLod.data()), std::as_bytes(std::span(PixelGatherCompareLod))}}};
+    ShaderRecompiler::RecompileRequest fragment{
+        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(PixelGatherCompareLod.data()), PixelGatherCompareLod, 0, {}},
+        {wave, 0, pixelUserData, std::nullopt, pixel, std::nullopt, pixelMemory}, target, PixelPushLayout(vertexPush, target)
+    };
+    fragment.useCache = false;
+    const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    const std::vector<AgcDriver::Graphics::CompiledShader> shaders{{ShaderStage::Vertex, &vertexResult, 0}, {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}};
+    AgcDriver::Graphics::State state{};
+    state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, wave, wave, std::nullopt, std::nullopt};
+    state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {TargetWidth, TargetHeight}, VK_FORMAT_R8G8B8A8_UNORM, Pixels.size(), 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {TargetWidth, TargetHeight};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, static_cast<float>(TargetHeight), static_cast<float>(TargetWidth), -static_cast<float>(TargetHeight), 0, 1};
+    state.negativeOneToOne = false;
+    state.scissor = {{0, 0}, {TargetWidth, TargetHeight}};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    device.Draw(state, {0, 3, 0, 1, 0, false}, shaders);
+    device.WaitIdle();
+    const auto texels = Gathered(tid, variant);
+    const auto reference = ReferenceCode(tid, variant);
+    for (std::uint32_t index = 0; index < Pixels.size(); ++index) {
+        const std::uint32_t expected = Passes(variant.compare, reference, texels[index % 4u]) ? 255u : 0u;
+        Require(Pixels[index] == expected, std::string("pixel shader, ") + (variant.format == Format16UNorm ? "16_UNORM, " : "32_FLOAT, ") + variant.name + ", wave" + std::to_string(wave) + ", lane " + std::to_string(tid) + ": pixel " + std::to_string(index / 4u) + " component " + std::to_string(index % 4u) + " compares " + std::to_string(reference) + " with " + std::to_string(texels[index % 4u]) + " as " + std::to_string(Pixels[index]));
+    }
+}
+
 }
 
 int main() {
@@ -304,6 +386,15 @@ int main() {
             Run(*device, {.name = "2D array", .format = format, .layers = Layers});
             Run(*device, {.name = "2D array, black border", .format = format, .compare = CompareGreater, .clampX = ClampBorder, .clampY = ClampBorder, .layers = Layers});
             Run(*device, {.name = "2D array, offsets, wrap and mirror", .format = format, .clampX = ClampWrap, .clampY = ClampMirror, .xyFilter = 1u, .layers = Layers, .offset = true});
+        }
+        for (const auto wave : {32u, 64u}) {
+            for (const auto tid : {1u, 2u, 3u, 9u}) {
+                for (const auto format : {Format32Float, Format16UNorm}) Draw(*device, {.name = "clamp to edge", .format = format, .compare = CompareLessEqual}, wave, tid);
+            }
+            for (const auto tid : {0u, 1u}) {
+                Draw(*device, {.name = "references outside 0 to 1, white border", .format = Format16UNorm, .compare = CompareLessEqual, .clampX = ClampBorder, .clampY = ClampBorder, .mipFilter = MipNone, .borderColor = BorderWhite, .outOfRange = true}, wave, tid);
+                Draw(*device, {.name = "references outside 0 to 1, black border", .format = Format16UNorm, .compare = 6u, .clampX = ClampBorder, .clampY = ClampBorder, .mipFilter = MipNone, .outOfRange = true}, wave, tid);
+            }
         }
         std::puts("image explicit-LOD comparison gather tests passed");
         return 0;
