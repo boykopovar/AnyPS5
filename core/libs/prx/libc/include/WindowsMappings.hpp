@@ -1184,6 +1184,7 @@ private:
                 if (arming) {
                     const auto open = skipArmed(cursor, stop);
                     if (open != cursor) {
+                        if (clear) cleanPages.markStale(cursor, (open + 4095) & ~std::uintptr_t{4095});
                         cursor = open;
                         continue;
                     }
@@ -1257,6 +1258,7 @@ private:
     }
 
     void openArmedBlock(std::uintptr_t block, ArmedBlock& entry) {
+        forgetClean(block, block + ownedBlockBytes);
         DWORD previous = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(block), ownedBlockBytes, PAGE_READWRITE, &previous)) fail("reopen an armed private guest block");
         entry.armed = 0;
@@ -1287,7 +1289,12 @@ private:
 
     void forgetArmed(std::uintptr_t first, std::uintptr_t end) {
         if (armedPrivate.empty() || end <= first) return;
-        for (auto block = first & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) armedPrivate.erase(block);
+        for (auto block = first & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) {
+            const auto found = armedPrivate.find(block);
+            if (found == armedPrivate.end()) continue;
+            if (found->second.armed != 0) forgetClean(block, block + ownedBlockBytes);
+            armedPrivate.erase(found);
+        }
     }
 
     void armBlock(std::uintptr_t block, ArmedBlock& entry) {
@@ -1317,6 +1324,7 @@ private:
             return;
         }
         entry.armed = 0xffffu;
+        rememberClean(block, block + ownedBlockBytes);
     }
 
     void noteWalkedBlocks(std::uintptr_t first, std::uintptr_t stop, void* const* written, std::size_t count) {
@@ -2094,6 +2102,7 @@ private:
             while (cursor < stop) {
                 const auto open = skipArmed(cursor, stop);
                 if (open != cursor) {
+                    if (clear) cleanPages.markStale(cursor, (open + 4095) & ~std::uintptr_t{4095});
                     cursor = open;
                     continue;
                 }
