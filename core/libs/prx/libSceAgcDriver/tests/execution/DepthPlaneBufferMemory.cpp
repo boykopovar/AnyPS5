@@ -1,11 +1,14 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "VulkanDeviceContext.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -108,6 +111,61 @@ std::array<std::uint32_t, LoadThreads> LoadRow(AgcDriver::VulkanDevice& device, 
 
 bool RowHolds(const std::array<std::uint32_t, LoadThreads>& row, float depth) {
     return std::all_of(row.begin(), row.end(), [&](std::uint32_t bits) { return bits == std::bit_cast<std::uint32_t>(depth); });
+}
+
+enum class OldVertices { InDepth, InStencil, InRecipeDepth };
+
+void CheckVerticesLeftPlane(AgcDriver::VulkanDevice& device, const Surface& elsewhere, OldVertices place) {
+    constexpr DepthFastClearHarness::DrawOptions Quarter{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f};
+    constexpr DepthFastClearHarness::DrawOptions Reference{.depthTest = false, .stencilTest = true, .stencil = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0x5au}};
+    const auto holdVertices = [] {
+        const auto vertices = std::as_bytes(std::span(DepthFastClearHarness::Triangles()));
+        return static_cast<float*>(std::memcpy(AllocateWatched(Block), vertices.data(), vertices.size()));
+    };
+    auto* block = holdVertices();
+    const auto address = reinterpret_cast<std::uintptr_t>(block);
+    const auto color = reinterpret_cast<std::uintptr_t>(AllocateWatched(Block));
+    const Surface depth{address, reinterpret_cast<std::uintptr_t>(AllocateWatched(Block)), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, elsewhere.swizzle};
+    const Surface stencil{reinterpret_cast<std::uintptr_t>(AllocateWatched(Block)), address, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, elsewhere.swizzle};
+    auto inside = Compile(device, block);
+    auto outside = Compile(device, holdVertices());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto variant = 0x7e570000u + 2u * static_cast<std::uint32_t>(place);
+    for (auto* shaders : {&inside, &outside}) {
+        shaders->vertex.specializationId = variant;
+        shaders->pixel.specializationId = variant + 1u;
+    }
+    const auto state = [&](const Surface& surface, const DepthFastClearHarness::DrawOptions& options) {
+        auto target = DepthFastClearHarness::TargetState(surface, options);
+        target.color = {color, {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, Block, 0xe4u, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4u};
+        target.colors = {target.color};
+        return target;
+    };
+    const auto triangles = DepthFastClearHarness::DrawTriangles();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+        if (AgcDriver::Graphics::HostImportFor(context, address, Block) == nullptr) {
+            std::puts("host imports are unavailable here: vertices read in place are not exercised");
+            return;
+        }
+        std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+        AgcDriver::Graphics::Draw(context, state(place == OldVertices::InRecipeDepth ? depth : elsewhere, {.depthWrite = true}), triangles, DepthFastClearHarness::Stages(device, inside), {}, &recipe);
+        Require(recipe != nullptr, "the draw that reads its vertices in place did not produce a recipe");
+        if (place == OldVertices::InRecipeDepth) static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(depth.stencil, Block));
+        if (place == OldVertices::InRecipeDepth) Require(AgcDriver::Graphics::DrawWithRecipe(context, state(depth, Quarter), triangles, DepthFastClearHarness::Stages(device, outside), {}, *recipe).recorded, "a recipe refused a draw whose vertices left the depth plane");
+        else AgcDriver::Graphics::Draw(context, place == OldVertices::InStencil ? state(stencil, Reference) : state(depth, Quarter), triangles, DepthFastClearHarness::Stages(device, outside));
+    }
+    if (place != OldVertices::InDepth) {
+        const bool stencilDrawn = place == OldVertices::InStencil;
+        Require(AgcDriver::Graphics::FlushDepthPlanes(stencilDrawn ? stencil.depth : depth.stencil, Block).empty(), stencilDrawn ? "a repeated draw that writes only stencil left a depth plane to store" : "a draw from a recipe that writes only depth left a stencil plane to store");
+    }
+    device.WaitIdle();
+    Draw(device, Compile(device, block), elsewhere, {.depthTest = false});
+    const auto bytes = std::as_bytes(std::span(block, Block / sizeof(float)));
+    const auto held = place == OldVertices::InStencil ? std::count(bytes.begin(), bytes.end(), std::byte{0x5a}) : std::count(block, block + Block / sizeof(float), 0.25f);
+    constexpr std::array Names{"a repeated draw into the depth plane that held its vertices before", "a repeated draw into the stencil plane that held its vertices before", "a draw from a recipe into the depth plane that held its vertices before"};
+    Require(held == Width * Height, std::to_string(held) + " of " + std::to_string(Width * Height) + " texels in memory hold the results of " + Names[static_cast<std::size_t>(place)]);
 }
 
 std::size_t Holding(std::span<const float> plane, float depth) {
@@ -385,6 +443,30 @@ void DrawBlendKeepingMemory(AgcDriver::VulkanDevice& device, const DepthFastClea
     device.WaitIdle();
 }
 
+void CheckClearWithoutDepthWrite(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool drawnBefore, bool noted) {
+    constexpr auto texels = static_cast<std::size_t>(Width) * Height;
+    auto* block = static_cast<float*>(AllocateWatched(Block));
+    const std::span<float> plane(block, Block / sizeof(float));
+    std::fill(plane.begin(), plane.end(), 0.25f);
+    Htile.fill(0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface surface{reinterpret_cast<std::uintptr_t>(block), 0, reinterpret_cast<std::uintptr_t>(Htile.data()), false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    const auto reader = Compile(device, block);
+    const std::string name = std::string(noted ? "a noted fill" : "the words") + " of the HTILE of " + (drawnBefore ? "a surface drawn and stored before" : "a new surface");
+    if (drawnBefore) {
+        Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw before a clear from " + name + " did not cover the target");
+        Draw(device, reader, any, {.depthTest = false});
+        Require(Holding(plane, 0.5f) == texels, "a vertex fetch did not see the depth drawn before a clear from " + name);
+    }
+    if (noted) AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, HtileBytes, 0u);
+    else Htile.fill(0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Draw(device, shaders, surface, {}) == Covered, "a draw that only tests depth did not take a clear from " + name);
+    Draw(device, reader, any, {.depthTest = false});
+    const auto cleared = Holding(plane, 1.0f);
+    Require(cleared >= texels, std::to_string(cleared) + " of " + std::to_string(texels) + " texels in memory hold the clear that a draw without depth writes took from " + name);
+}
+
 }
 
 int main() {
@@ -399,10 +481,12 @@ int main() {
         const auto shaders = Compile(*device);
         const auto reader = Compile(*device, block);
         const Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+        for (const auto& [drawnBefore, noted] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) CheckClearWithoutDepthWrite(*device, shaders, depth, drawnBefore, noted);
 
         Require(Draw(*device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw writing depth 0.5 did not cover the target");
         Draw(*device, reader, depth, {.depthTest = false});
         Require(Holding(plane, 0.5f) == static_cast<std::size_t>(Width) * Height, "a vertex fetch from the depth plane did not see the depth 0.5 a draw wrote into it");
+        for (const auto place : {OldVertices::InDepth, OldVertices::InStencil, OldVertices::InRecipeDepth}) CheckVerticesLeftPlane(*device, depth, place);
 
         for (const auto& [slice, sliceXor] : SliceXors) {
             auto* layer = static_cast<float*>(AllocateWatched(Block));

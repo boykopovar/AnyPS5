@@ -1,7 +1,9 @@
 #include "prx/libSceFontFt/include/Api.hpp"
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "tests/LongHostDirectory.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -629,6 +631,22 @@ int main() {
     Require(SetAdvanceOf(library, 0x1A082543u, 0xAC00) == 40.0f);
     Require(SetAdvanceOf(library, 0x18072444u, 0xAC00) == 65.0f);
     Require(SetAdvanceOf(library, 0x18072447u, 0xAC00) == 80.0f);
+
+    {
+        LongHostDirectory longFonts(root);
+        WriteFile(longFonts.File("game.ttf"), SquareGlyphFont('A', 720));
+        WriteFile(longFonts.File("SST-Bold.otf"), SquareGlyphFont('A', 740));
+        const std::u8string rootText = root.u8string();
+        AddPathAlias_nid_no_patch("/long-font-test", reinterpret_cast<const char*>(rootText.c_str()));
+        FontHandle longFile = nullptr;
+        Require(sceFontOpenFontFile(library, longFonts.GuestFile("/long-font-test", "game.ttf").c_str(), 1, nullptr, &longFile) == SCE_FONT_OK);
+        Require(sceFontSetScalePixel(longFile, 100.0f, 100.0f) == SCE_FONT_OK);
+        Require(AdvanceOf(longFile, 'A') == 72.0f);
+        Require(sceFontCloseFont(longFile) == SCE_FONT_OK);
+        RemovePathAlias_nid_no_patch("/long-font-test");
+        SetFontDirectory(longFonts.Path());
+        Require(SetAdvanceOf(library, EuropeanBold, 'A') == 74.0f);
+    }
 
     for (FontHandle handle : {font, instance, substitute, memoryFont, mixed, mixedInstance}) Require(sceFontCloseFont(handle) == SCE_FONT_OK);
 #ifdef _WIN32
