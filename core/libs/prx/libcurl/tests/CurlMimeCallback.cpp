@@ -11,15 +11,20 @@
 #include "prx/libcurl/src/CurlHost.hpp"
 #include "prx/libcurl/libcurl.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <set>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -719,15 +724,14 @@ static size_t APS5_VABI DiscardForm(void*, const char*, size_t length) {
     return length;
 }
 
-static void TestFormFileWithLongName() {
+static void TestFormFileThatDoesNotResolve(const std::string& name) {
     const auto baseline = headerTracker.Snapshot();
-    const std::string longName(1024, 'n');
     auto* easy = curl_easy_init_nid_postfix();
     Require(easy != nullptr);
     for (const auto option : {CURLFORM_FILE, CURLFORM_FILECONTENT}) {
         guest_curl_httppost* form = nullptr;
         guest_curl_httppost* last = nullptr;
-        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "file", option, longName.c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "file", option, name.c_str(), CURLFORM_END) == CURL_FORMADD_OK);
         const auto beforeGet = headerTracker.Snapshot();
         Require(curl_formget_nid_postfix(form, nullptr, DiscardForm) == CURLE_READ_ERROR);
         Require(headerTracker.Snapshot() == beforeGet);
@@ -754,7 +758,30 @@ static void TestFormFileWithLongName() {
     Require(headerTracker.Snapshot() == baseline);
 }
 
+static void TestFormFileInArchiveOnly() {
+    const std::string name = "/app0/packed.txt";
+    const auto reported = NotImplementedCalls_nid_no_patch();
+    TestFormFileThatDoesNotResolve(name);
+    Require(NotImplementedCalls_nid_no_patch() == reported + 4);
+
+    auto* mime = curl_mime_init_nid_postfix(nullptr);
+    Require(mime != nullptr);
+    auto* part = curl_mime_addpart_nid_postfix(mime);
+    Require(part != nullptr);
+    bool thrown = false;
+    try {
+        curl_mime_filedata_nid_postfix(part, name.c_str());
+    } catch (const std::runtime_error& error) {
+        thrown = std::string(error.what()).find("not implemented") != std::string::npos;
+    }
+    Require(thrown);
+    curl_mime_free_nid_postfix(mime);
+}
+
 int main() {
+    const auto start = std::filesystem::current_path();
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-curl-form-files");
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"packed.txt", {'z', 'a', 'r'}}});
 #ifdef _WIN32
     WSADATA data;
     Require(WSAStartup(MAKEWORD(2, 2), &data) == 0);
@@ -775,11 +802,15 @@ int main() {
         CURL_GLOBAL_DEFAULT, TrackMalloc, TrackFree, TrackRealloc, TrackStrdup, TrackCalloc) == CURLE_OK);
     TestMimeHeadersBorrowed();
     TestMimeHeadersOwned();
-    TestFormFileWithLongName();
+    TestFormFileThatDoesNotResolve(std::string(1024, 'n'));
+    TestFormFileInArchiveOnly();
     curl_global_cleanup_nid_postfix();
     Require(headerTracker.Snapshot().empty());
 #ifdef _WIN32
     WSACleanup();
 #endif
+    std::filesystem::current_path(start);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
     return 0;
 }

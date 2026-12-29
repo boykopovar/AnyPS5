@@ -1509,7 +1509,9 @@ CURLcode CurlFormData_nid_no_patch(CURL* easy, curl_mimepart* form, curl_httppos
 CURLcode CurlFormFile_nid_no_patch(curl_mimepart* part, const char* filename) {
     try {
         return SetPartFile(part, filename);
-    } catch (const std::length_error&) {
+    } catch (const std::bad_alloc&) {
+        return CURLE_OUT_OF_MEMORY;
+    } catch (const std::exception&) {
         return CURLE_READ_ERROR;
     }
 }
