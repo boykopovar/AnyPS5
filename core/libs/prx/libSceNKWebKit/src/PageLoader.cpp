@@ -490,6 +490,10 @@ bool HasEnded(const std::weak_ptr<WebProcess>& process) {
     return !existing || !existing->running;
 }
 
+bool IsSameProcess(const std::weak_ptr<WebProcess>& first, const std::weak_ptr<WebProcess>& second) {
+    return !first.owner_before(second) && !second.owner_before(first);
+}
+
 }  // namespace
 
 bool WebProcess::MustWait(std::uint64_t message) const {
@@ -633,6 +637,10 @@ void PageLoader::Link::Present() {
     if (canAskAgainInside) presentationCallback.reset();
     callback(nullptr, context);
     if (!canAskAgainInside) presentationCallback.reset();
+}
+
+bool PageLoader::Link::CanPresent(const std::weak_ptr<WebProcess>& asked) const {
+    return page && !page->isClosed && !HasEnded(asked);
 }
 
 void PageLoader::Link::EndPresentation() {
@@ -799,17 +807,25 @@ void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFun
         return callback(error.Get(), context);
     }
     runInOrder([link = link, asked = currentProcess(), callback, context] {
-        const auto isAwaited = [link, asked] {
-            const auto presenting = asked.lock();
-            return link->page && !link->page->isClosed && presenting && presenting->running;
-        };
-        link->presentationCallback.emplace(callback, context);
-        if (!isAwaited()) return link->EndPresentation();
-        FireTimerOnMainRunLoop([link, isAwaited, timer = ++link->lastPresentationTimer] {
-            if (link->waitingTasks || !isAwaited() || link->lastPresentationTimer != timer) return;
-            const auto protectedPage = Retained<Page>::Share(link->page);
-            link->Present();
-        });
+        const bool isLate = link->presentationCallback && !IsSameProcess(link->presentingProcess, asked) && !link->CanPresent(asked);
+        if (!isLate) {
+            link->presentationCallback.emplace(callback, context);
+            link->presentingProcess = asked;
+            if (!link->CanPresent(asked)) return link->EndPresentation();
+        }
+        if (!isLate || link->presentationIsDue) {
+            link->presentationIsDue = false;
+            FireTimerOnMainRunLoop([link, timer = ++link->lastPresentationTimer] {
+                if (link->lastPresentationTimer != timer || !link->CanPresent(link->presentingProcess)) return;
+                if (link->waitingTasks) {
+                    link->presentationIsDue = true;
+                    return;
+                }
+                const auto protectedPage = Retained<Page>::Share(link->page);
+                link->Present();
+            });
+        }
+        if (isLate && ProgramWebKitVersion() == WebKitVersion::V616) callback(nullptr, context);
     });
 }
 
@@ -1036,9 +1052,7 @@ std::shared_ptr<WebProcess> PageLoader::replaceProcess(std::shared_ptr<WebProces
 }
 
 bool PageLoader::isInProcessOf(const PageLoader& other) const {
-    const auto own = currentProcess();
-    const auto others = other.currentProcess();
-    return !own.owner_before(others) && !others.owner_before(own);
+    return IsSameProcess(currentProcess(), other.currentProcess());
 }
 
 bool PageLoader::HasReadableWebPage() const {

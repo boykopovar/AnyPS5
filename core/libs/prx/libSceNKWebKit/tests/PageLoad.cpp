@@ -6641,16 +6641,25 @@ struct QuestionLocks {
     }
 
     static int Lock(pthread_mutex_t* mutex) {
-        if (std::this_thread::get_id() == asking.load() && !held++ && ++count == pausedAt) {
-            Change(State::Waits);
-            state.wait(State::Waits);
-        }
+        if (std::this_thread::get_id() == asking.load() && !held++) Pass();
         return lock(mutex);
     }
 
     static int Unlock(pthread_mutex_t* mutex) {
-        if (std::this_thread::get_id() == asking.load()) --held;
-        return unlock(mutex);
+        const int result = unlock(mutex);
+        if (std::this_thread::get_id() == asking.load() && !--held) Pass();
+        return result;
+    }
+
+    static void Pass() {
+        if (++count != pausedAt) return;
+        Change(State::Waits);
+        state.wait(State::Waits);
+    }
+
+    static void Install() {
+        if (lock) return;
+        Require(InspectorTest::ReplaceLibraryImport("pthread_mutex_lock", &Lock, lock) && InspectorTest::ReplaceLibraryImport("pthread_mutex_unlock", &Unlock, unlock));
     }
 
     static inline std::atomic<std::thread::id> asking;
@@ -6667,7 +6676,7 @@ struct QuestionLocks {
 void TestQuestionsWhileTheirPageEnds() {
 #ifdef _WIN32
     using Locks = QuestionLocks;
-    Require(InspectorTest::ReplaceLibraryImport("pthread_mutex_lock", &Locks::Lock, Locks::lock) && InspectorTest::ReplaceLibraryImport("pthread_mutex_unlock", &Locks::Unlock, Locks::unlock));
+    Locks::Install();
     const std::pair<const char*, Scene::Hook> endings[] = {
         {"terminate", [](Scene& scene) { WKPageTerminate(scene.page); }},
         {"terminate and load", [](Scene& scene) { WKPageTerminate(scene.page); WKPageLoadPlainTextString(scene.page, Text("2").Get()); scene.Turn(); }},
@@ -6890,6 +6899,91 @@ void TestManyLoadsOfAnotherThread() {
 
 }  // namespace
 
+void TestPresentationOfAProcessThatIsGone() {
+#ifdef _WIN32
+    using Locks = QuestionLocks;
+    enum class Moment { BeforeTheTurn, AfterTheTurn, InsideTheNewAnswer };
+    Locks::Install();
+    constexpr int kBeforeTheProcessIsRead = 1;
+    const auto runTurnsInside = [] {
+        for (int turn = 0; turn < 3; ++turn) {
+            WKRunLoopCallOnMainThread(&StopTheLoop, nullptr);
+            WKRunLoopRunMain();
+        }
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const std::string answerAtTheEnd = sdkVersion >= 0x09000000 ? "main" : "";
+        for (const auto moment : {Moment::BeforeTheTurn, Moment::AfterTheTurn, Moment::InsideTheNewAnswer}) {
+            Locks::pausedAt = 0;
+            do {
+                ++Locks::pausedAt;
+                Locks::count = 0;
+                Scene scene("a presentation that is asked for while the process changes");
+                scene.Load("<p>1");
+                scene.Turn();
+                ThreadPresentation late(scene), next(scene);
+                std::string nextBeforeLateEnds;
+                ThreadPresentation replaced(scene), last(scene);
+                replaced.Ask();
+                OnAnotherThread([&last] { last.Ask(); });
+                scene.Turn();
+                Require(replaced.answers.empty() && last.answers == "main");
+                Locks::state = Locks::State::Asks;
+                std::thread other([&] {
+                    Locks::asking = std::this_thread::get_id();
+                    late.Ask();
+                    Locks::asking = std::thread::id();
+                    Locks::Change(Locks::State::Done);
+                });
+                const auto goOn = [&other] {
+                    Locks::Change(Locks::State::Asks);
+                    other.join();
+                };
+                Locks::state.wait(Locks::State::Asks);
+                const bool isBetween = Locks::state == Locks::State::Waits;
+                const bool isLate = isBetween && Locks::pausedAt > kBeforeTheProcessIsRead;
+                if (isBetween) {
+                    WKPageTerminate(scene.page);
+                    scene.Load("<p>2");
+                    if (isLate) {
+                        late.onAnswer = [&] {
+                            if (next.answers.empty()) runTurnsInside();
+                            nextBeforeLateEnds = next.answers;
+                        };
+                    }
+                    if (moment == Moment::InsideTheNewAnswer) {
+                        next.onAnswer = [&] {
+                            goOn();
+                            runTurnsInside();
+                        };
+                    }
+                    next.Ask();
+                    if (moment != Moment::BeforeTheTurn) scene.Turn();
+                }
+                if (other.joinable()) goOn();
+                scene.Turn();
+                if (isLate) {
+                    Require(next.answers == "main");
+                    Require(late.answers == answerAtTheEnd && nextBeforeLateEnds == answerAtTheEnd);
+                }
+            } while (Locks::count >= Locks::pausedAt);
+            Require(Locks::pausedAt > kBeforeTheProcessIsRead + 1 && !Locks::held);
+        }
+
+        Scene scene("a presentation that another one replaces before the process ends");
+        scene.Load("<p>1");
+        scene.Turn();
+        ThreadPresentation first(scene), second(scene);
+        first.Ask();
+        OnAnotherThread([&second] { second.Ask(); });
+        WKPageTerminate(scene.page);
+        scene.Turn();
+        Require(first.answers.empty() && second.answers == answerAtTheEnd);
+    }
+#endif
+}
+
 int main() {
     Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
     Require(!_ZN3WTF13isMainRunLoopEv());
@@ -6998,6 +7092,7 @@ int main() {
     TestStateClientOfAnotherThread();
     TestProcessesEndedByAnotherThread();
     TestQuestionsWhileTheirPageEnds();
+    TestPresentationOfAProcessThatIsGone();
     TestLoadsOfTwoThreads();
     TestManyLoadsOfAnotherThread();
 }

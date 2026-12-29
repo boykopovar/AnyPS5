@@ -220,7 +220,9 @@ private:
         std::deque<NumberedMessage> heldMessages;
         std::size_t pendingDeliveries = 0;
         std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
+        std::weak_ptr<WebProcess> presentingProcess;
         std::uint64_t lastPresentationTimer = 0;
+        bool presentationIsDue = false;
         std::atomic<std::size_t> waitingTasks = 0;
         std::uint64_t deliveredMessage = 0;
 
@@ -231,6 +233,7 @@ private:
         static void DeliverToWebProcess(const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, const std::function<void()>& message);
         static void RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, std::function<void()> task);
         void Receive(std::function<void()> message);
+        bool CanPresent(const std::weak_ptr<WebProcess>& asked) const;
         void ForgetDocuments();
         void DeliverHeldMessage();
         void Present();
