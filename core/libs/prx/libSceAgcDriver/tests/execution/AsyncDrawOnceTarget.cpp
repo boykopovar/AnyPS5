@@ -35,7 +35,8 @@ constexpr std::uint32_t SetContextReg = 0x69u;
 constexpr std::uint32_t SetShReg = 0x76u;
 constexpr std::uint32_t SetUconfigReg = 0x79u;
 constexpr std::uint32_t AlwaysWrite = 0x76u;
-constexpr std::uint32_t LessEqual = 0x32u;
+constexpr std::uint32_t GreaterEqual = 0x62u;
+constexpr std::uint32_t GreaterEqualWrite = 0x66u;
 constexpr std::uint32_t AlwaysTest = 0x72u;
 constexpr std::size_t Shaders = 12;
 
@@ -241,7 +242,7 @@ void Run() {
     Draw(known, redrawn.data());
     const auto skipped = WhileShadersWait([&] {
         program = NewPixelProgram();
-        Draw(program, redrawn.data(), depth.data(), LessEqual);
+        Draw(program, redrawn.data(), depth.data(), GreaterEqual);
     });
     Require(skipped == 1, "a draw into a target drawn in the two frames before, whose shader was still being prepared, was not skipped (" + std::to_string(skipped) + " skipped draws)");
     RequireFilled(redrawn, known.texel, "a target drawn in the two frames before, whose new draw was skipped");
@@ -250,7 +251,7 @@ void Run() {
 
     WhileShadersWait([&] {
         program = NewPixelProgram();
-        Draw(program, redrawn.data(), depth.data());
+        Draw(program, redrawn.data(), depth.data(), GreaterEqualWrite);
     });
     RequireFilled(redrawn, program.texel, "a target drawn in the two frames before, beside a depth target that was never drawn");
 
@@ -261,7 +262,7 @@ void Run() {
         for (int frame = 0; frame < flips; ++frame) Flip();
         return WhileShadersWait([&] {
             program = NewPixelProgram();
-            Draw(program, late.data(), depth.data(), LessEqual);
+            Draw(program, late.data(), depth.data(), GreaterEqual);
         });
     };
     Require(lateAfter(8) == 1, "a draw into a target last drawn 8 flips ago, whose shader was still being prepared, was not skipped");
