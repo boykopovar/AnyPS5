@@ -1433,7 +1433,7 @@ void ForgetFixturePages(std::uintptr_t address, std::size_t bytes) {
     GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, bytes);
 }
 
-void TestReadOnlyStalePlaneFlush(const Context& context) {
+void TestReadOnlyStalePlaneFlush(const Context& context, VkFormat format) {
     ClearDepthSurfaces(context.device);
     constexpr std::size_t bytes = 1024 * 1024;
 #ifdef _WIN32
@@ -1458,7 +1458,7 @@ void TestReadOnlyStalePlaneFlush(const Context& context) {
     };
     TextureDetiler detiler(storageContext);
     storageContext.detiler = &detiler;
-    DepthTarget target{address, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    DepthTarget target{address, 0, extent, format, 1.0f, 0};
     target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
     Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "a read-only depth plane must render");
     Require(DepthPlanesStale(), "the read-only depth plane must have pending results");
@@ -2283,7 +2283,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
     TestUnmappedStalePlaneFlush(context);
-    TestReadOnlyStalePlaneFlush(context);
+    for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) TestReadOnlyStalePlaneFlush(context, format);
     TestPartiallyResidentPlanes(context);
     TestCaptureReadKeepsPendingClear(context);
     TestCaptureReadLeavesGcnPlane(context);
