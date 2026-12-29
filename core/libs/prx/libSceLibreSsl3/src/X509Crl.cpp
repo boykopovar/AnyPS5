@@ -2036,11 +2036,16 @@ extern "C" {
 
 LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(
     LibreSsl3X509Crl** output, const unsigned char** input, std::int64_t length) {
+    if (!input) {
+        PutError(BadObjectHeader);
+        return nullptr;
+    }
     const unsigned char* cursor = nullptr;
     int savedErrno = errno;
-    const bool hasInput = input && GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor));
+    const bool readInput = GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor));
     errno = savedErrno;
-    if (!hasInput || !cursor || length < 0) {
+    if (!readInput) GuestFault_nid_no_patch(__func__);
+    if (!cursor || length < 0) {
         PutError(BadObjectHeader);
         return nullptr;
     }
@@ -2057,14 +2062,45 @@ LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(
         errno = savedErrno;
         if (!clearedOutput) GuestFault_nid_no_patch(__func__);
     }
-    std::vector<unsigned char> buffer(static_cast<std::size_t>(length));
-    if (length > 0) {
-        savedErrno = errno;
-        const bool readBytes = GuestCopyIn_nid_no_patch(buffer.data(), cursor, buffer.size());
-        errno = savedErrno;
-        if (!readBytes) {
-            PutError(BadObjectHeader);
-            return nullptr;
+    const auto copyBytes = [](void* destination, const void* source, std::size_t bytes, const char* function) {
+        if (bytes == 0) return;
+        const int callErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+        errno = callErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+    };
+    const std::size_t maxLength = static_cast<std::size_t>(length);
+    std::vector<unsigned char> buffer;
+    if (maxLength >= 2) {
+        unsigned char header[2]{};
+        copyBytes(header, cursor, sizeof(header), __func__);
+        buffer.assign(header, header + sizeof(header));
+        std::size_t offset = 2;
+        std::size_t contentLength = header[1];
+        bool complete = true;
+        if (contentLength & 0x80) {
+            const std::size_t count = contentLength & 0x7f;
+            if (count == 0 || maxLength - offset < count) {
+                complete = false;
+            } else {
+                std::array<unsigned char, 127> lengthBytes{};
+                copyBytes(lengthBytes.data(), cursor + offset, count, __func__);
+                buffer.insert(buffer.end(), lengthBytes.data(), lengthBytes.data() + count);
+                offset += count;
+                std::size_t index = 0;
+                while (index < count && lengthBytes[index] == 0) ++index;
+                if (count - index > sizeof(std::size_t)) {
+                    complete = false;
+                } else {
+                    contentLength = 0;
+                    for (; index < count; ++index) contentLength = (contentLength << 8) | lengthBytes[index];
+                    if (contentLength > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) complete = false;
+                }
+            }
+        }
+        if (complete && contentLength <= maxLength - offset && contentLength > 0) {
+            buffer.resize(offset + contentLength);
+            copyBytes(buffer.data() + offset, cursor + offset, contentLength, __func__);
         }
     }
     std::span<const unsigned char> remaining(buffer.data(), buffer.size());
