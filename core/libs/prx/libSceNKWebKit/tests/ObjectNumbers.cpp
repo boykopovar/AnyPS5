@@ -120,5 +120,6 @@ int main() {
         const auto context = NKWebKit::Retained<NKWebKit::Object>::Adopt(static_cast<NKWebKit::Object*>(const_cast<void*>(WKContextCreate())));
         check("a context", sdkVersion, WKGetTypeID(context.Get()), WKContextGetTypeID());
     }
+    std::memcpy(processParameters.data() + 0x14, &kSdkVersions[0], sizeof(kSdkVersions[0]));
     return wrong != 0;
 }
