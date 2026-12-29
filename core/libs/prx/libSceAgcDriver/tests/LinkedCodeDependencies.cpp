@@ -292,6 +292,52 @@ void Run(const std::string& mode, std::string_view watch) {
         for (const auto& dependency : dependencies) Require(dependency.expired(), "uncached dependency snapshot survived outside the dispatch-cache budget");
         return;
     }
+    if (mode == "relink-capture") {
+        auto memory = std::make_shared<AgcDriver::ShaderMemory>(request.context.memory);
+        std::shared_ptr<const AgcDriver::DriverDetail::PreparedShaderState::UserDataLink> linking;
+        auto invocation = AgcDriver::DriverDetail::InvocationFor(*shader, 0, request, false, &linking);
+        const auto holds = [&](std::uint64_t value) { return linking != nullptr && std::ranges::any_of(linking->dependencies, [&](const auto& block) { return std::ranges::find(block->words, static_cast<std::uint32_t>(value)) != block->words.end(); }); };
+        Require(holds(first) && !holds(second), "the first link did not read the table entry");
+        Table[0] = second;
+        const auto capture = AgcDriver::DriverDetail::CaptureInvocation(*memory, *shader, 0, request, invocation, &linking);
+        Require(capture != nullptr && linking != nullptr, "the capture after a table change returned nothing");
+        const auto& flat = capture->snapshot.flattenedSrt;
+        Require(holds(first) && !holds(second), "the link changed after the table entry did");
+        Require(std::ranges::find(flat, static_cast<std::uint32_t>(first)) != flat.end() && std::ranges::find(flat, static_cast<std::uint32_t>(second)) == flat.end(), "the flat words captured a table entry that its link did not read");
+        return;
+    }
+    if (mode == "shared-memory") {
+        auto memory = std::make_shared<AgcDriver::ShaderMemory>(request.context.memory);
+        std::shared_ptr<const AgcDriver::DriverDetail::PreparedShaderState::UserDataLink> linking;
+        auto invocation = AgcDriver::DriverDetail::InvocationFor(*shader, 0, request, false, &linking);
+        const auto firstCapture = AgcDriver::DriverDetail::CaptureInvocation(*memory, *shader, 0, request, invocation, &linking);
+        Require(firstCapture != nullptr && linking != nullptr, "the first capture returned nothing");
+        const auto firstRegions = memory->Regions();
+        const auto tableWord = [&](std::uint64_t address) {
+            for (const auto& region : firstRegions) {
+                if (address >= region.guestAddress && address + sizeof(std::uint32_t) <= region.guestAddress + region.bytes.size()) {
+                    std::uint32_t value;
+                    std::memcpy(&value, region.bytes.data() + (address - region.guestAddress), sizeof(value));
+                    return value;
+                }
+            }
+            return 0u;
+        };
+        const auto tableAddress64 = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Table.data()));
+        Require(tableWord(tableAddress64) == static_cast<std::uint32_t>(first), "the first capture did not read the table entry");
+        Table[0] = second;
+        std::shared_ptr<const AgcDriver::DriverDetail::PreparedShaderState::UserDataLink> laterLinking;
+        auto laterInvocation = AgcDriver::DriverDetail::InvocationFor(*shader, 0, request, false, &laterLinking);
+        bool refused = false;
+        try {
+            static_cast<void>(AgcDriver::DriverDetail::CaptureInvocation(*memory, *shader, 0, request, laterInvocation, &laterLinking));
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused, "a later capture on the same shader memory accepted a table entry that changed in between");
+        Require(tableWord(tableAddress64) == static_cast<std::uint32_t>(first), "the earlier regions changed under a later capture");
+        return;
+    }
     auto original = DriverTestAccess::Insert(shader, request);
     Require(original != nullptr, "the initial prepared dispatch was not cached");
     Require(DriverTestAccess::Lookup(*shader, request) == original, "unchanged linking inputs missed the dispatch cache");

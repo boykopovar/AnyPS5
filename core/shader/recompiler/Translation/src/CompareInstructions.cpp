@@ -1,4 +1,5 @@
 #include "Translation/TranslationContext.hpp"
+#include "ControlFlow/GraphBuilder.hpp"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -95,10 +96,67 @@ void TranslationContext::emitCompareConstant(const RdnaInstruction& inst, bool v
     emitCompareResult(inst, IrU1(ir.ConstantBool(value)), scalar, cmpx);
 }
 
+IrValue* TranslationContext::readTableLiteral(std::size_t index, std::uint32_t programCounter) {
+    const auto source = static_cast<TableLiteralSource>(tableLiterals[index + 1u]);
+    const auto reg = tableLiterals[index + 2u];
+    const auto descriptorOffset = tableLiterals[index + 3u];
+    const auto nested = tableLiterals[index + 4u];
+    const auto bufferRead = [&](IrValue* resource, std::uint32_t offset, bool value = false) -> IrValue* {
+        MemoryInfo memory;
+        memory.tableLiteral = value;
+        memory.kind = ResourceKind::ScalarBuffer;
+        memory.resource = reg / 4u;
+        memory.offset = offset;
+        memory.dataDwords = 1u;
+        memory.componentCount = 1u;
+        return &ir.Emit(IrOpcode::ReadConstBuffer, IrOpcodeType(IrOpcode::ReadConstBuffer), {resource, &ir.Constant(0u)}, addMemoryInfo(memory, programCounter));
+    };
+    const auto bufferResource = [&](const std::array<IrValue*, 4>& dwords) {
+        return &ir.Emit(IrOpcode::GetBufferResource, IrOpcodeType(IrOpcode::GetBufferResource), {dwords[0], dwords[1], dwords[2], dwords[3]});
+    };
+    std::array<IrValue*, 4> dwords{};
+    if (source == TableLiteralSource::UserDataDescriptor) {
+        for (std::uint32_t dword = 0; dword < 4u; ++dword) dwords[dword] = &ir.GetUserData(static_cast<ScalarReg>(reg + dword));
+    } else {
+        IrValue* low = source == TableLiteralSource::ConstantPointer ? &ir.Constant(tableLiterals[index + 5u]) : &ir.GetUserData(static_cast<ScalarReg>(reg));
+        IrValue* high = source == TableLiteralSource::ConstantPointer ? &ir.Constant(tableLiterals[index + 6u]) : &ir.GetUserData(static_cast<ScalarReg>(reg + 1u));
+        IrValue* pointer = getAddressResource(low, high);
+        for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+            MemoryInfo memory;
+            memory.kind = ResourceKind::ScalarAddress;
+            memory.offset = descriptorOffset + dword * 4u;
+            memory.dataDwords = 1u;
+            memory.componentCount = 4u;
+            memory.componentIndex = dword;
+            dwords[dword] = &ir.Emit(IrOpcode::LoadAddressU32, IrOpcodeType(IrOpcode::LoadAddressU32), {pointer, &ir.Constant(0u), &ir.Constant(0u), &ir.ConstantBool(true)}, addMemoryInfo(memory, programCounter));
+        }
+    }
+    IrValue* table = bufferResource(dwords);
+    if (nested != NoNestedDescriptor) {
+        std::array<IrValue*, 4> inner{};
+        for (std::uint32_t dword = 0; dword < 4u; ++dword) inner[dword] = bufferRead(table, nested + dword * 4u);
+        table = bufferResource(inner);
+    }
+    return bufferRead(table, tableLiterals[index + 7u], true);
+}
+
+std::optional<std::size_t> TranslationContext::findTableLiteral(std::uint32_t position) const {
+    for (std::size_t index = 0; index + TableLiteralWords <= tableLiterals.size(); index += TableLiteralWords) {
+        if (tableLiterals[index] == position) return index;
+    }
+    return std::nullopt;
+}
+
+IrValue* TranslationContext::readScalarCompareOperand(const RdnaInstruction& inst, const RdnaOperand& operand, IrType type) {
+    if (operand.kind != RdnaOperandKind::LiteralConstant || tableLiterals.empty() || type != IrType::U32) return readOperand(operand, type);
+    if (const auto record = findTableLiteral(inst.programCounter / 4u + inst.wordCount - 1u)) return readTableLiteral(*record, inst.programCounter);
+    return readOperand(operand, type);
+}
+
 void TranslationContext::emitIntegerCompare(const RdnaInstruction& inst, IrOpcode opcode, IrType type, bool scalar, bool cmpx) {
     const auto read = [&](std::uint32_t index) -> IrValue* {
         if (type == IrType::U64) return &readSignModifiedU64(sourceAt(inst, index)).Value();
-        return readOperand(sourceAt(inst, index), type);
+        return readScalarCompareOperand(inst, sourceAt(inst, index), type);
     };
     IrValue* lhs = read(0u);
     IrValue* rhs = read(1u);

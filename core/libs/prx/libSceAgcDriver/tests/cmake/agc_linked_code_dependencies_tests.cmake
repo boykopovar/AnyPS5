@@ -30,7 +30,7 @@ if(BUILD_TESTING)
                     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endforeach()
-    foreach(mode eviction disabled metadata-budget data-hit-verify data-hit-verify-table data-hit-verify-stale-data data-hit-verify-stale-code)
+    foreach(mode eviction disabled relink-capture shared-memory metadata-budget data-hit-verify data-hit-verify-table data-hit-verify-stale-data data-hit-verify-stale-code)
         add_test(NAME agc_linked_code_dependencies_${mode} COMMAND agc_linked_code_dependencies_tests ${mode})
         set_tests_properties(agc_linked_code_dependencies_${mode} PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

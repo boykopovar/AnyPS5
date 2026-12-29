@@ -1815,6 +1815,13 @@ std::optional<std::vector<std::uint32_t>> RetargetTableCallPointer(std::span<con
     return patched;
 }
 
+static void AppendTableLiteral(std::vector<std::uint32_t>& literals, const TableCall& table, std::uint32_t position, std::uint32_t entryOffset) {
+    const auto source = table.descriptorInUserData ? TableLiteralSource::UserDataDescriptor : table.constantPointer ? TableLiteralSource::ConstantPointer : TableLiteralSource::UserDataPointer;
+    const auto pointer = table.constantPointer.value_or(0u);
+    literals.insert(literals.end(), {position, static_cast<std::uint32_t>(source), table.userDataRegister, table.descriptorOffset, table.nestedDescriptorOffset.value_or(NoNestedDescriptor),
+        static_cast<std::uint32_t>(pointer), static_cast<std::uint32_t>(pointer >> 32u), entryOffset});
+}
+
 LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> userDataCalls, std::span<const std::vector<std::uint32_t>> userDataCallees,
     std::span<const TableCall> tableCalls, std::span<const std::vector<TableCallee>> tableCallees) {
     if (userDataCalls.size() != userDataCallees.size()) throw std::logic_error("user-data calls and callees differ in number");
@@ -1828,6 +1835,7 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     std::vector<std::uint32_t> linked(program.code.begin(), program.code.begin() + end);
     std::vector<std::uint32_t> fallbacks;
+    std::vector<std::uint32_t> tableLiterals;
     const auto callWord = [&](std::uint32_t programCounter, const char* kind) {
         const auto index = instructionIndexOfProgramCounter(program, programCounter);
         if (index == InvalidControlFlowId || program.instructions[index].op != RdnaOpcode::SSwappcB64 || program.instructions[index].wordCount != 1u) {
@@ -1878,9 +1886,17 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
         for (std::size_t callee = 0; callee < count; ++callee) {
             for (const bool sccOne : {false, true}) {
                 const auto next = sccOne ? one(callee + 1u) : segments[callee + 1u];
-                linked.insert(linked.end(), {0xbf07ff00u | table.targetRegister, static_cast<std::uint32_t>(callees[callee].target)});
+                const bool fromTable = callees[callee].entryOffset.has_value();
+                const auto literal = [&](std::uint32_t half) {
+                    if (!fromTable) return static_cast<std::uint32_t>(callees[callee].target >> (32u * half));
+                    AppendTableLiteral(tableLiterals, table, static_cast<std::uint32_t>(linked.size()), *callees[callee].entryOffset + 4u * half);
+                    return 0u;
+                };
+                linked.push_back(0xbf07ff00u | table.targetRegister);
+                linked.push_back(literal(0u));
                 branch(0xbf850000u, next);
-                linked.insert(linked.end(), {0xbf07ff00u | (table.targetRegister + 1u), static_cast<std::uint32_t>(callees[callee].target >> 32u)});
+                linked.push_back(0xbf07ff00u | (table.targetRegister + 1u));
+                linked.push_back(literal(1u));
                 branch(0xbf850000u, next);
                 if (sccOne) linked.push_back(0xbf068080u);
                 else branch(0xbf820000u, segments[callee] + 14u);
@@ -1898,7 +1914,7 @@ LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> 
         branch(0xbf820000u, back(count));
     }
     linked.push_back(0xbf9f0000u);
-    return {std::move(linked), std::move(fallbacks)};
+    return {std::move(linked), std::move(fallbacks), std::move(tableLiterals)};
 }
 
 namespace {
@@ -2244,7 +2260,7 @@ public:
 
     template <typename Analyze>
     const Value& Get(const TableCallee& callee, Analyze&& analyze) {
-        const std::array<std::uint64_t, 3> key{callee.target, splitCalleeHash(callee), callee.code.size()};
+        const std::array<std::uint64_t, 4> key{callee.target, splitCalleeHash(callee), callee.code.size(), callee.entryOffset.value_or(0xffffffffu)};
         if (previous) {
             if (const auto found = previous->find(key); found != previous->end()) return *current->insert(*found).first->second;
         }
@@ -2252,7 +2268,7 @@ public:
     }
 
 private:
-    using List = std::map<std::array<std::uint64_t, 3>, std::shared_ptr<const Value>>;
+    using List = std::map<std::array<std::uint64_t, 4>, std::shared_ptr<const Value>>;
     inline static std::mutex mutex;
     inline static std::map<Owner, std::shared_ptr<List>> lists;
     std::shared_ptr<List>* slot = nullptr;
@@ -2904,9 +2920,15 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     if (need[call.targetRegister] || need[call.targetRegister + 1u]) return std::nullopt;
     std::reverse(slice.begin(), slice.end());
     std::vector<std::uint32_t> code;
-    const auto targetLow = static_cast<std::uint32_t>(callee.target);
-    const auto targetHigh = static_cast<std::uint32_t>(callee.target >> 32u);
+    const bool targetFromTable = callee.entryOffset.has_value();
+    const auto targetLow = targetFromTable ? 0u : static_cast<std::uint32_t>(callee.target);
+    const auto targetHigh = targetFromTable ? 0u : static_cast<std::uint32_t>(callee.target >> 32u);
     code.insert(code.end(), {0xd4d2007eu, 0x0201fe00u | call.targetRegister, targetLow, 0xd4d2007eu, 0x0201fe00u | (call.targetRegister + 1u), targetHigh});
+    std::vector<std::uint32_t> preludeLiterals;
+    if (targetFromTable) {
+        AppendTableLiteral(preludeLiterals, call, 2u, *callee.entryOffset);
+        AppendTableLiteral(preludeLiterals, call, 5u, *callee.entryOffset + 4u);
+    }
     const auto skip = static_cast<std::uint32_t>(code.size());
     code.push_back(0u);
     SharedSplitCallee shared;
@@ -2955,12 +2977,18 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     const auto linkedProgram = RdnaInstructionDecoder{}.Decode(linked.code);
     std::vector<std::uint32_t> registers(top);
     std::iota(registers.begin(), registers.end(), 0u);
-    auto part = splitProgram(std::move(linked.code), call, registers, callee.target, {
+    if (targetFromTable) {
+        AppendTableLiteral(preludeLiterals, call, SelectedTargetLowPosition, *callee.entryOffset);
+        AppendTableLiteral(preludeLiterals, call, SelectedTargetHighPosition, *callee.entryOffset + 4u);
+    }
+    auto part = splitProgram(std::move(linked.code), call, registers, targetFromTable ? 0u : callee.target, {
         {0u, false, SplitStateAbi::Action::LoadTarget, SplitStateAbi::Area::Exit},
         {loadProgramCounter, false, SplitStateAbi::Action::Load, SplitStateAbi::Area::Exit},
         {loadProgramCounter, false, SplitStateAbi::Action::LoadPick, SplitStateAbi::Area::Exit},
         {saveProgramCounter, false, SplitStateAbi::Action::SaveSelected, SplitStateAbi::Area::Exit},
     }, top);
+    preludeLiterals.insert(preludeLiterals.end(), linked.tableLiterals.begin(), linked.tableLiterals.end());
+    part.tableLiterals = std::move(preludeLiterals);
     part.shared = std::ranges::none_of(linkedProgram.instructions, [](const RdnaInstruction& instruction) { return instruction.family == RdnaInstructionFamily::DS || instruction.lds; });
     shared.program = std::make_shared<const SplitTableCallProgram>(std::move(part));
     return shared;
@@ -3036,9 +3064,16 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
         const std::vector<std::vector<TableCallee>> linkedCallees{{callee}};
         auto linked = LinkCalls(replayProgram, {}, {}, calls, linkedCallees);
         for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = NopWord;
-        programs.callees.push_back(std::make_shared<const SplitTableCallProgram>(splitProgram(std::move(linked.code), call, vectors, callee.target, {
+        const bool fromTable = callee.entryOffset.has_value();
+        auto part = splitProgram(std::move(linked.code), call, vectors, fromTable ? 0u : callee.target, {
             {split.exitProgramCounter, false, Action::SaveSelected, Area::Exit},
-        })));
+        });
+        part.tableLiterals = std::move(linked.tableLiterals);
+        if (fromTable) {
+            AppendTableLiteral(part.tableLiterals, call, SelectedTargetLowPosition, *callee.entryOffset);
+            AppendTableLiteral(part.tableLiterals, call, SelectedTargetHighPosition, *callee.entryOffset + 4u);
+        }
+        programs.callees.push_back(std::make_shared<const SplitTableCallProgram>(std::move(part)));
     }
     if (marker) {
         TableCall anyCall = call;
@@ -3296,11 +3331,13 @@ SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuati
     for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = EndProgramWord;
     replaceInstruction(linked.code, frame.program, frame.returnProgramCounter, EndProgramWord);
     leaveBeforeCallees(linked.code, frame.go + 2u, frame.go + 1u);
-    return continuationProgram(std::move(linked.code), frame, callee.target, {
+    auto part = continuationProgram(std::move(linked.code), frame, callee.entryOffset ? 0u : callee.target, {
         {frame.startStub * 4u, false, Action::LoadTarget, Area::Exit},
         {frame.go * 4u, false, Action::LoadState, Area::Exit},
         {frame.returnProgramCounter, false, Action::SaveState, Area::Exit},
     }, frame.continuation.assumed);
+    part.tableLiterals = std::move(linked.tableLiterals);
+    return part;
 }
 
 SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {

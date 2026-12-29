@@ -178,6 +178,7 @@ int main(int argc, char** argv) {
         translateOptions.inputInfo = inputInfo;
         if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
         translateOptions.liftedOffsets = request.context.liftedOffsets;
+        translateOptions.tableLiterals = request.context.linkedTableLiterals;
 
         InstructionTranslator translator;
         auto program = translator.Translate(decoded, cfg, translateOptions);

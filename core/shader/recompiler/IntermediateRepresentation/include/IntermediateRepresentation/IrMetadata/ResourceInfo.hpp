@@ -48,6 +48,7 @@ struct MemoryInfo {
     bool idxen = false;
     bool offen = false;
     bool planningOnly = false;
+    bool tableLiteral = false;
     bool coherent = false;
     bool gpuDescriptor = false;
     bool flushDenormals = false;

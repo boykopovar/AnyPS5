@@ -1929,6 +1929,31 @@ void VerifySharedInt64AtomicsOption() {
     }
 }
 
+void VerifyLinkedTableLiteralsField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    RecompileRequest request{};
+    const std::array<std::uint32_t, 3> splitState{1u, 2u, 3u};
+    const std::array<std::uint32_t, 6> literals{13u, 4u, 0x10u, 16u, 4u, 0x14u};
+    request.context.splitState = splitState;
+    request.context.linkedTableLiterals = literals;
+    const auto encoded = serializer.Serialize(request);
+    Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(std::ranges::equal(replay.request.context.splitState, splitState));
+    Require(std::ranges::equal(replay.request.context.linkedTableLiterals, literals) && replay.linkedTableLiterals.size() == literals.size());
+    Require(serializer.Serialize(replay.request) == encoded);
+    request.context.linkedTableLiterals = {};
+    Require(DecodeBase64(serializer.Serialize(request))[4] != FieldListRequestVersion);
+    {
+        static constexpr const char* writtenByMain = "NVNQQV8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAQA0DAAEAAAAAAAAAAAAAAAAAAAAAEAAAAAEAAAAAAAAAAAAAAwAAAAAAAAABAAAAAgAAAAMAAAABAAAAAAAAAAAAAAAAAAABAAAA";
+        const auto fromMain = serializer.Deserialize(writtenByMain);
+        Require(fromMain.request.context.linkedTableLiterals.empty() && fromMain.linkedTableLiterals.empty());
+        Require(fromMain.request.target.windowSelects);
+        Require(std::ranges::equal(fromMain.request.context.splitState, splitState));
+    }
+}
+
 void VerifyBindlessGcnGuestShaders() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const auto [heap, fragmentSubgroups] : {std::pair{true, true}, std::pair{true, false}, std::pair{false, false}}) {
@@ -2273,6 +2298,7 @@ int main(int argc, char** argv) {
     VerifyLiftedOffsetsWithSplitState();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
+    VerifyLinkedTableLiteralsField();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();

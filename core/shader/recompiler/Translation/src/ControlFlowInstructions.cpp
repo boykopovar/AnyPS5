@@ -1,4 +1,5 @@
 #include "Translation/TranslationContext.hpp"
+#include "ControlFlow/GraphBuilder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -521,8 +522,12 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         return;
     }
     case Action::SaveSelected: {
-        IrValue& low = ir.IEqual(load(target), ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget)));
-        IrValue& high = ir.IEqual(load(target + 1u), ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget >> 32u)));
+        const auto lowRecord = findTableLiteral(SelectedTargetLowPosition);
+        const auto highRecord = findTableLiteral(SelectedTargetHighPosition);
+        IrValue& lowTarget = lowRecord ? *readTableLiteral(*lowRecord, point.programCounter) : ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget));
+        IrValue& highTarget = highRecord ? *readTableLiteral(*highRecord, point.programCounter) : ir.Constant(static_cast<std::uint32_t>(plan.selectedTarget >> 32u));
+        IrValue& low = ir.IEqual(load(target), lowTarget);
+        IrValue& high = ir.IEqual(load(target + 1u), highTarget);
         saveVectors(ir.LogicalAnd(low, high));
         return;
     }

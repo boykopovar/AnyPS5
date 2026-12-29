@@ -76,6 +76,7 @@ RecompileResult RecompileSplit(const SplitTableCallProgram& part, std::span<cons
     request.context.userData = userData;
     request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
     request.context.splitState = part.plan;
+    request.context.linkedTableLiterals = part.tableLiterals;
     request.useCache = false;
     return Recompile(request);
 }
@@ -94,21 +95,57 @@ void CheckBufferLdsLoadAfterCallReadsM0() {
     Check(refusal.find("a callee writes m0") != std::string::npos, "buffer_load_dword lds: refused for another reason: " + refusal);
 }
 
+void CheckTableLiterals(const std::vector<std::uint32_t>& literals, std::uint32_t entryOffset, const std::string& name) {
+    Check(literals.size() >= TableLiteralWords * 4u && literals.size() % TableLiteralWords == 0u, name + ": runtime table literal metadata was dropped");
+    std::size_t low = 0;
+    std::size_t high = 0;
+    for (std::size_t index = 0; index < literals.size(); index += TableLiteralWords) {
+        const auto offset = literals[index + 7u];
+        if (offset == entryOffset) ++low;
+        else if (offset == entryOffset + 4u) ++high;
+        else Check(false, name + ": runtime table entry offsets were not preserved");
+    }
+    Check(low == high && low >= 2u, name + ": runtime table entry offsets were not preserved");
+}
+
 void CheckSplitPrograms() {
     const auto caller = WaterfallCaller();
     const auto program = RdnaInstructionDecoder{}.Decode(caller);
     const SwappcInfo swappc{false, 0u, 16u};
     const auto calls = FindTableCalls(program, swappc);
     Check(calls.size() == 1u, "the waterfall caller holds no table call");
-    const std::vector<TableCallee> callees{{0x1000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}}, {0x2000u, {0x4a0202c0u, 0xbf068001u, 0xbe80200eu}}};
+    auto table = calls[0];
+    table.userDataRegister = 0u;
+    table.descriptorOffset = 0u;
+    table.constantPointer.reset();
+    table.descriptorInUserData = false;
+    table.nestedDescriptorOffset.reset();
+    const std::vector<TableCallee> callees{
+        {0x1000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}, std::nullopt, 0x20u},
+        {0x2000u, {0x4a0202c0u, 0xbf068001u, 0xbe80200eu}, std::nullopt, 0x24u},
+    };
     std::string refusal;
-    const auto split = SplitTableCall(program, calls[0], callees, 32u, refusal);
+    const auto split = SplitTableCall(program, table, callees, 32u, refusal);
     Check(split.has_value(), "the waterfall caller cannot split: " + refusal);
-    const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
+    const auto programs = BuildSplitTableCallPrograms(program, table, callees, *split, 4u);
     const std::array<std::uint32_t, 16> userData{};
     CheckSplitModule(RecompileSplit(programs.entry, userData, 0x710000u), "entry");
-    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
+    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) {
+        CheckTableLiterals(programs.callees[callee]->tableLiterals, *callees[callee].entryOffset, "callee " + std::to_string(callee));
+        CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
+    }
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x730000u), "resume");
+
+    TableCallContinuation continuation{};
+    continuation.headerProgramCounter = program.instructions[2].programCounter;
+    continuation.replayProgramCounter = program.instructions[2].programCounter;
+    continuation.callProgramCounter = table.programCounter;
+    const auto continued = BuildTableCallContinuation(program, table, callees, continuation);
+    for (std::size_t callee = 0; callee < continued.callees.size(); ++callee) {
+        CheckTableLiterals(continued.callees[callee]->tableLiterals, *callees[callee].entryOffset, "continued callee " + std::to_string(callee));
+        CheckSplitModule(RecompileSplit(*continued.callees[callee], userData, 0x740000u + callee * 0x1000u),
+            "continued callee " + std::to_string(callee));
+    }
 }
 
 std::vector<std::uint32_t> ContinuedCaller() {
@@ -118,6 +155,51 @@ std::vector<std::uint32_t> ContinuedCaller() {
     code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
     code.insert(code.end(), {0xbefe042au, 0xe0701000u, 0x80010102u, 0xbf810000u});
     return code;
+}
+
+void CheckMovedCalleesKeepTheModule() {
+    const auto caller = WaterfallCaller();
+    const auto program = RdnaInstructionDecoder{}.Decode(caller);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 16u});
+    Check(calls.size() == 1u, "the waterfall caller holds no table call");
+    auto table = calls[0];
+    table.userDataRegister = 0u;
+    table.descriptorOffset = 0u;
+    table.constantPointer.reset();
+    table.descriptorInUserData = false;
+    table.nestedDescriptorOffset.reset();
+    const std::vector<TableCallee> boot{
+        {0x1000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}, std::nullopt, 0x20u},
+        {0x2000u, {0x4a0202c0u, 0xbf068001u, 0xbe80200eu}, std::nullopt, 0x24u},
+    };
+    const std::vector<TableCallee> moved{
+        {0x7f001000u, boot[0].code, std::nullopt, 0x20u},
+        {0x7f002000u, boot[1].code, std::nullopt, 0x24u},
+    };
+    std::string refusal;
+    const auto bootSplit = SplitTableCall(program, table, boot, 32u, refusal);
+    const auto movedSplit = SplitTableCall(program, table, moved, 32u, refusal);
+    Check(bootSplit.has_value() && movedSplit.has_value(), "the waterfall caller cannot split: " + refusal);
+    const auto bootPrograms = BuildSplitTableCallPrograms(program, table, boot, *bootSplit, 4u);
+    const auto movedPrograms = BuildSplitTableCallPrograms(program, table, moved, *movedSplit, 4u);
+    Check(bootPrograms.callees.size() == movedPrograms.callees.size(), "moved callees changed the number of parts");
+    const std::array<std::uint32_t, 16> userData{};
+    for (std::size_t callee = 0; callee < bootPrograms.callees.size(); ++callee) {
+        const auto name = "callee " + std::to_string(callee);
+        Check(bootPrograms.callees[callee]->code == movedPrograms.callees[callee]->code, name + ": the code of a split part depends on the callee address");
+        Check(bootPrograms.callees[callee]->tableLiterals == movedPrograms.callees[callee]->tableLiterals, name + ": the table literals depend on the callee address");
+        const auto bootModule = RecompileSplit(*bootPrograms.callees[callee], userData, 0x760000u + callee * 0x1000u);
+        const auto movedModule = RecompileSplit(*movedPrograms.callees[callee], userData, 0x760000u + callee * 0x1000u);
+        Check(std::ranges::equal(bootModule.spirv.Words(), movedModule.spirv.Words()), name + ": moved callees give another SPIR-V module");
+        const auto flatWords = [](const auto& module) {
+            std::vector<std::uint32_t> words;
+            for (const auto& binding : module.bindings) {
+                if (binding.role == DescriptorRole::FlattenedSrt) words.insert(words.end(), binding.guestDescriptor.begin(), binding.guestDescriptor.end());
+            }
+            return words;
+        };
+        Check(flatWords(bootModule).size() >= 12u, name + ": the compares against the table entries are not read from the flat words the CPU supplies");
+    }
 }
 
 void CheckSamePart(const SplitTableCallProgram& lazy, const SplitTableCallProgram& eager, const std::string& name) {
@@ -280,6 +362,7 @@ int main() {
     try {
         CheckBufferLdsLoadAfterCallReadsM0();
         CheckSplitPrograms();
+        CheckMovedCalleesKeepTheModule();
         CheckInterpolationAfterCallReadsM0();
         CheckLazyContinuationMatches();
         CheckMergedTableCalls();

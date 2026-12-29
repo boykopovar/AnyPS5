@@ -37,6 +37,7 @@ struct TranslateOptions {
     std::uint32_t sharedVectorCount = 0;
     std::uint32_t sharedMemoryBytes = 0;
     std::uint64_t shaderHash = 0;
+    std::span<const std::uint32_t> tableLiterals;
     bool fragmentShaderBarycentricEnabled = false;
     std::uint32_t hostInterpolatedInputs = 0;
     bool interpolationFunctions = false;
