@@ -390,6 +390,16 @@ void TestLastReference() {
     Require(settings->refCount == 1);
 }
 
+bool CountsLibraryHeap() {
+#ifdef _WIN32
+    Require(InspectorTest::CountLibraryHeap());
+    return true;
+#else
+    std::puts("skipped: only the Windows test counts the memory that pages leave behind");
+    return false;
+#endif
+}
+
 std::size_t AllocationsAfterSomePages() {
     for (int count = 0; count < 3; ++count) {
         Scene scene;
@@ -822,7 +832,7 @@ void TestOtherWebKits() {
 }
 
 int main() {
-    Require(InspectorTest::CountLibraryHeap());
+    const bool countsLibraryHeap = CountsLibraryHeap();
     for (const std::uint32_t version : {0u, 0x06000000u, 0x08600001u}) {
         ProgramSdkVersion::Set(version);
         TestEveryDocumentOfAPageSharesOneObject();
@@ -835,7 +845,7 @@ int main() {
         TestLoadAfterARefusedOne();
         TestHeldDocumentOutlivesItsPage();
         TestLastReference();
-        TestPagesFreeTheirSettings();
+        if (countsLibraryHeap) TestPagesFreeTheirSettings();
         TestTerminatedProcess();
         TestCallsFromAnotherThread();
         TestLaunchesOfTwoThreads();
