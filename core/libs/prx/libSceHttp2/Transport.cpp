@@ -1248,6 +1248,15 @@ Request::Request(int id, int version, int context, std::shared_ptr<Capacity> cap
 Request::~Request() = default;
 
 int Request::Send(const void* data, std::size_t size) {
+    std::vector<std::uint8_t> nativeBody;
+    return SendImpl(data, size, nativeBody);
+}
+
+int Request::SendOwned(std::vector<std::uint8_t> body) {
+    return SendImpl(body.data(), body.size(), body);
+}
+
+int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8_t>& nativeBody) {
     auto lock = state->Lock();
     if (state->started && state->networkResult) return state->networkResult;
     if (state->started && state->ended) return AlreadySent;
@@ -1258,8 +1267,7 @@ int Request::Send(const void* data, std::size_t size) {
     const std::size_t collected = state->partialBody.size();
     Require(!declared || (collected <= state->settings.contentLength && size <= state->settings.contentLength - collected), "sceHttp2SendRequest: body length mismatch");
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
-    std::vector<std::uint8_t> nativeBody;
-    if (size) {
+    if (size && nativeBody.empty()) {
         std::array<std::uint8_t, 16384> staging;
         try {
             for (std::size_t done = 0; done < size;) {
@@ -1346,7 +1354,7 @@ int Request::Send(const void* data, std::size_t size) {
             const bool dropBody = (retrieve || method != state->method) && (method == "GET" || method == "HEAD");
             std::erase_if(state->settings.headers, [&](const auto& header) {
                 const auto& key = header.first;
-                return (differentOrigin && (key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
+                return (differentOrigin && (key == "host" || key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
                     (dropBody && (key.starts_with("content-") || key == "digest" || key == "last-modified"));
             });
             if (dropBody) { payload = nullptr; payloadSize = 0; }
