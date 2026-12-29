@@ -3,6 +3,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/HostFault.hpp"
@@ -445,13 +446,19 @@ void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
 }
 
 CodeKind CachedKind(DWORD64 base) {
-    if (base == 0) return CodeKind::Guest;
     auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
         if (const auto entry = ReadImageSlot(index); entry.base == base) return entry.kind;
     }
     return CodeKind::Unknown;
+}
+
+CodeKind CachedCodeKind(DWORD64 rip, DWORD64& image) {
+    image = ImageBase(rip);
+    if (image != 0) return CachedKind(image);
+    const bool guest = GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(rip);
+    return guest ? CodeKind::Guest : CodeKind::Host;
 }
 
 std::atomic<DWORD64>& UnclassifiedFaultImage() {
@@ -507,8 +514,7 @@ CodeKind ClassifyImage(DWORD64 base) {
 }
 
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
-    base = ImageBase(rip);
-    auto kind = CachedKind(base);
+    auto kind = CachedCodeKind(rip, base);
     if (kind == CodeKind::Unknown && ImageKindsFull()) kind = CodeKind::Host;
     return kind;
 }
@@ -622,16 +628,17 @@ bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
 
 bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
     for (int depth = 0; depth < 64; ++depth) {
-        const auto image = ImageBase(context.Rip);
-        const auto kind = CachedKind(image);
+        DWORD64 image = 0;
+        const auto kind = CachedCodeKind(context.Rip, image);
         if (kind == CodeKind::Guest) {
             at = context.Rip;
             return depth != 0 && ReturnSite(at);
         }
-        if (kind == CodeKind::Unknown && image != 0) unknown = image;
-        if (image == 0 || kind != CodeKind::Host) return false;
+        if (kind == CodeKind::Unknown) unknown = image;
+        if (kind != CodeKind::Host) return false;
         const auto rsp = context.Rsp;
         if (!StackWritable(rsp, rsp + sizeof(DWORD64))) return false;
+        if (image == 0) return ScanForGuestReturn(rsp, at);
         if (const auto* function = ImageFunction(image, context.Rip)) {
             if (PushesMachineFrame(image, function)) return false;
             void* handlerData = nullptr;
@@ -1259,8 +1266,8 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
     for (auto& entry : ReturnBreaks()) {
         if (entry.thread.load(std::memory_order_acquire) != self) continue;
         if ((context.EFlags & TrapFlag) != 0) break;
-        const DWORD64 image = ImageBase(context.Rip);
-        const auto kind = CachedKind(image);
+        DWORD64 image = 0;
+        const auto kind = CachedCodeKind(context.Rip, image);
         if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
         if (kind != CodeKind::Guest) break;
         if (OwnPendingFault() != nullptr) break;
@@ -1778,9 +1785,7 @@ CodeKind FrozenCode(HANDLE native, DWORD64& image) {
     CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL;
     if (!GetThreadContext(native, &context) || RestoringContext(context.Rip)) return CodeKind::Host;
-    const auto kind = RunningCode(context.Rip, image);
-    if (kind == CodeKind::Guest && image == 0 && !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(context.Rip), 1)) return CodeKind::Host;
-    return kind;
+    return RunningCode(context.Rip, image);
 }
 
 }
