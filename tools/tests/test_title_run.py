@@ -1442,7 +1442,7 @@ class PreparationTests(unittest.TestCase):
 
     def make_directory_link(self, link, target):
         if os.name == "nt":
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, encoding="oem", errors="replace")
             if made.returncode != 0:
                 self.skipTest("cannot create a junction: " + made.stderr.strip())
             self.addCleanup(link.rmdir)
@@ -2945,7 +2945,7 @@ class SessionTests(unittest.TestCase):
         link = directory / "python"
         session = None
         try:
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, encoding="oem", errors="replace")
             if made.returncode != 0:
                 self.skipTest("cannot create a junction: " + made.stderr.strip())
             child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time, sys; time.sleep(1); sys.exit(7)'])"
