@@ -535,6 +535,10 @@ void DefineOutputs(SpirvEmitterState& state) {
         case StageOutputKind::ViewportIndex:
             binding.variableId = BuiltIn(state.viewportIndexVariable, TypeU32(state), "gl_ViewportIndex", spv::BuiltInViewportIndex);
             break;
+        case StageOutputKind::StereoX:
+            binding.variableId = DefineInterfaceVariable(state, TypeF32(state), spv::StorageClassOutput, binding.debugName.c_str());
+            state.module.AddAnnotation(spv::OpDecorate, binding.variableId, spv::DecorationLocation, binding.location);
+            break;
         case StageOutputKind::Depth:
             binding.variableId = BuiltIn(state.depthVariable, TypeF32(state), "gl_FragDepth", spv::BuiltInFragDepth);
             break;

@@ -1153,6 +1153,14 @@ void EmitAuxPositionExport(SpirvValueEmitContext& ctx, std::uint32_t data, const
             }
             continue;
         }
+        if (output.stereoX) {
+            const auto binding = std::ranges::find_if(state.outputs, [](const SpirvOutputBinding& candidate) { return candidate.kind == StageOutputKind::StereoX; });
+            if (binding == state.outputs.end()) continue;
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBitcast, TypeF32(state), value, ExportRawComponent(ctx, data, component));
+            state.module.AddFunction(spv::OpStore, binding->variableId, value);
+            continue;
+        }
         if (!output.pointSize && output.clipDistance == std::numeric_limits<std::uint32_t>::max() && output.cullDistance == std::numeric_limits<std::uint32_t>::max()) {
             continue;
         }
