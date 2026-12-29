@@ -14,13 +14,14 @@ using namespace FreeType;
 
 namespace {
 
-FT_CharMap HostCharmap(const GuestCharMapRec* charmap) {
+FT_CharMap HostCharmap(const GuestCharMapRec* charmap, const char* function) {
     if (!charmap) return nullptr;
     const int savedErrno = errno;
     GuestFaceRec* face = nullptr;
     const bool ok = GuestCopyIn_nid_no_patch(&face, &charmap->face, sizeof(face));
     errno = savedErrno;
-    if (!ok || !face) return nullptr;
+    if (!ok) GuestFault_nid_no_patch(function);
+    if (!face) return nullptr;
     const GuestFace* owner = FaceOf(static_cast<const GuestFaceRec*>(face));
     if (owner && owner->host) {
         for (std::size_t index = 0; index < owner->charmapPointers.size(); ++index) {
@@ -35,15 +36,15 @@ FT_CharMap HostCharmap(const GuestCharMapRec* charmap) {
 extern "C" {
 
 int APS5_VABI FT_Get_Charmap_Index_nid_postfix(GuestCharMapRec* charmap) {
-    return FT_Get_Charmap_Index(HostCharmap(charmap));
+    return FT_Get_Charmap_Index(HostCharmap(charmap, __func__));
 }
 
 std::uint64_t APS5_VABI FT_Get_CMap_Language_ID_nid_postfix(GuestCharMapRec* charmap) {
-    return FT_Get_CMap_Language_ID(HostCharmap(charmap));
+    return FT_Get_CMap_Language_ID(HostCharmap(charmap, __func__));
 }
 
 std::int64_t APS5_VABI FT_Get_CMap_Format_nid_postfix(GuestCharMapRec* charmap) {
-    return FT_Get_CMap_Format(HostCharmap(charmap));
+    return FT_Get_CMap_Format(HostCharmap(charmap, __func__));
 }
 
 }
