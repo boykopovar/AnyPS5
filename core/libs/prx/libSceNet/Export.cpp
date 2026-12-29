@@ -3996,9 +3996,9 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
-        if (timeout > 0 && now >= deadline) return 0;
+        const bool expired = timeout == 0 || (timeout > 0 && now >= deadline);
         int wait_ms = 10;
-        if (timeout == 0) wait_ms = 0;
+        if (expired) wait_ms = 0;
         else if (timeout > 0) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
             wait_ms = static_cast<int>(std::min<std::int64_t>(10, (remaining + 999) / 1000));
@@ -4056,7 +4056,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
                 if (count > 0) return count;
             }
         }
-        if (timeout == 0) return 0;
+        if (expired) return 0;
 #ifdef _WIN32
         KernelReapRaisedDeliveries_nid_no_patch();
 #endif
