@@ -879,3 +879,13 @@ if(BUILD_TESTING)
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
+
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_async_submit_toggle COMMAND agc_driver_recorder_tests --async-submit-toggle-only)
+    set_tests_properties(agc_driver_async_submit_toggle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "APS5_ASYNC_SUBMIT=1" ENVIRONMENT_MODIFICATION "APS5_BATCH_FENCES=unset:")
+    if(WIN32)
+        set_property(TEST agc_driver_async_submit_toggle APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
