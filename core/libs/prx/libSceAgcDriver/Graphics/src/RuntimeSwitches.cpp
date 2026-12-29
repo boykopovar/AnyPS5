@@ -279,6 +279,7 @@ AbSchedule::Config AbSchedule::Parse(std::string_view ab, std::string_view start
         }
     }
     if (!Trim(settle).empty()) config.settleSeconds = ParseSeconds(settle, "APS5_AB_SETTLE");
+    else if (config.phasePresents != 0) config.settleSeconds = 0;
     if (config.phasePresents == 0 && config.settleSeconds >= config.phaseSeconds) throw std::invalid_argument("APS5_AB_SETTLE must be shorter than the phase");
     return config;
 }

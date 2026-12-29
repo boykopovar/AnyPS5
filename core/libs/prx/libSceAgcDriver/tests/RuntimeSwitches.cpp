@@ -126,7 +126,8 @@ void schedule() {
     for (std::uint64_t present = 1; present < 45; ++present) {
         const auto step = counted.AtPresent(present, 0.1 * static_cast<double>(present * present));
         const bool begins = present == 20 || present == 30 || present == 40;
-        Require((step.event == Event::Begin) == begins && (!begins || step.phase == present / 10 - 2), "a phase counted in presents did not begin at its present " + std::to_string(present));
+        const bool settles = present == 21 || present == 31 || present == 41;
+        Require((step.event == Event::Begin) == begins && (step.event == Event::Settled) == settles && (!begins || step.phase == present / 10 - 2), "a phase counted in presents did not begin at its present and settle at the next one, present " + std::to_string(present));
     }
 
     AbSchedule cycle(AbSchedule::Parse("60:A|X=APS5_NO_BARRIER_BATCH|A|Y=APS5_NO_OWNED_DRAW_INPUTS", "", "2"));
