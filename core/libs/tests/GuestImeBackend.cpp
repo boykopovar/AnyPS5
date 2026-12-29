@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -81,14 +82,14 @@ void CheckWritableProbeFailure() {
         param.type = 0;
         param.field18 = 0;
         if (sceImeBackendOpen(&param, nullptr) != 0) _exit(23);
-        int mode = -1;
-        std::uint16_t selected = 0;
-        char16_t output[4] = {};
-        char16_t text[8] = {};
+        void* const readOnly = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (readOnly == MAP_FAILED) _exit(24);
+        auto* const selected = static_cast<std::uint16_t*>(readOnly);
+        auto* const text = static_cast<char16_t*>(readOnly);
         try {
-            if (sceImeBackendGetConvertMode(&mode) != static_cast<int>(0x80bc1031u)) _exit(30);
-            if (sceImeBackendGetCandidateSelect(&selected) != static_cast<int>(0x80bc1031u)) _exit(31);
-            if (sceImeBackendGetCandidateList(&selected, output) != static_cast<int>(0x80bc1031u)) _exit(32);
+            if (sceImeBackendGetConvertMode(static_cast<int*>(readOnly)) != static_cast<int>(0x80bc1031u)) _exit(30);
+            if (sceImeBackendGetCandidateSelect(selected) != static_cast<int>(0x80bc1031u)) _exit(31);
+            if (sceImeBackendGetCandidateList(selected, text) != static_cast<int>(0x80bc1031u)) _exit(32);
             if (sceImeBackendGetString(0, text, 4) != static_cast<int>(0x80bc1031u)) _exit(33);
         } catch (const std::runtime_error&) {
             _exit(34);

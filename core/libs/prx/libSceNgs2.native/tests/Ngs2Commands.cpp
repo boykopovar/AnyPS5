@@ -503,16 +503,16 @@ int ExhaustFileDescriptors() {
 void TestRunCommandsContainLookupFailure() {
     const auto system = CreateSystem();
     const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_REVERB);
-    CommandRecord record{};
-    record.id = 0xf00000;
 
     std::fflush(nullptr);
     const pid_t child = fork();
     Require(child >= 0);
     if (child == 0) {
+        const void* const inaccessible = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (inaccessible == MAP_FAILED) _exit(13);
         if (ExhaustFileDescriptors() != 0) _exit(10);
-        if (sceNgs2SystemRunCommands(system, &record, 1) != InvalidOutAddress) _exit(11);
-        if (sceNgs2RackRunCommands(rack, &record, 1) != InvalidOutAddress) _exit(12);
+        if (sceNgs2SystemRunCommands(system, inaccessible, 1) != InvalidOutAddress) _exit(11);
+        if (sceNgs2RackRunCommands(rack, inaccessible, 1) != InvalidOutAddress) _exit(12);
         _exit(0);
     }
 
