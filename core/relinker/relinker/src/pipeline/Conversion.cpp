@@ -152,7 +152,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     RedZoneCoverage redZoneCoverage;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        displacements = FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), true);
+        displacements = FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), true, result.DynamicSection.RelaData);
     }
     GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
 

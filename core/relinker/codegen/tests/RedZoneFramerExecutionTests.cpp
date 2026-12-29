@@ -544,10 +544,20 @@ Framing load(const Image& image, const bool frame, const bool guardStores = fals
     framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate, {}, guardStores ? &guards : nullptr);
     for (const auto& moved : framing.Displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), arena + moved.Offset);
     std::size_t cursor = kStubBase;
-    for (const auto& site : framing.Sites) {
+    std::vector<std::uint64_t> stubs(framing.Sites.size(), 0);
+    for (std::size_t index = 0; index < framing.Sites.size(); ++index) {
+        const auto& site = framing.Sites[index];
         const auto at = static_cast<std::size_t>(site.Address - base);
         require(std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), arena + at), "a framed site's bytes changed before it was patched");
+        if (site.JoinBack != 0) {
+            require(site.JoinBack <= index && site.Body.empty() && stubs[index - site.JoinBack] != 0, "a join site does not follow the stub it jumps into");
+            std::fill_n(arena + at, site.Length, 0x90);
+            arena[at] = 0xe9;
+            writeRel32(arena + at + 1, stubs[index - site.JoinBack] + site.JoinOffset, site.Address + 5);
+            continue;
+        }
         cursor = (cursor + 15) / 16 * 16;
+        stubs[index] = base + cursor;
         require(cursor + site.Body.size() <= kScratchBase, "the stubs do not fit before the scratch memory");
         auto* stub = arena + cursor;
         std::copy(site.Body.begin(), site.Body.end(), stub);
@@ -757,6 +767,51 @@ void verifyUnrelocatedLeaves(const std::vector<Leaf>& leaves) {
     require(framing.Report.Relocated == 0 && framing.Report.Framed == 0, "a leaf with an allocation of run-time size was relocated");
 }
 
+std::vector<Leaf> relocatedRelativeSwitchLeaves() {
+    return {
+        {"leaf looping to its start through a relative jump table", {
+            0x48, 0x39, 0xd6, 0x74, 0x25, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0xd6, 0x83, 0xe7, 0x01,
+            0x48, 0x8d, 0x0d, 0x1a, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0xe9, 0xdb, 0xff, 0xff, 0xff, 0xe9, 0xd6, 0xff, 0xff, 0xff,
+            0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3, 0xcc,
+        }, kA},
+    };
+}
+
+void runRelocatedAbsoluteSwitchLeaf() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x39, 0xd6, 0x74, 0x20, 0x48, 0x89, 0x7c, 0x24, 0xf8, 0x48, 0x89, 0xd6, 0x83, 0xe7, 0x01,
+        0x48, 0x8d, 0x0d, 0x19, 0x00, 0x00, 0x00, 0xff, 0x24, 0xf9, 0x90,
+        0xe9, 0xe0, 0xff, 0xff, 0xff, 0xe9, 0xdb, 0xff, 0xff, 0xff,
+        0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    };
+    const auto base = reinterpret_cast<std::uint64_t>(arena);
+    const std::uint64_t case0 = base + 0x40 + 0x1b;
+    const std::uint64_t case1 = base + 0x40 + 0x20;
+    std::vector<std::uint8_t> table(16, 0);
+    for (std::size_t b = 0; b < 8; ++b) {
+        table[b] = static_cast<std::uint8_t>(case0 >> (8 * b));
+        table[8 + b] = static_cast<std::uint8_t>(case1 >> (8 * b));
+    }
+    const auto report = runLeaves({{"leaf looping to its start through an absolute jump table", code, kA}}, table, true);
+    require(report.Relocated == 1 && report.RelocatedCases == 2,
+            "the absolute jump-table leaf was relocated with " + std::to_string(report.RelocatedCases) + " cases, not 2");
+}
+
+void runFramePointerWithCall() {
+    const std::vector<std::uint8_t> caller{
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x53,
+        0x48, 0x89, 0x7d, 0xe8,
+        0x48, 0x8b, 0x45, 0xe8,
+        0xe8, 0x05, 0x00, 0x00, 0x00,
+        0x5b, 0x41, 0x5f, 0x5d, 0xc3,
+    };
+    const std::vector<std::uint8_t> callee{0x48, 0x01, 0xf0, 0xc3};
+    const auto report = runLeaves({{"frame-pointer function spilling below rbp before calling a helper", caller, kA + kB}}, callee);
+    require(report.Framed == 1 && report.FramedWithCalls == 1,
+            "the frame-pointer function with a call was not framed with FramedWithCalls == 1");
+}
+
 void verifySkippedLeaves(const std::vector<Leaf>& leaves) {
     const auto image = place(leaves);
     const auto framing = load(image, true);
@@ -793,6 +848,11 @@ int main() {
         require(backward.OperandStubs == 2 && backward.StubbedOperands == 3 && backward.MovedOperands == 5, "the leaves comparing at rsp before a branch were framed with " + std::to_string(backward.OperandStubs) + " operand stubs carrying " + std::to_string(backward.StubbedOperands) + " rsp operands and " + std::to_string(backward.MovedOperands) + " moved in place, not 2 carrying 3 and 5");
         const auto relocated = runLeaves(relocatedLeaves(), {}, true);
         require(relocated.RelocatedOperands == 14, "the relocated leaves moved " + std::to_string(relocated.RelocatedOperands) + " rsp operands, not 14");
+        const auto relocatedSwitch = runLeaves(relocatedRelativeSwitchLeaves(), {0xef, 0xff, 0xff, 0xff, 0xf4, 0xff, 0xff, 0xff}, true);
+        require(relocatedSwitch.Relocated == 1 && relocatedSwitch.RelocatedCases == 2,
+                "the relative jump-table leaf was relocated with " + std::to_string(relocatedSwitch.RelocatedCases) + " cases, not 2");
+        runRelocatedAbsoluteSwitchLeaf();
+        runFramePointerWithCall();
         const auto widened = runLeaves(widenedLeaves());
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");
         const auto branching = runLeaves(branchingLeaves());
