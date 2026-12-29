@@ -868,14 +868,14 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
     const auto& data = updated.data;
     render.active = false;
     render.unsupported = nullptr;
-    render.filtered = false;
-    render.filterSpectrum.reset();
     render.ambTarget.fill(0.0f);
     render.panTarget.fill(0.0f);
     render.weightTarget = 0.0f;
     if (updated.gain <= 0.0f || data.pointCount == 0 || (data.flags & PathInvalid) != 0) {
         return render;
     }
+    render.filtered = false;
+    render.filterSpectrum.reset();
     render.active = true;
     if ((data.flags & PathPortal) != 0) {
         render.unsupported = "a portal path";
