@@ -227,6 +227,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     const std::string prefix = std::string(what) + ": ";
     require(left.spirv == right.spirv, prefix + "SPIR-V differs");
     require(left.meshWindowBuffer == right.meshWindowBuffer, prefix + "mesh window buffer flags differ");
+    require(left.dispatchThreadLimit == right.dispatchThreadLimit && left.splitStateLanes == right.splitStateLanes, prefix + "split dispatch state differs");
     require(left.bdaAbiVersion == right.bdaAbiVersion, prefix + "BDA ABI version differs");
     require(left.descriptorFaults == right.descriptorFaults, prefix + "descriptor fault count differs");
     require(left.windowLaneGuards == right.windowLaneGuards, prefix + "window lane guards differ");
@@ -245,6 +246,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.parameterExports == right.parameterExports, prefix + "parameter exports differ");
     require(left.stencilReferences == right.stencilReferences, prefix + "stencil reference set differs");
     require(left.stencilReplaySafe == right.stencilReplaySafe, prefix + "stencil replay proof differs");
+    require(left.stencilAttachmentExport == right.stencilAttachmentExport, prefix + "stencil attachment mode differs");
     require(left.bdaWrites == right.bdaWrites, prefix + "BDA write flag differs");
     require(left.layerReplaySafe == right.layerReplaySafe, prefix + "layer replay proof differs");
     require(left.stencilReferenceDword == right.stencilReferenceDword, prefix + "stencil replay push offset differs");
@@ -339,6 +341,8 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
 RecompileResult sampleResult() {
     RecompileResult result;
     result.meshWindowBuffer = true;
+    result.dispatchThreadLimit = true;
+    result.splitStateLanes = 64u;
     constexpr std::array<std::uint32_t, 5> header{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u};
     std::vector<std::uint32_t> words(1000, (1u << 16u) | spv::OpNop);
     std::ranges::copy(header, words.begin());
@@ -377,6 +381,7 @@ RecompileResult sampleResult() {
     result.fragmentParameters = {{0, 1, true, false, true}, {2, 3, false, true}};
     result.stencilReferences = {0u, 17u, 255u};
     result.stencilReplaySafe = true;
+    result.stencilAttachmentExport = true;
     result.bdaWrites = true;
     result.layerReplaySafe = true;
     result.stencilReferenceDword = 23u;
@@ -718,6 +723,10 @@ void verifyEntryRoundTrip() {
     require(ShaderDiskCache::DecodeEntry(priorStencilVersion, key, offered) == ShaderDiskCache::LoadStatus::Stale && offered.artifact.spirv == variant.artifact.spirv, "an artifact with the prior stencil format does not offer its final SPIR-V");
     const auto upstreamVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 33u);
     require(ShaderDiskCache::DecodeEntry(upstreamVersion, key, offered) == ShaderDiskCache::LoadStatus::Stale && offered.artifact.spirv == variant.artifact.spirv, "a stencil artifact with the upstream resource plan format does not offer its final SPIR-V");
+    for (const auto version : {69u, 85u, 88u, 90u, 91u, 95u, 96u, 103u, 104u, 106u}) {
+        const auto previousStencilVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), version);
+        require(ShaderDiskCache::DecodeEntry(previousStencilVersion, key, offered) == ShaderDiskCache::LoadStatus::Stale && offered.artifact.spirv == variant.artifact.spirv, "a stencil attachment artifact with previous format " + std::to_string(version) + " does not offer its final SPIR-V");
+    }
     auto incompatible = variant;
     incompatible.artifact.runtimeAbiVersion = RuntimeAbi::Version + 1u;
     const auto incompatibleFile = ShaderDiskCache::EncodeEntry(key, incompatible);

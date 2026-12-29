@@ -886,6 +886,8 @@ std::int64_t APS5_VABI __absvdi2_nid_postfix(std::int64_t value);
 Int128 APS5_VABI __absvti2_nid_postfix(Int128 value);
 int APS5_VABI getifaddrs_nid_postfix(GuestInterfaceAddress** list);
 void APS5_VABI freeifaddrs_nid_postfix(GuestInterfaceAddress* list);
+std::uint32_t APS5_VABI if_nametoindex_nid_postfix(const char* name);
+char* APS5_VABI if_indextoname_nid_postfix(std::uint32_t index, char* name);
 int APS5_VABI isupper_nid_postfix(int c);
 int APS5_VABI islower_nid_postfix(int c);
 int APS5_VABI isalpha_nid_postfix(int c);
@@ -2430,6 +2432,8 @@ _Unwind_Ptr APS5_VABI _Unwind_GetRegionStart_nid_postfix(_Unwind_Context* contex
 _Unwind_Ptr APS5_VABI _Unwind_GetDataRelBase_nid_postfix(_Unwind_Context* context);
 _Unwind_Ptr APS5_VABI _Unwind_GetTextRelBase_nid_postfix(_Unwind_Context* context);
 _Unwind_Ptr APS5_VABI _Unwind_FindEnclosingFunction_nid_postfix(void* pc);
+void APS5_VABI __register_frame_nid_postfix(const void* fde);
+void APS5_VABI __deregister_frame_nid_postfix(const void* fde);
 _Unwind_Reason_Code APS5_VABI _Unwind_ForcedUnwind_nid_postfix(_Unwind_Exception* exception, _Unwind_Stop_Fn stop, void* argument);
 _Unwind_Reason_Code APS5_VABI _Unwind_Backtrace_nid_postfix(_Unwind_Trace_Fn trace, void* argument);
 int APS5_VABI dl_iterate_phdr_nid_postfix(int (*callback)(dl_phdr_info*, std::size_t, void*), void* data);
@@ -2446,6 +2450,7 @@ void APS5_VABI _ZSt14_Throw_C_errori_nid_no_patch(int code);
 [[noreturn]] char* APS5_VABI fgetln_nid_postfix(FileStream*, std::size_t*);
 [[noreturn]] void APS5_VABI _Assert_nid_postfix(const char* message, const char* location);
 [[noreturn]] void APS5_VABI _Assert_nid_no_patch(const char* message, const char* location);
+[[noreturn]] void APS5_VABI __assert_nid_postfix(const char* function, const char* file, int line, const char* expression);
 [[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_postfix(int code);
 [[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_no_patch(int code);
 [[noreturn]] void APS5_VABI _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix(const char* message, LibcException::ErrorCode code);
@@ -2705,6 +2710,7 @@ extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
+extern GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix;
 void* APS5_VABI _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix(
     const GuestLocale::LibcxxFacet* self, void* output, void* stream, char fill, const GuestTm* time,
     const char* first, const char* last);
