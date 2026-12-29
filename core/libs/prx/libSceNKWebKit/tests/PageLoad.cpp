@@ -1581,13 +1581,14 @@ void TestDocumentsAProgramCanFind() {
     NKWebKit::Dom::Ref<NKWebKit::Dom::Document> last;
     {
         Scene scene("the content type of a document that the page no longer shows");
-        const auto load = [&] {
+        const auto load = [&](const std::function<void()>& beforeCommit = [] {}) {
             const auto before = AllDocuments();
             LoadBytes(scene, "hello", "text/plain", nullptr);
             auto after = AllDocuments();
             std::erase_if(after, [&](const auto* document) { return std::find(before.begin(), before.end(), document) != before.end(); });
             Require(after.size() == 1);
             const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading(after.front());
+            beforeCommit();
             scene.Turn();
             return loading;
         };
@@ -1595,8 +1596,21 @@ void TestDocumentsAProgramCanFind() {
         Require(typeOf(first) == "text/plain");
         const auto second = load();
         Require(typeOf(first) == "text/html" && typeOf(second) == "text/plain");
+        const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/html");
+        Require(typeOf(load([&] { WKPageStopLoading(scene.page); })) == "text/html");
+        WKPreferencesSetWebSecurityEnabled(preferences, true);
+        const auto third = load();
+        Require(typeOf(third) == "text/plain");
         WKPageTerminate(scene.page);
-        Require(typeOf(second) == "text/html");
+        Require(typeOf(third) == "text/html");
+        scene.hooks[Commit] = [&](Scene&) {
+            const auto plain = [&] { return std::ranges::count_if(AllDocuments(), [&](const auto* document) { return textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/plain"; }); };
+            Require(plain() == 1);
+            WKPageTerminate(scene.page);
+            Require(plain() == 0);
+        };
+        Require(typeOf(load()) == "text/html");
         last = load();
         Require(typeOf(last) == "text/plain");
     }

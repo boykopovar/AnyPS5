@@ -380,8 +380,17 @@ void RunOnMainRunLoop(std::function<void()> task) {
     else DispatchOnMainRunLoop(std::move(task));
 }
 
+void LeavePage(const DocumentLoad& load) {
+    if (load.content.document) Dom::LeavePage(*load.content.document);
+}
+
 std::shared_ptr<DocumentLoad> MakeLoad() {
-    return {new DocumentLoad, [](DocumentLoad* load) { RunOnMainRunLoop([load] { delete load; }); }};
+    return {new DocumentLoad, [](DocumentLoad* load) {
+        RunOnMainRunLoop([load] {
+            LeavePage(*load);
+            delete load;
+        });
+    }};
 }
 
 void Read(DocumentLoad& load, const std::string& address, const char* function) {
@@ -421,7 +430,7 @@ void WebProcess::AnswerOpenQuestions() {
 }
 
 void PageLoader::Link::Show(Load load) {
-    if (document && document->content.document) Dom::LeavePage(*document->content.document);
+    if (document) LeavePage(*document);
     document = std::move(load);
 }
 
@@ -1034,6 +1043,7 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
     if (auto settings = documentSettings(); settings != load->settings) {
         load->settings = std::move(settings);
+        LeavePage(*load);
         load->content = ReadDocument(load->source, load->settings, "NKWebKit page load");
     }
     RequireEncoding(*load, "NKWebKit page load");
