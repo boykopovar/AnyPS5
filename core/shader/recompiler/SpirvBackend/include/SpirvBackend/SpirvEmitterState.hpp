@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "TexelOffsetLimits.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -230,6 +231,7 @@ struct SpirvEmitterState {
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
+    TexelOffsetLimits texelOffsetLimits{};
     bool shaderImageMinLod = false;
     bool tableIndexNonUniform = true;
     std::uint32_t storageBufferVariable = 0;
@@ -342,6 +344,7 @@ struct SpirvEmitterState {
     std::uint32_t gdsU64Variable = 0;
     std::uint32_t gdsVariable = 0;
     std::uint32_t gdsLength = 0;
+    std::uint32_t gdsGuestLength = 0;
     std::uint32_t pushConstantVariable = 0;
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;

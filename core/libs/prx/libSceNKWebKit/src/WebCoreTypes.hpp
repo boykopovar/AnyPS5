@@ -235,16 +235,19 @@ enum class ViewportFit613 : std::int32_t {
     Cover
 };
 
-struct ViewportAttributes {
-    FloatSize layoutSize;
+template<typename TSize, typename TViewportFit>
+struct ViewportAttributesOf {
+    TSize layoutSize;
     float initialScale;
     float minimumScale;
     float maximumScale;
     float userScalable;
     float orientation;
     float shrinkToFit;
-    ViewportFit613 viewportFit;
+    TViewportFit viewportFit;
 };
+
+using ViewportAttributes = ViewportAttributesOf<FloatSize, ViewportFit>;
 
 template<typename TViewportFit>
 struct ViewportArgumentsOf {

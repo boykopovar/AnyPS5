@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -164,6 +165,7 @@ static void TestUnitedBoundingBoxes() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestGridPosition();
     TestLengthFunctions();
     TestUnitedBoundingBoxes();

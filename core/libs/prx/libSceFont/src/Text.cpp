@@ -93,7 +93,9 @@ FontStringData* GetStringData(FontString fontString) {
 FontWritingData* GetWritingData(FontWriting* fontWriting) {
     if (!fontWriting) return nullptr;
     auto* data = reinterpret_cast<FontWritingData*>(fontWriting->systemUse);
-    return data->magic == FONT_WRITING_MAGIC ? data : nullptr;
+    std::uint16_t magic = 0;
+    if (!GuestCopyIn_nid_no_patch(&magic, &data->magic, sizeof(magic))) return nullptr;
+    return magic == FONT_WRITING_MAGIC ? data : nullptr;
 }
 
 std::uint16_t TextSourceMagic(const FontTextSource* source) {
@@ -227,7 +229,9 @@ std::uint32_t DefaultStringForm(const std::vector<FontTextCharacter>& characters
 }
 
 std::uint32_t LevelOf(const FontTextCharacter* character) {
-    return static_cast<std::uint32_t>((character->flags >> 24) & 0xFFu);
+    std::uint32_t flags = 0;
+    if (!character || !GuestCopyIn_nid_no_patch(&flags, &character->flags, sizeof(flags))) return 0;
+    return static_cast<std::uint32_t>((flags >> 24) & 0xFFu);
 }
 
 void FillWritingMetricsFromGlyph(FontWritingData& writing, const FontGlyphMetrics& glyphMetrics) {
@@ -296,14 +300,21 @@ constexpr std::size_t TEXT_CODES_CURRENT = 5;
 constexpr std::size_t TEXT_CODES_START = 6;
 constexpr std::size_t TEXT_CODES_TERM = 7;
 
-void StepTextCodes(FontTextCodes* textCodes, const FontTextCharacter* character) {
-    textCodes->text.order = character->textOrder;
-    textCodes->text.code = character->characterCode;
-    textCodes->systemUse[TEXT_CODES_CURRENT] = const_cast<FontTextCharacter*>(character);
+bool StepTextCodes(FontTextCodes* textCodes, const FontTextCharacter* character) {
+    FontTextCharacter localChar{};
+    if (!textCodes || !character || !GuestCopyIn_nid_no_patch(&localChar, character, sizeof(localChar))) return false;
+    FontTextCodes localCodes{};
+    if (!GuestCopyIn_nid_no_patch(&localCodes, textCodes, sizeof(localCodes))) return false;
+    localCodes.text.order = localChar.textOrder;
+    localCodes.text.code = localChar.characterCode;
+    localCodes.systemUse[TEXT_CODES_CURRENT] = const_cast<FontTextCharacter*>(character);
+    return GuestCopyOut_nid_no_patch(textCodes, &localCodes, sizeof(localCodes));
 }
 
 const FontTextCharacter* TextCodesCharacter(const FontTextCodes* textCodes, std::size_t slot) {
-    return static_cast<const FontTextCharacter*>(textCodes->systemUse[slot]);
+    void* ptr = nullptr;
+    if (!textCodes || !GuestCopyIn_nid_no_patch(&ptr, &textCodes->systemUse[slot], sizeof(ptr))) return nullptr;
+    return static_cast<const FontTextCharacter*>(ptr);
 }
 
 bool ReadCharacter(FontTextCharacter& character, const FontTextCharacter* textCharacter) {
@@ -671,8 +682,9 @@ const FontTextCharacter* APS5_VABI sceFontStringRefersRenderCharacters(FontStrin
 }
 
 int APS5_VABI sceFontCharacterGetBidiLevel(const FontTextCharacter* textCharacter, int* bidiLevel) {
-    if (!textCharacter || !bidiLevel) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!Font::CopyOutGuest(bidiLevel, static_cast<int>(LevelOf(textCharacter)))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    FontTextCharacter character{};
+    if (!bidiLevel || !ReadCharacter(character, textCharacter)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!Font::CopyOutGuest(bidiLevel, static_cast<int>(LevelOf(&character)))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
@@ -741,7 +753,7 @@ FontTextCodes* APS5_VABI sceFontCharactersRefersTextCodes(const FontTextCharacte
     if (!CopyInGuest(character, textCharacter)) return nullptr;
     if (character.clusterIndex != 0 || character.synthetic != 0) return nullptr;
     FontTextCodes localCodes{};
-    StepTextCodes(&localCodes, &character);
+    if (!StepTextCodes(&localCodes, &character)) return nullptr;
     localCodes.systemUse[TEXT_CODES_CURRENT] = const_cast<FontTextCharacter*>(textCharacter);
     localCodes.systemUse[TEXT_CODES_START] = const_cast<FontTextCharacter*>(textCharacter);
     localCodes.systemUse[TEXT_CODES_TERM] = const_cast<FontTextCharacter*>(termCharacter);
@@ -753,22 +765,34 @@ FontTextCodes* APS5_VABI sceFontTextCodesStepNext(FontTextCodes* textCodesStep) 
     if (!textCodesStep) return nullptr;
     const FontTextCharacter* current = TextCodesCharacter(textCodesStep, TEXT_CODES_CURRENT);
     if (!current || current == TextCodesCharacter(textCodesStep, TEXT_CODES_TERM)) return nullptr;
-    const FontTextCharacter* next = current->next;
-    while (next && next->synthetic != 0) next = next->next;
+    FontTextCharacter localCurrent{};
+    if (!GuestCopyIn_nid_no_patch(&localCurrent, current, sizeof(localCurrent))) return nullptr;
+    const FontTextCharacter* next = localCurrent.next;
+    while (next) {
+        FontTextCharacter localNext{};
+        if (!GuestCopyIn_nid_no_patch(&localNext, next, sizeof(localNext))) return nullptr;
+        if (localNext.synthetic == 0) break;
+        next = localNext.next;
+    }
     if (!next) return nullptr;
-    StepTextCodes(textCodesStep, next);
-    return textCodesStep;
+    return StepTextCodes(textCodesStep, next) ? textCodesStep : nullptr;
 }
 
 FontTextCodes* APS5_VABI sceFontTextCodesStepBack(FontTextCodes* textCodesStep) {
     if (!textCodesStep) return nullptr;
     const FontTextCharacter* current = TextCodesCharacter(textCodesStep, TEXT_CODES_CURRENT);
     if (!current || current == TextCodesCharacter(textCodesStep, TEXT_CODES_START)) return nullptr;
-    const FontTextCharacter* previous = current->prev;
-    while (previous && previous->synthetic != 0) previous = previous->prev;
+    FontTextCharacter localCurrent{};
+    if (!GuestCopyIn_nid_no_patch(&localCurrent, current, sizeof(localCurrent))) return nullptr;
+    const FontTextCharacter* previous = localCurrent.prev;
+    while (previous) {
+        FontTextCharacter localPrev{};
+        if (!GuestCopyIn_nid_no_patch(&localPrev, previous, sizeof(localPrev))) return nullptr;
+        if (localPrev.synthetic == 0) break;
+        previous = localPrev.prev;
+    }
     if (!previous) return nullptr;
-    StepTextCodes(textCodesStep, previous);
-    return textCodesStep;
+    return StepTextCodes(textCodesStep, previous) ? textCodesStep : nullptr;
 }
 
 int APS5_VABI sceFontWritingInit(FontWriting* fontWriting, FontString fontString, const FontTextCharacter* fontCharacter) {
