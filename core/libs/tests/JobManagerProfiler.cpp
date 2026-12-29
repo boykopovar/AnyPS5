@@ -308,17 +308,25 @@ void ShutdownWithComputeWait(Fixture& fixture, ISequence* sequence, std::uint32_
         fixture.Stop();
         stopped.set_value(std::atomic_ref<std::uint32_t>(gate).load() == 1);
     });
-    Require(marker->Wait() == 0);
     if (wait.lateShader != nullptr || wait.skipWait) {
+        Require(marker->Wait() == 0);
         wait.submit.store(true);
         Await(wait.submitted);
     }
-    const bool pending = gateAtStop.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
-    Require(!wait.returned.load() && !canceled.entered.load());
+    const bool stoppedBeforeGpu = gateAtStop.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
     std::atomic_ref<std::uint32_t>(gate).store(1);
     shutdown.join();
-    Require(pending && gateAtStop.get());
-    Require(skipWait || (wait.returned.load() && wait.gateAtReturn));
+    Require(stoppedBeforeGpu && !gateAtStop.get());
+    Require(skipWait || (wait.returned.load() && !wait.gateAtReturn));
+    alignas(256) Label fence{};
+    alignas(256) std::array<std::uint32_t, 32> words{};
+    CommandBuffer tail{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    Require(sceAgcCbReleaseMem(&tail, 0x2f, 0x200, 1, 3, &fence, 1, 1, 0, 0, 0, 0) != nullptr);
+    const Packet packet{words.data(), static_cast<std::uint32_t>(tail.cursor_up - words.data()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(0x21, &packet) == 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (fence.value != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(fence.value == 1);
     Require(!canceled.entered.load() && !skipped.entered.load());
 }
 

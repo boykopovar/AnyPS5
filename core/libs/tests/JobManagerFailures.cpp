@@ -18,6 +18,7 @@ int attributes = 0;
 int threads = 0;
 int queues = 0;
 int registrations = 0;
+int acceptedPackets = 0;
 
 bool Fail() { return ++calls == failure; }
 
@@ -41,7 +42,9 @@ void APS5_VABI SubmitCompute(void* argument, std::uint32_t) {
     job.result = job.sequence->DispatchCompute(&shader, nullptr, 1, 1, 1, nullptr);
 }
 
-void WorkerSubmissionFailure(void* memory, std::size_t size) {
+enum class Submission { Worker, Direct, Wait, Pending };
+
+void SubmissionCase(void* memory, std::size_t size, Submission mode) {
     failure = 0;
     alignas(64) unsigned char manager[0x100]{};
     _ZN3sce3Job10JobManagerC1Ev(manager);
@@ -51,10 +54,33 @@ void WorkerSubmissionFailure(void* memory, std::size_t size) {
     ISequence* cpu = nullptr;
     ComputeJob job{};
     Check(factory->Create(&cpu, 1, 1, 0, 1, nullptr) == 0);
-    Check(factory->CreateCompute(&job.sequence, 1, 1, 0, 1, nullptr) == 0);
+    Check(factory->CreateCompute(&job.sequence, 1, 1, 1, 1, nullptr) == 0);
+    if (mode != Submission::Worker) {
+        acceptedPackets = mode == Submission::Pending ? 2 : mode == Submission::Wait ? 1 : 0;
+        if (mode == Submission::Pending) {
+            SubmitCompute(&job, 0);
+            Check(job.result == 0 && job.sequence->SyncPoint() == 0);
+        } else {
+            try {
+                SubmitCompute(&job, 0);
+                Check(mode == Submission::Wait && job.result == 0);
+                job.sequence->Wait();
+                Check(false);
+            } catch (const std::runtime_error& error) {
+                const char* expected = mode == Submission::Wait ? "libSceJobManager: sceAgcDriverSubmitAcb failed for a completion"
+                                                                : "libSceJobManager: sceAgcDriverSubmitAcb failed";
+                Check(std::strcmp(error.what(), expected) == 0);
+            }
+        }
+        Check(acceptedPackets == 0);
+        Check(_ZN3sce3Job10JobManager8shutdownEv(manager) == 0);
+        Check(attributes == 0 && threads == 0 && queues == 0 && registrations == 0);
+        return;
+    }
     Check(cpu->Dispatch(SubmitCompute, &job, 1, nullptr) == 0);
     Check(cpu->Wait() == 0);
     Check(job.result == static_cast<int>(0x81580007u));
+    Check(job.sequence->Wait() == static_cast<int>(0x81580007u));
     std::fputs("worker received SequenceInvalid\n", stderr);
     try {
         _ZN3sce3Job10JobManager8shutdownEv(manager);
@@ -63,7 +89,6 @@ void WorkerSubmissionFailure(void* memory, std::size_t size) {
         Check(std::strcmp(error.what(), "libSceJobManager: sceAgcDriverSubmitAcb failed") == 0);
     }
     Check(attributes == 0 && threads == 0 && queues == 0 && registrations == 0);
-    std::fputs("shutdown rethrew the submission failure\n", stderr);
 }
 
 struct EventQueue {
@@ -153,7 +178,9 @@ int APS5_VABI sceAgcDriverAddEqEvent(KernelEqueue, int, void*) {
 }
 
 int APS5_VABI sceAgcDriverSubmitAcb(std::uint32_t, const Packet*) {
-    return -1;
+    if (acceptedPackets == 0) return -1;
+    --acceptedPackets;
+    return 0;
 }
 
 int APS5_VABI sceAgcDriverDeleteEqEvent(KernelEqueue, int) {
@@ -198,6 +225,10 @@ int main() {
         Check(failures == (computeSequences ? 27 : 18));
         std::printf("initialization failures recovered: %d\n", failures);
     }
-    WorkerSubmissionFailure(memory, size);
+    SubmissionCase(memory, size, Submission::Worker);
+    SubmissionCase(memory, size, Submission::Direct);
+    SubmissionCase(memory, size, Submission::Wait);
+    SubmissionCase(memory, size, Submission::Pending);
+    std::fputs("shutdown rethrew the submission failure\n", stderr);
     ::operator delete(memory, std::align_val_t{256});
 }

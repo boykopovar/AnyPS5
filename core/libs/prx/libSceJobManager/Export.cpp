@@ -3,7 +3,6 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceJobManager/include/Api.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "prx/libSceAgc/Cb/include/Sync.hpp"
@@ -19,7 +18,6 @@
 #include <array>
 #include <bit>
 #include <cerrno>
-#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <cstddef>
@@ -192,10 +190,9 @@ public:
     void Advance(bool publisherCanRun = false);
     void DispatchCompleted(std::uint32_t invocations);
     void CollectCompute();
-    void FinishCompute() { if (pendingCompute != 0) FlushCompute(false); }
-    bool HasPendingCompletion() const { return progress.Pending(); }
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
     void CancelWaits();
+    void CancelIfCpuIdle() { if (outstanding == activeCompute) CancelWaits(); }
 
     Manager* manager = nullptr;
     bool open = false;
@@ -281,6 +278,7 @@ struct Manager {
     std::condition_variable work;
     std::condition_variable quiesced;
     bool running = false;
+    bool computeFailureDelivered = false;
     std::exception_ptr computeFailure;
     std::uint32_t blockedWaiters = 0;
     Item* freeNodes = nullptr;
@@ -306,6 +304,11 @@ struct Manager {
     void* stateBegin = nullptr;
     std::size_t stateBytes = 0;
     std::span<Item> nodes;
+
+    [[noreturn]] void RethrowComputeFailure() {
+        computeFailureDelivered = true;
+        std::rethrow_exception(computeFailure);
+    }
 };
 
 static_assert(sizeof(Manager) <= StateEnd - StateOffset);
@@ -407,6 +410,10 @@ void Sequence::RemoveWait(Item* item) {
 }
 
 void Sequence::Advance(bool publisherCanRun) try {
+    if (compute && !manager->running) {
+        CancelIfCpuIdle();
+        return;
+    }
     while (cursor != nullptr) {
         Item& item = *cursor;
         if (compute && manager->computeFailure) return;
@@ -421,8 +428,7 @@ void Sequence::Advance(bool publisherCanRun) try {
             profileActive = true;
             profileCpu = true;
             if (!manager->running) {
-                FlushCompute(false);
-                if (outstanding == 0) CancelWaits();
+                CancelIfCpuIdle();
                 return;
             }
             ++outstanding;
@@ -434,11 +440,6 @@ void Sequence::Advance(bool publisherCanRun) try {
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
-            if (!manager->running && !item.encoded) {
-                FlushCompute(false);
-                if (outstanding == 0) CancelWaits();
-                return;
-            }
             if (!profileActive) Profile(3);
             profileActive = true;
             profileGpuBarrier = false;
@@ -457,7 +458,7 @@ void Sequence::Advance(bool publisherCanRun) try {
             item.encoded = true;
         }
         if (outstanding != 0) {
-            if (item.type == ItemType::SyncPoint && !profileCpu && manager->running) SubmitComputeAhead(item.next);
+            if (item.type == ItemType::SyncPoint && !profileCpu) SubmitComputeAhead(item.next);
             return;
         }
         if (item.type == ItemType::SyncPoint) {
@@ -516,7 +517,7 @@ int Sequence::AdvanceSubmitted() {
     Advance();
     if (!compute || !manager->computeFailure) return 0;
     if (currentWorker != nullptr) return SequenceInvalid;
-    std::rethrow_exception(manager->computeFailure);
+    manager->RethrowComputeFailure();
 }
 
 void Sequence::DispatchCompleted(std::uint32_t invocations) {
@@ -524,6 +525,7 @@ void Sequence::DispatchCompleted(std::uint32_t invocations) {
     ++completed.dispatches;
     --outstanding;
     if (outstanding == 0) Advance(true);
+    else if (!manager->running) CancelIfCpuIdle();
 }
 
 void Sequence::CancelWaits() {
@@ -772,7 +774,7 @@ int Sequence::WaitLocked(std::unique_lock<std::mutex>& guard) {
     RemoveWait(&waiter);
     --manager->blockedWaiters;
     manager->quiesced.notify_all();
-    if (failed && currentWorker == nullptr) std::rethrow_exception(manager->computeFailure);
+    if (failed && currentWorker == nullptr) manager->RethrowComputeFailure();
     return compute && manager->computeFailure ? SequenceInvalid : result;
 }
 
@@ -843,8 +845,8 @@ void* APS5_VABI ComputeHandlerEntry(void* argument) {
         if (count <= 0) continue;
         if (sceKernelGetEventFilter(&event) == UserEventFilter && sceKernelGetEventId(&event) == 0) return nullptr;
         const std::lock_guard guard(manager.lock);
+        if (!manager.running) continue;
         for (SequenceSlot& slot : manager.computeSequences) slot.value.CollectCompute();
-        if (!manager.running) manager.quiesced.notify_all();
     }
 }
 
@@ -1016,15 +1018,8 @@ void StartCompute(Manager& manager, const WorkLayout& layout, std::uint32_t comp
 
 std::exception_ptr StopManager(Manager& manager) {
     {
-        std::unique_lock guard(manager.lock);
+        const std::lock_guard guard(manager.lock);
         manager.running = false;
-        for (SequenceSlot& slot : manager.computeSequences) {
-            try {
-                slot.value.FinishCompute();
-            } catch (...) {
-                if (!manager.computeFailure) manager.computeFailure = std::current_exception();
-            }
-        }
         for (auto& queue : manager.runQueues) {
             while (queue.first != nullptr) {
                 Item* item = queue.first;
@@ -1035,24 +1030,8 @@ std::exception_ptr StopManager(Manager& manager) {
         }
         manager.workEpoch.fetch_add(1, std::memory_order_release);
         manager.work.notify_all();
-        const auto pending = [&manager] {
-            return std::any_of(manager.computeSequences.begin(), manager.computeSequences.end(),
-                [](const SequenceSlot& slot) { return slot.value.HasPendingCompletion(); });
-        };
-        while (pending()) {
-            if (manager.quiesced.wait_for(guard, std::chrono::milliseconds(10)) != std::cv_status::timeout || !pending()) continue;
-            guard.unlock();
-            try {
-                AgcDriverCheckFailure_nid_postfix();
-            } catch (...) {
-                guard.lock();
-                if (!manager.computeFailure) manager.computeFailure = std::current_exception();
-                break;
-            }
-            guard.lock();
-        }
-        if (manager.computeFailure) {
-            for (SequenceSlot& slot : manager.computeSequences) slot.value.CancelWaits();
+        for (SequenceSlot& slot : manager.computeSequences) {
+            if (slot.value.open) slot.value.CancelIfCpuIdle();
         }
     }
     while (manager.activeWorkers != 0) {
@@ -1079,7 +1058,7 @@ std::exception_ptr StopManager(Manager& manager) {
     for (SequenceSlot& slot : manager.sequences) slot.value.CancelWaits();
     for (SequenceSlot& slot : manager.computeSequences) slot.value.CancelWaits();
     manager.quiesced.wait(guard, [&manager] { return manager.blockedWaiters == 0; });
-    return manager.computeFailure;
+    return manager.computeFailureDelivered ? nullptr : manager.computeFailure;
 }
 
 void DestroyManager(Manager* manager) {
