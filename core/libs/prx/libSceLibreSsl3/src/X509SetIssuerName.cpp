@@ -331,17 +331,18 @@ void X509_NAME_free_nid_no_patch(LibreSslX509Name* name) {
 int APS5_VABI X509_set_issuer_name_nid_postfix(LibreSsl3Certificate* certificate, LibreSslX509Name* name) {
     if (!certificate) return 0;
     const LibreSsl3CertificateInfo* certInfo = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo)) || !certInfo) return 0;
+    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo))) GuestFault_nid_no_patch(__func__);
+    if (!certInfo) return 0;
     auto* info = const_cast<LibreSsl3CertificateInfo*>(certInfo);
     auto* x509Info = reinterpret_cast<LibreSsl3X509CertInfo*>(info);
     const decltype(x509Info->encModified) modified = 1;
-    if (!GuestCopyOut_nid_no_patch(&x509Info->encModified, &modified, sizeof(modified))) return 0;
+    if (!GuestCopyOut_nid_no_patch(&x509Info->encModified, &modified, sizeof(modified))) GuestFault_nid_no_patch(__func__);
     if (!name) return 0;
     void* previous = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&previous, &info->issuer, sizeof(previous))) return 0;
+    if (!GuestCopyIn_nid_no_patch(&previous, &info->issuer, sizeof(previous))) GuestFault_nid_no_patch(__func__);
     if (previous == name) return 1;
     LibreSslX509Name localName{};
-    if (!GuestCopyIn_nid_no_patch(&localName, name, sizeof(localName))) return 0;
+    if (!GuestCopyIn_nid_no_patch(&localName, name, sizeof(localName))) GuestFault_nid_no_patch(__func__);
     LibreSslX509Name* copy = nullptr;
     try {
         copy = DuplicateName(&localName);
@@ -352,7 +353,7 @@ int APS5_VABI X509_set_issuer_name_nid_postfix(LibreSsl3Certificate* certificate
     void* nextIssuer = copy;
     if (!GuestCopyOut_nid_no_patch(&info->issuer, &nextIssuer, sizeof(nextIssuer))) {
         X509_NAME_free_nid_no_patch(copy);
-        return 0;
+        GuestFault_nid_no_patch(__func__);
     }
     X509_NAME_free_nid_no_patch(static_cast<LibreSslX509Name*>(previous));
     return 1;
