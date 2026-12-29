@@ -129,7 +129,14 @@ struct DocumentLoad {
 
 class PageLoader {
 public:
-    using DocumentAnswer = std::function<void(bool isFromWebPage, const DocumentLoad* document)>;
+    struct AskedDocument {
+        std::shared_ptr<const DocumentLoad> load;
+        std::shared_ptr<const DocumentLoad> provisionalLoad;
+        DecodedDocument emptyDocument;
+        bool hasUserStyle = false;
+    };
+
+    using DocumentAnswer = std::function<void(bool isFromWebPage, const AskedDocument& document)>;
 
     PageLoader(Page& page, std::shared_ptr<WebProcess> process);
     PageLoader(const PageLoader&) = delete;
@@ -148,10 +155,10 @@ public:
     void RequireNoWebPage(const char* function) const;
     static void RequireTextDocument(const DocumentLoad& document, bool hasUserStyle, const char* function);
     void AskWebPage(WebProcess::Answer answer, bool endsWithCommit);
-    void AskForDocument(const PageLoader* shown, DocumentAnswer answer);
-    void AskForCommittedDocument(DocumentAnswer answer);
+    void AskForDocument(const PageLoader* shown, DocumentAnswer answer, bool endsWithCommit);
     bool HasReadableWebPage() const;
     const DocumentLoad* ShownDocument() const { return link->document.get(); }
+    bool HasUserStyle() const;
     void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
@@ -171,23 +178,26 @@ private:
     struct Link {
         Page* page;
         Load document;
+        DecodedDocument emptyDocument;
         std::size_t messageHolds = 0;
         std::deque<std::function<void()>> heldMessages;
+        std::size_t pendingDeliveries = 0;
 
+        static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
+        static void Release(const std::shared_ptr<Link>& link);
         void ForgetDocuments();
-        void Deliver(std::function<void()> message);
         void DeliverHeldMessage();
     };
 
     class MessageHold {
     public:
-        explicit MessageHold(std::shared_ptr<Link> link);
+        explicit MessageHold(std::vector<std::shared_ptr<Link>> links);
         MessageHold(const MessageHold&) = delete;
         MessageHold& operator=(const MessageHold&) = delete;
         ~MessageHold() noexcept(false);
 
     private:
-        std::shared_ptr<Link> link;
+        std::vector<std::shared_ptr<Link>> links;
     };
 
     struct Question {
@@ -216,7 +226,7 @@ private:
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
-    void didCreateMainFrame(bool isFocused);
+    void didCreateMainFrame(bool isFocused, const std::u16string& defaultEncoding);
     void decidePolicyForNavigationAction(const Load& load);
     void didStartProgress();
     void didFinishProgress();

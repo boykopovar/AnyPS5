@@ -1485,29 +1485,6 @@ void TestSourceAndBytes() {
     }
 }
 
-void TestBytesBeforeTheCommit() {
-    Scene scene("bytes between the policy answer and the commit");
-    scene.ListenToNavigation(true);
-    std::string shown;
-    for (const char* html : {"<p>1", "<p>2"}) {
-        Text8 text;
-        Text8 data;
-        Text8 later;
-        scene.hooks[Policy] = [&](Scene& at) {
-            WKFramePolicyListenerUse(at.listener);
-            WKPageGetSourceForFrame(at.page, WKPageGetMainFrame(at.page), &text, &TakeText);
-            WKFrameGetMainResourceData(WKPageGetMainFrame(at.page), &TakeBytes, &data);
-        };
-        scene.hooks[Commit] = [&](Scene& at) { WKFrameGetMainResourceData(WKPageGetMainFrame(at.page), &TakeBytes, &later); };
-        scene.Load(html);
-        scene.Turn();
-        RequireSame(text, html, __LINE__);
-        RequireSame(data, shown, __LINE__);
-        RequireSame(later, html, __LINE__);
-        shown = html;
-    }
-}
-
 void TestDocumentOfAClosedPage() {
     Scene scene("the document of a closed page");
     Scene other("the document of a closed page", false, scene.page);
@@ -3346,6 +3323,113 @@ void OnAnotherThread(const std::function<void()>& call) { std::thread(call).join
 
 unsigned CountDocuments() { return NKWebKit::Dom::AllDocumentsMap().KeyCount(); }
 
+struct DocumentAnswers {
+    explicit DocumentAnswers(const Scene& scene) : page(scene.page) {}
+
+    static void APS5_VABI Ask(void* context) {
+        auto& answers = *static_cast<DocumentAnswers*>(context);
+        WKPageGetContentsAsString(answers.page, &answers.contents, &TakeText);
+        WKPageGetSourceForFrame(answers.page, WKPageGetMainFrame(answers.page), &answers.source, &TakeText);
+        WKFrameGetMainResourceData(WKPageGetMainFrame(answers.page), &TakeBytes, &answers.data);
+    }
+
+    void RequireShown(std::string_view text, std::string_view bytes, int line) const {
+        RequireSame(contents, text, line);
+        RequireSame(data, bytes, line);
+    }
+
+    const void* page;
+    Text8 contents;
+    Text8 source;
+    Text8 data;
+};
+
+void TestQuestionsBeforeTheCommit() {
+    struct Step {
+        std::string_view bytes;
+        const char* encoding;
+        std::string_view text;
+        std::string_view source;
+        std::string_view sourceBeforeTheCommit;
+    };
+    constexpr Step steps[] = {
+        {"\xc3\xa9"sv, "utf-8", "\xc3\xa9"sv, "\xc3\xa9"sv, "\xc3\x83\xc2\xa9"sv},
+        {"\xe9xyz"sv, "latin1", "\xc3\xa9xyz"sv, "\xc3\xa9xyz"sv, "\xef\xbf\xbdxyz"sv},
+        {"\xef\xbb\xbf" "1"sv, "utf-8", "1"sv, "\xef\xbb\xbf" "1"sv, "\xc3\xaf\xc2\xbb\xc2\xbf" "1"sv},
+        {"\xff\xfe" "1\0"sv, nullptr, "1"sv, "\xef\xbb\xbf" "1"sv, "\xef\xbf\xbd\xef\xbf\xbd" "1\0"sv},
+        {"12"sv, nullptr, "12"sv, "12"sv, "\xe3\x88\xb1"sv},
+        {"3"sv, nullptr, "3"sv, "3"sv, "3"sv},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const bool isAnsweredByWayOfNetworkProcess = sdkVersion >= 0x09000000;
+        Scene scene("questions between the policy answer and the commit");
+        scene.ListenToNavigation(true);
+        Step shown{};
+        for (const auto& step : steps) {
+            DocumentAnswers atOnce(scene), before(scene), after(scene);
+            bool isCommitted = false;
+            scene.hooks[Policy] = [&](Scene& at) {
+                WKFramePolicyListenerUse(at.listener);
+                if (!isAnsweredByWayOfNetworkProcess) return DocumentAnswers::Ask(&before);
+                DocumentAnswers::Ask(&atOnce);
+                WKRunLoopCallOnMainThread(&DocumentAnswers::Ask, &before);
+            };
+            scene.hooks[Commit] = [&](Scene&) {
+                isCommitted = true;
+                Require(before.contents.count == 1 && before.source.count == 1 && before.data.count == 1);
+                DocumentAnswers::Ask(&after);
+            };
+            LoadBytes(scene, step.bytes, "text/plain", step.encoding);
+            scene.Turn();
+            Require(isCommitted);
+            before.RequireShown(shown.text, shown.bytes, __LINE__);
+            RequireSame(before.source, step.sourceBeforeTheCommit, __LINE__);
+            after.RequireShown(step.text, step.bytes, __LINE__);
+            RequireSame(after.source, step.source, __LINE__);
+            if (isAnsweredByWayOfNetworkProcess) {
+                atOnce.RequireShown(shown.text, shown.bytes, __LINE__);
+                RequireSame(atOnce.source, shown.source, __LINE__);
+            }
+            shown = step;
+        }
+        DocumentAnswers stopped(scene);
+        scene.hooks[Policy] = [&](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKPageStopLoading(at.page);
+            DocumentAnswers::Ask(&stopped);
+        };
+        LoadBytes(scene, "4", "text/plain", nullptr);
+        scene.Turn();
+        stopped.RequireShown(shown.text, shown.bytes, __LINE__);
+        RequireSame(stopped.source, shown.source, __LINE__);
+    }
+}
+
+void TestSourceBeforeTheFirstCommit() {
+    const auto run = [](const char* defaultEncoding, const char* laterEncoding) {
+        Scene scene("the source before the first commit");
+        const auto setDefault = [&](const char* encoding) {
+            WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(encoding).Get());
+        };
+        setDefault(defaultEncoding);
+        scene.ListenToNavigation(true);
+        DocumentAnswers answers(scene);
+        scene.hooks[Policy] = [&](Scene& at) {
+            setDefault(laterEncoding);
+            WKFramePolicyListenerUse(at.listener);
+            WKPageGetSourceForFrame(at.page, WKPageGetMainFrame(at.page), &answers.source, &TakeText);
+        };
+        LoadBytes(scene, "\xc3\xa9", "text/plain", "utf-8");
+        const auto stop = Stopped([&] { scene.Turn(); });
+        return stop == "no error" ? answers.source.text : stop;
+    };
+    Require(run("latin1", "latin1") == "\xc3\x83\xc2\xa9");
+    Require(run("latin1", "utf-8") == "\xc3\x83\xc2\xa9");
+    Require(run("utf-8", "latin1") == "\xc3\xa9");
+    Require(run("shift_jis", "latin1") == "WKPageGetSourceForFrame: the encoding \"shift_jis\" not implemented");
+}
+
 void TestCallsFromAnotherThread() {
     const std::pair<const char*, Scene::Hook> calls[] = {
         {"html", [](Scene& scene) { scene.Load("<title>x</title>"); }},
@@ -3450,6 +3534,55 @@ void TestOrderOfMessagesFromAnotherThread() {
                 }
             }
         }
+    }
+}
+
+void TestAnswersAndLoadsOfAnotherThread() {
+    const std::pair<const char*, Scene::Hook> questions[] = {
+        {"contents", [](Scene& scene) { WKPageGetContentsAsString(scene.page, &scene, &AddContents); }},
+        {"source", [](Scene& scene) { WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &scene, &AddContents); }},
+        {"samples", [](Scene& scene) { WKPageGetSamplingProfilerOutput(scene.page, &scene, &AddContents); }},
+        {"three questions", [](Scene& scene) {
+            for (int question = 0; question < 3; ++question) WKPageGetContentsAsString(scene.page, &scene, &AddContents);
+        }},
+        {"question and stop", [](Scene& scene) {
+            WKPageGetContentsAsString(scene.page, &scene, &AddContents);
+            WKPageStopLoading(scene.page);
+        }},
+    };
+    const auto load = [](const Scene& scene, const char* text) { WKPageLoadPlainTextString(scene.page, Text(text).Get()); };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto event : {Start, Commit, Parsed, Finish}) {
+            for (const auto& [name, ask] : questions) {
+                Scene expected(name), scene(name);
+                expected.hooks[event] = [&](Scene& at) {
+                    ask(at);
+                    load(at, "2");
+                };
+                scene.hooks[event] = [&](Scene& at) {
+                    ask(at);
+                    OnAnotherThread([&] { load(at, "2"); });
+                };
+                for (auto* each : {&expected, &scene}) {
+                    load(*each, "1");
+                    each->Turn();
+                }
+                Require(expected.events.find("\ncontents '") != std::string::npos);
+                RequireEvents(scene, expected.TakeEvents());
+            }
+        }
+        RunUntilIdle();
+        const unsigned count = CountDocuments();
+        Scene scene("a question of a page that another thread releases");
+        load(scene, "1");
+        scene.Turn();
+        scene.TakeEvents();
+        questions[0].second(scene);
+        OnAnotherThread([&] { WKRelease(std::exchange(scene.view, nullptr)); });
+        scene.Turn();
+        RequireEvents(scene, sdkVersion < 0x06000000 ? "\ncontents '' with an error" : "\ncontents ''");
+        Require(CountDocuments() == count);
     }
 }
 
@@ -3684,6 +3817,58 @@ void TestStateClientOfAnotherThread() {
     }
 }
 
+struct EndedByAnotherThread {
+    explicit EndedByAnotherThread(const void* page) : page(page) {
+        WKPageNavigationClientV3 client{};
+        client.base = {3, this};
+        client.webProcessDidTerminate = &LoadAgain;
+        client.didStartProvisionalNavigation = &Start;
+        WKPageSetPageNavigationClient(page, &client.base);
+    }
+
+    static void APS5_VABI LoadAgain(const void* page, std::uint32_t, const void* clientInfo) {
+        auto& ended = *const_cast<EndedByAnotherThread*>(static_cast<const EndedByAnotherThread*>(clientInfo));
+        WKPageLoadPlainTextString(page, Text("2").Get());
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (!ended.starts && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+    }
+
+    static void APS5_VABI Start(const void*, const void*, const void*, const void* clientInfo) {
+        auto& ended = *const_cast<EndedByAnotherThread*>(static_cast<const EndedByAnotherThread*>(clientInfo));
+        ++ended.starts;
+        if (ended.isEnding) ended.isOvertaken = true;
+    }
+
+    const void* page;
+    std::atomic<int> starts{0};
+    std::atomic<bool> isEnding{false};
+    std::atomic<bool> isOvertaken{false};
+};
+
+void TestProcessesEndedByAnotherThread() {
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        Scene first("process ended by another thread");
+        Scene second("process ended by another thread", false, first.page);
+        for (const auto* scene : {&first, &second}) WKPageLoadPlainTextString(scene->page, Text("1").Get());
+        RunUntilIdle();
+        EndedByAnotherThread clients[] = {EndedByAnotherThread(first.page), EndedByAnotherThread(second.page)};
+        for (auto& client : clients) client.isEnding = true;
+        std::atomic<bool> hasReturned{false};
+        std::thread other([&] {
+            WKPageTerminate(first.page);
+            for (auto& client : clients) client.isEnding = false;
+            hasReturned = true;
+        });
+        for (bool isLast = false; !isLast;) {
+            isLast = hasReturned;
+            RunUntilIdle();
+        }
+        other.join();
+        for (const auto& client : clients) Require(client.starts == 1 && !client.isOvertaken && ContentsOf(client.page) == "'2'");
+    }
+}
+
 void TestContentsThatStopForAnotherThread() {
     constexpr const char* stop = "WKPageGetContentsAsString not implemented";
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
@@ -3713,6 +3898,19 @@ void TestContentsThatStopForAnotherThread() {
             addStyle();
             Require(Stopped([&] { scene.Turn(); }) == stop);
             WKPageGroupRemoveAllUserStyleSheets(group);
+            scene.Turn();
+            RequireEvents(scene, "");
+
+            const auto later = [](std::function<void()> task) {
+                WKRunLoopCallOnMainThread([](void* context) APS5_VABI { (*std::unique_ptr<std::function<void()>>(static_cast<std::function<void()>*>(context)))(); }, new std::function<void()>(std::move(task)));
+            };
+            ask();
+            later(addStyle);
+            scene.Turn();
+            RequireEvents(scene, "\ncontents 'x'");
+            OnAnotherThread(ask);
+            later([&] { WKPageGroupRemoveAllUserStyleSheets(group); });
+            Require(Stopped([&] { scene.Turn(); }) == stop);
             scene.Turn();
             RequireEvents(scene, "");
         }
@@ -3824,6 +4022,28 @@ void TestLoadsOfTwoThreads() {
     }
 }
 
+void TestManyLoadsOfAnotherThread() {
+    Scene scene("many loads of another thread");
+    WKPageSetPageStateClient(scene.page, nullptr);
+    WKPageSetPageNavigationClient(scene.page, nullptr);
+    const Owned text(Text("x"));
+    const auto load = [&] {
+        for (int count = 0; count < 3000; ++count) WKPageLoadPlainTextString(scene.page, text.Get());
+    };
+    const auto secondsToDeliver = [&](bool isOnAnotherThread) {
+        if (isOnAnotherThread) OnAnotherThread(load);
+        else load();
+        const auto start = std::chrono::steady_clock::now();
+        RunUntilIdle();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    double usual = secondsToDeliver(false);
+    for (int run = 0; run < 2; ++run) usual = std::min(usual, secondsToDeliver(false));
+    double fastest = secondsToDeliver(true);
+    for (int run = 0; run < 4 && fastest > 10 * usual; ++run) fastest = std::min(fastest, secondsToDeliver(true));
+    Require(fastest <= 10 * usual);
+}
+
 }  // namespace
 
 int main() {
@@ -3858,7 +4078,8 @@ int main() {
     TestReleaseWithOpenQuestions();
     TestPageHeldInsideItsLastAnswer();
     TestSourceAndBytes();
-    TestBytesBeforeTheCommit();
+    TestQuestionsBeforeTheCommit();
+    TestSourceBeforeTheFirstCommit();
     TestDocumentOfAClosedPage();
     TestLoadsOfAClosedPage();
     TestContentsOfPlainText();
@@ -3884,6 +4105,7 @@ int main() {
     TestCallsThatStop();
     TestCallsFromAnotherThread();
     TestOrderOfMessagesFromAnotherThread();
+    TestAnswersAndLoadsOfAnotherThread();
     TestPolicyAnswersOfAnotherThread();
     TestBlobsAllowedByAnotherThread();
     TestStopsOfAnotherThread();
@@ -3891,5 +4113,7 @@ int main() {
     TestContentsDuringLoads();
     TestDocumentsLeftByAnotherThread();
     TestStateClientOfAnotherThread();
+    TestProcessesEndedByAnotherThread();
     TestLoadsOfTwoThreads();
+    TestManyLoadsOfAnotherThread();
 }
