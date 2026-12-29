@@ -2376,6 +2376,7 @@ void APS5_VABI _ZNSt3__112system_errorD1Ev_nid_postfix(LibcException::LibcxxSyst
 void APS5_VABI _ZNSt3__112system_errorD2Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept;
 [[noreturn]] void APS5_VABI _ZNSt3__120__throw_system_errorEiPKc_nid_postfix(int value, const char* what);
 extern const LibcException::TypeRecord _ZTINSt3__112future_errorE_nid_postfix;
+extern const LibcException::ExceptionVtable _ZTVNSt3__112future_errorE_nid_postfix;
 void APS5_VABI _ZNSt3__112future_errorC1ENS_10error_codeE_nid_postfix(LibcException::LibcxxFutureErrorObject* self, LibcException::LibcxxErrorCode code);
 void APS5_VABI _ZNSt3__112future_errorD1Ev_nid_postfix(LibcException::LibcxxFutureErrorObject* self) noexcept;
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__115future_categoryEv_nid_postfix() noexcept;
@@ -2386,8 +2387,12 @@ void APS5_VABI _ZNSt3__117__assoc_sub_state10__sub_waitERNS_11unique_lockINS_5mu
 void APS5_VABI _ZNSt3__117__assoc_sub_state9set_valueEv_nid_postfix(LibcException::LibcxxAssocSubState* self);
 void APS5_VABI _ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr_nid_postfix(LibcException::LibcxxAssocSubState* self, const GuestLibcxxExceptionPointer* exception);
 void APS5_VABI _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix(LibcException::LibcxxAssocSubState* self) noexcept;
+void APS5_VABI _ZNSt3__117__assoc_sub_state4copyEv_nid_postfix(LibcException::LibcxxAssocSubState* self);
+[[noreturn]] void APS5_VABI _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix(LibcException::LibcxxAssocSubState* self);
 void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcException::LibcxxFutureVoid* self, LibcException::LibcxxAssocSubState* state);
 void APS5_VABI _ZNSt3__16futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept;
+void APS5_VABI _ZNSt3__16futureIvE3getEv_nid_postfix(LibcException::LibcxxFutureVoid* self);
+void APS5_VABI _ZNSt3__113shared_futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept;
 void APS5_VABI _ZNSt3__17promiseIvEC1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self);
 void APS5_VABI _ZNSt3__17promiseIvED1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self) noexcept;
 LibcException::LibcxxFutureVoid* APS5_VABI _ZNSt3__17promiseIvE10get_futureEv_nid_postfix(LibcException::LibcxxFutureVoid* result, LibcException::LibcxxPromiseVoid* self);
@@ -2450,6 +2455,8 @@ void APS5_VABI _ZSt14_Throw_C_errori_nid_no_patch(int code);
 [[noreturn]] void APS5_VABI _Thrd_exit_nid_postfix(int code);
 [[noreturn]] void APS5_VABI _ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE_nid_postfix(GuestExceptionPointerArgument exception);
 void APS5_VABI _ZNSt13exception_ptrC1ERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) noexcept;
+GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptraSERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) noexcept;
+GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(GuestLibcxxExceptionPointer* result, void* exception) noexcept;
 void APS5_VABI _ZNSt13exception_ptrD1Ev_nid_postfix(GuestLibcxxExceptionPointer* self) noexcept;
 [[noreturn]] void APS5_VABI _ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix(const GuestLibcxxExceptionPointer* exception);
 const void* APS5_VABI _ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info_nid_postfix(const void* self, const std::type_info* type);
@@ -2698,6 +2705,9 @@ extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
+void* APS5_VABI _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix(
+    const GuestLocale::LibcxxFacet* self, void* output, void* stream, char fill, const GuestTm* time,
+    const char* first, const char* last);
 extern GuestLocale::LibcxxLocaleId _ZNSt3__15ctypeIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__17collateIwE2idE_nid_postfix;
 void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(GuestLocale::LibcxxLocale* self);

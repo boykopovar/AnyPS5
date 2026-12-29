@@ -415,6 +415,7 @@ void DecodeStageVertexInfo(DrawTail& tail, std::size_t i) {
     info->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
     info->depthRemapMode = graphics.depthRemap.mode;
     Graphics::ApplyPointSize(graphics, *info);
+    Graphics::ApplyInstanceStepRate(graphics, *info);
 }
 
 bool EmptyIndirectSkip() {
@@ -1131,6 +1132,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
             Graphics::ApplyPointSize(graphics, *vertexInfos[i]);
+            Graphics::ApplyInstanceStepRate(graphics, *vertexInfos[i]);
         }
     };
     const auto fold = [&](const ShaderRecompiler::RecompileResult& main, Pm4::DrawParameters& parameters) { FoldDrawOffsets(main, programs.front(), parameters); };
@@ -1424,6 +1426,12 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 indirectCpu = Graphics::IndirectDrawPath::StripPatches;
                 if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress].classified = true;
             }
+        }
+    } else if (graphics.stereoViewport != 0u && graphics.stages.path == Graphics::ShaderPath::Vertex && !graphics.rectList && programs.size() == 2 && programResults[0] != nullptr && stages.size() == 2) {
+        if (const auto stereo = ShaderRecompiler::SharedStereoGeometryShader(*programResults[0], graphics.stereoViewport, localDevice->Target(), localDevice->GeometryLimits())) {
+            results.reserve(programs.size() + 2u);
+            results.push_back(*stereo);
+            stages.insert(stages.begin() + 1, Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
         }
     }
     if (meshPair && programResults[meshIndex]->meshLayerLocation != meshLayerLocation) {

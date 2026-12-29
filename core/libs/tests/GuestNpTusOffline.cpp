@@ -13,6 +13,7 @@
 namespace {
 
 constexpr int SignedOut = static_cast<int>(0x80550006u);
+constexpr int NotInitialized = static_cast<int>(0x80550702u);
 constexpr int InvalidArgument = static_cast<int>(0x80550704u);
 constexpr int InsufficientArgument = static_cast<int>(0x8055070Cu);
 constexpr int InvalidAlignment = static_cast<int>(0x80550714u);
@@ -173,6 +174,24 @@ void CheckTss(const char* name, int accepted, const std::function<int(int, int, 
     sceNpTusDeleteRequest(req);
 }
 
+struct ThreadParamCase {
+    int priority;
+    std::uint64_t affinity;
+};
+
+void CheckThreadParam(int expected, const char* what) {
+    const ThreadParamCase cases[] = {
+        {0x300, 0x3f},
+        {0, 0},
+        {-1, 1ull << 63},
+        {0x2bc, 0},
+        {1, 0xffffffffffffffffull},
+    };
+    for (const ThreadParamCase& item : cases) {
+        Require(sceNpTusSetThreadParam(item.priority, item.affinity) == expected, "sceNpTusSetThreadParam", what);
+    }
+}
+
 void CheckTssStorage(const char* name, int accepted, const std::function<int(int, int, void*, std::uint64_t, std::uint64_t*, const TssOption*)>& call) {
     const int req = NewRequest();
     unsigned char data[16];
@@ -200,6 +219,11 @@ void CheckTssStorage(const char* name, int accepted, const std::function<int(int
 
 int main() {
     if (!ProcessParametersFixture::Install(processParameters, sizeof(processParameters))) return 1;
+    CheckThreadParam(0, "a priority and affinity were refused after library load");
+    Require(NpTusModuleStop_nid_no_patch() == 0, "NpTusModuleStop", "stopping an initialized library failed");
+    CheckThreadParam(NotInitialized, "a call before initialization was not refused");
+    Require(NpTusModuleStart_nid_no_patch() == 0, "NpTusModuleStart", "starting the library after stop failed");
+    CheckThreadParam(0, "a priority and affinity were refused after initialization");
     std::memset(npId, 'n', sizeof(npId));
     std::memset(npIds, 'n', sizeof(npIds));
     std::strcpy(virtualUser.data, "virtual");
@@ -331,7 +355,6 @@ int main() {
     CheckTss("sceNpTssGetDataAsync", 0, [&](int req, int slotId, void* status, std::uint64_t statusSize, const TssOption* option) { return sceNpTssGetDataAsync(req, slotId, status, statusSize, buffer, 16, option); });
     CheckTssStorage("sceNpTssGetStorageAsync", 0, [&](int req, int slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const TssOption* option) { return sceNpTssGetStorageAsync(req, slot, data, maxSize, contentLength, option); });
     CheckTssStorage("sceNpTssGetStorage", SignedOut, [&](int req, int slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const TssOption* option) { return sceNpTssGetStorage(req, slot, data, maxSize, contentLength, option); });
-    Require(sceNpTusSetThreadParam(0x300, 0x3f) == 0 && sceNpTusSetThreadParam(0, 0) == 0 && sceNpTusSetThreadParam(-1, 1ull << 63) == 0, "sceNpTusSetThreadParam", "a priority and affinity were refused");
     CheckTss("sceNpTssGetData", SignedOut, [&](int req, int slotId, void* status, std::uint64_t statusSize, const TssOption* option) { return sceNpTssGetData(req, slotId, status, statusSize, buffer, 16, option); });
     {
         const int req = NewRequest();
