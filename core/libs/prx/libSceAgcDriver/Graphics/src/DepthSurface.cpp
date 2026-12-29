@@ -1286,7 +1286,10 @@ public:
                 underClear = aliases;
                 continue;
             }
-            if (index == 0u && sameAliases(sampling.depthAliases, aliases, true)) continue;
+            if (index == 0u && sameAliases(sampling.depthAliases, aliases, true)) {
+                if (clearGeneration != 0u) underClear = sampling.depthAliases;
+                continue;
+            }
             if (index == 1u && clearGeneration != 0u && storedOverAliases(aliases)) {
                 RequireNoMultisampleColorTarget(range.address, range.bytes, "a native multisample depth clear");
                 reportEndedAliases(aliases, range);

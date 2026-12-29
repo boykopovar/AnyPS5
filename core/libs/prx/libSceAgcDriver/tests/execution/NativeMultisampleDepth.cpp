@@ -5425,7 +5425,16 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
         const std::function<void()> action;
         ~Cleanup() { action(); }
     } cleanup{cleared};
-    enum class Step { Whole, Before, After, Over, Other };
+    const auto clearDepth = [&](bool dispatched) {
+        if (dispatched) {
+            Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "an HTILE clear dispatch of a depth plane under two cleared colour targets was not a completion candidate");
+            ArmHtileDepthClear(target.htileAddress, metadataBytes);
+        } else {
+            NoteDepthMetadataFill(target.htileAddress, metadataBytes, 0xfffffff0u);
+        }
+        AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::fill_n(reinterpret_cast<std::uint32_t*>(target.htileAddress), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u); });
+    };
+    enum class Step { Whole, Before, After, Over, Other, ClearByFill, ClearByDispatch, Sample, Draw };
     const auto run = [&](std::initializer_list<Step> steps, bool kept, const char* what) {
         cleared();
         for (const auto& color : colors) MaterializeMultisampleTargetClear(context, color);
@@ -5440,6 +5449,9 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
             if (step == Step::Before) NoteColorMetadataFill(memory.Address(), block, 7u);
             else if (step == Step::After) NoteColorMetadataFill(memory.Address() + 2u * block, block / 2u, 7u);
             else if (step == Step::Over) NoteColorMetadataFill(memory.Address() + block + block / 2u, block, 0u);
+            else if (step == Step::ClearByFill || step == Step::ClearByDispatch) clearDepth(step == Step::ClearByDispatch);
+            else if (step == Step::Sample) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane at the first use after its clear or replaced its view");
+            else if (step == Step::Draw) MultisampleTargetView(context, colors.front());
             else NoteColorMetadataFill(memory.Address(), 4u * block, step == Step::Whole ? 0u : 7u);
         }
         if (kept) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane or replaced its view");
@@ -5452,6 +5464,14 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
     }
     run({Step::Before, Step::After, Step::Whole}, true, "a fill that repeats the clear of both colour targets after fills on both sides of the plane");
     run({Step::Whole, Step::After, Step::Before, Step::Whole}, true, "fills on both sides of the plane between fills that repeat the clear of both colour targets");
+    for (const auto clear : {Step::ClearByFill, Step::ClearByDispatch}) {
+        run({clear, Step::Sample, Step::Whole, Step::Sample}, true, "a fill that repeats the clear of both colour targets after a proven depth clear");
+        run({clear, Step::Whole, Step::Sample}, true, "a fill that repeats the clear of both colour targets between a depth clear and the check that proves it");
+        run({clear, Step::Whole, Step::Sample, Step::Whole, Step::Sample, clear, Step::Whole, Step::Sample}, true, "fills that repeat the clear of both colour targets around a second depth clear");
+        run({clear, Step::Whole, Step::Sample, Step::Draw}, false, "a draw to a colour target after a fill between a depth clear and the check that proves it");
+        run({clear, Step::Whole, Step::Sample, Step::Other}, false, "a fill of another value after a fill between a depth clear and the check that proves it");
+        run({clear, Step::Other}, false, "a fill of another value between a depth clear and the check that proves it");
+    }
     run({Step::Before, Step::Over, Step::After, Step::Whole}, false, "a fill over part of the plane between fills on both its sides");
     run({Step::Over, Step::Whole}, false, "a fill over part of the plane before a fill of both colour targets");
     run({Step::Whole, Step::Over, Step::Whole}, false, "a fill over part of the plane between fills of both colour targets");
