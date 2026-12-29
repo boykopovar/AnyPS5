@@ -1018,6 +1018,10 @@ void CheckCpuStoresOutliveTheWatch() {
     StoreOwnBytes(own, 2 * page, [&] { std::memset(reinterpret_cast<void*>(own), 0x11, 2 * page); });
     CollectWatchedParts(own, Block);
     Require(!CpuStoredSince(own, Block, since), "the driver's own copy over the edge of the write watch was reported as a CPU store");
+    store(own + page + 128);
+    StoreOwnBytes(own, page + 64, [&] { std::memset(reinterpret_cast<void*>(own), 0x11, page + 64); });
+    Require(CpuStoredSince(own + page, page, since), "a CPU store in the page where the driver's own copy ends was lost");
+    Require(!CpuStoredSince(own, page, since), "the driver's own copy into an unwatched page was reported as a CPU store");
     if (!RewatchSupported()) return;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> last{{{base + 3 * Block, base + 4 * Block}}};
     store(last[0].first + 5 * page);
