@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "HostImportWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -1417,7 +1418,7 @@ void ObservePlaneRead(std::uint64_t address, std::size_t bytes) {
 
 class TrackedPlane {
 public:
-    TrackedPlane(AgcDriver::VulkanDevice& device, std::uint8_t* plane, std::span<std::uint32_t> output, std::string name) : device(device), plane(plane), output(output), name(std::move(name)) {
+    TrackedPlane(AgcDriver::VulkanDevice& device, std::uint8_t* plane, std::span<std::uint32_t> output, std::string name, bool imported) : device(device), plane(plane), output(output), name(std::move(name)) {
         planeObserver = &observer;
         observer.plane = plane;
         AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
@@ -1426,6 +1427,7 @@ public:
         Require(observer.reads == PlaneReads{{0u, TrackedPlaneBytes}}, this->name + ": the first bind did not take one snapshot of the whole plane");
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(), TrackedPlaneBytes));
         device.WaitIdle();
+        Require(!imported || AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), Address(), TrackedPlaneBytes), this->name + ": the drawn plane was not stored through a host import");
         expected.fill(DrawnDepth);
         ExpectMemory(plane, TrackedPlaneBytes, DrawnDepth, this->name + ": the drawn plane");
         ExpectReads({}, "a bind after the drawn plane was stored");
@@ -1507,12 +1509,13 @@ private:
     TrackedDepths expected{};
 };
 
-bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::span<std::uint32_t> output) {
+bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::span<std::uint32_t> output, bool imported) {
     Require(AgcDriver::Graphics::DepthSliceBytes(TrackedExtent, 4u) == TrackedPlaneBytes, "the tracked depth plane is not four 64 KiB units");
     const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planes.At(0)));
     if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, 5u * TrackedPlaneBytes)) return false;
+    if (imported && !HostImportStoresKeepWriteWatch(AgcDriver::VulkanDeviceTestAccess::ContextOf(device))) return false;
     {
-        TrackedPlane plane(device, planes.At(0), output, "written units");
+        TrackedPlane plane(device, planes.At(0), output, "written units", imported);
         plane.Store(2, 0.5f);
         plane.ExpectReads({2}, "one written unit");
         plane.ExpectMemorySampled("one written unit");
@@ -1531,7 +1534,7 @@ bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::
     }};
     for (std::size_t index = 0; index < lateStores.size(); ++index) {
         const auto& [late, what] = lateStores[index];
-        TrackedPlane plane(device, planes.At((index + 1u) * TrackedPlaneBytes), output, what);
+        TrackedPlane plane(device, planes.At((index + 1u) * TrackedPlaneBytes), output, what, imported);
         plane.Store(1, 0.625f);
         plane.Store(3, 0.75f);
         plane.StoreAtRead(late);
@@ -1541,7 +1544,7 @@ bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::
         plane.ExpectSnapshotIsMemory();
     }
     {
-        TrackedPlane plane(device, planes.At(4u * TrackedPlaneBytes), output, "written unit under a pending clear");
+        TrackedPlane plane(device, planes.At(4u * TrackedPlaneBytes), output, "written unit under a pending clear", imported);
         plane.Store(2, 0.5f);
         AgcDriver::Graphics::NoteDepthMetadataFill(plane.Address(), TrackedPlaneBytes, Bits(0.75f));
         TrackedDepths cleared{};
@@ -1611,7 +1614,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
-        if (trackedUnits) return TrackedUnitsCase(*device, *trackedPlanes, output) ? 0 : VulkanTestSkipped;
+        if (trackedUnits) return TrackedUnitsCase(*device, *trackedPlanes, output, std::find(arguments.begin(), arguments.end(), "--imported") != arguments.end()) ? 0 : VulkanTestSkipped;
         if (std::find(arguments.begin(), arguments.end(), "--sampled-metadata-only") != arguments.end()) {
             SampleExpandedDepthMetadata(*device, block, output);
             return 0;
