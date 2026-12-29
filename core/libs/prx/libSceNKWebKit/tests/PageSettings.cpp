@@ -19,6 +19,7 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -252,40 +253,45 @@ void TestOnlyChangesAreSent() {
     Require(!values.inertAttributeEnabled);
 }
 
-void TestNumberOfUpdates() {
+void TestWhatSendsAnUpdate() {
     Scene scene;
     scene.Load();
     RunUntilIdle();
-    Settings& settings = scene.ShownSettings();
-    const std::uint32_t references = settings.refCount;
-    const auto updatesOf = [&](const std::function<void()>& change) {
+    SettingsValues& values = scene.ShownSettings().values;
+    Require(values.authorAndUserStylesEnabled);
+    const auto sendsPreferences = [&](const std::function<void()>& change) {
+        values.authorAndUserStylesEnabled = false;
         change();
-        const std::uint32_t updates = settings.refCount - references;
+        Require(!values.authorAndUserStylesEnabled);
         RunUntilIdle();
-        Require(settings.refCount == references);
-        return updates;
+        const bool isSent = values.authorAndUserStylesEnabled;
+        values.authorAndUserStylesEnabled = true;
+        return isSent;
     };
     const auto* preferences = scene.preferences.Get();
     const auto enableAll = [&] { WKPreferencesEnableAllExperimentalFeatures(preferences); };
-    Require(updatesOf(enableAll) == 1);
-    Require(updatesOf(enableAll) == 0);
+    Require(sendsPreferences(enableAll) && !sendsPreferences(enableAll));
 
-    const bool isFiltered = settings.values.iceCandidateFilteringEnabled;
+    const bool isFiltered = values.iceCandidateFilteringEnabled;
     const auto resetAll = [&] { WKPreferencesResetAllInternalDebugFeatures(preferences); };
-    Require(updatesOf(resetAll) == 0);
-    Require(updatesOf([&] { scene.OwnPreferences().Set(u"ICECandidateFilteringEnabled", !isFiltered); }) == 1);
-    Require(settings.values.iceCandidateFilteringEnabled != isFiltered);
-    Require(updatesOf(resetAll) == 1);
-    Require(settings.values.iceCandidateFilteringEnabled == isFiltered);
+    Require(!sendsPreferences(resetAll));
+    Require(sendsPreferences([&] { scene.OwnPreferences().Set(u"ICECandidateFilteringEnabled", !isFiltered); }));
+    Require(values.iceCandidateFilteringEnabled != isFiltered);
+    Require(sendsPreferences(resetAll));
+    Require(values.iceCandidateFilteringEnabled == isFiltered);
 
     for (const bool isFixed : {true, false}) {
-        const auto setFixed = [&] { WKPageSetUseFixedLayout(scene.page, isFixed); };
-        Require(updatesOf(setFixed) == 1);
-        Require(updatesOf(setFixed) == 0);
+        for (const bool isSent : {true, false}) {
+            values.fixedElementsLayoutRelativeToFrame = !isFixed;
+            Require(!sendsPreferences([&] { WKPageSetUseFixedLayout(scene.page, isFixed); }));
+            Require((values.fixedElementsLayoutRelativeToFrame == isFixed) == isSent);
+        }
         const bool extends = !WKPageBackgroundExtendsBeyondPage(scene.page);
-        const auto setExtends = [&] { WKPageSetBackgroundExtendsBeyondPage(scene.page, extends); };
-        Require(updatesOf(setExtends) == 1);
-        Require(updatesOf(setExtends) == 0);
+        for (const bool isSent : {true, false}) {
+            values.backgroundShouldExtendBeyondPage = !extends;
+            Require(!sendsPreferences([&] { WKPageSetBackgroundExtendsBeyondPage(scene.page, extends); }));
+            Require((values.backgroundShouldExtendBeyondPage == extends) == isSent);
+        }
     }
 }
 
@@ -294,14 +300,11 @@ void TestReplacedPreferences() {
     scene.Load();
     RunUntilIdle();
     const Settings& settings = scene.ShownSettings();
-    const std::uint32_t references = settings.refCount;
-    WKPageGroupSetPreferences(scene.group.Get(), scene.preferences.Get());
-    Require(settings.refCount == references);
 
     const Owned replacement(WKPreferencesCreate());
     WKPreferencesSetJavaScriptEnabled(replacement.Get(), false);
     WKPageGroupSetPreferences(scene.group.Get(), replacement.Get());
-    Require(settings.values.scriptEnabled && settings.refCount == references + 1);
+    Require(settings.values.scriptEnabled);
     RunUntilIdle();
     Require(!settings.values.scriptEnabled);
 
@@ -415,6 +418,88 @@ void TestTerminatedProcess() {
     RunUntilIdle();
     Require(&scene.ShownSettings() != document->settings && !scene.ShownSettings().values.scriptEnabled);
     Require(_ZNK7WebCore8Settings15isScriptEnabledEv(document->settings));
+    WKPageSetUseFixedLayout(scene.page, true);
+    WKPageTerminate(scene.page);
+    WKPageSetUseFixedLayout(scene.page, false);
+    scene.Load();
+    RunUntilIdle();
+    Require(!scene.ShownSettings().values.fixedElementsLayoutRelativeToFrame);
+}
+
+void OnAnotherThread(const std::function<void()>& call) { std::thread(call).join(); }
+
+std::string TextOf(const Settings& settings) {
+    const SettingsValues& values = settings.values;
+    return std::string(values.scriptEnabled ? "script " : "") + (values.fixedElementsLayoutRelativeToFrame ? "fixed " : "") + (values.backgroundShouldExtendBeyondPage ? "extends " : "")
+        + std::to_string(settings.refCount) + " " + TextOf(_ZNK7WebCore12SettingsBase18standardFontFamilyE11UScriptCode(&settings, kCommonScript));
+}
+
+void TestCallsFromAnotherThread() {
+    static constexpr auto change = [](const void* clientInfo) {
+        const auto& scene = *static_cast<const Scene*>(clientInfo);
+        WKPreferencesSetJavaScriptEnabled(scene.preferences.Get(), false);
+        WKPageSetUseFixedLayout(scene.page, true);
+        WKPageSetBackgroundExtendsBeyondPage(scene.page, true);
+        scene.OwnPreferences().Set(u"StandardFontFamily", Preferences::StringValue(u"A family of its own"));
+    };
+    struct Client {
+        static void APS5_VABI DidChange(const void* clientInfo) { change(clientInfo); }
+    };
+    const std::function<void(Scene&)> calls[] = {
+        [](Scene& scene) { change(&scene); scene.Load(); },
+        [](Scene& scene) { scene.Load(); change(&scene); },
+        [](Scene& scene) {
+            WKPageStateClientV0 client{};
+            client.base = {0, &scene};
+            client.didChangeIsLoading = &Client::DidChange;
+            WKPageSetPageStateClient(scene.page, &client.base);
+            scene.Load();
+            WKPageSetPageStateClient(scene.page, nullptr);
+        },
+        [](Scene& scene) { change(&scene); WKPageTerminate(scene.page); scene.Load(); },
+    };
+    for (const bool isLoaded : {false, true}) {
+        for (const auto& call : calls) {
+            Scene expected, scene;
+            if (isLoaded) {
+                expected.Load();
+                scene.Load();
+            }
+            RunUntilIdle();
+            OnAnotherThread([&] { call(scene); });
+            call(expected);
+            RunUntilIdle();
+            Require(TextOf(scene.ShownSettings()) == TextOf(expected.ShownSettings()));
+            Require(!scene.ShownSettings().values.scriptEnabled && scene.ShownSettings().values.fixedElementsLayoutRelativeToFrame);
+        }
+    }
+    for (const bool terminates : {true, false}) {
+        Scene scene;
+        scene.Load();
+        RunUntilIdle();
+        const Dom::Ref<Dom::Document> document(&scene.ShownDocument());
+        const std::uint32_t references = document->settings->refCount;
+        OnAnotherThread([&] {
+            if (terminates) WKPageTerminate(scene.page);
+            else scene.Release();
+        });
+        Require(document->settings->refCount == references);
+        RunUntilIdle();
+        Require(document->settings->refCount == 2);
+    }
+    {
+        Scene scene;
+        scene.Load();
+        RunUntilIdle();
+        const Dom::Ref<Dom::Document> document(&scene.ShownDocument());
+        WKPageClose(scene.page);
+        RunUntilIdle();
+        const std::uint32_t references = document->settings->refCount;
+        OnAnotherThread([&] { scene.Release(); });
+        Require(document->settings->refCount == references);
+        RunUntilIdle();
+        Require(document->settings->refCount == references - 1);
+    }
 }
 
 void TestStartOfAPage(bool backgroundExtendsBeyondPage) {
@@ -551,13 +636,14 @@ int main() {
         TestPreferencesBeforeTheFirstLoad();
         TestMomentOfAChange();
         TestOnlyChangesAreSent();
-        TestNumberOfUpdates();
+        TestWhatSendsAnUpdate();
         TestReplacedPreferences();
         TestLoadAfterARefusedOne();
         TestHeldDocumentOutlivesItsPage();
         TestLastReference();
         TestPagesFreeTheirSettings();
         TestTerminatedProcess();
+        TestCallsFromAnotherThread();
         TestStartOfAPage(false);
         TestStartOfAPage(true);
         TestScrollingAndCompositing();

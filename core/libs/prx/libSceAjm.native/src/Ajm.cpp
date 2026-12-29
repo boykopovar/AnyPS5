@@ -88,7 +88,11 @@ bool TraceEnabled() {
 
 #define AJM_TRACE(...) \
     do { \
-        if (TraceEnabled()) std::fprintf(stderr, __VA_ARGS__); \
+        if (TraceEnabled()) { \
+            const int traceErrno = errno; \
+            std::fprintf(stderr, __VA_ARGS__); \
+            errno = traceErrno; \
+        } \
     } while (0)
 
 constexpr std::uint64_t RUN_GET_CODEC_INFO = 1ull << 11;
@@ -1710,7 +1714,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             pcmOutputs.Emit(pcm.data(), fits);
             instance.opusPending.insert(instance.opusPending.end(), pcm.begin() + static_cast<std::ptrdiff_t>(fits), pcm.end());
         }
-        if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        if ((job.console || job.kind == JobKind::RunSingleFrame || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 
@@ -2132,6 +2136,7 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
     SidebandResampleParameters resample{1.0f, 0};
     if (resampleSize) {
         std::memcpy(&resample, input + gaplessSize, sizeof(resample));
+        AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample flags 0x%x ratio %.9g\n", job.instance, static_cast<unsigned long long>(job.flags), resample.flags, static_cast<double>(resample.ratio));
         if (!ValidResampleRatio(resample.ratio)) {
             AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample ratio %f refused\n", job.instance, static_cast<unsigned long long>(job.flags), static_cast<double>(resample.ratio));
             WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
@@ -2740,7 +2745,41 @@ int APS5_VABI sceAjmDecAt9ParseConfigData(const void* config_data, AjmDecAt9Conf
 }
 
 int APS5_VABI sceAjmDecMp3ParseFrame(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame) {
-    return ParseMp3Header(stream, streamSize, parseOfl, frame);
+    if (!stream || streamSize < 4 || !frame) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    const auto copyIn = [](void* dst, const void* src, std::size_t bytes) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(dst, src, bytes);
+        errno = savedErrno;
+        return copied;
+    };
+    std::array<std::uint8_t, 4> header{};
+    if (!copyIn(header.data(), stream, header.size())) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    AjmDecMp3ParseFrame localFrame{};
+    const int parsed = ParseMp3Header(header.data(), static_cast<std::uint32_t>(header.size()), 0, &localFrame);
+    if (parsed != 0) return parsed;
+    if (parseOfl != 0) {
+        const std::size_t firstBytes = std::min<std::size_t>(streamSize, localFrame.frame_size);
+        std::vector<std::uint8_t> localStream(firstBytes);
+        if (!copyIn(localStream.data(), stream, firstBytes)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+        if (parseOfl == 1 && localFrame.frame_size < streamSize && streamSize - localFrame.frame_size >= 4) {
+            std::array<std::uint8_t, 4> nextHeader{};
+            AjmDecMp3ParseFrame nextFrame{};
+            if (copyIn(nextHeader.data(), stream + localFrame.frame_size, nextHeader.size()) &&
+                ParseMp3Header(nextHeader.data(), static_cast<std::uint32_t>(nextHeader.size()), 0, &nextFrame) == 0) {
+                const std::size_t secondBytes = std::min<std::size_t>(streamSize - localFrame.frame_size, nextFrame.frame_size);
+                localStream.resize(localFrame.frame_size + secondBytes);
+                if (!copyIn(localStream.data() + localFrame.frame_size, stream + localFrame.frame_size, secondBytes)) {
+                    localStream.resize(firstBytes);
+                }
+            }
+        }
+        ParseMp3Header(localStream.data(), static_cast<std::uint32_t>(localStream.size()), parseOfl, &localFrame);
+    }
+    const int savedErrno = errno;
+    const bool copiedOut = GuestCopyOut_nid_no_patch(frame, &localFrame, sizeof(localFrame));
+    errno = savedErrno;
+    if (!copiedOut) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    return 0;
 }
 
 int APS5_VABI sceAjmBatchInitialize(void* buffer, size_t size, AjmBatchInfo* info) {
@@ -2845,7 +2884,7 @@ int APS5_VABI sceAjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t 
 }
 
 int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t instance, float ratio, uint32_t flags, void* result) {
-    (void)flags;
+    AJM_TRACE("[ajm] instance %u call %s: resample flags 0x%x ratio %.9g\n", instance, __func__, flags, static_cast<double>(ratio));
     if (!ValidResampleRatio(ratio)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     std::memcpy(header.parameters, &ratio, sizeof(ratio));
@@ -2854,7 +2893,7 @@ int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t i
 }
 
 int APS5_VABI sceAjmBatchJobSetResampleParametersEx(AjmBatchInfo* info, uint32_t instance, float ratio_start, float ratio_change_per_sample, uint32_t flags, void* result) {
-    (void)flags;
+    AJM_TRACE("[ajm] instance %u call %s: resample flags 0x%x ratio %.9g change %.9g\n", instance, __func__, flags, static_cast<double>(ratio_start), static_cast<double>(ratio_change_per_sample));
     if (!ValidResampleRatio(ratio_start) || !std::isfinite(ratio_change_per_sample)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     const float parameters[2] = {ratio_start, ratio_change_per_sample};

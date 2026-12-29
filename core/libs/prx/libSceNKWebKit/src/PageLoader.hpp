@@ -172,8 +172,23 @@ private:
     struct Link {
         Page* page;
         Load document;
+        std::shared_ptr<WebCoreAbi::Settings> settings;
+        std::size_t messageHolds = 0;
+        std::vector<std::function<void()>> heldMessages;
 
         void Show(Load load);
+        void ForgetDocuments();
+    };
+
+    class MessageHold {
+    public:
+        explicit MessageHold(std::shared_ptr<Link> link);
+        MessageHold(const MessageHold&) = delete;
+        MessageHold& operator=(const MessageHold&) = delete;
+        ~MessageHold() noexcept(false);
+
+    private:
+        std::shared_ptr<Link> link;
     };
 
     struct Question {
@@ -186,6 +201,7 @@ private:
     void startSettings();
     void changeSettings(std::function<void(WebCoreAbi::Settings&)> change);
     bool hasRunningProcess() const;
+    void dispatch(std::function<void()> task);
     void post(std::function<void(PageLoader&)> message);
     void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
@@ -238,7 +254,6 @@ private:
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
 
-    WebCoreAbi::SettingsHandle settings;
     bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;
