@@ -290,16 +290,16 @@ int main(int argc, char** argv) {
             const std::string_view name = argv[2];
             if (name.starts_with("attachment")) {
                 if (nativeStencilExport) {
-                    std::puts("skipped: the stencil attachment fallback requires a device without native stencil export");
+                    std::puts("skipped, the device reports native stencil export: the stencil attachment fallback is not tested");
                     return VulkanTestSkipped;
                 }
                 if (name == "attachment-feature-refusal") {
                     if (independentBlend) {
-                        std::puts("skipped: the feature refusal control requires disabled independentBlend");
+                        std::puts("skipped, the device reports independentBlend: the feature refusal is not tested");
                         return VulkanTestSkipped;
                     }
                 } else if (!independentBlend) {
-                    std::puts("skipped: stencil attachment export requires enabled independentBlend from prerequisite #6782");
+                    std::puts("skipped, the device lacks independentBlend: stencil attachment export is not tested (prerequisite #6782)");
                     return VulkanTestSkipped;
                 }
                 StencilAttachmentExport(name);
@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
             if (name == "keep" || name == "invert") IndependentReference(name == "invert");
             else {
                 if (nativeStencilExport) {
-                    std::puts("skipped: a dependent reference refusal requires a device without native stencil export");
+                    std::puts("skipped, the device reports native stencil export: a dependent reference refusal is not tested");
                     return VulkanTestSkipped;
                 }
                 DependentReference(name);
