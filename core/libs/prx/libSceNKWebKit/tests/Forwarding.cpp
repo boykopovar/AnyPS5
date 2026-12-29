@@ -131,7 +131,6 @@ static int FinishAllocationResults(const AllocationResult* results, std::size_t 
 }
 
 int main() {
-    RequireStub(&JSRemoteInspectorDisableAutoStart);
     RequireStub(&WKAccessibilityEnableEnhancedAccessibility);
     Require(WKContextGetApplicationCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
     Require(WKContextGetKeyValueStorageManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
@@ -152,10 +151,8 @@ int main() {
     RequireStub(&_ZN7WebCore26ISOProtectionSchemeInfoBoxD1Ev);
     RequireStub(&_ZN7WebCore30InspectorInstrumentationWebKit16interceptRequestERNS_14ResourceLoaderEON3WTF8FunctionIFvRKNS_15ResourceRequestEEEE);
     RequireStub(&_ZN7WebCore36ISOProtectionSystemSpecificHeaderBoxC1ERKS0_);
-    RequireStub(&_ZN9Inspector15RemoteInspectorD1Ev);
     RequireStub(&_ZN9Inspector20InjectedScriptModuleD1Ev);
     RequireStub(&_ZN9Inspector20InjectedScriptModuleD2Ev);
-    RequireStub(&_ZN9Inspector22RemoteInspectionTargetD2Ev);
     RequireStub(&_ZNK9Inspector15ScriptCallFrameeqERKS0_);
 
     auto* object = static_cast<std::uint8_t*>(reinterpret_cast<Allocate>(&_ZN3JSC19HeapSnapshotBuildernwEm)(128));
