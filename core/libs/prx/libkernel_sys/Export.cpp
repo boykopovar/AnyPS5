@@ -1114,26 +1114,8 @@ int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag)
     } else {
         if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
     }
-    if (flag == GuestAtSymlinkNofollow) {
-#ifdef _WIN32
-        const DWORD attributes = GetFileAttributesW(native.wstring().c_str());
-        const bool symbolic = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-#else
-        std::error_code status;
-        const bool symbolic = std::filesystem::is_symlink(std::filesystem::symlink_status(native, status));
-#endif
-        if (symbolic) {
-#ifdef __APPLE__
-            if (::fchmodat(AT_FDCWD, native.c_str(), static_cast<mode_t>(mode & 0777), AT_SYMLINK_NOFOLLOW) != 0)
-                return static_cast<int>(Fail(GuestFileError(errno)));
-#else
-            NotImplemented_nid_no_patch("fchmodat: the mode of a symbolic link on a host that cannot change it");
-#endif
-            RecordWrittenPath_nid_no_patch(native);
-            return 0;
-        }
-    }
-    if (ChmodNative_nid_no_patch(native, mode & 0777) != 0) return static_cast<int>(Fail(errno == ENOENT && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestFileError(errno)));
+    const auto change = flag == GuestAtSymlinkNofollow ? ChmodNativeLink_nid_no_patch : ChmodNative_nid_no_patch;
+    if (change(native, mode & 0777) != 0) return static_cast<int>(Fail(errno == ENOENT && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestFileError(errno)));
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }
