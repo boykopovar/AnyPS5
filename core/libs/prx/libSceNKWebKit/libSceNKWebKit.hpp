@@ -66,6 +66,8 @@
 #include "prx/libSceNKWebKit/include/WtfAutomaticThreadExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParallelHelperExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfWorkerPoolExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfRunLoopExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfMemoryPressureExports.hpp"
 #include "prx/libSceNKWebKit/include/BmallocIsoPagesExports.hpp"
 #include "prx/libSceNKWebKit/include/BmallocPerProcessExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
