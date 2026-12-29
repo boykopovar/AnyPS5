@@ -41,6 +41,8 @@ static void QuerySpaceWhileFilesChange(const AppContentMountPoint& mount, const 
                 { std::ofstream file(folder / "chunk.tmp"); file << "chunk"; }
                 { std::ofstream file(directory / ("chunk" + std::to_string(index))); file << "chunk"; }
                 std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::create_directory(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
                 std::filesystem::remove(folder / "chunk.tmp", error);
                 std::filesystem::remove(folder, error);
             }

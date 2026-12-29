@@ -167,7 +167,8 @@ static void ClearDirectory(const std::filesystem::path& directory) {
 }
 
 static void RejectHostFailure(const std::filesystem::path& path, const std::error_code& error) {
-    bool vanished = !error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
+    bool vanished = !error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory ||
+        error == std::errc::is_a_directory || error == std::errc::not_supported;
 #ifdef _WIN32
     vanished = vanished || error == std::errc::permission_denied || error == std::errc::invalid_argument;
 #endif
