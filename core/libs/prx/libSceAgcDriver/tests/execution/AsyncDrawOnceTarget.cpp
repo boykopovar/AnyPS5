@@ -42,9 +42,10 @@ constexpr std::uint32_t AlwaysWrite = 0x76u;
 constexpr std::uint32_t GreaterEqual = 0x62u;
 constexpr std::uint32_t GreaterEqualWrite = 0x66u;
 constexpr std::uint32_t AlwaysTest = 0x72u;
-constexpr std::size_t Shaders = 12;
+constexpr std::uint32_t StencilAlways = 0x701u;
+constexpr std::size_t Shaders = 13;
 
-constexpr std::size_t BlockCount = 6;
+constexpr std::size_t BlockCount = 7;
 using Block = std::array<std::uint32_t, BlockBytes / 4u>;
 Block* Blocks = nullptr;
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{0xe0382000, 0x80020005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000};
@@ -112,15 +113,16 @@ void Submit(std::vector<std::uint32_t>& words) {
     AgcDriverWaitIdle_nid_postfix();
 }
 
-void Draw(const PixelProgram& program, const void* colorMemory, const void* depthMemory = nullptr, std::uint32_t depthControl = AlwaysWrite) {
+void Draw(const PixelProgram& program, const void* colorMemory, const void* depthMemory = nullptr, std::uint32_t depthControl = AlwaysWrite, const void* stencilMemory = nullptr) {
     const auto color = AddressOf(colorMemory);
     const auto depth = AddressOf(depthMemory);
+    const auto stencil = AddressOf(stencilMemory);
     const auto vertex = AddressOf(VertexCode.data());
     const auto pixel = AddressOf(program.code);
     const auto extent = (Height << 16u) | Width;
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
-        {0x1b3, 0x300}, {0x1b4, 0x300}, {0x1b6, 0}, {0x207, 0}, {0x200, depthMemory != nullptr ? depthControl : 0u}, {0x203, program.stored != nullptr ? 0x400u : 0u},
+        {0x1b3, 0x300}, {0x1b4, 0x300}, {0x1b6, 0}, {0x207, 0}, {0x200, depthMemory != nullptr ? depthControl | (stencilMemory != nullptr ? StencilAlways : 0u) : 0u}, {0x203, program.stored != nullptr ? 0x400u : 0u},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
@@ -137,9 +139,12 @@ void Draw(const PixelProgram& program, const void* colorMemory, const void* dept
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
         {0x000, 0}, {0x001, 0}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
-        {0x010, depthMemory != nullptr ? 3u : 0u}, {0x011, 0},
+        {0x010, depthMemory != nullptr ? 3u : 0u}, {0x011, stencilMemory != nullptr ? 1u : 0u},
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
         {0x01a, static_cast<std::uint32_t>(depth >> 40u)}, {0x01c, static_cast<std::uint32_t>(depth >> 40u)},
+        {0x013, static_cast<std::uint32_t>(stencil >> 8u)}, {0x015, static_cast<std::uint32_t>(stencil >> 8u)},
+        {0x01b, static_cast<std::uint32_t>(stencil >> 40u)}, {0x01d, static_cast<std::uint32_t>(stencil >> 40u)},
+        {0x10b, stencilMemory != nullptr ? 0x333u : 0u}, {0x10c, 0x00ffff01u}, {0x10d, 0x00ffff01u},
     };
     std::vector<std::uint32_t> words;
     SetRegister(words, SetUconfigReg, 0x242, 4u);
@@ -259,6 +264,7 @@ void Run() {
     auto& late = Blocks[3];
     auto& stored = Blocks[4];
     auto& depth = Blocks[5];
+    auto& stencil = Blocks[6];
     const auto known = NewPixelProgram();
     for (int frame = 0; frame < 3; ++frame) {
         DrawUntilReady(known, redrawn.data());
@@ -322,6 +328,12 @@ void Run() {
     RequireFilled(redrawn, known.texel, "a target drawn in the two frames before, whose new draw was skipped");
     DrawUntilReady(program, redrawn.data());
     RequireFilled(redrawn, program.texel, "a target drawn in the two frames before, once the shader was ready");
+
+    WhileShadersWait([&] {
+        program = NewPixelProgram();
+        Draw(program, redrawn.data(), depth.data(), GreaterEqual, stencil.data());
+    });
+    RequireFilled(redrawn, program.texel, "a target drawn in the two frames before, beside a stencil plane that was never drawn");
 
     WhileShadersWait([&] {
         program = NewPixelProgram();
