@@ -8067,7 +8067,7 @@ bool StorageTexture::MirrorPublishEnabled() {
 }
 
 const char* StorageTexture::MirrorFallbackName(MirrorFallback reason) {
-    constexpr std::array<const char*, MirrorFallbackReasons> names{"read trap", "dcc keys", "drawn rect", "unwatched", "no generation", "copied mirror", "written by the build", "untracked", "no recorder"};
+    constexpr std::array<const char*, MirrorFallbackReasons> names{"read trap", "dcc keys", "drawn rect", "unwatched", "no generation", "copied mirror", "written by the build", "untracked", "no recorder", "unsettled"};
     return names[static_cast<std::size_t>(reason)];
 }
 

@@ -11419,7 +11419,9 @@ void GuestBufferMemory::releaseHeapReferences() noexcept {
 
 namespace {
 
-void refreshResidentRange(ImageMirror& mirror, std::uint64_t begin, std::uint64_t end) {
+constexpr std::uint32_t MirrorPublishRounds = 4;
+
+void refreshResidentRange(ImageMirror& mirror, std::uint64_t begin, std::uint64_t end, bool whole = false) {
     constexpr std::uint64_t block = 65536;
     const auto from = std::max(mirror.base, begin / block * block);
     const auto to = std::min(mirror.base + mirror.bytes, (end + block - 1) / block * block);
@@ -11427,7 +11429,7 @@ void refreshResidentRange(ImageMirror& mirror, std::uint64_t begin, std::uint64_
     std::vector<RefreshBlock> blocks;
     appendBlocks(blocks, mirror, from, to - from);
     const auto generation = GuestMemory::CollectWrites(from, static_cast<std::size_t>(to - from));
-    for (auto& entry : blocks) entry.generation = generation;
+    for (auto& entry : blocks) entry.generation = whole ? 0 : generation;
     compareBlocks(blocks);
     StorageTexture::NoteMirrorPublishRefresh();
 }
@@ -11475,19 +11477,29 @@ void GuestBufferMemory::publishIntoMirrors() {
         const auto bytes = static_cast<std::size_t>(end - begin);
         std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> ranges;
         const bool written = mirror.writable && WritesOverlap(begin, bytes);
+        const auto pick = [&] {
+            auto picked = entry.image->MirrorPublishRanges(begin, end);
+            if (mirrorPublishHook != nullptr) mirrorPublishHook(true);
+            return picked;
+        };
         if (!recording) StorageTexture::NoteMirrorPublishFallback(StorageTexture::MirrorFallback::NoRecorder, bytes);
         else if (written) StorageTexture::NoteMirrorPublishFallback(StorageTexture::MirrorFallback::Written, bytes);
         else {
             if (mirrorPublishHook != nullptr) mirrorPublishHook(false);
-            ranges = entry.image->MirrorPublishRanges(begin, end);
-            if (mirrorPublishHook != nullptr) mirrorPublishHook(true);
+            ranges = pick();
         }
+        bool settled = true;
         if (ranges.has_value() && !ranges->empty() && !GuestMemory::UnchangedSince(begin, bytes, entry.since)) {
-            for (bool settled = false; !settled;) {
+            settled = false;
+            for (std::uint32_t round = 0; !settled && round < MirrorPublishRounds; ++round) {
                 refreshResidentRange(mirror, begin, end);
-                auto picked = entry.image->MirrorPublishRanges(begin, end);
-                settled = !picked.has_value() || *picked == *ranges;
+                auto picked = pick();
+                settled = !picked.has_value() || picked->empty() || *picked == *ranges;
                 ranges = std::move(picked);
+            }
+            if (!settled) {
+                StorageTexture::NoteMirrorPublishFallback(StorageTexture::MirrorFallback::Unsettled, bytes);
+                ranges.reset();
             }
         }
         if (!ranges.has_value() || ranges->empty()) {
@@ -11497,7 +11509,7 @@ void GuestBufferMemory::publishIntoMirrors() {
                 ++state.syncs;
                 recorder->Sync();
             }
-            refreshResidentRange(mirror, begin, end);
+            refreshResidentRange(mirror, begin, end, !settled);
             continue;
         }
         growResident(mirror, *ranges);
