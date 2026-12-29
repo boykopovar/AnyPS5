@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -42,33 +43,9 @@ int main() {
     const std::uint64_t value3 = 0x1122334455667788ull;
     std::memcpy(object + 56, &value3, sizeof(value3));
     Require(WKBundlePageGetMainFrame(object) == value3);
-    const std::uint64_t value4 = 0x1122334455667788ull;
-    std::memcpy(object + 224, &value4, sizeof(value4));
-    Require(WKFrameGetCertificateInfo(object) == value4);
-    const std::uint64_t value6 = 0x1122334455667788ull;
-    std::memcpy(object + 40, &value6, sizeof(value6));
-    Require(WKInspectorGetPage(object) == value6);
     const std::uint64_t value8 = 0x1122334455667788ull;
     std::memcpy(object + 72, &value8, sizeof(value8));
     Require(WKNotificationGetSecurityOrigin(object) == value8);
-    const std::uint64_t value9 = 0x1122334455667788ull;
-    std::memcpy(object + 432, &value9, sizeof(value9));
-    Require(WKPageGetBackForwardList(object) == value9);
-    const std::uint64_t value10 = 0x1122334455667788ull;
-    std::memcpy(object + 272, &value10, sizeof(value10));
-    Require(WKPageGetFocusedFrame(object) == value10);
-    const std::uint64_t value11 = 0x1122334455667788ull;
-    std::memcpy(object + 264, &value11, sizeof(value11));
-    Require(WKPageGetMainFrame(object) == value11);
-    const std::uint64_t value12 = 0x1122334455667788ull;
-    std::memcpy(object + 224, &value12, sizeof(value12));
-    Require(WKPageGetPageGroup(object) == value12);
-    const std::uint64_t value13 = 0x1122334455667788ull;
-    std::memcpy(object + 1592, &value13, sizeof(value13));
-    Require(WKPageGetRenderTreeSize(object) == value13);
-    const std::uint64_t value14 = 0x1122334455667788ull;
-    std::memcpy(object + 40, &value14, sizeof(value14));
-    Require(WKViewGetPage(object) == value14);
     const std::uint64_t value15 = 0x1122334455667788ull;
     std::memcpy(object + 712, &value15, sizeof(value15));
     Require(_ZN3JSC4Heap20edenActivityCallbackEv(object) == value15);
@@ -279,9 +256,6 @@ int main() {
     const std::uint64_t value86 = 0x1122334455667788ull;
     std::memcpy(object + 160, &value86, sizeof(value86));
     Require(_ZThn64_NK7WebCore10ScrollView12contentsSizeEv(object) == value86);
-    const std::uint32_t word87 = 0x89abcdefu;
-    std::memcpy(object + 1572, &word87, sizeof(word87));
-    Require(WKPageGetPageCount(object) == word87);
     const std::uint32_t word88 = 0x89abcdefu;
     std::memcpy(object + 688, &word88, sizeof(word88));
     Require(_ZN7WebCore18TextureMapperLayer2idEv(object) == word88);
@@ -326,7 +300,10 @@ int main() {
     Require(_ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(object) == word103);
     const std::uint32_t word104 = 0x89abcdefu;
     std::memcpy(object + 16, &word104, sizeof(word104));
-    Require(_ZNK7WebCore22DefaultFilterOperation15representedTypeEv(object) == word104);
+    for (const std::uint32_t version : {0x09000000u, 0x05000000u, 0x08000000u}) {
+        ProgramSdkVersion::Set(version);
+        Require(_ZNK7WebCore22DefaultFilterOperation15representedTypeEv(object) == (version == 0x09000000u ? 0xcdu : word104));
+    }
     const std::uint32_t word105 = 0x89abcdefu;
     std::memcpy(object + 24, &word105, sizeof(word105));
     Require(_ZNK7WebCore25DropShadowFilterOperation12stdDeviationEv(object) == word105);

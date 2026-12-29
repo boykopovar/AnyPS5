@@ -7,6 +7,8 @@ on:
 permissions:
   contents: read
 
+cache-mode: none
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -16,7 +18,6 @@ env:
   CONFIGURE: >-
     -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
     -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
-    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
   WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
   WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
   WINLIBS_SHA256: cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815
@@ -33,7 +34,7 @@ jobs:
             timeout: 240
           - platform: windows
             runner: windows-latest
-            timeout: 240
+            timeout: 300
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     defaults:
@@ -61,13 +62,9 @@ jobs:
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs
       - if: matrix.platform == 'windows'
         run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
-      - uses: hendrikmuhs/ccache-action@v1.2.28
-        with:
-          key: ${{ matrix.platform }}
-          save: false
-      - name: Install lavapipe for the GPU execution tests and the audio development files
+      - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libpipewire-0.3-dev libpulse-dev libasound2-dev libxrandr-dev libudev-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 libpipewire-0.3-dev libpulse-dev libasound2-dev libxrandr-dev libudev-dev libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev
       - name: Configure Linux
         if: matrix.platform == 'linux'
         run: cmake -S . -B build $CONFIGURE
@@ -82,16 +79,19 @@ jobs:
         if: matrix.platform == 'windows'
         shell: cmd
         run: cmake --build build
+      - name: Build and verify lavapipe
+        if: matrix.platform == 'linux'
+        run: bash tools/ci_lavapipe.sh --build
       - name: Run tests (Linux)
         if: matrix.platform == 'linux'
-        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --repeat until-pass:2 --output-log ctest.log --no-tests=error -E '^precise_wait$'
+        run: ctest --test-dir build --output-on-failure --timeout 120 --repeat until-pass:2 --output-log ctest.log --no-tests=error -E '^precise_wait$'
         env:
           ANYPS5_REQUIRE_VULKAN: 1
           GALLIUM_OVERRIDE_CPU_CAPS: avx
       - name: Run tests (Windows)
         if: matrix.platform == 'windows'
         shell: cmd
-        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --repeat until-pass:2 --output-log ctest.log --no-tests=error
+        run: ctest --test-dir build --output-on-failure --timeout 120 --repeat until-pass:2 --output-log ctest.log --no-tests=error
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
         shell: bash

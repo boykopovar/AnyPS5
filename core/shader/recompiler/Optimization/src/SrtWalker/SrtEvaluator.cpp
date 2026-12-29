@@ -281,15 +281,14 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
         if (immediate < 0) {
             return false;
         }
-        const auto byteOffset = static_cast<std::uint64_t>(immediate) + static_cast<std::uint32_t>(offset);
-        const auto aligned = byteOffset & ~std::uint64_t {3};
+        const auto byteOffset = static_cast<std::uint64_t>(immediate & ~std::int64_t {3}) + (static_cast<std::uint32_t>(offset) & ~3u);
         const auto stride = (static_cast<std::uint32_t>(high) >> 16u) & 0x3fffu;
         const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
-        if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
+        if (byteOffset > size || size - byteOffset < sizeof(std::uint32_t)) {
             result = 0;
             return true;
         }
-        address = ((base & ~std::uint64_t {3}) + byteOffset) & ~std::uint64_t {3};
+        address = (base & ~std::uint64_t {3}) + byteOffset;
     } else {
         const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(offset) & ~3u);
         if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) {
@@ -355,6 +354,8 @@ std::optional<std::size_t> evaluatedArguments(IrOpcode opcode) {
         case IrOpcode::IMul64:
         case IrOpcode::SMin32:
         case IrOpcode::UMin32:
+        case IrOpcode::SMax32:
+        case IrOpcode::UMax32:
         case IrOpcode::FPMul32:
         case IrOpcode::FPOrdLessThanEqual32:
         case IrOpcode::FPOrdGreaterThanEqual32:
@@ -746,6 +747,18 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
         case IrOpcode::UMin32:
             if (binary()) {
                 result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b));
+                return true;
+            }
+            return false;
+        case IrOpcode::SMax32:
+            if (binary()) {
+                result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b))));
+                return true;
+            }
+            return false;
+        case IrOpcode::UMax32:
+            if (binary()) {
+                result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b));
                 return true;
             }
             return false;

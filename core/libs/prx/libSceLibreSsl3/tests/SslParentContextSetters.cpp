@@ -144,6 +144,22 @@ void TestParentKeylog(const LibreSslMethod* method) {
     Require(context.Unchanged());
 }
 
+void TestParentAdd1ChainCert(const LibreSslMethod* method) {
+    LibreSslCtx* const context = SSL_CTX_new_nid_postfix(method);
+    Require(context != nullptr && context->extraCerts == nullptr);
+    context->verifyMode = 1;
+    LibreSsl3X509 certificate{};
+    certificate.references = 1;
+    Require(SSL_CTX_add1_chain_cert_nid_postfix(context, &certificate) == 1);
+    Require(context->verifyMode == 1 && context->sidCtxLength == 0);
+    const auto* const stack = static_cast<const LibreSslStack*>(context->extraCerts);
+    Require(stack != nullptr && stack->num == 1 && stack->data[0] == reinterpret_cast<const char*>(&certificate));
+    Require(certificate.references == 2);
+    Require(SSL_CTX_clear_chain_certs_nid_postfix(context) == 1);
+    Require(context->extraCerts == nullptr && certificate.references == 1);
+    SSL_CTX_free_nid_postfix(context);
+}
+
 void TestLibreSsl3Context(const LibreSsl3SslMethod* method) {
     auto* context = static_cast<LibreSsl3SslCtx*>(calloc_nid_postfix(1, sizeof(LibreSsl3SslCtx)));
     Require(context != nullptr);
@@ -170,6 +186,7 @@ int main() {
     for (const LibreSslMethod* method : ParentMethods()) {
         TestParentCiphersuites(method);
         TestParentKeylog(method);
+        TestParentAdd1ChainCert(method);
     }
     TestLibreSsl3Context(TLS_method_nid_postfix());
     TestLibreSsl3Context(nullptr);

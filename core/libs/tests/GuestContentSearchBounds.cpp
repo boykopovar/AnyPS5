@@ -2,8 +2,10 @@
 #include "prx/libSceContentSearch/include/InventoryExports.hpp"
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -238,18 +240,126 @@ int main() {
              reinterpret_cast<std::int64_t*>(span.Guard()),
              span.Straddle<std::int64_t>(),
              roPage.As<std::int64_t>()}) {
+        count = -1;
+        updateId = -1;
         Require(sceContentSearchSearchContent(nullptr, 0, nullptr, 0, 0, 1, badOut, infos, &updateId) == kErrInvalidArgument);
+        Require(updateId == -1);
+        count = -1;
+        updateId = -1;
         Require(sceContentSearchSearchContent(nullptr, 0, nullptr, 0, 0, 1, &count, infos, badOut) == kErrInvalidArgument);
+        Require(count == -1);
         Require(sceContentSearchGetTotalContentSize(nullptr, 0, badOut, &updateId) == kErrInvalidArgument);
         Require(sceContentSearchGetTotalContentSize(nullptr, 0, &size, badOut) == kErrInvalidArgument);
         Require(sceContentSearchGetNumOfContent(nullptr, 0, badOut, &updateId) == kErrInvalidArgument);
         Require(sceContentSearchGetNumOfContent(nullptr, 0, &count, badOut) == kErrInvalidArgument);
+        count = -1;
+        updateId = -1;
         Require(sceContentSearchGetNumOfApplication(nullptr, 0, nullptr, 0, badOut, &updateId) == kErrInvalidArgument);
+        Require(updateId == -1);
+        count = -1;
+        updateId = -1;
         Require(sceContentSearchGetNumOfApplication(nullptr, 0, nullptr, 0, &count, badOut) == kErrInvalidArgument);
+        Require(count == -1);
         Require(sceContentSearchSearchApplication(nullptr, 0, nullptr, 0, nullptr, 0, 0, 1, badOut, infos, &updateId) == kErrInvalidArgument);
         Require(sceContentSearchSearchApplication(nullptr, 0, nullptr, 0, nullptr, 0, 0, 1, &count, infos, badOut) == kErrInvalidArgument);
     }
     Require(roPage.IsIntact(sizeof(std::int64_t)));
+
+    {
+        struct DualOutputCase {
+            bool searchContent;
+            bool valid;
+            bool firstBad;
+            bool secondBad;
+            bool firstReadOnly;
+            bool secondReadOnly;
+            bool firstNoAccess;
+            bool secondNoAccess;
+            bool firstStraddle;
+            bool secondStraddle;
+            bool firstExactEnd;
+            bool secondExactEnd;
+        };
+        const DualOutputCase cases[] = {
+            {true, true, false, false, false, false, false, false, false, false, false, false},
+            {true, true, false, false, false, false, false, false, false, false, true, true},
+            {true, false, true, false, false, false, false, false, false, false, false, false},
+            {true, false, false, true, false, false, false, false, false, false, false, false},
+            {true, false, false, false, true, false, false, false, false, false, false, false},
+            {true, false, false, false, false, true, false, false, false, false, false, false},
+            {true, false, false, false, false, false, true, false, false, false, false, false},
+            {true, false, false, false, false, false, false, true, false, false, false, false},
+            {true, false, false, false, false, false, false, false, true, false, false, false},
+            {true, false, false, false, false, false, false, false, false, true, false, false},
+            {false, true, false, false, false, false, false, false, false, false, false, false},
+            {false, true, false, false, false, false, false, false, false, false, true, true},
+            {false, false, true, false, false, false, false, false, false, false, false, false},
+            {false, false, false, true, false, false, false, false, false, false, false, false},
+            {false, false, false, false, true, false, false, false, false, false, false, false},
+            {false, false, false, false, false, true, false, false, false, false, false, false},
+            {false, false, false, false, false, false, true, false, false, false, false, false},
+            {false, false, false, false, false, false, false, true, false, false, false, false},
+            {false, false, false, false, false, false, false, false, true, false, false, false},
+            {false, false, false, false, false, false, false, false, false, true, false, false},
+        };
+        for (const DualOutputCase& testCase : cases) {
+            GuardedBuffer firstGuard;
+            GuardedBuffer secondGuard;
+            std::int64_t firstLocal = -1;
+            std::int64_t secondLocal = -1;
+            std::int64_t* firstOut = &firstLocal;
+            std::int64_t* secondOut = &secondLocal;
+            if (testCase.firstExactEnd) {
+                firstOut = firstGuard.At<std::int64_t>(1);
+                *firstOut = -1;
+            }
+            if (testCase.secondExactEnd) {
+                secondOut = secondGuard.At<std::int64_t>(1);
+                *secondOut = -1;
+            }
+            if (testCase.firstStraddle) firstOut = reinterpret_cast<std::int64_t*>(firstGuard.At<unsigned char>(sizeof(std::int64_t) - 1));
+            if (testCase.secondStraddle) secondOut = reinterpret_cast<std::int64_t*>(secondGuard.At<unsigned char>(sizeof(std::int64_t) - 1));
+            if (testCase.firstReadOnly) {
+                firstOut = firstGuard.At<std::int64_t>(1);
+                *firstOut = -1;
+                firstGuard.ReadOnly();
+            }
+            if (testCase.secondReadOnly) {
+                secondOut = secondGuard.At<std::int64_t>(1);
+                *secondOut = -1;
+                secondGuard.ReadOnly();
+            }
+            if (testCase.firstNoAccess) {
+                firstOut = firstGuard.At<std::int64_t>(1);
+                firstGuard.NoAccess();
+            }
+            if (testCase.secondNoAccess) {
+                secondOut = secondGuard.At<std::int64_t>(1);
+                secondGuard.NoAccess();
+            }
+            if (testCase.firstBad) firstOut = reinterpret_cast<std::int64_t*>(0x10);
+            if (testCase.secondBad) secondOut = reinterpret_cast<std::int64_t*>(0x10);
+            errno = 71;
+            const int result = testCase.searchContent
+                ? sceContentSearchSearchContent(nullptr, 0, nullptr, 0, 0, 1, firstOut, infos, secondOut)
+                : sceContentSearchGetNumOfApplication(nullptr, 0, nullptr, 0, firstOut, secondOut);
+            Require(errno == 71);
+            if (testCase.valid) {
+                Require(result == 0);
+                Require(*firstOut == 0 && *secondOut == 0);
+            } else {
+                Require(result == kErrInvalidArgument);
+                if (!testCase.firstBad && !testCase.firstReadOnly && !testCase.firstNoAccess && !testCase.firstStraddle) {
+                    Require(*firstOut == -1);
+                }
+                if (!testCase.secondBad && !testCase.secondReadOnly && !testCase.secondNoAccess && !testCase.secondStraddle) {
+                    Require(*secondOut == -1);
+                }
+                if (testCase.secondReadOnly) Require(*secondOut == -1);
+                if (testCase.firstReadOnly) Require(*firstOut == -1);
+            }
+        }
+    }
 
     auto* exactPrimary = span.ExactEnd<std::int64_t>();
     auto* prevSecondary = exactPrimary - 1;

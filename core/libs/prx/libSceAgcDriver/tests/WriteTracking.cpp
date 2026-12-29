@@ -13,6 +13,7 @@
 #include <psapi.h>
 #else
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -757,6 +758,51 @@ void CheckFaultAfterAnotherPublication() {
     Require(::munmap(memory, 3 * Page) == 0, "cannot release the two-publication block");
 }
 
+void CheckStoreOutlastsPublications() {
+    constexpr std::size_t Page = 4096;
+    constexpr auto Held = std::chrono::milliseconds(500);
+    constexpr int Publications = 5;
+    constexpr int Attempts = 5;
+    void* memory = AllocateWatched(Page);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, Page);
+    Require(CollectWrites(base, Page) != 0, "the block of the consecutive publications is not collected");
+    cpu_set_t allowed;
+    Require(::sched_getaffinity(0, sizeof(allowed), &allowed) == 0, "cannot read the processors of the publishing thread");
+    int processor = 0;
+    while (!CPU_ISSET(processor, &allowed)) ++processor;
+    cpu_set_t shared;
+    CPU_ZERO(&shared);
+    CPU_SET(processor, &shared);
+    Require(::sched_setaffinity(0, sizeof(shared), &shared) == 0, "cannot put the publishing thread on one processor");
+    bool followed = true;
+    bool retried = true;
+    int passed = 0;
+    for (int attempt = 0; attempt < Attempts && followed && retried && passed < Publications; ++attempt) {
+        Require(GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Page), "cannot begin the publication a store waits for");
+        std::atomic<int> current{1};
+        std::thread store([&] {
+            retried = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(base, true);
+            passed = current.load();
+        });
+        for (int publication = 2; publication <= Publications && followed; ++publication) {
+            std::this_thread::sleep_for(Held);
+            GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
+            followed = GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Page);
+            current.store(publication);
+        }
+        std::this_thread::sleep_for(Held);
+        if (followed) GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
+        store.join();
+    }
+    Require(::sched_setaffinity(0, sizeof(allowed), &allowed) == 0, "cannot restore the processors of the publishing thread");
+    Require(followed, "cannot begin a publication right after another");
+    Require(retried, "a store was given up as a fault while short publications followed one another");
+    Require(passed == Publications, "a store never waited through all of the consecutive publications");
+    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(memory, Page);
+    Require(::munmap(memory, Page) == 0, "cannot release the block of the consecutive publications");
+}
+
 void IgnorePublicationWrite(void*, std::uintptr_t, std::uintptr_t) {}
 
 void CheckPublicationBench() {
@@ -819,6 +865,30 @@ void CheckGpuWriteNotListed() {
     CollectWrittenBlocks(base, Block, since, written);
     Require(written.empty(), "a block only a GPU write stamped was listed as written by the CPU");
 }
+
+#if defined(__linux__)
+void CheckFailedWalkStoresAreUnproven() {
+    constexpr std::size_t bytes = 4 * Block;
+    void* memory = AllocateWatched(bytes);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* guest = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, bytes);
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges written, unproven;
+    const auto since = CollectWrittenBlocks(base, bytes, std::numeric_limits<std::uint64_t>::max(), written, false, &unproven);
+    Require(since != 0 && written.empty() && unproven.empty(), "the blocks before the failed walk were not collected");
+    Require(mmap(static_cast<std::uint8_t*>(memory) + 3 * Block, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED, "cannot replace a watched page");
+    guest[0x4123] = 0x6d;
+    CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
+    Require(written.size() == 1 && written[0].first <= base + 0x4000 && written[0].second >= base + 0x5000 && written[0].second <= base + Block, "a store beside a failed walk was not listed as written, or blocks the walk never reached were");
+    Require(unproven == Ranges{{base + Block, base + bytes}}, "the blocks a failed walk never reached were not listed as unproven");
+    guest[2 * Block + 0x4123] = 0x6d;
+    CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
+    Require(std::ranges::any_of(written, [&](const auto& range) { return range.first <= base + 2 * Block + 0x4000 && range.second >= base + 2 * Block + 0x5000; }), "a store in a block an earlier walk never reached was not listed as written");
+    CollectWrittenBlocks(base, bytes, since, written);
+    Require(!written.empty() && written.back().second == base + bytes, "a caller that does not ask for unproven blocks did not get them as written");
+}
+#endif
 
 void CheckOwnStoreImages() {
     void* memory = AllocateWatched(Block);
@@ -1493,14 +1563,64 @@ void CheckUnwatchKeepsRewatchProofOfOtherPages() {
     Require(OnlyRewatchedSince(kept, 4096, TrackerGeneration() - 1), "a page rewatched after its whole block left the watch does not read as only rewatched");
 }
 
+void CheckUnwatchedStoreIsToldFromWatchedStore() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    CollectWrites(import, Block);
+    auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    Rewatch(PageSpan(import, 4096));
+    Require(!OnlyRewatchedSince(import, 4096, since), "a page stored to outside the watch reads as only rewatched");
+    Require(StoredOnlyUnwatchedSince(import, 4096, since), "a page stored to outside the watch does not read as stored only there");
+    since = TrackerGeneration();
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x33;
+    BumpCollectEpoch();
+    Require(CollectWrites(import, Block) != 0, "a store to a watched page was not collected");
+    Require(!StoredOnlyUnwatchedSince(import, 4096, since), "a store to a watched page reads as stored only outside the watch");
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x44;
+    Rewatch(PageSpan(import, 4096));
+    Require(!StoredOnlyUnwatchedSince(import, 4096, since), "a store outside the watch hides an earlier one to the watched page");
+}
+
+void CheckRewatchKeepsStoreToWatchedPageBeside() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    CollectWrites(import, Block);
+    const auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x11;
+    *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x22;
+    Rewatch(PageSpan(import, 8192));
+    Require(!StoredOnlyUnwatchedSince(import, 8192, since), "a store to a watched page reads as stored only outside the watch once a page beside it is watched again in the same range");
+}
+
+void CheckRewatchKeepsDriverStore() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    for (const bool unwatchedFirst : {false, true}) {
+        CollectWrites(import, Block);
+        const auto since = TrackerGeneration();
+        if (unwatchedFirst) UnwatchImport(import + 8192, 4096);
+        MarkWritten(import, 4096);
+        if (!unwatchedFirst) UnwatchImport(import + 8192, 4096);
+        Rewatch(PageSpan(import + 8192, 4096));
+        Require(!OnlyRewatchedSince(import, 4096, since), "a page the driver stored to reads as only rewatched once another page of its block is watched again");
+        Require(!StoredOnlyUnwatchedSince(import, 4096, since), "a page the driver stored to reads as stored only outside the watch once another page of its block is watched again");
+    }
+}
+
 void CheckRewatchImportPages() {
+    CheckRewatchKeepsStoreToWatchedPageBeside();
+    CheckRewatchKeepsDriverStore();
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
     CheckRewatchUnalignedImport();
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckUnwatchedStoreIsToldFromWatchedStore}) {
         try {
             check();
         } catch (const std::exception& error) {
@@ -3785,6 +3905,7 @@ int main(int argc, char** argv) {
         }
 #if defined(__linux__)
         if (argc == 2 && std::string_view(argv[1]) == "--publication-bench") {
+            CheckStoreOutlastsPublications();
             CheckPublicationBench();
             return 0;
         }
@@ -3901,6 +4022,7 @@ int main(int argc, char** argv) {
         CheckImportWindowOverAlias();
         CheckWriteAfterFreshReport();
         CheckLinkDuringCollect();
+        CheckFailedWalkStoresAreUnproven();
 #endif
         CheckStoreAcrossImports();
         CheckImportWindowFootprint();
