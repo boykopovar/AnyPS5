@@ -73,6 +73,11 @@ def main(argv=None):
         if args.require_matching_context and report["configuration_differences"]:
             raise ValueError("recorded configuration differs: " + ", ".join(report["configuration_differences"]))
         output = render_csv(report, spreadsheet_safe=args.spreadsheet_safe)
+        try:
+            output.encode("utf-8")
+        except UnicodeEncodeError as error:
+            bad = output[error.start:error.end]
+            raise ValueError(f"CSV text is not valid UTF-8 at {bad!r} (a recorded name or value holds a lone surrogate); fix the source capture") from None
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     try:

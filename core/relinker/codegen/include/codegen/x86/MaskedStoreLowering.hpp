@@ -17,6 +17,7 @@ struct MaskedStoreOperands {
     MemoryOperand Memory;
     std::vector<std::uint8_t> Instruction;
     std::size_t DisplacementOffset;
+    bool Load = false;
 };
 
 [[nodiscard]] std::optional<MaskedStoreOperands> DecodeMaskedStore(const std::uint8_t* data, std::size_t length);

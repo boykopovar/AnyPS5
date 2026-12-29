@@ -1,5 +1,8 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 
 #include <algorithm>
@@ -211,6 +214,37 @@ void UseAllocator(const NpAllocator& allocator) {
     Require(block != nullptr && block[63] == 0x5A, "reallocation keeps the contents");
     allocator.release(block, allocator.context);
     allocator.release(nullptr, allocator.context);
+}
+
+std::size_t AvailableFlexibleMemory() {
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0, "the flexible memory budget is readable");
+    return available;
+}
+
+void TestRefusedMemoryHeaps() {
+    const auto available = AvailableFlexibleMemory();
+    void* other = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&other, 0x4000, 3, 0, "np-other") == 0, "another mapping is made");
+    *static_cast<int*>(other) = 71;
+    const auto remaining = AvailableFlexibleMemory();
+    const std::string longName(32, 'n');
+    for (void* const address : {static_cast<void*>(nullptr), other}) {
+        NpMemoryHeap heap {};
+        heap.memory.address = address;
+        const auto refused = [&](std::uint64_t size, const char* name, int error, int code) {
+            errno = 0;
+            Require(sceNpMemoryHeapInit(&heap, size, name) == error && errno == code, "a memory heap reports why it was refused");
+            Require(heap.memory.address == address && heap.memory.size == 0 && heap.heap.mspace == nullptr, "a refused memory heap is left alone");
+            Require(AvailableFlexibleMemory() == remaining, "a refused memory heap keeps no memory");
+            Require(*static_cast<int*>(other) == 71, "a refused memory heap leaves other mappings alone");
+        };
+        refused(0x10000, longName.c_str(), SCE_KERNEL_ERROR_ENAMETOOLONG, 63);
+        refused(0x10000, nullptr, SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(0x10000, reinterpret_cast<const char*>(0x10), SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(remaining + 0x4000, "np-test", SCE_KERNEL_ERROR_ENOMEM, 0);
+    }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(other), 0x4000) == 0 && AvailableFlexibleMemory() == available, "the other mapping is released");
 }
 
 void TestHeaps() {
@@ -930,15 +964,10 @@ void TestRingBufBounds() {
     NpRingBuf empty {};
     _ZN3sce2np7RingBufC1Ev(&empty);
     Require(_ZN3sce2np7RingBuf4InitEPvm(&empty, storage, sizeof(storage)) == 0, "an empty ring buffer takes the storage");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(&empty, 9); }) && empty.writePointer == empty.buf
+            && _ZNK3sce2np7RingBuf11GetDataSizeEv(&empty) == 0,
+        "a checkin for write past the end of the storage faults and leaves the ring unchanged");
     bool refused = false;
-    try {
-        _ZN3sce2np7RingBuf15CheckinForWriteEm(&empty, 9);
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    Require(refused && empty.writePointer == empty.buf && _ZNK3sce2np7RingBuf11GetDataSizeEv(&empty) == 0,
-        "a checkin for write past the end of the storage leaves the ring unchanged");
-    refused = false;
     try {
         _ZN3sce2np7RingBuf15CheckinForWriteEm(&empty, SIZE_MAX - 7);
     } catch (const std::invalid_argument&) {
@@ -1009,6 +1038,38 @@ void TestRingBufBounds() {
     Require(refused && corruptedBlock == 77 && corrupted.readPointer == offsetOf(9) && corrupted.writePointer == ringStorage,
         "a write block that would pass the storage is refused before a block is handed out");
     sceNpMemoryHeapDestroy(&memoryHeap);
+}
+
+void TestRingBufAsserts() {
+    std::uint8_t storage[4] = {};
+    std::uint8_t other[4] = {};
+    char out[4] = {};
+    NpRingBuf ring {};
+    _ZN3sce2np7RingBufC1Ev(&ring);
+    errno = 71;
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(&ring, nullptr, sizeof(storage)); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(&ring, storage, 0); }) && ring.buf == nullptr && ring.bufSize == 0,
+        "Init asserts that the storage is neither null nor empty");
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&ring, storage, sizeof(storage)) == 0, "a ring buffer takes storage for the assertion checks");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(&ring, other, sizeof(other)); }) && ring.buf == storage,
+        "Init asserts that the ring buffer has no storage yet");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&ring, nullptr); }), "CheckoutForWrite asserts a block size pointer");
+    Require(_ZN3sce2np7RingBuf5WriteEPKvm(&ring, "", 0) == 0 && _ZN3sce2np7RingBuf5WriteEPKvm(&ring, "abc", 3) == 0,
+        "an empty write is accepted while there is room");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&ring, 0, nullptr, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&ring, 0, out, 0); }),
+        "Peek asserts a buffer and a size");
+    ring.size = 2;
+    std::size_t blockSize = 77;
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&ring, &blockSize); }) && blockSize == 77
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&ring, out, 1); }) && ring.size == 2 && ring.readPointer == storage,
+        "reading asserts that the data size matches the pointers");
+    ring.size = 3;
+    Require(_ZN3sce2np7RingBuf5WriteEPKvm(&ring, "d", 1) == 0 && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&ring, "", 0); })
+            && _ZNK3sce2np7RingBuf11GetDataSizeEv(&ring) == 4,
+        "an empty write into a full ring buffer asserts");
+    Require(_ZN3sce2np7RingBuf4ReadEPvm(&ring, out, 4) == 0 && std::memcmp(out, "abcd", 4) == 0 && errno == 71,
+        "the refused calls leave the data and errno in place");
 }
 
 void TestTitleIdObjects() {
@@ -1094,14 +1155,22 @@ void TestTitleSecretObjects() {
 
     NpTitleSecretObject fromData {};
     _ZN3sce2np13NpTitleSecretC1EPKvm(&fromData, data, 128);
-    bool refused = false;
+    int faults = 0;
     NpTitleSecretObject wrongSize {};
-    try {
-        _ZN3sce2np13NpTitleSecretC1EPKvm(&wrongSize, data, 129);
-    } catch (const std::invalid_argument&) {
-        refused = true;
+    for (const std::size_t size : {std::size_t{0}, std::size_t{127}, std::size_t{129}}) {
+        try {
+            _ZN3sce2np13NpTitleSecretC1EPKvm(&wrongSize, data, size);
+        } catch (const GuestFaultError&) {
+            ++faults;
+        }
+        try {
+            _ZN3sce2np13NpTitleSecretC2EPKvm(&wrongSize, data, size);
+        } catch (const GuestFaultError&) {
+            ++faults;
+        }
     }
-    Require(refused && _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(&fromData, &secret), "constructing from data asserts the 128-byte size");
+    Require(faults == 6 && _ZNK3sce2np13NpTitleSecret7IsEmptyEv(&wrongSize) && _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(&fromData, &secret),
+        "constructing from data asserts the 128-byte size");
 
     NpTitleSecret plain = secret.secret;
     plain.data[127] ^= 1;
@@ -1154,13 +1223,20 @@ void* APS5_VABI WaitOnEventFlag(void* arg) {
 void TestEventFlagObjects() {
     NpEventFlagObject flag {};
     _ZN3sce2np9EventFlagC1Ev(&flag);
-    bool refused = false;
-    try {
-        _ZN3sce2np9EventFlag3SetEm(&flag, 1);
-    } catch (const std::invalid_argument&) {
-        refused = true;
+    std::uint64_t unset = 77;
+    int faults = 0;
+    for (int call = 0; call < 5; ++call) {
+        try {
+            if (call == 0) _ZN3sce2np9EventFlag3SetEm(&flag, 1);
+            else if (call == 1) _ZN3sce2np9EventFlag4PollEmjPm(&flag, 1, EventFlagWaitAnd, &unset);
+            else if (call == 2) _ZN3sce2np9EventFlag4WaitEmjPmj(&flag, 1, EventFlagWaitAnd, &unset, 1000);
+            else if (call == 3) _ZN3sce2np9EventFlag5ClearEm(&flag, 1);
+            else _ZN3sce2np9EventFlag6CancelEm(&flag, 1);
+        } catch (const GuestFaultError&) {
+            ++faults;
+        }
     }
-    Require(flag.vtable != nullptr && flag.state == 0 && refused, "an event flag asserts that it is created before use");
+    Require(flag.vtable != nullptr && flag.state == 0 && unset == 77 && faults == 5, "an event flag asserts that it is created before use");
     Require(_ZN3sce2np9EventFlag6CreateEPKcj(&flag, "NpEventFlagObject", 0) == 0 && flag.state == 1, "an event flag is created");
     Require(_ZN3sce2np9EventFlag6CreateEPKcj(&flag, "NpEventFlagObject", 0) == NpObjectAlreadyInitialized
         && _ZN3sce2np9EventFlag4OpenEPKc(&flag, "NpEventFlagObject") == NpObjectAlreadyInitialized, "a second Create or Open is refused");
@@ -2910,6 +2986,7 @@ int main(int argc, char** argv) {
     TestSharedEventFlags();
     TestThreads();
     TestConditionWakeups();
+    TestRefusedMemoryHeaps();
     TestHeaps();
     TestObjects();
     TestAllocatorEx();
@@ -2920,6 +2997,7 @@ int main(int argc, char** argv) {
     TestAllocatorExRecorded();
     TestRingBuf();
     TestRingBufBounds();
+    TestRingBufAsserts();
     TestRingBufGuestPointers();
     TestMemoryStreams();
     TestTitleIdObjects();
