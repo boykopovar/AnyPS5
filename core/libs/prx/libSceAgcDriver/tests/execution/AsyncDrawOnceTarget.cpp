@@ -35,6 +35,8 @@ constexpr std::uint32_t SetContextReg = 0x69u;
 constexpr std::uint32_t SetShReg = 0x76u;
 constexpr std::uint32_t SetUconfigReg = 0x79u;
 constexpr std::uint32_t AlwaysWrite = 0x76u;
+constexpr std::uint32_t LessEqual = 0x32u;
+constexpr std::uint32_t AlwaysTest = 0x72u;
 constexpr std::size_t Shaders = 12;
 
 constexpr std::size_t BlockCount = 5;
@@ -99,7 +101,7 @@ void Submit(std::vector<std::uint32_t>& words) {
     AgcDriverWaitIdle_nid_postfix();
 }
 
-void Draw(const PixelProgram& program, const void* colorMemory, const void* depthMemory = nullptr) {
+void Draw(const PixelProgram& program, const void* colorMemory, const void* depthMemory = nullptr, std::uint32_t depthControl = AlwaysWrite) {
     const auto color = AddressOf(colorMemory);
     const auto depth = AddressOf(depthMemory);
     const auto vertex = AddressOf(VertexCode.data());
@@ -107,7 +109,7 @@ void Draw(const PixelProgram& program, const void* colorMemory, const void* dept
     const auto extent = (Height << 16u) | Width;
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
-        {0x1b3, 0x300}, {0x1b4, 0x300}, {0x1b6, 0}, {0x207, 0}, {0x200, depthMemory != nullptr ? AlwaysWrite : 0u}, {0x203, 0},
+        {0x1b3, 0x300}, {0x1b4, 0x300}, {0x1b6, 0}, {0x207, 0}, {0x200, depthMemory != nullptr ? depthControl : 0u}, {0x203, 0},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
@@ -192,6 +194,7 @@ void Run() {
     auto& once = Blocks[1];
     auto& twice = Blocks[2];
     auto& late = Blocks[3];
+    auto& depth = Blocks[4];
     const auto known = NewPixelProgram();
     for (int frame = 0; frame < 3; ++frame) {
         DrawUntilReady(known, redrawn.data());
@@ -225,9 +228,19 @@ void Run() {
         Draw(known, redrawn.data());
         Flip();
     }
+    for (const bool tested : {false, true}) {
+        const auto waited = WhileShadersWait([&] {
+            program = NewPixelProgram();
+            Draw(program, redrawn.data(), tested ? depth.data() : nullptr, AlwaysTest);
+        });
+        const std::string what = std::string("a draw ") + (tested ? "whose depth test always passes" : "without a depth test") + " into a target drawn in the two frames before";
+        Require(waited == 0, what + " was skipped while its shader was still being prepared");
+        RequireFilled(redrawn, program.texel, what);
+        Flip();
+    }
     const auto skipped = WhileShadersWait([&] {
         program = NewPixelProgram();
-        Draw(program, redrawn.data());
+        Draw(program, redrawn.data(), depth.data(), LessEqual);
     });
     Require(skipped == 1, "a draw into a target drawn in the two frames before, whose shader was still being prepared, was not skipped (" + std::to_string(skipped) + " skipped draws)");
     RequireFilled(redrawn, known.texel, "a target drawn in the two frames before, whose new draw was skipped");
@@ -236,7 +249,7 @@ void Run() {
 
     WhileShadersWait([&] {
         program = NewPixelProgram();
-        Draw(program, redrawn.data(), Blocks[4].data());
+        Draw(program, redrawn.data(), depth.data());
     });
     RequireFilled(redrawn, program.texel, "a target drawn in the two frames before, beside a depth target that was never drawn");
 
@@ -247,7 +260,7 @@ void Run() {
         for (int frame = 0; frame < flips; ++frame) Flip();
         return WhileShadersWait([&] {
             program = NewPixelProgram();
-            Draw(program, late.data());
+            Draw(program, late.data(), depth.data(), LessEqual);
         });
     };
     Require(lateAfter(8) == 1, "a draw into a target last drawn 8 flips ago, whose shader was still being prepared, was not skipped");

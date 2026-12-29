@@ -695,7 +695,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         NoteResultWarning(ResultWarning::DrawSkipped);
         return drawn();
     }
-    const auto waitsForShaders = [&] { return AsyncDrawCompile() && !drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)); };
+    const auto waitsForShaders = [&] { return AsyncDrawCompile() && (!drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)) || !graphics.depthTest || graphics.depthCompare == VK_COMPARE_OP_ALWAYS); };
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
         split = {targets, graphics.renderExtent.width, graphics.renderExtent.height, waitsForShaders()};

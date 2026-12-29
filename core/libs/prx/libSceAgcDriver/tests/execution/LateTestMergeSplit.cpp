@@ -554,7 +554,7 @@ int DrawPendingSplit(const ColorTargetLayout& layout, std::size_t program, const
     for (int attempt = 0; attempt < 400; ++attempt) {
         const auto before = FillColor(layout);
         std::memcpy(SecondMemory, secondBefore.data(), layout.Bytes());
-        Submit({Middle, killingBoth, DepthTest | DepthWrite | Always, LateKill, 0xffu, PremultipliedOver, VertexCode.data(), false, true}, what.c_str());
+        Submit({Middle, killingBoth, DepthTest | DepthWrite | LessEqual, LateKill, 0xffu, PremultipliedOver, VertexCode.data(), false, true}, what.c_str());
         const auto stored = ReadBack(layout.Bytes());
         const auto second = ReadBack(layout.Bytes(), SecondMemory);
         const bool merged = stored != before;
