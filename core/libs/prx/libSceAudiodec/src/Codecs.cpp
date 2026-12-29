@@ -246,6 +246,8 @@ public:
         return result;
     }
 
+    bool HasFrameHeader() const override { return true; }
+
     std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const override {
         if (size < 4) return std::min<std::size_t>(declared, 4);
         Mp3Header header{};
@@ -467,6 +469,8 @@ public:
         return result;
     }
 
+    bool HasFrameHeader() const override { return adts; }
+
     std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const override {
         if (!adts) return declared;
         if (size < 7) return std::min<std::size_t>(declared, 7);
@@ -683,7 +687,13 @@ void CapacityRetry::Clear() {
     pendingPcm.clear();
 }
 
-void CapacityRetry::ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize) {
-    if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+DecodeResult CapacityRetry::DecodeReplacing(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+    if (!pendingAu.empty()) {
+        if (auSize < pendingAu.size() && decoder.HasFrameHeader() && std::equal(au, au + auSize, pendingAu.begin())) {
+            return decoder.Decode(au, auSize, pcm, pcmSize);
+        }
+        if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+    }
+    return Decode(decoder, au, auSize, pcm, pcmSize);
 }
 }

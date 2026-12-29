@@ -47,15 +47,16 @@ inline constexpr std::uint32_t FeedbackMask5 = (0xfffu << 8u) | (1u << 25u);
 inline constexpr std::uint32_t FeedbackWord6 = 6u;
 inline constexpr std::uint32_t FeedbackMask6 = 0xffu;
 
-constexpr std::uint32_t MaskedDescriptorWord(std::uint32_t index, std::uint32_t word) {
+constexpr std::uint32_t MaskedDescriptorWord(std::uint32_t index, std::uint32_t word, bool gcn = false) {
+    if (gcn) return index < FeedbackWord6 ? word : 0u;
     if (index == FeedbackWord5) return word & ~FeedbackMask5;
     if (index == FeedbackWord6) return word & ~FeedbackMask6;
     return word;
 }
 
-constexpr Table::Key MakeKey(std::span<const std::uint32_t, Table::DescriptorWords> descriptor, std::uint64_t interfaceId, std::uint32_t samplerClass, std::span<const std::uint32_t, Table::SamplerWords> sampler) {
+constexpr Table::Key MakeKey(std::span<const std::uint32_t, Table::DescriptorWords> descriptor, std::uint64_t interfaceId, std::uint32_t samplerClass, std::span<const std::uint32_t, Table::SamplerWords> sampler, bool gcn = false) {
     Table::Key key{};
-    for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) key[word] = MaskedDescriptorWord(word, descriptor[word]);
+    for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) key[word] = MaskedDescriptorWord(word, descriptor[word], gcn);
     key[Table::InterfaceWord] = static_cast<std::uint32_t>(interfaceId);
     key[Table::InterfaceWord + 1u] = static_cast<std::uint32_t>(interfaceId >> 32u);
     key[Table::SamplerClassWord] = samplerClass;

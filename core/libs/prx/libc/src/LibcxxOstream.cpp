@@ -608,6 +608,59 @@ auto UnsignedInOctOrHex(TValue value) {
     };
 }
 
+int CurrentCharacter(LibcxxStreambuf* buffer) {
+    const auto* const current = Read(&buffer->getCurrent);
+    if (current == Read(&buffer->getEnd)) return Virtual(buffer, &LibcxxStreambufVtable::underflow)(buffer);
+    return static_cast<unsigned char>(Read(current));
+}
+
+void SkipCharacter(LibcxxStreambuf* buffer) {
+    auto* const current = Read(&buffer->getCurrent);
+    if (current == Read(&buffer->getEnd)) Virtual(buffer, &LibcxxStreambufVtable::uflow)(buffer);
+    else Write(&buffer->getCurrent, current + 1);
+}
+
+bool TransferCharacters(LibcxxStreambuf* source, LibcxxStreambuf* destination) {
+    bool transferred = false;
+    while (CurrentCharacter(source) != Eof) {
+        if (destination == nullptr || PutCharacter(destination, static_cast<char>(CurrentCharacter(source))) == Eof) break;
+        SkipCharacter(source);
+        transferred = true;
+    }
+    return transferred;
+}
+
+void InsertBuffer(BasicIos* ios, LibcxxStreambuf* source) {
+    if (source == nullptr) {
+        SetState(ios, BadBit);
+        return;
+    }
+    try {
+        if (!TransferCharacters(source, BufferOf(ios))) SetState(ios, FailBit);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        Write(&ios->base.state, Read(&ios->base.state) | FailBit);
+        if ((Read(&ios->base.exceptions) & FailBit) != 0) throw;
+    }
+}
+
+void* WriteCharacters(void* self, const void* data, std::int64_t count) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios) && count != 0) {
+            auto* const buffer = BufferOf(ios);
+            if (Virtual(buffer, &LibcxxStreambufVtable::xsputn)(buffer, static_cast<const char*>(data), count) != count) SetState(ios, BadBit);
+        }
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
+}
+
 }
 
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch() {
@@ -661,19 +714,11 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc_nid_postfi
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl_nid_postfix(void* self, const char* data, std::int64_t count) {
-    auto* const ios = IosOf(self);
-    try {
-        if (Prefix(ios) && count != 0) {
-            auto* const buffer = BufferOf(ios);
-            if (Virtual(buffer, &LibcxxStreambufVtable::xsputn)(buffer, data, count) != count) SetState(ios, BadBit);
-        }
-        Suffix(ios);
-    } catch (const InaccessibleObject&) {
-        throw;
-    } catch (...) {
-        SetBadBitAndConsiderRethrow(ios);
-    }
-    return self;
+    return WriteCharacters(self, data, count);
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE5writeEPKwl_nid_postfix(void* self, const char16_t* data, std::int64_t count) {
+    return WriteCharacters(self, data, count);
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv_nid_postfix(void* self) {
@@ -688,6 +733,10 @@ void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(v
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb_nid_postfix(void* self, bool value) {
     return Insert(self, &NumPutVtable::putBool, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPKv_nid_postfix(void* self, const void* value) {
+    return Insert(self, &NumPutVtable::putPointer, Unchanged(value));
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs_nid_postfix(void* self, short value) {
@@ -714,12 +763,33 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm_nid_postfix(
     return Insert(self, &NumPutVtable::putUnsignedLong, Unchanged(value));
 }
 
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEx_nid_postfix(void* self, std::int64_t value) {
+    return Insert(self, &NumPutVtable::putLongLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEy_nid_postfix(void* self, std::uint64_t value) {
+    return Insert(self, &NumPutVtable::putUnsignedLongLong, Unchanged(value));
+}
+
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(void* self, float value) {
     return Insert(self, &NumPutVtable::putDouble, Unchanged(static_cast<double>(value)));
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(void* self, double value) {
     return Insert(self, &NumPutVtable::putDouble, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPNS_15basic_streambufIcS2_EE_nid_postfix(void* self, void* source) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios)) InsertBuffer(ios, static_cast<LibcxxStreambuf*>(source));
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
 }
 
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
@@ -753,18 +823,18 @@ constinit const std::array<const void*, 2> _ZTTNSt3__113basic_ostreamIcNS_11char
 
 extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
 
+extern const LibcException::TypeRecord _ZTINSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    "NSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
 }
 
 namespace {
 
 constexpr std::ptrdiff_t OfstreamFilebufOffset = 0x08;
 constexpr std::ptrdiff_t OfstreamIosOffset = 0x1a0;
-
-const LibcException::TypeRecord OfstreamType {
-    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
-    "NSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE",
-    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix),
-};
 
 void APS5_VABI OfstreamDestroy(void* self) {
     if (self == nullptr) Inaccessible("libc++ ofstream: null object");
@@ -807,9 +877,9 @@ extern "C" {
 
 constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
     OfstreamIosOffset,
-    {0, &OfstreamType, {OfstreamDestroy, OfstreamDelete}},
+    {0, &_ZTINSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix, {OfstreamDestroy, OfstreamDelete}},
     -OfstreamIosOffset,
-    {-OfstreamIosOffset, &OfstreamType, {OfstreamVirtualDestroy, OfstreamVirtualDelete}},
+    {-OfstreamIosOffset, &_ZTINSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix, {OfstreamVirtualDestroy, OfstreamVirtualDelete}},
 };
 
 constinit const std::array<const void*, 4> _ZTTNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {

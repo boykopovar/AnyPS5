@@ -189,10 +189,10 @@ void SmrdLiteralOffset() {
 }
 
 void RefusalsKeepAReportName() {
-    const std::array<std::uint32_t, 1> logClamp{(0x3fu << 25u) | (1u << 17u) | (0x26u << 9u) | (256u + 5u)};
-    Check(RefusedAs(logClamp, "VOP3_PROMOTED", 0x1a6), "VOP1 v_log_clamp_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
-    const std::array<std::uint32_t, 1> minLegacy{(0x0du << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
-    Check(RefusedAs(minLegacy, "VOP3_PROMOTED", 0x10d), "VOP2 v_min_legacy_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 1> logLegacy{(0x3fu << 25u) | (1u << 17u) | (0x45u << 9u) | (256u + 5u)};
+    Check(RefusedAs(logLegacy, "VOP3_PROMOTED", 0x1c5), "VOP1 v_log_legacy_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 1> pkAccum{(0x2cu << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
+    Check(RefusedAs(pkAccum, "VOP3_PROMOTED", 0x12c), "VOP2 v_cvt_pkaccum_u8_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
     const std::array<std::uint32_t, 2> mubufAddr64{(0x38u << 26u) | (0x03u << 18u) | (1u << 15u), MtbufOperands};
     Check(RefusedAs(mubufAddr64, "MUBUF_ADDR64", 0x03), "an ADDR64 buffer_load_format_xyzw was not refused as MUBUF_ADDR64");
     const std::array<std::uint32_t, 2> mtbufAddr64{Mtbuf(7u, 14u, 7u, true), MtbufOperands};
