@@ -31,11 +31,11 @@ int ClampToInteger(float value) {
 }
 
 IntRect EnclosingIntRect(const FloatRect& rect) {
-    int x = ClampToInteger(std::floor(rect.m_location.m_x));
-    int y = ClampToInteger(std::floor(rect.m_location.m_y));
-    int maxX = ClampToInteger(std::ceil(rect.m_location.m_x + rect.m_size.m_width));
-    int maxY = ClampToInteger(std::ceil(rect.m_location.m_y + rect.m_size.m_height));
-    return IntRect{IntPoint{x, y}, IntSize{maxX - x, maxY - y}};
+    const int x = ClampToInteger(std::floor(rect.m_location.m_x));
+    const int y = ClampToInteger(std::floor(rect.m_location.m_y));
+    const float maxX = static_cast<float>(ClampToInteger(std::ceil(rect.m_location.m_x + rect.m_size.m_width)));
+    const float maxY = static_cast<float>(ClampToInteger(std::ceil(rect.m_location.m_y + rect.m_size.m_height)));
+    return IntRect{IntPoint{x, y}, IntSize{ClampToInteger(maxX - static_cast<float>(x)), ClampToInteger(maxY - static_cast<float>(y))}};
 }
 
 bool IsAffineIdentityOrTranslation(const AffineTransform& t) {
@@ -168,6 +168,15 @@ FloatPoint AffineMapPoint(const AffineTransform& t, const FloatPoint& point) {
 }
 
 template <typename TRect>
+TRect BoundingBox(const FloatPoint& p1, const FloatPoint& p2, const FloatPoint& p3, const FloatPoint& p4) {
+    float left = std::min(std::min(p1.m_x, p2.m_x), std::min(p3.m_x, p4.m_x));
+    float top = std::min(std::min(p1.m_y, p2.m_y), std::min(p3.m_y, p4.m_y));
+    float right = std::max(std::max(p1.m_x, p2.m_x), std::max(p3.m_x, p4.m_x));
+    float bottom = std::max(std::max(p1.m_y, p2.m_y), std::max(p3.m_y, p4.m_y));
+    return TRect{FloatPoint{left, top}, {right - left, bottom - top}};
+}
+
+template <typename TRect>
 TRect AffineMapRect(const AffineTransform& t, const TRect& rect) {
     if (IsAffineIdentityOrTranslation(t)) {
         return TRect{
@@ -180,11 +189,7 @@ TRect AffineMapRect(const AffineTransform& t, const TRect& rect) {
     FloatPoint p2 = AffineMapPoint(t, FloatPoint{rect.m_location.m_x + rect.m_size.m_width, rect.m_location.m_y});
     FloatPoint p3 = AffineMapPoint(t, FloatPoint{rect.m_location.m_x + rect.m_size.m_width, rect.m_location.m_y + rect.m_size.m_height});
     FloatPoint p4 = AffineMapPoint(t, FloatPoint{rect.m_location.m_x, rect.m_location.m_y + rect.m_size.m_height});
-    float left = std::min({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float top = std::min({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    float right = std::max({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float bottom = std::max({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    return TRect{FloatPoint{left, top}, {right - left, bottom - top}};
+    return BoundingBox<TRect>(p1, p2, p3, p4);
 }
 
 template <typename TRect>
@@ -242,11 +247,7 @@ TRect MatrixMapRect(const TransformationMatrix& m, const TRect& r) {
     FloatPoint p2 = InternalMapPoint(m, FloatPoint{maxX, minY});
     FloatPoint p3 = InternalMapPoint(m, FloatPoint{maxX, maxY});
     FloatPoint p4 = InternalMapPoint(m, FloatPoint{minX, maxY});
-    float left = std::min({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float top = std::min({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    float right = std::max({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float bottom = std::max({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    return TRect{FloatPoint{left, top}, {right - left, bottom - top}};
+    return BoundingBox<TRect>(p1, p2, p3, p4);
 }
 
 FloatPoint InternalMapPoint(const TransformationMatrix& tm, const FloatPoint& p) {
@@ -467,8 +468,8 @@ WebCore::IntSize APS5_VABI _ZNK7WebCore15AffineTransform7mapSizeERKNS_7IntSizeE(
     double width2 = static_cast<double>(size.m_width) * std::hypot(t.m_transform[0], t.m_transform[1]);
     double height2 = static_cast<double>(size.m_height) * std::hypot(t.m_transform[2], t.m_transform[3]);
     return WebCore::IntSize{
-        static_cast<int>(std::lround(width2)),
-        static_cast<int>(std::lround(height2))
+        static_cast<int>(std::llround(width2)),
+        static_cast<int>(std::llround(height2))
     };
 }
 
@@ -494,8 +495,8 @@ WebCore::IntPoint APS5_VABI _ZNK7WebCore15AffineTransform8mapPointERKNS_8IntPoin
     double x2 = t.m_transform[0] * x + t.m_transform[2] * y + t.m_transform[4];
     double y2 = t.m_transform[1] * x + t.m_transform[3] * y + t.m_transform[5];
     return WebCore::IntPoint{
-        static_cast<int>(std::lround(x2)),
-        static_cast<int>(std::lround(y2))
+        static_cast<int>(std::llround(x2)),
+        static_cast<int>(std::llround(y2))
     };
 }
 

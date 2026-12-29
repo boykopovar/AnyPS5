@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -44,15 +45,19 @@ static Bytes Encode(float value, std::uint8_t type, bool hasQuirk = false) {
     return length;
 }
 
-static bool IsLength(const Bytes& length, float value, std::uint8_t type, bool hasQuirk = false) {
-    float number;
-    std::memcpy(&number, length.data.data(), sizeof(number));
-    if (!length.data[6]) {
-        std::int32_t integer;
-        std::memcpy(&integer, length.data.data(), sizeof(integer));
-        number = static_cast<float>(integer);
+static float ValueOf(const Bytes& length) {
+    if (length.data[6]) {
+        float value;
+        std::memcpy(&value, length.data.data(), sizeof(value));
+        return value;
     }
-    return number == value && length.data[HasTypeBehindQuirk() ? 5 : 4] == type && length.data[HasTypeBehindQuirk() ? 4 : 5] == hasQuirk;
+    std::int32_t value;
+    std::memcpy(&value, length.data.data(), sizeof(value));
+    return static_cast<float>(value);
+}
+
+static bool IsLength(const Bytes& length, float value, std::uint8_t type, bool hasQuirk = false) {
+    return ValueOf(length) == value && length.data[HasTypeBehindQuirk() ? 5 : 4] == type && length.data[HasTypeBehindQuirk() ? 4 : 5] == hasQuirk;
 }
 
 struct Program {
@@ -66,22 +71,37 @@ static_assert(sizeof(Program) == sizeof(Operation));
 
 static const WebCore::Length& Given(const Bytes& length) { return reinterpret_cast<const WebCore::Length&>(length); }
 static const Program& Stored(const Operation* operation) { return reinterpret_cast<const Program&>(*operation); }
-static Operation* Taken(WebCore::TransformOperationRef reference) { return static_cast<Operation*>(reference.m_ptr); }
+
+template<typename TFunction, typename... TArguments>
+static Operation* Taken(TFunction function, TArguments&&... arguments) {
+    TransformOperation* result = nullptr;
+    Require(function(&result, std::forward<TArguments>(arguments)...) == &result);
+    return static_cast<Operation*>(result);
+}
+
+struct Size {
+    std::array<float, 3> data;
+
+    Size(float width, float height) : data{0, width, height} {}
+    operator const WebCore::FloatSize&() const {
+        const bool isLarge = sdkVersion >= 0x06000000 && sdkVersion < 0x09000000;
+        return *reinterpret_cast<const WebCore::FloatSize*>(isLarge ? data.data() : data.data() + 1);
+    }
+};
 
 static const WebCore::FloatSize& Box() {
-    static const std::array<float, 2> small{200, 100};
-    static const std::array<float, 3> large{0, 200, 100};
-    const bool isLarge = sdkVersion >= 0x06000000 && sdkVersion < 0x09000000;
-    return *reinterpret_cast<const WebCore::FloatSize*>(isLarge ? large.data() : small.data());
+    static const Size box(200, 100);
+    return box;
 }
 
-static Bytes Returned(WebCore::Length length) {
-    Bytes bytes;
-    std::memcpy(bytes.data.data(), &length, sizeof(length));
-    return bytes;
-}
+static bool IsSame(const Bytes& first, const Bytes& second) { return ValueOf(first) == ValueOf(second) && first.data[4] == second.data[4] && first.data[5] == second.data[5]; }
 
-static bool IsSame(const Bytes& first, const Bytes& second) { return std::memcmp(first.data.data(), second.data.data(), 7) == 0; }
+template<typename TGetter>
+static Bytes Returned(TGetter getter, const Operation* operation) {
+    Bytes result;
+    Require(getter(reinterpret_cast<WebCore::Length*>(&result), operation) == reinterpret_cast<WebCore::Length*>(&result));
+    return result;
+}
 
 template<typename TFunction>
 static bool Stops(TFunction function) {
@@ -111,9 +131,9 @@ static std::string Dumped(const Operation* operation) {
 
 static void RequireReads(const Operation* operation, const Bytes& x, const Bytes& y, const Bytes& z, const Expected& expected) {
     Require(IsSame(Stored(operation).x, x) && IsSame(Stored(operation).y, y) && IsSame(Stored(operation).z, z));
-    Require(IsSame(Returned(_ZNK7WebCore27TranslateTransformOperation1xEv(operation)), x));
-    Require(IsSame(Returned(_ZNK7WebCore27TranslateTransformOperation1yEv(operation)), y));
-    Require(IsSame(Returned(_ZNK7WebCore27TranslateTransformOperation1zEv(operation)), z));
+    Require(IsSame(Returned(_ZNK7WebCore27TranslateTransformOperation1xEv, operation), x));
+    Require(IsSame(Returned(_ZNK7WebCore27TranslateTransformOperation1yEv, operation), y));
+    Require(IsSame(Returned(_ZNK7WebCore27TranslateTransformOperation1zEv, operation), z));
     Require(_ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE(operation, Box()) == expected.x);
     Require(_ZNK7WebCore27TranslateTransformOperation1yERKNS_9FloatSizeE(operation, Box()) == expected.y);
     Require(_ZNK7WebCore27TranslateTransformOperation1zERKNS_9FloatSizeE(operation, Box()) == expected.z);
@@ -124,11 +144,11 @@ static void RequireReads(const Operation* operation, const Bytes& x, const Bytes
 }
 
 static void TestOperation(const Bytes& x, const Bytes& y, const Bytes& z, const Expected& expected) {
-    auto* const created = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(Given(x), Given(y), Given(z), Type::Translate));
+    auto* const created = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE, Given(x), Given(y), Given(z), Type::Translate);
     const Program program{created->m_vptr, 1, static_cast<unsigned>(Type::Translate), x, y, z};
     const auto* const made = reinterpret_cast<const Operation*>(&program);
-    auto* const cloned = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv(made));
-    auto* const clonedAgain = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv(created));
+    auto* const cloned = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv, made);
+    auto* const clonedAgain = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv, created);
     for (const Operation* operation : {made, static_cast<const Operation*>(created), static_cast<const Operation*>(cloned), static_cast<const Operation*>(clonedAgain)}) {
         RequireReads(operation, x, y, z, expected);
         Require(_ZNK7WebCore27TranslateTransformOperationeqERKNS_18TransformOperationE(operation, *created));
@@ -175,15 +195,15 @@ static void TestLengthFunctions() {
     Require(Stops([&] { _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(Given(calculated), WebCore::LayoutUnit{64}); }));
 
     const Bytes fixed = Encode(10, Fixed), percent = Encode(25, Percent);
-    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(fixed), Given(percent), Type::Translate));
-    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(_ZNK7WebCore27TranslateTransformOperation1xEv(operation), 200) == 10);
-    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(_ZNK7WebCore27TranslateTransformOperation1yEv(operation), 200) == 50);
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(fixed), Given(percent), Type::Translate);
+    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(Given(Returned(_ZNK7WebCore27TranslateTransformOperation1xEv, operation)), 200) == 10);
+    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(Given(Returned(_ZNK7WebCore27TranslateTransformOperation1yEv, operation)), 200) == 50);
     operation->deref();
 }
 
 static void TestCreateWithoutDepth() {
     const Bytes x = Encode(10, Fixed), y = Encode(20, Fixed);
-    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(x), Given(y), Type::Translate));
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(x), Given(y), Type::Translate);
     Require(Moves(operation, 10, 20, 0));
     Require(IsSame(Stored(operation).x, x) && IsSame(Stored(operation).y, y) && IsLength(Stored(operation).z, 0, Fixed));
     Require(_ZNK7WebCore27TranslateTransformOperation19isRepresentableIn2DEv(operation) && Dumped(operation) == "translate(10px, 20px, 0px)");
@@ -192,8 +212,8 @@ static void TestCreateWithoutDepth() {
 
 static void TestUndefined() {
     const Bytes undefined = Encode(0, Undefined()), zero = Encode(0, Fixed), quirky = Encode(10, Fixed, true), plain = Encode(10, Fixed);
-    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(Given(undefined), Given(plain), Given(zero), Type::Translate));
-    auto* const clone = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv(operation));
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE, Given(undefined), Given(plain), Given(zero), Type::Translate);
+    auto* const clone = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv, operation);
     Require(Dumped(clone) == "translate(undefined, 10px, 0px)" && IsSame(Stored(clone).x, undefined));
     Require(_ZNK7WebCore27TranslateTransformOperationeqERKNS_18TransformOperationE(clone, *operation));
     const Program program{operation->m_vptr, 1, static_cast<unsigned>(Type::Translate), undefined, quirky, zero};
@@ -206,7 +226,7 @@ struct Blended {
     Operation* operation;
 
     Blended(Operation* self, const TransformOperation* from, double progress, bool toIdentity)
-        : operation(Taken(_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb(self, from, progress, toIdentity))) {}
+        : operation(Taken(_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb, self, from, progress, toIdentity)) {}
     Blended(const Blended&) = delete;
     Blended& operator=(const Blended&) = delete;
     ~Blended() { operation->deref(); }
@@ -228,8 +248,8 @@ static void TestBlend(Operation* self, Operation* from) {
 
 static void TestBlends() {
     const Bytes ten = Encode(10, Fixed), twenty = Encode(20, Fixed), thirty = Encode(30, Fixed), forty = Encode(40, Fixed), zero = Encode(0, Fixed);
-    auto* const created = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(ten), Given(twenty), Type::Translate));
-    auto* const source = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(thirty), Given(forty), Type::Translate));
+    auto* const created = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(ten), Given(twenty), Type::Translate);
+    auto* const source = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(thirty), Given(forty), Type::Translate);
     Program self{created->m_vptr, 1, static_cast<unsigned>(Type::Translate), ten, twenty, zero}, from{created->m_vptr, 1, static_cast<unsigned>(Type::Translate), thirty, forty, zero};
     auto* const madeSelf = reinterpret_cast<Operation*>(&self);
     auto* const madeFrom = reinterpret_cast<Operation*>(&from);
@@ -254,11 +274,13 @@ static void TestBlends() {
     source->deref();
 }
 
+static float ValueFor(const Bytes& length, float maximum) { return length.data[HasTypeBehindQuirk() ? 5 : 4] == Percent ? ValueOf(length) * maximum / 100 : ValueOf(length); }
+
 static void TestBlendRules() {
     struct Rule {
         Bytes from, to;
         double progress;
-        bool isKnown;
+        bool isPlain;
         float value;
         std::uint8_t type;
     };
@@ -281,35 +303,127 @@ static void TestBlendRules() {
         {automatic, ten, 0.75, true, 10, Fixed},
     };
     for (const Rule& rule : rules) {
-        auto* const from = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(rule.from), Given(rule.from), Type::Translate));
-        auto* const to = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(rule.to), Given(rule.to), Type::Translate));
-        if (rule.isKnown) {
+        auto* const from = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(rule.from), Given(rule.from), Type::Translate);
+        auto* const to = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(rule.to), Given(rule.to), Type::Translate);
+        if (rule.isPlain) {
             const Blended blended(to, from, rule.progress, false);
             Require(IsLength(Stored(blended.operation).x, rule.value, rule.type) && IsLength(Stored(blended.operation).y, rule.value, rule.type));
         } else {
-            Require(Stops([&] { const Blended blended(to, from, rule.progress, false); }));
+            const Blended blended(to, from, rule.progress, false);
+            const auto calculated = [&](float maximum) { return static_cast<float>(1 - rule.progress) * ValueFor(rule.from, maximum) + static_cast<float>(rule.progress) * ValueFor(rule.to, maximum); };
+            Require(Stored(blended.operation).x.data[isEarly ? 5 : 4] == Calculated && Moves(blended.operation, calculated(200), calculated(100), 0));
         }
         from->deref();
         to->deref();
     }
 }
 
+static int liveExpressions = 0;
+
+class Half final : public NKWebKit::Lengths::CalcExpressionNode {
+public:
+    Half() : CalcExpressionNode(NKWebKit::Lengths::CalcExpressionNodeType::Number) { ++liveExpressions; }
+    APS5_VABI ~Half() override { --liveExpressions; }
+
+    float APS5_VABI Evaluate(float maxValue) const override { return maxValue / 2; }
+    bool APS5_VABI IsEqual(const CalcExpressionNode& other) const override { return &other == this; }
+    void APS5_VABI Dump(NKWebKit::WtfAbi::TextStream&) const override {}
+};
+
+static Bytes MakeCalculated() {
+    std::unique_ptr<NKWebKit::Lengths::CalcExpressionNode> expression = std::make_unique<Half>();
+    NKWebKit::Lengths::CalculationValue* value = nullptr;
+    _ZN7WebCore16CalculationValue6createESt10unique_ptrINS_18CalcExpressionNodeESt14default_deleteIS2_EENS_10ValueRangeE(&value, expression, NKWebKit::Lengths::ValueRange::All);
+    Bytes length = Encode(0, Calculated);
+    const unsigned handle = NKWebKit::Lengths::AddCalculation(*value);
+    std::memcpy(length.data.data(), &handle, sizeof(handle));
+    length.data[6] = 0;
+    return length;
+}
+
+static void Release(const Bytes& length) { _ZNK7WebCore6Length5derefEv(reinterpret_cast<const unsigned*>(length.data.data())); }
+
+static void TestCalculatedRelease() {
+    const Bytes ten = Encode(10, Fixed), percent = Encode(50, Percent), zero = Encode(0, Fixed), calculated = MakeCalculated();
+    auto* const created = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE, Given(calculated), Given(ten), Given(calculated), Type::Translate);
+    auto* const target = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE, Given(percent), Given(ten), Given(zero), Type::Translate);
+    Release(calculated);
+    Require(liveExpressions == 1);
+    auto* const cloned = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv, created);
+    created->deref();
+    const Bytes returned = Returned(_ZNK7WebCore27TranslateTransformOperation1xEv, cloned);
+    Program placed[2];
+    std::memset(static_cast<void*>(placed), 0xAA, sizeof(placed));
+    auto* const first = reinterpret_cast<Operation*>(&placed[0]);
+    auto* const second = reinterpret_cast<Operation*>(&placed[1]);
+    _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(first, Given(returned), Given(ten), Given(ten), Type::Translate);
+    _ZN7WebCore27TranslateTransformOperationC2ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(second, Given(ten), Given(returned), Given(ten), Type::Translate);
+    Release(returned);
+    auto* const blended = Taken(_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb, target, cloned, 0.25, false);
+    cloned->deref();
+    Require(liveExpressions == 1 && Moves(first, 100, 10, 10) && Moves(second, 10, 50, 10));
+    _ZN7WebCore27TranslateTransformOperationD1Ev(first);
+    _ZN7WebCore27TranslateTransformOperationD2Ev(second);
+    Require(liveExpressions == 1 && Moves(blended, 100, 10, 0.375));
+    blended->deref();
+    Require(!liveExpressions && Stops([&] { Release(calculated); }));
+    target->deref();
+}
+
+static void TestCalculatedBox() {
+    const bool isWhole = sdkVersion == Version5;
+    const Size box(101.5f, -7.5f);
+    const Bytes ten = Encode(10, Fixed), percent = Encode(50, Percent), calculated = MakeCalculated();
+    const auto value = [&](float maximum) { return _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(Given(calculated), maximum); };
+    const auto units = [&](int maximum) { return _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(Given(calculated), WebCore::LayoutUnit{maximum}).m_value; };
+    Require(value(101.5f) == (isWhole ? 50.5f : 50.75f) && value(-7.5f) == (isWhole ? -3.5f : -3.75f) && value(1e10f) == (isWhole ? -1073741824.0f : 5e9f));
+    Require(units(101 * 64 + 32) == (isWhole ? 3232 : 3248) && units(-7 * 64 - 32) == (isWhole ? -224 : -240) && units((1 << 30) + 127) == (isWhole ? 536870912 : 536870976));
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE, Given(calculated), Given(calculated), Given(ten), Type::Translate);
+    Release(calculated);
+    Require(_ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE(operation, box) == (isWhole ? 50.5f : 50.75f));
+    Require(_ZNK7WebCore27TranslateTransformOperation1yERKNS_9FloatSizeE(operation, box) == (isWhole ? -3.5f : -3.75f));
+    operation->deref();
+    auto* const from = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(ten), Given(ten), Type::Translate);
+    auto* const to = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(percent), Given(percent), Type::Translate);
+    auto* const blended = Taken(_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb, to, from, 0.5, false);
+    Require(_ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE(blended, box) == (isWhole ? 30.25f : 30.375f));
+    for (Operation* item : {from, to, blended}) item->deref();
+    Require(!liveExpressions);
+}
+
+static void TestStoredBytes() {
+    const Bytes fixed = Encode(10, Fixed, true), automatic = Encode(5, Auto, true);
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(fixed), Given(automatic), Type::Translate);
+    auto* const clone = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv, operation);
+    Bytes expected = automatic;
+    if (sdkVersion != Version5) {
+        expected = Encode(0, Auto, true);
+        expected.data[6] = 0;
+    }
+    for (const Operation* item : {operation, clone}) {
+        Require(!std::memcmp(&Stored(item).x, &fixed, 7) && !std::memcmp(&Stored(item).y, &expected, 7));
+        const Bytes returned = Returned(_ZNK7WebCore27TranslateTransformOperation1yEv, item);
+        Require(!std::memcmp(&returned, &expected, 7));
+    }
+    for (Operation* item : {operation, clone}) item->deref();
+}
+
 static void TestResolvedValues() {
-    using Resolve = WebCore::TransformOperationRef APS5_VABI(Operation*, const WebCore::FloatSize&);
+    using Resolve = TransformOperation** APS5_VABI(TransformOperation**, Operation*, const WebCore::FloatSize&);
     const Bytes ten = Encode(10, Fixed), percent = Encode(25, Percent), zero = Encode(0, Fixed), calculated = Encode(0, Calculated);
-    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(Given(ten), Given(percent), Given(zero), Type::Translate));
+    auto* const operation = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE, Given(ten), Given(percent), Given(zero), Type::Translate);
     if (sdkVersion == Version9) {
         auto* const resolve = reinterpret_cast<Resolve*>(static_cast<void* const*>(const_cast<void*>(operation->m_vptr))[3]);
-        Require(Taken(resolve(operation, Box())) == operation && operation->m_refCount == 2);
+        Require(Taken(resolve, operation, Box()) == operation && operation->m_refCount == 2);
         operation->deref();
     }
     const Program unknown{operation->m_vptr, 1, static_cast<unsigned>(Type::Translate), calculated, ten, zero};
     const auto* const made = reinterpret_cast<const Operation*>(&unknown);
-    Require(Stops([&] { _ZNK7WebCore27TranslateTransformOperation5cloneEv(made); }));
-    Require(Stops([&] { _ZNK7WebCore27TranslateTransformOperation1xEv(made); }));
+    Require(Stops([&] { Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv, made); }));
+    Require(Stops([&] { Returned(_ZNK7WebCore27TranslateTransformOperation1xEv, made); }));
     Require(Stops([&] { Dumped(made); }));
     Require(Stops([&] { Moves(made, 0, 0, 0); }));
-    Require(Stops([&] { _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(Given(calculated), Given(ten), Type::Translate); }));
+    Require(Stops([&] { Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, Given(calculated), Given(ten), Type::Translate); }));
     operation->deref();
 }
 
@@ -323,6 +437,9 @@ int main() {
         TestUndefined();
         TestBlends();
         TestBlendRules();
+        TestCalculatedRelease();
+        TestCalculatedBox();
+        TestStoredBytes();
         TestResolvedValues();
     }
     std::puts("TranslateLengths passed");
