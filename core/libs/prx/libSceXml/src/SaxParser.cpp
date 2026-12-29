@@ -449,7 +449,15 @@ int ParserInitialize(XmlHandle* self, const XmlHandle* initializer) {
         delete owned;
         throw std::logic_error("sce::Xml::Sax::Parser::initialize: writing to an unwritable parser block");
     }
-    StoreHandleImpl(self, owned->implBlock, "sce::Xml::Sax::Parser::initialize");
+    try {
+        StoreHandleImpl(self, owned->implBlock, "sce::Xml::Sax::Parser::initialize");
+    } catch (...) {
+        Deallocate(owned, owned->coreBlock);
+        Deallocate(owned, owned->engineBlock);
+        Deallocate(owned, owned->implBlock);
+        delete owned;
+        throw;
+    }
     return 0;
 }
 
@@ -458,12 +466,12 @@ void ParserDestroy(XmlHandle* self) {
     void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::~Parser");
     if (impl == nullptr) return;
     ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::~Parser");
+    StoreHandleImpl(self, nullptr, "sce::Xml::Sax::Parser::~Parser");
     if (state->adapterBlock != nullptr) Deallocate(state, state->adapterBlock);
     Deallocate(state, state->coreBlock);
     Deallocate(state, state->engineBlock);
     Deallocate(state, state->implBlock);
     delete state;
-    StoreHandleImpl(self, nullptr, "sce::Xml::Sax::Parser::~Parser");
 }
 
 int ParserTerminate(XmlHandle* self) {
@@ -529,11 +537,6 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
     errno = savedErrno;
     if (!copiedText) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable string");
     if (localText.buffer == nullptr || localText.size == 0) return ErrorInvalidParameter;
-    std::string chunk(localText.size, '\0');
-    const int readErrno = errno;
-    const bool copiedBytes = GuestCopyIn_nid_no_patch(chunk.data(), localText.buffer, localText.size);
-    errno = readErrno;
-    if (!copiedBytes) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
     ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::parse");
     if (!state->inProgress) state->document = DocumentState{};
     if (!state->handlerSet) {
@@ -541,10 +544,14 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
         return ErrorHandlerNotSet;
     }
     if (state->handler == nullptr) Unmeasured("a null document handler is dereferenced by the 13.42 module and is not measured");
+    const int readErrno = errno;
+    const bool readable = GuestReadable_nid_no_patch(localText.buffer, localText.size);
+    errno = readErrno;
+    if (!readable) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
 
     DocumentState& doc = state->document;
     std::string combined;
-    std::string_view in(chunk);
+    std::string_view in(localText.buffer, localText.size);
     if (!doc.pending.empty()) {
         combined = std::move(doc.pending);
         doc.pending.clear();
