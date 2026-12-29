@@ -3197,7 +3197,13 @@ static void TestSessionState() {
     Require(WKSessionStateCreateFromData(nullptr) == nullptr);
     Require(WKSessionStateCopyData(nullptr) == nullptr);
 
-    const unsigned char raw[] = { 0x12, 0x34, 0x56, 0x78 };
+    const unsigned char damaged[] = { 0x12, 0x34, 0x56, 0x78 };
+    auto* damagedData = WKDataCreate(damaged, sizeof(damaged));
+    Require(WKSessionStateCreateFromData(damagedData) == nullptr);
+    WKRelease(damagedData);
+
+    unsigned char raw[44] = { 0, 0, 0x9E, 0x08 };
+    std::memset(raw + 40, 0xFF, 4);
     auto* d = WKDataCreate(raw, sizeof(raw));
     auto* sessionState = WKSessionStateCreateFromData(d);
     Require(sessionState != nullptr);

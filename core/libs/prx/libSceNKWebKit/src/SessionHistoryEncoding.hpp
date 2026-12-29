@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -40,7 +41,7 @@ struct SessionFrame {
     std::int64_t itemSequenceNumber = 0;
     std::int32_t scrollX = 0;
     std::int32_t scrollY = 0;
-    bool shouldRestoreScrollPosition = true;
+    std::uint8_t shouldRestoreScrollPosition = 1;
     float pageScaleFactor = 0.0f;
     std::optional<SessionForm> form;
     std::vector<SessionFrame> children;
@@ -53,8 +54,9 @@ struct SessionItem {
     SessionFrame mainFrame;
     std::uint8_t externalURLsPolicy = 0;
     std::optional<SessionBytes> stateObject;
-    bool createdByScriptWithoutUserInteraction = false;
-    bool hasCachedPage = false;
+    std::vector<SessionBytes> stateObjectBuffers;
+    std::uint8_t createdByScriptWithoutUserInteraction = 0;
+    std::uint8_t hasCachedPage = 0;
 };
 
 struct SessionHistory {
@@ -64,6 +66,9 @@ struct SessionHistory {
     SessionText provisionalURL;
 };
 
+SessionText ToSessionText(std::u16string text);
+std::u16string CharactersOf(const SessionText& text);
 SessionBytes EncodeSessionHistory(const SessionHistory& history, WebKitVersion version);
+std::optional<SessionHistory> DecodeSessionHistory(std::span<const std::uint8_t> bytes, WebKitVersion version);
 
 }  // namespace NKWebKit

@@ -52,7 +52,9 @@
  */
 
 #include "prx/libSceNKWebKit/src/SessionHistoryEncoding.hpp"
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -174,10 +176,12 @@ private:
         Write(item.title);
         Write(item.mainFrame);
         if (version == WebKitVersion::V616) {
-            constexpr bool hasTransferredArrayBuffers = false;
             Write(item.externalURLsPolicy);
             WriteOptional(item.stateObject);
-            if (item.stateObject) Write(hasTransferredArrayBuffers);
+            if (item.stateObject) {
+                Write(!item.stateObjectBuffers.empty());
+                if (!item.stateObjectBuffers.empty()) WriteList(item.stateObjectBuffers);
+            }
             Write(item.createdByScriptWithoutUserInteraction);
         } else {
             WriteOptional(item.stateObject);
@@ -207,12 +211,203 @@ private:
     const WebKitVersion version;
 };
 
+class SessionDecoder {
+public:
+    SessionDecoder(std::span<const std::uint8_t> bytes, WebKitVersion version) : bytes(bytes), version(version) {}
+
+    bool Read(SessionHistory& history) {
+        return ReadHeader() && ReadList(history.items) && ReadOptional(history.currentIndex) && Read(history.renderTreeSize) && Read(history.provisionalURL);
+    }
+
+private:
+    bool ReadHeader() {
+        const bool goesOnAfterUnknownMessage = version == WebKitVersion::V610;
+        std::uint8_t flags = 0;
+        std::uint16_t message = 0;
+        std::uint64_t destination = 0;
+        if (!Read(flags) || !Read(message)) return false;
+        if (message != LegacySessionStateMessage(version)) return goesOnAfterUnknownMessage;
+        return Read(destination);
+    }
+
+    template<typename Value>
+        requires std::is_arithmetic_v<Value>
+    bool Read(Value& value) {
+        const auto* const data = Take(sizeof(value), alignof(Value));
+        if (data) std::memcpy(&value, data, sizeof(value));
+        return data != nullptr;
+    }
+
+    bool ReadFlag(std::uint8_t& flag) {
+        const bool refusesOtherValues = version == WebKitVersion::V616;
+        return Read(flag) && (!refusesOtherValues || flag <= 1);
+    }
+
+    bool Read(bool& value) {
+        std::uint8_t flag = 0;
+        const bool isRead = ReadFlag(flag);
+        value = flag != 0;
+        return isRead;
+    }
+
+    bool Read(SessionText& text) {
+        std::uint32_t length = 0;
+        if (!Read(length)) return false;
+        if (length == std::numeric_limits<std::uint32_t>::max()) {
+            text = std::monostate();
+            return true;
+        }
+        bool is8Bit = false;
+        if (!Read(is8Bit)) return false;
+        if (is8Bit) return ReadCharacters(text.emplace<std::string>(), length);
+        if (!ReadCharacters(text.emplace<std::u16string>(), length)) return false;
+        if (!length) text = std::string();
+        return true;
+    }
+
+    template<typename Characters>
+    bool ReadCharacters(Characters& characters, std::size_t length) {
+        using Character = typename Characters::value_type;
+        const auto* const data = Take(length * sizeof(Character), alignof(Character));
+        if (!data) return false;
+        characters.resize(length);
+        std::memcpy(characters.data(), data, length * sizeof(Character));
+        return true;
+    }
+
+    bool Read(SessionBytes& data) {
+        std::uint64_t size = 0;
+        if (!Read(size)) return false;
+        const auto* const first = Take(size, alignof(std::uint8_t));
+        if (first) data.assign(first, first + size);
+        return first != nullptr;
+    }
+
+    template<typename Value>
+    bool ReadKind(SessionFormElement::Kind& kind) {
+        Value value = 0;
+        if (!Read(value) || value < 0 || value > static_cast<Value>(SessionFormElement::Kind::Blob)) return false;
+        kind = static_cast<SessionFormElement::Kind>(value);
+        return true;
+    }
+
+    bool Read(SessionFormElement& element) {
+        if (version != WebKitVersion::V616) return ReadKind<std::int32_t>(element.kind) && Read(element.data) && ReadFile(element) && Read(element.blobURL);
+        if (!ReadKind<std::uint8_t>(element.kind)) return false;
+        switch (element.kind) {
+            case SessionFormElement::Kind::Data:
+                return Read(element.data);
+            case SessionFormElement::Kind::File:
+                return ReadFile(element);
+            case SessionFormElement::Kind::Blob:
+                return Read(element.blobURL);
+        }
+        return false;
+    }
+
+    bool ReadFile(SessionFormElement& element) {
+        return Read(element.filePath) && Read(element.fileStart) && ReadOptional(element.fileLength) && ReadOptional(element.fileModificationTime);
+    }
+
+    bool Read(SessionForm& form) {
+        return Read(form.contentType) && ReadList(form.elements);
+    }
+
+    bool Read(SessionFrame& frame) {
+        const bool isDocumentStateLast = version == WebKitVersion::V616;
+        return Read(frame.url) && Read(frame.originalURL) && Read(frame.referrer) && Read(frame.target)
+            && (isDocumentStateLast || ReadList(frame.documentState)) && ReadOptional(frame.stateObject)
+            && Read(frame.documentSequenceNumber) && Read(frame.itemSequenceNumber) && Read(frame.scrollX) && Read(frame.scrollY)
+            && ReadFlag(frame.shouldRestoreScrollPosition) && Read(frame.pageScaleFactor) && ReadOptional(frame.form)
+            && ReadList(frame.children) && (!isDocumentStateLast || ReadList(frame.documentState));
+    }
+
+    bool ReadIdentifier(std::uint64_t& identifier) {
+        return Read(identifier) && identifier != 0 && identifier != std::numeric_limits<std::uint64_t>::max();
+    }
+
+    bool ReadPolicy(std::uint8_t& policy) {
+        constexpr std::uint8_t kLastPolicy = 2;
+        return Read(policy) && policy <= kLastPolicy;
+    }
+
+    bool ReadStateObjectBuffers(SessionItem& item) {
+        if (!item.stateObject) return true;
+        bool hasBuffers = false;
+        return Read(hasBuffers) && (!hasBuffers || ReadList(item.stateObjectBuffers));
+    }
+
+    bool Read(SessionItem& item) {
+        const bool isProcessFirst = version != WebKitVersion::V616;
+        if (!ReadIdentifier(isProcessFirst ? item.processIdentifier : item.itemIdentifier)) return false;
+        if (!ReadIdentifier(isProcessFirst ? item.itemIdentifier : item.processIdentifier)) return false;
+        if (!Read(item.title) || !Read(item.mainFrame)) return false;
+        if (version == WebKitVersion::V616) {
+            if (!ReadPolicy(item.externalURLsPolicy) || !ReadOptional(item.stateObject) || !ReadStateObjectBuffers(item)) return false;
+            if (!ReadFlag(item.createdByScriptWithoutUserInteraction)) return false;
+        } else if (!ReadOptional(item.stateObject) || !ReadPolicy(item.externalURLsPolicy)) {
+            return false;
+        }
+        return ReadFlag(item.hasCachedPage);
+    }
+
+    template<typename Value>
+    bool ReadOptional(std::optional<Value>& value) {
+        bool hasValue = false;
+        return Read(hasValue) && (!hasValue || Read(value.emplace()));
+    }
+
+    template<typename Value>
+    bool ReadList(std::vector<Value>& values) {
+        std::uint64_t count = 0;
+        if (!Read(count)) return false;
+        for (; count; --count) {
+            if (!Read(values.emplace_back())) return false;
+        }
+        return true;
+    }
+
+    const std::uint8_t* Take(std::uint64_t size, std::size_t alignment) {
+        const std::size_t first = (position + alignment - 1) / alignment * alignment;
+        if (first > bytes.size() || size > bytes.size() - first) return nullptr;
+        position = first + static_cast<std::size_t>(size);
+        return bytes.data() + first;
+    }
+
+    const std::span<const std::uint8_t> bytes;
+    const WebKitVersion version;
+    std::size_t position = 0;
+};
+
 }  // namespace
+
+SessionText ToSessionText(std::u16string text) {
+    constexpr char16_t kLast8BitCharacter = 0xFF;
+    if (std::ranges::any_of(text, [](char16_t character) { return character > kLast8BitCharacter; })) return text;
+    std::string latin1(text.size(), '\0');
+    std::ranges::transform(text, latin1.begin(), [](char16_t character) { return static_cast<char>(character); });
+    return latin1;
+}
+
+std::u16string CharactersOf(const SessionText& text) {
+    if (const auto* const utf16 = std::get_if<std::u16string>(&text)) return *utf16;
+    const auto* const latin1 = std::get_if<std::string>(&text);
+    if (!latin1) return {};
+    std::u16string characters(latin1->size(), u'\0');
+    std::ranges::transform(*latin1, characters.begin(), [](char character) { return static_cast<unsigned char>(character); });
+    return characters;
+}
 
 SessionBytes EncodeSessionHistory(const SessionHistory& history, WebKitVersion version) {
     SessionEncoder encoder(version);
     encoder.Write(history);
     return std::move(encoder.bytes);
+}
+
+std::optional<SessionHistory> DecodeSessionHistory(std::span<const std::uint8_t> bytes, WebKitVersion version) {
+    SessionHistory history;
+    if (!SessionDecoder(bytes, version).Read(history)) return std::nullopt;
+    return history;
 }
 
 }  // namespace NKWebKit

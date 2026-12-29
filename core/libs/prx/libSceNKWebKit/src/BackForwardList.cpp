@@ -25,9 +25,12 @@
  */
 
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
+#include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/SessionState.hpp"
+#include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <iterator>
@@ -38,10 +41,34 @@ namespace {
 
 constexpr std::size_t kCapacity = 100;
 
+std::optional<std::string> AddressOfText(const SessionText& text) {
+    if (std::holds_alternative<std::monostate>(text)) return std::nullopt;
+    return EncodeUtf8(CharactersOf(text));
+}
+
+const Retained<BackForwardListItem>& CurrentEntry(const std::vector<Retained<BackForwardListItem>>& entries, std::size_t index) {
+    if (index >= entries.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: no item at the current index");
+    return entries[index];
+}
+
 }  // namespace
 
+BackForwardListItem::BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL) {
+    if (url) state.mainFrame.url = SessionTextOfAddress(*url);
+    if (originalURL) state.mainFrame.originalURL = SessionTextOfAddress(*originalURL);
+    if (title && !title->null) state.title = ToSessionText(title->characters);
+}
+
+std::optional<std::string> BackForwardListItem::Address() const {
+    return AddressOfText(state.mainFrame.url);
+}
+
+std::optional<std::string> BackForwardListItem::OriginalAddress() const {
+    return AddressOfText(state.mainFrame.originalURL);
+}
+
 std::size_t BackForwardList::BackCount() const {
-    return attached && currentIndex && *currentIndex < entries.size() ? *currentIndex : 0;
+    return attached && currentIndex ? std::min(*currentIndex, entries.size()) : 0;
 }
 
 std::size_t BackForwardList::ForwardCount() const {
@@ -49,9 +76,9 @@ std::size_t BackForwardList::ForwardCount() const {
 }
 
 Retained<BackForwardListItem> BackForwardList::ItemFromCurrent(int offset) const {
-    if (!attached || !currentIndex || *currentIndex >= entries.size()) return nullptr;
-    if (offset < 0 ? BackCount() < static_cast<std::size_t>(-offset) : ForwardCount() < static_cast<std::size_t>(offset)) return nullptr;
-    return entries[*currentIndex + static_cast<std::size_t>(offset)];
+    if (!attached || !currentIndex) return nullptr;
+    const auto index = *currentIndex + static_cast<std::size_t>(offset);
+    return index < entries.size() ? entries[index] : nullptr;
 }
 
 bool BackForwardList::Contains(const BackForwardListItem& item) const {
@@ -81,7 +108,7 @@ void BackForwardList::AddItem(Retained<BackForwardListItem> item) {
         currentIndex = 0;
         entries.push_back(item);
     } else {
-        const auto current = entries[*currentIndex];
+        const auto current = CurrentEntry(entries, *currentIndex);
         const bool shouldKeep = !page || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
         if (!attached) return;
         if (shouldKeep) {
@@ -108,7 +135,7 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
     if (!attached) return;
 
     std::vector<Retained<Object>> removed;
-    const auto current = entries[*currentIndex];
+    const auto current = CurrentEntry(entries, *currentIndex);
     const bool shouldKeep = current.Get() == item.Get() || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
     if (!attached) return;
     if (!shouldKeep && currentIndex && *currentIndex < entries.size()) {
@@ -135,6 +162,20 @@ void BackForwardList::Clear() {
     }
     std::vector<Retained<Object>> removed(std::make_move_iterator(cleared.begin()), std::make_move_iterator(cleared.end()));
     if (page) page->loader->DidChangeBackForwardList(nullptr, std::move(removed));
+}
+
+void BackForwardList::Restore(std::vector<SessionItem> items, std::size_t index) {
+    if (!attached) return;
+    if (index > items.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: the restored index is past the end");
+    std::vector<Retained<BackForwardListItem>> restored;
+    restored.reserve(items.size());
+    for (auto& item : items) {
+        item.processIdentifier = _ZN7WebCore7Process10identifierEv();
+        item.itemIdentifier = WtfAbi::GenerateObjectIdentifier();
+        restored.push_back(Make<BackForwardListItem>(std::move(item)));
+    }
+    currentIndex = index;
+    entries.swap(restored);
 }
 
 void BackForwardList::Detach() {
@@ -191,8 +232,8 @@ const void* APS5_VABI WKBackForwardListGetCurrentItem(const void* listRef) {
 
 const void* APS5_VABI WKBackForwardListGetBackItem(const void* listRef) {
     const auto* list = NKWebKit::Cast<NKWebKit::BackForwardList>(listRef, __func__);
-    auto current = CurrentIndex(list);
-    return current && *current ? ItemAt(list, *current - 1) : nullptr;
+    const auto back = BackCount(list);
+    return back ? ItemAt(list, back - 1) : nullptr;
 }
 
 const void* APS5_VABI WKBackForwardListGetForwardItem(const void* listRef) {
@@ -237,17 +278,16 @@ const void* APS5_VABI WKBackForwardListCopyForwardListWithLimit(const void* list
 }
 
 const void* APS5_VABI WKBackForwardListItemCopyURL(const void* itemRef) {
-    return CopyURL(NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__)->url);
+    return CopyURL(NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__)->Address());
 }
 
 const void* APS5_VABI WKBackForwardListItemCopyOriginalURL(const void* itemRef) {
-    return CopyURL(NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__)->originalURL);
+    return CopyURL(NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__)->OriginalAddress());
 }
 
 const void* APS5_VABI WKBackForwardListItemCopyTitle(const void* itemRef) {
     const auto* item = NKWebKit::Cast<NKWebKit::BackForwardListItem>(itemRef, __func__);
-    if (!item->title) return NKWebKit::ToRef(NKWebKit::Make<NKWebKit::String>(std::u16string()));
-    return NKWebKit::ToRef(NKWebKit::Retained<NKWebKit::String>::Share(item->title.Get()));
+    return NKWebKit::ToRef(NKWebKit::Make<NKWebKit::String>(NKWebKit::CharactersOf(item->state.title)));
 }
 
 }
