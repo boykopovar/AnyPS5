@@ -196,6 +196,7 @@ struct BufferUse {
 void CheckStoredBuffers(AgcDriver::VulkanDevice& device, bool draw, const char* name, const std::vector<BufferUse>& uses, std::uint32_t drawn, bool claimed) {
     std::printf("checking %s over %u compressed 4x targets of a %s\n", name, drawn, draw ? "draw" : "dispatch");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     GuestBlock block(6 * BlockBytes);
     struct Cleanup {
         VkDevice device;
@@ -265,12 +266,12 @@ void CheckStoredBuffers(AgcDriver::VulkanDevice& device, bool draw, const char* 
     requireHeld(false, "a 4x target that a fresh buffer stores over is still guarded");
     if (draw) return;
     drawTargets();
+    gpu.unlock();
+    Require(!AgcDriver::GuestMemory::GpuMutex().HeldByThisThread(), "the first stage of a dispatch build was checked with the device lock held");
     ShaderResources deferred(context, shader, {}, true);
+    gpu.lock();
     requireHeld(true, "the stage of a dispatch build that runs without the device lock retired a 4x target");
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        deferred.Complete();
-    }
+    deferred.Complete();
     requireHeld(false, "a 4x target that a completed dispatch build stores over is still guarded");
 }
 
@@ -436,9 +437,11 @@ int main() {
             std::puts("skipped, cached image guard tests require write tracking and 4x color targets");
             return VulkanTestSkipped;
         }
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        for (const bool draw : {false, true}) {
-            for (const bool sampled : {false, true}) CheckCachedImage(*device, sampled, draw);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            for (const bool draw : {false, true}) {
+                for (const bool sampled : {false, true}) CheckCachedImage(*device, sampled, draw);
+            }
         }
         for (const bool draw : {false, true}) {
             CheckStoredBuffers(*device, draw, "a store", {{0u, 3u * BlockBytes}}, 1u, true);
@@ -456,6 +459,7 @@ int main() {
             CheckStoredBuffers(*device, draw, "a store before a load", {{0u, 3u * BlockBytes}, {BlockBytes, BlockBytes, {false}, {true}}}, 1u, false);
             CheckStoredBuffers(*device, draw, "a store after a load", {{BlockBytes, BlockBytes, {false}, {true}}, {0u, 3u * BlockBytes}}, 1u, false);
         }
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         for (const bool draw : {false, true}) {
             CheckStoredImage(*device, draw, {true}, false);
             CheckStoredImage(*device, draw, {false}, false);
