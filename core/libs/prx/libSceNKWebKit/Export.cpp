@@ -7878,10 +7878,6 @@ int APS5_VABI WKBundleSetWebNotificationPermission() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKContextGetGlobalStatistics() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKContextGetNotificationManager() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7895,24 +7891,12 @@ int APS5_VABI WKContextSetClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKContextSetConnectionClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKContextSetDomainRelaxationForbiddenForURLScheme() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 
-int APS5_VABI WKContextSetHistoryClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKContextSetInitializationUserDataForInjectedBundle() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKContextSetInjectedBundleClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8010,10 +7994,6 @@ int APS5_VABI WKPageBlurFocusedNode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageCallAfterNextPresentationUpdate() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageCenterSelectionInVisibleArea() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -8064,19 +8044,11 @@ int APS5_VABI WKPageForceRepaint() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageGetBackingScaleFactor() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI WKPageGetImageForFindMatch() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-
-int APS5_VABI WKPageGetScaleFactor() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI WKPageGetSourceForFrame() {
     NotImplemented_nid_no_patch(__func__);
@@ -8099,14 +8071,6 @@ int APS5_VABI WKPageHandleWheelEvent() {
 }
 
 int APS5_VABI WKPageHideFindUI() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadAlternateHTMLStringWithUserData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadAlternateHTMLString() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8143,10 +8107,6 @@ int APS5_VABI WKPageLoadWebArchiveDataWithUserData() {
 }
 
 int APS5_VABI WKPageLoadedSubresourceDomains() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLookUpFrameFromHandle() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8214,10 +8174,6 @@ int APS5_VABI WKPageSetCaretVisible() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageSetCustomBackingScaleFactor() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageSetIgnoresViewportScaleLimits() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -8227,10 +8183,6 @@ int APS5_VABI WKPageSetMaintainsInactiveSelection() {
 }
 
 int APS5_VABI WKPageSetPageContextMenuClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageSetPageDiagnosticLoggingClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8250,19 +8202,11 @@ int APS5_VABI WKPageSetPageInjectedBundleClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageSetPagePolicyClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageSetPageUIClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI WKPageSetScaleFactor() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageTryClose() {
     NotImplemented_nid_no_patch(__func__);
 }
 

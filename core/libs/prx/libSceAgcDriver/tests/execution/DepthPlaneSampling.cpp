@@ -44,6 +44,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -1443,6 +1444,182 @@ void ParallelAtlasCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::
     Require(pooled == (parallel ? 8u : 0u), std::to_string(pooled) + " of the case's 8 depth-only draws were recorded on the recording pool, expected " + (parallel ? "all" : "none"));
 }
 
+constexpr std::size_t TrackedUnits = 4;
+constexpr VkExtent2D TrackedExtent{128, 128 * TrackedUnits};
+constexpr std::size_t TrackedPlaneBytes = TrackedUnits * SliceBytes;
+using TrackedDepths = std::array<float, TrackedUnits>;
+using PlaneReads = std::vector<std::pair<std::uint64_t, std::size_t>>;
+
+struct LateStore {
+    std::size_t readUnit;
+    std::size_t unit;
+    float depth;
+};
+
+struct PlaneObserver {
+    std::uint8_t* plane = nullptr;
+    PlaneReads reads;
+    std::optional<LateStore> late;
+};
+
+PlaneObserver* planeObserver = nullptr;
+
+void StoreTrackedUnit(std::uint8_t* plane, std::size_t unit, float depth) {
+    FillSlice(plane + unit * SliceBytes, SliceBytes, Bits(depth), 4u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
+void ObservePlaneRead(std::uint64_t address, std::size_t bytes) {
+    const auto plane = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planeObserver->plane));
+    if (address < plane || address >= plane + TrackedPlaneBytes) return;
+    planeObserver->reads.emplace_back(address - plane, bytes);
+    if (!planeObserver->late.has_value()) return;
+    const auto late = *planeObserver->late;
+    const auto awaited = plane + late.readUnit * SliceBytes;
+    if (awaited < address || awaited >= address + bytes) return;
+    planeObserver->late.reset();
+    StoreTrackedUnit(planeObserver->plane, late.unit, late.depth);
+}
+
+class TrackedPlane {
+public:
+    TrackedPlane(AgcDriver::VulkanDevice& device, std::uint8_t* plane, std::span<std::uint32_t> output, std::string name) : device(device), plane(plane), output(output), name(std::move(name)) {
+        planeObserver = &observer;
+        observer.plane = plane;
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
+        for (std::size_t unit = 0; unit < TrackedUnits; ++unit) loads.push_back(CompileLoad(device, plane, shape, 0, output, false, static_cast<std::uint32_t>(unit * 128u)));
+        DrawDepth(device, Address(), TrackedExtent, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
+        Require(observer.reads == PlaneReads{{0u, TrackedPlaneBytes}}, this->name + ": the first bind did not take one snapshot of the whole plane");
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(), TrackedPlaneBytes));
+        device.WaitIdle();
+        expected.fill(DrawnDepth);
+        ExpectMemory(plane, TrackedPlaneBytes, DrawnDepth, this->name + ": the drawn plane");
+        ExpectReads({}, "a bind after the drawn plane was stored");
+    }
+
+    ~TrackedPlane() {
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+        planeObserver = nullptr;
+    }
+
+    TrackedPlane(const TrackedPlane&) = delete;
+    TrackedPlane& operator=(const TrackedPlane&) = delete;
+
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); }
+
+    void Store(std::size_t unit, float depth) {
+        StoreTrackedUnit(plane, unit, depth);
+        expected[unit] = depth;
+    }
+
+    void StoreAtRead(const LateStore& late) {
+        observer.late = late;
+        expected[late.unit] = late.depth;
+    }
+
+    void Bind() {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
+        AgcDriver::Graphics::SharedResourceCache().Clear();
+        observer.reads.clear();
+        DispatchLoad(device, loads.front(), shape, output);
+        Require(!observer.late.has_value(), name + ": the late store did not land during the bind");
+    }
+
+    void ExpectReads(const std::vector<std::size_t>& units, const std::string& what) {
+        Bind();
+        PlaneReads reads;
+        if (std::getenv("APS5_NO_DEPTH_UNIT_READ") != nullptr) {
+            if (!units.empty()) reads.emplace_back(0u, TrackedPlaneBytes);
+        } else {
+            for (const auto unit : units) reads.emplace_back(unit * SliceBytes, SliceBytes);
+        }
+        Require(observer.reads == reads, name + ": " + what + " made " + std::to_string(observer.reads.size()) + " reads of the plane, or read other units than the " + std::to_string(units.size()) + " written ones");
+    }
+
+    void ExpectSampled(const TrackedDepths& depths, const std::string& what) {
+        for (std::size_t unit = 0; unit < TrackedUnits; ++unit) {
+            DispatchLoad(device, loads[unit], shape, output);
+            Expect(output, Bits(depths[unit]), name + ": " + what + ", unit " + std::to_string(unit));
+        }
+    }
+
+    void ExpectMemorySampled(const std::string& what) {
+        for (std::size_t unit = 0; unit < TrackedUnits; ++unit) ExpectMemory(plane + unit * SliceBytes, SliceBytes, expected[unit], name + ": " + what + ", unit " + std::to_string(unit));
+        ExpectSampled(expected, what);
+    }
+
+    void ExpectSnapshotIsMemory(const TrackedDepths& depths) {
+        AgcDriver::GuestMemory::Unwatch(Address(), TrackedPlaneBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(AgcDriver::GuestMemory::CollectWrites(Address(), TrackedPlaneBytes) == 0u, name + ": the unwatched plane is still answered by the write tracker");
+        const auto refreshes = AgcDriver::Graphics::StorageTexture::OwnRefreshWork();
+        Bind();
+        Require(observer.reads.size() == TrackedUnits, name + ": the unwatched plane was not compared with its snapshot");
+        Require(AgcDriver::Graphics::StorageTexture::OwnRefreshWork() == refreshes, name + ": the snapshot differed from guest memory nothing wrote since the last bind");
+        ExpectSampled(depths, "the plane after its snapshot was compared");
+    }
+
+    void ExpectSnapshotIsMemory() { ExpectSnapshotIsMemory(expected); }
+
+private:
+    static constexpr Shape shape{Format32Float, TrackedExtent.width, TrackedExtent.height, Type2D, 0, Swizzle64KbZX};
+    AgcDriver::VulkanDevice& device;
+    std::uint8_t* plane;
+    std::span<std::uint32_t> output;
+    std::string name;
+    PlaneObserver observer;
+    std::vector<ShaderRecompiler::RecompileResult> loads;
+    TrackedDepths expected{};
+};
+
+bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::span<std::uint32_t> output) {
+    Require(AgcDriver::Graphics::DepthSliceBytes(TrackedExtent, 4u) == TrackedPlaneBytes, "the tracked depth plane is not four 64 KiB units");
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planes.At(0)));
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, 5u * TrackedPlaneBytes)) return false;
+    {
+        TrackedPlane plane(device, planes.At(0), output, "written units");
+        plane.Store(2, 0.5f);
+        plane.ExpectReads({2}, "one written unit");
+        plane.ExpectMemorySampled("one written unit");
+        plane.Store(1, 0.625f);
+        plane.Store(3, 0.75f);
+        plane.ExpectReads({1, 3}, "two written units");
+        plane.ExpectMemorySampled("two written units");
+        plane.ExpectReads({}, "no written unit");
+        plane.ExpectMemorySampled("no written unit");
+        plane.ExpectSnapshotIsMemory();
+    }
+    const std::array<std::pair<LateStore, const char*>, 3> lateStores{{
+        {{1, 1, 0.875f}, "a store before the read of its written unit"},
+        {{3, 1, 0.875f}, "a store behind the read of its written unit"},
+        {{1, 0, 0.875f}, "a store into a unit not written before"},
+    }};
+    for (std::size_t index = 0; index < lateStores.size(); ++index) {
+        const auto& [late, what] = lateStores[index];
+        TrackedPlane plane(device, planes.At((index + 1u) * TrackedPlaneBytes), output, what);
+        plane.Store(1, 0.625f);
+        plane.Store(3, 0.75f);
+        plane.StoreAtRead(late);
+        plane.ExpectReads({1, 3}, "the bind the store lands in");
+        plane.Bind();
+        plane.ExpectMemorySampled("the bind after the store");
+        plane.ExpectSnapshotIsMemory();
+    }
+    {
+        TrackedPlane plane(device, planes.At(4u * TrackedPlaneBytes), output, "written unit under a pending clear");
+        plane.Store(2, 0.5f);
+        AgcDriver::Graphics::NoteDepthMetadataFill(plane.Address(), TrackedPlaneBytes, Bits(0.75f));
+        TrackedDepths cleared{};
+        cleared.fill(0.75f);
+        plane.ExpectReads({2}, "one written unit under a pending clear");
+        plane.ExpectSampled(cleared, "the cleared plane");
+        plane.ExpectSnapshotIsMemory(cleared);
+    }
+    std::puts("tracked depth plane units tests passed");
+    return true;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "0");
@@ -1453,7 +1630,10 @@ int main(int argc, char** argv) {
         const std::vector<std::string> arguments(argv + 1, argv + argc);
         const bool evicting = std::find(arguments.begin(), arguments.end(), "--evicting") != arguments.end();
         const bool requireWriteWatch = std::find(arguments.begin(), arguments.end(), "--require-write-watch") != arguments.end();
+        const bool trackedUnits = std::find(arguments.begin(), arguments.end(), "--tracked-units") != arguments.end();
         GuestBlock block;
+        std::optional<GuestBlock> trackedPlanes;
+        if (trackedUnits) trackedPlanes.emplace(5u * TrackedPlaneBytes);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const std::span<std::uint32_t> epochOutput(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
@@ -1497,6 +1677,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (trackedUnits) return TrackedUnitsCase(*device, *trackedPlanes, output) ? 0 : VulkanTestSkipped;
         if (std::find(arguments.begin(), arguments.end(), "--sampled-metadata-only") != arguments.end()) {
             SampleExpandedDepthMetadata(*device, block, output);
             return 0;
