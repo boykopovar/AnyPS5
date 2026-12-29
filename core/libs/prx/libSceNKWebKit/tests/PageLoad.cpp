@@ -4514,10 +4514,17 @@ void TestProcessesEndedByAnotherThread() {
 #ifdef _WIN32
 
 struct QuestionLocks {
+    enum class State { Asks, Waits, Done };
+
+    static void Change(State next) {
+        state = next;
+        state.notify_all();
+    }
+
     static int Lock(pthread_mutex_t* mutex) {
         if (std::this_thread::get_id() == asking.load() && !held++ && ++count == pausedAt) {
-            isPaused = true;
-            while (isPaused) std::this_thread::yield();
+            Change(State::Waits);
+            state.wait(State::Waits);
         }
         return lock(mutex);
     }
@@ -4528,7 +4535,7 @@ struct QuestionLocks {
     }
 
     static inline std::atomic<std::thread::id> asking;
-    static inline std::atomic<bool> isPaused;
+    static inline std::atomic<State> state;
     static inline int held;
     static inline int count;
     static inline int pausedAt;
@@ -4561,17 +4568,17 @@ void TestQuestionsWhileTheirPageEnds() {
                     WKPageLoadPlainTextString(scene.page, Text("1").Get());
                     scene.Turn();
                     int answers = 0;
-                    std::atomic<bool> hasAsked{false};
+                    Locks::state = Locks::State::Asks;
                     std::thread other([&] {
                         Locks::asking = std::this_thread::get_id();
                         question(scene.page, &answers, countAnswer);
                         Locks::asking = std::thread::id();
-                        hasAsked = true;
+                        Locks::Change(Locks::State::Done);
                     });
-                    while (!Locks::isPaused && !hasAsked) std::this_thread::yield();
-                    if (Locks::isPaused) {
+                    Locks::state.wait(Locks::State::Asks);
+                    if (Locks::state == Locks::State::Waits) {
                         end(scene);
-                        Locks::isPaused = false;
+                        Locks::Change(Locks::State::Asks);
                     }
                     other.join();
                     scene.Turn();
