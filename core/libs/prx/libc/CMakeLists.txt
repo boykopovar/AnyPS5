@@ -294,6 +294,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemOperations.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxDirectoryIterator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPath.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPermissions.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemStatus.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
