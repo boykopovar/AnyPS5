@@ -516,7 +516,7 @@ struct BitWriter {
     }
 };
 
-std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma) {
+std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma, std::uint32_t cropRight = 0, std::uint32_t cropBottom = 0) {
     std::vector<std::uint8_t> stream;
     BitWriter sps;
     sps.Bits(chromaFormat == 2 ? 122 : 244, 8);
@@ -534,7 +534,15 @@ std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::u
     sps.Bits(0, 1);
     sps.Golomb(macroblocks - 1);
     sps.Golomb(macroblocks - 1);
-    sps.Bits(0b1101, 4);
+    const bool cropped = cropRight != 0 || cropBottom != 0;
+    sps.Bits(cropped ? 0b111 : 0b110, 3);
+    if (cropped) {
+        sps.Golomb(0);
+        sps.Golomb(cropRight);
+        sps.Golomb(0);
+        sps.Golomb(cropBottom);
+    }
+    sps.Bits(1, 1);
     sps.Bits(0b001, 3);
     sps.Bits(5, 3);
     sps.Bits(0b10, 2);
@@ -590,6 +598,25 @@ void CheckFullRangeChromaFormats() {
         Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range PCM decoder");
     }
     Require(matches, "full range 4:2:2 and 4:4:4 pictures keep their samples");
+}
+
+void CheckCroppedChroma() {
+    for (const auto cropBottom : {1u, 15u}) {
+        const auto stream = FullRangePcmPicture(3, 1, 16, 3, cropBottom);
+        void* decoder = CreateAvc(16);
+        const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a cropped 4:4:4 picture");
+        std::array<std::uint8_t, 64 * 24> pixels{};
+        VdecCoreFrameBuffer buffer{pixels.data(), pixels.size()};
+        const auto output = Output(decoder, &buffer);
+        Require(output.framePitch == 64 && output.frameHeight == 16 && output.chromaBuffer == pixels.data() + 64 * 16, "cropped NV12 layout");
+        for (std::size_t row = 0; row < 8; ++row) {
+            const auto* uv = pixels.data() + 64 * (16 + row);
+            Require(uv[12] == 128 && uv[13] == 128, "a 13-pixel row needs seven complete chroma pairs, including repeated rows");
+            Require(uv[14] == 0, "the byte after the last chroma pair is padding");
+        }
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the cropped picture decoder");
+    }
 }
 
 void CheckQueriedSlotSize() {
@@ -822,6 +849,7 @@ int main() {
     CheckInvalidPts();
     CheckAspectRatioAndFullRange();
     CheckFullRangeChromaFormats();
+    CheckCroppedChroma();
     CheckDestinations();
     CheckQueriedSlotSize();
     CheckOutputStaysInItsDestination();

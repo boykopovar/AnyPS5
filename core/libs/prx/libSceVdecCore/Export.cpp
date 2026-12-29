@@ -308,6 +308,8 @@ bool CopyNv12(std::uint8_t* destination, const AVFrame& frame, bool guestDestina
     const auto height = static_cast<std::uint32_t>(frame.height);
     const std::size_t pitch = AlignUp(width, OutputPitchAlign);
     const std::size_t alignedHeight = AlignUp(height, FrameHeightAlign);
+    const std::size_t chromaBytes = AlignUp(width, 2);
+    const std::size_t chromaRows = (height + 1) / 2;
     std::uint8_t* luma = destination;
     std::uint8_t* chroma = destination + pitch * alignedHeight;
     const auto lumaRow = [&](std::size_t row) { return frame.data[0] + static_cast<std::ptrdiff_t>(row) * frame.linesize[0]; };
@@ -322,14 +324,14 @@ bool CopyNv12(std::uint8_t* destination, const AVFrame& frame, bool guestDestina
     for (std::size_t row = 0; row < height; ++row) {
         if (!writeRow(luma + row * pitch, lumaRow(row), width)) return false;
     }
-    for (std::size_t row = 0; row < height / 2; ++row) {
-        if (!writeRow(chroma + row * pitch, chromaRow(row), width)) return false;
+    for (std::size_t row = 0; row < chromaRows; ++row) {
+        if (!writeRow(chroma + row * pitch, chromaRow(row), chromaBytes)) return false;
     }
     for (std::size_t row = height; row < alignedHeight && height > 0; ++row) {
         if (!writeRow(luma + row * pitch, lumaRow(height - 1), width)) return false;
     }
-    for (std::size_t row = height / 2; row < alignedHeight / 2 && height / 2 > 0; ++row) {
-        if (!writeRow(chroma + row * pitch, chromaRow(height / 2 - 1), width)) return false;
+    for (std::size_t row = chromaRows; row < alignedHeight / 2 && chromaRows > 0; ++row) {
+        if (!writeRow(chroma + row * pitch, chromaRow(chromaRows - 1), chromaBytes)) return false;
     }
     return true;
 }
