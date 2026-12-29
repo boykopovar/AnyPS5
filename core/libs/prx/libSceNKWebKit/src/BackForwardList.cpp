@@ -47,8 +47,8 @@ std::optional<std::string> AddressOfText(const SessionText& text) {
     return EncodeUtf8(CharactersOf(text));
 }
 
-const Retained<BackForwardListItem>& CurrentEntry(const std::vector<Retained<BackForwardListItem>>& entries, std::size_t index) {
-    if (index >= entries.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: no item at the current index");
+const Retained<BackForwardListItem>& EntryAt(const std::vector<Retained<BackForwardListItem>>& entries, std::size_t index) {
+    if (index >= entries.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: no item at the index");
     return entries[index];
 }
 
@@ -73,7 +73,7 @@ std::size_t BackForwardList::BackCount() const {
 }
 
 std::size_t BackForwardList::ForwardCount() const {
-    return attached && currentIndex && *currentIndex < entries.size() ? entries.size() - *currentIndex - 1 : 0;
+    return attached && currentIndex ? static_cast<std::uint32_t>(entries.size() - *currentIndex - 1) : 0;
 }
 
 Retained<BackForwardListItem> BackForwardList::ItemFromCurrent(int offset) const {
@@ -109,7 +109,7 @@ void BackForwardList::AddItem(Retained<BackForwardListItem> item) {
         currentIndex = 0;
         entries.push_back(item);
     } else {
-        const auto current = CurrentEntry(entries, *currentIndex);
+        const auto current = EntryAt(entries, *currentIndex);
         const bool shouldKeep = !page || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
         if (!attached) return;
         if (shouldKeep) {
@@ -136,7 +136,7 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
     if (!attached) return;
 
     std::vector<Retained<Object>> removed;
-    const auto current = CurrentEntry(entries, *currentIndex);
+    const auto current = EntryAt(entries, *currentIndex);
     const bool shouldKeep = current.Get() == item.Get() || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
     if (!attached) return;
     if (!shouldKeep && currentIndex && *currentIndex < entries.size()) {
@@ -152,11 +152,11 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
 
 void BackForwardList::Clear() {
     if (!attached || entries.size() <= 1) return;
+    const auto current = currentIndex ? EntryAt(entries, *currentIndex) : nullptr;
     auto cleared = std::exchange(entries, {});
-    if (currentIndex && *currentIndex < cleared.size()) {
-        const auto current = cleared.begin() + static_cast<std::ptrdiff_t>(*currentIndex);
-        entries.push_back(std::move(*current));
-        cleared.erase(current);
+    if (current) {
+        entries.push_back(current);
+        cleared.erase(cleared.begin() + static_cast<std::ptrdiff_t>(*currentIndex));
         currentIndex = 0;
     } else {
         currentIndex.reset();
@@ -192,8 +192,7 @@ void BackForwardList::Detach() {
 namespace {
 
 std::optional<std::size_t> CurrentIndex(const NKWebKit::BackForwardList* list) {
-    if (!list->attached || !list->currentIndex || *list->currentIndex >= list->entries.size()) return std::nullopt;
-    return list->currentIndex;
+    return list->attached ? list->currentIndex : std::nullopt;
 }
 
 std::uint32_t BackCount(const NKWebKit::BackForwardList* list) {
@@ -205,7 +204,7 @@ std::uint32_t ForwardCount(const NKWebKit::BackForwardList* list) {
 }
 
 const void* ItemAt(const NKWebKit::BackForwardList* list, std::size_t index) {
-    return list->entries[index].Get();
+    return NKWebKit::EntryAt(list->entries, index).Get();
 }
 
 const void* CopyURL(const std::optional<std::string>& url) {
@@ -214,6 +213,7 @@ const void* CopyURL(const std::optional<std::string>& url) {
 }
 
 const void* CopyItems(const NKWebKit::BackForwardList* list, std::size_t first, std::size_t count) {
+    if (count != 0) NKWebKit::EntryAt(list->entries, first + count - 1);
     std::vector<NKWebKit::Retained<NKWebKit::Object>> elements;
     elements.reserve(count);
     for (std::size_t index = first; index < first + count; ++index) {
@@ -239,9 +239,7 @@ const void* APS5_VABI WKBackForwardListGetBackItem(const void* listRef) {
 }
 
 const void* APS5_VABI WKBackForwardListGetForwardItem(const void* listRef) {
-    const auto* list = NKWebKit::Cast<NKWebKit::BackForwardList>(listRef, __func__);
-    auto current = CurrentIndex(list);
-    return current && *current < list->entries.size() - 1 ? ItemAt(list, *current + 1) : nullptr;
+    return NKWebKit::Cast<NKWebKit::BackForwardList>(listRef, __func__)->ItemFromCurrent(1).Get();
 }
 
 const void* APS5_VABI WKBackForwardListGetItemAtIndex(const void* listRef, int index) {

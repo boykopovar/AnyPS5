@@ -383,23 +383,40 @@ void TestStatesThatChangeNothing() {
     RequireText(scene.ListText(), kEmptyList);
 }
 
+void RequireListThatEndsBeforeItsIndex(const Scene& scene, const char* expected, std::source_location location = std::source_location::current()) {
+    const auto* const list = WKPageGetBackForwardList(scene.page);
+    const auto text = std::to_string(WKBackForwardListGetBackListCount(list)) + " " + std::to_string(WKBackForwardListGetForwardListCount(list)) + " can "
+        + std::to_string(WKPageCanGoBack(scene.page)) + " " + std::to_string(WKPageCanGoForward(scene.page)) + "\nback " + ItemText(WKBackForwardListGetBackItem(list))
+        + "\nforward " + ItemText(WKBackForwardListGetForwardItem(list)) + "\nbefore " + ItemText(WKBackForwardListGetItemAtIndex(list, -1));
+    RequireText(text, expected, location);
+    Require(!WKBackForwardListGetItemAtIndex(list, -4), location);
+    Require(WKArrayGetSize(Owned(WKBackForwardListCopyForwardListWithLimit(list, 0)).Get()) == 0, location);
+    Require(Faults([&] { WKBackForwardListGetCurrentItem(list); }), location);
+    for (const int index : {0, 1}) Require(Faults([&] { WKBackForwardListGetItemAtIndex(list, index); }), location);
+    for (const std::uint32_t limit : {1u, 4294967295u}) Require(Faults([&] { WKRelease(WKBackForwardListCopyForwardListWithLimit(list, limit)); }), location);
+}
+
 void TestIndexOfARestoredList() {
     Scene scene;
     SessionHistory empty;
     empty.currentIndex = 0;
     scene.Restore(empty);
-    RequireText(scene.ListText(), kEmptyList);
+    RequireListThatEndsBeforeItsIndex(scene, "0 4294967295 can 0 0\nback none\nforward none\nbefore none");
+    WKBackForwardListClear(WKPageGetBackForwardList(scene.page));
+    Require(WKBackForwardListGetForwardListCount(WKPageGetBackForwardList(scene.page)) == 4294967295u);
     RequireText(Describe(scene.Copy()), "index none provisional null");
 
     auto history = SavedThree();
     history.currentIndex = 3;
     scene.Restore(history);
-    RequireText(scene.ListText(), "3 0 can 1 0\nback '' https://example.test/c null\ncurrent none\nforward none");
+    constexpr const char* kThreeBeforeTheIndex = "3 4294967295 can 1 0\nback '' https://example.test/c null\nforward none\nbefore '' https://example.test/c null";
+    RequireListThatEndsBeforeItsIndex(scene, kThreeBeforeTheIndex);
+    Require(Faults([&] { WKBackForwardListClear(WKPageGetBackForwardList(scene.page)); }));
     Require(scene.Copy().currentIndex == 2);
 
     history.currentIndex = 4;
     Require(Faults([&] { scene.Restore(history); }));
-    RequireText(scene.ListText(), "3 0 can 1 0\nback '' https://example.test/c null\ncurrent none\nforward none");
+    RequireListThatEndsBeforeItsIndex(scene, kThreeBeforeTheIndex);
 }
 
 void TestPageAfterARestoredItem() {
@@ -446,7 +463,7 @@ void TestAnotherThread() {
     Require(EndsOnAnotherThread([&] { WKPageRestoreFromSessionStateWithoutNavigation(emptyPage, three.Get()); }));
     RequireText(empty.ListText(), kEmptyList);
     Require(!EndsOnAnotherThread([&] { WKPageRestoreFromSessionStateWithoutNavigation(emptyPage, withoutItems.Get()); }));
-    RequireText(empty.ListText(), kEmptyList);
+    Require(WKBackForwardListGetForwardListCount(WKPageGetBackForwardList(emptyPage)) == 4294967295u);
 
     const Scene scene;
     const auto* const page = scene.page;

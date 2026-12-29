@@ -651,7 +651,7 @@ void PageLoader::updateCanGoBackAndForward() {
     const PageLoadState::Transaction transaction(pageLoadState);
     const auto& list = static_cast<const BackForwardList&>(*page.backForwardList);
     pageLoadState.SetCanGoBack(list.BackCount() != 0);
-    pageLoadState.SetCanGoForward(list.ForwardCount() != 0);
+    pageLoadState.SetCanGoForward(list.ItemFromCurrent(1).Get() != nullptr);
 }
 
 void PageLoader::LogBackNavigation(std::size_t delta) {
