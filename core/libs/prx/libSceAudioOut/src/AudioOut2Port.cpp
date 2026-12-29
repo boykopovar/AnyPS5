@@ -223,13 +223,9 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
         }
         if (data != nullptr) {
             AudioOut2CapturedPort captured{index, port.generation, data, {}, {}, port.objectGain};
-            if (setPcm != nullptr) {
-                captured.pcm = *setPcm;
-                std::copy_n(port.volume, port.channels, captured.volume.begin());
-            } else if (snapshot) {
-                if (!ReadPortGrain(captured.pcm, port, data, context.grain)) continue;
-                std::copy_n(port.volume, port.channels, captured.volume.begin());
-            }
+            if (setPcm != nullptr) captured.pcm = *setPcm;
+            else if (snapshot && !ReadPortGrain(captured.pcm, port, data, context.grain)) continue;
+            std::copy_n(port.volume, port.channels, captured.volume.begin());
             grain.push_back(std::move(captured));
         }
     }
@@ -252,7 +248,7 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
             data = pcm.data();
         }
         const auto route = AudioOut2RouteForPort(port.type, port.channels);
-        const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
+        const float* volume = captured.volume.data();
         if (IsMonoObjectPort(port)) AccumulateObject(port, data, out, frames, volume[0], captured.objectGain);
         else if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
         else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker) AccumulatePort(port, data, out, frames, volume, context.padSpeakerFallbackGain);
@@ -280,13 +276,13 @@ static bool MarkBufferReused(const AudioOut2Port& setter) {
     if (setter.data == nullptr) return false;
     bool shared = false;
     for (auto& port : g_ports) {
-        if (!port.used || &port == &setter || port.context != setter.context) continue;
+        if (!port.used || port.context != setter.context) continue;
         for (auto& queued : port.queuedData) {
             if (queued.data != setter.data) continue;
             queued.reused = true;
-            shared = true;
+            if (&port != &setter) shared = true;
         }
-        if (port.repeatedData == setter.data) port.repeatedReused = true;
+        if (&port != &setter && port.repeatedData == setter.data) port.repeatedReused = true;
     }
     return shared;
 }

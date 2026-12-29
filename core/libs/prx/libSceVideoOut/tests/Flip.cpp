@@ -307,7 +307,10 @@ void testPs4Buffers() {
     ps5.pitch_in_pixel = 64;
     ps5.pixel_format = 0x8000000000000000ull;
     check(expectFailure([&] { sceVideoOutRegisterBuffers2(handle, 3, 5, &second, 1, &ps5, 0, nullptr); }).find("64 KiB alignment") != std::string::npos, "a PS5 buffer was accepted at 4 KiB alignment");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "flip rate 3 was refused before PS4 buffers were registered");
     check(sceVideoOutRegisterBuffers(handle, 0, pair, 2, &attribute) == 0, "the first PS4 set index is not 0");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "registering PS4 buffers changed the range of the flip rate");
+    check(sceVideoOutSetFlipRate(handle, 0) == 0, "flip rate 0 was refused after PS4 buffers were registered");
     void* const third[1] = {storage.data() + 49152};
     auto neighbour = attribute;
     neighbour.width = 48;
@@ -630,6 +633,8 @@ void testUnregisteredBuffer() {
     check(sceVideoOutUnregisterBuffers(handle, -1) == VIDEO_OUT_ERROR_INVALID_VALUE, "a negative set was unregistered");
     check(sceVideoOutUnregisterBuffers(handle, 1) == VIDEO_OUT_ERROR_INVALID_VALUE, "an unused set was unregistered");
     check(sceVideoOutUnregisterBuffers(handle, 0) == 0, "buffer unregistration failed");
+    ReachedFlipsWait_nid_no_patch(cfg, 0)->Wait();
+    check(expectFailure([&] { static_cast<void>(ReachedFlipsWait_nid_no_patch(cfg, 1)); }).find("never registered") != std::string::npos, "a wait for the reached flips of a buffer that was never registered was accepted");
     VideoOutBufferAttribute2 changed = attribute;
     changed.width = 32;
     for (const int set : {0, 3, 4, 100, -1}) {

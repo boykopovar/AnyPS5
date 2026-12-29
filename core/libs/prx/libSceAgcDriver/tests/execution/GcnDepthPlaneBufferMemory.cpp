@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -292,6 +293,57 @@ void TakenPlaneOverRetiredTiling(AgcDriver::VulkanDevice& device, const DepthFas
     }
 }
 
+struct PlaneStore {
+    std::byte* plane = nullptr;
+    std::size_t offset = 0;
+    std::size_t beforeRead = 0;
+    std::size_t reads = 0;
+};
+
+PlaneStore planeStore;
+
+void StoreTexel(std::byte* plane, std::size_t offset, float value) {
+    std::memcpy(plane + offset, &value, sizeof(value));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
+void StoreBeforePlaneRead(std::uint64_t address, std::size_t) {
+    if (address != reinterpret_cast<std::uintptr_t>(planeStore.plane) || ++planeStore.reads != planeStore.beforeRead) return;
+    StoreTexel(planeStore.plane, planeStore.offset, 0.875f);
+}
+
+void StoreDuringReload(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
+    constexpr VkExtent2D extent{512, 256};
+    const auto layout = Describe(second, extent);
+    const std::string what = "PS4 depth tile mode " + std::to_string(static_cast<int>(second)) + " reloaded over a retired surface in tile mode " + std::to_string(static_cast<int>(first)) + " with guest stores before and during the reload";
+    auto* plane = static_cast<std::byte*>(AllocateWatched(3u * Block));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) return;
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    Surface other{address, address + Block, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    other.gcnTileMode = first;
+    Surface drawn{address, address + 2u * Block, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    drawn.gcnTileMode = second;
+    Surface taking = other;
+    taking.gcnTileMode = second;
+    Draw(device, shaders, other, {}, extent, pixels);
+    DrawPattern(device, shaders, drawn, extent, pixels);
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
+    device.WaitIdle();
+    StoreTexel(plane, TexelOffset(layout, 1u, 1u), 0.875f);
+    planeStore = {plane, TexelOffset(layout, 2u, 1u), 2u, 0u};
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, &StoreBeforePlaneRead);
+    Draw(device, shaders, taking, {}, extent, pixels);
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+    Require(planeStore.reads == 2u, what + ": the bind read the plane " + std::to_string(planeStore.reads) + " times, not once for the written unit and once for the reload");
+    RequireDrawAgainstPlane(pixels, plane, layout, what);
+    AgcDriver::GuestMemory::Unwatch(address, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto refreshes = AgcDriver::Graphics::StorageTexture::OwnRefreshWork();
+    Draw(device, shaders, taking, {}, extent, pixels);
+    Require(AgcDriver::Graphics::StorageTexture::OwnRefreshWork() == refreshes, what + ": the snapshot of the reloaded plane differs from guest memory");
+}
+
 void UnwatchedTileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
     constexpr VkExtent2D extent{512, 256};
     const auto firstLayout = Describe(first, extent);
@@ -330,6 +382,8 @@ int main() {
         TileModeSwitchWithOtherStencil(*device, shaders, Modes[1], Modes[0]);
         TakenPlaneOverRetiredTiling(*device, shaders, Modes[0], Modes[1]);
         TakenPlaneOverRetiredTiling(*device, shaders, Modes[1], Modes[0]);
+        StoreDuringReload(*device, shaders, Modes[0], Modes[1]);
+        StoreDuringReload(*device, shaders, Modes[1], Modes[0]);
         UnwatchedTileModeSwitch(*device, shaders, Modes[0], Modes[1]);
         if (!AgcDriver::GuestMemory::WriteWatched()) std::puts("guest memory is not write-watched here: a guest write into a PS4 depth plane is not exercised");
         std::puts("GCN depth plane buffer memory tests passed");

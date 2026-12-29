@@ -155,8 +155,12 @@ bool TryFrameGeometry(const VdecCoreConfigInfo& config, Geometry& geometry) {
     geometry.dpb = config.maxDpbFrameCount > 0 && config.maxDpbFrameCount <= MaxDpbFrameCount ? static_cast<std::uint32_t>(config.maxDpbFrameCount) : MaxDpbFrameCount;
     geometry.horizontalAlign = config.horizontalAlign > 0 ? static_cast<std::uint32_t>(config.horizontalAlign) : DefaultHorizontalAlign;
     std::uint64_t pitch = 0;
+    std::uint64_t outputPitch = 0;
     std::uint64_t height = 0;
-    if (!AlignUp64(geometry.width, geometry.horizontalAlign, pitch) || !AlignUp64(geometry.height, FrameHeightAlign, height)) return false;
+    if (!AlignUp64(geometry.width, geometry.horizontalAlign, pitch) ||
+        !AlignUp64(geometry.width, OutputPitchAlign, outputPitch) ||
+        !AlignUp64(geometry.height, FrameHeightAlign, height)) return false;
+    pitch = std::max(pitch, outputPitch);
     if (pitch > std::numeric_limits<std::uint32_t>::max() || height > std::numeric_limits<std::uint32_t>::max()) return false;
     if (height != 0 && pitch > std::numeric_limits<std::uint64_t>::max() / height) return false;
     const std::uint64_t pixels = pitch * height;

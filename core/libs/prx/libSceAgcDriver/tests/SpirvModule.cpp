@@ -350,6 +350,98 @@ void testUnusedWideConstantsLeaveWithTheirType() {
     }
 }
 
+void testUncalledFunctionsAreRemoved() {
+    for (const bool entryPoint : {false, true}) {
+        for (const bool called : {false, true}) {
+            SpirvModule module;
+            module.EmitCapability(spv::CapabilityShader);
+            const auto typeVoid = module.Type(spv::OpTypeVoid);
+            const auto typeBool = module.Type(spv::OpTypeBool);
+            const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+            const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+            const auto typeMain = module.Type(spv::OpTypeFunction, typeVoid);
+            const auto typeHelper = module.Type(spv::OpTypeFunction, typeU32, typeU32);
+            const auto condition = module.Constant(called ? spv::OpConstantTrue : spv::OpConstantFalse, typeBool);
+            const auto output = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+            const auto mainId = module.AllocateId();
+            const auto outer = module.AllocateId();
+            const auto inner = module.AllocateId();
+            const auto global = module.AllocateId();
+            const auto globalCallee = module.AllocateId();
+            const std::set<std::uint32_t> helpers{outer, inner};
+            module.AddName(outer, "outer");
+            module.AddName(inner, "inner");
+            if (entryPoint) module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {output});
+
+            const auto call = [&](std::uint32_t function, std::uint32_t argument) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpFunctionCall, typeU32, result, function, argument);
+                return result;
+            };
+            const auto helper = [&](std::uint32_t function, auto&& body) {
+                module.AddFunction(spv::OpFunction, typeU32, function, spv::FunctionControlMaskNone, typeHelper);
+                const auto parameter = module.AllocateId();
+                module.AddFunction(spv::OpFunctionParameter, typeU32, parameter);
+                module.AddFunction(spv::OpLabel, module.AllocateId());
+                module.AddFunction(spv::OpReturnValue, body(parameter));
+                module.AddFunction(spv::OpFunctionEnd);
+            };
+            helper(inner, [&](std::uint32_t parameter) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpIAdd, typeU32, result, parameter, parameter);
+                return result;
+            });
+            helper(outer, [&](std::uint32_t parameter) { return call(inner, parameter); });
+            helper(globalCallee, [&](std::uint32_t parameter) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpISub, typeU32, result, parameter, parameter);
+                return result;
+            });
+            helper(global, [&](std::uint32_t parameter) {
+                module.AddFunction(spv::OpStore, output, parameter);
+                return call(globalCallee, parameter);
+            });
+
+            const auto then = module.AllocateId();
+            const auto merge = module.AllocateId();
+            module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeMain);
+            module.AddFunction(spv::OpLabel, module.AllocateId());
+            const auto value = module.AllocateId();
+            module.AddFunction(spv::OpLoad, typeU32, value, output);
+            module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+            module.AddFunction(spv::OpBranchConditional, condition, then, merge);
+            module.AddFunction(spv::OpLabel, then);
+            module.AddFunction(spv::OpStore, output, call(outer, value));
+            module.AddFunction(spv::OpBranch, merge);
+            module.AddFunction(spv::OpLabel, merge);
+            module.AddFunction(spv::OpReturn);
+            module.AddFunction(spv::OpFunctionEnd);
+
+            const auto specialized = SpecializeSpirv(module.Finalize());
+            std::set<std::uint32_t> functions;
+            std::set<std::uint32_t> named;
+            std::size_t parameters = 0;
+            std::size_t ends = 0;
+            for (std::size_t cursor = 5; cursor < specialized.size(); cursor += specialized[cursor] >> 16u) {
+                if ((specialized[cursor] >> 16u) == 0u) break;
+                const auto op = specialized[cursor] & 0xffffu;
+                if (op == spv::OpFunction) functions.insert(specialized[cursor + 2u]);
+                if (op == spv::OpName && helpers.contains(specialized[cursor + 1u])) named.insert(specialized[cursor + 1u]);
+                if (op == spv::OpFunctionParameter) ++parameters;
+                if (op == spv::OpFunctionEnd) ++ends;
+            }
+            const bool kept = called || !entryPoint;
+            check(functions.contains(mainId), "the entry function was removed");
+            check(functions.contains(outer) == kept, kept ? "a function was removed that is called, or whose module has no entry point" : "a function that nothing calls was kept");
+            check(functions.contains(inner) == kept, kept ? "a function that a called function calls was removed, or one whose module has no entry point" : "a function that only an uncalled function calls was kept");
+            check(functions.contains(global) && functions.contains(globalCallee), "a function that nothing calls was removed with its use of a global variable");
+            check(named == (kept ? helpers : std::set<std::uint32_t>{}), "the names do not match the functions that are left");
+            check(ends == functions.size() && parameters + 1u == functions.size(), "a function was removed in part");
+            check(SpecializeSpirv(specialized) == specialized, "specializing a module without its uncalled functions changed it again");
+        }
+    }
+}
+
 void testEmittedWordsAreStable() {
     SpirvModule module;
     const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
@@ -1956,6 +2048,7 @@ int main() {
     testModulesAreIndependent();
     testIdsStayUniqueBeyondCacheCapacity();
     testUnusedWideConstantsLeaveWithTheirType();
+    testUncalledFunctionsAreRemoved();
     testEmittedWordsAreStable();
     testBlockBallotsOfOnePredicateShareOneBallot();
     testInternedSpirvSharesEqualWords();

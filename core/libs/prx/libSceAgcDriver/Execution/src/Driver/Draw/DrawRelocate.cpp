@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -338,6 +339,7 @@ std::shared_ptr<DrawEntry> Driver::relocateDrawEntry(const std::shared_ptr<DrawE
             copy->dataSlots = variant->dataSlots;
             copy->flatBinding = variant->flatBinding;
             copy->pushOffset = variant->pushOffset;
+            copy->specializedSelectors = variant->specializedSelectors;
             copy->vertexInfo = variant->vertexInfo;
             for (const auto& move : moves) {
                 if (move.program != i) continue;
@@ -369,7 +371,7 @@ void Driver::applyShaderDataPatches(DispatchVariant& variant, const std::vector<
         if (binding < rebased->bindings.size() && word < rebased->bindings[binding].guestDescriptor.size()) rebased->bindings[binding].guestDescriptor[word] = value;
     }
     if (dataWords != nullptr) writeDataWords(*rebased, variant, *dataWords);
-    variant.compiled = std::move(rebased);
+    variant.compiled = Graphics::RecordCopiedGraphicsPipelineStage(*variant.compiled, std::move(rebased));
     variant.shaderDataPatches.clear();
     variant.descriptorPatches.clear();
 }

@@ -1,5 +1,6 @@
 #include "prx/libSceOpusCeltEnc/include/Api.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
@@ -14,6 +15,15 @@
 #include <stdexcept>
 #include <thread>
 #include <opus.h>
+#include <opus_multistream.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -34,9 +44,120 @@ void RequireThrows(TFunction function) {
     std::abort();
 }
 
+template <typename TFunction>
+void RequireGuestFault(TFunction function) {
+    try { function(); } catch (const GuestFaultError&) { return; }
+    std::abort();
+}
+
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+std::uint8_t* MapPages(std::size_t bytes, bool writable) {
+#ifdef _WIN32
+    const DWORD protection = writable ? PAGE_READWRITE : PAGE_READONLY;
+    return static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, protection));
+#else
+    const int protection = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void* memory = mmap(nullptr, bytes, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(memory);
+#endif
+}
+
+void UnmapPages(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, bytes);
+#endif
+}
+
+bool ProtectReadOnly(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    return VirtualProtect(memory, bytes, PAGE_READONLY, &previous) != 0;
+#else
+    return mprotect(memory, bytes, PROT_READ) == 0;
+#endif
+}
+
+bool ProtectReadWrite(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    return VirtualProtect(memory, bytes, PAGE_READWRITE, &previous) != 0;
+#else
+    return mprotect(memory, bytes, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
 template <std::size_t Size>
 OpusCeltEncoder* ToState(std::array<std::uint8_t, Size>& block) {
     return reinterpret_cast<OpusCeltEncoder*>(block.data());
+}
+
+void RequireGuestStatePointers(int callerApplication) {
+    constexpr std::size_t stateBytes = 728;
+    constexpr std::uint32_t errorBase = 0x813F0000u;
+    auto* const unmapped = reinterpret_cast<OpusCeltEncoder*>(static_cast<std::uintptr_t>(0x10));
+    Require(sceOpusCeltEncCreate(nullptr, 48000, 2, callerApplication) == static_cast<int>(errorBase + 0x01));
+    Require(sceOpusCeltEncDestroy(nullptr) == static_cast<int>(errorBase + 0x01));
+    Require(sceOpusCeltEncCreate(unmapped, 0, 2, callerApplication) == static_cast<int>(errorBase + 0x10));
+    RequireGuestFault([&] { sceOpusCeltEncCreate(unmapped, 48000, 2, callerApplication); });
+    RequireGuestFault([&] { sceOpusCeltEncDestroy(unmapped); });
+
+    const std::size_t page = PageBytes();
+    std::uint8_t* readOnly = MapPages(page, true);
+    Require(readOnly != nullptr);
+    std::memset(readOnly, 0x5A, page);
+    Require(ProtectReadOnly(readOnly, page));
+    RequireGuestFault([&] { sceOpusCeltEncCreate(reinterpret_cast<OpusCeltEncoder*>(readOnly), 48000, 2, callerApplication); });
+    Require(readOnly[0] == 0x5A && readOnly[stateBytes - 1] == 0x5A);
+    Require(sceOpusCeltEncDestroy(reinterpret_cast<OpusCeltEncoder*>(readOnly)) == static_cast<int>(errorBase + 0x16));
+    UnmapPages(readOnly, page);
+
+    std::uint8_t* liveReadOnly = MapPages(page, true);
+    Require(liveReadOnly != nullptr);
+    std::memset(liveReadOnly, 0x5A, page);
+    Require(sceOpusCeltEncCreate(reinterpret_cast<OpusCeltEncoder*>(liveReadOnly), 48000, 1, callerApplication) == 0);
+    Require(ProtectReadOnly(liveReadOnly, page));
+    RequireGuestFault([&] { sceOpusCeltEncDestroy(reinterpret_cast<OpusCeltEncoder*>(liveReadOnly)); });
+    Require(ProtectReadWrite(liveReadOnly, page));
+    Require(sceOpusCeltEncDestroy(reinterpret_cast<OpusCeltEncoder*>(liveReadOnly)) == 0);
+    UnmapPages(liveReadOnly, page);
+
+    std::uint8_t* partial = MapPages(page * 2, true);
+    Require(partial != nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(partial + page, page, MEM_DECOMMIT) != 0);
+#else
+    Require(munmap(partial + page, page) == 0);
+#endif
+    std::uint8_t* straddling = partial + page - 16;
+    std::memset(partial, 0x5A, page);
+    RequireGuestFault([&] { sceOpusCeltEncCreate(reinterpret_cast<OpusCeltEncoder*>(straddling), 48000, 2, callerApplication); });
+    Require(straddling[0] == 0x5A && straddling[15] == 0x5A);
+    RequireGuestFault([&] { sceOpusCeltEncDestroy(reinterpret_cast<OpusCeltEncoder*>(straddling)); });
+    Require(straddling[0] == 0x5A && straddling[15] == 0x5A);
+#ifdef _WIN32
+    VirtualFree(partial, 0, MEM_RELEASE);
+#else
+    munmap(partial, page);
+#endif
+
+    std::array<std::uint8_t, 1024> valid{};
+    valid.fill(0x5A);
+    Require(sceOpusCeltEncCreate(ToState(valid), 48000, 2, callerApplication) == 0);
+    Require(sceOpusCeltEncDestroy(ToState(valid)) == 0);
 }
 
 std::uint32_t Word(const std::uint8_t* data, std::size_t offset) {
@@ -135,6 +256,169 @@ void SetWord(std::uint8_t* data, std::size_t offset, std::uint32_t value) {
 
 int EncoderError(std::uint32_t offset) {
     return static_cast<int>(0x813F0000u + offset);
+}
+
+struct MultistreamCreateCase {
+    int sampleRate;
+    int streams;
+    int coupledStreams;
+    std::array<std::uint8_t, 12> mapping;
+    bool createEx;
+};
+
+void RequireCreatedMultistreamState(const std::uint8_t* state, std::size_t stateBytes, std::uint8_t canary) {
+    constexpr std::size_t multistreamStateBytes = 0x2A0u;
+    constexpr std::size_t markerOffset = 0x98u;
+    std::uint32_t marker = 0;
+    std::memcpy(&marker, state + markerOffset, sizeof marker);
+    Require(marker == 0x17B2u);
+    for (std::size_t offset = 0; offset < multistreamStateBytes; ++offset) {
+        if (offset >= markerOffset && offset < markerOffset + sizeof marker) continue;
+        Require(state[offset] == 0);
+    }
+    for (std::size_t offset = multistreamStateBytes; offset < stateBytes; ++offset) Require(state[offset] == canary);
+}
+
+void RequireMultistreamCreate(int callerApplication) {
+    constexpr int codecApplication = OPUS_APPLICATION_RESTRICTED_CELT;
+    constexpr std::size_t stateBytes = 1024;
+    constexpr std::uint8_t canary = 0x5A;
+    const std::array<std::uint8_t, 12> identity{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const std::array<MultistreamCreateCase, 10> cases{{
+        {8000, 1, 0, identity, false},
+        {12000, 1, 1, identity, true},
+        {16000, 2, 0, identity, false},
+        {24000, 2, 1, identity, true},
+        {48000, 2, 1, {2, 1, 0}, false},
+        {48000, 3, 1, identity, true},
+        {48000, 4, 2, identity, false},
+        {48000, 6, 6, identity, true},
+        {48000, 12, 0, identity, false},
+        {48000, 8, 4, identity, true},
+    }};
+
+    std::uint32_t context = 0;
+    Require(sceOpusCeltEncInitialize(&context) == 0);
+
+    for (const auto& testCase : cases) {
+        std::array<std::uint8_t, stateBytes> state{};
+        state.fill(canary);
+        const int channels = testCase.streams + testCase.coupledStreams;
+        errno = 71;
+        const int created = testCase.createEx
+            ? sceOpusCeltMultistreamEncCreateEx(&context, ToMultistreamState(state), testCase.sampleRate, testCase.streams, testCase.coupledStreams, testCase.mapping.data(), callerApplication)
+            : sceOpusCeltMultistreamEncCreate(ToMultistreamState(state), testCase.sampleRate, testCase.streams, testCase.coupledStreams, testCase.mapping.data(), callerApplication);
+        Require(created == 0);
+        Require(errno == 71);
+        RequireCreatedMultistreamState(state.data(), state.size(), canary);
+        RequireThrows([&] { sceOpusCeltMultistreamEncCtl(ToMultistreamState(state), 4000); });
+        Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(state), 3999) == EncoderError(0x08));
+        int opusError = OPUS_OK;
+        OpusMSEncoder* reference = opus_multistream_encoder_create(testCase.sampleRate, channels, testCase.streams, testCase.coupledStreams, testCase.mapping.data(), codecApplication, &opusError);
+        Require(reference != nullptr && opusError == OPUS_OK);
+        opus_multistream_encoder_destroy(reference);
+    }
+
+    std::array<std::uint8_t, stateBytes> replaced{};
+    replaced.fill(canary);
+    Require(sceOpusCeltMultistreamEncCreate(ToMultistreamState(replaced), 48000, 1, 0, identity.data(), callerApplication) == 0);
+    Require(sceOpusCeltMultistreamEncCreateEx(&context, ToMultistreamState(replaced), 24000, 2, 1, identity.data(), callerApplication) == 0);
+    RequireCreatedMultistreamState(replaced.data(), replaced.size(), canary);
+
+    std::array<std::uint8_t, stateBytes> untouched{};
+    untouched.fill(canary);
+    Require(sceOpusCeltMultistreamEncCreate(ToMultistreamState(untouched), 48000, 2, 1, identity.data(), OPUS_APPLICATION_VOIP) == EncoderError(0x11));
+    Require(untouched[0] == canary && untouched[0x98] == canary && untouched[0x2A0] == canary);
+
+    const std::uint32_t unknownContext = 0xFFFFFFFFu;
+    RequireThrows([&] { sceOpusCeltMultistreamEncCreateEx(&unknownContext, ToMultistreamState(untouched), 48000, 1, 0, identity.data(), callerApplication); });
+    Require(untouched[0] == canary && untouched[0x98] == canary);
+
+    auto* const unmapped = reinterpret_cast<OpusCeltMultistreamEncoder*>(static_cast<std::uintptr_t>(0x10));
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreate(unmapped, 48000, 1, 0, identity.data(), callerApplication); });
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreateEx(&context, unmapped, 48000, 1, 0, identity.data(), callerApplication); });
+
+    const std::size_t page = PageBytes();
+    std::uint8_t* readOnly = MapPages(page, true);
+    Require(readOnly != nullptr);
+    std::memset(readOnly, canary, page);
+    Require(ProtectReadOnly(readOnly, page));
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreate(reinterpret_cast<OpusCeltMultistreamEncoder*>(readOnly), 48000, 1, 0, identity.data(), callerApplication); });
+    Require(readOnly[0] == canary && readOnly[0x2A0 - 1] == canary);
+    UnmapPages(readOnly, page);
+
+    RequireThrows([&] { sceOpusCeltEncTerminate(&context); });
+}
+
+void RequireCrossKindReuse(int callerApplication) {
+    constexpr std::size_t stateBytes = 1024;
+    constexpr std::uint8_t canary = 0x5A;
+    const std::array<std::uint8_t, 12> identity{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    std::array<std::int16_t, 1920> pcm{};
+    std::array<std::uint8_t, 1500> packet{};
+
+    std::uint32_t singleContext = 0;
+    std::uint32_t multistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&singleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&multistreamContext) == 0);
+
+    std::array<std::uint8_t, stateBytes> singleThenMultistream{};
+    singleThenMultistream.fill(canary);
+    Require(sceOpusCeltEncCreateEx(&singleContext, ToState(singleThenMultistream), 48000, 2, callerApplication) == 0);
+    Require(sceOpusCeltEncEncode(ToState(singleThenMultistream), pcm.data(), 960, packet.data(), static_cast<int>(packet.size())) > 0);
+    Require(sceOpusCeltMultistreamEncCreateEx(&multistreamContext, ToMultistreamState(singleThenMultistream), 48000, 2, 1, identity.data(), callerApplication) == 0);
+    std::uint32_t reusedMarker = 0;
+    std::memcpy(&reusedMarker, singleThenMultistream.data() + 0x98, sizeof reusedMarker);
+    Require(reusedMarker == 0x17B2u);
+    Require(sceOpusCeltEncDestroy(ToState(singleThenMultistream)) == EncoderError(0x16));
+    Require(sceOpusCeltEncTerminate(&singleContext) == 0);
+    RequireThrows([&] { sceOpusCeltEncTerminate(&multistreamContext); });
+
+    std::uint32_t reusedSingleContext = 0;
+    std::uint32_t reusedMultistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&reusedSingleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&reusedMultistreamContext) == 0);
+    std::array<std::uint8_t, stateBytes> multistreamThenSingle{};
+    multistreamThenSingle.fill(canary);
+    Require(sceOpusCeltMultistreamEncCreateEx(&reusedMultistreamContext, ToMultistreamState(multistreamThenSingle), 48000, 2, 1, identity.data(), callerApplication) == 0);
+    Require(sceOpusCeltEncCreateEx(&reusedSingleContext, ToState(multistreamThenSingle), 48000, 2, callerApplication) == 0);
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(multistreamThenSingle), 4000) == EncoderError(0x16));
+    Require(sceOpusCeltEncEncode(ToState(multistreamThenSingle), pcm.data(), 960, packet.data(), static_cast<int>(packet.size())) > 0);
+    Require(sceOpusCeltEncTerminate(&reusedMultistreamContext) == 0);
+    Require(sceOpusCeltEncDestroy(ToState(multistreamThenSingle)) == 0);
+    Require(sceOpusCeltEncTerminate(&reusedSingleContext) == 0);
+
+    std::uint32_t faultSingleContext = 0;
+    std::uint32_t faultMultistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&faultSingleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&faultMultistreamContext) == 0);
+    const std::size_t page = PageBytes();
+    std::uint8_t* live = MapPages(page, true);
+    Require(live != nullptr);
+    std::memset(live, canary, page);
+    Require(sceOpusCeltEncCreateEx(&faultSingleContext, reinterpret_cast<OpusCeltEncoder*>(live), 48000, 1, callerApplication) == 0);
+    Require(ProtectReadOnly(live, page));
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreateEx(&faultMultistreamContext, reinterpret_cast<OpusCeltMultistreamEncoder*>(live), 48000, 1, 0, identity.data(), callerApplication); });
+    Require(ProtectReadWrite(live, page));
+    Require(sceOpusCeltEncEncode(reinterpret_cast<OpusCeltEncoder*>(live), pcm.data(), 960, packet.data(), static_cast<int>(packet.size())) > 0);
+    Require(sceOpusCeltEncDestroy(reinterpret_cast<OpusCeltEncoder*>(live)) == 0);
+    Require(sceOpusCeltEncTerminate(&faultSingleContext) == 0);
+    Require(sceOpusCeltEncTerminate(&faultMultistreamContext) == 0);
+
+    std::uint32_t faultReuseSingleContext = 0;
+    std::uint32_t faultReuseMultistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&faultReuseSingleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&faultReuseMultistreamContext) == 0);
+    std::uint8_t* liveMultistream = MapPages(page, true);
+    Require(liveMultistream != nullptr);
+    std::memset(liveMultistream, canary, page);
+    Require(sceOpusCeltMultistreamEncCreateEx(&faultReuseMultistreamContext, reinterpret_cast<OpusCeltMultistreamEncoder*>(liveMultistream), 48000, 1, 0, identity.data(), callerApplication) == 0);
+    Require(ProtectReadOnly(liveMultistream, page));
+    RequireGuestFault([&] { sceOpusCeltEncCreateEx(&faultReuseSingleContext, reinterpret_cast<OpusCeltEncoder*>(liveMultistream), 48000, 1, callerApplication); });
+    Require(ProtectReadWrite(liveMultistream, page));
+    RequireThrows([&] { sceOpusCeltMultistreamEncCtl(reinterpret_cast<OpusCeltMultistreamEncoder*>(liveMultistream), 4000); });
+    UnmapPages(live, page);
+    UnmapPages(liveMultistream, page);
 }
 
 void RequireEarlyAnswers(int callerApplication) {
@@ -616,7 +900,10 @@ int main() {
     Require(sceOpusCeltEncDestroy(ToState(liveState)) == 0);
     RequireCtl(callerApplication, codecApplication);
     RequireEarlyAnswers(callerApplication);
+    RequireMultistreamCreate(callerApplication);
+    RequireCrossKindReuse(callerApplication);
     RequireConcurrentDestroyAndIndependentEncoders(callerApplication, codecApplication);
+    RequireGuestStatePointers(callerApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }

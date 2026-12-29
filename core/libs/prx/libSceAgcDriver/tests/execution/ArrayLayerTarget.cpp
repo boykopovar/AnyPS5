@@ -55,6 +55,8 @@ constexpr std::uint32_t Side = 128;
 constexpr std::uint32_t Layers = 4;
 constexpr std::size_t LayerBytes = 65536;
 constexpr std::size_t SurfaceBytes = LayerBytes * Layers;
+constexpr std::uint32_t LongArrayLayers = 32;
+constexpr std::size_t LongArrayBytes = LayerBytes * LongArrayLayers;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
@@ -105,35 +107,35 @@ std::string Hex(std::uint32_t value) {
 
 class GuestBlock {
 public:
-    explicit GuestBlock(std::size_t registeredBytes = SurfaceBytes, std::size_t registeredOffset = 0, bool commitAll = true) : registeredOffset(registeredOffset) {
+    explicit GuestBlock(std::size_t registeredBytes = SurfaceBytes, std::size_t registeredOffset = 0, bool commitAll = true, std::size_t surfaceBytes = SurfaceBytes) : surfaceBytes(surfaceBytes), registeredOffset(registeredOffset) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(SurfaceBytes, LayerBytes));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? SurfaceBytes : registeredBytes, PAGE_READWRITE, commitAll ? SurfaceBytes : registeredBytes);
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(surfaceBytes, LayerBytes));
+        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? surfaceBytes : registeredBytes, PAGE_READWRITE, commitAll ? surfaceBytes : registeredBytes);
 #else
-        void* mapped = mmap(nullptr, SurfaceBytes + LayerBytes, commitAll ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, surfaceBytes + LayerBytes, commitAll ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + LayerBytes - 1) & ~(static_cast<std::uintptr_t>(LayerBytes) - 1);
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned + SurfaceBytes != begin + SurfaceBytes + LayerBytes) munmap(reinterpret_cast<void*>(aligned + SurfaceBytes), begin + LayerBytes - aligned);
+            if (aligned + surfaceBytes != begin + surfaceBytes + LayerBytes) munmap(reinterpret_cast<void*>(aligned + surfaceBytes), begin + LayerBytes - aligned);
             block = reinterpret_cast<std::uint8_t*>(aligned);
             if (!commitAll) Require(mprotect(block + registeredOffset, registeredBytes, PROT_READ | PROT_WRITE) == 0, "cannot commit the active array slice");
-            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? SurfaceBytes : registeredBytes);
+            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? surfaceBytes : registeredBytes);
         }
 #endif
         Require(block != nullptr, "array layer target: cannot allocate the guest block");
-        if (!commitAll) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), SurfaceBytes);
+        if (!commitAll) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), surfaceBytes);
         GuestAllocations::Mutation().Add(block + registeredOffset, registeredBytes, true, true, true);
     }
 
     ~GuestBlock() {
         if (registered) GuestAllocations::Mutation().Remove(block + registeredOffset);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, SurfaceBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(block, SurfaceBytes);
+        GuestArena::GuestArenaReset_nid_postfix(block, surfaceBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, surfaceBytes);
 #else
-        munmap(block, SurfaceBytes);
-        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, SurfaceBytes);
+        munmap(block, surfaceBytes);
+        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, surfaceBytes);
 #endif
     }
 
@@ -148,6 +150,7 @@ public:
 
 private:
     std::uint8_t* block = nullptr;
+    std::size_t surfaceBytes = SurfaceBytes;
     std::size_t registeredOffset = 0;
     bool registered = true;
 };
@@ -634,6 +637,56 @@ void LayerBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uin
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+bool LayerBorrowBesideUpload(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t slice) {
+    constexpr auto swizzleMode = static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::Linear);
+    const auto surface = AddressOf(texels);
+    const auto target = surface + slice * LayerBytes;
+    const auto written = slice + 1u;
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    auto* sliceTexels = reinterpret_cast<std::uint32_t*>(texels + slice * LayerBytes);
+    const auto inGuest = [&](float value) { return std::count(sliceTexels, sliceTexels + LayerBytes / sizeof(std::uint32_t), bits(value)); };
+    const auto name = "layer borrow beside an upload, slice " + std::to_string(slice);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), LongArrayBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, LongArrayBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    DrawSlice(device, surface, slice, swizzleMode, true, LongArrayLayers - 1u);
+    StorageTexture::FlushPending(surface, LongArrayBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::CollectWrites(surface, LongArrayBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) {
+        LoadLayer(device, surface, layer, swizzleMode, LongArrayLayers - 1u);
+        RequireOutput(layer == slice ? bits(Drawn) : Initial, Initial, name + ": slice " + std::to_string(layer) + " after the stored draw");
+    }
+    DrawSlice(device, surface, slice, swizzleMode, true, LongArrayLayers - 1u, ScissorWidth, 0.5f, false);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels + written * LayerBytes), LayerBytes / sizeof(std::uint32_t), bits(0.125f));
+    AgcDriver::GuestMemory::CollectWrites(surface + written * LayerBytes, LayerBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (!AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, LongArrayBytes) || !AgcDriver::GuestMemory::Watched(surface, LongArrayBytes)) {
+        StorageTexture::FlushPending(surface, LongArrayBytes, nullptr, "test");
+        device.WaitIdle();
+        return false;
+    }
+    const auto own = StorageTexture::FindPending(target, LayerBytes);
+    Require(own != nullptr && own->Descriptor().dimension == TextureDimension::k2D && inGuest(0.5f) == 0, name + ": the draw into the slice is not pending in the slice's own image");
+    auto& code = StoreCodes[slice];
+    code = {0x7e020280, 0x7e040280u | slice, 0x7e0602ff, bits(0.75f), 0xf0201128, 0x00010300, 0xbf810000};
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto descriptor = SurfaceDescriptor(surface, swizzleMode, Type2DArray, LongArrayLayers - 1u);
+    std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
+    Dispatch(device, code, userData, false);
+    StorageTexture::FlushPending(target, LayerBytes, nullptr, "test");
+    device.WaitIdle();
+    Require(inGuest(0.75f) == Threads && inGuest(0.5f) == ScissorWidth * (Side - 1u), name + ": " + std::to_string(inGuest(0.75f)) + " texels of the store through the array and " + std::to_string(inGuest(0.5f)) + " of the draw before it are in guest memory, expected " + std::to_string(Threads) + " and " + std::to_string(ScissorWidth * (Side - 1u)));
+    LoadLayer(device, surface, slice, swizzleMode, LongArrayLayers - 1u);
+    RequireOutput(bits(0.75f), bits(0.75f), name + " read through the array after the store");
+    LoadLayer(device, surface, written, swizzleMode, LongArrayLayers - 1u);
+    RequireOutput(bits(0.125f), bits(0.125f), name + ": the slice the CPU wrote");
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    return true;
+}
+
 void LayerViewBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzleMode) {
     const auto surface = AddressOf(texels);
     const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
@@ -1045,6 +1098,18 @@ int main(int argc, char** argv) {
             LayerBorrowFallback(*device, block.Data(), "an image of another format", LayerBytes, Side, Color8888UnormInfo, VK_FORMAT_R8G8B8A8_UNORM, 0.2f, 0x33333333u, 1u);
             LayerViewBorrow(*device, block.Data(), TileR64KBX);
             std::puts("array layer borrow tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--borrow-beside-upload") == 0) {
+            const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if (context.driverId == VK_DRIVER_ID_MESA_LLVMPIPE) AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+            GuestBlock longArray(LongArrayBytes, 0, true, LongArrayBytes);
+            for (std::uint32_t slice = 0; slice + 1u < Layers; ++slice) {
+                if (LayerBorrowBesideUpload(*device, longArray.Data(), slice)) continue;
+                std::puts("array layer borrow beside an upload: skipped, imported memory does not stay write watched here");
+                return VulkanTestSkipped;
+            }
+            std::puts("array layer borrow beside an upload tests passed");
             return 0;
         }
         Run(*device, block.Data(), TileR64KBX);

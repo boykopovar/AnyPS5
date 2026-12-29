@@ -186,6 +186,24 @@ class SelectionTests(FeatureRequired):
         self.assertTrue(trace.overlaps(event, 0x1800, 0x1000))
         self.assertFalse(trace.overlaps(event, 0x2000, 0x1000))
 
+    def test_summary_counts_operations_before_the_latest_event_limit(self):
+        events = [trace.MappingEvent(1, "reserve", 0x1000, 0x1000, "reserve 0x1000+0x1000"),
+                  trace.MappingEvent(2, "protect", 0x1000, 0x1000, "protect 0x1000+0x1000"),
+                  trace.MappingEvent(3, "protect", 0x1000, 0x1000, "protect 0x1000+0x1000"),
+                  trace.MappingEvent(4, "unmap", 0x1000, 0x1000, "unmap 0x1000+0x1000")]
+        output = trace.render_events(events, "run.log", 0x1000, 0x1000, 1, summary=True)
+        self.assertIn("  reserve: 1 (lines 1-1)", output)
+        self.assertIn("  protect: 2 (lines 2-3)", output)
+        self.assertIn("  unmap: 1 (lines 4-4)", output)
+        self.assertIn("Showing the last 1 of 4 matching events.", output)
+        self.assertIn("line 4: unmap 0x1000+0x1000", output)
+        self.assertNotIn("line 2:", output)
+        self.assertNotIn("line 3:", output)
+        self.assertLess(output.index("  protect:"), output.index("  unmap:"))
+        self.assertLess(output.index("  unmap:"), output.index("  reserve:"))
+        plain = trace.render_events(events, "run.log", 0x1000, 0x1000, 1)
+        self.assertNotIn("Operations over all matching events", plain)
+
     def test_render_without_limit_truncation(self):
         output = trace.render_events(self.events, "run.log", 0x1800, 0x100, 10)
         self.assertNotIn("Showing the last", output)

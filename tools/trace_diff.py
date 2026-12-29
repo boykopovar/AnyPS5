@@ -48,7 +48,7 @@ def digest_capture(path, window):
     return trace_digest.digest(trace, None, None, 0, None), selected
 
 
-def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
+def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None, direction="both", coverage=False):
     a, a_window = digest_capture(a_path, a_frames)
     b, b_window = digest_capture(b_path, b_frames)
     windowed = a_window is not None or b_window is not None
@@ -78,6 +78,10 @@ def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
         slice_a = a_slices.get(name, 0.0)
         slice_b = b_slices.get(name, 0.0)
         slices.append({"name": name, "a_ms_per_frame": slice_a, "b_ms_per_frame": slice_b, "delta_ms_per_frame": slice_b - slice_a})
+    if direction == "increase":
+        slices = [row for row in slices if row["delta_ms_per_frame"] > 0]
+    elif direction == "decrease":
+        slices = [row for row in slices if row["delta_ms_per_frame"] < 0]
     slices.sort(key=lambda row: (-abs(row["delta_ms_per_frame"]), row["name"]))
 
     result = {"a": str(a_path), "b": str(b_path), "frames": {"a": a["frames"], "b": b["frames"]},
@@ -87,7 +91,21 @@ def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
     event_loss = {"a": a.get("event_loss", []), "b": b.get("event_loss", [])}
     if windowed or any(event_loss.values()):
         result["event_loss"] = event_loss
+    if coverage:
+        result["coverage"] = coverage_section(a, b)
     return result
+
+
+def coverage_section(a, b):
+    sides = {}
+    for side, digest in (("a", a), ("b", b)):
+        rows = [row for row in digest["threads"] if "untraced_ms_per_frame" in row or "folded_ms_per_frame" in row]
+        sides[side] = {"missing": not digest["threads"],
+                       "threads": len({row["thread"] for row in rows}),
+                       "untraced_ms_per_frame": sum(row.get("untraced_ms_per_frame", 0.0) for row in rows),
+                       "folded_ms_per_frame": sum(row.get("folded_ms_per_frame", 0.0) for row in rows)}
+    delta = {key: sides["b"][key] - sides["a"][key] for key in ("untraced_ms_per_frame", "folded_ms_per_frame")}
+    return {"a": sides["a"], "b": sides["b"], "delta": delta}
 
 
 def thread_timings(rows):
@@ -118,6 +136,16 @@ def markdown(result):
                 lines.append(f"  - {name}: {loss['events_lost']} events lost; buffer full at {loss['at_ms']:g} ms in the capture.")
         if any(event_loss.values()):
             lines += ["", "Timings describe retained events only. Loss markers refer to the original captures."]
+    if "coverage" in result:
+        coverage = result["coverage"]
+        lines += ["", "| side | untraced ms/frame | folded ms/frame | threads |", "| --- | ---: | ---: | ---: |"]
+        for side in ("a", "b"):
+            entry = coverage[side]
+            note = " (missing: no thread timings)" if entry["missing"] else ""
+            lines.append(f"| {side.upper()}{note} | {entry['untraced_ms_per_frame']:.3f} | "
+                         f"{entry['folded_ms_per_frame']:.3f} | {entry['threads']} |")
+        lines.append(f"| delta | {coverage['delta']['untraced_ms_per_frame']:+.3f} | "
+                     f"{coverage['delta']['folded_ms_per_frame']:+.3f} |  |")
     lines += ["", "| thread | A busy ms/frame | B busy ms/frame | delta busy | A wait ms/frame | B wait ms/frame | delta wait |",
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for row in result["threads"]:
@@ -163,12 +191,20 @@ def main(arguments=None):
     parser.add_argument("--b-frames", type=frame_window, metavar="START:COUNT",
                         help="candidate scene window, starting at a zero-based complete frame (default: whole capture)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="slices to list (default 10)")
+    parser.add_argument("--direction", choices=("both", "increase", "decrease"), default="both",
+                        help="rank slices that grew, shrank or both (zero changes are left out unless both; "
+                             "the thread table is always complete)")
+    parser.add_argument("--coverage", action="store_true",
+                        help="add untraced and folded time per side, their deltas and the contributing thread counts")
     parser.add_argument("--json", action="store_true", help="print the comparison as JSON")
     options = parser.parse_args(arguments)
     try:
-        result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames)
+        result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames,
+                         direction=options.direction, coverage=options.coverage)
     except FrameWindowError as error:
         parser.error(str(error))
+    if sys.stdout is None:
+        return 0
     output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
     try:
         sys.stdout.write(output)

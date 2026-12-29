@@ -1,6 +1,6 @@
-// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/PageLoadState.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebKit/UIProcess/PageLoadState.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
 /*
- * Copyright (C) 2013-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2013-2015 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -69,33 +69,43 @@ void PageLoadState::CommitChanges() {
     if (!mayHaveUncommittedChanges) return;
     mayHaveUncommittedChanges = false;
 
+    const bool canGoBackChanged = committed.canGoBack != uncommitted.canGoBack;
+    const bool canGoForwardChanged = committed.canGoForward != uncommitted.canGoForward;
     const bool titleChanged = committed.title != uncommitted.title;
     const bool isLoadingChanged = isLoading(committed) != isLoading(uncommitted);
     const bool activeURLChanged = activeURL(committed) != activeURL(uncommitted);
     const bool hasOnlySecureContentChanged = hasOnlySecureContent(committed) != hasOnlySecureContent(uncommitted);
     const bool estimatedProgressChanged = estimatedProgress(committed) != estimatedProgress(uncommitted);
     const bool networkRequestsInProgressChanged = committed.networkRequestsInProgress != uncommitted.networkRequestsInProgress;
+    const bool certificateInfoChanged = committed.certificateInfo.Get() != uncommitted.certificateInfo.Get();
 
+    if (canGoBackChanged) callClient(&WKPageStateClientV0::willChangeCanGoBack);
+    if (canGoForwardChanged) callClient(&WKPageStateClientV0::willChangeCanGoForward);
     if (titleChanged) callClient(&WKPageStateClientV0::willChangeTitle);
     if (isLoadingChanged) callClient(&WKPageStateClientV0::willChangeIsLoading);
     if (activeURLChanged) callClient(&WKPageStateClientV0::willChangeActiveURL);
     if (hasOnlySecureContentChanged) callClient(&WKPageStateClientV0::willChangeHasOnlySecureContent);
     if (estimatedProgressChanged) callClient(&WKPageStateClientV0::willChangeEstimatedProgress);
     if (networkRequestsInProgressChanged) callClient(&WKPageStateClientV0::willChangeNetworkRequestsInProgress);
+    if (certificateInfoChanged) callClient(&WKPageStateClientV0::willChangeCertificateInfo);
 
     committed = uncommitted;
     publish();
 
+    if (certificateInfoChanged) callClient(&WKPageStateClientV0::didChangeCertificateInfo);
     if (networkRequestsInProgressChanged) callClient(&WKPageStateClientV0::didChangeNetworkRequestsInProgress);
     if (estimatedProgressChanged) callClient(&WKPageStateClientV0::didChangeEstimatedProgress);
     if (hasOnlySecureContentChanged) callClient(&WKPageStateClientV0::didChangeHasOnlySecureContent);
     if (activeURLChanged) callClient(&WKPageStateClientV0::didChangeActiveURL);
     if (isLoadingChanged) callClient(&WKPageStateClientV0::didChangeIsLoading);
     if (titleChanged) callClient(&WKPageStateClientV0::didChangeTitle);
+    if (canGoForwardChanged) callClient(&WKPageStateClientV0::didChangeCanGoForward);
+    if (canGoBackChanged) callClient(&WKPageStateClientV0::didChangeCanGoBack);
 }
 
 const std::optional<std::string>& PageLoadState::activeURL(const Data& data) {
     if (data.pendingAPIRequest.url) return data.pendingAPIRequest.url;
+    if (data.unreachableURL && !data.unreachableURL->empty()) return data.unreachableURL;
     return data.state == State::Provisional ? data.provisionalURL : data.url;
 }
 
@@ -112,7 +122,13 @@ bool PageLoadState::isLoading(const Data& data) {
 }
 
 void PageLoadState::Reset() {
-    uncommittedChanges() = {};
+    auto& data = uncommittedChanges();
+    Data afterReset;
+    afterReset.canGoBack = data.canGoBack;
+    afterReset.canGoForward = data.canGoForward;
+    afterReset.certificateInfo = std::move(data.certificateInfo);
+    data = std::move(afterReset);
+    lastUnreachableURL.reset();
 }
 
 void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request) {
@@ -123,21 +139,28 @@ void PageLoadState::ClearPendingAPIRequest() {
     uncommittedChanges().pendingAPIRequest = {};
 }
 
-void PageLoadState::DidStartProvisionalLoad(const std::string& url) {
+void PageLoadState::SetUnreachableURL(std::optional<std::string> unreachableURL) {
+    lastUnreachableURL = std::exchange(uncommittedChanges().unreachableURL, std::move(unreachableURL));
+}
+
+void PageLoadState::DidStartProvisionalLoad(const std::string& url, std::optional<std::string> unreachableURL) {
     auto& data = uncommittedChanges();
     data.state = State::Provisional;
     data.provisionalURL = url;
+    SetUnreachableURL(std::move(unreachableURL));
 }
 
 void PageLoadState::DidFailProvisionalLoad() {
     auto& data = uncommittedChanges();
     data.state = State::Finished;
     data.provisionalURL.reset();
+    data.unreachableURL = lastUnreachableURL;
 }
 
-void PageLoadState::DidCommitLoad() {
+void PageLoadState::DidCommitLoad(Retained<CertificateInfo> certificateInfo) {
     auto& data = uncommittedChanges();
     data.state = State::Committed;
+    data.certificateInfo = std::move(certificateInfo);
     data.url = std::exchange(data.provisionalURL, std::nullopt);
     data.title.reset();
 }
@@ -148,6 +171,14 @@ void PageLoadState::DidFinishLoad() {
 
 void PageLoadState::SetTitle(std::optional<std::u16string> title) {
     uncommittedChanges().title = std::move(title);
+}
+
+void PageLoadState::SetCanGoBack(bool canGoBack) {
+    uncommittedChanges().canGoBack = canGoBack;
+}
+
+void PageLoadState::SetCanGoForward(bool canGoForward) {
+    uncommittedChanges().canGoForward = canGoForward;
 }
 
 void PageLoadState::DidStartProgress() {

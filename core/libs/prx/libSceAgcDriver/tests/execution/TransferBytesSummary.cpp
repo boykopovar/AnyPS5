@@ -37,17 +37,15 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace AgcDriver {
 
 struct PerformanceTraceTestAccess {
-    static std::mutex& GpuMutex() { return PerformanceTrace::gpuMutex; }
     static bool Buffering() { return PerformanceTrace::buffering.load(); }
+    static void OnWindowClosed(void (*hook)()) { PerformanceTrace::windowClosedForTest = hook; }
 };
 
 }
@@ -358,13 +356,10 @@ int ClosingWindow() {
     check(PerformanceTrace::Recording() && AgcDriver::PerformanceTraceTestAccess::Buffering(), "the first present did not open the window");
     const auto before = PerformanceTrace::TransferredBytes();
     PerformanceTrace::Transferred(TransferReason::StagingCopyIn, 4096);
-    {
-        std::unique_lock hold(AgcDriver::PerformanceTraceTestAccess::GpuMutex());
-        std::jthread presenter([&] { PerformanceTrace::Present(1, 1, device.get()); });
-        while (AgcDriver::PerformanceTraceTestAccess::Buffering()) std::this_thread::yield();
-        PerformanceTrace::Transferred(TransferReason::StagingCopyIn, 512);
-        hold.unlock();
-    }
+    AgcDriver::PerformanceTraceTestAccess::OnWindowClosed([] { PerformanceTrace::Transferred(TransferReason::StagingCopyIn, 512); });
+    PerformanceTrace::Present(1, 1, device.get());
+    AgcDriver::PerformanceTraceTestAccess::OnWindowClosed(nullptr);
+    check(!AgcDriver::PerformanceTraceTestAccess::Buffering(), "the second present did not close the window");
     const auto moved = AgcDriver::TransferBytesSince(PerformanceTrace::TransferredBytes(), before);
     check(at(moved, TransferReason::StagingCopyIn) == 4608, "the copy made while the window closed was not counted:" + describe(moved));
     PerformanceTrace::StopOutput();
