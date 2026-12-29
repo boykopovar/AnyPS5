@@ -4104,6 +4104,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->FlushStores();
         outcome.storesFlushed = true;
     }
+    if (ResidentOwedAny()) {
+        const auto reaches = [&](std::uint64_t begin, std::uint64_t end) { return touches(begin, end) || std::any_of(inputs.inPlaceReads.begin(), inputs.inPlaceReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }); };
+        if (LandResidentOwedTouching(*recorder, reaches, resources.HoldsLease() || resources.UsesAddressTable(), {}, ResidentOwed::Landing::Draw)) outcome.storesFlushed = true;
+    }
     const bool capture = CaptureInputsEnabled();
     const bool meshIndirect = state.stages.mesh && args != nullptr;
     const bool captured = state.stages.mesh && state.tessellationCapture != nullptr;
@@ -6015,6 +6019,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded && recorder->HasQueuedKeyStores() && (resources->HoldsLease() || recorder->AnyQueuedKeyStore(touches))) recorder->FlushKeyStores();
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
+    if (recorded && ResidentOwedAny()) {
+        const auto reaches = [&](std::uint64_t begin, std::uint64_t end) { return touches(begin, end) || std::any_of(inputs.inPlaceReads.begin(), inputs.inPlaceReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }); };
+        static_cast<void>(LandResidentOwedTouching(*recorder, reaches, resources->HoldsLease() || resources->UsesAddressTable(), {}, ResidentOwed::Landing::Draw));
+    }
     const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
     if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
     std::optional<CommandState> batchRecording;
