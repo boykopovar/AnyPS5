@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <new>
 #include <source_location>
 #include <unistd.h>
@@ -69,6 +70,53 @@ static bool Mapped(const unsigned char* address) {
     return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0;
 }
 
+static int MapFixedDirect(void* address, std::size_t bytes, std::int64_t phys) {
+    constexpr int readWrite = 3;
+    constexpr int fixed = 0x10;
+    void* target = address;
+    return sceKernelMapDirectMemory(&target, bytes, readWrite, fixed, phys, 0);
+}
+
+static void FailEveryAllocationOfAFixedMapOverNothing() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t bytes = page * 2;
+    constexpr int readWrite = 3;
+    void* hole = nullptr;
+    Require(sceKernelMapFlexibleMemory(&hole, bytes, readWrite, 0) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(hole), bytes) == 0);
+    auto* const base = static_cast<unsigned char*>(hole);
+    int failures = 0;
+    for (long failure = 1;; ++failure) {
+        std::int64_t phys = 0;
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &phys) == 0);
+        bool threw = false;
+        failAt.store(failure, std::memory_order_relaxed);
+        try {
+            Require(MapFixedDirect(base, bytes, phys) == 0);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool everyAllocationWorked = failAt.exchange(0, std::memory_order_relaxed) > 0;
+        failures += threw ? 1 : 0;
+
+        if (threw) {
+            try {
+                Require(MapFixedDirect(base, bytes, phys) == 0);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "the same fixed map after failed allocation %ld: %s\n", failure, error.what());
+                Require(false);
+            }
+        }
+        Require(Mapped(base) && Mapped(base + page));
+        static_cast<volatile unsigned char*>(base)[0] = 1;
+        static_cast<volatile unsigned char*>(base)[page] = 1;
+        Require(sceKernelReleaseDirectMemory(phys, bytes) == 0);
+        Require(!Mapped(base) && !Mapped(base + page));
+        if (everyAllocationWorked) break;
+    }
+    Require(failures > 0);
+}
+
 static bool Readable(const unsigned char* address) {
     int ends[2];
     Require(pipe(ends) == 0);
@@ -117,6 +165,7 @@ static void FailEveryAllocationOfAFixedRemap() {
 
 int main() {
     FailEveryAllocation(false);
+    FailEveryAllocationOfAFixedMapOverNothing();
     FailEveryAllocation(true);
     FailEveryAllocationOfAFixedRemap();
 }

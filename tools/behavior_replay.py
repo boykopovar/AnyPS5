@@ -20,6 +20,7 @@ import math
 import os
 import sys
 from collections import defaultdict
+from itertools import zip_longest
 from pathlib import Path
 
 from performance_compare import unique_json_object
@@ -92,15 +93,14 @@ def tracks(rows, mode, side="input"):
 
 
 def first_divergence(a, b, tolerance):
-    for i in range(max(len(a), len(b))):
-        left, right = (seq[i] if i < len(seq) else (None, None) for seq in (a, b))
+    for i, (left, right) in enumerate(zip_longest(a, b, fillvalue=(None, None))):
         mismatch = list(differences(left[1], right[1], tolerance))
         if mismatch:
             retry = 0
             if right[1]:
                 for j in range(i + 1, len(b)):
                     row = b[j][1]
-                    if (row["function"], row["args"]) != (right[1]["function"], right[1]["args"]):
+                    if row["function"] != right[1]["function"] or any(differences(row["args"], right[1]["args"], 0)):
                         break
                     retry += 1
             return dict(matched=i, reference_line=left[0], actual_line=right[0],

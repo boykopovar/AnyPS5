@@ -54,6 +54,30 @@ class TimelineTests(unittest.TestCase):
         durations = sorted(slice_["dur"] for slice_ in slices)
         self.assertEqual(durations, [1000, 2000, 3000])
 
+    def test_cli_fractional_window_preserves_exact_boundaries(self):
+        path = Path(self.tmp.name) / "capture.json"
+        events = [complete(1, "before", 951, 50), complete(1, "after", 2007, 50)]
+        times = (1000.999, 1001, 1001.001, 2006.999, 2007, 2007.001)
+        events.extend({"name": "present", "ph": "i", "ts": ts, "tid": 2, "args": {"present": number}}
+                      for number, ts in enumerate(times))
+        path.write_text(json.dumps(document(events)), encoding="utf-8")
+
+        for start, end, bars, markers in (
+            ("1.001", "2.007", 0, (1, 2, 3, 4)),
+            ("1.00100000000000005684341886080701", "2.007", 0, (1, 2, 3, 4)),
+            ("1.001", "2.00700000000000011368683772161503", 0, (1, 2, 3, 4)),
+            ("1.0009999999999", "1.001", 1, (1,)),
+            ("1.000999", "1.001", 1, (0, 1)),
+            ("2.007", "2.007001", 1, (4, 5)),
+        ):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(trace_timeline.main([str(path), "--from-ms", start, "--to-ms", end]), 0)
+                page = path.with_suffix(".html").read_text(encoding="utf-8")
+                self.assertIn(f", {bars} bars", page)
+                self.assertEqual(page.count("<line "), len(markers))
+                for number in markers:
+                    self.assertIn(f"<title>Present {number} at ", page)
+
     def test_cli_ranks_clipped_durations_before_applying_the_slice_cap(self):
         path = Path(self.tmp.name) / "capture.json"
         capture = document([
