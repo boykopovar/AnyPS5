@@ -303,9 +303,9 @@ int APS5_VABI SSL_set_quic_transport_params_nid_postfix(LibreSsl3Ssl* ssl, const
         NotImplemented_nid_no_patch("SSL_set_quic_transport_params on a libSceLibreSsl connection");
     auto* const oldParams = ReadField(ssl, &LibreSsl3Ssl::quicTransportParams, __func__);
     const auto oldLength = ReadField(ssl, &LibreSsl3Ssl::quicTransportParamsLength, __func__);
-    FreeZero(oldParams, oldLength);
     WriteField(ssl, &LibreSsl3Ssl::quicTransportParams, static_cast<std::uint8_t*>(nullptr), __func__);
     WriteField(ssl, &LibreSsl3Ssl::quicTransportParamsLength, std::size_t{0}, __func__);
+    FreeZero(oldParams, oldLength);
     auto* copy = static_cast<std::uint8_t*>(malloc_nid_postfix(paramsLength));
     if (!copy)
         return 0;
