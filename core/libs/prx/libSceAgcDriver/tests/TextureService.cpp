@@ -32,8 +32,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -46,11 +48,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
@@ -833,11 +839,12 @@ public:
         }
         const auto image = key[0] & 0xffffu;
         Require(image < DistinctImages, "the test T# names no test image");
-        if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
-        if (key[2] == PermanentMode) throw AgcDriver::Graphics::BindlessKeyRefusal("AGC graphics: the test resolver refuses this T# for any mapping");
+        if (key[2] == RefusedMode) throw std::runtime_error(refusalText ? refusalText(key) : "AGC graphics: the test resolver refuses this T#");
+        if (key[2] == PermanentMode) throw AgcDriver::Graphics::BindlessKeyRefusal(refusalText ? refusalText(key) : "AGC graphics: the test resolver refuses this T# for any mapping");
         BindlessPrepared prepared;
-        prepared.address = Surface(image);
-        prepared.bytes = TextureService::PageBytes;
+        const auto place = placed.find(image);
+        prepared.address = place == placed.end() ? Surface(image) : place->second.first;
+        prepared.bytes = place == placed.end() ? TextureService::PageBytes : place->second.second;
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         if (const auto input = inputs.find(image); input != inputs.end()) {
@@ -970,6 +977,7 @@ public:
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> throwing;
+    std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> placed;
     std::set<std::uint32_t> dcc;
     std::set<std::uint32_t> follows;
     std::set<std::uint32_t> converted;
@@ -983,6 +991,7 @@ public:
     std::uint64_t scannedEntries = 0;
     std::uint64_t ownerlessPrepared = 0;
     std::uint64_t ownerlessUnprepared = 0;
+    std::function<std::string(const DeviceImageKeys::Key&)> refusalText;
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
     bool settleOnScan = false;
@@ -4129,6 +4138,147 @@ void perUseGainTests(const Device& device) {
     std::cout << "per-use gain: an entry re-proved as per-use with the same view is refreshed at the next serve\n";
 }
 
+void surfaceRangeTests(const Device& device) {
+    struct Served {
+        std::uint64_t rebuilds = 0;
+        std::uint64_t checked = 0;
+        std::uint64_t stale = 0;
+        bool operator==(const Served&) const = default;
+    };
+    const auto expect = [](TextureService& service, Recorder& recorder, std::span<const std::uint64_t> tables, const Served& wanted, const std::string& what) {
+        const auto before = service.Totals();
+        service.Serve(tables, recorder);
+        const auto after = service.Totals();
+        const Served served{after.surfaceRebuilds - before.surfaceRebuilds, after.servedChecked - before.servedChecked, after.servedStale - before.servedStale};
+        Require(served == wanted, what + ": " + std::to_string(served.rebuilds) + " range rebuilds, " + std::to_string(served.checked) + " checked and " + std::to_string(served.stale) + " stale, expected " + std::to_string(wanted.rebuilds) + ", " + std::to_string(wanted.checked) + " and " + std::to_string(wanted.stale));
+    };
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto& memory = *fixture.memory;
+        auto& resolver = *fixture.resolver;
+        fixture.records[1].image = 10u;
+        fixture.write(1u, false);
+        const auto surface = resolver.Surface(0u);
+        const auto grownPage = resolver.Surface(1u);
+        const auto movedSurface = resolver.Surface(20u);
+        const auto key = fixture.Key(0u);
+        const auto slot = [&] {
+            const auto value = service.Find(key);
+            Require(value.has_value() && value->fault == 0u && value->slot != 0u, "the replaced entry did not resolve");
+            return value->slot;
+        };
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        expect(service, recorder, served, {1u, 2u, 0u}, "first serve");
+        expect(service, recorder, served, {0u, 2u, 0u}, "unchanged serve");
+
+        const auto original = slot();
+        resolver.reused.insert(0u);
+        memory.Touch(surface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image in place");
+        const auto replaced = slot();
+        Require(replaced != original, "the rewritten image kept its slot");
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after an image was replaced in place");
+        memory.Touch(resolver.Surface(10u), TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve after the neighbour was rewritten");
+
+        const std::array<std::uint64_t, 2> both{served[0], service.Register(fixture.Registration(0u, 1u))};
+        expect(service, recorder, both, {1u, 3u, 0u}, "first serve of a second table with the same image");
+        resolver.reused.erase(0u);
+        memory.Touch(surface, TextureService::PageBytes);
+        expect(service, recorder, both, {0u, 3u, 1u}, "serve of two tables that share the replaced image");
+        Require(slot() != replaced, "the image both tables share kept its slot");
+        expect(service, recorder, both, {0u, 3u, 0u}, "serve after the shared image was replaced");
+
+        resolver.producer = surface;
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that refuses an image for its producer");
+        Require(service.Find(key).value().fault != 0u, "a pending producer left the image visible");
+        expect(service, recorder, served, {0u, 1u, 0u}, "serve while the producer is pending");
+        resolver.producer.reset();
+        expect(service, recorder, served, {0u, 1u, 1u}, "serve after the producer finished");
+        const auto produced = slot();
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after the produced image was installed");
+
+        const auto collects = [&](std::uint64_t address, bool alone, const std::string& what) {
+            memory.watchedSurface = address;
+            memory.hookOnRetry = alone;
+            memory.onCollect = [] {};
+            expect(service, recorder, served, {1u, 2u, 0u}, what);
+            Require(!memory.onCollect, what + " did not collect the image's new range");
+            memory.watchedSurface = 0u;
+            memory.hookOnRetry = false;
+        };
+        resolver.reused.insert(0u);
+        resolver.placed[0u] = {surface, 2u * TextureService::PageBytes};
+        memory.Touch(surface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image with a larger one");
+        Require(slot() != produced, "the larger image kept the old slot");
+        collects(grownPage, false, "serve after an image grew");
+        memory.Touch(grownPage, TextureService::PageBytes);
+        resolver.reused.erase(0u);
+        resolver.placed[0u] = {movedSurface, 2u * TextureService::PageBytes};
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image with one at another address");
+        collects(movedSurface, false, "serve after an image moved");
+        memory.Touch(surface, 2u * TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after the image's former range was written");
+        resolver.reused.insert(0u);
+        resolver.placed[0u] = {movedSurface, TextureService::PageBytes};
+        memory.Touch(movedSurface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that replaces an image with a smaller one");
+        collects(movedSurface, true, "serve after an image shrank");
+
+        memory.Unmap(movedSurface, TextureService::PageBytes);
+        memory.Touch(movedSurface, TextureService::PageBytes);
+        expect(service, recorder, served, {0u, 2u, 1u}, "serve that refuses an unmapped image");
+        Require(service.Find(key).value().fault != 0u, "an unmapped image stayed visible");
+        expect(service, recorder, served, {1u, 1u, 0u}, "serve after an image left the checked set");
+        memory.Remap();
+        expect(service, recorder, served, {1u, 2u, 0u}, "serve that removes a refused entry and adds it again");
+        static_cast<void>(slot());
+        expect(service, recorder, served, {0u, 2u, 0u}, "serve after the entry was added again");
+
+        const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(2u, 1u))};
+        expect(service, recorder, other, {1u, 1u, 0u}, "first serve of a table with a new image");
+        expect(service, recorder, served, {1u, 2u, 0u}, "serve after an entry was added");
+        expect(service, recorder, served, {0u, 2u, 0u}, "second serve after an entry was added");
+        memory.Unmap(resolver.Surface(fixture.records[2].image), TextureService::PageBytes);
+        service.Revalidate(recorder);
+        Require(!service.Find(fixture.Key(2u)).has_value(), "present kept an entry whose surface was unmapped");
+        expect(service, recorder, served, {1u, 2u, 0u}, "serve after an entry was only removed");
+        expect(service, recorder, served, {0u, 2u, 0u}, "second serve after an entry was only removed");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device, 64u, 128u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 60u))};
+        expect(service, recorder, first, {1u, 60u, 0u}, "first serve before an eviction");
+        fixture.resolver->reused.insert(0u);
+        fixture.memory->Touch(fixture.resolver->Surface(0u), TextureService::PageBytes);
+        expect(service, recorder, first, {0u, 60u, 1u}, "serve that replaces an image before an eviction");
+        expect(service, recorder, first, {0u, 60u, 0u}, "serve before an eviction");
+        Advance(recorder);
+        const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(100u, 30u))};
+        expect(service, recorder, second, {1u, 30u, 0u}, "serve that evicts another table's entries");
+        Require(service.Totals().evicted != 0u, "the second table did not evict the first one's entries");
+        Advance(recorder);
+        expect(service, recorder, first, {1u, 60u, 0u}, "serve after an eviction");
+        expect(service, recorder, first, {0u, 60u, 0u}, "second serve after an eviction");
+        recorder.Sync();
+    }
+    std::cout << "surface ranges: kept when an image is replaced in place or waits for its producer, rebuilt when a range grows, shrinks or moves and when an entry is refused, added, removed or evicted\n";
+}
+
 void descriptorReuseTests(const Device& device) {
     Fixture fixture(device);
     BindlessTable table(fixture.context, DescriptorHeap::Capacities{2u, 2u, 2u}, 64u, 64u);
@@ -6642,13 +6792,319 @@ void rejectionCapTests(const Device& device) {
     const auto first = service.Find(fixture.Key(0u));
     Require(first.has_value() && first->fault == 1u && service.Rejection(first->fault).value_or("").find("refuses this T#") != std::string::npos, "the first refused key did not retain its detail string");
     const auto overflow = service.Find(fixture.Key(RefusedCount - 1u));
-    Require(overflow.has_value() && overflow->fault == TextureService::MaxRejectionDetails + 1u, "an overflow refused key did not point at the suppressed-details slot");
-    Require(service.Rejection(overflow->fault).value_or("").find("suppressed") != std::string::npos, "the overflow rejection entry did not report suppressed details");
+    Require(overflow.has_value() && overflow->fault == TextureService::MaxRejectionDetails + 1u, "a refused key past the detail limit did not point at the shared detail of its reason");
+    Require(service.Rejection(overflow->fault).value_or("").find("refuses this T# for any mapping") != std::string::npos, "a refused key past the detail limit lost its reason");
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 1> served{id};
     service.Serve(served, recorder);
     recorder.Sync();
     std::cout << "rejection cap: " << totals.refused << " refused keys stored in " << totals.rejections << " rejection strings\n";
+}
+
+class StderrCapture {
+public:
+    StderrCapture() : path(std::filesystem::temp_directory_path() / ("aps5_texture_service_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt")) {
+        std::fflush(stderr);
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        Require(saved >= 0 && _wfreopen(path.wstring().c_str(), L"wb", stderr) != nullptr, "cannot redirect stderr");
+#else
+        saved = dup(fileno(stderr));
+        Require(saved >= 0 && std::freopen(path.c_str(), "wb", stderr) != nullptr, "cannot redirect stderr");
+#endif
+    }
+    ~StderrCapture() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::vector<std::string> Lines(std::string_view text) const {
+        std::fflush(stderr);
+        std::ifstream file(path, std::ios::binary);
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(file, line);) {
+            if (line.find(text) != std::string::npos) lines.push_back(line);
+        }
+        return lines;
+    }
+
+private:
+    std::filesystem::path path;
+    int saved = -1;
+};
+
+std::string DescriptorText(const DeviceImageKeys::Key& key) {
+    std::string text;
+    for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) {
+        char digits[12];
+        std::snprintf(digits, sizeof(digits), " %08x", key[word]);
+        text += digits;
+    }
+    return text;
+}
+
+bool PrintedReasons(const StderrCapture& capture, std::size_t count) {
+    return capture.Lines("[bindless] refusal reason (first of its kind").size() == (AgcDriver::Graphics::BindlessStatsRequested() ? count : 0u);
+}
+
+void refusedAgainTests(const Device& device) {
+    constexpr auto Details = static_cast<std::uint32_t>(TextureService::MaxRejectionDetails);
+    constexpr std::uint32_t Same = Details + 16u;
+    constexpr std::uint32_t Last = Same - 1u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    for (std::uint32_t record = 0; record < Same + 2u; ++record) {
+        fixture.records[record].mode = RefusedMode;
+        fixture.write(record, false);
+    }
+    std::atomic<std::uint32_t> format{22u};
+    fixture.resolver->refusalText = [&](const DeviceImageKeys::Key& key) -> std::string {
+        if (key[4] >= Same) return std::string("AGC graphics: vkCreateImageView: Vulkan result ") + (key[4] == Same ? "-3" : "-11");
+        return "AGC graphics: a texture of format " + std::to_string(format.load()) + " with " + std::to_string(key[4] + 1u) + "x64 texels at 0x" + std::to_string(key[4]) + " is refused (T#" + DescriptorText(key) + ")";
+    };
+    StderrCapture capture;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    const std::array<std::uint64_t, 1> same{service.Register(fixture.Registration(0u, Same))};
+    Require(service.WaitPrimed(same.front(), 60000u), "the refused table was not primed");
+    const std::array<std::uint64_t, 1> results{service.Register(fixture.Registration(Same, 2u))};
+    Require(service.WaitPrimed(results.front(), 60000u), "the table of Vulkan failures was not primed");
+    const auto fault = [&](std::uint32_t record) {
+        const auto value = service.Find(fixture.Key(record));
+        Require(value.has_value() && value->fault != 0u, "record " + std::to_string(record) + " is not a refused entry");
+        return value->fault;
+    };
+    const auto names = [&](std::uint32_t id, std::string_view text) { return service.Rejection(id).value_or("").find(text) != std::string::npos; };
+    Require(PrintedReasons(capture, 3u), "refusals that differ only in their size, address and parenthesized T# words did not print one line, or two Vulkan results did not print two");
+    Require(fault(Same) != fault(Same + 1u) && names(fault(Same), "Vulkan result -3") && names(fault(Same + 1u), "Vulkan result -11"), "two Vulkan results share a detail");
+    const auto own = fault(0u);
+    const auto shared = fault(Last);
+    Require(own <= Details && shared > Details && names(own, "format 22 ") && names(shared, "format 22 "), "the refused records do not name their format");
+    const auto details = service.Totals().rejections;
+
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto refuseAgain = [&](std::uint32_t next) {
+        format.store(next);
+        fixture.memory->Remap();
+        service.Serve(same, recorder);
+        recorder.Sync();
+    };
+    refuseAgain(23u);
+    Require(fault(0u) == own && names(own, "format 23 ") && names(own, "(words" + DescriptorText(fixture.Key(0u)) + ")"), "a record with its own detail did not take its new reason in place");
+    Require(fault(Last) != shared && names(fault(Last), "format 23 ") && names(shared, "format 22 "), "a record refused again for another reason changed the shared detail of the old one");
+    Require(service.Totals().rejections == details + 1u && PrintedReasons(capture, 4u), "a new reason of known records did not add one detail and one line");
+    refuseAgain(22u);
+    Require(fault(0u) == own && names(own, "format 22 ") && fault(Last) == shared, "a record refused again for its first reason did not go back to its detail");
+    Require(service.Totals().rejections == details + 1u && PrintedReasons(capture, 4u), "a known reason added a detail or a line");
+    std::cout << "refused again: own details replaced in place, " << details + 1u - Details << " shared details unchanged\n";
+}
+
+void refusalReasonTests(const Device& device) {
+    constexpr auto Details = static_cast<std::uint32_t>(TextureService::MaxRejectionDetails);
+    constexpr auto Reasons = static_cast<std::uint32_t>(TextureService::MaxRefusalReasons);
+    constexpr std::uint32_t Same = Details + 16u;
+    constexpr std::uint32_t Different = 5u;
+    constexpr std::uint32_t Many = Reasons + 32u;
+    constexpr std::uint32_t FirstMany = Same + Different;
+    constexpr std::uint32_t Later = FirstMany + Many;
+    constexpr std::uint32_t LaterCount = 64u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    for (std::uint32_t record = 0; record < Later + LaterCount; ++record) {
+        fixture.records[record].mode = PermanentMode;
+        fixture.write(record, false);
+    }
+    fixture.resolver->refusalText = [&](const DeviceImageKeys::Key& key) {
+        const auto record = key[4];
+        std::array<std::uint32_t, 4> decoded{22u, 0u, 1u, 0u};
+        if (record >= Same && record < Same + decoded.size()) decoded[record - Same] += 7u;
+        if (record >= FirstMany) decoded[0] = 1000u + record;
+        const std::string size = record == Same + decoded.size() ? ", a T# without a mode" : "";
+        return "AGC graphics: the T# matches no runtime mode of its image interface (descriptor format " + std::to_string(decoded[0]) + " decodes to {class " + std::to_string(decoded[1]) + ", dim " + std::to_string(decoded[2]) + ", conversion " + std::to_string(decoded[3]) + "}" + size + "; T#" + DescriptorText(key) + ")";
+    };
+    StderrCapture capture;
+    const auto lines = [&] { return capture.Lines("[bindless] refusal reason (first of its kind"); };
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    std::vector<std::uint64_t> served;
+    const auto refuse = [&](std::uint32_t first, std::uint32_t count) {
+        served.push_back(service.Register(fixture.Registration(first, count)));
+        Require(service.WaitPrimed(served.back(), 60000u), "a table of refused records was not primed");
+    };
+    const auto fault = [&](std::uint32_t record) {
+        const auto value = service.Find(fixture.Key(record));
+        Require(value.has_value() && value->fault != 0u, "record " + std::to_string(record) + " is not a refused entry");
+        return value->fault;
+    };
+    const auto text = [&](std::uint32_t record) { return service.Rejection(fault(record)).value_or(""); };
+
+    refuse(0u, Same);
+    Require(PrintedReasons(capture, 1u), "refusals that differ only in T# words printed " + std::to_string(lines().size()) + " lines");
+    Require(!AgcDriver::Graphics::BindlessStatsRequested() || lines().front().find("format 22 decodes to {class 0, dim 1, conversion 0}") != std::string::npos, "the printed refusal reason hides its format, class, dimension or conversion");
+    Require(service.Totals().rejections == Details + 1u, "refusals of one reason past the detail limit did not share one detail");
+    std::vector<std::pair<std::uint32_t, std::string>> installed;
+    for (std::uint32_t record = 0; record < Same; ++record) {
+        installed.emplace_back(fault(record), text(record));
+        Require(installed.back().second.find("format 22 decodes to") != std::string::npos, "refused record " + std::to_string(record) + " does not name its reason");
+        Require(record >= Details || installed.back().second.starts_with("(words" + DescriptorText(fixture.Key(record)) + ")"), "refused record " + std::to_string(record) + " lost its own words");
+    }
+
+    refuse(Same, Different);
+    Require(PrintedReasons(capture, 1u + Different), "a refusal with another format, class, dimension, conversion or text did not print its own line: " + std::to_string(lines().size()) + " lines");
+    const std::array<std::string_view, Different> named{"format 29 ", "class 7,", "dim 8,", "conversion 7}", "without a mode"};
+    std::set<std::uint32_t> faults{fault(Same - 1u)};
+    for (std::uint32_t index = 0; index < Different; ++index) {
+        Require(text(Same + index).find(named[index]) != std::string::npos, "a refusal past the detail limit does not name its own reason: " + text(Same + index));
+        faults.insert(fault(Same + index));
+    }
+    Require(faults.size() == 1u + Different, "refusals with different reasons share a detail");
+
+    refuse(FirstMany, Many);
+    const auto full = service.Totals();
+    Require(full.rejections == Details + Reasons + 1u && PrintedReasons(capture, Reasons + 1u), "the kept refusal reasons are not limited: " + std::to_string(full.rejections) + " details, " + std::to_string(lines().size()) + " lines");
+    std::uint32_t own = 0u;
+    for (std::uint32_t record = FirstMany; record < Later; ++record) {
+        if (text(record).find("format " + std::to_string(1000u + record) + " ") != std::string::npos) ++own;
+        else Require(text(record).ends_with("reason class no-mode"), "a refusal past the reason limit does not name its class: " + text(record));
+    }
+    Require(own == Reasons - Different - 1u, "expected " + std::to_string(Reasons - Different - 1u) + " refusals to name a reason within the limit, got " + std::to_string(own));
+    refuse(Later, LaterCount);
+    const auto after = service.Totals();
+    Require(after.rejections == full.rejections && after.refused == Later + LaterCount && PrintedReasons(capture, Reasons + 1u), "refusals past the reason limit still keep details or print lines");
+    for (std::uint32_t record = 0; record < Same; ++record) {
+        const auto& [id, detail] = installed[record];
+        Require(fault(record) == id && service.Rejection(id) == detail, "the detail of installed record " + std::to_string(record) + " changed");
+    }
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    service.Serve(served, recorder);
+    recorder.Sync();
+    std::cout << "refusal reasons: " << after.refused << " refused keys, " << lines().size() << " printed reasons, " << after.rejections << " details\n";
+}
+
+void hexRefusalReasonTests(const Device& device) {
+    constexpr auto Details = static_cast<std::uint32_t>(TextureService::MaxRejectionDetails);
+    constexpr std::uint32_t Count = Details + 4u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    for (std::uint32_t record = 0; record < Count; ++record) {
+        fixture.records[record].mode = PermanentMode;
+        fixture.write(record, false);
+    }
+    fixture.resolver->refusalText = [&](const DeviceImageKeys::Key& key) -> std::string {
+        const auto record = key[4];
+        if (record < Details) return "AGC graphics: a storage image read or written through the bindless heap is not implemented";
+        if (record < Details + 2u) return "AGC graphics: a bindless key names the unknown sampler class 0x" + std::to_string(record - Details + 3u);
+        return "AGC graphics: the bindless entry's surface at 0x" + std::to_string(record) + "000 (0x" + std::to_string(record) + "00 bytes) is not mapped at its base address";
+    };
+    StderrCapture capture;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Count))};
+    Require(service.WaitPrimed(served.front(), 60000u), "the table of hexadecimal reasons was not primed");
+    const auto fault = [&](std::uint32_t record) {
+        const auto value = service.Find(fixture.Key(record));
+        Require(value.has_value() && value->fault != 0u, "record " + std::to_string(record) + " is not a refused entry");
+        return value->fault;
+    };
+    const auto names = [&](std::uint32_t record, std::string_view text) { return service.Rejection(fault(record)).value_or("").find(text) != std::string::npos; };
+    Require(fault(Details) != fault(Details + 1u) && names(Details, "sampler class 0x3") && names(Details + 1u, "sampler class 0x4"), "two hexadecimal sampler classes past the detail limit share a detail");
+    Require(fault(Details + 2u) == fault(Details + 3u), "two addresses past the detail limit did not share one detail");
+    Require(PrintedReasons(capture, 4u), "two hexadecimal classes did not print their own lines, or two addresses printed two");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    service.Serve(served, recorder);
+    recorder.Sync();
+}
+
+void ps4RefusalTests(const Device& device) {
+    using AgcDriver::Graphics::BindlessRefusalKind;
+    using ShaderRecompiler::ResourceMaterializer;
+    struct GuestMode {
+        bool previous = ShaderRecompiler::GcnGuestShaders();
+        GuestMode() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GuestMode() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+    } guestMode;
+    constexpr auto Details = static_cast<std::uint32_t>(TextureService::MaxRejectionDetails);
+    constexpr std::uint32_t Unsupported = Details + 4u;
+    constexpr std::uint32_t Volume = Unsupported;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    const GuestBlock block;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2DArray;
+    image.cube = true;
+    image.read = true;
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    const auto address = block.Surface(0u);
+    std::vector<std::array<std::uint32_t, 8>> words;
+    for (std::uint32_t record = 0; record < Unsupported + 1u; ++record) {
+        const bool volume = record == Volume;
+        words.push_back({
+            static_cast<std::uint32_t>(address >> 8u),
+            static_cast<std::uint32_t>((address >> 40u) & 0x3fu) | ((volume ? 10u : 0x3eu) << 20u),
+            record | (63u << 14u),
+            0xf2eu | (13u << 20u) | ((volume ? 10u : 13u) << 28u),
+            63u << 13u,
+            0u,
+            0x123u,
+            0u});
+    }
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 64u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    StderrCapture capture;
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const auto serve = [&](std::uint32_t first, std::uint32_t count) {
+        const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data() + first), count, 32u, {BindlessUse{Interface, Abi::NoSamplerClass, {}}}}};
+        AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    };
+    serve(0u, Unsupported);
+    serve(Volume, 1u);
+    const auto key = [&](std::uint32_t record) { return Abi::MakeKey(words[record], Interface, Abi::NoSamplerClass, std::array<std::uint32_t, 4>{}, true); };
+    const auto detail = [&](std::uint32_t record) {
+        const auto value = service.Find(key(record));
+        Require(value.has_value() && value->fault != 0u, "PS4 record " + std::to_string(record) + " is not a refused entry");
+        return std::pair{value->fault, service.Rejection(value->fault).value_or("")};
+    };
+    std::set<std::uint32_t> shared;
+    std::uint32_t own = 0u;
+    for (std::uint32_t record = 0; record < Unsupported; ++record) {
+        const auto [fault, text] = detail(record);
+        Require(text.find("matches no runtime mode of its image interface (invalid format") != std::string::npos, "a PS4 T# of an unsupported format does not name its reason: " + text);
+        if (fault > Details) shared.insert(fault);
+        else if (text.starts_with("(words" + DescriptorText(key(record)) + ")")) ++own;
+    }
+    Require(own == Details && shared.size() == 1u, "the refused PS4 T#s do not keep their own words within the limit and one shared detail past it");
+    const auto [fault, text] = detail(Volume);
+    Require(fault > Details && !shared.contains(fault) && text.find("a GCN image instruction with DA set through a 3D descriptor") != std::string::npos, "a PS4 3D T# read as an array does not name its own reason: " + text);
+    const auto totals = service.Totals();
+    Require(totals.refused == Unsupported + 1u && totals.refusals[static_cast<std::size_t>(BindlessRefusalKind::NoMode)] == Unsupported + 1u && std::accumulate(totals.refusals.begin(), totals.refusals.end(), std::uint64_t{0}) == Unsupported + 1u, "the refused PS4 T#s are not all counted once as without a mode");
+    Require(totals.rejections == Details + 2u && PrintedReasons(capture, 2u), "two reasons of PS4 T#s did not add two shared details and two lines");
+    recorder.Submit();
+    recorder.Sync();
+    std::cout << "PS4 refusals: " << totals.refused << " refused T#s, " << totals.rejections << " details\n";
 }
 
 void stateConsistencyTests(const Device& device) {
@@ -7777,6 +8233,14 @@ int main(int argc, char** argv) {
             Require(SoftwareLookup::StaleSlots() == 0u, "a dispatch read a live record whose slot was empty or held a destroyed view");
             return 0;
         }
+        if (mode == "--refusal-reasons") {
+            const Device software(SoftwareLookup::InstanceProc);
+            rejectionCapTests(software);
+            refusalReasonTests(software);
+            refusedAgainTests(software);
+            hexRefusalReasonTests(software);
+            return 0;
+        }
         std::unique_ptr<Device> device;
         try {
             device = std::make_unique<Device>();
@@ -7815,6 +8279,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "--ps4-tables") {
+            ps4RefusalTests(*device);
             ps4TableTests(*device);
             ps4PairTableTests(*device);
             return 0;
@@ -7871,6 +8336,7 @@ int main(int argc, char** argv) {
         failedSamplerServeRetryTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
+        surfaceRangeTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);

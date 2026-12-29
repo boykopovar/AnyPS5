@@ -2717,7 +2717,8 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
         : PackedAverage::None;
     const bool packed = average != PackedAverage::None;
     const auto imageFormat = destination.ImageFormat();
-    const bool stage = !packed && (depthSlice != 0 || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
+    const bool moltenVolume = context.driverId == VK_DRIVER_ID_MOLTENVK && destination.Descriptor().dimension == TextureDimension::k3D;
+    const bool stage = !packed && (depthSlice != 0 || moltenVolume || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
     {
         const DccPublication publication(source);
         TargetsLock lock;

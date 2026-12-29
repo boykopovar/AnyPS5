@@ -7,6 +7,7 @@
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -206,18 +207,25 @@ bool SameRelinkedStem(std::string_view filename, std::string_view name) {
 }
 
 #ifdef _WIN32
-bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+enum class DirectoryCase { Unavailable, Unreported, Insensitive, Sensitive };
+
+DirectoryCase DirectoryCaseWindows(const std::filesystem::path& directory) {
     const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
+    if (handle == INVALID_HANDLE_VALUE) return DirectoryCase::Unavailable;
     const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
     struct { ULONG flags; } information{};
     constexpr auto caseSensitiveInfo = static_cast<FILE_INFO_BY_HANDLE_CLASS>(23);
     if (GetFileInformationByHandleEx(handle, caseSensitiveInfo, &information, sizeof(information)))
-        return (information.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0;
+        return (information.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0 ? DirectoryCase::Insensitive : DirectoryCase::Sensitive;
     const auto error = GetLastError();
     return error == ERROR_CALL_NOT_IMPLEMENTED || error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
-        error == ERROR_INVALID_FUNCTION;
+        error == ERROR_INVALID_FUNCTION ? DirectoryCase::Unreported : DirectoryCase::Unavailable;
+}
+
+bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+    const auto reported = DirectoryCaseWindows(directory);
+    return reported == DirectoryCase::Insensitive || reported == DirectoryCase::Unreported;
 }
 
 std::error_code MatchNamesWindows(const std::filesystem::path& directory, std::span<NameMatch> names) {
@@ -345,11 +353,16 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
     const auto failure = GetLastError();
     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
     if (!missing && std::filesystem::exists(direct, error)) return module == ModuleLookup::PreferRelinked ? PathOrRelinkedModule(direct, module) : direct;
+    bool absent = attributes == INVALID_FILE_ATTRIBUTES && failure == ERROR_FILE_NOT_FOUND;
     for (auto last = relative.end(); last != relative.begin();) {
         const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
+        if (absent && module == ModuleLookup::None && DirectoryCaseWindows(parent) == DirectoryCase::Insensitive)
+            return std::accumulate(std::prev(last), relative.end(), parent, Child);
         const auto parentAttributes = GetFileAttributesW(parent.c_str());
+        const auto parentFailure = parentAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+        absent = parentFailure == ERROR_FILE_NOT_FOUND;
         const bool present = parentAttributes != INVALID_FILE_ATTRIBUTES && (parentAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-        if (!present && !std::filesystem::exists(parent, error)) { --last; continue; }
+        if (absent || parentFailure == ERROR_PATH_NOT_FOUND || (!present && !std::filesystem::exists(parent, error))) { --last; continue; }
         root = parent;
         first = std::prev(last);
         break;

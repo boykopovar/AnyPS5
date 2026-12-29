@@ -236,7 +236,10 @@ int Parent(std::string_view name) {
     } else if (name == "output") {
         folder.Write("APS5_OUTPUT_RESOLUTION=3840x2160\n");
         const auto large = folder.Run("2");
-        if (large.code == Skipped) return Skipped;
+        if (large.code == Skipped) {
+            std::fputs(large.error.c_str(), stderr);
+            return Skipped;
+        }
         Expect(large, 0, "APS5_OUTPUT_RESOLUTION=3840x2160 applied");
         folder.Write("APS5_OUTPUT_RESOLUTION=1920x1080\n");
         Expect(folder.Run("1"), 0, "APS5_OUTPUT_RESOLUTION=1920x1080 applied");
