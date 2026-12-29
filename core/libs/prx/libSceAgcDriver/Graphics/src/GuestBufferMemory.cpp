@@ -11482,6 +11482,14 @@ void GuestBufferMemory::publishIntoMirrors() {
             ranges = entry.image->MirrorPublishRanges(begin, end);
             if (mirrorPublishHook != nullptr) mirrorPublishHook(true);
         }
+        if (ranges.has_value() && !ranges->empty() && !GuestMemory::UnchangedSince(begin, bytes, entry.since)) {
+            for (bool settled = false; !settled;) {
+                refreshResidentRange(mirror, begin, end);
+                auto picked = entry.image->MirrorPublishRanges(begin, end);
+                settled = !picked.has_value() || *picked == *ranges;
+                ranges = std::move(picked);
+            }
+        }
         if (!ranges.has_value() || ranges->empty()) {
             if (!ranges.has_value()) StorageTexture::FlushPending(begin, bytes, nullptr, "memory access");
             if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(begin, bytes)) {
@@ -11492,7 +11500,6 @@ void GuestBufferMemory::publishIntoMirrors() {
             refreshResidentRange(mirror, begin, end);
             continue;
         }
-        if (!GuestMemory::UnchangedSince(begin, bytes, entry.since)) refreshResidentRange(mirror, begin, end);
         growResident(mirror, *ranges);
         work.push_back({entry.image.get(), held[index], begin, end, std::move(*ranges)});
     }
