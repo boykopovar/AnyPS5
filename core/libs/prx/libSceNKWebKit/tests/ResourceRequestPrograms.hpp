@@ -16,6 +16,7 @@
 namespace ResourceRequestPrograms {
 
 using NKWebKit::WebCoreAbi::FormData;
+using NKWebKit::WebCoreAbi::FormDataElement;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 
@@ -46,6 +47,20 @@ std::optional<std::int32_t> NodeIdentifier(const auto& request) {
     std::int32_t value;
     std::memcpy(&value, bytes + (IsWebKit610() ? 4 : 0), sizeof(value));
     return value;
+}
+
+inline void SetModificationTime(FormDataElement& element, bool hasTime, double time) {
+    const auto set = [&](auto& file) {
+        file.hasExpectedFileModificationTime = hasTime;
+        file.expectedFileModificationTime = time;
+    };
+    if (IsWebKit610()) set(element.storage.legacyFile);
+    else set(element.storage.file);
+}
+
+inline std::optional<double> ModificationTime(const FormDataElement& element) {
+    const auto get = [](const auto& file) { return file.hasExpectedFileModificationTime ? std::optional(file.expectedFileModificationTime) : std::nullopt; };
+    return IsWebKit610() ? get(element.storage.legacyFile) : get(element.storage.file);
 }
 
 template<typename Request>

@@ -42,6 +42,7 @@ using ResourceRequestPrograms::HTTPBody;
 using ResourceRequestPrograms::IsolatedCopy;
 using ResourceRequestPrograms::IsWebKit610;
 using ResourceRequestPrograms::NodeIdentifier;
+using ResourceRequestPrograms::SetModificationTime;
 using ResourceRequestPrograms::SetNodeIdentifier;
 
 static void Check(bool value, int line) {
@@ -187,8 +188,7 @@ static void PushFile(FormData* form, const String& filename, std::int64_t start,
     filename.impl->refCount += 2;
     element.storage.file.fileStart = start;
     element.storage.file.fileLength = length;
-    element.storage.file.hasExpectedFileModificationTime = hasTime;
-    element.storage.file.expectedFileModificationTime = time;
+    SetModificationTime(element, hasTime, time);
     element.index = 1;
 }
 
@@ -267,7 +267,7 @@ static void TestSetHTTPBody() {
     auto* secondForm = CreateForm("def", 3);
     Require(firstForm->refCount == 1 && secondForm->refCount == 1);
     Require(guestAllocations.empty());
-    Require(_ZN3WTF14fastMallocSizeEPKv(firstForm) == 72);
+    Require(_ZN3WTF14fastMallocSizeEPKv(firstForm) == (IsWebKit610() ? 80 : 72));
     PushFile(firstForm, witnessText, 0, 1);
     Require(witness.refCount == 6);
 

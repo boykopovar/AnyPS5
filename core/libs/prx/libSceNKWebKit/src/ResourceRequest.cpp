@@ -595,9 +595,13 @@ constexpr std::uint8_t kFileElement = 1;
 constexpr std::uint8_t kBlobElement = 2;
 constexpr std::uint8_t kValuelessElement = 0xFF;
 
+std::size_t SizeOfFormData() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? sizeof(NKWebKit::WebCoreAbi::LegacyFormData) : sizeof(NKWebKit::WebCoreAbi::FormData);
+}
+
 void OpenReleasedBody(NKWebKit::WebCoreAbi::FormData* body, StringScopes& scopes, const char* function) {
     if (!body) return;
-    scopes.OpenBytes(body, sizeof(*body), "null WebCore::FormData");
+    scopes.OpenBytes(body, SizeOfFormData(), "null WebCore::FormData");
     if (body->refCount != 1) return;
     ValidateVector(body->elements, function);
     for (unsigned i = 0; i < body->elements.size; ++i) {
@@ -631,7 +635,7 @@ bool EqualBodyBytes(const NKWebKit::WebCoreAbi::FormDataByteVector& left, const 
 
 const NKWebKit::WebCoreAbi::FormData* CheckedFormData(const void* pointer, const char* function) {
     if (!pointer) return nullptr;
-    RequireReadableGuestBytes(pointer, sizeof(NKWebKit::WebCoreAbi::FormData), function);
+    RequireReadableGuestBytes(pointer, SizeOfFormData(), function);
     return static_cast<const NKWebKit::WebCoreAbi::FormData*>(pointer);
 }
 
@@ -648,6 +652,11 @@ void ValidateFormDataForIsolatedCopy(const NKWebKit::WebCoreAbi::FormData& formD
             ValidateGuestStringImpl(element.storage.blob.url.impl, function);
         }
     }
+}
+
+bool HasSameModificationTime(const auto& first, const auto& second) {
+    if ((first.hasExpectedFileModificationTime != 0) != (second.hasExpectedFileModificationTime != 0)) return false;
+    return first.hasExpectedFileModificationTime == 0 || first.expectedFileModificationTime == second.expectedFileModificationTime;
 }
 
 bool FormDataElementsEqual(const NKWebKit::WebCoreAbi::FormData& left, const NKWebKit::WebCoreAbi::FormData& right, const char* function) {
@@ -667,8 +676,10 @@ bool FormDataElementsEqual(const NKWebKit::WebCoreAbi::FormData& left, const NKW
             ValidateGuestStringImpl(second.storage.file.filename, function);
             if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.storage.file.filename, second.storage.file.filename)) return false;
             if (first.storage.file.fileStart != second.storage.file.fileStart || first.storage.file.fileLength != second.storage.file.fileLength) return false;
-            if (first.storage.file.hasExpectedFileModificationTime != second.storage.file.hasExpectedFileModificationTime) return false;
-            if (first.storage.file.hasExpectedFileModificationTime && first.storage.file.expectedFileModificationTime != second.storage.file.expectedFileModificationTime) return false;
+            const bool isSameTime = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610
+                ? HasSameModificationTime(first.storage.legacyFile, second.storage.legacyFile)
+                : HasSameModificationTime(first.storage.file, second.storage.file);
+            if (!isSameTime) return false;
         } else if (kind == kBlobElement) {
             ValidateGuestStringImpl(first.storage.blob.url.impl, function);
             ValidateGuestStringImpl(second.storage.blob.url.impl, function);
@@ -1294,7 +1305,7 @@ LegacyResourceRequestBase CopyRequest(
         OpenCopiedString(fallbackEntries[index].impl, stringScopes, function);
     std::optional<GuestWriteScope> bodyAccess;
     if (source.httpBody)
-        bodyAccess.emplace(source.httpBody, sizeof(NKWebKit::WebCoreAbi::FormData), function, "null WebCore::FormData");
+        bodyAccess.emplace(source.httpBody, SizeOfFormData(), function, "null WebCore::FormData");
     LegacyResourceRequestBase copy{};
     copy.timeoutInterval = source.timeoutInterval;
     Assign(copy.firstPartyForCookies, source.firstPartyForCookies, function);
