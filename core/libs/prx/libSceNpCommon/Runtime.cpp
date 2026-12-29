@@ -2273,11 +2273,20 @@ bool APS5_VABI _ZNK3sce2np13NpTitleSecret6EqualsERK16SceNpTitleSecret(const NpTi
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(NpTitleSecretObject* out, const char* hex, std::size_t length) {
-    return OnlyFailure(sceNpStrnParseHex(hex, length, out->secret.data, NP_TITLE_SECRET_SIZE));
+    NpTitleSecret parsed{};
+    const int result = sceNpStrnParseHex(hex, length, parsed.data, NP_TITLE_SECRET_SIZE);
+    if (result < 0) return result;
+    return GuestCopyOut_nid_no_patch(
+        reinterpret_cast<std::uint8_t*>(out) + offsetof(NpTitleSecretObject, secret), &parsed, sizeof(parsed))
+        ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8BuildHexERKS1_Pcmb(const NpTitleSecretObject* secret, char* hex, std::size_t size, bool uppercase) {
-    return OnlyFailure(sceNpStrBuildHex(hex, size, secret->secret.data, NP_TITLE_SECRET_SIZE, uppercase));
+    NpTitleSecret local{};
+    if (!GuestCopyIn_nid_no_patch(&local, reinterpret_cast<const std::uint8_t*>(secret) + offsetof(NpTitleSecretObject, secret), sizeof(local))) {
+        return NP_ERROR_INVALID_ARGUMENT;
+    }
+    return OnlyFailure(sceNpStrBuildHex(hex, size, local.data, NP_TITLE_SECRET_SIZE, uppercase));
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(const NpTitleSecretObject* lhs, const NpTitleSecretObject* rhs) {
