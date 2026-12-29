@@ -1012,8 +1012,9 @@ private:
                     std::lock_guard lock(mutex);
                     if (reposition != requested) continue;
                     reposition.reset();
-                    if (result < 0 && deferredLoopError) {
+                    if (result < 0 && (requested->announce || deferredLoopError)) {
                         deferredLoopError = false;
+                        minEpoch = ++demuxEpoch;
                         events.OnError();
                         finish(DemuxState::Error);
                         continue;
