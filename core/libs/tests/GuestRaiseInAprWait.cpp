@@ -133,7 +133,7 @@ static void RaiseBeside(PthreadEntry entry, void (*handle)(), const char* missin
     Check(scePthreadCreate(&thread, nullptr, entry, nullptr, "repeater") == 0, "create the repeater");
     Await([] { return started.load(); }, "the repeater did not start");
     const auto deadline = std::chrono::steady_clock::now() + RepeatLimit;
-    for (int raise = 1; raise <= RaisesBesideTheLock && std::chrono::steady_clock::now() < deadline; ++raise) {
+    for (int raise = 1; raise <= RaisesBesideTheLock && (raise == 1 || std::chrono::steady_clock::now() < deadline); ++raise) {
         Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise into the repeater");
         Await([&] { return deliveries.load() == raise; }, missing);
     }
@@ -274,7 +274,7 @@ static void ChangeTheLabelBackDuringASubmission() {
     Check(scePthreadCreate(&submitter, nullptr, FlippedSubmitter, nullptr, "flipped-submitter") == 0, "create the submitter");
     const auto deadline = std::chrono::steady_clock::now() + RepeatLimit;
     for (int flip = 1; flip <= Flips; ++flip) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (flip > 1 && std::chrono::steady_clock::now() >= deadline) {
             flipsStarted.store(NoMoreFlips);
             break;
         }
