@@ -165,6 +165,7 @@ struct ShaderPixelInputInfo {
         return vgprs;
     }();
     std::uint8_t targetOutputMode[8] = {};
+    std::array<ColorExportPacking, 8> targetExportPacking{};
     std::uint32_t scratchSizeDwords = 0;
     bool psPosX = false;
     bool psPosY = false;
@@ -226,6 +227,10 @@ struct ShaderPixelInputInfo {
 
     [[nodiscard]] bool QuadMasked() const {
         return quadPixelMask != 0xf || QuadSampleMaskPartial();
+    }
+
+    [[nodiscard]] bool RuntimeQuadPixelMask() const {
+        return quadPixelMask != 0xf && !QuadSampleMaskPartial();
     }
 
     [[nodiscard]] bool InputIsDefault(std::uint32_t input) const {

@@ -78,6 +78,14 @@ int main() {
     Require(mapSystemFlexible(&invalid, 0, 3, 0, "empty") == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
     Require(mapSystemFlexible(&invalid, PS5_PAGE_SIZE + 1, 3, 0, "unaligned") == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
     Require(mapSystemFlexible(&invalid, PS5_PAGE_SIZE + 1, 3, 0, nullptr) == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
+    Require(mapSystemFlexible(&invalid, PS5_PAGE_SIZE, 0x800, 0, "protection") == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
+    void* flagged = nullptr;
+    Require(mapSystemFlexible(&flagged, length, 3, 0x8000, "flagged") == 0 && flagged != nullptr);
+    Require(sceKernelVirtualQuery(flagged, 0, &info, sizeof(info)) == 0);
+    Require(std::strcmp(info.name, "flagged") == 0 && info.protection == 3 && info.is_direct == 0);
+    Require(info.start == reinterpret_cast<std::uintptr_t>(flagged) && info.end == info.start + length);
+    Require(Available() == before);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(flagged), length) == 0);
     void* longest = nullptr;
     Require(mapSystemFlexible(&longest, PS5_PAGE_SIZE, 3, 0, "abcdefghijklmnopqrstuvwxyz01234") == 0 && longest != nullptr);
     Require(sceKernelVirtualQuery(longest, 0, &info, sizeof(info)) == 0 && std::strcmp(info.name, "abcdefghijklmnopqrstuvwxyz01234") == 0);
@@ -85,10 +93,11 @@ int main() {
     const char* const tooLong = "ZYXWVUTSRQPONMLKJIHGFEDCBA012345";
     void* named = nullptr;
     Require(mapSystemFlexible(&named, PS5_PAGE_SIZE, 3, 0, tooLong) == SCE_KERNEL_ERROR_ENAMETOOLONG && named != nullptr);
-    Require(sceKernelVirtualQuery(named, 0, &info, sizeof(info)) == 0 && std::strncmp(info.name, tooLong, 31) != 0);
+    Require(sceKernelVirtualQuery(named, 0, &info, sizeof(info)) == 0 && std::strncmp(info.name, "anon:", 5) == 0 && std::strlen(info.name) == 17);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(named), PS5_PAGE_SIZE) == 0);
     void* unnamed = nullptr;
     Require(mapSystemFlexible(&unnamed, PS5_PAGE_SIZE, 3, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT && unnamed != nullptr);
+    Require(sceKernelVirtualQuery(unnamed, 0, &info, sizeof(info)) == 0 && std::strncmp(info.name, "anon:", 5) == 0 && std::strlen(info.name) == 17);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(unnamed), PS5_PAGE_SIZE) == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), length) == 0);
     Require(Available() == before);

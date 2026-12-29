@@ -2,6 +2,7 @@
 
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/LibcxxWeakCount.hpp"
+#include "prx/libc/include/LibcxxIfstream.hpp"
 #include "prx/libc/include/LibcxxIstream.hpp"
 #include "prx/libc/include/LibcxxIstreamExtract.hpp"
 #include "prx/libc/include/LibcxxIstringstreamVtable.hpp"
@@ -16,6 +17,8 @@
 #include "prx/libc/include/WindowsFormatting.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
-#include "prx/libc/include/LibcxxStreamVtables.hpp"
+#include "prx/libc/include/LibcxxIosCopyfmt.hpp"
 #include "prx/libc/include/LibcxxIstreamDestructors.hpp"
 #include "prx/libc/include/LibcxxOstringstreamVtable.hpp"
+#include "prx/libc/include/LibcxxWideStreams.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"

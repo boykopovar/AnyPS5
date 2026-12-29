@@ -289,7 +289,7 @@ bool IsWideMoneySpace(const GuestLocale::Facet* ctype, const GuestLocale::WideCt
         return doIs(ctype, MoneySpaceMask, character);
     }
     const int narrowed = _Wctob_nid_postfix(character);
-    return narrowed != -1 && (_Getpctype_nid_postfix()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
+    return narrowed != -1 && (_Getpctype_nid_no_patch()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
 }
 
 void WidenWideText(const GuestLocale::Facet* ctype, const GuestLocale::WideCtypeVtable* ctypeVtable, const char* text, std::size_t count, std::uint16_t* units, const char* caller) {
@@ -359,7 +359,7 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
     }
     WidenWideText(ctype, ctypeVtablePtr, MoneyAtoms, MoneyAtomCount, units, caller);
 
-    const SonyLconv* conventions = localeconv_nid_postfix();
+    const SonyLconv* conventions = localeconv_nid_no_patch();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
     const std::basic_string<std::uint16_t> currency = WidenAscii(conventions->monetary[international ? 1 : 0]);
@@ -555,7 +555,7 @@ void RepeatWide(GuestLocale::OutputIterator& out, std::uint16_t element, std::si
 }
 
 GuestLocale::OutputIterator PutWideMoneyField(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, const GuestLocale::IosBase& streamCopy, std::uint16_t fill, bool negative, std::basic_string<std::uint16_t> value, std::uint16_t zero, const char* caller) {
-    const SonyLconv* conventions = localeconv_nid_postfix();
+    const SonyLconv* conventions = localeconv_nid_no_patch();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
     const std::uint16_t decimalPoint = conventions->monetary[2] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
@@ -775,7 +775,7 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorI
     std::size_t exponent = 0;
     for (; 1e35 <= value && exponent < 5000; exponent += 10) value /= 1e10;
     char buffer[40];
-    const int count = sprintf_s_nid_postfix(buffer, sizeof(buffer), "%.0Lf", value);
+    const int count = sprintf_s_nid_no_patch(buffer, sizeof(buffer), "%.0Lf", value);
     if (count < 0) return out;
     const std::uint16_t zero = WidenStreamText(streamCopy, MoneyAtoms, 1, true, __func__)[0];
     std::basic_string<std::uint16_t> digits = WidenStreamText(streamCopy, buffer, static_cast<std::size_t>(count), false, __func__);

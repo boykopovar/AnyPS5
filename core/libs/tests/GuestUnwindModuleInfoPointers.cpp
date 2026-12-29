@@ -135,6 +135,13 @@ int main() {
     const auto* absentBytes = reinterpret_cast<const unsigned char*>(&absent);
     Require(std::all_of(absentBytes, absentBytes + sizeof(absent), [](unsigned char b) { return b == 0; }));
 
+    const auto nonModuleAddr = reinterpret_cast<std::uint64_t>(pages.Begin());
+    std::memset(&absent, 0xab, sizeof(absent));
+    absent.st_size = sizeof(ModuleInfoForUnwind);
+    SetTestErrno();
+    CheckPreservesErrno(SCE_KERNEL_ERROR_ESRCH, sceKernelGetModuleInfoForUnwind(nonModuleAddr, 1, &absent));
+    Require(std::all_of(absentBytes, absentBytes + sizeof(absent), [](unsigned char b) { return b == 0; }));
+
     auto* guardInfo = reinterpret_cast<ModuleInfoForUnwind*>(pages.End());
     for (const auto& [addr, flags] : {
              std::pair{validAddr, 0},

@@ -1790,6 +1790,13 @@ struct SaveDataMemorySet2 {
     std::uint8_t reserved[24];
 };
 
+struct SaveDataMemorySync {
+    std::int32_t user_id;
+    std::uint32_t slot_id;
+    std::uint32_t option;
+    std::uint8_t reserved[28];
+};
+
 struct SaveDataTransferringMount {
     std::int32_t user_id;
     const SceSaveDataTitleId* title_id;
@@ -2326,9 +2333,9 @@ struct VideoOutBuffers {
 struct VideoOutFlipStatus {
     std::uint64_t count = 0;
     std::uint64_t processTime = 0;
-    std::uint64_t reserved0 = 0;
+    std::uint64_t tsc = 0;
     std::int64_t flipArg = 0;
-    std::uint64_t reserved1 = 0;
+    std::uint64_t submitTsc = 0;
     std::uint64_t processTimeCounter = 0;
     std::int32_t gcQueueNum = 0;
     std::int32_t flipPendingNum = 0;

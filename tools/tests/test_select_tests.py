@@ -51,6 +51,18 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
+        graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
+            name: {"target": "shared", "arguments": [f"data/{name}"],
+                   "registered": [], "sets": [], "requires": [], "depends": []}
+            for name in ("map", "maps")}}
+        for path in ("data/maps/known.txt", "data/maps/nested/new.txt"):
+            with self.subTest(path=path):
+                reasons = {}
+                self.assertEqual(select_tests.select(graph, [path], reasons), ({"maps"}, []))
+                self.assertEqual(reasons, {"maps": ["directory argument: data/maps/"]})
+        self.assertEqual(select_tests.select(graph, ["data/maps-old/nested/file.txt"]), (set(), []))
+
     def test_shared_target_keeps_argument_and_registration_matches_per_test(self):
         graph = {"closures": {"shared": ["src/engine.cpp"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}.txt"],
@@ -511,6 +523,7 @@ class SelectArgumentTests(SelectFixture):
                                         "add_test(NAME alpha_tool_direct COMMAND alpha_tool)\n"
                                         "add_test(NAME alpha_tool_argument COMMAND alpha_tests $<TARGET_FILE:alpha_tool>)\n"
                                         "add_test(NAME alpha_tool_definition COMMAND alpha_tests -DTOOL=$<TARGET_FILE:alpha_tool>)\n"
+                                        "add_test(NAME alpha_tool_long_option COMMAND alpha_tests --tool=$<TARGET_FILE:alpha_tool>)\n"
                                         "add_test(NAME alpha_not_built COMMAND alpha_tests ${CMAKE_BINARY_DIR}/missing.txt ${CMAKE_BINARY_DIR})\n",
                              encoding="utf-8")
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
@@ -520,7 +533,8 @@ class SelectArgumentTests(SelectFixture):
             for changed in ("alpha/tool.c", "alpha/tool.h"):
                 with self.subTest(changed=changed):
                     self.assertEqual(self.select(changed, graph=graph)[1],
-                                     {"alpha_tool_direct", "alpha_tool_argument", "alpha_tool_definition", "script"})
+                                     {"alpha_tool_direct", "alpha_tool_argument", "alpha_tool_definition",
+                                      "alpha_tool_long_option", "script"})
             self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
         finally:
             cmake.write_text(original, encoding="utf-8")
@@ -1049,6 +1063,30 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 select_tests.test_references(directory, "probe", None)
 
+    def test_references_include_test_headers_and_c_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            header = "core/libs/tests/SharedFixture.hpp"
+            c_header = "core/libs/prx/libA/tests/Helper.h"
+            c_source = "core/libs/prx/libA/tests/Fixture.c"
+            production_header = "core/libs/prx/libA/include/Public.hpp"
+            for name, text in [(header, "probe();\n"), (c_header, "int probe(void);\n"),
+                               (c_source, "int call(void) { return probe(); }\n"),
+                               (production_header, "int probe(void);\n")]:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            subprocess.run(["git", "add", "core"], cwd=root, check=True)
+            graph = {"tests": {"unit": {"target": "bin/unit"}, "other": {"target": "bin/other"}},
+                     "closures": {"bin/unit": [header, c_source], "bin/other": [header]}}
+            report = select_tests.test_references(root, "probe", graph)
+            self.assertEqual(report["references"], [
+                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}]},
+                {"path": c_header, "lines": [1], "executables": []},
+                {"path": header, "lines": [1], "executables": [
+                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}]}])
+
 
 class GitChangedPathTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -1238,6 +1276,26 @@ class CTestIndexFileTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reordered_selected_tests_cannot_retry_the_wrong_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            failed = f'add_test(failed "{runner}" -c "raise SystemExit(1)")\n'
+            passed = f'add_test(passed "{runner}" --version)\n'
+            registrations = root / "CTestTestfile.cmake"
+            registrations.write_text(failed + passed, encoding="utf-8")
+            (root / "select.tests").write_text('{"2": "passed", "1": "failed"}\n', encoding="utf-8")
+            command = [sys.executable, str(TOOL), "ctest", directory]
+            history = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+            self.assertIn("1 tests failed out of 2", history.stdout)
+
+            registrations.write_text(passed + failed, encoding="utf-8")
+            result = subprocess.run([*command, "--rerun-failed"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Run select again", result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
     def test_rerun_failed_uses_only_previous_failures_in_the_saved_selection(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1661,6 +1719,32 @@ class FakeNinjaGraphTests(unittest.TestCase):
         with mock.patch.object(select_tests.Build, "run", side_effect=fake_ninja):
             kept = self.build().outputs(["app.exe", "missing.exe", "main.o"])
         self.assertEqual(kept, ["app.exe", "main.o"])
+
+
+class PathHelperTests(unittest.TestCase):
+    def test_escape_doubles_dollars_and_escapes_colons_and_spaces(self):
+        self.assertEqual(select_tests.escape("a b:c$d"), "a$ b$:c$$d")
+
+    def test_paths_yields_only_absolute_values_including_defines(self):
+        absolute = os.path.abspath(os.path.join(os.sep, "tmp", "x"))
+        embedded_equals = absolute + "=part"
+        self.assertEqual(
+            list(select_tests.paths(["-DX=" + absolute, "--tool=" + embedded_equals,
+                                     "--tool=relative", "rel/x", absolute])),
+            [absolute, embedded_equals, absolute],
+        )
+
+    def test_relative_returns_a_slash_separated_path_under_the_root(self):
+        root = os.path.abspath(os.path.join(os.sep, "r"))
+        path = os.path.join(root, "a", "b.cpp")
+        self.assertEqual(select_tests.relative(path, root), "a/b.cpp")
+        self.assertEqual(select_tests.relative(path, root + os.sep), "a/b.cpp")
+
+    def test_inside_requires_a_path_below_the_root_with_a_separator(self):
+        root = os.path.abspath(os.path.join(os.sep, "r"))
+        self.assertTrue(select_tests.inside(os.path.join(root, "a"), root))
+        self.assertFalse(select_tests.inside(root, root))
+        self.assertFalse(select_tests.inside(root + "x", root))
 
 
 if __name__ == "__main__":

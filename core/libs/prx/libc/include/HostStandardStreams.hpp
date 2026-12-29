@@ -10,6 +10,14 @@
 #include <stdio.h>
 #endif
 
+#ifdef __cplusplus
+struct LibcxxStandardOstream;
+extern "C" {
+extern LibcxxStandardOstream _ZNSt3__14coutE_nid_postfix;
+extern LibcxxStandardOstream _ZNSt3__14cerrE_nid_postfix;
+}
+#endif
+
 #ifdef _WIN32
 #undef stdout
 #undef stderr

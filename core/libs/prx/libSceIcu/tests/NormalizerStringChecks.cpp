@@ -17,6 +17,7 @@ using IcuRecoveredTest::RequireThrows;
 
 constexpr auto QuickCheck = _ZN6icu_6810Normalizer10quickCheckERKNS_13UnicodeStringE18UNormalizationModeiR10UErrorCode_nid_postfix;
 constexpr auto IsNormalized = _ZN6icu_6810Normalizer12isNormalizedERKNS_13UnicodeStringE18UNormalizationModeiR10UErrorCode_nid_postfix;
+constexpr auto IsNormalizedDefault = _ZN6icu_6810Normalizer12isNormalizedERKNS_13UnicodeStringE18UNormalizationModeR10UErrorCode_nid_postfix;
 constexpr auto FilteredQuickCheck = _ZNK6icu_6819FilteredNormalizer210quickCheckERKNS_13UnicodeStringER10UErrorCode_nid_postfix;
 constexpr auto FilteredIsNormalized = _ZNK6icu_6819FilteredNormalizer212isNormalizedERKNS_13UnicodeStringER10UErrorCode_nid_postfix;
 constexpr auto FilteredSpan = _ZNK6icu_6819FilteredNormalizer217spanQuickCheckYesERKNS_13UnicodeStringER10UErrorCode_nid_postfix;
@@ -35,6 +36,9 @@ void Check(std::u16string_view input, std::int32_t mode, std::int32_t options,
     Require(status == U_ZERO_ERROR);
     status = U_USING_DEFAULT_WARNING;
     Require(IsNormalized(Guest(text), mode, options, &status) == normalized);
+    Require(status == U_USING_DEFAULT_WARNING);
+    if (options != 0) return;
+    Require(IsNormalizedDefault(Guest(text), mode, &status) == normalized);
     Require(status == U_USING_DEFAULT_WARNING);
 }
 
@@ -115,11 +119,15 @@ void GuestMemory() {
     std::int32_t status = U_ZERO_ERROR;
     Require(QuickCheck(text, UNORM_NFD, 0, &status) == UNORM_NO);
     Require(IsNormalized(text, UNORM_NFD, 0, &status) == 0);
+    Require(IsNormalizedDefault(text, UNORM_NFD, &status) == 0);
     Require(status == U_ZERO_ERROR);
 
     icu::UnicodeString open;
     Require(open.getBuffer(0) != nullptr);
     Require(QuickCheck(Guest(open), UNORM_NFC, 0, &status) == UNORM_MAYBE);
+    Require(status == U_ILLEGAL_ARGUMENT_ERROR);
+    status = U_ZERO_ERROR;
+    Require(IsNormalizedDefault(Guest(open), UNORM_NFC, &status) == 0);
     Require(status == U_ILLEGAL_ARGUMENT_ERROR);
     open.releaseBuffer(0);
     status = U_ZERO_ERROR;
@@ -127,12 +135,15 @@ void GuestMemory() {
     const auto* inaccessible = reinterpret_cast<const Icu::UnicodeString*>(array + 3);
     RequireThrows([&] { QuickCheck(inaccessible, UNORM_NFC, 0, &status); });
     RequireThrows([&] { IsNormalized(text, UNORM_NFC, 0, nullptr); });
+    RequireThrows([&] { IsNormalizedDefault(inaccessible, UNORM_NFC, &status); });
+    RequireThrows([&] { IsNormalizedDefault(text, UNORM_NFC, nullptr); });
     GuardedBuffer errors;
     auto* failure = errors.At<std::int32_t>(1);
     *failure = U_MEMORY_ALLOCATION_ERROR;
     errors.ReadOnly();
     Require(QuickCheck(inaccessible, UNORM_NFC, 0, failure) == UNORM_MAYBE);
     Require(IsNormalized(inaccessible, UNORM_NFC, 0, failure) == 0);
+    Require(IsNormalizedDefault(inaccessible, UNORM_NFC, failure) == 0);
     Require(FilteredQuickCheck(nullptr, inaccessible, failure) == UNORM_MAYBE);
     Require(FilteredIsNormalized(nullptr, inaccessible, failure) == 0);
     Require(FilteredSpan(nullptr, inaccessible, failure) == 0);

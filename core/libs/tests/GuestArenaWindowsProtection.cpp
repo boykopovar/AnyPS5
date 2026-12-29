@@ -1,12 +1,15 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <windows.h>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace {
 
@@ -95,6 +98,64 @@ void LeavesMemoryOutsideTheArenaAlone() {
     Require(VirtualFree(host, 0, MEM_RELEASE));
 }
 
+void FailedHostWriteLeavesNoActiveWriter() {
+    using UnmapFunction = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
+    using MapFunction = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    const auto module = GetModuleHandleW(L"KernelBase.dll");
+    const auto unmap = reinterpret_cast<UnmapFunction>(GetProcAddress(module, "UnmapViewOfFile2"));
+    const auto map = reinterpret_cast<MapFunction>(GetProcAddress(module, "MapViewOfFile3"));
+    Require(unmap != nullptr && map != nullptr);
+
+    constexpr std::size_t bytes = 0x10000;
+    auto* base = GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes);
+    Require(base != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(base, bytes, section, 0, PAGE_READWRITE);
+    const auto collect = [base](bool clear) {
+        std::array<void*, bytes / Small> pages{};
+        std::size_t count = pages.size();
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(base), bytes, pages.data(), &count, clear));
+        return count;
+    };
+    collect(true);
+    Require(collect(false) == 0);
+    Require(HostProtection(base) == PAGE_READONLY);
+
+    const auto process = GetCurrentProcess();
+    Require(unmap(process, base, MEM_PRESERVE_PLACEHOLDER) != 0);
+    bool protectionFailed = false;
+    try {
+        const GuestArena::HostWrite write(base, 16);
+    } catch (const std::system_error& error) {
+        protectionFailed = error.code().value() == ERROR_INVALID_ADDRESS;
+    }
+    Require(map(section, process, base, 0, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0) == base);
+    DWORD previous = 0;
+    Require(VirtualProtect(base, bytes, PAGE_READONLY, &previous) != 0);
+    Require(protectionFailed);
+    collect(true);
+    Require(collect(false) == 0);
+
+    {
+        const GuestArena::HostWrite write(base, 16);
+        Require(write.Open() && HostProtection(base) == PAGE_READWRITE);
+    }
+    Require(collect(true) == 1);
+    Require(HostProtection(base) == PAGE_READONLY && collect(false) == 0);
+    GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    Require(CloseHandle(section) != 0);
+
+    GuestArena::GuestArenaCommit_nid_postfix(base, bytes, ReadWrite, bytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t, std::uintptr_t) {}));
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, Small));
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, Small);
+    GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+    GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+}
+
 }
 
 int main() {
@@ -106,6 +167,7 @@ int main() {
         ProtectsCommittedPrivateMemory();
         LeavesReservedMemoryAlone();
         LeavesMemoryOutsideTheArenaAlone();
+        FailedHostWriteLeavesNoActiveWriter();
         std::puts("guest arena Windows protection tests passed");
         return 0;
     } catch (const std::exception& error) {

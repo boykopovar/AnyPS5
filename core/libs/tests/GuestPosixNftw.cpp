@@ -208,6 +208,18 @@ void TestTrailingSlashBase() {
     Require(g_records[0].base == static_cast<int>(g_records[0].path.size()));
 }
 
+void TestRootDirectoryBase() {
+    g_records.clear();
+    g_stopAt = 1;
+    g_stopReturn = 7;
+    Require(nftw_nid_postfix("/", Recorder, 4, 0) == 7);
+    Require(g_records.size() == 1);
+    Require(g_records[0].path == "/" && g_records[0].type == FtwD && g_records[0].level == 0);
+    Require(g_records[0].base == 0);
+    g_stopAt = 0;
+    g_stopReturn = 0;
+}
+
 std::string CurrentDirectory() {
     char buffer[1024];
     Require(getcwd_nid_postfix(buffer, sizeof(buffer)) != nullptr);
@@ -377,6 +389,7 @@ int main() {
     TestIgnoresUnknownFlagBits();
     TestStopBelowRoot();
     TestTrailingSlashBase();
+    TestRootDirectoryBase();
     TestPhysicalFollowsRootLink(root);
     TestChangeDirectoryRefused();
     TestMountWithinOneFilesystem();
