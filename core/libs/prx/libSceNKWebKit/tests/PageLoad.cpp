@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/tests/LibraryHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "tests/ProcessParametersFixture.hpp"
 
@@ -170,12 +171,13 @@ constexpr const char* kEventNames[] = {"start", "commit", "parsed", "finish", "f
 struct Scene {
     using Hook = std::function<void(Scene& scene)>;
 
-    explicit Scene(const char* name, bool snapshots = false, const void* relatedPage = nullptr) : snapshots(snapshots) {
+    explicit Scene(const char* name, bool snapshots = false, const void* relatedPage = nullptr, const void* preferences = nullptr) : snapshots(snapshots) {
         currentScene = name;
         const Owned configuration(WKPageConfigurationCreate());
         const Owned context(WKContextCreate());
         WKPageConfigurationSetContext(configuration.Get(), context.Get());
         WKPageConfigurationSetRelatedPage(configuration.Get(), relatedPage);
+        if (preferences) WKPageConfigurationSetPreferences(configuration.Get(), preferences);
         view = WKViewCreate(configuration.Get());
         page = WKViewGetPage(view);
         ListenToState();
@@ -3326,10 +3328,15 @@ unsigned CountDocuments() { return NKWebKit::Dom::AllDocumentsMap().KeyCount(); 
 struct DocumentAnswers {
     explicit DocumentAnswers(const Scene& scene) : page(scene.page) {}
 
+    static void APS5_VABI AskForSource(void* context) {
+        auto& answers = *static_cast<DocumentAnswers*>(context);
+        WKPageGetSourceForFrame(answers.page, WKPageGetMainFrame(answers.page), &answers.source, &TakeText);
+    }
+
     static void APS5_VABI Ask(void* context) {
         auto& answers = *static_cast<DocumentAnswers*>(context);
         WKPageGetContentsAsString(answers.page, &answers.contents, &TakeText);
-        WKPageGetSourceForFrame(answers.page, WKPageGetMainFrame(answers.page), &answers.source, &TakeText);
+        AskForSource(context);
         WKFrameGetMainResourceData(WKPageGetMainFrame(answers.page), &TakeBytes, &answers.data);
     }
 
@@ -3407,27 +3414,49 @@ void TestQuestionsBeforeTheCommit() {
 }
 
 void TestSourceBeforeTheFirstCommit() {
-    const auto run = [](const char* defaultEncoding, const char* laterEncoding) {
-        Scene scene("the source before the first commit");
-        const auto setDefault = [&](const char* encoding) {
-            WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(encoding).Get());
-        };
-        setDefault(defaultEncoding);
+    enum class Process { StartedByLoad, OfRelatedPage, StartedAgain };
+    const auto run = [](std::uint32_t sdkVersion, Process process, const char* atCreation, const char* atLoad, const char* atAnswer) {
+        const Owned preferences(WKPreferencesCreate());
+        const auto setDefault = [&](const char* encoding) { WKPreferencesSetDefaultTextEncodingName(preferences.Get(), Text(encoding).Get()); };
+        std::optional<Scene> related;
+        if (process == Process::OfRelatedPage) related.emplace("the page whose process runs");
+        setDefault(atCreation);
+        Scene scene("the source before the first commit", false, related ? related->page : nullptr, preferences.Get());
+        if (process == Process::StartedAgain) {
+            WKPageLoadPlainTextString(scene.page, Text("x").Get());
+            scene.Turn();
+            WKPageTerminate(scene.page);
+            scene.Turn();
+        }
+        setDefault(atLoad);
         scene.ListenToNavigation(true);
         DocumentAnswers answers(scene);
         scene.hooks[Policy] = [&](Scene& at) {
-            setDefault(laterEncoding);
+            setDefault(atAnswer);
             WKFramePolicyListenerUse(at.listener);
-            WKPageGetSourceForFrame(at.page, WKPageGetMainFrame(at.page), &answers.source, &TakeText);
+            if (sdkVersion < 0x09000000) DocumentAnswers::AskForSource(&answers);
+            else WKRunLoopCallOnMainThread(&DocumentAnswers::AskForSource, &answers);
         };
         LoadBytes(scene, "\xc3\xa9", "text/plain", "utf-8");
         const auto stop = Stopped([&] { scene.Turn(); });
         return stop == "no error" ? answers.source.text : stop;
     };
-    Require(run("latin1", "latin1") == "\xc3\x83\xc2\xa9");
-    Require(run("latin1", "utf-8") == "\xc3\x83\xc2\xa9");
-    Require(run("utf-8", "latin1") == "\xc3\xa9");
-    Require(run("shift_jis", "latin1") == "WKPageGetSourceForFrame: the encoding \"shift_jis\" not implemented");
+    constexpr const char* asLatin1 = "\xc3\x83\xc2\xa9";
+    constexpr const char* asUtf8 = "\xc3\xa9";
+    constexpr const char* stops = "WKPageGetSourceForFrame: the encoding \"shift_jis\" not implemented";
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto process : {Process::StartedByLoad, Process::StartedAgain}) {
+            Require(run(sdkVersion, process, "latin1", "latin1", "latin1") == asLatin1);
+            Require(run(sdkVersion, process, "latin1", "utf-8", "utf-8") == asUtf8);
+            Require(run(sdkVersion, process, "latin1", "utf-8", "latin1") == asUtf8);
+            Require(run(sdkVersion, process, "utf-8", "latin1", "utf-8") == asLatin1);
+            Require(run(sdkVersion, process, "latin1", "shift_jis", "latin1") == stops);
+        }
+        Require(run(sdkVersion, Process::OfRelatedPage, "latin1", "utf-8", "utf-8") == asLatin1);
+        Require(run(sdkVersion, Process::OfRelatedPage, "utf-8", "latin1", "latin1") == asUtf8);
+        Require(run(sdkVersion, Process::OfRelatedPage, "shift_jis", "latin1", "latin1") == stops);
+    }
 }
 
 void TestCallsFromAnotherThread() {
@@ -4047,25 +4076,28 @@ void TestLoadsOfTwoThreads() {
 }
 
 void TestManyLoadsOfAnotherThread() {
-    Scene scene("many loads of another thread");
-    WKPageSetPageStateClient(scene.page, nullptr);
-    WKPageSetPageNavigationClient(scene.page, nullptr);
+#ifdef _WIN32
+    static std::atomic<std::size_t> allocations;
+    static void* (*libraryNew)(std::size_t);
+    static constexpr auto countedNew = +[](std::size_t size) {
+        ++allocations;
+        return libraryNew(size);
+    };
+    Require(InspectorTest::ReplaceLibraryImport("_Znwy", countedNew, libraryNew));
     const Owned text(Text("x"));
-    const auto load = [&] {
-        for (int count = 0; count < 3000; ++count) WKPageLoadPlainTextString(scene.page, text.Get());
-    };
-    const auto secondsToDeliver = [&](bool isOnAnotherThread) {
-        if (isOnAnotherThread) OnAnotherThread(load);
-        else load();
-        const auto start = std::chrono::steady_clock::now();
+    const auto allocationsToDeliver = [&](int loads) {
+        Scene scene("many loads of another thread");
+        OnAnotherThread([&] {
+            for (int count = 0; count < loads; ++count) WKPageLoadPlainTextString(scene.page, text.Get());
+        });
+        const std::size_t before = allocations;
         RunUntilIdle();
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        return allocations - before;
     };
-    double usual = secondsToDeliver(false);
-    for (int run = 0; run < 2; ++run) usual = std::min(usual, secondsToDeliver(false));
-    double fastest = secondsToDeliver(true);
-    for (int run = 0; run < 4 && fastest > 10 * usual; ++run) fastest = std::min(fastest, secondsToDeliver(true));
-    Require(fastest <= 10 * usual);
+    const auto few = allocationsToDeliver(100);
+    const auto many = allocationsToDeliver(400);
+    Require(few > 100 && many < 5 * few);
+#endif
 }
 
 }  // namespace
