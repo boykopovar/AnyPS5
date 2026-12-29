@@ -38,6 +38,7 @@
 #include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
 #include "prx/libSceNKWebKit/src/NetworkValueAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -66,6 +67,7 @@ FormDataRefPtr::~FormDataRefPtr() { }
 }
 
 namespace {
+using NKWebKit::OriginOfLongReferrer_nid_no_patch;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::String;
@@ -277,24 +279,9 @@ const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const auto& request) {
     return *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
-constexpr unsigned kMaxReferrerLength = 4096;
-
 constexpr std::initializer_list<NKWebKit::HttpAbi::HTTPHeaderName> ConditionalHeaders = {
     HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince,
 };
-
-std::optional<String> OriginOfLongReferrer(const String& referrer) {
-    const auto securityOrigin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&referrer);
-    String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin.get());
-    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) {
-        const URL base{};
-        URL url{};
-        _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, &origin, nullptr);
-        origin = String(url.impl);
-    }
-    if (origin.impl && origin.impl->length > kMaxReferrerLength) return std::nullopt;
-    return origin;
-}
 
 String DefaultHTTPMethod() {
     return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>("GET"), 3);
@@ -850,6 +837,23 @@ void SetIsolatedCopy(Request& to, const Request& from, const char* function) {
 
 }
 
+namespace NKWebKit {
+
+std::optional<WtfAbi::String> OriginOfLongReferrer_nid_no_patch(const WtfAbi::String& referrer) {
+    const auto securityOrigin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&referrer);
+    WtfAbi::String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin.get());
+    if (ProgramWebKitVersion() != WebKitVersion::V610) {
+        const WtfAbi::URL base{};
+        WtfAbi::URL url{};
+        _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, &origin, nullptr);
+        origin = WtfAbi::String(url.impl);
+    }
+    if (origin.impl && origin.impl->length > kMaxReferrerLength) return std::nullopt;
+    return origin;
+}
+
+}  // namespace NKWebKit
+
 extern "C" {
 
 const URL& APS5_VABI _ZNK7WebCore19ResourceRequestBase3urlEv(const void* self) {
@@ -963,8 +967,8 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentE
 void APS5_VABI _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(void* self, const String* referrer) {
     WithRequest(static_cast<const void*>(self), __func__, [](const auto&) {});
     const auto& text = CheckedRead(referrer, __func__);
-    if (!text.impl || text.impl->length <= kMaxReferrerLength) return SetHeaderField(self, HTTPHeaderName::Referer, referrer, false, __func__);
-    if (const auto origin = OriginOfLongReferrer(text)) SetHeaderField(self, HTTPHeaderName::Referer, &*origin, false, __func__);
+    if (!text.impl || text.impl->length <= NKWebKit::kMaxReferrerLength) return SetHeaderField(self, HTTPHeaderName::Referer, referrer, false, __func__);
+    if (const auto origin = OriginOfLongReferrer_nid_no_patch(text)) SetHeaderField(self, HTTPHeaderName::Referer, &*origin, false, __func__);
 }
 
 void APS5_VABI _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(void* self, const String* userAgent) {

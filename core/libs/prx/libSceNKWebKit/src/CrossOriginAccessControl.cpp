@@ -60,12 +60,14 @@
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -147,8 +149,6 @@ String Concatenate(std::initializer_list<StringView> parts) {
     }
     return result;
 }
-
-constexpr unsigned kMaxReferrerLength = 4096;
 
 bool CheckEnabled(const CrossOriginAccessControlCheckDisabler& disabler) {
     if (!disabler.vptr || !disabler.vptr->crossOriginAccessControlCheckEnabled)
@@ -276,8 +276,8 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
     if (!referrer) throw std::invalid_argument("null WTF::String");
-    if (referrer->impl && referrer->impl->length > kMaxReferrerLength)
-        throw std::logic_error("WebCore::createAccessControlPreflightRequest: the origin of a referrer longer than 4096 is not implemented");
+    const bool isLongReferrer = referrer->impl && referrer->impl->length > NKWebKit::kMaxReferrerLength;
+    const std::optional<String> referrerHeader = isLongReferrer ? NKWebKit::OriginOfLongReferrer_nid_no_patch(*referrer) : *referrer;
     request->resourceRequestUpdated = true;
     const String unsafeHeaders =
         NKWebKit::PreflightCache::UnsafeRequestHeaderNames(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
@@ -300,7 +300,7 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     auto& headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap&>(preflightRequest.httpHeaderFields);
     NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Origin, origin, false);
     NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestMethod, request->httpMethod, false);
-    if (referrer->impl) NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Referer, *referrer, false);
+    if (referrer->impl && referrerHeader) NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Referer, *referrerHeader, false);
     if (unsafeHeaders.impl && unsafeHeaders.impl->length)
         NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestHeaders, unsafeHeaders, false);
     return preflightRequest;

@@ -267,8 +267,41 @@ static void TestReferrer() {
         Preflight preflight(request, referrer);
         Require(preflight.Headers() == std::string(kBasic) + "Referer: r\nAccess-Control-Request-Headers: x-custom\n");
     }
-    const String tooLong = Text(std::string(4097, 'a'));
-    Require(Throws<std::logic_error>([&] { Preflight preflight(request, tooLong); }));
+}
+
+static void TestLongReferrer() {
+    const std::string end = ResourceRequestPrograms::IsWebKit610() ? "" : "/";
+    const std::string path(4096, 'a');
+    Request request;
+    request.Set("X-Custom", "v");
+    const auto headers = [&](const String& referrer) { return Preflight(request, referrer).Headers(); };
+    const auto expected = [](const std::string& origin) {
+        return std::string(kBasic) + "Referer: " + origin + "\nAccess-Control-Request-Headers: x-custom\n";
+    };
+    for (const bool wide : {false, true}) {
+        const String page = Text("https://user:pass@a.example:8443/" + path, wide);
+        const unsigned references = page.impl->refCount;
+        request.base.resourceRequestUpdated = false;
+        Require(headers(page) == expected("https://a.example:8443" + end));
+        Require(request.base.resourceRequestUpdated && page.impl->refCount == references);
+    }
+    Require(headers(Text("http://a.example:80/" + path)) == expected("http://a.example" + end));
+    Require(headers(Text("data:text/plain," + path)) == expected("null"));
+    Require(headers(Text(path + "a")) == expected("null"));
+
+    const std::string withoutReferrer = std::string(kBasic) + "Access-Control-Request-Headers: x-custom\n";
+    const auto originOfLength = [](std::size_t length) {
+        const std::string scheme = "https://";
+        return scheme + std::string(length - scheme.size(), 'h');
+    };
+    Require(headers(Text(originOfLength(4095) + "/page")) == expected(originOfLength(4095) + end));
+    Require(headers(Text(originOfLength(4096) + "/page")) == (end.empty() ? expected(originOfLength(4096)) : withoutReferrer));
+    Require(headers(Text(originOfLength(4097) + "/page")) == withoutReferrer);
+
+    request.base.resourceRequestUpdated = false;
+    const String blob = Text("blob:https://a.example/" + path);
+    Require(Throws<std::runtime_error>([&] { headers(blob); }));
+    Require(!request.base.resourceRequestUpdated);
 }
 
 static void TestRequestHeaders() {
@@ -387,11 +420,12 @@ static void TestArguments() {
 }
 
 int main() {
-    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+    for (const auto version : {0x03000000u, 0x05000000u, 0x08000000u, 0u, 0x09000000u}) {
         ProgramSdkVersion::Set(version);
         TestFields();
         TestCredentials();
         TestReferrer();
+        TestLongReferrer();
         TestRequestHeaders();
         TestArguments();
     }
