@@ -1724,7 +1724,27 @@ std::uint32_t FloatClamp(SpirvEmitterState& state, std::uint32_t value, std::uin
 }
 
 std::uint32_t GatherBorderColor(SpirvEmitterState& state, std::uint32_t sampler) {
-    return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherBorderBase + sampler, 0u);
+    return EmitAndConstant(state, state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherBorderBase + sampler, 0u), 3u);
+}
+
+std::uint32_t GatherCompareFunction(SpirvEmitterState& state, std::uint32_t sampler) {
+    const auto word = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::GatherBorderBase + sampler, 0u);
+    return Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, PipelineSpecialization::GatherCompareFunctionShift));
+}
+
+std::uint32_t CompareGatheredTexel(SpirvEmitterState& state, std::uint32_t function, std::uint32_t reference, std::uint32_t texel) {
+    const auto f32 = TypeF32(state);
+    const auto boolean = TypeBool(state);
+    const auto one = ConstantF32Value(state, 1.0f);
+    const auto zero = ZeroF32(state);
+    const auto selected = [&](std::uint32_t value) { return Binary(state, spv::OpIEqual, boolean, function, ConstantU32(state, value)); };
+    constexpr std::array<spv::Op, 6> operations{spv::OpFOrdLessThan, spv::OpFOrdEqual, spv::OpFOrdLessThanEqual, spv::OpFOrdGreaterThan, spv::OpFUnordNotEqual, spv::OpFOrdGreaterThanEqual};
+    auto result = Select(state, f32, selected(7u), one, zero);
+    for (std::uint32_t index = 0; index < operations.size(); ++index) {
+        const auto passed = Select(state, f32, Binary(state, operations[index], boolean, reference, texel), one, zero);
+        result = Select(state, f32, selected(index + 1u), passed, result);
+    }
+    return result;
 }
 
 std::uint32_t GatherLodSupported(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
@@ -1831,14 +1851,17 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
             first[axis] = Binary(state, spv::OpIAdd, i32, first[axis], texels);
         }
     }
+    const bool compared = setup.dref;
+    const auto reference = compared ? CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout)) : 0u;
+    const auto function = compared ? GatherCompareFunction(state, access.mem.sampler) : 0u;
     const auto vectorType = ImageVectorType(state, setup.numericClass, 4);
     const auto scalarType = ImageScalarType(state, setup.numericClass);
-    const auto component = GatheredViewComponent(access);
+    const auto component = compared ? 0u : GatheredViewComponent(access);
     const bool integer = setup.numericClass == IrTextureNumericClass::Uint || setup.numericClass == IrTextureNumericClass::Sint;
     const auto constant = [&](std::uint32_t value) { return setup.numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, static_cast<std::int32_t>(value)) : integer ? ConstantU32(state, value) : ConstantF32(state, std::bit_cast<std::uint32_t>(static_cast<float>(value))); };
     const auto borderColor = GatherBorderColor(state, access.mem.sampler);
     auto borderSet = Binary(state, spv::OpIEqual, boolean, borderColor, ConstantU32(state, 2u));
-    if (!SelectsInShader(access)) {
+    if (!compared && !SelectsInShader(access)) {
         const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
         const auto selects = [&](std::uint32_t op, std::uint32_t value) { return Binary(state, op, boolean, selector, ConstantU32(state, value)); };
         const auto opaque = Binary(state, spv::OpINotEqual, boolean, borderColor, ConstantU32(state, 0u));
@@ -1867,9 +1890,18 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
         }
         const auto texel = state.module.AllocateId();
         state.module.AddFunction(spv::OpImageFetch, vectorType, texel, image, texelCoord, spv::ImageOperandsLodMask, level);
-        const auto fetched = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, scalarType, fetched, texel, component);
+        const auto channelOf = [&](std::uint32_t channel) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, scalarType, value, texel, channel);
+            return value;
+        };
+        auto fetched = channelOf(compared ? 3u : component);
+        if (compared) {
+            for (std::uint32_t channel = 3u; channel-- > 0u;) fetched = Select(state, scalarType, Binary(state, spv::OpIEqual, boolean, RuntimeImageSwizzle(state, access.mem.resource, channel), ConstantU32(state, 4u)), channelOf(channel), fetched);
+            fetched = CompareReferenceF32(ctx, access, fetched);
+        }
         values[index] = Select(state, scalarType, Binary(state, spv::OpLogicalOr, boolean, outside(field(24u, 7u), column, extent[0]), outside(field(27u, 7u), row, extent[1])), border, fetched);
+        if (compared) values[index] = CompareGatheredTexel(state, function, reference, values[index]);
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, vectorType, result, values[0], values[1], values[2], values[3]);
@@ -3407,7 +3439,7 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         gathered = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeConstruct, ImageVectorType(state, resultNumericClass, 4), gathered, component, component, component, component);
     }
-    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && !setup.dref && (dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DArray) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
+    if (HasFlag(mem, RdnaImageSampleFlagLod) && setup.layout.lod != NoImageComponent && (dimension == RdnaImageDimension::Dim2D || dimension == RdnaImageDimension::Dim2DArray) && !access.image.cube && !access.image.remappedDepth1D && !HasFlag(mem, RdnaImageSampleFlagGatherHorizontal) && state.program.Info().images.at(mem.resource).table == NoTable && state.program.Info().samplers.at(mem.sampler).table == NoTable) {
         const auto fetched = EmitTwoDimensionalGatherLod(ctx, access, setup);
         const auto supported = GatherLodSupported(ctx, access);
         const auto scalarType = ImageScalarType(state, resultNumericClass);
