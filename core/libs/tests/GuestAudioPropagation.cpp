@@ -1,4 +1,5 @@
 #include "prx/libSceAudioPropagation/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include "prx/libSceAudioPropagation/AudioPropagation.hpp"
 #include "prx/libSceAudioPropagation/RenderDsp.hpp"
@@ -18,10 +19,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
 #include <stdexcept>
+#include <typeinfo>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -91,6 +94,20 @@ void RequireThrows(TCall call, const char* message) {
     } catch (const TException&) {
         return;
     } catch (...) {
+        Require(false, message);
+    }
+    Require(false, message);
+}
+
+template<typename TCall>
+void RequireNotImplemented(TCall call, const char* function, const char* message) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        if (typeid(error) == typeid(std::runtime_error) &&
+            std::string(error.what()) == std::string(function) + " not implemented" &&
+            NotImplementedCalls_nid_no_patch() > before) return;
         Require(false, message);
     }
     Require(false, message);
@@ -1018,7 +1035,7 @@ void TestMeasuredGpuContracts() {
     Require(attempt(candidate) == AudioPropagation::ErrorInsufficientMemory, "measured GPU create short cpu memory");
     candidate = memory;
     candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = cpuStorage.data(); candidate.size_gpu_mem = memory.size_gpu_mem;
-    RequireThrows<std::invalid_argument>([&] { (void)attempt(candidate); }, "measured GPU create rejects working GPU pointer safely");
+    RequireNotImplemented([&] { (void)attempt(candidate); }, "sceAudioPropagationSystemCreate", "measured GPU create did not report the GPU mode as unimplemented");
     auto nonGpu = options;
     nonGpu.flags = 0; nonGpu.frameSamples = 256;
     auto nonGpuMemory = Memory();
@@ -2741,6 +2758,25 @@ int main() {
                 "calculated paths are not committed to the source path slots");
         Require(sceAudioPropagationSystemDestroy(direct.system) == 0, "direct render system destroy");
 
+        std::array<std::vector<float>, 2> directionOutputs;
+        for (const std::size_t aimless : {std::size_t{0}, std::size_t{1}}) {
+            MeasuredRig rig;
+            make(rig, none);
+            rig.pcm[0] = 1.0f;
+            const float direction[4]{aimless != 0 ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f};
+            const AudioPropagation::Attribute attribute{1, 0, direction, sizeof(direction), 0, 0};
+            Require(sceAudioPropagationSourceSetAttributes(rig.source, &attribute, 1) == 0, "source direction");
+            attributes(rig);
+            setPath(rig, 1.0f, 0.5f, 0.0f, 1.0f);
+            for (int frame = 0; frame < 3; ++frame) {
+                render(rig);
+                directionOutputs[aimless].insert(directionOutputs[aimless].end(), rig.out.begin(), rig.out.end());
+            }
+            Require(sceAudioPropagationSystemDestroy(rig.system) == 0, "direction render system destroy");
+        }
+        Require(std::any_of(directionOutputs[0].begin(), directionOutputs[0].end(), [](float sample) { return sample != 0.0f; }), "the source with a direction is audible");
+        Require(directionOutputs[1] == directionOutputs[0], "a source without a direction renders as one inside its inner cone");
+
         MeasuredRig atomicCalc;
         make(atomicCalc, none);
         atomicCalc.pcm[0] = 1.0f;
@@ -3045,6 +3081,26 @@ int main() {
         outA.fill(0.0f);
         Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-ramp-down silent render");
         Require(std::all_of(outA.begin(), outA.end(), [](float v) { return v == 0.0f; }), "deactivated path is silent after ramp-down");
+
+        std::array<float, 1024> tonePcm{};
+        for (std::size_t i = 0; i < tonePcm.size(); ++i) tonePcm[i] = std::sin(static_cast<float>(i % 8) * 0.78539816f);
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recTone{tonePcm.data(), sizeof(tonePcm), 0, {}};
+        const AudioPropagation::Attribute attrTone{4, 0, &recTone, 24, 0, 0};
+        Require(sceAudioPropagationSourceSetAudioPath(pathA, &fracPath, 1.0f) == 0, "reactivate filtered path");
+        for (int frame = 0; frame < 6; ++frame) {
+            if (frame == 5) Require(sceAudioPropagationSourceSetAudioPath(pathA, &invalidPath, 0.0f) == 0, "deactivate filtered path during a tone");
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrTone, 1) == 0 && sceAudioPropagationSourceSetAttributes(srcB, &attrTone, 1) == 0, "tone pcm");
+            outA.fill(0.0f);
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0, "tone render");
+        }
+        float tonePeak = 0.0f;
+        for (std::size_t i = 0; i < 1024; ++i) tonePeak = std::max(tonePeak, std::fabs(outB[i]));
+        Require(tonePeak > 0.0f, "the filtered tone is audible");
+        for (std::size_t i = 0; i < 1024; ++i) {
+            const float faded = outB[i] * (1.0f - static_cast<float>(i) / 1024.0f);
+            Require(std::fabs(outA[i] - faded) <= tonePeak * 0.01f, "a deactivated path fades out with its material filter");
+        }
 
         const auto nanPath = makeThreePoint(nanMat, 10.0f, 5.0f, 0.0f);
         Require(sceAudioPropagationSourceSetAudioPath(pathB, &nanPath, 1.0f) == 0, "nan material path");

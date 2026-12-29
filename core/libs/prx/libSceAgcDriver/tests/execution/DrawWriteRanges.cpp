@@ -138,6 +138,30 @@ int main() {
         gds.bindings.push_back(gdsBinding);
         const auto gdsRanges = AgcDriver::DriverDetail::DispatchWriteRanges(gds, bounded);
         Require(bounded && Contains(gdsRanges, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsAddress() + AgcDriver::Pm4::GdsBytes), "a GDS dispatch is unbounded or misses the GDS range");
+        struct Buffer {
+            std::uint64_t base;
+            std::uint32_t bytes;
+            Range whole;
+        };
+        constexpr std::uint64_t stored = 0x600000000ull;
+        for (const auto& buffer : {Buffer{stored, 5u, {stored, stored + 8u}}, Buffer{stored + 2u, 5u, {stored, stored + 8u}}, Buffer{stored + 4u, 8u, {stored + 4u, stored + 12u}}}) {
+            const auto name = std::to_string(buffer.bytes) + " bytes at +" + std::to_string(buffer.base - stored);
+            ShaderRecompiler::DescriptorBinding bufferBinding;
+            bufferBinding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+            bufferBinding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+            bufferBinding.count = 1;
+            bufferBinding.guestDescriptor = {static_cast<std::uint32_t>(buffer.base), static_cast<std::uint32_t>(buffer.base >> 32u), buffer.bytes, 0u};
+            bufferBinding.bufferWritten = {true};
+            ShaderRecompiler::RecompileResult buffers;
+            buffers.bindings.push_back(bufferBinding);
+            const std::array<AgcDriver::Graphics::CompiledShader, 1> users{{{ShaderRecompiler::ShaderStage::Fragment, &buffers, 0}}};
+            const Ranges expected{buffer.whole};
+            Require(DrawWriteRanges(state, users, true) == expected, "a draw storing to a buffer of " + name + " does not write its whole DWORDs");
+            Require(AgcDriver::DriverDetail::DispatchWriteRanges(buffers, bounded) == expected && bounded, "a dispatch storing to a buffer of " + name + " does not write its whole DWORDs");
+            buffers.bindings[0].bufferWritten = {false};
+            Require(DrawWriteRanges(state, users, true).empty(), "a draw reading a buffer of " + name + " writes it");
+            Require(AgcDriver::DriverDetail::QueuedDrawReadRanges({}, users) == expected, "a queued draw reading a buffer of " + name + " does not read its whole DWORDs");
+        }
         AgcDriver::Graphics::State targets{};
         targets.hasColorTarget = true;
         auto& color = targets.color;

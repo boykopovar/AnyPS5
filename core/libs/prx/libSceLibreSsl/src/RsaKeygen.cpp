@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -299,12 +300,13 @@ constexpr void* LibreSslRsa::* KeyFields[] = {
 constexpr std::size_t KeyFieldsSize = offsetof(LibreSslRsa, exData) - offsetof(LibreSslRsa, n);
 static_assert(KeyFieldsSize == sizeof(KeyFields) / sizeof(KeyFields[0]) * sizeof(void*));
 
-void StoreKeyFields(LibreSslRsa* rsa, const LibreSslRsa& record, const LibreSslRsa& original, int savedErrno, const char* function) {
-    const bool stored = GuestCopyOut_nid_no_patch(&rsa->n, &record.n, KeyFieldsSize);
+void StoreKeyFields(void* keyFields, const LibreSslRsa& record, const LibreSslRsa& original, int savedErrno, const char* function) {
+    const bool stored = GuestCopyOut_nid_no_patch(keyFields, &record.n, KeyFieldsSize);
     errno = savedErrno;
     if (stored) return;
     for (auto field : KeyFields) {
-        if (!(original.*field) && record.*field) BN_free_nid_postfix(static_cast<Bignum*>(record.*field));
+        const bool allocated = std::ranges::none_of(KeyFields, [&](auto other) { return original.*other == record.*field; });
+        if (record.*field && allocated) BN_free_nid_postfix(static_cast<Bignum*>(record.*field));
     }
     throw std::invalid_argument(std::string(function) + ": unwritable RSA");
 }
@@ -313,32 +315,45 @@ void StoreKeyFields(LibreSslRsa* rsa, const LibreSslRsa& record, const LibreSslR
 
 extern "C" {
 
-int APS5_VABI RSA_generate_key_ex_nid_postfix(LibreSslRsa* rsa, int bits, Bignum* exponent, void* callback) {
-    if (!rsa) throw std::invalid_argument(std::string(__func__) + ": null RSA");
+int LibreSslRsaGenerateKeyFields_nid_no_patch(void* keyFields, int bits, const Bignum* exponent, void* callback, const char* function) {
+    const int savedErrno = errno;
+    LibreSslRsa record {};
+    bool copied = GuestCopyIn_nid_no_patch(&record.n, keyFields, KeyFieldsSize);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable RSA");
+    copied = GuestCopyOut_nid_no_patch(keyFields, &record.n, KeyFieldsSize);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable RSA");
+    const LibreSslRsa original = record;
+    int result = 0;
+    try {
+        result = BuiltinKeygen(record, bits, exponent, Progress {callback, function}, function);
+    } catch (...) {
+        StoreKeyFields(keyFields, record, original, savedErrno, function);
+        throw;
+    }
+    StoreKeyFields(keyFields, record, original, savedErrno, function);
+    return result;
+}
+
+int LibreSslRsaGenerateKey_nid_no_patch(LibreSslRsa* rsa, int bits, Bignum* exponent, void* callback, const char* function) {
+    if (!rsa) throw std::invalid_argument(std::string(function) + ": null RSA");
     const int savedErrno = errno;
     LibreSslRsa record {};
     bool copied = GuestCopyIn_nid_no_patch(&record, rsa, sizeof(record));
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(__func__) + ": unreadable RSA");
-    if (!record.meth) throw std::invalid_argument(std::string(__func__) + ": null RSA method");
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable RSA");
+    if (!record.meth) throw std::invalid_argument(std::string(function) + ": null RSA method");
     void* keygen = nullptr;
     copied = GuestCopyIn_nid_no_patch(&keygen, &record.meth->keygen, sizeof(keygen));
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(__func__) + ": unreadable RSA method");
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable RSA method");
     if (keygen) return reinterpret_cast<Keygen>(keygen)(rsa, bits, exponent, callback);
-    copied = GuestCopyOut_nid_no_patch(&rsa->n, &record.n, KeyFieldsSize);
-    errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(__func__) + ": unwritable RSA");
-    const LibreSslRsa original = record;
-    int result = 0;
-    try {
-        result = BuiltinKeygen(record, bits, exponent, Progress {callback, __func__}, __func__);
-    } catch (...) {
-        StoreKeyFields(rsa, record, original, savedErrno, __func__);
-        throw;
-    }
-    StoreKeyFields(rsa, record, original, savedErrno, __func__);
-    return result;
+    return LibreSslRsaGenerateKeyFields_nid_no_patch(&rsa->n, bits, exponent, callback, function);
+}
+
+int APS5_VABI RSA_generate_key_ex_nid_postfix(LibreSslRsa* rsa, int bits, Bignum* exponent, void* callback) {
+    return LibreSslRsaGenerateKey_nid_no_patch(rsa, bits, exponent, callback, __func__);
 }
 
 }

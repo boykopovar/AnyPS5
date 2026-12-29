@@ -116,7 +116,7 @@ const LibcException::CategoryObject TestCategory {TestCategoryVtable};
 void CheckSystemErrorConstructor() {
     LibcException::SystemErrorObject object{};
     const LibcException::ErrorCode code {0, 22, &TestCategory};
-    libSceLibcInternalInventory_019_nid_no_patch(&object, code, "invalid argument");
+    _ZNSt12system_errorC2ESt10error_codePKc_nid_no_patch(&object, code, "invalid argument");
     Require(object.base.vtable != nullptr && object.code.value == 22 && object.code.category == &TestCategory, "the system_error constructor keeps its code");
     Require(std::strcmp(_ZNKSt12system_error4whatEv_nid_postfix(&object.base), "invalid argument: Invalid argument") == 0, "the system_error constructor keeps its message");
     _ZNSt12system_errorD1Ev_nid_postfix(&object.base);
@@ -125,7 +125,7 @@ void CheckSystemErrorConstructor() {
     bool threw = false;
     try {
         LibcException::SystemErrorObject invalid{};
-        libSceLibcInternalInventory_019_nid_no_patch(&invalid, {0, 22, nullptr}, "invalid argument");
+        _ZNSt12system_errorC2ESt10error_codePKc_nid_no_patch(&invalid, {0, 22, nullptr}, "invalid argument");
     } catch (const std::invalid_argument&) {
         threw = true;
     }
