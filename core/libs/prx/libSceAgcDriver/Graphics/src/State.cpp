@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/General.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
@@ -41,23 +42,41 @@ void NormalizeUnusedViewportDepth(State& state, const ShaderRecompiler::ShaderPi
     state.viewport.maxDepth = std::clamp(state.viewport.maxDepth, 0.0f, 1.0f);
 }
 
+namespace {
+
+bool DepthWithinUnitRange(const State& state) {
+    const auto within = [](const VkViewport& viewport) { return viewport.minDepth >= 0 && viewport.minDepth <= 1 && viewport.maxDepth >= 0 && viewport.maxDepth <= 1; };
+    return within(state.viewport) && std::ranges::all_of(state.extraViewports, within);
+}
+
+void KeepFirstViewport(State& state) {
+    if (!state.viewportScissors.empty()) state.scissor = state.viewportScissors.front();
+    state.viewportExports = 0u;
+    state.stereoViewport = 0u;
+    state.extraViewports.clear();
+    state.viewportScissors.clear();
+}
+
+}
+
 void ApplyViewportIndex(const Context& context, State& state) {
-    if (state.viewportExports == 0u) return;
+    if (state.viewportExports == 0u && state.stereoViewport == 0u) return;
     const bool vertex = state.stages.path == ShaderPath::Vertex && !state.stages.tessellation && !state.rectList && !state.stages.mesh.has_value();
+    const bool triangles = state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    if (!context.multiViewport || !context.geometryShader || !vertex || !triangles || !(context.depthRangeUnrestricted || DepthWithinUnitRange(state))) state.stereoViewport = 0u;
+    if (state.viewportExports == 0u) {
+        if (state.stereoViewport == 0u) KeepFirstViewport(state);
+        return;
+    }
     const bool direct = (vertex && context.viewportIndexLayer) || state.stages.mesh.has_value();
     if (context.multiViewport && direct) {
         Require(ViewportCount(state) == MaxViewports && state.viewportScissors.size() == MaxViewports, "a viewport index draw must declare all 16 viewports, since the 4-bit index can name any of them");
         return;
     }
-    static bool reported = false;
-    if (!reported) {
-        reported = true;
+    if (NoteResultWarning(ResultWarning::ViewportIndexIgnored) == 0) {
         std::fprintf(stderr, "[gpu] viewport index vertex exports are ignored: %s\n", !context.multiViewport ? "the device has no multiViewport with 16 viewports" : vertex ? "the device has no VK_EXT_shader_viewport_index_layer for vertex draws" : "only vertex and mesh draws select a viewport");
     }
-    if (!state.viewportScissors.empty()) state.scissor = state.viewportScissors.front();
-    state.viewportExports = 0u;
-    state.extraViewports.clear();
-    state.viewportScissors.clear();
+    KeepFirstViewport(state);
 }
 
 namespace {
@@ -206,6 +225,7 @@ VkConservativeRasterizationModeEXT decodeConservativeRasterization(const QueueSt
 // The register rules DecodeState and DrawRejection share (the precheck must reject exactly what
 // DecodeState would): the masks whose set bits are unsupported, and the depth-control verdict.
 constexpr std::uint32_t LayerExports = (1u << 18u) | (1u << 19u) | (1u << 21u) | (1u << 24u);
+constexpr std::uint32_t StereoSideBusExports = (1u << 21u) | (1u << 24u);
 constexpr std::uint32_t ClipCullExports = 0xffffu | (1u << 22u) | (1u << 23u);
 
 std::uint32_t inactiveVertexPointSize(const QueueState& queue) {
@@ -906,19 +926,19 @@ void rasterizeLeadingSamples(State& state, std::uint32_t samples) {
     state.sampleLocationGrid = grid;
 }
 
-void requireLeadingDepthSamples(const QueueState& queue, const State& state) {
+void requireLeadingSamples(const QueueState& queue, const State& state) {
     const auto& cx = queue.context;
-    Require(!state.alphaToCoverage, "a depth target with fewer samples than the rasterizer is unsupported with alpha-to-coverage");
-    Require(!state.perSampleShading, "a depth target with fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
+    Require(!state.alphaToCoverage, "a target with fewer samples than the rasterizer is unsupported with alpha-to-coverage");
+    Require(!state.perSampleShading, "a target with fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
     if (!PixelProgramSkipped(queue)) {
         const auto inputs = read(cx, 0x1b3) & read(cx, 0x1b4);
-        if ((inputs & (SampleZeroRefusedInputs | PixelSampleRateInputs)) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x1b3, inputs, "a depth target with fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input"));
-        if (const auto control = read(cx, 0x203); (control & 0x101u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x203, control, "a depth target with fewer samples than the rasterizer with a depth or sample-mask export"));
+        if ((inputs & (SampleZeroRefusedInputs | PixelSampleRateInputs)) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x1b3, inputs, "a target with fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input"));
+        if (const auto control = read(cx, 0x203); (control & 0x101u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x203, control, "a target with fewer samples than the rasterizer with a depth or sample-mask export"));
     }
     const auto eqaaEntry = find(cx, 0x201);
     const auto eqaa = eqaaEntry == cx.end() ? 0u : eqaaEntry->second;
-    if ((eqaa & 0x0f000000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer with overrasterization (DB_EQAA)"));
-    if ((eqaa & 0x000c0000u) != 0 && (read(cx, 0x200) & 2u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer with a depth test and Z interpolation (DB_EQAA)"));
+    if ((eqaa & 0x0f000000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a target with fewer samples than the rasterizer with overrasterization (DB_EQAA)"));
+    if ((eqaa & 0x00080000u) != 0 && (read(cx, 0x200) & 2u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a target with fewer samples than the rasterizer with a depth test and source Z interpolation (DB_EQAA)"));
 }
 
 std::array<int, 2> locationOf(std::uint8_t bits) {
@@ -1200,8 +1220,13 @@ bool NibblePacked(ShaderRecompiler::ColorExportPacking packing) {
     return packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 || packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
 }
 
+bool AlphaPacked(ShaderRecompiler::ColorExportPacking packing) {
+    return NibblePacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2;
+}
+
 const char* PackedColorTargetName(ShaderRecompiler::ColorExportPacking packing) {
     if (NibblePacked(packing)) return "4_4_4_4 unorm";
+    if (packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2) return "10_10_10_2 unorm";
     if (UintPacked(packing)) return "unsigned integer";
     return packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? "11_11_10 float" : "10_11_11 unorm";
 }
@@ -1243,12 +1268,14 @@ ShaderRecompiler::ColorExportPacking UnormTruncation(VkFormat format) {
 void ApplyRoundMode(ColorTarget& color, std::uint32_t info) {
     constexpr std::uint32_t RoundModeTruncate = 0x00040000u;
     if ((info & RoundModeTruncate) == 0) return;
+    Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets are unsupported");
     if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
+    if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11) color.packing = ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated;
     color.truncation = UnormTruncation(color.format);
 }
 
 bool WordPacked(ShaderRecompiler::ColorExportPacking packing) {
-    return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || NibblePacked(packing);
+    return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || AlphaPacked(packing);
 }
 
 // CB_COLOR_INFO FORMAT / NUMBER_TYPE / COMP_SWAP to a Vulkan attachment format. AMD formats list
@@ -1263,7 +1290,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
     const auto rgbaMapping = static_cast<std::uint8_t>(alternate ? 0xc6u : swap == 2 ? 0x1bu : swap == 3 ? 0x93u : 0xe4u);
     const auto pairMapping = static_cast<std::uint8_t>(alternate ? 0xecu : swap == 2 ? 0xe1u : swap == 3 ? 0xe3u : 0xe4u);
     const auto single = [&](VkFormat vkFormat, std::uint32_t bytes) { return DecodedColorFormat{vkFormat, bytes, static_cast<std::uint8_t>((0xe4u & ~3u) | swap)}; };
-    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 6 && format != 7 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
+    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 6 && format != 7 && format != 8 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
     switch (format) {
         case 1:
             if (number == unorm) return single(VK_FORMAT_R8_UNORM, 1);
@@ -1305,6 +1332,9 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
         case 7:
             if ((swap != 0 && swap != 2) || number != floating) return fail();
             return {VK_FORMAT_R32_UINT, 4, static_cast<std::uint8_t>(swap == 2 ? 0xc6u : 0xe4u), ShaderRecompiler::ColorExportPacking::Float11_11_10};
+        case 8:
+            if (number != unorm) return fail();
+            return {VK_FORMAT_R32_UINT, 4, rgbaMapping, ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2};
         case 9:
             // COLOR_2_10_10_10 keeps red in the low bits, the Vulkan A2B10G10R10 packing.
             if (number == uint && !alternate) return {VK_FORMAT_A2B10G10R10_UINT_PACK32, 4};
@@ -1806,6 +1836,10 @@ void ApplyReadOnlyDepthBoundsComparison(State& state, const ShaderRecompiler::Sh
     state.depthCompare = VK_COMPARE_OP_GREATER_OR_EQUAL;
     state.viewport.minDepth = 1.0f;
     state.viewport.maxDepth = 1.0f;
+    for (auto& extra : state.extraViewports) {
+        extra.minDepth = 1.0f;
+        extra.maxDepth = 1.0f;
+    }
 }
 
 void ApplyDepthBoundsEmulation(const Context& context, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
@@ -1853,9 +1887,7 @@ void ApplyNativeRasterDepthClamp(const Context& context, const Registers& regist
 }
 
 void ApplyDepthRemap(const Context& context, State& state) {
-    const auto withinUnitRange = [](const VkViewport& viewport) { return viewport.minDepth >= 0 && viewport.minDepth <= 1 && viewport.maxDepth >= 0 && viewport.maxDepth <= 1; };
-    const bool inRange = withinUnitRange(state.viewport) && std::ranges::all_of(state.extraViewports, withinUnitRange);
-    if (context.depthRangeUnrestricted || inRange) return;
+    if (context.depthRangeUnrestricted || DepthWithinUnitRange(state)) return;
     Require(state.extraViewports.empty(), "viewport depth outside [0, 1] is remapped for a single viewport only");
     const bool vertex = state.stages.path == ShaderPath::Vertex && !state.stages.tessellation;
     const bool tessellation = state.stages.path == ShaderPath::Tessellation && state.stages.tessellation.has_value();
@@ -1905,6 +1937,19 @@ static std::uint32_t NormalizedChannelMask(VkFormat format) {
 
 namespace {
 
+struct FragmentStorage {
+    std::uint32_t samples;
+    std::uint32_t stored;
+};
+
+FragmentStorage storedFragmentsOf(const Registers& cx, std::uint32_t slot) {
+    const auto attrib = read(cx, 0x31d + slot * 0xfu);
+    const auto samples = 1u << ((attrib >> 12u) & 7u);
+    const auto fragments = 1u << ((attrib >> 15u) & 3u);
+    const bool plain = (read(cx, 0x31c + slot * 0xfu) & 0x10006000u) == 0;
+    return {samples, plain && fragments > 1u && fragments < samples ? fragments : 0u};
+}
+
 InlineList<std::uint32_t, 8> ColorExportSlots(std::uint32_t shaderMask) {
     InlineList<std::uint32_t, 8> slots;
     for (std::uint32_t slot = 0; slot < 8; ++slot) {
@@ -1924,6 +1969,23 @@ std::uint32_t ColorExportCount(const Registers& context, std::uint32_t written, 
     }
     if (((read(context, 0x202) >> 4u) & 7u) == 0u) count = 0;
     return count;
+}
+
+std::uint32_t storedFragmentSamples(const Registers& cx, std::uint32_t samples) {
+    if (samples <= 2 || ShaderRecompiler::GcnGuestShaders()) return 0;
+    const auto written = ColorWriteMask(cx);
+    const auto slots = ColorExportSlots(read(cx, 0x8f));
+    const auto exports = slots.Span();
+    const auto count = ColorExportCount(cx, written, exports);
+    std::uint32_t stored = 0;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto slot = exports[index];
+        if (((written >> (4u * slot)) & 0xfu) == 0 || ((read(cx, 0x1c5) >> (4u * index)) & 0xfu) == 0) continue;
+        const auto fragments = storedFragmentsOf(cx, slot);
+        if (fragments.samples != samples || fragments.stored == 0 || (stored != 0 && stored != fragments.stored)) return 0;
+        stored = fragments.stored;
+    }
+    return stored;
 }
 
 }
@@ -2054,13 +2116,19 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         Require(rasterizesSampleZeroOnly(cx, result), "the depth target's sample count differs from the rasterizer's");
         rasterizeLeadingSamples(result, 1);
     }
+    const auto scannedSamples = result.samples;
+    const auto storedFragments = storedFragmentSamples(cx, scannedSamples);
+    if (storedFragments != 0 && (read(cx, 0x292) & 1u) != 0 && (!result.depth || result.depth->samples == storedFragments)) {
+        requireLeadingSamples(queue, result);
+        rasterizeLeadingSamples(result, storedFragments);
+    }
     if (result.depth && result.depth->samples > 1 && result.depth->samples < result.samples && (read(cx, 0x292) & 1u) != 0) {
         if (ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0) {
             requireAnchoredDepthSamples(queue, result);
             result.depthAnchorSamples = result.depth->samples;
             result.depthAnchorMap = anchorMapOf(result, result.depth->samples);
         } else {
-            requireLeadingDepthSamples(queue, result);
+            requireLeadingSamples(queue, result);
             rasterizeLeadingSamples(result, result.depth->samples);
         }
     }
@@ -2135,6 +2203,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         if (slotExport == 0) continue;
         if (slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
         auto color = DecodeColorBuffer(cx, slot);
+        Require(storedFragments != 0 || scannedSamples == 1 || ShaderRecompiler::GcnGuestShaders() || storedFragmentsOf(cx, slot).stored == 0, "a color target's sample count differs from the rasterizer's");
         if (slotExport == 8 && !NarrowSintFormat(color.format)) throw std::runtime_error("AGC graphics: color export format 8 (SINT16_ABGR) into a target that is not an 8- or 16-bit signed integer is unsupported");
         if (slotExport == 7 && ((read(cx, 0x31c + slot * 0xfu) >> 8u) & 7u) != 4u) {
             const auto alias = Uint16ExportAlias(color.format);
@@ -2211,10 +2280,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     }
     result.pixelKill = !PixelProgramSkipped(queue) && (read(cx, 0x203) & 0x40u) != 0;
     result.viewportExports = read(cx, 0x207) & ViewportIndexExport;
-    if ((read(cx, 0x207) & LayerExports & ~result.layerExports & ~result.viewportExports & ~(1u << 21u)) != 0) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+    if (const auto stereo = find(cx, 0x210); stereo != cx.end() && (read(cx, 0x207) & StereoSideBusExports) == StereoSideBusExports) result.stereoViewport = (stereo->second >> 19u) & 0xfu;
+    if ((read(cx, 0x207) & LayerExports & ~result.layerExports & ~result.viewportExports & ~(1u << 21u) & ~(result.stereoViewport != 0u ? 1u << 24u : 0u)) != 0) {
+        if (NoteResultWarning(ResultWarning::LayerExportIgnored) == 0) {
             std::fprintf(stderr, "[gpu] layer/viewport index vertex exports are ignored (PA_CL_VS_OUT_CNTL=0x%08x)\n", read(cx, 0x207));
         }
     }
@@ -2263,7 +2331,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     if ((read(cx, 0x292) & 2u) != 0) intersect(result.scissor, cx, 0x94, false);
     if (collapsed) result.scissor.extent = {0, 0};
     APS5_LOG_OUT_DEBUG("Scissor offset=(%d,%d) extent=%ux%u", result.scissor.offset.x, result.scissor.offset.y, result.scissor.extent.width, result.scissor.extent.height);
-    if (result.viewportExports != 0u) {
+    if (result.viewportExports != 0u || result.stereoViewport != 0u) {
         const auto clearControl = find(cx, 0x000);
         const bool depthClear = result.depth && clearControl != cx.end() && (clearControl->second & 1u) != 0;
         result.viewportScissors.assign(1, result.scissor);
@@ -2322,9 +2390,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         if (color.packing == ShaderRecompiler::ColorExportPacking::Sint) state.blendEnable = VK_FALSE;
         Require(!state.blendEnable || !color.uintExport, "blending into an unsigned integer target is unsupported");
         const bool nibbles = NibblePacked(color.packing);
+        const bool alphaPacked = AlphaPacked(color.packing);
         const bool opaqueDestination = state.blendEnable && (read(cx, 0x31d + slot * 0xfu) & 0x20000u) != 0;
         const auto alpha = (blend & 0x20000000u) != 0 ? blend >> 16u : blend;
-        if (state.blendEnable && nibbles) {
+        if (state.blendEnable && alphaPacked) {
             const auto replaces = [opaqueDestination](std::uint32_t equation, auto opaqueFactor) {
                 auto source = blendFactor(equation & 0x1fu);
                 auto destination = blendFactor((equation >> 8u) & 0x1fu);
@@ -2334,8 +2403,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 }
                 return source == VK_BLEND_FACTOR_ONE && destination == VK_BLEND_FACTOR_ZERO && blendOp((equation >> 5u) & 7u) == VK_BLEND_OP_ADD;
             };
-            if (((exportedMask & 7u) == 0u || replaces(blend, colorFactorWithOpaqueDestination)) &&
-                ((exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination))) state.blendEnable = VK_FALSE;
+            const bool replacesColor = (exportedMask & 7u) == 0u || replaces(blend, colorFactorWithOpaqueDestination);
+            const bool replacesAlpha = (exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination);
+            if (replacesColor && replacesAlpha) state.blendEnable = VK_FALSE;
+            if (state.blendEnable && !nibbles) Require(false, std::string("blending into a ") + PackedColorTargetName(color.packing) + " color target is unsupported");
         }
         const auto where = [&] {
             char detail[80];
@@ -2430,15 +2501,14 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             const auto packed = [&] { return std::string(color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? "an " : "a ") + PackedColorTargetName(color.packing); };
             const auto slotExport = (exportFormat >> (4u * color.exportIndex)) & 0xfu;
             if (slotExport == 5 || slotExport == 6) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into " + packed() + " target is unsupported");
-            if (!nibbles && state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
-            const bool wide = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11;
-            if (wide && state.blendEnable) {
+            if (!alphaPacked && state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
+            const bool wide = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated;
+            if (wide && state.blendEnable && color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated) {
                 Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
                 color.mergeBlend = PackedBlendControl(color.packing, blend);
                 state.blendEnable = VK_FALSE;
             }
-            if (state.blendEnable) Require(false, "blending into " + packed() + " color target is unsupported");
-            const std::uint32_t packedMask = nibbles ? 0xfu : 7u;
+            const std::uint32_t packedMask = alphaPacked ? 0xfu : 7u;
             if ((exportedMask & packedMask) != packedMask || color.mergeBlend != 0u) {
                 const char* merged = color.mergeBlend != 0u ? "blending into " : "partial writes of ";
                 if (color.depth != 1u || (color.samples > 1u && (color.mipCount != 1u || color.layers != 1u || color.arrayLastSlice != 0u))) {
@@ -2449,8 +2519,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 if (!std::ranges::none_of(result.colors, [](const ColorTarget& other) { return other.partialWriteMask != 0 || other.staged; })) Require(false, std::string(color.mergeBlend != 0u ? "blending into a packed color target merges into its target alone" : "partial writes of a packed color target merge into their target alone") + " and cannot join another merged color target of the draw");
                 const auto written = PackedWriteMask(color.packing, mapping, exportedMask & packedMask);
                 if (written == 0u) Require(false, std::string(merged) + packed() + " color target that writes none of its channels is not implemented");
-                if (wide && color.samples != 1u) Require(false, std::string(merged) + "a multisampled " + PackedColorTargetName(color.packing) + " color target are not implemented");
-                if (nibbles && LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, "a partial write of a 4_4_4_4 unorm color target under a color logic operation is not implemented");
+                if (!nibbles && color.samples != 1u) Require(false, std::string(merged) + "a multisampled " + PackedColorTargetName(color.packing) + " color target are not implemented");
+                if (alphaPacked && LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) Require(false, "a partial write of " + packed() + " color target under a color logic operation is not implemented");
                 if (color.samples > 1u) {
                     color.staged = true;
                     color.stagedMask = static_cast<std::uint16_t>(written);
@@ -2499,7 +2569,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     for (std::uint32_t i = 0; i < 4; ++i) {
         if ((requiredBlendMask & (1u << i)) != 0) result.blendConstants[i] = requiredBlendConstants[i];
     }
-    Require((!result.mergedCoverage && !result.truncatedCoverage) || std::ranges::none_of(result.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0 || color.staged; }), "partial writes of a 4_4_4_4 unorm color target under merged or truncated coverage (a one-sample target under a multisampled rasterizer) are not implemented");
+    Require((!result.mergedCoverage && !result.truncatedCoverage) || std::ranges::none_of(result.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0 || color.staged; }), "partial writes of a packed color target under merged or truncated coverage (a one-sample target under a multisampled rasterizer) are not implemented");
     if (!result.colors.empty()) {
         result.color = result.colors.front();
         result.blend = result.blends[result.colors.front().exportIndex];
@@ -2545,8 +2615,9 @@ std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std:
     constexpr std::array<std::uint32_t, 4> nibbles{0x000fu, 0x00f0u, 0x0f00u, 0xf000u};
     constexpr std::array<std::uint32_t, 4> floats{0x000003ffu, 0x001ffc00u, 0xffe00000u, 0u};
     constexpr std::array<std::uint32_t, 4> unorms{0x000007ffu, 0x003ff800u, 0xffc00000u, 0u};
-    Require(NibblePacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11, "a write mask of a packed color target that is not 4_4_4_4 unorm, 11_11_10 float or 10_11_11 unorm");
-    const auto& fields = NibblePacked(packing) ? nibbles : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
+    constexpr std::array<std::uint32_t, 4> tens{0x00000003u, 0x00000ffcu, 0x003ff000u, 0xffc00000u};
+    Require(AlphaPacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated, "a write mask of a packed color target that is not 4_4_4_4 unorm, 10_10_10_2 unorm, 11_11_10 float or 10_11_11 unorm");
+    const auto& fields = NibblePacked(packing) ? nibbles : packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 ? tens : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
     std::uint32_t mask = 0;
     for (std::uint32_t component = 0; component < 4; ++component) {
         if (((exportedMask >> ((componentMapping >> (2u * component)) & 3u)) & 1u) != 0) mask |= fields[component];
@@ -2959,6 +3030,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     Require(color.coverageSamples <= 8u, "color targets with more than eight samples are unsupported");
     const auto fragments = 1u << ((attrib >> 15u) & 3u);
     Require(fragments <= color.coverageSamples, "color targets with more fragments than samples are unsupported");
+    if (storedFragmentsOf(cx, slot).stored != 0) color.coverageSamples = fragments;
     color.samples = fragments == 1u ? 1u : color.coverageSamples;
     if (fragments > 1u && fragments < color.coverageSamples) color.eqaaFragments = fragments;
     const auto multisampleInfo = color.coverageSamples > 1 ? 0x0c006000u : 0u;
@@ -3070,7 +3142,6 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
             std::fprintf(stderr, "[gpu] first DCC %s color target 0x%llx: CB_COLOR_INFO 0x%08x, CB_COLOR_ATTRIB 0x%08x, CB_COLOR_ATTRIB3 0x%08x, %ux%u, %u mips, view mip %u, slices %u-%u\n", PackedColorTargetName(color.packing), static_cast<unsigned long long>(color.address), info, attrib, attrib3, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount, viewMip, slice, lastSlice);
         }
     }
-    Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 10_11_11 unorm color targets are unsupported");
     ApplyRoundMode(color, info);
     for (std::uint32_t word = 0; word < 2; ++word) {
         const auto clear = find(cx, 0x323 + word + stride);
@@ -3127,7 +3198,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
             color.fmaskAddress = address - color.fmaskPipeBankXor;
         }
     }
-    Require(color.eqaaFragments == 0 || ((info & 0x4000u) != 0 && color.fmaskAddress != 0 && (info & 0x10000000u) == 0), "color targets with fewer fragments than samples (EQAA) are supported only with FMASK (CB_COLOR_INFO COMPRESSION and an FMASK base) and without DCC");
+    Require(color.eqaaFragments == 0 || ((info & 0x4000u) != 0 && color.fmaskAddress != 0 && (info & 0x10000000u) == 0), "color targets with fewer fragments than samples (EQAA) are supported only with FMASK (CB_COLOR_INFO COMPRESSION and an FMASK base) and without DCC, or without COMPRESSION, FAST_CLEAR and DCC");
     if (color.coverageSamples > color.samples && (info & 0x4000u) != 0) {
         const auto fmaskHigh = find(cx, 0x3a0 + slot);
         color.fmaskAddress = (((fmaskHigh == cx.end() ? 0ull : static_cast<std::uint64_t>(fmaskHigh->second & 0xffu)) << 40u) | (static_cast<std::uint64_t>(read(cx, 0x321 + stride)) << 8u)) & ~0xffffull;
@@ -3154,9 +3225,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
                 if (const auto offset = DccMipKeyOffset(color.surfaceExtent.width, color.surfaceExtent.height, color.elementBytes, color.mipCount, std::min(firstTailLevel, color.mipCount), color.mip)) color.dccAddress = dccBase + *offset;
             }
         } else {
-            static bool reported = false;
-            if (!reported) {
-                reported = true;
+            if (NoteResultWarning(ResultWarning::MipDccKeysIgnored) == 0) {
                 std::fprintf(stderr, "[gpu] DCC keys of mipmapped array and 3D color targets are ignored\n");
             }
         }
@@ -3256,13 +3325,16 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
     if (resolve) {
         const auto source = DecodeColorBuffer(cx, 0);
         const auto destination = DecodeColorBuffer(cx, 1);
-        Require(samples == 1 || source.samples == samples, "CB resolve from a target whose sample count differs from the rasterizer's");
+        const auto fragments = ShaderRecompiler::GcnGuestShaders() ? FragmentStorage{} : storedFragmentsOf(cx, 0);
+        Require(samples == 1 || (fragments.stored != 0 ? fragments.samples : source.samples) == samples, "CB resolve from a target whose sample count differs from the rasterizer's");
         Require(destination.samples == 1, "CB resolve into a multisampled target is unsupported");
         Require(destination.cmaskAddress == 0, "CB resolve into a fast-clear color target is unsupported (the resolve does not update its CMASK)");
         Require(source.format == destination.format && source.extent.width == destination.extent.width && source.extent.height == destination.extent.height, "CB resolve between different formats or extents is unsupported");
         if (source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || destination.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10) Require(source.packing == destination.packing && source.componentMapping == destination.componentMapping, "CB resolve between 11_11_10 float color targets of different layouts is unsupported");
+        if (NibblePacked(source.packing) || NibblePacked(destination.packing)) Require(source.packing == destination.packing && source.componentMapping == destination.componentMapping, "CB resolve between 4_4_4_4 unorm color targets of different layouts or ROUND_MODE is unsupported");
+        Require(!NibblePacked(source.packing) || source.samples > 1u, "CB resolve of a 4_4_4_4 unorm color target that stores one sample is not implemented");
         Require(source.format != VK_FORMAT_R8G8B8A8_UINT || source.componentMapping == destination.componentMapping, "CB resolve between 8_8_8_8 UINT color targets of different component orders is unsupported");
-        if (WordPacked(source.packing) && source.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10) throw std::runtime_error("AGC graphics: CB resolves of " + std::string(PackedColorTargetName(source.packing)) + " color targets are unsupported");
+        if (WordPacked(source.packing) && source.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10 && !NibblePacked(source.packing)) throw std::runtime_error("AGC graphics: CB resolves of " + std::string(PackedColorTargetName(source.packing)) + " color targets are unsupported");
         requireCovered(destination);
         pass.source = source;
         pass.targets.push_back(destination);

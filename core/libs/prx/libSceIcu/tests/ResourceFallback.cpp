@@ -498,7 +498,7 @@ Dump HostDump(const char* key, const icu::ResourceValue& value, UBool noFallback
 
 template<class TFunction>
 TFunction* Method(const void* object, std::size_t slot) {
-    return reinterpret_cast<TFunction*>((*static_cast<const void* const* const*>(object))[slot]);
+    return reinterpret_cast<TFunction*>(const_cast<void*>((*static_cast<const void* const* const*>(object))[slot]));
 }
 
 std::array<GuestText, MaxStrings> EmptyTexts() {

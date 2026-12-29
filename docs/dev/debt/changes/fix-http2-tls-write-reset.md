@@ -1,0 +1,5 @@
+# libSceHttp2
+
+## change [libSceHttp2 measured failures]
+
+- [libSceHttp2 measured failures](../../../core/libs/prx/libSceHttp2/Transport.cpp) - a PS5 payload on firmware 13.590.001 ([#17735](https://github.com/boykopovar/AnyPS5/pull/17735) and [#18824](https://github.com/boykopovar/AnyPS5/pull/18824) list each case) measured, over `http://`, HTTPS/1.1 and HTTP/2: abort 0x817B1080, also before a send; deleting the request or its template during an operation 0x817B1080; a peer closing or, over TLS, resetting before the response headers 0x817B1064; over `http://` a reset 0x80410136. The TLS reset was measured after a complete request; one during the upload returns the same code here, unmeasured. HTTP/1.x: a body shorter than its Content-Length reads as ended, a chunked body the peer cuts off 0x817B1064, failed reads repeat, a send after a complete response 0x817B1066. Still unmeasured and throwing: `sceHttp2Term` during an operation, a TLS reset after the headers, an invalid chunk size and a cut chunk terminator or trailer.

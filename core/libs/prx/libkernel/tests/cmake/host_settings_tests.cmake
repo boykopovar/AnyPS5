@@ -1,0 +1,6 @@
+add_test_executable(host_settings_tests ${LIBS_INCLUDE_DIR}/tests/HostSettings.cpp ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostSettings.cpp)
+target_include_directories(host_settings_tests PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(host_settings_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(host_settings_tests)
+add_test(NAME host_settings COMMAND host_settings_tests)
+set_tests_properties(host_settings PROPERTIES TIMEOUT 20)
