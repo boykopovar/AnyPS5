@@ -275,7 +275,8 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
     const bool complement = mode == "leaves_watch_cpu_complement";
     const bool takenBack = mode == "leaves_watch_cpu_taken_back";
     const bool handedOn = mode == "leaves_watch_cpu_handed_on" || takenBack;
-    if (mode == "leaves_watch_cpu_before" || complement || handedOn || mode.starts_with("leaves_watch_cpu_other_swizzle")) store();
+    const bool otherSwizzle = mode.find("_other_swizzle") != std::string_view::npos;
+    if (mode == "leaves_watch_cpu_before" || complement || handedOn || otherSwizzle) store();
     if (mode == "leaves_watch_cpu_before_check") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (!checked) std::memset(reinterpret_cast<void*>(address), 5, bytes); });
     if (mode == "leaves_watch_cpu_after_check") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (checked) std::memset(reinterpret_cast<void*>(address), 5, bytes); });
     AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
@@ -286,7 +287,7 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
         AgcDriver::GuestMemory::Rewatch(plane);
         Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane is not write-watched again");
-        AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+        if (!otherSwizzle) AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
     }
     if (handedOn) {
         if (takenBack) fixture.Write(1u, 91u);
@@ -301,7 +302,7 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
         Require(tested == Texels && right == static_cast<std::ptrdiff_t>(Block), what + " is seen by " + std::to_string(tested) + " of " + std::to_string(Texels) + " samples and " + std::to_string(right) + " of " + std::to_string(Block) + " bytes in memory");
         return;
     }
-    if (mode.starts_with("leaves_watch_cpu_other_swizzle")) {
+    if (otherSwizzle) {
         const bool drawn = mode.ends_with("_drawn");
         const bool cleared = mode.ends_with("_cleared");
         auto other = fixture.Surface(1u);

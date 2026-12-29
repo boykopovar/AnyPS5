@@ -6829,6 +6829,7 @@ void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
         if (written) {
             retireStencil(*surface);
             surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            surface->stencilGeneration = GuestMemory::TrackerGeneration();
         } else if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) {
             continue;
         }
