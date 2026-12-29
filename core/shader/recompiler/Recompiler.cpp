@@ -569,6 +569,12 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     }
     if (stageKind == ShaderStageKind::Pixel) program.Metadata().barycentricBuiltinsReadFragCoord = request.target.barycentricBuiltinsReadFragCoord && !program.Metadata().barycentricEmulation;
 
+    while (translateOptions.nativeUnaryF32 != 0u && constantFolder.FoldUnaryF32Specials(program, translateOptions.floatMode.has_value() && translateOptions.floatMode->ieeeMode)) {
+        constantFolder.Fold(program);
+        deadCodeEliminator.RemoveIdentities(program);
+        deadCodeEliminator.Eliminate(program);
+    }
+
     constexpr DenormalFlushEliminator denormalFlushEliminator;
     if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {
         deadCodeEliminator.Eliminate(program);

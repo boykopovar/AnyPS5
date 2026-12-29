@@ -1027,6 +1027,28 @@ bool lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancil
     return !forwarded.empty() || !direct.empty();
 }
 
+std::optional<std::uint32_t> specialUnaryF32(IrOpcode opcode, std::uint32_t bits, bool ieeeMode) {
+    if (opcode != IrOpcode::FPRecip32 && opcode != IrOpcode::FPRecipIFlag32 && opcode != IrOpcode::FPRecipSqrt32 && opcode != IrOpcode::FPSqrt && opcode != IrOpcode::FPLog2 && opcode != IrOpcode::FPExp2) return std::nullopt;
+    constexpr std::uint32_t infinity = 0x7f800000u;
+    const std::uint32_t sign = bits & 0x80000000u;
+    const std::uint32_t magnitude = bits & 0x7fffffffu;
+    const bool zero = magnitude < 0x00800000u;
+    if (magnitude > infinity) return ieeeMode ? bits | 0x00400000u : bits;
+    if (opcode == IrOpcode::FPRecip32 || opcode == IrOpcode::FPRecipIFlag32) {
+        if (zero) return sign | infinity;
+        return magnitude > 0x7e800000u ? std::optional(sign) : std::nullopt;
+    }
+    if (opcode == IrOpcode::FPExp2) {
+        if (zero) return 0x3f800000u;
+        if (sign != 0u) return magnitude > 0x42fc0000u ? std::optional(0u) : std::nullopt;
+        return magnitude > 0x42ffffffu ? std::optional(infinity) : std::nullopt;
+    }
+    if (zero) return opcode == IrOpcode::FPSqrt ? sign : opcode == IrOpcode::FPLog2 ? 0xff800000u : sign | infinity;
+    if (sign != 0u) return 0xffc00000u;
+    if (magnitude == infinity) return opcode == IrOpcode::FPRecipSqrt32 ? 0u : infinity;
+    return opcode == IrOpcode::FPLog2 && bits == 0x3f800000u ? std::optional(0u) : std::nullopt;
+}
+
 bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
     IrBuilder builder(program);
     switch (value.Opcode()) {
@@ -1585,6 +1607,23 @@ bool ConstantFolder::ComposePackedAncillary(IrProgram& program) const {
         word->ReplaceAllUsesWith(&insertBefore(program, *word, IrOpcode::BitwiseOr32, primitive, fields));
     }
     return !words.empty();
+}
+
+bool ConstantFolder::FoldUnaryF32Specials(IrProgram& program, bool ieeeMode) const {
+    IrBuilder builder(program);
+    bool changed = false;
+    for (IrBlock* block : program.BlockOrder()) {
+        for (IrValue* value : block->Instructions()) {
+            if (value->Type() != IrType::F32 || value->ArgumentCount() != 1u || !value->HasUses()) continue;
+            const auto& argument = resolveArg(*value, 0);
+            if (!isImmediate(argument, IrType::F32)) continue;
+            const auto special = specialUnaryF32(value->Opcode(), argument.ImmediateU32(), ieeeMode);
+            if (!special.has_value()) continue;
+            replaceWith(*value, builder.ConstantF32(std::bit_cast<float>(*special)));
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 }

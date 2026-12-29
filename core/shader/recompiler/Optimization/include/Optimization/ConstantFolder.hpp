@@ -17,6 +17,8 @@ public:
     [[nodiscard]] bool FoldVertexLaneBounds(IrProgram& program, std::uint32_t hostSubgroupSize, std::uint32_t spirvVersion) const;
 
     [[nodiscard]] bool ComposePackedAncillary(IrProgram& program) const;
+
+    [[nodiscard]] bool FoldUnaryF32Specials(IrProgram& program, bool ieeeMode) const;
 };
 
 }

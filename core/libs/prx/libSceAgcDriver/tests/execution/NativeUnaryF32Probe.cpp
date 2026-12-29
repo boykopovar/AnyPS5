@@ -47,13 +47,13 @@ std::array<std::uint32_t, 4> BufferDescriptor(std::span<const std::uint32_t> dat
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(data.size_bytes()), 0x31016facu};
 }
 
-std::vector<std::uint32_t> Compile(std::uint32_t instruction, std::uint32_t native, const ShaderFloatMode& mode, std::uint32_t nextWord = Nop) {
+std::vector<std::uint32_t> Compile(std::uint32_t instruction, std::uint32_t native, const ShaderFloatMode& mode, std::uint32_t nextWord = Nop, std::array<std::uint32_t, 2> move = {Nop, Nop}) {
     constexpr std::array<std::uint32_t, 8> capabilities{
         spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityInt64,
         spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilitySignedZeroInfNanPreserve, spv::CapabilityDenormFlushToZero,
     };
     constexpr std::array<std::string_view, 4> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_float_controls", "SPV_KHR_storage_buffer_storage_class"};
-    alignas(256) const std::array<std::uint32_t, 9> code{0x34020082u, 0xe0301000u, 0x80000401u, 0xbf8c3f70u, instruction, nextWord, 0xe0701000u, 0x80010a01u, 0xbf810000u};
+    alignas(256) const std::array<std::uint32_t, 11> code{0x34020082u, 0xe0301000u, 0x80000401u, 0xbf8c3f70u, move[0], move[1], instruction, nextWord, 0xe0701000u, 0x80010a01u, 0xbf810000u};
     std::vector<std::uint32_t> input(Threads), output(Threads), userData;
     for (const auto& data : {std::span<const std::uint32_t>(input), std::span<const std::uint32_t>(output)}) {
         const auto descriptor = BufferDescriptor(data);
@@ -136,8 +136,15 @@ void VerifyForms() {
             Require(Maxima(Compile(function.instruction, NativeUnaryF32::All, IeeeClear)) == Maxima(emulated), name + " is native and still kept apart from v_rcp_f32");
         }
         const auto literalInstruction = (function.instruction & ~0x1ffu) | 0xffu;
-        for (const std::uint32_t literal : {0x00000001u, 0xbf800000u, 0x7f800000u, 0x7f800001u}) {
-            Require(WithoutNoContraction(Compile(literalInstruction, NativeUnaryF32::All, IeeeClear, literal)) == WithoutNoContraction(Compile(literalInstruction, 0u, IeeeClear, literal)), name + " leaves the literal " + std::to_string(literal) + " to the driver");
+        const bool reciprocal = function.bit == NativeUnaryF32::Rcp;
+        const bool exponential = function.bit == NativeUnaryF32::Exp2;
+        for (const std::uint32_t literal : {0x00000001u, 0x80000001u, 0x7f800000u, 0x7f800001u, exponential ? 0xc2fc0001u : reciprocal ? 0xff800000u : 0xbf800000u}) {
+            for (const auto& mode : {IeeeClear, IeeeSet}) {
+                const auto text = name + " leaves the constant " + std::to_string(literal) + " to the driver";
+                Require(WithoutNoContraction(Compile(literalInstruction, NativeUnaryF32::All, mode, literal)) == WithoutNoContraction(Compile(literalInstruction, 0u, mode, literal)), text);
+                const std::array<std::uint32_t, 2> move{0x7e0802ffu, literal};
+                Require(WithoutNoContraction(Compile(function.instruction, NativeUnaryF32::All, mode, Nop, move)) == WithoutNoContraction(Compile(function.instruction, 0u, mode, Nop, move)), text + " when a register holds it");
+            }
         }
         Require(Compile(function.instruction, NativeUnaryF32::All, KeptDenormals) == Compile(function.instruction, 0u, KeptDenormals), name + " is native in a shader that keeps f32 denormals");
     }

@@ -830,7 +830,7 @@ IrF32 TranslationContext::floatUnaryValue(const RdnaInstruction& inst, IrOpcode 
     const IrF32 argument(ir.BitCastF32(bits.Value()));
     const IrF32 device(ir.Emit(opcode, IrType::F32, {&argument.Value()}));
     const std::uint32_t function = nativeUnaryF32Function(opcode);
-    if ((nativeUnaryF32 & function) != 0u && !bits.Value().HasImmediate() && !keepsDenormalResults(0x30u)) {
+    if ((nativeUnaryF32 & function) != 0u && !keepsDenormalResults(0x30u)) {
         if ((nativeUnaryF32 & (function << (ieeeMode ? NativeUnaryF32::QuietNanShift : NativeUnaryF32::KeptNanShift))) != 0u) return device;
         const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
         return IrF32(ir.Select(nan.Value(), ir.BitCastF32(quietNan32(bits).Value()), device.Value()));
