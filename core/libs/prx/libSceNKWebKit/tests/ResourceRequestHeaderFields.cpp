@@ -255,10 +255,11 @@ static void TestLongReferrer() {
         return std::string(static_cast<const char*>(stored.impl->data), stored.impl->length);
     };
     const std::string path(4096, 'a');
-    Require(referrerAfterSetting("https://user:pw@X.Test:443/" + path) == "https://x.test/");
+    const std::string end = ResourceRequestPrograms::IsWebKit610() ? "" : "/";
+    Require(referrerAfterSetting("https://user:pw@X.Test:443/" + path) == "https://x.test" + end);
     Require(!request.platformRequestUpdated);
-    Require(referrerAfterSetting("http://x.test:8080/" + path) == "http://x.test:8080/");
-    Require(referrerAfterSetting("file:///" + path) == "file:///");
+    Require(referrerAfterSetting("http://x.test:8080/" + path) == "http://x.test:8080" + end);
+    Require(referrerAfterSetting("file:///" + path) == "file://" + end);
     Require(referrerAfterSetting(std::string(4097, 'a')) == "null");
     Require(referrerAfterSetting("data:text/plain," + path) == "null");
 

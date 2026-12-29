@@ -279,13 +279,15 @@ constexpr std::initializer_list<NKWebKit::HttpAbi::HTTPHeaderName> ConditionalHe
 
 std::optional<String> OriginOfLongReferrer(const String& referrer) {
     const auto securityOrigin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&referrer);
-    const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin.get());
-    const URL base{};
-    URL url{};
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, &origin, nullptr);
-    String canonical(url.impl);
-    if (canonical.impl && canonical.impl->length > kMaxReferrerLength) return std::nullopt;
-    return canonical;
+    String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin.get());
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) {
+        const URL base{};
+        URL url{};
+        _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, &origin, nullptr);
+        origin = String(url.impl);
+    }
+    if (origin.impl && origin.impl->length > kMaxReferrerLength) return std::nullopt;
+    return origin;
 }
 
 String DefaultHTTPMethod() {

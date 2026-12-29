@@ -462,7 +462,7 @@ void TestReferrers(const Form& form) {
     const std::string path(4096, 'a');
     Require(set("custom://host:9/" + path) == (is610 ? "custom://host:9" : "null"));
     Require(set("data:text/plain," + path) == "null");
-    if (!is610) Require(set("https://user@a.example:8443/" + path) == "https://a.example:8443/");
+    Require(set("https://user@a.example:8443/" + path) == (is610 ? "https://a.example:8443" : "https://a.example:8443/"));
     _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(&request);
 }
 
