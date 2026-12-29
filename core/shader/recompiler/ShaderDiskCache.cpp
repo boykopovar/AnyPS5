@@ -867,6 +867,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.instanceOffsetSgpr);
     writer.Value(result.vertexOffsetShared);
     writer.Value(result.instanceOffsetShared);
+    writer.Value(result.observesVertexIndex);
     writer.Value(result.vertexOffsetConflict);
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
@@ -878,6 +879,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.dispatchThreadLimit);
     writer.Value(result.splitStateLanes);
     writer.Value(result.scratchPoolSlotDwords);
+    writer.Value(result.orderedAppend);
     writer.Value(result.geometryItemDwords);
     writer.Values(std::span<const std::uint32_t>(result.parameterExports));
     writer.List(result.fragmentParameters, [](Writer& out, const FragmentParameter& parameter) {
@@ -941,6 +943,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.instanceOffsetSgpr);
     reader.Value(result.vertexOffsetShared);
     reader.Value(result.instanceOffsetShared);
+    reader.Value(result.observesVertexIndex);
     reader.Value(result.vertexOffsetConflict);
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);
@@ -952,6 +955,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.dispatchThreadLimit);
     reader.Value(result.splitStateLanes);
     reader.Value(result.scratchPoolSlotDwords);
+    reader.Value(result.orderedAppend);
     reader.Value(result.geometryItemDwords);
     reader.Values(result.parameterExports);
     reader.List(result.fragmentParameters, 10, [](Reader& in, FragmentParameter& parameter) {

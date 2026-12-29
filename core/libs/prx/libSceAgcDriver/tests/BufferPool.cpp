@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <map>
 #include <limits>
+#include <list>
 #include <memory>
 #include <new>
 #include <set>
@@ -1294,10 +1295,15 @@ void AddressAndHostClasses() {
         Expect(copy.Bytes().size() == 10 * MiB + 4096, "a host buffer maps its class instead of the requested size");
     }
     const auto made = mock.allocations;
+    const auto destroyed = mock.destroyedBuffers;
     {
         Buffer other(context, 10 * MiB + 8192, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
         Expect(MemoryOf(other.Handle()) == host && mock.allocations == made, "a retained 11 MiB host buffer did not serve another size in its class");
-        Expect(mock.sizes.at(other.Handle()) == 10 * MiB + 8192 && other.Bytes().size() == 10 * MiB + 8192, "a reused host buffer kept the size of the earlier one");
+        Expect(mock.destroyedBuffers == destroyed + 1 && mock.sizes.at(other.Handle()) == 10 * MiB + 8192 && other.Bytes().size() == 10 * MiB + 8192, "a growing transfer-only host buffer kept an undersized VkBuffer or mapped its class instead of the requested size");
+    }
+    {
+        Buffer smaller(context, 10 * MiB + 4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        Expect(MemoryOf(smaller.Handle()) == host && mock.allocations == made && mock.sizes.at(smaller.Handle()) == 10 * MiB + 8192 && smaller.Bytes().size() == 10 * MiB + 4096, "a shrinking transfer-only host buffer did not reuse the larger class VkBuffer or mapped its class instead of the requested size");
     }
     Buffer larger(context, 11 * MiB + 4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
     Expect(MemoryOf(larger.Handle()) != host && mock.allocations == made + 1, "a host buffer was served by a retained buffer of a smaller class");
@@ -1756,6 +1762,32 @@ void HostRefusalAfterPooledCacheRelease() {
     }
     Expect(!mock.memoryBytes.contains(host), "a host fallback refused after the cache release kept the host memory the release pooled");
     cachedHostBuffer.reset();
+}
+
+void AllocationLimitReleasesOldestIdle() {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    constexpr std::uint32_t limit = 32;
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    {
+        auto context = mockContext();
+        MemoryAccounting::ForgetDevice(context.device);
+        context.limits.maxMemoryAllocationCount = limit;
+        context.cacheReclaim = mockCacheReclaim;
+        std::list<DeviceBuffer> held;
+        for (std::uint32_t index = 0; index + 3u < limit; ++index) held.emplace_back(context, 2 * MiB, usage);
+        {
+            DeviceBuffer newest(context, 8 * MiB, usage);
+            DeviceBuffer middle(context, 12 * MiB, usage);
+            DeviceBuffer oldest(context, 16 * MiB, usage);
+        }
+        Expect(mock.allocations == limit && mock.frees == 0, "the pool did not reach the allocation limit with three idle buffers");
+        const auto before = mock.liveBytes;
+        DeviceBuffer made(context, 24 * MiB, usage);
+        Expect(mock.frees == 1 && mock.liveBytes == before - 16 * MiB + 24 * MiB, "an allocation at the limit did not release only the oldest idle buffer");
+        Expect(reclaimMock.requests == 0, "the texture caches were asked for a slot although the pool had idle buffers");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "releasing at the allocation limit leaked a resource");
 }
 
 void RecoveryPauseAfterRefusal() {
@@ -2915,6 +2947,7 @@ int main(int argc, char** argv) {
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();
+        AllocationLimitReleasesOldestIdle();
         RecoveryPauseAfterRefusal();
         HostRefusalDuringRecoveryPause();
         HostSideFailureDuringRecoveryPause();

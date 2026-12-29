@@ -353,28 +353,27 @@ FcBool UnparseValue(FcStrBuf* buf, FcValue value, const char* escape) {
 FcBool UnparseList(FcStrBuf* buf, FcPattern* pat, const char* name, const char* escape) {
     FcValue value{};
     for (int i = 0; FcPatternGet_nid_postfix(pat, name, i, &value) == FcResultMatch; ++i) {
-        if (i) FcStrBufChar(buf, ',');
+        if (i && !FcStrBufChar(buf, ',')) return FcFalse;
         if (!UnparseValue(buf, value, escape)) return FcFalse;
     }
     return !buf->failed;
 }
 
-FcChar8* FormatUnparse(FcPattern* pat) {
-    FcStrBuf buf;
-    UnparseList(&buf, pat, "family", "\\-:,");
+FcBool FormatUnparse(FcPattern* pat, FcStrBuf* buf) {
+    if (!UnparseList(buf, pat, "family", "\\-:,")) return FcFalse;
     FcStrBuf sizes;
-    UnparseList(&sizes, pat, "size", "\\-:,");
-    if (sizes.len) { FcStrBufChar(&buf, '-'); FcStrBufData(&buf, sizes.buf, sizes.len); }
+    if (!UnparseList(&sizes, pat, "size", "\\-:,")) return FcFalse;
+    if (sizes.len && (!FcStrBufChar(buf, '-') || !FcStrBufData(buf, sizes.buf, sizes.len))) return FcFalse;
     for (const auto& object : fontconfig_data::Objects) {
         if (object.name == "family" || object.name == "size") continue;
         FcValue value{};
         if (FcPatternGet_nid_postfix(pat, object.name.data(), 0, &value) != FcResultMatch) continue;
-        FcStrBufChar(&buf, ':');
-        UnparseString(&buf, reinterpret_cast<const FcChar8*>(object.name.data()), "\\=_:,");
-        FcStrBufChar(&buf, '=');
-        if (!UnparseList(&buf, pat, object.name.data(), "\\=_:,")) return nullptr;
+        if (!FcStrBufChar(buf, ':') ||
+            !UnparseString(buf, reinterpret_cast<const FcChar8*>(object.name.data()), "\\=_:,") ||
+            !FcStrBufChar(buf, '=') ||
+            !UnparseList(buf, pat, object.name.data(), "\\=_:,")) return FcFalse;
     }
-    return FcStrBufDone(&buf);
+    return FcTrue;
 }
 
 #define FCCAT_FORMAT	"\"%{file|basename|cescape}\" %{index} \"%{-file{%{=unparse|cescape}}}\""
@@ -575,36 +574,10 @@ interpret_builtin (FcFormatContext *c,
 		   FcPattern       *pat,
 		   FcStrBuf        *buf)
 {
-    FcChar8       *new_str;
-    FcBool         ret;
+    FcBool ret;
 
-    if (!expect_char (c, '=') ||
-	!read_word (c))
-	return FcFalse;
-
-
-    if (0) { }
-#define BUILTIN(name, func) \
-    else if (0 == strcmp ((const char *) c->word, name))\
-	do { new_str = func (pat); ret = FcTrue; } while (0)
-    BUILTIN ("unparse",  FormatUnparse);
-
-#undef BUILTIN
-    else
-	ret = FcFalse;
-
-    if (ret)
-    {
-	if (new_str)
-	{
-	    FcStrBufString (buf, new_str);
-	    FormatFree (new_str);
-	    return FcTrue;
-	}
-	else
-	    return FcFalse;
-    }
-
+    if (!expect_char(c, '=') || !read_word(c)) return FcFalse;
+    if (std::strcmp(reinterpret_cast<const char*>(c->word), "unparse") == 0) return FormatUnparse(pat, buf);
 
     if (0) { }
 #define BUILTIN(name, format) \

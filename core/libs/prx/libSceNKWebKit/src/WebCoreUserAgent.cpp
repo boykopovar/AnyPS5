@@ -1,4 +1,5 @@
 // Derived from Source/WebCore/platform/playstation/UserAgentPlayStation.cpp@e12a212a531aeddc11259e8515671cf5188e038d
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/playstation/UserAgentPlayStation.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 /*
  * Copyright (C) 2021 Sony Interactive Entertainment Inc.
  *
@@ -25,6 +26,7 @@
  */
 
 #include "prx/libSceNKWebKit/include/UserAgentExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstring>
 #include <initializer_list>
@@ -36,7 +38,9 @@ namespace {
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
 
-constexpr char StandardUserAgentText[] = "Mozilla/5.0 (PlayStation; PlayStation/0.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Safari/605.1.15";
+constexpr char StandardUserAgentText610[] = "Mozilla/5.0 (PlayStation; PlayStation/0.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Safari/605.1.15";
+constexpr char StandardUserAgentText613[] = "Mozilla/5.0 (PlayStation; PlayStation/0.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15";
+constexpr char StandardUserAgentText616[] = "Mozilla/5.0 (PlayStation; PlayStation/0.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 constexpr char VersionForUAString[] = "605.1.15";
 
 StringView Literal(const char* text) {
@@ -65,9 +69,21 @@ String Concatenate(std::initializer_list<StringView> parts) {
     return result;
 }
 
+template <const auto& Text>
+const String& StaticString() {
+    static const String* string = new String(Concatenate({Literal(Text)}));
+    return *string;
+}
+
 const String& StandardUserAgentStatic() {
-    static const String* userAgent = new String(Concatenate({Literal(StandardUserAgentText)}));
-    return *userAgent;
+    switch (NKWebKit::ProgramWebKitVersion()) {
+        case NKWebKit::WebKitVersion::V610:
+            return StaticString<StandardUserAgentText610>();
+        case NKWebKit::WebKitVersion::V616:
+            return StaticString<StandardUserAgentText616>();
+        default:
+            return StaticString<StandardUserAgentText613>();
+    }
 }
 
 const String& Checked(const String* string) {

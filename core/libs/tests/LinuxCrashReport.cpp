@@ -24,6 +24,7 @@
 
 namespace {
 
+constexpr int Skipped = 77;
 int failures = 0;
 const char* library = nullptr;
 volatile sig_atomic_t failStackInstall = 0;
@@ -58,6 +59,16 @@ void Load() {
     if (dlopen(library, RTLD_NOW | RTLD_LOCAL) != nullptr) return;
     Text(dlerror());
     _exit(80);
+}
+
+void StartReadTraps() {
+    using SetResolver = bool (*)(void (*)(std::uintptr_t, std::uintptr_t));
+    void* handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+    const auto available = reinterpret_cast<bool (*)()>(dlsym(handle, "GuestWriteWatchAvailable_nid_postfix"));
+    const auto setResolver = reinterpret_cast<SetResolver>(dlsym(handle, "GuestWriteWatchSetReadTrapResolver_nid_postfix"));
+    Check(available != nullptr && setResolver != nullptr, "cannot find the read trap resolver\n");
+    if (!available()) _exit(Skipped);
+    Check(setResolver(+[](std::uintptr_t, std::uintptr_t) {}), "the read traps did not start\n");
 }
 
 [[gnu::noinline]] void WriteNearNull() {
@@ -288,7 +299,8 @@ void Scenario(const std::string& name) {
     }
     if (name == "divide") DivideByZero();
     if (name == "sent") kill(getpid(), SIGSEGV);
-    if (name == "overflow") {
+    if (name == "read-traps" || name == "overflow-read-traps") StartReadTraps();
+    if (name == "overflow" || name == "overflow-read-traps") {
         rlimit limit{256 * 1024, 256 * 1024};
         Check(setrlimit(RLIMIT_STACK, &limit) == 0, "cannot bound fixture stack\n");
         volatile int result = ExhaustStack(0);
@@ -369,7 +381,8 @@ Outcome RunChild(const std::string& name, const std::filesystem::path& log) {
         close(pipeEnds[0]);
         close(pipeEnds[1]);
         observationFd = dup(STDERR_FILENO);
-        Check(prctl(PR_SET_DUMPABLE, 0) == 0, "cannot disable fixture core dumps\n");
+        const bool opensPagemap = name == "read-traps" || name == "overflow-read-traps";
+        if (!opensPagemap) Check(prctl(PR_SET_DUMPABLE, 0) == 0, "cannot disable fixture core dumps\n");
         if (log.empty()) unsetenv("ANYPS5_LOG_FILE");
         else setenv("ANYPS5_LOG_FILE", log.c_str(), 1);
         Scenario(name);
@@ -536,6 +549,13 @@ int main(int argc, char** argv) {
         const auto ignored = run("hang-not-a-number", 0);
         Expect(Has(ignored, "[libc] APS5_HANG_DUMP_SECS: ignoring invalid value"), "invalid dump time warning missing");
         Expect(Has(ignored, "no dump was made") && !Has(ignored, "timed dump"), "invalid dump time started the watchdog");
+    } else if (group == "read-traps") {
+        if (RunChild("read-traps", {}).exit == Skipped) {
+            std::filesystem::remove_all(root);
+            std::puts("the userfaultfd write watch is not available");
+            return Skipped;
+        }
+        Expect(Has(run("overflow-read-traps", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing after the read traps started");
     } else return 2;
     std::filesystem::remove_all(root);
     if (failures != 0) return 1;

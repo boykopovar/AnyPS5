@@ -149,16 +149,18 @@ std::uint32_t EmitSampleOffset(SpirvEmitterState& state) {
     const bool vary = state.inputInfo.pixel->SampleLocationsVary();
     const bool iterated = state.program.Metadata().pixelIteratesSamples;
     if (!iterated && !vary) return InterpolationOffset(state, locations[0]);
-    const auto count = vary ? static_cast<std::uint32_t>(locations.size()) : 8u;
-    std::array<std::uint32_t, 32> offsets{};
-    for (std::uint32_t index = 0; index < count; ++index) offsets[index] = InterpolationOffset(state, locations[index]);
-    const auto array = state.module.Type(spv::OpTypeArray, TypeF32Vector(state, 2u), ConstantU32(state, count));
-    const auto table = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, array), spv::StorageClassPrivate);
-    state.module.AddFunction(spv::OpStore, table, state.module.Constant(spv::OpConstantComposite, array, std::span<const std::uint32_t>(offsets.data(), count)));
+    if (state.sampleOffsetTable == 0u) {
+        const auto count = vary ? static_cast<std::uint32_t>(locations.size()) : 8u;
+        std::array<std::uint32_t, 32> offsets{};
+        for (std::uint32_t index = 0; index < count; ++index) offsets[index] = InterpolationOffset(state, locations[index]);
+        const auto array = state.module.Type(spv::OpTypeArray, TypeF32Vector(state, 2u), ConstantU32(state, count));
+        const auto table = state.module.Constant(spv::OpConstantComposite, array, std::span<const std::uint32_t>(offsets.data(), count));
+        state.sampleOffsetTable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, array), spv::StorageClassPrivate, table);
+    }
     auto index = iterated ? EmitBuiltinU32(state, StageInputKind::SampleId, 0u) : ConstantU32(state, 0u);
     if (vary) index = EmitBinaryU32(state, spv::OpBitwiseOr, index, EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitQuadPixel(state), ConstantU32(state, 3u)));
     const auto pointer = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, TypeF32Vector(state, 2u)), pointer, table, index);
+    state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, TypeF32Vector(state, 2u)), pointer, state.sampleOffsetTable, index);
     const auto offset = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, TypeF32Vector(state, 2u), offset, pointer);
     return offset;
@@ -174,6 +176,17 @@ std::uint32_t KeepRasterizedBarycentric(SpirvEmitterState& state, std::uint32_t 
     return kept;
 }
 
+std::uint32_t EmitInterpolateAtOffset(SpirvEmitterState& state, std::uint32_t type, std::uint32_t variable, bool center) {
+    if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInterpolationFunction)) == state.supportedCapabilities.end()) {
+        throw std::runtime_error("barycentrics away from the fragment's default position need the device's sampleRateShading");
+    }
+    state.module.EmitCapability(spv::CapabilityInterpolationFunction);
+    const auto offset = center ? InterpolationOffset(state, 0u) : EmitSampleOffset(state);
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, type, value, GlslStd450(state), GLSLstd450InterpolateAtOffset, variable, offset);
+    return value;
+}
+
 std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component) {
     const bool smoothOffset = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordSmoothSample;
     const auto variable = smoothOffset && state.barycentricReciprocalWVariable != 0u
@@ -182,14 +195,8 @@ std::uint32_t EmitOffsetBarycentricU32(SpirvEmitterState& state, StageInputKind 
     if (variable == 0u) {
         throw std::runtime_error("an offset barycentric read lacks its barycentric input");
     }
-    if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInterpolationFunction)) == state.supportedCapabilities.end()) {
-        throw std::runtime_error("barycentrics away from the fragment's default position need the device's sampleRateShading");
-    }
-    state.module.EmitCapability(spv::CapabilityInterpolationFunction);
     const bool center = kind == StageInputKind::BaryCoordSmoothCenter || kind == StageInputKind::BaryCoordNoPerspectiveCenter;
-    const auto offset = center ? InterpolationOffset(state, 0u) : EmitSampleOffset(state);
-    const auto weights = state.module.AllocateId();
-    state.module.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3u), weights, GlslStd450(state), GLSLstd450InterpolateAtOffset, variable, offset);
+    const auto weights = EmitInterpolateAtOffset(state, TypeF32Vector(state, 3u), variable, center);
     auto weight = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), weight, weights, component + 1u);
     if (state.program.Metadata().barycentricBuiltinsReadFragCoord) weight = KeepRasterizedBarycentric(state, weight);
@@ -394,10 +401,14 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
         state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, sum);
         return bits;
     }
-    const auto vector = state.module.AllocateId();
+    const auto& metadata = state.program.Metadata();
+    const bool interpolated = stage == IrShaderStage::Pixel && attr < 32u && !PixelParameterIsFlat(state, attr);
+    const bool center = interpolated && (metadata.pixelCenterInputs >> attr & 1u) != 0u;
+    const bool sample = interpolated && (metadata.pixelSampleInputs >> attr & 1u) != 0u;
+    const auto vector = center || sample ? EmitInterpolateAtOffset(state, TypeF32Vector(state, 4u), input->variableId, center) : state.module.AllocateId();
     const auto component = state.module.AllocateId();
     const auto bits = state.module.AllocateId();
-    state.module.AddFunction(spv::OpLoad, TypeF32Vector(state, 4u), vector, input->variableId);
+    if (!center && !sample) state.module.AddFunction(spv::OpLoad, TypeF32Vector(state, 4u), vector, input->variableId);
     state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, vector, chan & 3u);
     state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, component);
     return bits;
@@ -581,12 +592,14 @@ std::uint32_t TruncateUnormExport(SpirvEmitterState& state, std::uint32_t target
 
 std::uint32_t SelectExportPacking(SpirvEmitterState& state, std::uint32_t target, std::uint32_t color, std::uint32_t mode) {
     const auto packing = ExportPackingConstant(state, target);
-    const auto unorm = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_11_11));
+    const auto unormTruncated = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_11_11Truncated));
+    const auto unorm = Binary(state, spv::OpLogicalOr, TypeBool(state), EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_11_11)), unormTruncated);
     const auto floating = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Float11_11_10));
     const auto rounded = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm4_4_4_4));
     const auto truncated = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm4_4_4_4Truncated));
     const auto small = Binary(state, spv::OpLogicalOr, TypeBool(state), rounded, truncated);
-    const auto wide = Select(state, TypeU32(state), floating, PackExport(state, IrBufferFormat::Format10_11_11Float, color, false), PackExport(state, IrBufferFormat::Format11_11_10UNorm, color, false));
+    const auto unormWord = Select(state, TypeU32(state), unormTruncated, PackExport(state, IrBufferFormat::Format11_11_10UNorm, color, true), PackExport(state, IrBufferFormat::Format11_11_10UNorm, color, false));
+    const auto wide = Select(state, TypeU32(state), floating, PackExport(state, IrBufferFormat::Format10_11_11Float, color, false), unormWord);
     const auto nibbles = Select(state, TypeU32(state), truncated, PackExport(state, IrBufferFormat::Format4_4_4_4UNorm, color, true), PackExport(state, IrBufferFormat::Format4_4_4_4UNorm, color, false));
     const auto word = Select(state, TypeU32(state), small, nibbles, wide);
     const auto packed = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), unorm, floating), small);
@@ -849,8 +862,8 @@ void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     const auto stored = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), stored, EmitStorageImageRead(state, resource, coord, sample), 0u);
     const bool floating = merge.packing == ColorExportPacking::Float11_11_10;
-    const bool unorm = merge.packing == ColorExportPacking::Unorm10_11_11;
-    const bool truncated = merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated;
+    const bool unorm = merge.packing == ColorExportPacking::Unorm10_11_11 || merge.packing == ColorExportPacking::Unorm10_11_11Truncated;
+    const bool truncated = merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated || merge.packing == ColorExportPacking::Unorm10_11_11Truncated;
     if (!floating && !unorm && !truncated && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
     const auto format = floating ? IrBufferFormat::Format10_11_11Float : unorm ? IrBufferFormat::Format11_11_10UNorm : IrBufferFormat::Format4_4_4_4UNorm;
     if (merge.blendControl != 0u) {
@@ -2387,6 +2400,8 @@ void EmitProgram(SpirvEmitterState& state) {
     if (state.gdsVariable != 0u) {
         state.gdsLength = state.module.AllocateId();
         state.module.AddFunction(spv::OpArrayLength, TypeU32(state), state.gdsLength, state.gdsVariable, 0u);
+        state.gdsGuestLength = state.module.AllocateId();
+        state.module.AddFunction(spv::OpISub, TypeU32(state), state.gdsGuestLength, state.gdsLength, ConstantU32(state, RuntimeAbi::GdsMetadataDwords));
     }
     if (state.pixelValidMaskVariable != 0u) {
         state.module.AddFunction(spv::OpStore, state.pixelValidMaskVariable, ConstantU32(state, 1u));

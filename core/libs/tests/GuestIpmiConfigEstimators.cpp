@@ -38,6 +38,22 @@ int main() {
         Require(object[index] == 0x5a, "the query leaves the object untouched");
     }
 
+    std::uint64_t above32Bits[] = {0xffffff80, 0};
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(above32Bits) == 0x100000080,
+            "Server::Config preserves a first estimate above 32 bits");
+    Require(above32Bits[0] == 0xffffff80 && above32Bits[1] == 0,
+            "Server::Config changed the first input counts");
+    std::uint64_t reversedAbove32Bits[] = {0, 0xffffff80};
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(reversedAbove32Bits) == 0x100000080,
+            "Server::Config preserves a second estimate above 32 bits");
+    Require(reversedAbove32Bits[0] == 0 && reversedAbove32Bits[1] == 0xffffff80,
+            "Server::Config changed the reversed input counts");
+    std::uint64_t equalAbove32Bits[] = {0x100000001, 0x100000001};
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(equalAbove32Bits) == 0x100000101,
+            "Server::Config adds its overhead to equal 64-bit counts");
+    Require(equalAbove32Bits[0] == 0x100000001 && equalAbove32Bits[1] == 0x100000001,
+            "Server::Config changed equal input counts");
+
     std::puts("libSceIpmi config estimator checks passed");
     return 0;
 }
