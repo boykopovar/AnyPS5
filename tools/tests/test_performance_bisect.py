@@ -448,6 +448,23 @@ class BisectReportTests(unittest.TestCase):
         self.assertEqual(report["first_bad"]["median_fps"], 54.0)
 
 
+    def test_measured_commits_carry_signed_change_and_verdict_against_good(self):
+        values = {commit: {"median_fps": fps, "identity": IDENTITY}
+                  for commit, fps in (("good", 100.0), ("slow", 90.0), ("fast", 105.0), ("flat", 100.0))}
+        report = performance_bisect.make_report(
+            "good", "flat", ["slow", "unmeasured", "fast", "flat"], "slow", "fast", values,
+            {"regression_pct": 10.0, "max_spread_pct": 3.0})
+        rows = {row["commit"]: row for row in report["measurements"]}
+        self.assertEqual(set(rows), {"slow", "fast", "flat"})
+        self.assertEqual((rows["slow"]["fps_change_pct_from_good"], rows["slow"]["verdict"]), (-10.0, "regression"))
+        self.assertEqual((rows["fast"]["fps_change_pct_from_good"], rows["fast"]["verdict"]), (5.0, "improvement"))
+        self.assertEqual((rows["flat"]["fps_change_pct_from_good"], rows["flat"]["verdict"]), (0.0, "unchanged"))
+        self.assertEqual(rows["slow"]["median_fps"], 90.0)
+        mild = performance_bisect.make_report(
+            "good", "flat", ["slow"], "slow", "good", values, {"regression_pct": 15.0, "max_spread_pct": 3.0})
+        self.assertEqual(mild["measurements"][0]["verdict"], "within_threshold")
+
+
 class EndToEndBisectTests(GitHistoryCase):
     def test_bisects_with_real_measurement_directories_and_build_commands(self):
         root = Path(self.directory.name)
