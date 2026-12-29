@@ -603,8 +603,7 @@ public:
     bool RebaseSpace();
     void AbandonSpace();
     bool SpaceHeld() const;
-    void HoldSpaceThrough(std::uint64_t recorder, std::uint64_t serial);
-    bool ReleaseCompletedSpace(std::uint64_t recorder, std::uint64_t completedThrough);
+    void RetainSpace(std::uint64_t recorder, std::uint64_t serial);
     static void ReleaseRetainedSpaces(std::uint64_t recorder, std::uint64_t completedThrough);
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const;
     std::size_t CopiedBytes() const {
@@ -792,8 +791,6 @@ private:
     // holds only the regions outside it (V#s, snapshots, ranges copied per build).
     std::shared_ptr<const AddressSpace> space;
     std::weak_ptr<const AddressSpace> releasedSpace;
-    std::uint64_t spaceHeldThrough = 0;
-    std::uint64_t spaceHeldBy = 0;
     std::unique_ptr<RetainedAddressSpace> retention;
     void ensureRetention();
     bool takeSpace(std::shared_ptr<const AddressSpace> current);

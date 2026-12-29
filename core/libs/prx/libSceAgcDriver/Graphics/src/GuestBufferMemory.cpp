@@ -7925,19 +7925,18 @@ bool GuestBufferMemory::SpaceHeld() const {
     return space != nullptr;
 }
 
-void GuestBufferMemory::HoldSpaceThrough(std::uint64_t recorder, std::uint64_t serial) {
-    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::HoldSpaceThrough");
+void GuestBufferMemory::RetainSpace(std::uint64_t recorder, std::uint64_t serial) {
+    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::RetainSpace");
     if (space == nullptr) return;
-    spaceHeldBy = recorder;
-    spaceHeldThrough = serial;
-}
-
-bool GuestBufferMemory::ReleaseCompletedSpace(std::uint64_t recorder, std::uint64_t completedThrough) {
-    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::ReleaseCompletedSpace");
-    if (space == nullptr || spaceHeldThrough == 0) return false;
-    if (spaceHeldBy == recorder ? spaceHeldThrough > completedThrough : Recorder::Alive(spaceHeldBy)) return false;
-    static_cast<void>(ReleaseSpace());
-    return true;
+    mirrorPublishes.clear();
+    if (!spaceOwnersNoted) noteSpaceOwners();
+    releasedSpace = space;
+    Require(retention != nullptr, "a held address space has no retention slot");
+    retention->device = space->device;
+    retention->recorder = recorder;
+    retention->serial = serial;
+    retention->space = std::move(space);
+    pushRetained(retention.release());
 }
 
 static std::uint64_t NextHostImportSerial();
@@ -7977,8 +7976,6 @@ std::shared_ptr<const void> GuestBufferMemory::ReleaseSpace() {
     mirrorPublishes.clear();
     if (space == nullptr) return {};
     if (!spaceOwnersNoted) noteSpaceOwners();
-    spaceHeldThrough = 0;
-    spaceHeldBy = 0;
     releasedSpace = space;
     return std::move(space);
 }
@@ -8047,8 +8044,23 @@ void noteEpochMirrors(bool reused, const GuestBufferMemory::AddressSpace& space)
 
 bool GuestBufferMemory::RetakeSpace() {
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::RetakeSpace");
-    if (space != nullptr) return true;
     ensureRetention();
+    if (space != nullptr) {
+        auto current = Spaces().current.load();
+        bool valid = current == space;
+        if (valid) {
+            auto& state = Imports();
+            std::lock_guard lock(state.mutex);
+            valid = space->device == context.device && space->generation == GuestAllocations::GuestAllocationsGeneration_nid_postfix() && space->importsEpoch == state.epoch;
+            if (valid) {
+                importFloor = state.useCounter + 1;
+                stampSpaceUse(state, *space);
+            }
+        }
+        if (valid) return true;
+        releasedSpace = space;
+        space.reset();
+    }
     auto kept = releasedSpace.lock();
     if (kept == nullptr) return false;
     auto current = Spaces().current.load();
@@ -8812,13 +8824,6 @@ void ShutdownGuestBufferWorkers() {
 }
 
 GuestBufferMemory::~GuestBufferMemory() {
-    if (space != nullptr && spaceHeldThrough != 0 && retention != nullptr) {
-        retention->device = space->device;
-        retention->recorder = spaceHeldBy;
-        retention->serial = spaceHeldThrough;
-        retention->space = std::move(space);
-        pushRetained(retention.release());
-    }
     releaseHeapReferences();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile) return;
