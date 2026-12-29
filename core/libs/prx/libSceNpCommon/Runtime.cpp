@@ -2493,7 +2493,10 @@ int APS5_VABI _ZN3sce2np8NpCommId5ParseEPS1_PKc(NpCommIdObject* out, const char*
     if (error == 63) return NP_ERROR_TITLE_ID_INVALID;
     if (error != 0) return NP_ERROR_INVALID_ARGUMENT;
     if (copy.size() != NP_TITLE_ID_LENGTH || !IsCommIdText(copy.c_str())) return NP_ERROR_TITLE_ID_INVALID;
-    return NpResult(sceNpUtilParseTitleId(&out->commId, copy.c_str()));
+    NpCommunicationId parsed{};
+    const int result = sceNpUtilParseTitleId(&parsed, copy.c_str());
+    if (result < 0) return NpResult(result);
+    return GuestCopyOut_nid_no_patch(reinterpret_cast<std::uint8_t*>(out) + offsetof(NpCommIdObject, commId), &parsed, sizeof(parsed)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI _ZN3sce2np8NpCommId5ParseEPS1_PKcm(NpCommIdObject* out, const char* text, std::size_t length) {
@@ -2502,12 +2505,19 @@ int APS5_VABI _ZN3sce2np8NpCommId5ParseEPS1_PKcm(NpCommIdObject* out, const char
     const bool copied = GuestCopyIn_nid_no_patch(copy, text, NP_TITLE_ID_LENGTH);
     if (!copied) return NP_ERROR_INVALID_ARGUMENT;
     if (!IsCommIdText(copy)) return NP_ERROR_TITLE_ID_INVALID;
-    return NpResult(sceNpUtilParseTitleId(&out->commId, copy));
+    NpCommunicationId parsed{};
+    const int result = sceNpUtilParseTitleId(&parsed, copy);
+    if (result < 0) return NpResult(result);
+    return GuestCopyOut_nid_no_patch(reinterpret_cast<std::uint8_t*>(out) + offsetof(NpCommIdObject, commId), &parsed, sizeof(parsed)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI _ZN3sce2np8NpCommId5BuildERKS1_Pcm(const NpCommIdObject* commId, char* text, std::size_t size) {
     if (!ClearGuestBytes(text, size)) return NP_ERROR_INVALID_ARGUMENT_UTIL;
-    return NpResult(sceNpUtilBuildTitleId(reinterpret_cast<const NpTitleIdParts*>(&commId->commId), text, size));
+    NpCommunicationId local{};
+    if (!GuestCopyIn_nid_no_patch(&local, reinterpret_cast<const std::uint8_t*>(commId) + offsetof(NpCommIdObject, commId), sizeof(local))) {
+        return NP_ERROR_INVALID_ARGUMENT_UTIL;
+    }
+    return NpResult(sceNpUtilBuildTitleId(reinterpret_cast<const NpTitleIdParts*>(&local), text, size));
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_8NpCommIdES3_(const NpCommIdObject* lhs, const NpCommIdObject* rhs) {
