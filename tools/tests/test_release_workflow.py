@@ -8,6 +8,15 @@ def publish_job():
     return WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n", 1)[1]
 
 
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_release_jobs_do_not_use_caches(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("cache-mode: none", workflow.splitlines())
+        self.assertEqual(workflow.count("cache-mode:"), 1)
+        self.assertNotIn("ccache", workflow.lower())
+        self.assertNotIn("actions/cache", workflow.lower())
+
+
 class PublishJobTests(unittest.TestCase):
     def test_checkout_keeps_no_credentials(self):
         job = publish_job()
