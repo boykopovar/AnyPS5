@@ -836,7 +836,12 @@ public:
         ensure_transaction_directory();
         static_cast<void>(plain_type(PUBLICATION_LOCK));
 #ifdef _WIN32
-        handle = CreateFileW(std::filesystem::path(PUBLICATION_LOCK).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        for (int attempt = 0;; ++attempt) {
+            handle = CreateFileW(std::filesystem::path(PUBLICATION_LOCK).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            const DWORD error = GetLastError();
+            if (handle != INVALID_HANDLE_VALUE || attempt == 20 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) break;
+            Sleep(5);
+        }
         if (handle == INVALID_HANDLE_VALUE) {
             throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
         }
