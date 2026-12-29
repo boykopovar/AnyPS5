@@ -7883,15 +7883,16 @@ void KeepDrawnDepthPlanesStale(bool depthWritten, bool stencilWritten) {
     }
 }
 
-void RequireNoNativeDepthFeedback_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled) {
-    if (target.samples == 1u || sampled.empty()) return;
+bool SamplesNativeDepthTarget_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled) {
+    if (target.samples == 1u || sampled.empty()) return false;
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
         if (surface->context.device != context.device || !holdsTarget(surface->target, target)) continue;
-        Require(std::none_of(sampled.begin(), sampled.end(), [&](const auto& texture) { return texture != nullptr && surface->Holds(texture.get()); }), "sampling a native multisampled depth target the draw attaches is not implemented");
+        if (std::any_of(sampled.begin(), sampled.end(), [&](const auto& texture) { return texture != nullptr && surface->Holds(texture.get()); })) return true;
     }
+    return false;
 }
 
 VkImageAspectFlags HtileFillClears(std::uint32_t pattern, bool stencilInHtile) {

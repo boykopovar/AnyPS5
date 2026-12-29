@@ -785,9 +785,20 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
     const auto imageType = module.Type(spv::OpTypeImage, f32, spv::Dim2D, 0u, 0u, 1u, 1u, spv::ImageFormatUnknown);
     const auto imageArray = module.Type(spv::OpTypeArray, imageType, module.Constant(spv::OpConstant, i32, 1u));
     const auto image = sampling ? module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassUniformConstant, imageArray), spv::StorageClassUniformConstant) : 0u;
+    const auto u32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    std::uint32_t output = 0u;
     if (sampling) {
         module.AddAnnotation(spv::OpDecorate, image, spv::DecorationDescriptorSet, ShaderRecompiler::RuntimeAbi::DescriptorSet);
         module.AddAnnotation(spv::OpDecorate, image, spv::DecorationBinding, binding);
+        const auto values = module.Type(spv::OpTypeRuntimeArray, u32);
+        module.AddAnnotation(spv::OpDecorate, values, spv::DecorationArrayStride, 4u);
+        const auto block = module.Type(spv::OpTypeStruct, values);
+        module.AddAnnotation(spv::OpDecorate, block, spv::DecorationBlock);
+        module.AddAnnotation(spv::OpMemberDecorate, block, 0u, spv::DecorationOffset, 0u);
+        const auto blocks = module.Type(spv::OpTypeArray, block, module.Constant(spv::OpConstant, i32, 1u));
+        output = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, blocks), spv::StorageClassStorageBuffer);
+        module.AddAnnotation(spv::OpDecorate, output, spv::DecorationDescriptorSet, ShaderRecompiler::RuntimeAbi::DescriptorSet);
+        module.AddAnnotation(spv::OpDecorate, output, spv::DecorationBinding, 0u);
     }
     const auto depth = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassOutput, f32), spv::StorageClassOutput);
     module.AddAnnotation(spv::OpDecorate, depth, spv::DecorationBuiltIn, spv::BuiltInFragDepth);
@@ -804,6 +815,10 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
         module.AddFunction(spv::OpLoad, imageType, object, element);
         module.AddFunction(spv::OpImageFetch, v4, fetched, object, coordinate, spv::ImageOperandsSampleMask, zero);
         module.AddFunction(spv::OpCompositeExtract, f32, value, fetched, 0u);
+        const auto pointer = module.AllocateId(), bits = module.AllocateId();
+        module.AddFunction(spv::OpBitcast, u32, bits, value);
+        module.AddFunction(spv::OpAccessChain, module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, u32), pointer, output, zero, zero, zero);
+        module.AddFunction(spv::OpStore, pointer, bits);
     }
     module.AddFunction(spv::OpStore, depth, value);
     module.AddFunction(spv::OpReturn);
@@ -1698,7 +1713,8 @@ void CheckDrawFeedback() {
     vertex.spirv = DepthVertexShader();
     vertex.variantId = 1u;
     constexpr auto binding = ShaderRecompiler::RuntimeAbi::FirstImageBinding;
-    producer.spirv = DepthFeedbackFragmentShader(binding, false);
+    constexpr float drawn = 0.375f, redrawn = 0.625f;
+    producer.spirv = DepthFeedbackFragmentShader(binding, false, drawn);
     producer.variantId = 2u;
     const auto pixelOffset = PixelPushOffset(0u, device->Target());
     const AgcDriver::Pm4::DrawParameters draw{0u, 3u, 0u, 1u, 0u, false};
@@ -1720,9 +1736,45 @@ void CheckDrawFeedback() {
     image.imageShape = ShaderRecompiler::DescriptorImageShape::Image2DMultisample;
     image.imageSamplers = {0u};
     reader.bindings.push_back(std::move(image));
+    TargetMemory output(65536u);
+    ShaderRecompiler::DescriptorBinding stored{};
+    stored.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    stored.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    stored.descriptorSet = ShaderRecompiler::RuntimeAbi::DescriptorSet;
+    stored.count = 1u;
+    stored.guestDescriptor = {static_cast<std::uint32_t>(output.Address()), static_cast<std::uint32_t>((output.Address() >> 32u) & 0xffffu), 16u, 0x31016facu};
+    stored.bufferWritten = {true};
+    reader.bindings.push_back(std::move(stored));
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &reader, pixelOffset}}};
-    TargetRefuses([&] { device->Draw(state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches");
-    device->WaitIdle();
+    const auto requireSampled = [&](float expected, const char* what) {
+        std::memset(output.Data(), 0xa5, 16u);
+        state.depthWrite = false;
+        for (std::uint32_t repeat = 0u; repeat < 2u; ++repeat) device->Draw(state, draw, shaders);
+        state.depthWrite = true;
+        device->WaitIdle();
+        float value = 0.0f;
+        std::memcpy(&value, output.Data(), sizeof(value));
+        Require(value == expected, std::string("a draw that samples the depth target it attaches read ") + std::to_string(value) + " instead of " + std::to_string(expected) + " after " + what);
+    };
+    TargetRefuses([&] { device->Draw(state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches is not implemented while the draw writes it");
+    requireSampled(drawn, "the first draw");
+    ShaderRecompiler::RecompileResult second;
+    second.spirv = DepthFeedbackFragmentShader(binding, false, redrawn);
+    second.variantId = 4u;
+    const std::array<CompiledShader, 2> rewriting{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &second, pixelOffset}}};
+    device->Draw(state, draw, rewriting);
+    requireSampled(redrawn, "a draw that wrote it again");
+    AgcDriver::GuestMemory::Read(depth.address, probe);
+    const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, depth.pipeBankXor);
+    for (std::uint32_t y = 0u; y < extent.height; ++y) {
+        for (std::uint32_t x = 0u; x < extent.width; ++x) {
+            for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                float value = 0.0f;
+                std::memcpy(&value, memory.Data() + layout.Offset(x, y, 0u, sample), sizeof(value));
+                Require(value == redrawn, "a depth target a draw sampled while it attached it lost a drawn sample");
+            }
+        }
+    }
     TargetMemory testedMemory(depthBytes), testedMetadata(65536u);
     std::memset(testedMetadata.Data(), 0, 65536u);
     const auto guestByte = [](std::size_t offset) { return static_cast<std::byte>(offset * 7u + 3u); };
@@ -1738,7 +1790,7 @@ void CheckDrawFeedback() {
     AgcDriver::GuestMemory::Read(tested.address + depthBytes - 1u, probe);
     Require(probe[0] == guestByte(depthBytes - 1u), "a guest read after a depth-test-only draw did not return its guest bytes");
     Require(!DepthSurfaceAt(tested.address), "a guest read left a native depth surface only depth-tested resident");
-    std::puts("Native depth feedback refused through the draw resource path; a depth-tested surface retired on guest read");
+    std::puts("Native depth sampled by draws that attach it read-only and kept; refused while the draw writes it; a depth-tested surface retired on guest read");
 }
 
 void CheckWrittenPublication(std::uint32_t samples, VkExtent2D extent, bool depthOnly, std::uint32_t pipeBankXor) {
@@ -2090,18 +2142,18 @@ void CheckDepthTarget(Context context, VkFormat format, std::uint32_t fragments,
     Require(arrayTexture != nullptr && arrayTexture != texture && CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D_ARRAY) == arrayTexture && arrayTexture->SampledViewRange(false).type == VK_IMAGE_VIEW_TYPE_2D_ARRAY, "native depth arrayed sampled view was not created as VK_IMAGE_VIEW_TYPE_2D_ARRAY or reused");
     Require(DepthSurfaceHolds(context, DecodeTextureResource(words), texture.get()) && DepthSurfaceHolds(context, DecodeTextureResource(words), arrayTexture.get()), "native depth sampled view is not held by its attachment");
     const std::array<std::shared_ptr<Texture>, 1> sampled{texture};
-    TargetRefuses([&] { RequireNoNativeDepthFeedback_nid_no_patch(context, target, sampled); }, "sampling a native multisampled depth target the draw attaches");
+    Require(SamplesNativeDepthTarget_nid_no_patch(context, target, sampled), "a sampled view of the attached native depth target was not recognized");
     const std::array<std::shared_ptr<Texture>, 1> unused{};
-    RequireNoNativeDepthFeedback_nid_no_patch(context, target, unused);
+    Require(!SamplesNativeDepthTarget_nid_no_patch(context, target, unused), "an unrelated depth target or texture was taken for depth feedback");
     auto unattached = target;
     unattached.address += bytes;
-    RequireNoNativeDepthFeedback_nid_no_patch(context, unattached, sampled);
+    Require(!SamplesNativeDepthTarget_nid_no_patch(context, unattached, sampled), "an unrelated depth target or texture was taken for depth feedback");
     auto singleSampled = target;
     singleSampled.samples = 1u;
-    RequireNoNativeDepthFeedback_nid_no_patch(context, singleSampled, sampled);
+    Require(!SamplesNativeDepthTarget_nid_no_patch(context, singleSampled, sampled), "an unrelated depth target or texture was taken for depth feedback");
     auto otherDevice = context;
     otherDevice.device = VK_NULL_HANDLE;
-    RequireNoNativeDepthFeedback_nid_no_patch(otherDevice, target, sampled);
+    Require(!SamplesNativeDepthTarget_nid_no_patch(otherDevice, target, sampled), "an unrelated depth target or texture was taken for depth feedback");
     recorder.Sync();
     const auto count = extent.width * extent.height * fragments;
     Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
