@@ -277,6 +277,19 @@ struct LeftPlane {
         }
     }
 
+    void SnapshotIsMemory() const {
+        const auto refreshesOfDraw = [this] {
+            const auto before = AgcDriver::Graphics::StorageTexture::OwnRefreshWork();
+            static_cast<void>(ShowsBeyond(0.6f));
+            return AgcDriver::Graphics::StorageTexture::OwnRefreshWork() - before;
+        };
+        const auto watched = refreshesOfDraw();
+        AgcDriver::GuestMemory::Unwatch(base, PlaneBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(AgcDriver::GuestMemory::CollectWrites(base, PlaneBytes) == 0u, "the unwatched depth plane is still answered by the write tracker");
+        Require(refreshesOfDraw() == watched, "the snapshot of a depth plane differs from guest memory nothing wrote since the last draw");
+    }
+
     void HoldsClear() const {
         Require(Holds(ClearedDepth) == LeftTexels, "a depth clear did not reach guest memory");
         Require(ShowsBeyond(0.9f) == LeftTexels, "a draw does not see the depth clear");
@@ -446,6 +459,16 @@ constexpr LeftCase LeftCases[]{
         Require(plane.Holds(LateGuestDepth) == 2u * UnitTexels, "a clear replaced the guest's writes");
         plane.FillsHtile(ExpandedHtile);
         Require(plane.ShowsBeyond(0.6f) == 2u * UnitTexels, "a draw does not see the guest's writes");
+    }},
+    {"guest write behind the left unit after a clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.FillsHtile(0u);
+        FillUnit(plane.plane, LeftUnit + 1u, LastGuestDepth);
+        plane.Flushes();
+        Require(plane.Holds(LateGuestDepth) == UnitTexels && plane.Holds(LastGuestDepth) == UnitTexels, "a clear replaced the guest's writes");
+        plane.FillsHtile(ExpandedHtile);
+        Require(plane.ShowsBeyond(0.6f) == 2u * UnitTexels, "a draw does not see the guest's writes");
+        plane.SnapshotIsMemory();
     }},
 };
 
