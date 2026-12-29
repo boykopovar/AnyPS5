@@ -1,5 +1,6 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
@@ -1187,13 +1188,20 @@ void* APS5_VABI WaitOnEventFlag(void* arg) {
 void TestEventFlagObjects() {
     NpEventFlagObject flag {};
     _ZN3sce2np9EventFlagC1Ev(&flag);
-    bool refused = false;
-    try {
-        _ZN3sce2np9EventFlag3SetEm(&flag, 1);
-    } catch (const std::invalid_argument&) {
-        refused = true;
+    std::uint64_t unset = 77;
+    int faults = 0;
+    for (int call = 0; call < 5; ++call) {
+        try {
+            if (call == 0) _ZN3sce2np9EventFlag3SetEm(&flag, 1);
+            else if (call == 1) _ZN3sce2np9EventFlag4PollEmjPm(&flag, 1, EventFlagWaitAnd, &unset);
+            else if (call == 2) _ZN3sce2np9EventFlag4WaitEmjPmj(&flag, 1, EventFlagWaitAnd, &unset, 1000);
+            else if (call == 3) _ZN3sce2np9EventFlag5ClearEm(&flag, 1);
+            else _ZN3sce2np9EventFlag6CancelEm(&flag, 1);
+        } catch (const GuestFaultError&) {
+            ++faults;
+        }
     }
-    Require(flag.vtable != nullptr && flag.state == 0 && refused, "an event flag asserts that it is created before use");
+    Require(flag.vtable != nullptr && flag.state == 0 && unset == 77 && faults == 5, "an event flag asserts that it is created before use");
     Require(_ZN3sce2np9EventFlag6CreateEPKcj(&flag, "NpEventFlagObject", 0) == 0 && flag.state == 1, "an event flag is created");
     Require(_ZN3sce2np9EventFlag6CreateEPKcj(&flag, "NpEventFlagObject", 0) == NpObjectAlreadyInitialized
         && _ZN3sce2np9EventFlag4OpenEPKc(&flag, "NpEventFlagObject") == NpObjectAlreadyInitialized, "a second Create or Open is refused");
