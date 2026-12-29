@@ -654,6 +654,31 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertEqual(report.replay_tree_manifest(self.root), before)
         return result
 
+    def test_self_baseline_compares_effective_environment(self):
+        bundle = self.bundle("redundant")
+        path = bundle / "comparison.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        recipe = original["recipe"]
+        recipe["environment"] = dict(recipe["arms"]["candidate"]["environment"])
+        path.write_text(json.dumps(original), encoding="utf-8")
+        self.seal(bundle)
+        rendered = sweep._offline_report(bundle)
+        self.assertTrue(rendered["self_baseline"])
+        markdown = report.replay_comparison_report(rendered, markdown=True)
+        self.assertIn("Self-baseline: yes", markdown)
+        self.assertIn("Self-baselines characterize observed repeatability", markdown)
+
+        self.assertEqual(rendered["paired_observations"]["fps"]["median_change_pct"], 0)
+        different_gpu = copy.deepcopy(rendered)
+        different_gpu["runs"][1]["assessment"]["host"]["gpu"]["device"] = "Other GPU"
+        paired = report.replay_comparison_report(different_gpu)["paired_observations"]
+        self.assertIsNone(paired["fps"]["median_change_pct"])
+
+        for override in ({"APS5_TEST_SETTING": "changed"}, {"APS5_OTHER_SETTING": ""}, None):
+            with self.subTest(override=override):
+                rendered["recipe"]["arms"]["candidate"]["environment"] = override
+                self.assertFalse(report.replay_comparison_report(rendered)["self_baseline"])
+
     def test_renders_success_failure_and_unattempted_cases_from_sealed_evidence(self):
         passed = self.bundle("passed")
         failed = self.bundle("failed", candidate_exit=3)
@@ -721,6 +746,16 @@ class FrameReplaySweepTests(unittest.TestCase):
         mixed = self.sweep(("Repeat 1", self.bundle("r1", repeat=1)), ("Repeat 4", faster))
         self.assertEqual(mixed.returncode, 2)
         self.assertIn("baseline settings differ", mixed.stderr)
+
+    def test_refuses_case_aliases_of_one_bundle(self):
+        first = self.bundle("passed")
+        other = first.with_name("PASSED")
+        if not other.exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        result = self.sweep(("First", first), ("Second", other))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("supply distinct comparison bundles", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_preserves_repeated_spaces_in_case_labels(self):
         first, second = self.bundle("first"), self.bundle("second")
@@ -833,6 +868,26 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         case = self.root / "case"
         self.assertIn("supply distinct comparison bundles",
                       self.parse_error(("First", case), ("Second", case / ".." / "case")))
+
+        case.mkdir()
+        with patch.object(Path, "stat", return_value=case.stat()):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", case), ("Second", self.root / "alias")))
+
+    def test_refuses_a_repeated_bundle_when_one_stat_fails(self):
+        stat = Path.stat
+        failed = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal failed
+            if path == self.root and not failed:
+                failed = True
+                raise OSError("temporary lookup failure")
+            return stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", fail_once):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", self.root), ("Second", self.root)))
 
     def test_reports_a_missing_bundle_with_its_case_label(self):
         output, errors = io.StringIO(), io.StringIO()

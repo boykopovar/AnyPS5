@@ -292,6 +292,7 @@ public:
     }
 
     bool FoundEncoding() const { return foundEncoding; }
+    bool IsReadAtEnd() const { return looksForEncoding && (insideHead || text.size() < kUnconditionallyCheckedLength); }
 
 private:
     struct Attribute {
@@ -678,7 +679,7 @@ DocumentText ReadDocument(const std::vector<std::uint8_t>& bytes, const std::opt
     const auto text = DecodeWindows1252(bytes);
     DocumentReader reader(text, caller, true);
     auto title = reader.ReadTitle();
-    return {std::move(title), !reader.FoundEncoding()};
+    return {std::move(title), !reader.FoundEncoding(), reader.IsReadAtEnd()};
 }
 
 void CheckStyle(std::u16string_view style, const std::string& caller) {

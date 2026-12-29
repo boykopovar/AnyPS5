@@ -42,5 +42,6 @@ Jsc::WtfAbi::StringVector APS5_VABI _ZNK3WTF6String25splitAllowingEmptyEntriesER
 unsigned APS5_VABI _ZNK3WTF6String12toUIntStrictEPbi(const Jsc::WtfAbi::String* self, bool* ok, int base);
 const Jsc::WtfAbi::String& APS5_VABI _ZN3WTF10nullStringEv();
 const Jsc::WtfAbi::String& APS5_VABI _ZN3WTF11emptyStringEv();
+void RegisterStringDestroy_nid_no_patch(Jsc::WtfAbi::StringDestroyFunction destroy);
 
 }

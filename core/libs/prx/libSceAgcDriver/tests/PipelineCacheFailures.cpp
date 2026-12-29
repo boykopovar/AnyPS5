@@ -381,6 +381,7 @@ std::uint64_t FreeMebibytes() {
 int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     std::size_t large = (std::size_t{70} << 20u) + 12345u;
     FillLarge(cache->Handle(), large);
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", "1024");
     std::vector<std::unique_ptr<MappedCacheFile>> blockers;
@@ -440,11 +441,12 @@ int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const 
     return 0;
 }
 
-int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file) {
+int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const Context& context, const VkPhysicalDeviceProperties& properties) {
     std::size_t large = (std::size_t{70} << 20u) + 12345u;
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
     Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
     const auto postponedBefore = PipelineCache::PostponedSaves();
@@ -463,9 +465,43 @@ int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path
     cache->SaveNow();
     Check(Read(file) == saved && PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave + 1, "the save after a written one was not put off again under the reserve");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+    {
+        PipelineCache other(context, properties);
+        large += 4096;
+        FillLarge(other.Handle(), large);
+    }
+    Check(HoldsLarge(file, large), "the other writer's save does not hold its cache's bytes");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    const auto otherSave = Read(file);
+    const unsigned created = creations;
+    cache->SaveNow();
+    Check(Read(file) == otherSave && PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave + 2, "a save over another writer's file was not put off under the reserve");
+    Check(creations == created, "a save that was put off read and merged the other writer's file first");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
     cache.reset();
     Check(HoldsLarge(file, large), "the teardown save does not hold the cache's bytes");
     std::puts("mapped-starved: saves under the reserve were put off, the next one was written, and the count started again");
+    return 0;
+}
+
+int RunNoForced(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file) {
+    const std::size_t large = (std::size_t{70} << 20u) + 12345u;
+    const auto small = Read(file);
+    FillLarge(cache->Handle(), large);
+    Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "1");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    const auto postponedBefore = PipelineCache::PostponedSaves();
+    const auto attempts = PipelineCache::PutOffsBeforeForcedSave + 2;
+    for (std::uint64_t attempt = 0; attempt < attempts; ++attempt) {
+        cache->SaveNow();
+        Check(Read(file) == small, "a save under the reserve replaced the file with APS5_NO_FORCED_CACHE_SAVE=1");
+    }
+    Check(PipelineCache::PostponedSaves() == postponedBefore + attempts, "saves after the forced-save threshold were not counted as put off");
+    cache.reset();
+    Check(HoldsLarge(file, large), "the teardown save did not write the cache's bytes with APS5_NO_FORCED_CACHE_SAVE=1");
+    std::puts("mapped-no-forced: saves under the reserve stayed deferred past the threshold, and teardown still saved");
     return 0;
 }
 
@@ -473,6 +509,7 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
     const std::size_t large = (std::size_t{70} << 20u) + 12345u;
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", "16384");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", lowMemory ? "100000000" : "0");
@@ -1006,7 +1043,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1257,7 +1294,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     if (mode == "mapped-no-slot" || mode == "mapped-no-protection") return RunUnthrottled(mode == "mapped-no-slot", std::move(cache), file, root, context, properties);
     if (mode == "mapped-sweep-retry") {
-        _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
+        _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
         _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
         std::error_code error;
         const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(file, error);
@@ -1305,7 +1343,8 @@ int main(int argc, char** argv) {
         std::puts("mapped-default: without the switch a 257 MiB cache was saved from a buffer");
         return 0;
     }
-    if (mode == "mapped-starved") return RunStarved(std::move(cache), file);
+    if (mode == "mapped-starved") return RunStarved(std::move(cache), file, context, properties);
+    if (mode == "mapped-no-forced") return RunNoForced(std::move(cache), file);
     if (mode == "mapped" || mode == "mapped-low-memory") return RunMapped(mode == "mapped-low-memory", std::move(cache), file, context, properties);
     if (mode == "read-retry") {
         {

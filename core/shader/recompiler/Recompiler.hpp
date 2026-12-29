@@ -3,6 +3,7 @@
 
 #include "RuntimeAbi.hpp"
 #include "BindlessImageAbi.hpp"
+#include "TexelOffsetLimits.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -148,17 +149,19 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask10_10_10_2,
     Sint,
     Unorm4_4_4_4Truncated,
+    Unorm10_11_11Truncated,
     UnormTruncated8,
     UnormTruncated16,
     UnormTruncated10_10_10_2,
     UnormTruncated5_6_5,
-    UnormTruncated5_5_5_1
+    UnormTruncated5_5_5_1,
+    Unorm10_10_10_2
 };
 
-inline constexpr auto LastColorExportPacking = ColorExportPacking::UnormTruncated5_5_5_1;
+inline constexpr auto LastColorExportPacking = ColorExportPacking::Unorm10_10_10_2;
 
 constexpr bool TruncatesUnorm(ColorExportPacking packing) {
-    return packing >= ColorExportPacking::UnormTruncated8 && packing <= LastColorExportPacking;
+    return packing >= ColorExportPacking::UnormTruncated8 && packing <= ColorExportPacking::UnormTruncated5_5_5_1;
 }
 
 enum class RasterPrimitive : std::uint8_t {
@@ -485,6 +488,7 @@ struct SpirvTarget {
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool float16HostNans = false;
+    bool float16FusedFma = false;
     bool meshInlineFunctions = false;
     bool spannedShuffleThroughMemory = false;
     bool spannedUnreachableStays = false;
@@ -493,10 +497,12 @@ struct SpirvTarget {
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     std::optional<DescriptorTargetLimits> descriptorLimits;
+    bool laneReadShuffle = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
     bool sharedInt64Atomics = false;
+    TexelOffsetLimits texelOffsetLimits{};
 };
 
 struct BindingLayout {
@@ -616,6 +622,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    bool specializedImageSelectors = false;
 };
 
 struct RecompileRequest {
@@ -1148,6 +1155,7 @@ struct CompiledShaderArtifact {
     std::uint32_t runtimeImageCount = 0;
     std::vector<std::uint32_t> runtimeImageResources;
     bool registrationModule = false;
+    bool observesVertexIndex = false;
     std::uint32_t bdaAbiVersion = 0;
     std::uint32_t windowLaneGuards = 0;
     std::uint32_t descriptorFaults = 0;
@@ -1165,6 +1173,7 @@ struct CompiledShaderArtifact {
     std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
+    bool orderedAppend = false;
     bool dispatchThreadLimit = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
@@ -1413,6 +1422,10 @@ struct GeometryStageLimits {
 };
 
 [[nodiscard]] RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] bool StereoGeometryRoute(const RecompileResult& vertex, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] RecompileResult BuildStereoGeometryShader(const RecompileResult& vertex, std::uint32_t viewportOffset, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] std::shared_ptr<const RecompileResult> SharedStereoGeometryShader(const RecompileResult& vertex, std::uint32_t viewportOffset, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] std::size_t SharedStereoGeometryShaderCount();
 [[nodiscard]] RecompileResult BuildTessellationCaptureGeometryShader(const MeshConfiguration& geometry, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
 
 struct BarycentricTessellationShaders {

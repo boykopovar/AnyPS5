@@ -28,7 +28,6 @@
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameLimit.hpp"
 #include "prx/libSceVideoOut/include/KeyboardInput.hpp"
-#include "prx/libSceVideoOut/include/ImeTextInput.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
 #include "prx/libScePad/include/PadState.hpp"
@@ -37,12 +36,14 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #if APS5_ENABLE_TIMING_LOG
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
 #endif
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
@@ -477,9 +478,28 @@ void FlipRequest::Fail(std::exception_ptr error) noexcept {
     queue->changed.NotifyAll();
 }
 
+namespace {
+
+std::atomic<VideoOutDriver*> RunningDriver{nullptr};
+
+}
+
 VideoOutDriver& VideoOutDriver::Get() {
     static VideoOutDriver instance;
+    RunningDriver.store(&instance, std::memory_order_release);
     return instance;
+}
+
+bool VideoOutBufferRegistered_nid_postfix(int handle, int index) {
+    auto* driver = RunningDriver.load(std::memory_order_acquire);
+    if (!driver) return false;
+    const auto config = driver->FindConfig(handle);
+    if (!config) return false;
+    std::lock_guard lock(config->mutex);
+    if (config->Closed()) return false;
+    if (index == VIDEO_OUT_BUFFER_INDEX_BLACK || index == VIDEO_OUT_BUFFER_INDEX_BLANK) return true;
+    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return false;
+    return config->buffers[index].Occupied();
 }
 
 VideoOutDriver::VideoOutDriver() {
@@ -563,7 +583,7 @@ void VideoOutDriver::Shutdown() {
 
 int VideoOutDriver::Open(int busType) {
     std::unique_lock lock(mutex);
-    const int handle = busType + 1;
+    const int handle = busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN ? VIDEO_OUT_HMD_HANDLE : busType + 1;
     std::shared_ptr<VideoOutConfig> previous;
     for (std::shared_ptr<VideoOutConfig> settled;; settled = previous) {
         {
@@ -626,6 +646,9 @@ bool VideoOutDriver::close(int handle) {
         std::lock_guard cfgLock(cfg->mutex);
         cfg->opened = false;
         cfg->closing = true;
+        if (handle == VIDEO_OUT_HMD_HANDLE) {
+            for (std::uint32_t index = 0; index < cfg->buffers.size(); ++index) AgcDriverHmdUnregisterBuffer_nid_no_patch(index);
+        }
         master = std::move(cfg->flipMaster);
         const auto removeEvents = [handle](const auto& events, int kind) {
             for (const auto& event : events) {
@@ -666,6 +689,12 @@ bool VideoOutDriver::close(int handle) {
     }
     notifyFlipRoom(*flipQueue);
     return true;
+}
+
+std::shared_ptr<VideoOutConfig> VideoOutDriver::FindConfig(int handle) {
+    std::lock_guard lock(mutex);
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return nullptr;
+    return contexts[handle];
 }
 
 std::shared_ptr<VideoOutConfig> VideoOutDriver::GetConfig(int handle) {
@@ -1151,7 +1180,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     std::optional<PadInput> padInput;
     std::optional<MouseInput> mouseInput;
     std::optional<KeyboardInput> keyboardInput;
-    std::optional<ImeTextInput> imeTextInput;
     std::optional<DialogInput> dialogInput;
 #if APS5_ENABLE_TIMING_LOG
     std::unique_ptr<FrameTimingLog> timingLog;
@@ -1164,9 +1192,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             padInput.emplace();
             mouseInput.emplace();
             keyboardInput.emplace();
-            imeTextInput.emplace();
-            dialogInput.emplace();
-            imeTextInput->SetClipboardProvider(&readHostClipboard);
+            dialogInput.emplace(&readHostClipboard);
             ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
         });
         bool windowCloseSeen = false;
@@ -1198,7 +1224,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                         mouseInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         mouseInput->SetPadOwnsMouse(padInput->MouseModeEnabled());
                         keyboardInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
-                        imeTextInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         dialogInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         if (hostPause) {
                             const auto change = hostPause->HandleEvent(event, SDL_GetWindowID(window.Handle()));
@@ -1313,7 +1338,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         padInput.reset();
         mouseInput.reset();
         keyboardInput.reset();
-        imeTextInput.reset();
+        dialogInput.reset();
         window.Destroy();
     });
 }

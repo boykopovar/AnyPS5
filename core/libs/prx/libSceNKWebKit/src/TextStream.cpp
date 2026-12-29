@@ -28,21 +28,27 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
+#include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 
-#include "WtfTextAbi.hpp"
+#include "WtfStringBuilderScope.hpp"
 
 namespace {
 
+using NKWebKit::WtfAbi::Indent;
+using NKWebKit::WtfAbi::IsMultiLine;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringBuilderScope;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::TextStream;
 using NKWebKit::WtfAbi::URL;
 
@@ -68,13 +74,13 @@ template<typename T> TextStream& AppendNumber(TextStream& stream, T value) {
     auto result = std::to_chars(buffer, buffer + sizeof(buffer) - 1, value);
     if (result.ec != std::errc{}) throw std::runtime_error("WTF integer formatting failed");
     *result.ptr = 0;
-    NKWebKit::WtfAbi::AppendCString(stream.text, buffer);
+    NKWebKit::WtfAbi::AppendCString(StringBuilderScope(stream.text).builder, buffer);
     return stream;
 }
 
 TextStream& AppendFixedWidth(TextStream& stream, double value) {
     auto text = NKWebKit::WtfAbi::NumberToFixedWidthString(value, 2);
-    NKWebKit::WtfAbi::AppendAdapted(stream.text, text.data(), static_cast<unsigned>(text.size()));
+    NKWebKit::WtfAbi::AppendAdapted(StringBuilderScope(stream.text).builder, text.data(), static_cast<unsigned>(text.size()));
     return stream;
 }
 
@@ -84,23 +90,50 @@ TextStream& AppendNumberRespectingIntegers(TextStream& stream, double value) {
 }
 
 TextStream& AppendCString(TextStream& stream, const char* string) {
-    NKWebKit::WtfAbi::AppendCString(stream.text, string);
+    NKWebKit::WtfAbi::AppendCString(StringBuilderScope(stream.text).builder, string);
+    return stream;
+}
+
+TextStream& AppendString(TextStream& stream, const StringImpl* string) {
+    NKWebKit::WtfAbi::AppendString(StringBuilderScope(stream.text).builder, string);
     return stream;
 }
 
 TextStream& AppendFloatingPoint(TextStream& stream, double value) {
-    if (stream.formattingFlags & NumberRespectingIntegers) return AppendNumberRespectingIntegers(stream, value);
+    if (NKWebKit::WtfAbi::FormattingFlags(stream) & NumberRespectingIntegers) return AppendNumberRespectingIntegers(stream, value);
     return AppendFixedWidth(stream, value);
 }
 
 void WriteIndent(TextStream& stream) {
-    if (!stream.multiLineMode) return;
-    for (int i = 0; i < stream.indent; ++i) AppendCString(stream, "  ");
+    if (!IsMultiLine(stream)) return;
+    for (int i = 0; i < Indent(stream); ++i) AppendCString(stream, "  ");
 }
 
 }  // namespace
 
 namespace NKWebKit::WtfAbi {
+
+std::size_t StreamSize(const TextStream& stream) {
+    if (Jsc::WtfAbi::GetStringBuilderProgram() == Jsc::WtfAbi::StringBuilderProgram::Legacy) return sizeof(LegacyTextStream);
+    return IsLegacy(stream.text) ? sizeof(LegacyTextStream) : sizeof(TextStream);
+}
+
+int& Indent(TextStream& stream) {
+    return IsLegacy(stream.text) ? reinterpret_cast<LegacyTextStream&>(stream).indent : stream.indent;
+}
+
+bool IsMultiLine(const TextStream& stream) {
+    return IsLegacy(stream.text) ? reinterpret_cast<const LegacyTextStream&>(stream).multiLineMode : stream.multiLineMode;
+}
+
+unsigned FormattingFlags(const TextStream& stream) {
+    return IsLegacy(stream.text) ? reinterpret_cast<const LegacyTextStream&>(stream).formattingFlags : stream.formattingFlags;
+}
+
+void SetFormattingFlags(TextStream& stream, unsigned flags) {
+    if (IsLegacy(stream.text)) reinterpret_cast<LegacyTextStream&>(stream).formattingFlags = flags;
+    else stream.formattingFlags = static_cast<std::uint8_t>(flags);
+}
 
 void AppendRespectingIntegers(TextStream& stream, double value) {
     AppendNumberRespectingIntegers(stream, value);
@@ -116,7 +149,7 @@ TextStream& APS5_VABI _ZN3WTF10TextStreamlsEb(TextStream* self, bool value) {
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEc(TextStream* self, char value) {
     auto& stream = Checked(self);
-    NKWebKit::WtfAbi::AppendCharacter(stream.text, static_cast<unsigned char>(value));
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(stream.text).builder, static_cast<unsigned char>(value));
     return stream;
 }
 
@@ -163,25 +196,24 @@ TextStream& APS5_VABI _ZN3WTF10TextStreamlsEPKv(TextStream* self, const void* po
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsERKNS_6StringE(TextStream* self, const String& string) {
-    auto& stream = Checked(self);
-    NKWebKit::WtfAbi::AppendString(stream.text, string.impl);
-    return stream;
+    return AppendString(Checked(self), string.impl);
 }
 
 String APS5_VABI _ZN3WTF10TextStream7releaseEv(TextStream* self) {
     auto& stream = Checked(self);
-    String result = NKWebKit::WtfAbi::ToString(stream.text);
-    NKWebKit::WtfAbi::Clear(stream.text);
+    StringBuilderScope scope(stream.text);
+    String result = NKWebKit::WtfAbi::ToString(scope.builder);
+    NKWebKit::WtfAbi::Clear(scope.builder);
     return result;
 }
 
 void APS5_VABI _ZN3WTF10TextStream10startGroupEv(TextStream* self) {
     auto& stream = Checked(self);
-    if (stream.multiLineMode) {
+    if (IsMultiLine(stream)) {
         AppendCString(stream, "\n");
         WriteIndent(stream);
         AppendCString(stream, "(");
-        ++stream.indent;
+        ++Indent(stream);
     } else {
         AppendCString(stream, " (");
     }
@@ -190,12 +222,12 @@ void APS5_VABI _ZN3WTF10TextStream10startGroupEv(TextStream* self) {
 void APS5_VABI _ZN3WTF10TextStream8endGroupEv(TextStream* self) {
     auto& stream = Checked(self);
     AppendCString(stream, ")");
-    if (stream.multiLineMode) --stream.indent;
+    if (IsMultiLine(stream)) --Indent(stream);
 }
 
 void APS5_VABI _ZN3WTF10TextStream8nextLineEv(TextStream* self) {
     auto& stream = Checked(self);
-    if (stream.multiLineMode) {
+    if (IsMultiLine(stream)) {
         AppendCString(stream, "\n");
         WriteIndent(stream);
     } else {
@@ -213,8 +245,7 @@ TextStream& APS5_VABI _ZN3WTFlsERNS_10TextStreamENS_7SecondsE(TextStream& stream
 }
 
 TextStream& APS5_VABI _ZN3WTFlsERNS_10TextStreamERKNS_3URLE(TextStream& stream, const URL& url) {
-    NKWebKit::WtfAbi::AppendString(stream.text, url.impl);
-    return stream;
+    return AppendString(stream, url.impl);
 }
 
 }

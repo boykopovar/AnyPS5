@@ -39,6 +39,7 @@
 #include <sys/stat.h>
 #include <windows.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
@@ -84,7 +85,8 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
     const DWORD attributes = (requested & _S_IWRITE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, (nativeFlags & _O_NOINHERIT) == 0};
     bool created = false;
-    const auto handle = OpenNativeHandle(p, nativeFlags, desired, security, attributes, created);
+    const auto handle = File::RetryWhileHeld([&] { return OpenNativeHandle(p, nativeFlags, desired, security, attributes, created); },
+        [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
@@ -253,7 +255,9 @@ static int NativeUnlink(const std::filesystem::path& p) {
     struct _stat64 status{};
     const bool unlocked = ::_wstat64(path.c_str(), &status) == 0 && (status.st_mode & _S_IFMT) == _S_IFREG &&
         !(status.st_mode & _S_IWRITE) && ::_wchmod(path.c_str(), _S_IREAD | _S_IWRITE) == 0;
-    if (::_wunlink(path.c_str()) == 0) return 0;
+    const int removed = File::RetryWhileHeld([&] { return ::_wunlink(path.c_str()); },
+        [](int result) { return result != 0 && GetLastError() == ERROR_SHARING_VIOLATION; });
+    if (removed == 0) return 0;
     const int error = errno;
     if (unlocked) ::_wchmod(path.c_str(), _S_IREAD);
     errno = error;
@@ -704,6 +708,7 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
 }
 
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(d));
     return File::RunKernelFileCall([&] { return KernelRead(d, buf, nbytes); });
 }
 
