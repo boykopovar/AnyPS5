@@ -27,6 +27,7 @@
 #include <io.h>
 #include <windows.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <fcntl.h>
@@ -112,8 +113,10 @@ static int OpenNativeDescriptor(const std::filesystem::path& path, const std::st
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     const auto filename = HostOpenName(path);
     if (!filename) return -1;
-    const auto handle = CreateFileW(filename->c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
-        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto handle = File::RetryWhileHeld([&] {
+        return CreateFileW(filename->c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
+            disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }, [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
