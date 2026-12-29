@@ -344,6 +344,7 @@ std::int32_t UnregisterMapCallback(std::vector<MapRegistration>& registrations, 
     auto& service = State();
     const auto calling = HoldDispatch(service);
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto found = std::find_if(registrations.begin(), registrations.end(), [&](const auto& registration) {
         return registration.device == device && registration.directory == canonical && registration.callback == callback;
     });
@@ -460,6 +461,7 @@ std::int32_t APS5_VABI sceUsbStorageUnregisterCallback(std::int32_t eventType, U
     auto& service = State();
     const auto calling = HoldDispatch(service);
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto found = Registered(service, eventType, callback);
     if (found != service.registrations.end()) {
         service.registrations.erase(found);
