@@ -1716,7 +1716,8 @@ void LoadRenderOverride(AgcDriver::VulkanDevice& device, const char* settings) {
     std::filesystem::current_path(root);
     const bool loaded = PollRenderOverride();
     std::filesystem::current_path(previous);
-    std::filesystem::remove_all(root);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
     Require(loaded, std::string("the render override was not loaded: ") + settings);
     const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     device.DropGraphicsPipelines();
