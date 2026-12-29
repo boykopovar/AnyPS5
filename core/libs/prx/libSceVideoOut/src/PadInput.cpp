@@ -202,6 +202,7 @@ void PadInput::openController(int deviceIndex) {
     }
     enableSensors(slot);
     if (slot > 0) {
+        PadPublishInputForPort_nid_postfix(slot, handOff(slot, slots[slot].state));
         PadSetPortConnected_nid_postfix(slot, true);
         UserServiceSetUserConnected_nid_postfix(slot, true);
     }
@@ -761,7 +762,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     int viewportHeight = 0;
     if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &viewportWidth, &viewportHeight);
     keyboardMouse.SetViewport(viewportWidth, viewportHeight);
-    const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now());
+    const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now(), port0.Connected());
     const bool targetsWindow = window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle());
     applyRequests(requests, targetsWindow, window);
     if (requests.toggleMouse) {
@@ -829,12 +830,12 @@ void PadInput::Update(const DisplayWindow& window) {
     }
     const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
-    const bool captureChanged = std::exchange(padCaptured, captured) != captured;
+    const bool captureChanged = slots[0].intercepted != captured;
     if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged || mappingChanged) {
         publish(window.FrameNumber(), 0);
     }
     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
-        if (slots[slot].controller != nullptr) {
+        if (slots[slot].controller != nullptr || slots[slot].intercepted != captured) {
             publish(window.FrameNumber(), slot);
         }
     }
@@ -849,7 +850,8 @@ void PadInput::publish(std::uint64_t frame) {
 PadInputState PadInput::handOff(int slot, PadInputState state) {
     auto& held = slots[slot].heldThroughCapture;
     const bool imeCaptures = ImeCapturesPad_nid_postfix();
-    if (imeCaptures || ModalDialogCapturesInput_nid_postfix()) {
+    slots[slot].intercepted = imeCaptures || ModalDialogCapturesInput_nid_postfix();
+    if (slots[slot].intercepted) {
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
         if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
         else if (slot == 0) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
