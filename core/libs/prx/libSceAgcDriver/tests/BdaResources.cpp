@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -3454,6 +3455,7 @@ void spaceUpdateTests(const Context& context) {
     constexpr std::size_t window = 4 * piece;
     if (!AddressSpaceCounters().enabled) return;
     const bool updates = std::getenv("APS5_NO_SPACE_UPDATE") == nullptr;
+    const bool splices = updates && !RuntimeSwitches::Set(RuntimeSwitch::NoSpaceSplice);
     void* block = ::operator new(pieces * piece, std::align_val_t{window});
     auto* guest = static_cast<std::uint8_t*>(block);
     const auto first = reinterpret_cast<std::uintptr_t>(block);
@@ -3515,6 +3517,38 @@ void spaceUpdateTests(const Context& context) {
         check("step " + std::to_string(step));
     }
     after = AddressSpaceCounters();
+    Require(splices ? after.spliced - before.spliced > 100 : after.spliced == before.spliced, std::to_string(after.spliced - before.spliced) + " of 200 builds after a change were put together from the last address space");
+    if (splices) {
+        for (std::uint32_t step = 0; step < 100; ++step) {
+            RuntimeSwitches::Assign(RuntimeSwitch::NoSpaceSplice, next(3) == 0);
+            set(next(pieces), static_cast<Access>(next(4)));
+            check("mixed step " + std::to_string(step));
+        }
+        RuntimeSwitches::Assign(RuntimeSwitch::NoSpaceSplice, false);
+    }
+    std::array<bool, pieces> wide{};
+    const auto straddles = [&](std::size_t index) { return wide[index] || (index != 0 && wide[index - 1]); };
+    const auto setWide = [&](std::size_t index, bool on) {
+        if (wide[index] == on) return;
+        if (on) {
+            set(index, Access::None);
+            set(index + 1, Access::None);
+        }
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (!on) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest + index * piece);
+        else GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest + index * piece, 2 * piece, true, true, true);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        wide[index] = on;
+        model[index] = model[index + 1] = on ? Access::Write : Access::None;
+    };
+    for (std::uint32_t step = 0; step < 80; ++step) {
+        const auto boundary = 4 * next(pieces / 4 - 1) + 3;
+        setWide(boundary, !wide[boundary]);
+        const auto single = next(pieces);
+        if (!straddles(single)) set(single, static_cast<Access>(next(4)));
+        check("range across two import windows, step " + std::to_string(step));
+    }
+    for (std::size_t index = 0; index + 1 < pieces; ++index) setWide(index, false);
     Require(updates ? after.updated - before.updated > 100 : after.updated == before.updated, "only " + std::to_string(after.updated - before.updated) + " of 200 builds after a change took the address space from the change log");
     std::cout << "address space update tests passed: " << after.updated - before.updated << " of 200 builds updated, " << after.updateKeptRanges - before.updateKeptRanges << " of " << after.updateRanges - before.updateRanges << " ranges kept\n";
     for (std::size_t index = 0; index < pieces; ++index) set(index, Access::None);
