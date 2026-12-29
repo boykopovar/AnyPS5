@@ -1004,9 +1004,10 @@ void HoldPartialWalk(int point) {
     if (!WaitUntilSet(PartialWalkReleased)) PartialWalkTimedOut.store(true);
 }
 
-void CheckPartialPrefetchIsNotCredited() {
-    const auto outer = PrefetchBlocks();
+void StopPrefetchBetweenParts(std::uint64_t outer) {
     const auto range = outer + Block;
+    PartialWalkHeld.store(false);
+    PartialWalkReleased.store(false);
     StartIdlePrefetch();
     BumpCollectEpoch();
     CollectBlocks(range + Block, 1);
@@ -1024,10 +1025,32 @@ void CheckPartialPrefetchIsNotCredited() {
     foreground.join();
     SetObservationHookForTest(&Hook);
     Require(held && contended && collected != 0 && !PartialWalkTimedOut.load(), "the prefetch was not stopped between the two parts of its range");
+}
+
+void CheckPartialPrefetchIsNotCredited() {
+    const auto outer = PrefetchBlocks();
+    const auto range = outer + Block;
+    StopPrefetchBetweenParts(outer);
     const auto reuses = CollectPrefetchReuses();
     const auto walks = OsWalks();
     Require(CollectWrites(range, 3 * Block) != 0 && OsWalks() == walks, "the wider foreground walk was not reused");
     Require(CollectPrefetchReuses() == reuses, "a range the prefetch walked only in part was credited to it");
+    SetCollectPrefetch(false);
+}
+
+void CheckOneCollisionBacksOffOnce() {
+    StopPrefetchBetweenParts(PrefetchBlocks());
+    Require(WaitUntil([] { return CollectPrefetchBackoff() != 0; }), "the prefetch did not back off after a collision");
+    const auto backoff = CollectPrefetchBackoff();
+    const auto walks = CollectPrefetchWalks();
+    for (std::uint64_t bump = 1; bump < backoff; ++bump) {
+        BumpCollectEpoch();
+        CollectBlocks(Base + 108 * Block, 1);
+    }
+    Require(CollectPrefetchWalks() == walks, "the prefetch walked during its backoff");
+    BumpCollectEpoch();
+    Require(WaitUntil([&] { return CollectPrefetchWalks() != walks || CollectPrefetchBackoff() != backoff; }), "the prefetch did not resume after its backoff");
+    Require(CollectPrefetchBackoff() == backoff, "one collision made the prefetch back off twice");
     SetCollectPrefetch(false);
 }
 
@@ -1156,6 +1179,7 @@ int main(int argc, char** argv) {
         CheckReuseWhileTheForegroundPublishes();
         CheckReuseWhileThePrefetchPublishes();
         CheckPartialPrefetchIsNotCredited();
+        CheckOneCollisionBacksOffOnce();
         CheckPrefetchYieldsUnderContention();
         CheckPrefetchYieldsToResumedLock();
     } catch (const std::exception& error) {
