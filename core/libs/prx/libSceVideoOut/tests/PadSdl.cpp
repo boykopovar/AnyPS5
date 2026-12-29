@@ -503,6 +503,30 @@ void ControllerRemapping(PadInput& padInput, DisplayWindow& window, int device, 
         Require(config.good());
     };
 
+    writeConfig("SDLButton:back = TouchLeft\n"
+                "SDLButton:start = TouchLeft\n"
+                "SDLButton:P1:start = TouchRight\n"
+                "ReloadInputMapping = KEY:F1\n");
+    reload();
+    const auto requireTouch = [&](SDL_GameControllerButton which, int x, std::source_location where = std::source_location::current()) {
+        button(which, true);
+        const auto held = Pad::ReadState(0);
+        Require(held.buttons == TouchPad && held.touch_data_touch_num == 1, where);
+        Require(held.touch_data_touch0_x == x && held.touch_data_touch0_y == kTouchPadHeight / 2, where);
+        button(which, false);
+        const auto released = Pad::ReadState(0);
+        Require(released.buttons == 0 && released.touch_data_touch_num == 0, where);
+    };
+    requireTouch(SDL_CONTROLLER_BUTTON_BACK, kTouchPadWidth / 4);
+    requireTouch(SDL_CONTROLLER_BUTTON_START, kTouchPadWidth * 3 / 4);
+    button(SDL_CONTROLLER_BUTTON_START, true);
+    button(SDL_CONTROLLER_BUTTON_BACK, true);
+    Require(Pad::ReadState(0).touch_data_touch0_x == kTouchPadWidth * 3 / 4);
+    button(SDL_CONTROLLER_BUTTON_START, false);
+    Require(Pad::ReadState(0).touch_data_touch0_x == kTouchPadWidth / 4);
+    button(SDL_CONTROLLER_BUTTON_BACK, false);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+
     button(SDL_CONTROLLER_BUTTON_A, true);
     Require(Pad::ReadState(0).buttons == Cross);
     writeConfig("SDLButton:a = Circle\n"
@@ -666,6 +690,18 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     const auto half = Pad::ReadState(0);
     Require(half.buttons == L2 && half.analog_buttons_l2 >= 127 && half.analog_buttons_l2 <= 128 && half.analog_buttons_r2 == 0);
     move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Low);
+
+    apply("SDLAxis:lefttrigger = TouchRight\n");
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, High / 2);
+    requireTriggers(TouchPad, 0, 0);
+    const auto right = Pad::ReadState(0);
+    Require(right.touch_data_touch_num == 1 && right.touch_data_touch0_x == kTouchPadWidth * 3 / 4 && right.touch_data_touch0_y == kTouchPadHeight / 2);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
 
     apply("SDLAxis:lefttrigger = Cross\nSDLAxis:righttrigger = TouchPad\n");
     move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
