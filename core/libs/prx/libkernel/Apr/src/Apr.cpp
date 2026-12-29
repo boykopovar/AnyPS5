@@ -469,8 +469,8 @@ bool _canDirectRead(std::uint64_t destination, std::uint64_t size) {
     if (size == 0) return true;
     const auto maxPtr = (std::numeric_limits<std::uintptr_t>::max)();
     if (destination == 0 || destination > maxPtr || size > maxPtr - static_cast<std::uintptr_t>(destination)) return false;
-    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(destination), static_cast<std::size_t>(size)) &&
-        !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(destination), static_cast<std::size_t>(size))) return true;
+    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(destination), 1) ||
+        GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(destination + size - 1), 1)) return false;
     std::uintptr_t current = static_cast<std::uintptr_t>(destination);
     const std::uintptr_t end = current + static_cast<std::uintptr_t>(size);
     while (current < end) {

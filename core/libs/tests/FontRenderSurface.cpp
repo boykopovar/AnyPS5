@@ -287,6 +287,21 @@ static void CheckBindUsesTheNewScale(FontLibrary library, FontRenderer renderer,
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
 
+static void CheckUnreadableSurfaceAndFrame(FontHandle font) {
+    FontGlyphMetrics metrics{};
+    FontRenderOutput output{};
+    auto* const badSurface = reinterpret_cast<FontRenderSurface*>(static_cast<std::uintptr_t>(0x1000));
+    Require(sceFontRenderCharGlyphImage(font, 'A', badSurface, 4.0f, 4.0f, &metrics, &output) == SCE_FONT_ERROR_INVALID_PARAMETER);
+
+    std::vector<unsigned char> pixels(128u * 128u, 0);
+    FontRenderSurface surface{};
+    sceFontRenderSurfaceInit(&surface, pixels.data(), 128, 1, 128, 128);
+    surface.styleFlag = 1;
+    auto* const badFrame = reinterpret_cast<FontStyleFrame*>(static_cast<std::uintptr_t>(0x1000));
+    std::memcpy(surface.reserved_q, &badFrame, sizeof(badFrame));
+    Require(sceFontRenderCharGlyphImage(font, 'A', &surface, 4.0f, 4.0f, &metrics, &output) == SCE_FONT_ERROR_INVALID_PARAMETER);
+}
+
 int main() {
     CheckGuestSurfaces();
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
@@ -303,6 +318,7 @@ int main() {
     Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
     Require(sceFontSetupRenderScalePixel(font, 40.0f, 40.0f) == SCE_FONT_OK);
     CheckStyleError(library, font);
+    CheckUnreadableSurfaceAndFrame(font);
     for (const auto render : {sceFontRenderCharGlyphImage, sceFontRenderCharGlyphImageHorizontal, sceFontRenderCharGlyphImageVertical}) {
         for (const int bpp : {1, 4}) {
             for (const auto dimensions : {std::array<int, 2>{128, 64}, {80, 64}, {80, 1}, {0, 64}, {80, 0}}) {

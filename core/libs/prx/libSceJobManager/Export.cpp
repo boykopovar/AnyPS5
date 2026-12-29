@@ -19,6 +19,7 @@
 #include <bit>
 #include <cerrno>
 #include <condition_variable>
+#include <exception>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -191,6 +192,7 @@ public:
     void CollectCompute();
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
     void CancelWaits();
+    void CancelIfCpuIdle() { if (outstanding == activeCompute) CancelWaits(); }
 
     Manager* manager = nullptr;
     bool open = false;
@@ -202,6 +204,7 @@ private:
     int Latch(int code);
     void RequireOpen() const;
     int WaitLocked(std::unique_lock<std::mutex>& guard);
+    int AdvanceSubmitted();
     int AppendCompute(Item item);
     void Append(Item* item);
     void RemoveWait(Item* item);
@@ -275,6 +278,8 @@ struct Manager {
     std::condition_variable work;
     std::condition_variable quiesced;
     bool running = false;
+    bool computeFailureDelivered = false;
+    std::exception_ptr computeFailure;
     std::uint32_t blockedWaiters = 0;
     Item* freeNodes = nullptr;
     std::uint32_t freeSequences = 0;
@@ -299,6 +304,11 @@ struct Manager {
     void* stateBegin = nullptr;
     std::size_t stateBytes = 0;
     std::span<Item> nodes;
+
+    [[noreturn]] void RethrowComputeFailure() {
+        computeFailureDelivered = true;
+        std::rethrow_exception(computeFailure);
+    }
 };
 
 static_assert(sizeof(Manager) <= StateEnd - StateOffset);
@@ -411,9 +421,14 @@ void Sequence::RemoveWait(Item* item) {
     }
 }
 
-void Sequence::Advance(bool publisherCanRun) {
+void Sequence::Advance(bool publisherCanRun) try {
+    if (compute && !manager->running) {
+        CancelIfCpuIdle();
+        return;
+    }
     while (cursor != nullptr) {
         Item& item = *cursor;
+        if (compute && manager->computeFailure) return;
         if (item.type == ItemType::Dispatch) {
             ReclaimComputeTail();
             if (profileGpuBarrier) {
@@ -424,7 +439,10 @@ void Sequence::Advance(bool publisherCanRun) {
             if (!profileActive) Profile(3);
             profileActive = true;
             profileCpu = true;
-            if (!manager->running) return;
+            if (!manager->running) {
+                CancelIfCpuIdle();
+                return;
+            }
             ++outstanding;
             cursor = item.next;
             manager->runQueues[priority].Push(&item);
@@ -434,17 +452,16 @@ void Sequence::Advance(bool publisherCanRun) {
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
-            if (!manager->running) return;
             if (!profileActive) Profile(3);
             profileActive = true;
             profileGpuBarrier = false;
-            ++outstanding;
-            ++activeCompute;
-            cursor = item.next;
             if (!item.encoded) {
                 SubmitCompute(item);
                 item.encoded = true;
             }
+            ++outstanding;
+            ++activeCompute;
+            cursor = item.next;
             RetireCompute();
             continue;
         }
@@ -453,7 +470,7 @@ void Sequence::Advance(bool publisherCanRun) {
             item.encoded = true;
         }
         if (outstanding != 0) {
-            if (item.type == ItemType::SyncPoint && !profileCpu && manager->running) SubmitComputeAhead(item.next);
+            if (item.type == ItemType::SyncPoint && !profileCpu) SubmitComputeAhead(item.next);
             return;
         }
         if (item.type == ItemType::SyncPoint) {
@@ -493,6 +510,26 @@ void Sequence::Advance(bool publisherCanRun) {
         *waiter = true;
         passed.notify_all();
     }
+} catch (...) {
+    if (!compute) throw;
+    if (!manager->computeFailure) {
+        manager->computeFailure = std::current_exception();
+        try {
+            throw;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "JobManager compute failure: %s\n", error.what());
+        } catch (...) {
+            std::fputs("JobManager compute failure: unknown exception\n", stderr);
+        }
+    }
+    for (SequenceSlot& slot : manager->computeSequences) slot.value.CancelWaits();
+}
+
+int Sequence::AdvanceSubmitted() {
+    Advance();
+    if (!compute || !manager->computeFailure) return 0;
+    if (currentWorker != nullptr) return SequenceInvalid;
+    manager->RethrowComputeFailure();
 }
 
 void Sequence::DispatchCompleted(std::uint32_t invocations) {
@@ -500,6 +537,7 @@ void Sequence::DispatchCompleted(std::uint32_t invocations) {
     ++completed.dispatches;
     --outstanding;
     if (outstanding == 0) Advance(true);
+    else if (!manager->running) CancelIfCpuIdle();
 }
 
 void Sequence::CancelWaits() {
@@ -514,7 +552,7 @@ int Sequence::Dispatch(JobEntry entry, void* argument, std::uint32_t count, cons
     if (count == 0 || count > MaxInvocations) return SequenceOutOfRange;
     const std::lock_guard guard(manager->lock);
     RequireOpen();
-    if (error != 0) return SequenceInvalid;
+    if (error != 0 || (compute && manager->computeFailure)) return SequenceInvalid;
     const Counters before = submitted;
     submitted.invocations += count;
     ++submitted.dispatches;
@@ -527,8 +565,7 @@ int Sequence::Dispatch(JobEntry entry, void* argument, std::uint32_t count, cons
     item->cpu = {entry, argument, count, 0, 0};
     Append(item);
     manager->pendingInvocations += count;
-    Advance();
-    return 0;
+    return AdvanceSubmitted();
 }
 
 void Sequence::SubmitCompute(const Item& item) {
@@ -561,10 +598,10 @@ void Sequence::SubmitCompute(const Item& item) {
     }
     batchStarted = true;
     reclaimSyncTail = false;
-    ++pendingCompute;
     const Packet packet{words, static_cast<std::uint32_t>(buffer.cursor_up - words), 0, {}};
     commandUsed += packet.dw_num;
     if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("libSceJobManager: sceAgcDriverSubmitAcb failed");
+    ++pendingCompute;
 }
 
 void Sequence::SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion) {
@@ -611,17 +648,19 @@ void Sequence::FlushCompute(bool syncPoint) {
     if (commandWords - commandUsed < reservedWords) throw std::runtime_error("libSceJobManager: a compute completion did not fit its command buffer");
     auto* const words = commandBegin + commandUsed;
     CommandBuffer buffer{words, words + 8, words, words + 8, nullptr, nullptr, 0};
+    auto next = progress;
     {
         const GuestArena::HostWrite destination(words, 32);
-        if (sceAgcCbReleaseMem(&buffer, 0x2f, 0x200, 1, 3, label, 1, progress.Publish(pendingCompute), 0, 0, 2, 0) == nullptr) {
+        if (sceAgcCbReleaseMem(&buffer, 0x2f, 0x200, 1, 3, label, 1, next.Publish(pendingCompute), 0, 0, 2, 0) == nullptr) {
             throw std::runtime_error("libSceJobManager: a compute completion could not be encoded");
         }
     }
-    pendingCompute = 0;
     const Packet packet{words, static_cast<std::uint32_t>(buffer.cursor_up - words), 0, {}};
+    if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("libSceJobManager: sceAgcDriverSubmitAcb failed for a completion");
+    progress = next;
+    pendingCompute = 0;
     commandUsed += reservedWords;
     reclaimSyncTail = syncPoint;
-    if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("libSceJobManager: sceAgcDriverSubmitAcb failed for a completion");
 }
 
 void Sequence::RetireCompute() {
@@ -644,14 +683,13 @@ int Sequence::AppendCompute(Item item) {
     const std::lock_guard guard(manager->lock);
     RequireOpen();
     if (!compute) throw std::runtime_error("libSceJobManager: a compute dispatch was made on a CPU sequence");
-    if (error != 0) return SequenceInvalid;
+    if (error != 0 || manager->computeFailure) return SequenceInvalid;
     if (submitted.dispatches++ >= limits.dispatches) return Latch(SequenceLimitExceeded);
     Item* stored = TakeNode(*manager);
     if (stored == nullptr) return Latch(SequenceNoNodes);
     *stored = item;
     Append(stored);
-    Advance();
-    return 0;
+    return AdvanceSubmitted();
 }
 
 int Sequence::DispatchCompute(const void* shader, void* userData, std::int32_t x, std::int32_t y, std::int32_t z, const char* name) {
@@ -682,7 +720,7 @@ int Sequence::DispatchComputeIndirect(const void* shader, void* userData, const 
 int Sequence::SyncPoint() {
     const std::lock_guard guard(manager->lock);
     RequireOpen();
-    if (error != 0) return SequenceInvalid;
+    if (error != 0 || (compute && manager->computeFailure)) return SequenceInvalid;
     const std::uint32_t before = submitted.syncPoints++;
     if (before >= limits.syncPoints) return Latch(SequenceLimitExceeded);
     Item* item = TakeNode(*manager);
@@ -690,8 +728,7 @@ int Sequence::SyncPoint() {
     item->type = ItemType::SyncPoint;
     item->sequence = this;
     Append(item);
-    Advance();
-    return 0;
+    return AdvanceSubmitted();
 }
 
 int Sequence::Wait() {
@@ -702,6 +739,7 @@ int Sequence::Wait() {
 int Sequence::WaitAndClose(std::uint32_t index) {
     std::unique_lock guard(manager->lock);
     const int result = WaitLocked(guard);
+    if (compute && manager->computeFailure) return SequenceInvalid;
     while (first != nullptr) {
         Item* item = first;
         first = item->next;
@@ -721,6 +759,7 @@ int Sequence::WaitAndClose(std::uint32_t index) {
 
 int Sequence::WaitLocked(std::unique_lock<std::mutex>& guard) {
     RequireOpen();
+    if (compute && manager->computeFailure) return SequenceInvalid;
     int result = 0;
     if (error != 0) {
         result = SequenceInvalid;
@@ -735,6 +774,7 @@ int Sequence::WaitLocked(std::unique_lock<std::mutex>& guard) {
     waiter.passed = &done;
     Append(&waiter);
     Advance();
+    const bool failed = compute && manager->computeFailure;
     if (!done && currentWorker == manager) {
         std::uint64_t runnable = 0;
         for (const auto& queue : manager->runQueues) {
@@ -746,7 +786,8 @@ int Sequence::WaitLocked(std::unique_lock<std::mutex>& guard) {
     RemoveWait(&waiter);
     --manager->blockedWaiters;
     manager->quiesced.notify_all();
-    return result;
+    if (failed && currentWorker == nullptr) manager->RethrowComputeFailure();
+    return compute && manager->computeFailure ? SequenceInvalid : result;
 }
 
 bool ValidLimits(std::uint32_t invocations, std::uint32_t dispatches, std::uint32_t syncPoints, std::uint32_t waits) {
@@ -816,6 +857,7 @@ void* APS5_VABI ComputeHandlerEntry(void* argument) {
         if (count <= 0) continue;
         if (sceKernelGetEventFilter(&event) == UserEventFilter && sceKernelGetEventId(&event) == 0) return nullptr;
         const std::lock_guard guard(manager.lock);
+        if (!manager.running) continue;
         for (SequenceSlot& slot : manager.computeSequences) slot.value.CollectCompute();
     }
 }
@@ -986,12 +1028,23 @@ void StartCompute(Manager& manager, const WorkLayout& layout, std::uint32_t comp
     if (created != 0) throw std::runtime_error("libSceJobManager: scePthreadCreate failed for the compute handler");
 }
 
-void StopManager(Manager& manager) {
+std::exception_ptr StopManager(Manager& manager) {
     {
         const std::lock_guard guard(manager.lock);
         manager.running = false;
+        for (auto& queue : manager.runQueues) {
+            while (queue.first != nullptr) {
+                Item* item = queue.first;
+                queue.Pop();
+                item->cpu.count = item->cpu.handedOut;
+                if (item->cpu.completed == item->cpu.count) item->sequence->DispatchCompleted(item->cpu.count);
+            }
+        }
         manager.workEpoch.fetch_add(1, std::memory_order_release);
         manager.work.notify_all();
+        for (SequenceSlot& slot : manager.computeSequences) {
+            if (slot.value.open) slot.value.CancelIfCpuIdle();
+        }
     }
     while (manager.activeWorkers != 0) {
         if (scePthreadJoin(manager.workers[manager.activeWorkers - 1].thread, nullptr) != 0) throw std::runtime_error("sce::Job::JobManager::shutdown: scePthreadJoin failed");
@@ -1017,6 +1070,7 @@ void StopManager(Manager& manager) {
     for (SequenceSlot& slot : manager.sequences) slot.value.CancelWaits();
     for (SequenceSlot& slot : manager.computeSequences) slot.value.CancelWaits();
     manager.quiesced.wait(guard, [&manager] { return manager.blockedWaiters == 0; });
+    return manager.computeFailureDelivered ? nullptr : manager.computeFailure;
 }
 
 void DestroyManager(Manager* manager) {
@@ -1212,14 +1266,11 @@ int APS5_VABI _ZN3sce3Job10JobManager8shutdownEv(void* self) {
     Manager* manager = LoadImplementation(self, __func__);
     if (manager == nullptr) return ManagerNotInitialized;
     if (currentWorker == manager) throw std::runtime_error("sce::Job::JobManager::shutdown: a worker cannot join itself");
-    {
-        const std::lock_guard guard(manager->lock);
-        manager->running = false;
-    }
-    StopManager(*manager);
+    const auto failure = StopManager(*manager);
     static_cast<void>(_sceUlobjmgrUnregisterObject_nid_postfix(manager->objectId));
     StoreImplementation(self, nullptr, __func__);
     DestroyManager(manager);
+    if (failure) std::rethrow_exception(failure);
     return 0;
 }
 

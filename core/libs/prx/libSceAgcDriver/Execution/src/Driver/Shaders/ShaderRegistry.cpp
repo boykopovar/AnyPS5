@@ -2484,7 +2484,7 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
             auto made = PrepareRegistered(*plan);
             std::ranges::move(made, std::back_inserter(entries));
         } catch (const std::exception& error) {
-            APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(snapshot.codeAddress), error.what());
+            APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(snapshot.codeAddress), CapRequestDump(snapshot.codeAddress, error.what()).c_str());
             continue;
         }
     }
@@ -2550,7 +2550,7 @@ std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredA
             plan->prebuildDevice = device;
             owned->plans.push_back(std::move(plan));
         } catch (const std::exception& error) {
-            APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(owned->snapshot.codeAddress), error.what());
+            APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(owned->snapshot.codeAddress), CapRequestDump(owned->snapshot.codeAddress, error.what()).c_str());
         }
     }
     if (owned->plans.empty()) {
@@ -2589,7 +2589,7 @@ std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredA
                     auto made = PrepareRegistered(*plan);
                     std::ranges::move(made, std::back_inserter(entries));
                 } catch (const std::exception& error) {
-                    APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(codeAddress), error.what());
+                    APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(codeAddress), CapRequestDump(codeAddress, error.what()).c_str());
                 }
             }
         }, codeAddress);
@@ -2609,7 +2609,7 @@ std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredA
 }
 
 void DeferPipelineStage(PreparedShaderState& prepared, const ShaderSnapshot& snapshot, const char* reason) {
-    if (!prepared.deferred) APS5_LOG_ERR("Shader 0x%llx could not be prepared when the title created its pipeline (%s); preparing it when it is used", static_cast<unsigned long long>(snapshot.codeAddress), reason);
+    if (!prepared.deferred) APS5_LOG_ERR("Shader 0x%llx could not be prepared when the title created its pipeline (%s); preparing it when it is used", static_cast<unsigned long long>(snapshot.codeAddress), CapRequestDump(snapshot.codeAddress, reason).c_str());
     prepared.deferred = true;
 }
 
@@ -3099,7 +3099,7 @@ void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapsho
                     overBudget = true;
                 }
             } catch (const std::exception& error) {
-                APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
+                APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), CapRequestDump(snapshot->codeAddress, error.what()).c_str());
                 failure = std::current_exception();
             } catch (...) {
                 failure = std::current_exception();
@@ -3262,6 +3262,7 @@ std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decod
             vertex->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, decoded.state.paClVsOutCntl, program.tailContinuation.get()) | decoded.state.layerExports | decoded.state.viewportExports;
             vertex->depthRemapMode = decoded.state.depthRemap.mode;
             Graphics::ApplyPointSize(decoded.state, *vertex);
+            Graphics::ApplyInstanceStepRate(decoded.state, *vertex);
         }
         ShaderRecompiler::RecompileRequest request{program.binary, {wave, program.firstUserSgpr, program.userData, {}, fragment ? std::optional(decoded.pixel) : std::nullopt, vertex, memory, RegisteredFloatMode(*program.snapshot)}, target, {0, 0, offset, room}, ShaderRecompiler::GraphicsCompileContext{program.firstUserSgpr, linked, Graphics::StageMeshConfiguration(decoded.state.stages, program.binary.stage), decoded.state.stages.tessellation, {}}};
         std::vector<std::uint64_t> key;
