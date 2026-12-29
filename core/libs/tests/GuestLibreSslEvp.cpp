@@ -752,5 +752,43 @@ int main() {
     OneShotCleanup();
     TestMdCtxCopy();
     TestGuestPointers();
+    static EvpMdContext* expectedGuestContext = nullptr;
+    EvpMd identityMd{};
+    identityMd.type = 22334;
+    identityMd.mdSize = 4;
+    identityMd.blockSize = 64;
+    identityMd.contextSize = 8;
+    identityMd.init = [](EvpMdContext* ctx) APS5_VABI -> int {
+        Require(ctx == expectedGuestContext);
+        ctx->flags |= 0x400;
+        return 1;
+    };
+    identityMd.update = [](EvpMdContext* ctx, const void*, std::size_t) APS5_VABI -> int {
+        Require(ctx == expectedGuestContext);
+        Require((ctx->flags & 0x400) != 0);
+        ctx->flags |= 0x800;
+        return 1;
+    };
+    identityMd.finalize = [](EvpMdContext* ctx, unsigned char* digest) APS5_VABI -> int {
+        Require(ctx == expectedGuestContext);
+        Require((ctx->flags & 0xc00) == 0xc00);
+        std::memset(digest, 0xaa, 4);
+        return 1;
+    };
+    identityMd.cleanup = [](EvpMdContext* ctx) APS5_VABI -> int {
+        Require(ctx == expectedGuestContext);
+        return 1;
+    };
+    EvpMdContext identityContext{};
+    expectedGuestContext = &identityContext;
+    EVP_MD_CTX_init_nid_postfix(&identityContext);
+    Require(EVP_DigestInit_ex_nid_postfix(&identityContext, &identityMd, nullptr) == 1);
+    Require((identityContext.flags & 0x400) != 0);
+    Require(EVP_DigestUpdate_nid_postfix(&identityContext, abc.data(), abc.size()) == 1);
+    Require((identityContext.flags & 0x800) != 0);
+    unsigned char identityDigest[4]{};
+    unsigned int identityDigestSize = 0;
+    Require(EVP_DigestFinal_ex_nid_postfix(&identityContext, identityDigest, &identityDigestSize) == 1 && identityDigestSize == 4);
+    Require(EVP_MD_CTX_cleanup_nid_postfix(&identityContext) == 1);
     return 0;
 }
