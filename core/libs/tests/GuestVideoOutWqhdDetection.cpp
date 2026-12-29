@@ -14,19 +14,14 @@ static constexpr int NEVER_OPENED_HANDLE = 2;
 static void Require(bool value) { if (!value) std::abort(); }
 
 static bool RejectsHandle(int handle) {
-    try {
-        sceVideoOutAllowOutputResolutionWqhdDetection(handle);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
+    return sceVideoOutAllowOutputResolutionWqhdDetection(handle) == static_cast<int>(0x8029000Bu);
 }
 
 static bool SameStatus(const VideoOutOutputStatus& a, const VideoOutOutputStatus& b) {
     return std::memcmp(&a, &b, sizeof(a)) == 0;
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     int handle = 0;
     try {
@@ -56,4 +51,9 @@ int main() {
     Require(sceVideoOutClose(handle) == 0);
     Require(RejectsHandle(handle));
     LibcRunShutdown_nid_postfix();
+    return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

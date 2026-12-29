@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import os
 import re
 import subprocess
@@ -146,6 +148,17 @@ def commands(text):
     while index < len(lines):
         stripped = lines[index].strip()
         if not stripped or stripped.startswith("#"):
+            position = offsets[index] + lines[index].find("#")
+            comment = stripped and BRACKET.match(text, position + 1)
+            while comment:
+                close = text.find("]" + comment[1] + "]", comment.end())
+                if close < 0:
+                    raise SplitError(f"line {index + 1}: unterminated bracket comment")
+                index += text.count("\n", position, close)
+                position = close + len(comment[1]) + 2
+                rest = text[position:offsets[index + 1] - 1]
+                position += len(rest) - len(rest.lstrip())
+                comment = rest.lstrip().startswith("#") and BRACKET.match(text, position + 1)
             index += 1
             continue
         call = CALL.match(lines[index])
@@ -723,7 +736,9 @@ def fragment_text(lines, members):
             stack.append(block)
         if out and separated and out[-1].strip() and not opener(out[-1]):
             out.append("")
-        out.extend(line for line in lines[first:atom.node.last + 1] if not line.lstrip().startswith("#"))
+        inside = {index for command in flatten(atom.node) for index in range(command.first + 1, command.last + 1)}
+        out.extend(line for index, line in enumerate(lines[first:atom.node.last + 1], first)
+                   if index in inside or not line.lstrip().startswith("#"))
     while stack:
         block = stack.pop()
         out.extend(lines[block.end.first:block.end.last + 1])
@@ -748,24 +763,41 @@ def split_text(text, execution=()):
         if all(index in deleted or not lines[index].strip() or lines[index].lstrip().startswith("#") for index in body):
             deleted.update(range(leading(lines, block.header.first), block.end.last + 1))
     at = leading(lines, plan.roots[plan.include].first) if plan.include < len(plan.roots) else len(lines)
+    literal = bracket_body_lines(text)
     kept = []
     for index, line in enumerate(lines):
         if index == at:
-            kept.extend([""] + INCLUDE + [""])
+            kept.extend((item, False) for item in ["", *INCLUDE, ""])
         if index not in deleted:
-            kept.append(line)
+            kept.append((line, index in literal))
     if at >= len(lines):
-        kept.extend([""] + INCLUDE)
+        kept.extend((item, False) for item in ["", *INCLUDE])
     residual = []
-    for line in kept:
-        if not line.strip() and (not residual or not residual[-1].strip() or opener(residual[-1])):
+    for line, is_literal in kept:
+        if is_literal:
+            residual.append((line, True))
             continue
-        if closer(line) and residual and not residual[-1].strip():
+        last, last_literal = residual[-1] if residual else ("", False)
+        if not line.strip() and (not residual or (not last_literal and (not last.strip() or opener(last)))):
+            continue
+        if closer(line) and residual and not last_literal and not last.strip():
             residual.pop()
-        residual.append(line)
-    while residual and not residual[-1].strip():
+        residual.append((line, False))
+    while residual and not residual[-1][1] and not residual[-1][0].strip():
         residual.pop()
-    return "\n".join(residual) + "\n", {name: fragment_text(lines, members) for name, members in units.items()}
+    return "\n".join(line for line, _ in residual) + "\n", {name: fragment_text(lines, members) for name, members in units.items()}
+
+
+def bracket_body_lines(text):
+    protected = set()
+    position = 0
+    while (opening := BRACKET.search(text, position)) is not None:
+        close = text.find("]" + opening[1] + "]", opening.end())
+        if close < 0:
+            break
+        protected.update(range(text.count("\n", 0, opening.end()), text.count("\n", 0, close) + 1))
+        position = close + len(opening[1]) + 2
+    return protected
 
 
 def migrated(text, execution=()):
@@ -812,16 +844,22 @@ def fragment_path(name):
 
 
 def command_refactor(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     changed = refactor(text)
     if changed == text:
         sys.exit(f"{LISTS} already registers its default tests through agc_add_default_test")
     write_lf(root / LISTS, changed)
-    print(LISTS)
+    write_stdout(LISTS + "\n")
 
 
 def command_split(root):
-    text = (root / LISTS).read_text(encoding="utf-8")
+    try:
+        text = (root / LISTS).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise SplitError(str(error)) from error
     if is_split(text):
         sys.exit(f"{LISTS} already includes {FRAGMENTS}")
     lists, fragments = migrated(text, execution_targets(root))
@@ -831,7 +869,7 @@ def command_split(root):
     for name, body in fragments.items():
         write_lf(root / fragment_path(name), body)
     write_lf(root / LISTS, lists)
-    print(f"{len(fragments)} fragments in {FRAGMENTS}, {len(lists.splitlines())} lines left in {LISTS}")
+    write_stdout(f"{len(fragments)} fragments in {FRAGMENTS}, {len(lists.splitlines())} lines left in {LISTS}\n")
 
 
 def merge(base, ours, theirs, label):
@@ -865,8 +903,10 @@ def apply_change(base, change, lists, read, execution=()):
         if before == after:
             continue
         path = fragment_path(name)
-        merged, clash = merge(before, read(path), after, path)
-        written[path] = merged
+        current = read(path)
+        merged, clash = merge(before, current or "", after, path)
+        if current is not None or merged:
+            written[path] = merged
         if clash:
             conflicted.append(path)
     return written, conflicted
@@ -884,10 +924,16 @@ def command_resolve(root):
     if is_split(base) or is_split(ours) == is_split(theirs):
         sys.exit(f"{LISTS}: the conflict is not between a change made before the split and the split; resolve it by hand")
     lists, change = (ours, theirs) if is_split(ours) else (theirs, ours)
+    deleted_fragments = set(git(root, "ls-files", "--deleted", "-z", "--", FRAGMENTS).split("\0"))
 
     def read(path):
         file = root / path
-        return file.read_text(encoding="utf-8") if file.exists() else ""
+        if file.exists():
+            try:
+                return file.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise SplitError(f"{path}: {error}") from error
+        return "" if path in deleted_fragments else None
 
     try:
         written, conflicted = apply_change(base, change, lists, read, known_targets(root))
@@ -902,9 +948,35 @@ def command_resolve(root):
     clean = [path for path in written if path not in conflicted]
     if clean:
         git(root, "add", "-A", "--", *clean)
-    print("\n".join(sorted(written)))
+    write_stdout("\n".join(sorted(written)) + "\n")
     if conflicted:
         sys.exit("resolve the conflict markers in " + ", ".join(conflicted) + ", then git add them")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -930,6 +1002,8 @@ def main(argv=None):
     except SplitError as error:
         sys.exit(f"{LISTS}: {error}")
     except OSError as error:
+        sys.exit(f"{LISTS}: {error}")
+    except UnicodeDecodeError as error:
         sys.exit(f"{LISTS}: {error}")
 
 

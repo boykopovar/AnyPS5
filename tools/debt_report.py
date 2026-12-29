@@ -1,4 +1,5 @@
 import argparse
+import errno
 import json
 import os
 import re
@@ -9,7 +10,8 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_conventions import DEBT, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_entries, debt_labels
+from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_labels
+from debt_fold import FoldError, debt_file, fold, parse, units
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -18,6 +20,7 @@ LINK = re.compile(r"\[([^\]]+)\]\((?:\.\./)+core/[^)#\s]+")
 TICKED = re.compile(r"`([a-z_][A-Za-z0-9_]*)`")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SEPARATOR = re.compile(r",\s*|\s+and\s+|\s+or\s+")
+TABLE_DELIMITER = re.compile(r"\|(?:[ \t]*:?-+:?[ \t]*\|)+")
 HELPER_SUFFIX = re.compile(r"_nid_(?:postfix|no_patch(?:_cut)?)$")
 _HELPER_SUFFIXES = ("_nid_postfix", "_nid_no_patch_cut", "_nid_no_patch")
 _HELPER_SUFFIX_BYTES = (b"_nid_postfix", b"_nid_no_patch_cut", b"_nid_no_patch")
@@ -79,23 +82,56 @@ def debt_files(root, libraries=None):
     return [path for path in files if path.is_file() and (not libraries or path.stem in libraries)]
 
 
+def _undecodable(root):
+    fragments = sorted((root / DEBT_CHANGES).glob("*.md"))
+    for path in fragments:
+        try:
+            path.read_text(encoding="utf-8-sig")
+        except UnicodeError:
+            return path
+    for path in fragments:
+        for operation in parse(path, root):
+            target = root / debt_file(operation.library)
+            try:
+                target.read_text(encoding="utf-8")
+            except UnicodeError:
+                return target
+    return None
+
+
 def entries(root, libraries=None):
+    try:
+        folded, _ = fold(root, write=False)
+    except FoldError as error:
+        message = re.sub(r"(?m)^(docs/dev/[^\s:]+\.md):", lambda match: f"{root / match.group(1)}:", str(error))
+        raise ValueError(message) from error
+    except UnicodeError as error:
+        path = _undecodable(root)
+        if path is None:
+            raise
+        raise ValueError(f"{path}: {error}") from error
     found = []
     for path in debt_files(root, libraries):
+        text = folded.get(path.stem)
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8") if text is None else text
         except UnicodeError as error:
             raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()
-        headings = [(number, line[4:].strip()) for number, line in enumerate(text.split("\n"), 1) if line.startswith("### ")]
-        heading_index = 0
-        heading_count = len(headings)
+        items = units(text)
         section = None
-        for number, entry in debt_entries(text).items():
-            while heading_index < heading_count and headings[heading_index][0] < number:
-                section = headings[heading_index][1]
-                heading_index += 1
-            found.append(Entry(rel, number, section, entry))
+        export_table = False
+        for number, line in enumerate(text.split("\n"), 1):
+            if line.startswith("### "):
+                section = line[4:].strip()
+            if line.startswith("| Name | NID |"):
+                export_table = True
+            elif not line.startswith("| "):
+                export_table = False
+            elif export_table and TABLE_DELIMITER.fullmatch(line):
+                continue
+            if number in items and (export_table or line.startswith("- ")):
+                found.append(Entry(rel, number, section, items[number]))
     return found
 
 
@@ -109,6 +145,9 @@ def subjects(text):
 
 
 def entry_names(text):
+    if text.startswith("| "):
+        name = text.split("|", 2)[1].strip().strip("`")
+        return [name] if name != "Unknown" and WORD.fullmatch(name) else []
     found = subjects(text)
     if "`" in text:
         found += TICKED.findall(text)
@@ -296,14 +335,28 @@ def main(argv=None):
         rows = [row for row in report(ROOT, set(args.libraries) or None) if all(label in row["labels"] for label in args.label)]
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if args.json:
-        print(json.dumps(rows, indent=2))
+    try:
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            sys.stdout.flush()
+            return 0
+        for row in rows:
+            reason = f" ({row['reason']})" if row["reason"] else ""
+            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
+        counts = Counter(label for row in rows for label in row["labels"])
+        print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
+        sys.stdout.flush()
+    except OSError as exc:
+        if not (isinstance(exc, BrokenPipeError) or (sys.platform == "win32" and exc.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
         return 0
-    for row in rows:
-        reason = f" ({row['reason']})" if row["reason"] else ""
-        print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
-    counts = Counter(label for row in rows for label in row["labels"])
-    print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
     return 0
 
 

@@ -60,11 +60,37 @@ static std::array<float, Frames * AUDIO_OUT2_PAD_CHANNELS> Silence() {
     return {};
 }
 
+static void RumbleEnergyAcrossFramePatterns() {
+    const float uniform[] = {
+        0.0f, 0.0f, 0.25f, 0.25f,
+        0.0f, 0.0f, 0.25f, 0.25f,
+        0.0f, 0.0f, 0.25f, 0.25f,
+        0.0f, 0.0f, 0.25f, 0.25f,
+    };
+    const float sparse[] = {
+        0.0f, 0.0f, 0.25f, 0.5f,
+        0.0f, 0.0f, 0.25f, 0.0f,
+        0.0f, 0.0f, 0.25f, 0.0f,
+        0.0f, 0.0f, 0.25f, 0.0f,
+    };
+    const float reversedAndNegated[] = {
+        0.0f, 0.0f, -0.25f, 0.0f,
+        0.0f, 0.0f, -0.25f, 0.0f,
+        0.0f, 0.0f, -0.25f, 0.0f,
+        0.0f, 0.0f, -0.25f, -0.5f,
+    };
+    const auto expected = std::array<std::uint8_t, 2>{128, 128};
+    Require(AudioOut2RumbleFromPadFrames(uniform, 4) == expected, "uniform vibration energy did not produce the expected motor strengths");
+    Require(AudioOut2RumbleFromPadFrames(sparse, 4) == expected, "a sparse pulse with equal RMS energy produced different motor strengths");
+    Require(AudioOut2RumbleFromPadFrames(reversedAndNegated, 4) == expected, "sign and pulse order changed the rumble energy");
+}
+
 static void Accumulate(AudioOut2Route route, const float* data, std::uint32_t channels, const float* volume, float* out, std::uint32_t frames) {
     for (std::uint32_t frame = 0; frame < frames; frame++) AudioOut2AccumulatePadFrame(route, data + static_cast<std::size_t>(frame) * channels, channels, volume, out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
 }
 
 int main() {
+    RumbleEnergyAcrossFramePatterns();
     {
         const float pad[] = {1.0f, -1.0f, 0.25f, -0.5f, 1.0f, -1.0f, -0.25f, 0.5f};
         const auto rumble = AudioOut2RumbleFromPadFrames(pad, 2);
@@ -72,6 +98,15 @@ int main() {
         const float speakersOnly[] = {1.0f, 1.0f, 0.0f, 0.0f};
         Require(AudioOut2RumbleFromPadFrames(speakersOnly, 1) == std::array<std::uint8_t, 2>{}, "speaker sound does not rumble");
         Require(AudioOut2RumbleFromPadFrames(nullptr, 0) == std::array<std::uint8_t, 2>{}, "empty input does not rumble");
+        Require(AudioOut2RumbleFromPadFrames(nullptr, 4) == std::array<std::uint8_t, 2>{}, "a missing buffer does not rumble");
+        const auto infinity = std::numeric_limits<float>::infinity();
+        const auto nan = std::numeric_limits<float>::quiet_NaN();
+        const float nonfinite[] = {nan, infinity, 0.5f, nan, nan, -infinity, infinity, -0.25f, 0.0f, 0.0f, -infinity, infinity, 0.0f, 0.0f, nan, nan};
+        Require(AudioOut2RumbleFromPadFrames(nonfinite, 4) == std::array<std::uint8_t, 2>{128, 64}, "each motor ignores its own nonfinite samples while retaining the full frame count");
+        const float threshold[] = {1.0f, 1.0f, 0.01f, 0.009f};
+        Require(AudioOut2RumbleFromPadFrames(threshold, 1) == std::array<std::uint8_t, 2>{0, 0}, "subthreshold vibration stays silent");
+        const float aboveThreshold[] = {1.0f, 1.0f, 0.011f, -0.02f};
+        Require(AudioOut2RumbleFromPadFrames(aboveThreshold, 1) == std::array<std::uint8_t, 2>{6, 10}, "each motor preserves RMS threshold and rounding");
     }
     Require(AudioOut2RouteForPort(0x3, 1) == AudioOut2Route::PadSpeaker, "mono type 0x3 is the pad speaker");
     Require(AudioOut2RouteForPort(0x3, 2) == AudioOut2Route::PadSpeaker, "stereo type 0x3 is the pad speaker");
@@ -283,6 +318,17 @@ int main() {
             badPosition.position[channel] = badPosition.channels;
             Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(validPad, badPosition, writeOut, 1); }), "write pad frames rejects out-of-range channel position");
         }
+
+        auto duplicatePosition = quad;
+        duplicatePosition.position[AUDIO_OUT2_PAD_VIBRATION_LEFT] = duplicatePosition.position[AUDIO_OUT2_PAD_SPEAKER_LEFT];
+        float unchangedOut[AUDIO_OUT2_PAD_DEVICE_CHANNELS_MAX] = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f};
+        Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(validPad, duplicatePosition, unchangedOut, 1); }),
+                "write pad frames rejects duplicate speaker and vibration destinations");
+        Require(unchangedOut[0] == 0.25f && unchangedOut[1] == 0.5f && unchangedOut[2] == 0.75f &&
+                unchangedOut[3] == 1.0f && unchangedOut[4] == 1.25f && unchangedOut[5] == 1.5f,
+                "duplicate pad destinations are rejected before output is cleared");
+        Require(Throws<std::invalid_argument>([&] { AudioOut2WritePadFrames(nullptr, duplicatePosition, nullptr, 0); }),
+                "duplicate pad destinations remain invalid when no frames are written");
     }
     return 0;
 }

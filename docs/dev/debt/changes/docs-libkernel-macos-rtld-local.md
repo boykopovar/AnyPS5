@@ -1,0 +1,5 @@
+# libkernel
+
+## change [macOS module scope]
+
+- [macOS module scope](../../../core/libs/prx/libkernel/Module/src/DynamicLoader.cpp) (libkernel) - every module is opened with `RTLD_GLOBAL`, whatever the guest flags ask; `DefaultScopeSymbol` drops a `dlsym(RTLD_DEFAULT, ...)` result from a module loaded without flag 0x100, also for `sceKernelDlsym` with handle 0, as macOS `dlopen(NULL)` acts as `RTLD_DEFAULT`. `RTLD_LOCAL` cannot replace this while guest imports bind with `BIND_SPECIAL_DYLIB_FLAT_LOOKUP` (Apple M4 Pro, macOS 26.7.3, relinked x86_64 modules under Rosetta 2 and arm64 dylibs with the same binds): a module opened with it runs its initialisers and is found on its own handle only, and a module opened later that imports from it fails to load ("symbol not found in flat namespace"); a two-level bind loads. Dependencies of such a module stay in the default scope, and reopening it with `RTLD_GLOBAL` adds it. A flat import binds to the first module in the default scope that exports the name, not to its needed module

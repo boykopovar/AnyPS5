@@ -10,7 +10,6 @@ class DOMWrapperWorld;
 
 extern "C" {
 
-int APS5_VABI WKErrorCopyLocalizedDescription();
 int APS5_VABI _ZN9Inspector17ScriptDebugServer23removeBreakpointActionsEm();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal8Settings11getPropertyERKN3WTF6StringE();
 int APS5_VABI _ZN9Inspector21InjectedScriptManagerdaEPv();
@@ -33,7 +32,6 @@ int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocalC2EPNS_19InspectorControl
 int APS5_VABI _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb();
 int APS5_VABI _ZN7WebCore14XMLHttpRequestD1Ev();
 int APS5_VABI _ZN3JSC20TypedArrayControllerC2Ev();
-int APS5_VABI _ZN9Inspector26LayerTreeBackendDispatcherD0Ev();
 int APS5_VABI _ZN3JSC49throwConstructorCannotBeCalledAsFunctionTypeErrorEPNS_14JSGlobalObjectERNS_10ThrowScopeEPKc();
 int APS5_VABI WKNotificationManagerProviderDidUpdateNotificationPolicy();
 bool APS5_VABI _ZN7WebCore29isCharacterSmartReplaceExemptEib(int character, bool isPreviousCharacter);
@@ -61,7 +59,6 @@ int APS5_VABI _ZN7WebCore12DOMTokenList6toggleERKN3WTF10AtomStringENS1_8Optional
 int APS5_VABI _ZNK7WebCore6Editor8canPasteEv();
 int APS5_VABI _ZN7WebCore15DatabaseManager9singletonEv();
 int APS5_VABI _ZN7WebCore18TextureMapperLayer18setFixedToViewportEb();
-int APS5_VABI WKBundleBackForwardListGetForwardListCount();
 int APS5_VABI _ZN7WebCore28collectVaryingRequestHeadersEPNS_21NetworkStorageSessionERKNS_15ResourceRequestERKNS_16ResourceResponseE();
 int APS5_VABI _ZN3WTF21MemoryPressureHandler15setProcessStateENS_18WebsamProcessStateE();
 int APS5_VABI _ZThn16_N9Inspector21InspectorConsoleAgent6enableERN3WTF6StringE();
@@ -69,7 +66,6 @@ void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient35dispatchDidClearWindowObject
 int APS5_VABI _ZNK7WebCore11MessagePort5derefEv();
 int APS5_VABI _ZNK7WebCore17MouseRelatedEvent1yEv();
 int APS5_VABI WKContextSetDownloadClient();
-int APS5_VABI _ZN9Inspector23CanvasBackendDispatcher6createERNS_17BackendDispatcherEPNS_30CanvasBackendDispatcherHandlerE();
 int APS5_VABI _ZN7WebCore15DeferredPromise12callFunctionERN3JSC14JSGlobalObjectENS0_11ResolveModeENS1_7JSValueE();
 int APS5_VABI _ZN7WebCore21PlatformKeyboardEvent24disambiguateKeyDownEventENS_13PlatformEvent4TypeEb();
 int APS5_VABI _ZN7WebCore9JSElementD2Ev();
@@ -88,7 +84,6 @@ int APS5_VABI _ZNK7WebCore11CryptoKeyEC9exportRawEv();
 int APS5_VABI _ZN9Inspector22RemoteInspectionTargetD2Ev();
 int APS5_VABI _ZN9Inspector22InspectorDebuggerAgent20setPauseOnAssertionsERN3WTF6StringEb();
 int APS5_VABI _ZN7WebCore14ResourceLoader5startEv();
-int APS5_VABI WKPageCanDelete();
 int APS5_VABI _ZN9Inspector21InspectorRuntimeAgent6enableERN3WTF6StringE();
 int APS5_VABI _ZN7WebCore27PlatformMediaSessionManager30stopAllMediaPlaybackForProcessEv();
 int APS5_VABI _ZN7WebCore23ApplicationCacheStorage16originsWithCacheEv();

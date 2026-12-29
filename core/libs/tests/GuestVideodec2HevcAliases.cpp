@@ -173,7 +173,9 @@ int main() {
             errno = 71;
             Require(Failure([&] { sceVideodec2Decode_nid_postfix(handle, &empty, nullptr, straddlingOutput); }) == "Videodec2: invalid argument pointer", "straddling unwritable output did not throw");
             Require(errno == 71, "straddling unwritable output mutated errno");
-            Require(straddlingOutput->isValid && straddlingOutput->isErrorFrame && straddlingOutput->pictureCount == 9, "straddling unwritable output mutated writable prefix");
+            OutputInfo kept{};
+            std::memcpy(&kept, straddlingRead, offsetof(OutputInfo, codecType));
+            Require(kept.thisSize == sizeof(OutputInfo) && kept.isValid && kept.isErrorFrame && kept.pictureCount == 9 && !kept.isDiscardedFrame, "straddling unwritable output mutated writable prefix");
             if (watched) {
                 Require(!collectDirty(), "straddling unwritable output dirtied watched prefix page");
             }

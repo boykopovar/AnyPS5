@@ -1,6 +1,7 @@
 #include "prx/libSceAudioOut/include/HostGain.hpp"
 
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -161,6 +162,39 @@ void s16RampUpLandsExactly() {
     require(samples.back() == 10000, "samples return to the title's own values");
 }
 
+void s16SettledGainScalesEveryValue() {
+    for (const std::uint32_t target : {0u, 1u, 32768u, 65535u, 65536u, 262144u, UINT32_MAX}) {
+        for (const unsigned channels : {1u, 2u, 8u}) {
+            HostGainRamp ramp(0);
+            ramp.Apply(static_cast<std::int16_t*>(nullptr), 65536, 0, target);
+            require(ramp.Current() == target, "a ramp with no channels still reaches its target");
+            std::vector<std::int16_t> samples(65536);
+            for (std::size_t index = 0; index < samples.size(); ++index) samples[index] = static_cast<std::int16_t>(static_cast<int>(index) - 32768);
+            ramp.Apply(samples.data(), samples.size() / channels, channels, target);
+            for (std::size_t index = 0; index < samples.size(); ++index) {
+                const double scaled = std::floor((static_cast<double>(static_cast<int>(index) - 32768) * target + 32768.0) / 65536.0);
+                const auto expected = static_cast<std::int16_t>(std::clamp(scaled, -32768.0, 32767.0));
+                require(samples[index] == expected, "settled gain preserves rounding and saturation for every 16-bit input");
+            }
+            require(ramp.Current() == target, "a settled buffer leaves the gain unchanged");
+        }
+    }
+}
+
+void f32SettledGainPreservesSpecialValues() {
+    HostGainRamp ramp(0);
+    ramp.Apply(static_cast<float*>(nullptr), 1, 0, 32768);
+    const auto infinity = std::numeric_limits<float>::infinity();
+    float samples[]{infinity, -infinity, std::numeric_limits<float>::quiet_NaN(), 0.0f, -0.0f, 0.75f, -0.75f, std::numeric_limits<float>::min()};
+    ramp.Apply(samples, 4, 2, 32768);
+    require(samples[0] == infinity && samples[1] == -infinity && std::isnan(samples[2]), "settled nonzero float gain preserves nonfinite samples");
+    require(samples[3] == 0.0f && !std::signbit(samples[3]) && samples[4] == 0.0f && std::signbit(samples[4]), "settled nonzero gain preserves signed zeros");
+    require(samples[5] == 0.375f && samples[6] == -0.375f && samples[7] == std::numeric_limits<float>::min() / 2, "settled float gain scales finite and subnormal results");
+    ramp.Apply(static_cast<float*>(nullptr), 1, 0, 0);
+    ramp.Apply(samples, 4, 2, 0);
+    for (const auto sample : samples) require(sample == 0.0f && !std::signbit(sample), "settled mute replaces every input with positive zero");
+}
+
 std::vector<float> constantF32(std::size_t frames, unsigned channels, float value) {
     return std::vector<float>(frames * channels, value);
 }
@@ -229,6 +263,51 @@ void f32DoesNotClamp() {
     require(samples[0] == 1.5f && samples[1] == 2.25f, "float samples above one are left for the device to clip");
 }
 
+void mixedFormatsFollowReversalsAndZeroFrameBoundaries() {
+    HostGainRamp ramp(4);
+    std::int16_t firstDown[]{16384, -16384};
+    ramp.Apply(firstDown, 1, 2, 0);
+    require(ramp.Current() == 49152, "the first frame moves down by one step");
+
+    float zeroFrame[]{0.25f, -0.25f};
+    ramp.Apply(zeroFrame, 0, 2, HostGainRamp::Unity);
+    require(ramp.Current() == 49152, "a zero-frame target change does not advance the ramp");
+
+    float secondDown[]{0.25f, -0.25f};
+    ramp.Apply(secondDown, 1, 2, 0);
+    require(ramp.Current() == 32768, "the second frame reaches half gain");
+    std::int16_t firstUp[]{16384, -16384};
+    ramp.Apply(firstUp, 1, 2, HostGainRamp::Unity);
+    require(ramp.Current() == 49152, "reversing direction advances from the current gain");
+    float secondUp[]{0.25f, -0.25f};
+    ramp.Apply(secondUp, 1, 2, HostGainRamp::Unity);
+    require(ramp.Current() == HostGainRamp::Unity, "the reversed ramp lands exactly at unity");
+    require(ramp.Bypass(HostGainRamp::Unity), "unity bypass returns after the reversal");
+
+    require(firstDown[0] == 12288 && firstDown[1] == -12288, "S16 samples use the first down-ramp gain and rounding");
+    require(secondDown[0] == 0.125f && secondDown[1] == -0.125f, "float samples use the second down-ramp gain");
+    require(firstUp[0] == 12288 && firstUp[1] == -12288, "S16 samples use the first up-ramp gain and rounding");
+    require(secondUp[0] == 0.25f && secondUp[1] == -0.25f, "float samples use the final unity gain");
+}
+
+void splitGainReversalsPreserveBoundaryBehavior() {
+    HostGainRamp split(4);
+    std::int16_t down[]{16384, -16384, 16384, -16384};
+    split.Apply(down, 2, 2, 0);
+    float up[]{0.25f, -0.25f, 0.25f, -0.25f};
+    split.Apply(up, 2, 2, HostGainRamp::Unity);
+    require(split.Current() == HostGainRamp::Unity, "split blocks preserve the same reversal sequence");
+    require(down[0] == 12288 && down[2] == 8192, "split S16 frames use the expected gains");
+    require(up[0] == 0.1875f && up[2] == 0.25f, "split float frames use the expected gains");
+
+    HostGainRamp shortDistance(4);
+    shortDistance.Apply(static_cast<std::int16_t*>(nullptr), 0, 0, HostGainRamp::Unity - 1);
+    require(shortDistance.Current() == HostGainRamp::Unity, "a zero-frame short-distance target does not advance");
+    std::int16_t oneFrame[]{16384};
+    shortDistance.Apply(oneFrame, 1, 1, HostGainRamp::Unity - 1);
+    require(shortDistance.Current() == HostGainRamp::Unity - 1, "a target less than one step away lands exactly");
+}
+
 void filterPassesTheTitleBufferAtUnity() {
     std::vector<std::int16_t> title = constantS16(64, 2, 4321);
     std::vector<std::uint8_t> scratch;
@@ -277,12 +356,16 @@ int main() try {
     s16ReturnToUnityBypassesAgain();
     s16RoundsHalfUp();
     s16RampUpLandsExactly();
+    s16SettledGainScalesEveryValue();
+    f32SettledGainPreservesSpecialValues();
     f32BypassAtUnity();
     f32FirstSampleAndLanding();
     f32RampHasNoDiscontinuity();
     f32RampContinuesAcrossBuffers();
     f32MuteSilencesNonfiniteSamples();
     f32DoesNotClamp();
+    mixedFormatsFollowReversalsAndZeroFrameBoundaries();
+    splitGainReversalsPreserveBoundaryBehavior();
     filterPassesTheTitleBufferAtUnity();
     filterLeavesTheTitleBufferUntouched();
     filterWorksInPlaceOnTheScratchBuffer();

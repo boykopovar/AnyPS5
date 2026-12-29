@@ -236,6 +236,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
+#include "prx/libSceNKWebKit/src/WtfLocking.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <array>
 #include <atomic>
@@ -284,7 +287,7 @@ const Lambda& CheckedLambda(const Lambda* lambda, const char* caller) {
 
 struct ThreadData : std::enable_shared_from_this<ThreadData> {
     std::mutex parkingLock;
-    std::condition_variable parkingCondition;
+    TimedWait::Condition parkingCondition;
     const void* address{nullptr};
     ThreadData* nextInQueue{nullptr};
     std::intptr_t token{0};
@@ -385,22 +388,9 @@ struct Bucket {
     WeakRandom random;
 };
 
-unsigned HashAddress(const void* address) {
-    std::uint64_t key = reinterpret_cast<std::uintptr_t>(address);
-    key += ~(key << 32);
-    key ^= (key >> 22);
-    key += ~(key << 13);
-    key ^= (key >> 8);
-    key += (key << 3);
-    key ^= (key >> 15);
-    key += ~(key << 27);
-    key ^= (key >> 31);
-    return static_cast<unsigned>(key);
-}
-
 Bucket& BucketFor(const void* address) {
     static std::array<Bucket, BucketCount> buckets;
-    return buckets[HashAddress(address) % BucketCount];
+    return buckets[NKWebKit::WtfAbi::HashPointer(address) % BucketCount];
 }
 
 template<typename Functor>
@@ -426,7 +416,7 @@ bool DequeueThreads(const void* address, const DequeueFunctor& dequeueFunctor, c
 void Wake(ThreadData& threadData) {
     std::lock_guard<std::mutex> locker(threadData.parkingLock);
     threadData.address = nullptr;
-    threadData.parkingCondition.notify_one();
+    threadData.parkingCondition.NotifyOne();
 }
 
 bool IsInfinite(const TimeWithDynamicClockType& time) {
@@ -454,12 +444,13 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         std::unique_lock<std::mutex> locker(me.parkingLock);
         while (me.address) {
             if (IsInfinite(timeout)) {
-                me.parkingCondition.wait(locker);
+                me.parkingCondition.Wait(locker);
                 continue;
             }
             const double remaining = SecondsUntil(timeout);
             if (!(remaining > 0)) break;
-            me.parkingCondition.wait_for(locker, std::chrono::duration<double>(remaining < MaximumWaitSeconds ? remaining : MaximumWaitSeconds));
+            const auto micros = std::chrono::ceil<std::chrono::microseconds>(std::chrono::duration<double>(remaining < MaximumWaitSeconds ? remaining : MaximumWaitSeconds));
+            me.parkingCondition.WaitUntil(locker, TimedWait::DeadlineNanos(static_cast<std::uint64_t>(micros.count())));
         }
         didGetDequeued = !me.address;
     }
@@ -476,7 +467,7 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
     {
         std::unique_lock<std::mutex> locker(me.parkingLock);
         if (!didDequeue) {
-            while (me.address) me.parkingCondition.wait(locker);
+            while (me.address) me.parkingCondition.Wait(locker);
         }
         me.address = nullptr;
     }
@@ -527,7 +518,17 @@ unsigned UnparkCount(const void* address, unsigned count) {
 
 constexpr TimeWithDynamicClockType Infinity{std::numeric_limits<double>::infinity(), WTF::ClockType::Wall};
 
-template<typename Word, Word IsHeldBit, Word HasParkedBit>
+struct PlainHooks {
+    template<typename Word>
+    static Word LockHook(Word value) { return value; }
+};
+
+struct CountingHooks {
+    static constexpr std::uint32_t CountUnit = 4;
+    static std::uint32_t LockHook(std::uint32_t value) { return value + CountUnit; }
+};
+
+template<typename Word, Word IsHeldBit, Word HasParkedBit, typename THooks = PlainHooks>
 struct LockAlgorithm {
     static constexpr Word Mask = IsHeldBit | HasParkedBit;
     static constexpr std::intptr_t BargingOpportunity = 0;
@@ -539,7 +540,7 @@ struct LockAlgorithm {
         for (;;) {
             Word currentValue = lock.load();
             if (!(currentValue & IsHeldBit)) {
-                if (lock.compare_exchange_weak(currentValue, static_cast<Word>(currentValue | IsHeldBit))) return;
+                if (lock.compare_exchange_weak(currentValue, THooks::LockHook(static_cast<Word>(currentValue | IsHeldBit)))) return;
                 continue;
             }
             if (!(currentValue & HasParkedBit) && spinCount < SpinLimit) {
@@ -599,13 +600,49 @@ struct LockAlgorithm {
 
 using DefaultLockAlgorithm = LockAlgorithm<std::uint8_t, 1, 2>;
 
-struct LockHolder {
-    explicit LockHolder(Lock& held) : lock(held) { DefaultLockAlgorithm::LockWord(lock.byte); }
-    ~LockHolder() { DefaultLockAlgorithm::UnlockWord(lock.byte, false); }
-    LockHolder(const LockHolder&) = delete;
-    LockHolder& operator=(const LockHolder&) = delete;
-    Lock& lock;
+using CountingLockAlgorithm = LockAlgorithm<std::uint32_t, 1, 2, CountingHooks>;
+
+struct WordLockThreadData : std::enable_shared_from_this<WordLockThreadData> {
+    bool shouldPark{false};
+    std::mutex parkingLock;
+    std::condition_variable parkingCondition;
+    WordLockThreadData* nextInQueue{nullptr};
+    WordLockThreadData* queueTail{nullptr};
 };
+
+struct WordLockThreadDataStorage {};
+
+WordLockThreadData& MyWordLockThreadData() {
+    auto& data = HostThreadLocal<std::shared_ptr<WordLockThreadData>, WordLockThreadDataStorage>();
+    if (!data) data = std::make_shared<WordLockThreadData>();
+    return *data;
+}
+
+constexpr std::uintptr_t WordIsLockedBit = 1;
+constexpr std::uintptr_t WordIsQueueLockedBit = 2;
+constexpr std::uintptr_t WordQueueHeadMask = 3;
+
+}  // namespace
+
+namespace NKWebKit::WtfAbi {
+
+void AcquireLock(Lock& lock) {
+    DefaultLockAlgorithm::LockWord(lock.byte);
+}
+
+void ReleaseLock(Lock& lock) {
+    DefaultLockAlgorithm::UnlockWord(lock.byte, false);
+}
+
+void AcquireWordLock(WordLock& lock) {
+    std::uintptr_t expected = 0;
+    if (!std::atomic_ref(lock.word).compare_exchange_weak(expected, WordIsLockedBit, std::memory_order_acquire)) _ZN3WTF8WordLock8lockSlowEv(&lock);
+}
+
+void ReleaseWordLock(WordLock& lock) {
+    std::uintptr_t expected = WordIsLockedBit;
+    if (!std::atomic_ref(lock.word).compare_exchange_weak(expected, 0, std::memory_order_release)) _ZN3WTF8WordLock10unlockSlowEv(&lock);
+}
 
 bool ConditionWaitUntil(Condition& condition, Lock& lock, const TimeWithDynamicClockType& timeout) {
     bool result;
@@ -631,13 +668,16 @@ void ConditionWait(Condition& condition, Lock& lock) {
     ConditionWaitUntil(condition, lock, Infinity);
 }
 
-void ConditionNotifyOne(Condition& condition) {
+bool ConditionNotifyOne(Condition& condition) {
     std::atomic_ref<std::uint8_t> hasWaiters(condition.hasWaiters);
-    if (!hasWaiters.load()) return;
+    if (!hasWaiters.load()) return false;
+    bool didNotifyThread = false;
     UnparkOneWithCallback(&condition.hasWaiters, [&](UnparkResult result) -> std::intptr_t {
         if (!result.mayHaveMoreThreads) hasWaiters.store(0);
+        didNotifyThread = result.didUnparkThread;
         return 0;
     });
+    return didNotifyThread;
 }
 
 void ConditionNotifyAll(Condition& condition) {
@@ -647,27 +687,13 @@ void ConditionNotifyAll(Condition& condition) {
     UnparkCount(&condition.hasWaiters, UINT_MAX);
 }
 
-struct WordLockThreadData : std::enable_shared_from_this<WordLockThreadData> {
-    bool shouldPark{false};
-    std::mutex parkingLock;
-    std::condition_variable parkingCondition;
-    WordLockThreadData* nextInQueue{nullptr};
-    WordLockThreadData* queueTail{nullptr};
-};
-
-struct WordLockThreadDataStorage {};
-
-WordLockThreadData& MyWordLockThreadData() {
-    auto& data = HostThreadLocal<std::shared_ptr<WordLockThreadData>, WordLockThreadDataStorage>();
-    if (!data) data = std::make_shared<WordLockThreadData>();
-    return *data;
+bool ConditionWaitFor(Condition& condition, Lock& lock, double seconds) {
+    return ConditionWaitUntil(condition, lock, {MonotonicNow() + seconds, WTF::ClockType::Monotonic});
 }
 
-constexpr std::uintptr_t WordIsLockedBit = 1;
-constexpr std::uintptr_t WordIsQueueLockedBit = 2;
-constexpr std::uintptr_t WordQueueHeadMask = 3;
+}  // namespace NKWebKit::WtfAbi
 
-}  // namespace
+using namespace NKWebKit::WtfAbi;
 
 extern "C" {
 
@@ -716,6 +742,14 @@ void APS5_VABI _ZN3WTF4Lock13safepointSlowEv(Lock* self) {
     auto& lock = Checked(self, "Lock::safepointSlow");
     DefaultLockAlgorithm::UnlockWord(lock.byte, true);
     DefaultLockAlgorithm::LockWord(lock.byte);
+}
+
+void APS5_VABI _ZN3WTF12CountingLock8lockSlowEv(std::uint32_t* self) {
+    CountingLockAlgorithm::LockSlow(Checked(self, "CountingLock::lockSlow"));
+}
+
+void APS5_VABI _ZN3WTF12CountingLock10unlockSlowEv(std::uint32_t* self) {
+    CountingLockAlgorithm::UnlockSlow(Checked(self, "CountingLock::unlockSlow"), false);
 }
 
 void APS5_VABI _ZN3WTF8WordLock8lockSlowEv(WordLock* self) {

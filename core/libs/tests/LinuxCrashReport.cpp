@@ -24,6 +24,7 @@
 
 namespace {
 
+constexpr int Skipped = 77;
 int failures = 0;
 const char* library = nullptr;
 volatile sig_atomic_t failStackInstall = 0;
@@ -60,6 +61,16 @@ void Load() {
     _exit(80);
 }
 
+void StartReadTraps() {
+    using SetResolver = bool (*)(void (*)(std::uintptr_t, std::uintptr_t));
+    void* handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+    const auto available = reinterpret_cast<bool (*)()>(dlsym(handle, "GuestWriteWatchAvailable_nid_postfix"));
+    const auto setResolver = reinterpret_cast<SetResolver>(dlsym(handle, "GuestWriteWatchSetReadTrapResolver_nid_postfix"));
+    Check(available != nullptr && setResolver != nullptr, "cannot find the read trap resolver\n");
+    if (!available()) _exit(Skipped);
+    Check(setResolver(+[](std::uintptr_t, std::uintptr_t) {}), "the read traps did not start\n");
+}
+
 [[gnu::noinline]] void WriteNearNull() {
     auto* volatile target = reinterpret_cast<volatile int*>(std::uintptr_t{0x18});
     *target = 1;
@@ -78,6 +89,15 @@ void Load() {
 
 [[gnu::noinline]] void RecoverableTrap() {
     asm volatile("ud2");
+}
+
+[[gnu::noinline]] void SignalAtClwb() {
+    long result = 0;
+    asm volatile("syscall\n\t.byte 0x66, 0x0f, 0xae, 0x30"
+                 : "=a"(result)
+                 : "0"(static_cast<long>(SYS_tgkill)), "D"(static_cast<long>(getpid())), "S"(static_cast<long>(syscall(SYS_gettid))), "d"(static_cast<long>(SIGILL))
+                 : "rcx", "r11", "memory");
+    static_cast<void>(result);
 }
 
 [[gnu::noinline]] int ExhaustStack(unsigned depth) {
@@ -133,7 +153,54 @@ void InstallHandler(bool info, int flags = 0) {
     Check(sigaction(SIGILL, &action, nullptr) == 0, "cannot install fixture handler\n");
 }
 
+[[gnu::noinline]] void SpinForDump() {
+    for (volatile std::uint64_t turns = 0;; turns = turns + 1) {}
+}
+
+void HangScenario(const std::string& name) {
+    if (name == "hang-signal-taken") {
+        struct sigaction action{};
+        action.sa_handler = [](int) {};
+        Check(sigaction(SIGRTMAX - 1, &action, nullptr) == 0, "cannot take the dump signal\n");
+    }
+    Check(setenv("APS5_HANG_DUMP_SECS", name == "hang-not-a-number" ? "1s" : "1", 1) == 0, "cannot set the dump time\n");
+    Load();
+    if (name != "hang-dump") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        Text("no dump was made\n");
+        return;
+    }
+    std::thread sleeper([] {
+        prctl(PR_SET_NAME, "hang-sleeper");
+        for (;;) pause();
+    });
+    std::thread spinner([] {
+        prctl(PR_SET_NAME, "hang-spinner");
+        SpinForDump();
+    });
+    std::thread blocked([] {
+        prctl(PR_SET_NAME, "hang-blocked");
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, nullptr);
+        for (;;) pause();
+    });
+    for (;;) pause();
+}
+
 void Scenario(const std::string& name) {
+    if (name.rfind("hang-", 0) == 0) return HangScenario(name);
+    if (name == "oneshot-clwb") {
+        expectReset = 1;
+        InstallHandler(false, SA_RESETHAND);
+        Load();
+        SignalAtClwb();
+        SignalAtClwb();
+        Text("clwb emulation completed\n");
+        raise(SIGILL);
+        raise(SIGILL);
+        return;
+    }
     if (name == "simple" || name == "siginfo" || name == "nodefer" || name == "oneshot" || name == "recover" || name == "caller-stack") {
         expectNodefer = name == "nodefer";
         expectReset = name == "oneshot";
@@ -206,6 +273,14 @@ void Scenario(const std::string& name) {
     }
     if (name == "near-null" || name == "logged" || name == "redirected") WriteNearNull();
     if (name == "trap") Trap();
+    if (name == "hint") {
+        void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+        Check(handle != nullptr, "cannot reopen the library for the crash hint\n");
+        auto set = reinterpret_cast<void (*)(const char*)>(dlsym(handle, "LibcSetCrashHint_nid_no_patch"));
+        Check(set != nullptr, "crash hint setter missing\n");
+        set("fixture crash hint");
+        WriteNearNull();
+    }
     if (name == "locked-monitorx") asm volatile(".byte 0xf0, 0x0f, 0x01, 0xfa");
     if (name == "guest-abort") asm volatile("int $0x45");
     if (name == "guest-assert") asm volatile("int $0x41");
@@ -224,7 +299,8 @@ void Scenario(const std::string& name) {
     }
     if (name == "divide") DivideByZero();
     if (name == "sent") kill(getpid(), SIGSEGV);
-    if (name == "overflow") {
+    if (name == "read-traps" || name == "overflow-read-traps") StartReadTraps();
+    if (name == "overflow" || name == "overflow-read-traps") {
         rlimit limit{256 * 1024, 256 * 1024};
         Check(setrlimit(RLIMIT_STACK, &limit) == 0, "cannot bound fixture stack\n");
         volatile int result = ExhaustStack(0);
@@ -305,7 +381,8 @@ Outcome RunChild(const std::string& name, const std::filesystem::path& log) {
         close(pipeEnds[0]);
         close(pipeEnds[1]);
         observationFd = dup(STDERR_FILENO);
-        Check(prctl(PR_SET_DUMPABLE, 0) == 0, "cannot disable fixture core dumps\n");
+        const bool opensPagemap = name == "read-traps" || name == "overflow-read-traps";
+        if (!opensPagemap) Check(prctl(PR_SET_DUMPABLE, 0) == 0, "cannot disable fixture core dumps\n");
         if (log.empty()) unsetenv("ANYPS5_LOG_FILE");
         else setenv("ANYPS5_LOG_FILE", log.c_str(), 1);
         Scenario(name);
@@ -414,6 +491,7 @@ int main(int argc, char** argv) {
         const auto redirected = run("redirected", SIGSEGV);
         Expect(Has(redirected, "[libc] fatal SIGSEGV (code 1) at address 0x0000000000000018") && Has(redirected, "  stack words that point at code, from rsp:"), "report did not reach the kept host standard error after a redirect");
         Expect(Has(run("divide", SIGFPE), "[libc] fatal SIGFPE"), "divide report missing");
+        Expect(Has(run("hint", SIGSEGV), "  note: fixture crash hint"), "crash hint missing from the report");
         Expect(Has(run("bus", SIGBUS), "[libc] fatal SIGBUS"), "bus report missing");
         Expect(Has(run("sent", SIGSEGV), "[libc] fatal SIGSEGV (code 0)"), "sent signal report missing");
         Expect(Has(run("overflow", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing");
@@ -431,6 +509,10 @@ int main(int argc, char** argv) {
         const auto once = run("oneshot", SIGILL);
         Expect(Count(once.output, "simple handler reached") == 1, "one-shot handler ran more than once");
         Expect(Count(once.output, "[libc] fatal SIGILL") == 1, "one-shot reporter did not reset");
+        const auto onceAfterClwb = run("oneshot-clwb", SIGILL);
+        Expect(Has(onceAfterClwb, "clwb emulation completed"), "an emulated CLWB consumed the one-shot handler");
+        Expect(Count(onceAfterClwb.output, "simple handler reached") == 1, "one-shot handler did not run exactly once after emulated CLWBs");
+        Expect(Count(onceAfterClwb.output, "[libc] fatal SIGILL") == 1, "one-shot reporter did not reset after emulated CLWBs");
         for (const char* name : {"stack-failure", "stack-query-failure"}) {
             const auto result = run(name, 0);
             Expect(Has(result, "crash report: cannot ") && Has(result, "simple handler reached"), std::string(name) + ": failure not handled");
@@ -444,6 +526,36 @@ int main(int argc, char** argv) {
             Expect(result.logged.find("[libc] fatal") != std::string::npos && result.logged.find("  stack words that point at code, from rsp:") != std::string::npos, std::string(name) + ": file report incomplete");
             if (std::strcmp(name, "concurrent") == 0) Expect(Has(result, "both concurrent handlers reached"), "concurrent callbacks not both reached");
         }
+    } else if (group == "hang") {
+        const std::string program = std::filesystem::path(argv[0]).filename().string() + "+0x";
+        const auto dump = run("hang-dump", SIGABRT);
+        Expect(Has(dump, "[libc] timed dump after 1 s (APS5_HANG_DUMP_SECS): every thread"), "dump header missing");
+        for (const char* name : {"hang-sleeper", "hang-spinner"}) {
+            const auto at = dump.output.find(std::string("'") + name + "'\n  rip 0x");
+            Expect(at != std::string::npos, std::string(name) + ": thread report missing");
+        }
+        const auto spinner = dump.output.find("'hang-spinner'\n  rip 0x");
+        if (spinner != std::string::npos) {
+            const auto line = dump.output.substr(spinner, dump.output.find('\n', spinner + 16) - spinner);
+            Expect(line.find(program) != std::string::npos, "spinning thread not reported inside the test program");
+        }
+        Expect(Count(dump.output, "  frame chain from rbp:") >= 3 && Count(dump.output, "  stack words that point at code, from rsp:") >= 3, "answering threads lack registers and stack");
+        Expect(Count(dump.output, "did not answer the dump signal within 200 ms") == 1 && Has(dump, "'hang-blocked' did not answer"), "blocked thread not named as silent");
+        Expect(Has(dump, "\n  state S"), "silent thread's kernel state missing");
+        Expect(Has(dump, " threads, 1 did not answer"), "dump summary missing");
+        Expect(Has(dump, "[libc] FATAL: timed dump after 1 s (APS5_HANG_DUMP_SECS); aborting"), "abort line missing");
+        const auto taken = run("hang-signal-taken", 0);
+        Expect(Has(taken, "[libc] APS5_HANG_DUMP_SECS unavailable: host signal ") && Has(taken, "no dump was made") && !Has(taken, "timed dump"), "a taken dump signal was not refused");
+        const auto ignored = run("hang-not-a-number", 0);
+        Expect(Has(ignored, "[libc] APS5_HANG_DUMP_SECS: ignoring invalid value"), "invalid dump time warning missing");
+        Expect(Has(ignored, "no dump was made") && !Has(ignored, "timed dump"), "invalid dump time started the watchdog");
+    } else if (group == "read-traps") {
+        if (RunChild("read-traps", {}).exit == Skipped) {
+            std::filesystem::remove_all(root);
+            std::puts("the userfaultfd write watch is not available");
+            return Skipped;
+        }
+        Expect(Has(run("overflow-read-traps", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing after the read traps started");
     } else return 2;
     std::filesystem::remove_all(root);
     if (failures != 0) return 1;

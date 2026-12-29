@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -64,18 +66,28 @@ void CheckGetSys() {
     Xtime second {};
     _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(&first);
     const auto ticks = _Xtime_get_ticks_nid_postfix();
+    const auto hostBefore = std::time(nullptr);
+    const auto compatibilityTicks = _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix();
+    const auto hostAfter = std::time(nullptr);
     _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(&second);
     Require(Normalized(first) && Normalized(second), "get_sys nanoseconds in range");
     Require(first.nsec % 1000 == 0 && second.nsec % 1000 == 0, "get_sys has microsecond resolution");
     Require(Nanos(first) <= Nanos(second), "get_sys does not go back");
     Require(Nanos(first) <= static_cast<Wide>(ticks) * 1000 && static_cast<Wide>(ticks) * 1000 <= Nanos(second), "get_sys reads the realtime ticks");
-    bool thrown = false;
+    const auto compatibilityNanos = static_cast<Wide>(compatibilityTicks) * 1000;
+    Require(Nanos(first) <= compatibilityNanos && compatibilityNanos <= Nanos(second), "now_v1_compat uses realtime microseconds");
+    const auto compatibilitySeconds = compatibilityTicks / 1000000;
+    Require(hostBefore != -1 && hostAfter != -1 && hostBefore - 1 <= compatibilitySeconds && compatibilitySeconds <= hostAfter + 1,
+        "now_v1_compat uses the host realtime epoch");
+    bool faulted = false;
     try {
         _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(nullptr);
-    } catch (const std::invalid_argument&) {
-        thrown = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        constexpr const char* name = "_ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix";
+        faulted = std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
     }
-    Require(thrown, "get_sys null output throws");
+    Require(faulted, "get_sys null output faults");
     const auto throwsInvalid = [](auto call) {
         try {
             call();
@@ -123,13 +135,15 @@ void CheckDiffToTs() {
         Require(left.sec == 0 && left.nsec == 0, "an absolute past target gives zero");
     }
     CheckRemaining("lowest seconds wrap around", Xtime {INT64_MIN, 0}, (static_cast<Wide>(1) << 63) * Billion);
-    bool thrown = false;
+    bool faulted = false;
     try {
         _ZNSt8__sce_v222_Timespec64_diff_to_tsEPK8timespec_nid_postfix(nullptr);
-    } catch (const std::invalid_argument&) {
-        thrown = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        constexpr const char* name = "_ZNSt8__sce_v222_Timespec64_diff_to_tsEPK8timespec_nid_postfix";
+        faulted = std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
     }
-    Require(thrown, "diff_to_ts null target throws");
+    Require(faulted, "diff_to_ts null target faults");
 }
 
 }

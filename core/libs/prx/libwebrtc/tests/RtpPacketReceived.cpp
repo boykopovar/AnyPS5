@@ -1,4 +1,14 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
@@ -152,6 +162,193 @@ void TestCopy() {
     Require(threw);
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base + pageSize; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+template <typename Function>
+bool ThrowsInvalidArgument(Function function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+void TestGuardedPointers() {
+    GuardedPages pages;
+    auto* guardPacket = reinterpret_cast<WebRtcRtpPacketReceived*>(pages.Guard());
+    auto* readOnlyPacket = reinterpret_cast<WebRtcRtpPacketReceived*>(pages.ReadOnly());
+    auto* guardExtensions = reinterpret_cast<const WebRtcRtpHeaderExtensionMap*>(pages.Guard());
+
+    WebRtcRtpPacketReceived valid{};
+    _ZN6webrtc17RtpPacketReceivedC1EPKNS_21RtpHeaderExtensionMapENS_9TimestampE_nid_postfix(&valid, nullptr, 12);
+    WebRtcRtpPacketReceived dest{};
+
+    const std::size_t allocsBefore = allocations.size();
+    Require(ThrowsInvalidArgument([&] {
+        _ZN6webrtc17RtpPacketReceivedC1EPKNS_21RtpHeaderExtensionMapENS_9TimestampE_nid_postfix(guardPacket, nullptr, 0);
+    }));
+    Require(ThrowsInvalidArgument([&] {
+        _ZN6webrtc17RtpPacketReceivedC1EPKNS_21RtpHeaderExtensionMapENS_9TimestampE_nid_postfix(readOnlyPacket, nullptr, 0);
+    }));
+    Require(ThrowsInvalidArgument([&] {
+        _ZN6webrtc17RtpPacketReceivedC1EPKNS_21RtpHeaderExtensionMapENS_9TimestampE_nid_postfix(&dest, guardExtensions, 0);
+    }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(guardPacket, &valid); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(readOnlyPacket, &valid); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, guardPacket); }));
+
+    WebRtcRtpPacketReceived badEntries = valid;
+    badEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.Guard());
+    badEntries.extensionEntriesEnd = badEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badEntries); }));
+
+    WebRtcRtpPacketReceived badAdditional = valid;
+    badAdditional.additionalData = pages.ReadOnly();
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+
+    RefCounted zeroRefObj{refCountedVTable, 0};
+    badAdditional.additionalData = &zeroRefObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+    Require(zeroRefObj.refCount == 0);
+
+    RefCounted negativeRefObj{refCountedVTable, -1};
+    badAdditional.additionalData = &negativeRefObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+    Require(negativeRefObj.refCount == -1);
+
+    RefCounted maxRefObj{refCountedVTable, std::numeric_limits<std::int32_t>::max()};
+    badAdditional.additionalData = &maxRefObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+    Require(maxRefObj.refCount == std::numeric_limits<std::int32_t>::max());
+
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(guardPacket); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(readOnlyPacket); }));
+
+    const void* const badDtorVTable[] = {nullptr, pages.ReadOnly()};
+    RefCounted nonExecObj{badDtorVTable, 1};
+    valid.additionalData = &nonExecObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&valid); }));
+    Require(valid.additionalData == &nonExecObj && nonExecObj.refCount == 1);
+    valid.additionalData = nullptr;
+
+    RefCounted sharedObj{badDtorVTable, 2};
+    auto* badBufEntries = static_cast<WebRtcRtpPacketExtensionInfo*>(_Znwm_nid_postfix(2 * sizeof(WebRtcRtpPacketExtensionInfo)));
+    WebRtcRtpPacketReceived badBufPacket = valid;
+    badBufPacket.buffer.buffer = reinterpret_cast<decltype(badBufPacket.buffer.buffer)>(pages.ReadOnly());
+    badBufPacket.additionalData = &sharedObj;
+    badBufPacket.extensionEntriesBegin = badBufEntries;
+    badBufPacket.extensionEntriesEnd = badBufEntries + 2;
+    badBufPacket.extensionEntriesCapacity = badBufEntries + 2;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+    Require(badBufPacket.extensionEntriesBegin == badBufEntries);
+
+    badBufPacket.buffer.buffer = reinterpret_cast<decltype(badBufPacket.buffer.buffer)>(pages.base + 1);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+    Require(badBufPacket.extensionEntriesBegin == badBufEntries);
+
+    WebRtcRefCountedBuffer corruptBacking{12, 16, pages.Guard(), 1};
+    badBufPacket.buffer.buffer = &corruptBacking;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(corruptBacking.refCount == 1 && badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+    Require(badBufPacket.extensionEntriesBegin == badBufEntries);
+
+    corruptBacking.data = pages.ReadOnly();
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(corruptBacking.refCount == 1 && badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+
+    corruptBacking.data = pages.base;
+    corruptBacking.size = 32;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(corruptBacking.refCount == 1 && badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+
+    corruptBacking.size = 12;
+    corruptBacking.refCount = 0;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+
+    badBufPacket.buffer.buffer = nullptr;
+    _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket);
+    Require(sharedObj.refCount == 1 && badBufPacket.additionalData == nullptr && badBufPacket.extensionEntriesBegin == nullptr);
+
+    RefCounted entriesGuardObj{badDtorVTable, 2};
+    WebRtcRtpPacketReceived badDtorEntries = valid;
+    badDtorEntries.buffer.buffer = nullptr;
+    badDtorEntries.additionalData = &entriesGuardObj;
+    badDtorEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.Guard());
+    badDtorEntries.extensionEntriesEnd = badDtorEntries.extensionEntriesBegin + 1;
+    badDtorEntries.extensionEntriesCapacity = badDtorEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    badDtorEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.ReadOnly());
+    badDtorEntries.extensionEntriesEnd = badDtorEntries.extensionEntriesBegin + 1;
+    badDtorEntries.extensionEntriesCapacity = badDtorEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    badDtorEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.base + 1);
+    badDtorEntries.extensionEntriesEnd = badDtorEntries.extensionEntriesBegin + 1;
+    badDtorEntries.extensionEntriesCapacity = badDtorEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    auto* writableEntries = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.base);
+    badDtorEntries.extensionEntriesBegin = writableEntries + 2;
+    badDtorEntries.extensionEntriesEnd = writableEntries + 1;
+    badDtorEntries.extensionEntriesCapacity = writableEntries + 2;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    badDtorEntries.extensionEntriesBegin = nullptr;
+    badDtorEntries.extensionEntriesEnd = writableEntries + 1;
+    badDtorEntries.extensionEntriesCapacity = nullptr;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    Require(allocations.size() == allocsBefore);
+
+    _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&valid);
+}
+
 }
 
 int main() {
@@ -160,6 +357,7 @@ int main() {
         reinterpret_cast<void*>(&Align_nid_no_patch), reinterpret_cast<void*>(&Realign_nid_no_patch), reinterpret_cast<void*>(&PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api);
     try {
+        TestGuardedPointers();
         TestConstructor();
         TestInvalidExtensionsPointers();
         TestCopy();

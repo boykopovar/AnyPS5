@@ -26,6 +26,8 @@ extern "C" {
 extern const unsigned char _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix[];
 extern const unsigned char _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
 extern const unsigned char _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix[];
+extern const LibcException::TypeRecord _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix;
 }
 
 namespace {
@@ -95,9 +97,34 @@ bool CallDynamicCast(const TypeRecord* type, const TypeRecord* destination, cons
     return function(type, hint, 6, destination, object, source, sourceObject, result);
 }
 
+void CheckLibcxxInputStreamTypes() {
+    const auto& ios = _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& input = _ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto* const base = ios.base;
+    Require(base != nullptr && std::strcmp(base->name, "NSt3__18ios_baseE") == 0);
+    Require(std::strcmp(ios.name, "NSt3__19basic_iosIcNS_11char_traitsIcEEEE") == 0);
+    Require(std::strcmp(input.name, "NSt3__113basic_istreamIcNS_11char_traitsIcEEEE") == 0);
+    Require(static_cast<const void*>(base->vtable) == BaseType.vtable);
+    Require(static_cast<const void*>(ios.vtable) == DerivedType.vtable);
+    Require(static_cast<const void*>(input.vtable) == VirtualType.vtable);
+    Require(input.flags == 0 && input.baseCount == 1 && input.bases[0].type == &ios);
+    Require(input.bases[0].offsetFlags == (VirtualBaseSlot | 3));
+
+    constexpr auto baseOffset = 2 * static_cast<std::intptr_t>(sizeof(void*));
+    const auto dynamicType = reinterpret_cast<std::uintptr_t>(&input);
+    const std::array<std::uintptr_t, 4> primary{static_cast<std::uintptr_t>(baseOffset), 0, dynamicType, 0};
+    const std::array<std::uintptr_t, 3> secondary{static_cast<std::uintptr_t>(-baseOffset), dynamicType, 0};
+    const std::array<const std::uintptr_t*, 3> stream{primary.data() + 3, nullptr, secondary.data() + 2};
+    using ClassType = __cxxabiv1::__class_type_info;
+    const auto* inputType = reinterpret_cast<const ClassType*>(&input);
+    Require(__dynamic_cast_nid_postfix(&stream[2], reinterpret_cast<const ClassType*>(&ios), inputType, -1) == stream.data());
+    Require(__dynamic_cast_nid_postfix(&stream[2], reinterpret_cast<const ClassType*>(base), inputType, -1) == stream.data());
+}
+
 } // namespace
 
 int main() {
+    CheckLibcxxInputStreamTypes();
     const Object derived{&DerivedVtable.first};
     const Object base{&BaseVtable.first};
     Require(__dynamic_cast_nid_postfix(&derived, reinterpret_cast<const __cxxabiv1::__class_type_info*>(&BaseType), reinterpret_cast<const __cxxabiv1::__class_type_info*>(&DerivedType), 0) == &derived);

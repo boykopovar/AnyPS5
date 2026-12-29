@@ -1,9 +1,13 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libc/include/general/LogMacros.hpp"
 #include <algorithm>
 #include <chrono>
 #include <future>
 #include <iostream>
 #include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -150,10 +154,31 @@ void StopWithProducers() {
     Check(!output.Write("late"), "concurrent stop left the writer open");
 }
 
+int MergedChild() {
+    const std::string payload(3000, 'x');
+    const std::string largePayload(1100000, 'x');
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < 2; ++thread) {
+        threads.emplace_back([thread] {
+            for (int line = thread; line < 2000; line += 2) APS5_LOG_OUT("stdout-line %d end", line);
+        });
+        threads.emplace_back([thread, &payload, &largePayload] {
+            for (int frame = thread; frame < 200; frame += 2) {
+                AgcDriver::ProfilePrint_nid_no_patch("[bindless] frame %d %s end %d\n", frame, (frame == 0 ? largePayload : payload).c_str(), frame);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    std::cout << "profile output merged child passed" << std::endl;
+    return 0;
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::string(argv[1]) == "--merged-child") return MergedChild();
         FormatAndDrain();
         SlowWriter();
         ConcurrentWriters();

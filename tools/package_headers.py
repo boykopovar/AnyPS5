@@ -1,10 +1,13 @@
 import datetime
+import errno
 import gzip
+import io
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -21,7 +24,7 @@ type_traits typeindex typeinfo unordered_map unordered_set utility valarray vari
 assert.h complex.h ctype.h errno.h fenv.h float.h inttypes.h iso646.h limits.h locale.h math.h setjmp.h signal.h
 stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h tgmath.h
 threads.h time.h uchar.h wchar.h wctype.h
-cxxabi.h dispatch/dispatch.h io.h link.h semaphore.h stdio_ext.h sys/uio.h unistd.h xmmintrin.h
+cxxabi.h dispatch/dispatch.h io.h link.h semaphore.h stdio_ext.h sys/stat.h sys/uio.h unistd.h xmmintrin.h
 """.split())
 
 _NON_CODE_TRIGGER = re.compile(r'//|/\*|"|\'')
@@ -208,7 +211,22 @@ def public_headers(root):
                 pending.append(next(iter(candidates.values())))
             elif quoted or name not in SYSTEM_HEADERS:
                 raise RuntimeError(f"Missing project or unsupported external include in {header}: {name}")
-    return sorted(visited)
+    headers = sorted(visited)
+    libs = resolve_cached(root / "core/libs")
+    validate_portable_header_names(path.relative_to(libs).as_posix() for path in headers)
+    return headers
+
+
+def validate_portable_header_names(names):
+    seen = {}
+    for name in names:
+        folded = name.casefold()
+        previous = seen.get(folded)
+        if previous is not None and previous != name:
+            raise RuntimeError(
+                f"Public header names collide on case-insensitive filesystems: {previous} and {name}"
+            )
+        seen[folded] = name
 
 
 def source_date_epoch():
@@ -250,6 +268,32 @@ def write_header_archives(entries, staging, names, epoch):
                     info.pax_headers = {}
                     with source.open("rb") as content:
                         archive.addfile(info, content)
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def package(root, output, version):
@@ -322,4 +366,4 @@ def package(root, output, version):
     finally:
         if not preserve_staging:
             shutil.rmtree(staging)
-    print(f"Packaged {len(headers)} public headers and recursive dependencies")
+    write_stdout(f"Packaged {len(headers)} public headers and recursive dependencies\n")

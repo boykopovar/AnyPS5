@@ -175,6 +175,10 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (!device->Target().nonConstantImageOffsets) {
+            std::puts("skipped, the device lacks VK_KHR_maintenance8, which image_sample_lz_o and image_sample_l_o with per-thread texel offsets need");
+            return VulkanTestSkipped;
+        }
         FillTexels();
         FillInput();
         Run(*device);

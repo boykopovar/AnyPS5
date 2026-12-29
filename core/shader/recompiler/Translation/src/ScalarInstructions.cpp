@@ -12,7 +12,7 @@ bool TranslationContext::sU32Mask(const RdnaInstruction& inst, IrOpcode logicalO
     const bool involved = program.Resources().stage == IrShaderStage::Pixel || execOrVcc(destination) || execOrVcc(sourceAt(inst, 0u)) || (binary && execOrVcc(sourceAt(inst, 1u)));
     const bool exact = maskLanesExact(sourceAt(inst, 0u)) && (!binary || maskLanesExact(sourceAt(inst, 1u)));
     if (program.WaveSize() != 32u || !involved || !exact || (destination.kind != RdnaOperandKind::ScalarRegister && !execOrVcc(destination))) return word();
-    IrU1 lane = binary ? u64MaskBinary(inst, logicalOpcode, negateRhs, negateResult) : readMask(sourceAt(inst, 0u));
+    IrU1 lane = binary ? maskBinary(inst, logicalOpcode, negateRhs, negateResult, false) : readMask(sourceAt(inst, 0u));
     if (!binary && negateResult) lane = IrU1(ir.LogicalNot(lane.Value()));
     IrU1 valid = readMaskValid(sourceAt(inst, 0u));
     if (binary) valid = IrU1(ir.LogicalAnd(valid.Value(), readMaskValid(sourceAt(inst, 1u)).Value()));
@@ -96,11 +96,21 @@ bool TranslationContext::emitScalar(const RdnaInstruction& inst) {
         return true;
     }
     case RdnaOpcode::SGetregB32: {
+        constexpr std::uint32_t HwId1 = 23u;
+        constexpr std::uint32_t HwId2 = 24u;
         const std::uint32_t field = inst.source0.value;
         const std::uint32_t offset = (field >> 6u) & 0x1fu;
         const std::uint32_t size = ((field >> 11u) & 0x1fu) + 1u;
-        if ((field & 0x3fu) != 1u || (offset + size > 10u && (offset != 23u || size != 1u))) {
-            throw std::runtime_error("s_getreg_b32 at pc " + std::to_string(inst.programCounter) + " reads hardware register " + std::to_string(field & 0x3fu) + " bits " + std::to_string(offset) + ".." + std::to_string(offset + size - 1u) + ": only the MODE round, denormal and status fields are modeled");
+        const std::uint32_t hardwareRegister = field & 0x3fu;
+        if (hardwareRegister == HwId1 || hardwareRegister == HwId2) {
+            if (offset + size > 32u) {
+                throw std::runtime_error("s_getreg_b32 at pc " + std::to_string(inst.programCounter) + " reads hardware register " + std::to_string(hardwareRegister) + " bits " + std::to_string(offset) + ".." + std::to_string(offset + size - 1u) + ": past the 32-bit register");
+            }
+            writeRawU32(inst.destination, IrU32(ir.Constant(0u)));
+            return true;
+        }
+        if (hardwareRegister != 1u || (offset + size > 10u && (offset != 23u || size != 1u))) {
+            throw std::runtime_error("s_getreg_b32 at pc " + std::to_string(inst.programCounter) + " reads hardware register " + std::to_string(hardwareRegister) + " bits " + std::to_string(offset) + ".." + std::to_string(offset + size - 1u) + ": only the MODE round, denormal and status fields are modeled");
         }
         const std::uint32_t mask = ((1u << size) - 1u) << offset;
         if ((rounding.unknown & mask) != 0u) {
@@ -125,7 +135,7 @@ bool TranslationContext::emitScalar(const RdnaInstruction& inst) {
         return true;
     }
     case RdnaOpcode::SWaitcnt:
-        emitWaitcnt();
+        emitWaitcnt((inst.rawWords[0] >> 23u) == 0x177u);
         return true;
     case RdnaOpcode::SAndSaveexecB32:
         sSaveexec(inst, IrOpcode::LogicalAnd, false, false, false);

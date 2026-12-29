@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cerrno>
@@ -16,6 +17,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #ifdef __linux__
 #include <link.h>
 #endif
@@ -30,6 +33,7 @@ static void Require(bool value, const std::source_location& location = std::sour
     std::abort();
 }
 extern "C" int APS5_VABI GuestDefaultScopeOnly(int a, int b) { return a * b; }
+extern "C" int GetModuleInfoExByHandle_nid_no_patch(KernelModule handle, ModuleInfoEx* info);
 template<typename TFunction>
 static bool ThrowsRuntimeError(TFunction function) {
     try {
@@ -216,6 +220,35 @@ int main(int argc, char** argv) {
     Require(dlopen_nid_postfix("anyps5-missing-module-for-test.prx", 2) == nullptr);
     const char* missing = dlerror_nid_postfix();
     Require(missing != nullptr && std::strstr(missing, "--module-dir") == nullptr);
+    Require(dlopen_nid_postfix(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10)), 2) == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t guardPageSize = sysInfo.dwPageSize;
+    auto* const guardedMemory = static_cast<char*>(VirtualAlloc(nullptr, 2 * guardPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(guardedMemory != nullptr);
+    DWORD previousProtect = 0;
+    Require(VirtualProtect(guardedMemory + guardPageSize, guardPageSize, PAGE_NOACCESS, &previousProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t guardPageSize = static_cast<std::size_t>(rawPageSize);
+    auto* const guardedMemory = static_cast<char*>(mmap(nullptr, 2 * guardPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardedMemory != MAP_FAILED);
+    Require(mprotect(guardedMemory + guardPageSize, guardPageSize, PROT_NONE) == 0);
+#endif
+    char* const unterminatedPath = guardedMemory + guardPageSize - 4;
+    std::memcpy(unterminatedPath, "abcd", 4);
+    Require(dlopen_nid_postfix(guardedMemory + guardPageSize, 2) == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
+    Require(dlopen_nid_postfix(unterminatedPath, 2) == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(guardedMemory, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardedMemory, 2 * guardPageSize) == 0);
+#endif
     void* mainSymbol = nullptr;
     const int mainResult = sceKernelDlsym(0, "GuestDefaultScopeOnly", &mainSymbol);
     std::fprintf(stderr, "sceKernelDlsym(0, GuestDefaultScopeOnly): result=0x%08x, symbol=%p\n", static_cast<unsigned>(mainResult), mainSymbol);
@@ -223,7 +256,13 @@ int main(int argc, char** argv) {
     using MainFunction = int (APS5_VABI *)(int, int);
     Require(reinterpret_cast<MainFunction>(mainSymbol)(6, 7) == 42);
     Require(sceKernelDlsym(0, "GuestDefaultScopeOnly", reinterpret_cast<void**>(static_cast<std::uintptr_t>(0x10))) == static_cast<int>(0x8002000eu));
-    Require(sceKernelDlsym(0, "anyps5_missing_main_symbol", &mainSymbol) == static_cast<int>(0x80020003u));
+    for (const int handle : {0, -1}) {
+        void* untouched = &mainSymbol;
+        *__error_nid_postfix() = 77;
+        Require(sceKernelDlsym(handle, "anyps5_missing_main_symbol", &untouched) == static_cast<int>(0x80020003u));
+        Require(*__error_nid_postfix() == 3);
+        Require(untouched == &mainSymbol);
+    }
     dlerror_nid_postfix();
 
     void* executable = dlopen_nid_postfix(nullptr, 2);
@@ -305,6 +344,19 @@ int main(int argc, char** argv) {
         Require(sceKernelLoadStartModule(path, 0, nullptr, 0, &loadOpt, &started) == static_cast<int>(0x80020016u) && started == -1);
         const int system = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &started);
         Require(system > 0 && started == 0);
+        const int reloaded = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
+        Require(reloaded > 0 && reloaded != system);
+        for (const int handle : {system, reloaded}) {
+            ModuleInfo info{};
+            info.st_size = sizeof(ModuleInfo);
+            Require(sceKernelGetModuleInfo(handle, &info) == 0);
+            Require(std::strstr(info.name, "anyps5-system-module-for-test") != nullptr);
+            ModuleInfoEx extended{};
+            extended.st_size = sizeof(ModuleInfoEx);
+            Require(GetModuleInfoExByHandle_nid_no_patch(handle, &extended) == 0 && extended.id == handle);
+            Require(std::strstr(extended.name, "anyps5-system-module-for-test") != nullptr);
+        }
+        Require(sceKernelStopUnloadModule(reloaded, 0, nullptr, 0, nullptr, nullptr) == 0);
         KernelUnloadModuleOpt unloadOpt{};
         int stopped = -1;
         Require(sceKernelStopUnloadModule(system, 0, nullptr, 1, nullptr, &stopped) == static_cast<int>(0x80020016u) && stopped == -1);

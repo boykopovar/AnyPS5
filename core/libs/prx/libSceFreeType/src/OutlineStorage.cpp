@@ -1,10 +1,30 @@
+// Ported from FreeType 2.13.3 src/base/ftoutln.c (FT_Outline_New and FT_Outline_Done).
+/****************************************************************************
+ *
+ * ftoutln.c
+ *
+ *   FreeType outline management (body).
+ *
+ * Copyright (C) 1996-2024 by
+ * David Turner, Robert Wilhelm, and Werner Lemberg.
+ *
+ * This file is part of the FreeType project, and may only be used,
+ * modified, and distributed under the terms of the FreeType project
+ * license, LICENSE.TXT.  By continuing to use, modify, or distribute
+ * this file you indicate that you have read the license and
+ * understand and accept it fully.
+ *
+ */
+
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_OUTLINE_H
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -16,12 +36,18 @@ namespace {
 FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
     if (!library) return nullptr;
     FT_Library host = nullptr;
-    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) NotImplemented_nid_no_patch(func);
+    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(func);
     return host;
 }
 
 bool ReadOutline(GuestOutline& copy, const GuestOutline* outline) {
-    return GuestCopyIn_nid_no_patch(&copy, outline, sizeof(copy)) && GuestWritable_nid_no_patch(const_cast<GuestOutline*>(outline), sizeof(copy));
+    if (!GuestCopyIn_nid_no_patch(&copy, outline, sizeof(copy))) return false;
+    const int saved = errno;
+    auto* target = const_cast<GuestOutline*>(outline);
+    const GuestArena::HostWrite guard(target, sizeof(copy));
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(target, sizeof(copy));
+    errno = saved;
+    return ok;
 }
 
 bool WriteOutline(GuestOutline* outline, const GuestOutline& value) {

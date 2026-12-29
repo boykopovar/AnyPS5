@@ -4,11 +4,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -717,6 +719,57 @@ AgcDriver::TraceThread::Total total(const char* scope, const char* stage, std::c
     return AgcDriver::TraceThread::Total{scope, stage, std::chrono::duration_cast<Clock::duration>(length), count};
 }
 
+void cpuTemperatureTests() {
+    struct Sensor {
+        std::atomic<int> reads{0};
+        std::atomic<int> finished{0};
+        std::promise<void> release;
+        std::shared_future<void> released{release.get_future()};
+    };
+    const auto sensor = std::make_shared<Sensor>();
+    auto temperature = std::make_unique<AgcDriver::OverlayCpuTemperature>([sensor]() -> std::optional<int> {
+        ++sensor->reads;
+        sensor->released.wait();
+        ++sensor->finished;
+        return 47;
+    });
+    const auto reached = [](const auto& condition) {
+        const auto deadline = Clock::now() + 10s;
+        while (!condition() && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        return condition();
+    };
+
+    auto frame = std::async(std::launch::async, [&] {
+        bool empty = true;
+        for (int sample = 0; sample < 3; ++sample) empty = !temperature->Sample() && empty;
+        return empty;
+    });
+    const bool returned = frame.wait_for(10s) == std::future_status::ready;
+    const bool started = reached([&] { return sensor->reads == 1; });
+    const bool empty = returned && !temperature->Sample();
+    const int blockedReads = sensor->reads;
+    sensor->release.set_value();
+    require(returned, "a frame waits for a blocked temperature sensor");
+    require(frame.get() && empty, "a temperature is shown before the first reading");
+    require(started && blockedReads == 1, "a blocked sensor is read " + std::to_string(blockedReads) + " times at once");
+    require(reached([&] { return temperature->Sample() == 47; }), "a finished reading is not shown");
+
+    const auto late = std::make_shared<Sensor>();
+    temperature = std::make_unique<AgcDriver::OverlayCpuTemperature>([late]() -> std::optional<int> {
+        ++late->reads;
+        late->released.wait();
+        ++late->finished;
+        return 48;
+    });
+    static_cast<void>(temperature->Sample());
+    const bool lateStarted = reached([&] { return late->reads == 1; });
+    temperature.reset();
+    const bool stillBlocked = late->finished == 0;
+    late->release.set_value();
+    require(lateStarted && stillBlocked, "the overlay waits for a blocked sensor when it is destroyed");
+    require(reached([&] { return late->finished == 1; }), "a reading does not finish after the overlay is destroyed");
+}
+
 void traceDeltaTests() {
     using AgcDriver::TraceThreadTotals;
     const std::vector<TraceThreadTotals> before{
@@ -1032,6 +1085,7 @@ int main(int argc, char* argv[]) {
         fullPanelLayoutTests();
         fontTests();
         widePanelTests();
+        cpuTemperatureTests();
         pageCycleTests();
         pageTwoComposeTests();
         overlayScaleRequestTests();

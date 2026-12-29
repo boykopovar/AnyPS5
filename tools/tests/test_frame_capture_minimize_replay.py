@@ -49,17 +49,38 @@ class ReplayLifecycleTests(unittest.TestCase):
                   "    if time.monotonic() >= deadline: raise RuntimeError('descendant did not start')\n"
                   "    time.sleep(.01)\n"
                   + ("time.sleep(10)\n" if timeout else "raise SystemExit(7)\n"))
+        if timeout:
+            wait = """real_wait = subprocess.Popen.wait
+checked = False
+def wait_after_start(process, timeout=None):
+    global checked
+    if not checked and timeout is not None:
+        checked = True
+        deadline = time.monotonic() + 3
+        while not ready.exists() and process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('descendant did not start before the replay wait')
+            time.sleep(.01)
+    return real_wait(process, timeout=timeout)
+"""
+            replay = """    with patch.object(subprocess.Popen, 'wait', wait_after_start):
+        try:
+            target.run_replay(command, stdout, stderr, 0.6)
+        except subprocess.TimeoutExpired:
+            assert checked, 'timeout occurred before the replay wait'
+        else:
+            raise AssertionError('replay did not time out')
+"""
+        else:
+            wait = ""
+            replay = "    assert target.run_replay(command, stdout, stderr, 5) == 7\n"
         return (
             "ready, marker, held = (root / name for name in ('child.pid', 'late.marker', 'held.file'))\n"
             f"command = [sys.executable, '-c', {parent!r}, str(ready), str(marker), str(held), str(root / 'parent.pid')]\n"
-            "with (root / 'replay.stdout').open('wb') as stdout, (root / 'replay.stderr').open('wb') as stderr:\n"
-            "    try:\n"
-            f"        code = target.run_replay(command, stdout, stderr, {0.6 if timeout else 5})\n"
-            "    except subprocess.TimeoutExpired:\n"
-            f"        assert {timeout!r}, 'normal replay timed out'\n"
-            "    else:\n"
-            f"        assert not {timeout!r} and code == 7, code\n"
-            "assert ready.exists(), 'descendant never reached the protected region'\n"
+            + wait
+            + "with (root / 'replay.stdout').open('wb') as stdout, (root / 'replay.stderr').open('wb') as stderr:\n"
+            + replay
+            + "assert ready.exists(), 'descendant never reached the protected region'\n"
             "held.unlink()\n"
             "time.sleep(1.1)\n"
             "assert not marker.exists(), 'descendant kept running after replay returned'\n"
@@ -358,7 +379,8 @@ for outcome in ('exit', 'timeout', 'interrupt'):
 
     def test_process_group_permission_failure_reaps_root_and_fails_closed(self):
         process = Mock(pid=123)
-        with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
+        with (patch.object(frame_capture_minimize.sys, "platform", "linux"),
+              patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True)):
             with patch.object(frame_capture_minimize.os, "killpg", side_effect=PermissionError("not allowed"), create=True):
                 with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "not allowed"):
                     frame_capture_minimize.drain_replay_group(process)
@@ -374,6 +396,61 @@ for outcome in ('exit', 'timeout', 'interrupt'):
                         frame_capture_minimize.drain_replay_group(process)
         self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0)])
         process.wait.assert_called_once_with(timeout=1)
+
+    def test_darwin_probe_retries_until_the_process_group_disappears(self):
+        process = Mock(pid=123)
+        with (
+            patch.object(frame_capture_minimize.sys, "platform", "darwin"),
+            patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True),
+            patch.object(frame_capture_minimize.os, "killpg", create=True,
+                         side_effect=[None, PermissionError("not allowed"), ProcessLookupError()]) as killpg,
+            patch.object(frame_capture_minimize.time, "sleep"),
+        ):
+            frame_capture_minimize.drain_replay_group(process)
+        self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0), call(123, 0)])
+        process.wait.assert_called_once()
+
+    def test_darwin_probe_does_not_accept_persistent_permission_failure(self):
+        process = Mock(pid=123)
+        denied = PermissionError("not allowed")
+        with (
+            patch.object(frame_capture_minimize.sys, "platform", "darwin"),
+            patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True),
+            patch.object(frame_capture_minimize.os, "killpg", create=True,
+                         side_effect=[None, denied, denied]) as killpg,
+            patch.object(frame_capture_minimize, "REPLAY_DRAIN_SECONDS", 1),
+            patch.object(frame_capture_minimize.time, "monotonic", side_effect=[0, 0, 0.5, 1]),
+            patch.object(frame_capture_minimize.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "group remains"):
+                frame_capture_minimize.drain_replay_group(process)
+        self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0), call(123, 0)])
+        process.wait.assert_called_once_with(timeout=1)
+
+    def test_darwin_initial_kill_permission_failure_still_checks_the_group(self):
+        for still_present in (False, True):
+            process = Mock(pid=123)
+            denied = PermissionError("not allowed")
+            final_probe = denied if still_present else ProcessLookupError()
+            with (
+                self.subTest(still_present=still_present),
+                patch.object(frame_capture_minimize.sys, "platform", "darwin"),
+                patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True),
+                patch.object(frame_capture_minimize.os, "killpg", create=True,
+                             side_effect=[denied, denied, final_probe]) as killpg,
+                patch.object(frame_capture_minimize, "REPLAY_DRAIN_SECONDS", 1),
+                patch.object(frame_capture_minimize.time, "monotonic", side_effect=[0, 0, 0.5, 1]),
+                patch.object(frame_capture_minimize.time, "sleep"),
+            ):
+                if still_present:
+                    with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "group remains"):
+                        frame_capture_minimize.drain_replay_group(process)
+                else:
+                    frame_capture_minimize.drain_replay_group(process)
+                self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0), call(123, 0)])
+                process.kill.assert_called_once()
+                process.wait.assert_called_once_with(timeout=1)
+
 
 if __name__ == "__main__":
     unittest.main()

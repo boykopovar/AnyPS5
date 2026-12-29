@@ -156,7 +156,7 @@ def main():
                 (case / "prx" / "provider.prx").write_bytes(module_with_symbol(True))
                 result, output = convert(case, windows)
                 assert result.returncode == 0 and output.exists(), result.stderr
-                warning = "Skipping SELF container: sce_module/libc.prx (unwrap it before relinking)"
+                warning = "Skipping SELF container: sce_module/libc.prx (SELF container has no inner ELF header)"
                 assert result.stdout.count(warning) == 1, result.stdout
                 assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"provider.prx.guest.prx"}
                 result, output = convert(case, windows, ["--exclude-sce-module", "libc.prx"])
@@ -201,7 +201,8 @@ def main():
             result, output = convert(case, windows)
             assert result.returncode == 0 and output.exists(), (result.stdout, result.stderr)
             assert "Skipping backup copy" not in result.stdout, result.stdout
-            assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"libSceFace.prx.esbak.guest.prx"}
+            assert "Using sce_module/libSceFace.prx.esbak for SELF container sce_module/libSceFace.prx" in result.stdout, result.stdout
+            assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"libSceFace.prx.guest.prx"}
 
             case = work / f"{windows}-ambiguous"
             for name in ("sce_module", "sce_modules", "prx"):
@@ -226,6 +227,14 @@ def main():
             result, output = convert(case, windows)
             assert result.returncode == 2 and "Ambiguous guest import" in result.stderr and "shared" in result.stderr, result.stderr
             assert not output.exists() and not (case / "app0").exists(), output
+
+            case = work / f"{windows}-shared-identical-aliases"
+            (case / "sce_module").mkdir(parents=True)
+            for name in ("libSceFace.prx", "libSceHand.prx"):
+                (case / "sce_module" / name).write_bytes(module_with_soname(name, True))
+            result, output = convert(case, windows)
+            assert result.returncode == 0 and output.exists(), (result.stdout, result.stderr)
+            assert {path.name for path in (case / "app0").rglob("*.guest.prx")} == {"libSceFace.prx.guest.prx", "libSceHand.prx.guest.prx"}
 
     print("Guest module directory integration tests passed")
 
