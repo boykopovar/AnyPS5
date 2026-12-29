@@ -1927,7 +1927,7 @@ VulkanDevice::VulkanDevice(CompileOnly options) : VulkanDevice(nullptr, true, op
 
 VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
-    if (!compileOnly) state->trophies = std::make_unique<TrophyOverlay>();
+    if (!compileOnly && TrophyNoticesEnabled(std::getenv("ANYPS5_TROPHY_NOTICES"))) state->trophies = std::make_unique<TrophyOverlay>();
     state->warm = options.warm;
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));

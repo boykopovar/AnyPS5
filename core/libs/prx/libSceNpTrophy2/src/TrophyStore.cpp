@@ -260,7 +260,12 @@ bool RecordUnlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t 
     auto& registry = listeners();
     std::lock_guard dispatching(registry.dispatch);
     if (newlyUnlocked) {
-        if (package) {
+        std::vector<Listener> current;
+        {
+            std::lock_guard lock(registry.mutex);
+            current = registry.entries;
+        }
+        if (!current.empty() && package) {
             unlock.gameTitle = package->title;
             if (const auto trophy = package->trophies.find(trophyId); trophy != package->trophies.end()) {
                 unlock.trophyName = trophy->second.name;
@@ -268,14 +273,9 @@ bool RecordUnlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t 
             }
             if (const auto icon = package->trophyIcons.find(trophyId); icon != package->trophyIcons.end()) unlock.icon = icon->second;
         }
-        if (unlock.gameTitle.empty()) {
+        if (!current.empty() && unlock.gameTitle.empty()) {
             static const auto app = GetAppTitle_nid_postfix();
             unlock.gameTitle = std::string_view(app.value, static_cast<std::size_t>(std::find(std::begin(app.value), std::end(app.value), '\0') - std::begin(app.value)));
-        }
-        std::vector<Listener> current;
-        {
-            std::lock_guard lock(registry.mutex);
-            current = registry.entries;
         }
         for (const auto& entry : current) {
             if (registered(registry, entry.id)) entry.callback(entry.context, unlock);

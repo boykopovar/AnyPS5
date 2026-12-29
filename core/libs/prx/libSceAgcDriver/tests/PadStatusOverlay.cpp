@@ -307,6 +307,17 @@ std::size_t glyphRuns(const std::string& line) {
 }
 
 void layoutTests() {
+    require(!AgcDriver::TrophyNoticesEnabled(nullptr) && !AgcDriver::TrophyNoticesEnabled("") && !AgcDriver::TrophyNoticesEnabled("0"), "trophy notices defaulted on");
+    require(AgcDriver::TrophyNoticesEnabled("1"), "trophy notices did not turn on");
+    for (const auto* invalid : {"01", "true", " 1", "2"}) {
+        bool refused = false;
+        try {
+            AgcDriver::TrophyNoticesEnabled(invalid);
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("ANYPS5_TROPHY_NOTICES") != std::string_view::npos;
+        }
+        require(refused, "invalid trophy notice setting accepted");
+    }
     NpTrophy2Unlock unlock{};
     const std::string longTitle(4096, 'W');
     unlock.gameTitle = longTitle;
@@ -318,6 +329,17 @@ void layoutTests() {
     require(trophy.rects.front().color == 0xff0c0807u, "the trophy notice has the wrong background");
     for (const auto& rect : trophy.rects) {
         require(rect.x >= 1360 && rect.y >= 60 && rect.x + rect.width <= 1860 && rect.y + rect.height <= 172, "a trophy notice drew outside the card");
+    }
+    for (const auto* label : {"Caf\xc3\xa9 e\xcc\x81", "\xe6\x97\xa5\xe6\x9c\xac\xe4\xb8\xad\xed\x95\x9c", "\xd0\x96 \xd8\xb9 \xd7\x90", ""}) {
+        unlock.trophyName = label;
+        unlock.gameTitle = label;
+        for (const VkExtent2D extent : {VkExtent2D{1280, 720}, VkExtent2D{3440, 1440}, VkExtent2D{800, 1280}}) {
+            const auto card = AgcDriver::DrawTrophy(unlock, extent);
+            require(!card.rects.empty(), "missing trophy card for a localized title");
+            for (const auto& rect : card.rects) {
+                require(rect.x >= card.bounds.x && rect.y >= card.bounds.y && rect.x + rect.width <= card.bounds.x + card.bounds.width && rect.y + rect.height <= card.bounds.y + card.bounds.height, "localized trophy overflow");
+            }
+        }
     }
     const std::vector<std::string> one{"P1 DUALSENSE  WIRED"};
     const auto big = AgcDriver::LayOutPadStatus(one, {1920, 1080}, OverlayCorner::TopLeft);

@@ -1215,7 +1215,18 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
         slot.rects = std::make_unique<Graphics::Buffer>(context, capacity * sizeof(OverlayRect), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         slot.capacity = capacity;
     }
-    std::memcpy(slot.rects->Bytes().data(), layout.rects.data(), layout.rects.size() * sizeof(OverlayRect));
+    auto* destinationBytes = slot.rects->Bytes().data();
+    if (layout.offsetX == 0 && layout.opacity == 1.0f) {
+        std::memcpy(destinationBytes, layout.rects.data(), layout.rects.size() * sizeof(OverlayRect));
+    } else {
+        for (auto rect : layout.rects) {
+            rect.x += layout.offsetX;
+            const auto alpha = std::max(1u, static_cast<std::uint32_t>((rect.color >> 24) * layout.opacity + 0.5f));
+            rect.color = (rect.color & 0xffffffu) | (alpha << 24);
+            std::memcpy(destinationBytes, &rect, sizeof(rect));
+            destinationBytes += sizeof(rect);
+        }
+    }
     const auto pass = renderPass(format, initialLayout, finalLayout);
     const auto drawing = pipeline(pass);
     VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};

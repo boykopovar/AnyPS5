@@ -3,13 +3,24 @@
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceNpTrophy2/include/TrophyPackage.hpp"
+#include "prx/libSceNpTrophy/include/Api.hpp"
+#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include <fstream>
 #include <algorithm>
 #include <cmath>
 
 namespace AgcDriver {
 
+bool TrophyNoticesEnabled(const char* value) {
+    const std::string_view mode = value ? value : "";
+    if (mode.empty() || mode == "0") return false;
+    if (mode == "1") return true;
+    throw std::runtime_error("ANYPS5_TROPHY_NOTICES must be 0 or 1");
+}
+
 OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
     OverlayLayout layout;
+    if (extent.width < 32 || extent.height < 32) return layout;
     const auto scale = std::min(extent.width / 1920.0, extent.height / 1080.0);
     const auto px = [scale](int value) { return static_cast<int>(std::lround(value * scale)); };
     const int left = static_cast<int>(extent.width) - px(560);
@@ -28,18 +39,20 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
     const std::span png(reinterpret_cast<const std::uint8_t*>(unlock.icon.data()), unlock.icon.size());
     const auto header = Decoder::Png::ParseHeader(png);
     const auto icon = header && header->width && header->height && header->width <= 4096 && header->height <= 4096 && png.size() <= 16 * 1024 * 1024 ? Decoder::Png::Decode(png) : std::nullopt;
+    const auto beforeIcon = layout.rects.size();
     if (icon && icon->width && icon->height) {
+        const auto side = std::min(icon->width, icon->height);
         for (int y = 0; y < 42; ++y) {
             for (int x = 0; x < 42; ++x) {
                 const int dx = std::max({0, 5 - x, x - 36});
                 const int dy = std::max({0, 5 - y, y - 36});
                 if (dx * dx + dy * dy > 36) continue;
-                const auto* p = icon->pixels.data() + 4 * ((y * icon->height / 42) * icon->width + x * icon->width / 42);
+                const auto* p = icon->pixels.data() + 4 * (((icon->height - side) / 2 + (2 * y + 1) * side / 84) * icon->width + (icon->width - side) / 2 + (2 * x + 1) * side / 84);
                 if (p[3]) rect(14 + x * 2, 14 + y * 2, 2, 2, p[0] | (p[1] << 8) | (p[2] << 16) | (std::uint32_t{p[3]} << 24));
             }
         }
     }
-    const int start = icon ? 120 : 28;
+    const int start = layout.rects.size() != beforeIcon ? 120 : 28;
     const auto text = [&](std::string_view value, int x, int y, int size, std::uint32_t color) {
         auto points = ImeHostText::DecodeUtf8Lenient(value.data(), std::min<std::size_t>(value.size(), 256), false);
         if (TrophyText(layout, points, x, y, size, color)) return;
@@ -74,23 +87,45 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
     return layout;
 }
 
+void TrophyOverlay::Enqueue(const NpTrophy2Unlock& unlock, const std::filesystem::path& package, std::uint64_t offset, std::uint64_t size) noexcept {
+    try {
+        std::lock_guard lock(mutex);
+        if (pending.size() >= 32) return;
+        pending.push_back({unlock, package, offset, size});
+        waiting.store(true);
+    } catch (const std::exception&) {
+        return;
+    }
+}
+
 TrophyOverlay::TrophyOverlay() {
     listener = NpTrophy2AddUnlockListener_nid_no_patch([](void* context, const NpTrophy2Unlock& unlock) {
-        auto& overlay = *static_cast<TrophyOverlay*>(context);
-        std::lock_guard lock(overlay.mutex);
-        overlay.pending.push_back(unlock);
-        overlay.waiting.store(true);
+        static_cast<TrophyOverlay*>(context)->Enqueue(unlock);
+    }, this);
+    NpTrophySetNoticeListener_nid_no_patch([](void* context, int id, const std::filesystem::path& package, std::uint64_t offset, std::uint64_t size) noexcept {
+        NpTrophy2Unlock unlock{};
+        unlock.trophyId = id;
+        static_cast<TrophyOverlay*>(context)->Enqueue(unlock, package, offset, size);
     }, this);
 }
 
 TrophyOverlay::~TrophyOverlay() {
+    NpTrophySetNoticeListener_nid_no_patch(nullptr, this);
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 }
 
 const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent) {
     using namespace std::chrono_literals;
     if (!shown.rects.empty()) {
-        if (std::chrono::steady_clock::now() < expires) return &shown;
+        const auto remaining = expires - std::chrono::steady_clock::now();
+        if (remaining > 0s) {
+            const auto elapsed = 4600ms - remaining;
+            const float fade = std::min(1.0f, std::chrono::duration<float>(std::min(elapsed, remaining)).count() / 0.3f);
+            shown.opacity = fade * fade * (3 - 2 * fade);
+            const float slide = std::max(0.0f, 1 - std::chrono::duration<float>(elapsed).count() / 0.4f);
+            shown.offsetX = static_cast<int>(std::lround(28 * shown.bounds.width / 500.0 * slide * slide));
+            return &shown;
+        }
         shown = {};
     }
     if (preparing.valid()) {
@@ -101,19 +136,32 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent) {
             return nullptr;
         }
         expires = std::chrono::steady_clock::now() + 4600ms;
-        return shown.rects.empty() ? nullptr : &shown;
+        return nullptr;
     }
     if (waiting.load()) {
-        NpTrophy2Unlock unlock;
+        Notice notice;
         {
             std::lock_guard lock(mutex);
-            unlock = std::move(pending.front());
+            notice = std::move(pending.front());
             pending.pop_front();
             waiting.store(!pending.empty());
         }
         try {
-            preparing = std::async(std::launch::async, DrawTrophy, std::move(unlock), extent);
-        } catch (const std::system_error&) {
+            preparing = std::async(std::launch::async, [item = std::move(notice), extent]() mutable {
+                std::string icon;
+                if (!item.package.empty()) {
+                    static const auto app = GetAppTitle_nid_postfix();
+                    item.unlock.gameTitle = std::string_view(app.value, std::find(std::begin(app.value), std::end(app.value), '\0'));
+                    if (item.size && item.size <= 16 * 1024 * 1024) {
+                        std::ifstream file(item.package, std::ios::binary);
+                        file.seekg(static_cast<std::streamoff>(item.offset));
+                        icon.resize(item.size);
+                        if (file.read(icon.data(), static_cast<std::streamsize>(item.size))) item.unlock.icon = icon;
+                    }
+                }
+                return DrawTrophy(item.unlock, extent);
+            });
+        } catch (const std::exception&) {
             return nullptr;
         }
     }

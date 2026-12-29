@@ -252,6 +252,8 @@ struct OverlayLayout {
     OverlayRect bounds;
     std::vector<OverlayRect> rects;
     std::int32_t scale = 1;
+    int offsetX = 0;
+    float opacity = 1.0f;
 };
 
 const std::array<std::uint8_t, OverlayMetrics::GlyphHeight>& OverlayGlyph(char character);

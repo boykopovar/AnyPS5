@@ -8,6 +8,7 @@
 
 namespace AgcDriver {
 
+bool TrophyNoticesEnabled(const char* value);
 OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent);
 bool TrophyText(OverlayLayout& layout, std::u32string_view points, int x, int y, int size, std::uint32_t color);
 
@@ -18,8 +19,15 @@ public:
     const OverlayLayout* Current(VkExtent2D extent);
 
 private:
+    struct Notice {
+        NpTrophy2Unlock unlock;
+        std::filesystem::path package;
+        std::uint64_t offset = 0;
+        std::uint64_t size = 0;
+    };
+    void Enqueue(const NpTrophy2Unlock& unlock, const std::filesystem::path& package = {}, std::uint64_t offset = 0, std::uint64_t size = 0) noexcept;
     std::mutex mutex;
-    std::deque<NpTrophy2Unlock> pending;
+    std::deque<Notice> pending;
     std::atomic<bool> waiting{false};
     std::future<OverlayLayout> preparing;
     OverlayLayout shown;

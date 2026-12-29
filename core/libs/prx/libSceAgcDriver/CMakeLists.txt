@@ -743,6 +743,7 @@ target_include_directories(libSceAgcDriver INTERFACE
 )
 
 target_link_libraries(libSceAgcDriver PRIVATE
+        libSceNpTrophy
         libSceNpTrophy2
         freetype
         shader_recompiler_agc_driver
