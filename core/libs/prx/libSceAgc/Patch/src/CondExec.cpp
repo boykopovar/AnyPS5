@@ -17,11 +17,11 @@ bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& 
         return false;
     }
     const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(words.data(), cmd, sizeof(words));
     std::uint32_t header = 0;
-    const bool headerCopied = GuestCopyIn_nid_no_patch(&header, cmd, sizeof(header));
-    const bool copied = headerCopied && GuestCopyIn_nid_no_patch(words.data(), cmd, sizeof(words));
+    const bool headerReadable = copied || GuestCopyIn_nid_no_patch(&header, cmd, sizeof(header));
     errno = savedErrno;
-    if (!headerCopied) GuestFault_nid_no_patch(function);
+    if (!headerReadable) GuestFault_nid_no_patch(function);
     return copied && ((words[0] >> 8u) & 0xffu) == 0x22u;
 }
 
