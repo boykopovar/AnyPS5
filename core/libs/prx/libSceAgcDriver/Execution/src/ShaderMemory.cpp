@@ -935,7 +935,12 @@ void ShaderMemory::ProvideLinkWords(const ShaderRecompiler::SrtGuestWords& words
                 const auto base = cursor & ~static_cast<std::uint64_t>(PageBytes - 1);
                 const auto index = static_cast<std::size_t>((cursor % PageBytes) / sizeof(std::uint32_t));
                 const auto run = static_cast<std::size_t>(std::min<std::uint64_t>((address + bytes - cursor) / sizeof(std::uint32_t), PageWords - index));
-                page(base).kept.SetRun(index, run);
+                auto& marked = page(base);
+                marked.kept.SetRun(index, run);
+                for (std::size_t word = 0; word < run; ++word) {
+                    marked.read.Clear(index + word);
+                    marked.recent.Clear(index + word);
+                }
                 cursor += static_cast<std::uint64_t>(run) * sizeof(std::uint32_t);
             }
         }
@@ -943,20 +948,21 @@ void ShaderMemory::ProvideLinkWords(const ShaderRecompiler::SrtGuestWords& words
     }
 }
 
-bool ShaderMemory::MatchesLinkWords(const ShaderRecompiler::SrtGuestWords& words) const {
+bool ShaderMemory::MatchesLinkWords(std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> blocks) const {
     const auto regions = Regions();
-    std::size_t at = 0;
-    for (const auto& [address, count] : words.runs) {
-        for (std::size_t word = 0; word < count && at + word < words.words.size(); ++word) {
-            const auto wordAddress = address + word * sizeof(std::uint32_t);
+    for (const auto& block : blocks) {
+        std::size_t at = 0;
+        for (const auto& [address, count] : block->runs) {
+            const auto end = address + static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
             for (const auto& region : regions) {
-                if (wordAddress < region.guestAddress || wordAddress + sizeof(std::uint32_t) > region.guestAddress + region.bytes.size()) continue;
-                std::uint32_t value;
-                std::memcpy(&value, region.bytes.data() + (wordAddress - region.guestAddress), sizeof(value));
-                if (value != words.words[at + word]) return false;
+                const auto low = std::max(address, region.guestAddress);
+                const auto high = std::min(end, region.guestAddress + region.bytes.size());
+                if (low >= high || at + count > block->words.size()) continue;
+                const auto first = static_cast<std::size_t>((low - address) / sizeof(std::uint32_t));
+                if (std::memcmp(region.bytes.data() + (low - region.guestAddress), block->words.data() + at + first, static_cast<std::size_t>(high - low)) != 0) return false;
             }
+            at += count;
         }
-        at += count;
     }
     return true;
 }

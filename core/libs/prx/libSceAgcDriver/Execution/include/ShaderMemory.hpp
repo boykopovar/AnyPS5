@@ -66,7 +66,7 @@ public:
     static constexpr std::size_t KeepBytes = 256;
     bool KeepTable(std::uint64_t address);
     void ProvideLinkWords(const ShaderRecompiler::SrtGuestWords& words);
-    [[nodiscard]] bool MatchesLinkWords(const ShaderRecompiler::SrtGuestWords& words) const;
+    [[nodiscard]] bool MatchesLinkWords(std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> blocks) const;
     static std::uint64_t TablesKept();
     ShaderMemory(const ShaderMemory&) = delete;
     ShaderMemory& operator=(const ShaderMemory&) = delete;

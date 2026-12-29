@@ -2070,9 +2070,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(Shade
             }
             auto capture = memory.Capture(invocation);
             if (linking != nullptr && *linking != nullptr) {
-                for (const auto& dependency : (*linking)->dependencies) {
-                    if (!memory.MatchesLinkWords(*dependency)) throw std::runtime_error("AGC driver: the captured words of a linked table differ from the words its link read");
-                }
+                if (!memory.MatchesLinkWords((*linking)->dependencies)) throw std::runtime_error("AGC driver: the captured words of a linked table differ from the words its link read");
             }
             retry.Succeeded();
             return capture;
