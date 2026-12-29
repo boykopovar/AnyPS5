@@ -19,8 +19,10 @@ bool DrawTargetHistory::Redrawn(const Graphics::State& state, std::uint64_t flip
         std::erase_if(uses, [&](const auto& entry) { return flips - entry.second.last > RecentFlips; });
         pruneAt = std::max(PruneAt, uses.size() * 2u);
     }
+    bool noted = false;
     bool redrawn = true;
     const auto noteLayers = [&](std::uint64_t address, std::uint32_t mip, std::uint32_t slice, std::uint32_t layers) {
+        noted = true;
         for (std::uint32_t layer = 0; layer < std::max(layers, 1u); ++layer) redrawn = note({address, mip, slice + layer}, flips) && redrawn;
     };
     for (const auto& color : state.colors) {
@@ -32,7 +34,7 @@ bool DrawTargetHistory::Redrawn(const Graphics::State& state, std::uint64_t flip
         if (state.depthWrite) noteLayers(depth.address, 0u, depth.firstSlice, depth.layers);
         if (Graphics::StencilWrites(state)) noteLayers(depth.stencilAddress, 0u, depth.firstSlice, depth.layers);
     }
-    return redrawn;
+    return noted && redrawn;
 }
 
 }
