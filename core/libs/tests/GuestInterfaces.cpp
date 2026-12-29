@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -358,6 +359,75 @@ static std::vector<HostInterfaceAddress> HostSnapshot() {
     return entries;
 }
 
+static bool CheckNames() {
+    GuestInterfaceAddress* list = nullptr;
+    Require(getifaddrs_nid_postfix(&list) == 0);
+    std::size_t links = 0;
+    std::uint32_t largest = 0;
+    bool resolved = true;
+    for (auto* item = list; item; item = item->next) {
+        const auto* address = static_cast<const std::uint8_t*>(item->address);
+        if (address[1] != 18) continue;
+        ++links;
+        std::uint16_t index = 0;
+        std::memcpy(&index, address + 2, sizeof(index));
+        largest = std::max<std::uint32_t>(largest, index);
+        *__error_nid_postfix() = 77;
+        const bool found = if_nametoindex_nid_postfix(item->name) == index;
+        Require(!found || *__error_nid_postfix() == 77);
+        std::array<char, 17> name;
+        name.fill('#');
+        const bool named = if_indextoname_nid_postfix(index, name.data()) == name.data();
+        if (!found || !named) {
+            resolved = false;
+            continue;
+        }
+        Require(*__error_nid_postfix() == 0);
+        std::array<char, 17> expected{};
+        std::copy_n(item->name, std::strlen(item->name), expected.begin());
+        expected.back() = '#';
+        Require(name == expected);
+    }
+    freeifaddrs_nid_postfix(list);
+    Require(links != 0);
+    std::array<char, 16> untouched;
+    untouched.fill('#');
+    for (const std::uint32_t index : {std::uint32_t{0}, largest + 1000, 0x10000 + largest}) {
+        *__error_nid_postfix() = 0;
+        Require(if_indextoname_nid_postfix(index, untouched.data()) == nullptr);
+        Require(*__error_nid_postfix() == 6 && std::count(untouched.begin(), untouched.end(), '#') == 16);
+    }
+    for (const char* name : {"", "no-such-link", "a-name-longer-than-any-interface-name"}) {
+        *__error_nid_postfix() = 0;
+        Require(if_nametoindex_nid_postfix(name) == 0 && *__error_nid_postfix() == 6);
+    }
+    return resolved;
+}
+
+static std::uint32_t FirstLinkIndex() {
+    GuestInterfaceAddress* list = nullptr;
+    Require(getifaddrs_nid_postfix(&list) == 0);
+    std::uint16_t index = 0;
+    for (auto* item = list; item && index == 0; item = item->next) {
+        const auto* address = static_cast<const std::uint8_t*>(item->address);
+        if (address[1] == 18) std::memcpy(&index, address + 2, sizeof(index));
+    }
+    freeifaddrs_nid_postfix(list);
+    Require(index != 0);
+    return index;
+}
+
+template <typename TAction>
+static void RequireFault(TAction action) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::exception&) {
+        faulted = true;
+    }
+    Require(faulted);
+}
+
 int main() {
     std::array<void*, 10> api{};
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -479,6 +549,14 @@ int main() {
 #if defined(__linux__) || defined(__APPLE__)
     Require(linkChecked);
 #endif
+    bool named = false;
+    for (unsigned attempt = 0; attempt < 3 && !named; ++attempt) named = CheckNames();
+    Require(named);
+    auto* const unmapped = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x10));
+    for (char* name : {static_cast<char*>(nullptr), unmapped}) {
+        RequireFault([&] { if_nametoindex_nid_postfix(name); });
+        RequireFault([&] { if_indextoname_nid_postfix(FirstLinkIndex(), name); });
+    }
     GuestInterfaceAddress* released = nullptr;
     Require(getifaddrs_nid_postfix(&released) == 0 && released != nullptr);
     free_nid_postfix(released);

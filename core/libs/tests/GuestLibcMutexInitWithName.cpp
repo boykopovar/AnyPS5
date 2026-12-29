@@ -30,7 +30,9 @@ int main() {
     Require(_Mtx_lock_nid_postfix(&mutex) == success);
     Require(_Mtx_lock_nid_postfix(&mutex) == busy);
     Require(_Mtx_trylock_nid_postfix(&mutex) == busy);
-    RequireThrows<std::logic_error>([&] { _Mtx_destroy_nid_postfix(&mutex); });
+    void* const locked = mutex;
+    _Mtx_destroy_nid_postfix(&mutex);
+    Require(mutex == locked);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     _Mtx_destroy_nid_postfix(&mutex);
     Require(_Mtx_trylock_nid_postfix(&mutex) == 4);

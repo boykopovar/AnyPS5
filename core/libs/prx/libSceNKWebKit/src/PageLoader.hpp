@@ -69,6 +69,7 @@
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -97,7 +98,7 @@ struct WebProcess {
     ~WebProcess();
 
     bool launched = false;
-    bool running = false;
+    std::atomic<bool> running = false;
     std::int32_t identifier = 0;
     Retained<Object> context;
     std::vector<Page*> pages;
@@ -111,7 +112,7 @@ struct WebProcess {
     std::deque<std::function<void()>> waitingMessages;
 
     void DidAnswerSynchronousMessage();
-    std::uint64_t Ask(Answer answer);
+    std::optional<std::uint64_t> Ask(Answer& answer);
     void AnswerQuestion(std::uint64_t question);
     void AnswerOpenQuestions();
     void End();
@@ -219,6 +220,8 @@ private:
     using Message = std::function<void(PageLoader&)>;
 
     struct Link {
+        explicit Link(Page* page) : page(page) {}
+
         Page* page;
         Load document;
         DecodedDocument emptyDocument;
@@ -227,6 +230,7 @@ private:
         std::size_t pendingDeliveries = 0;
         std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
         std::uint64_t lastPresentationTimer = 0;
+        std::atomic<std::size_t> waitingTasks = 0;
 
         void Show(Load load);
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
@@ -258,6 +262,7 @@ private:
     void startSettings();
     void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
+    std::shared_ptr<WebProcess> replaceProcess(std::shared_ptr<WebProcess> next);
     void dispatchInOrder(std::function<void()> message);
     void runInOrder(std::function<void()> task);
     std::function<void()> deliveryOf(Message message) const;
