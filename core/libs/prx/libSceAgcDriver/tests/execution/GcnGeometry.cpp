@@ -214,7 +214,12 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     const auto geometry = Points();
     std::uint32_t cursor = 0;
     auto exporter = Compile(target, ShaderStage::Vertex, GcnExport, RingUserData, cursor, geometry);
+    auto rerouted = geometry;
+    rerouted.exports[1].target = 0x21u;
+    auto reroutedCursor = cursor;
+    auto reroutedProgram = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, reroutedCursor, rerouted);
     auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry);
+    Require(reroutedCursor == cursor, "the rerouted geometry program takes other push constants");
     auto fragment = Compile(target, ShaderStage::Fragment, PixelCode, {}, cursor, geometry);
     for (std::size_t i = 0; i < Pixels.size(); i += 4) {
         for (std::size_t c = 0; c < 4; ++c) Pixels[i + c] = std::byte{Background[c]};
@@ -253,8 +258,26 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {0.25f, 0.25f, 0.25f, 0.25f};
-    device.Draw(state, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true, 0, 0}, shaders);
+    auto reroutedShaders = shaders;
+    reroutedShaders[1].program = &reroutedProgram;
+    const auto draw = [&](std::span<const AgcDriver::Graphics::CompiledShader> stages) {
+        device.Draw(state, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true, 0, 0}, stages);
+    };
+    const auto requireRefused = [&](const std::string& when) {
+        std::string reason;
+        try {
+            draw(reroutedShaders);
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
+        Require(reason.find("graphics interfaces disagree at location 0") != std::string::npos, "a geometry program without the pixel program's input was not refused for it " + when + ": " + reason);
+        Require(device.KnownDrawRejection(state, reroutedShaders).has_value(), "the refused geometry program was not remembered " + when);
+        Require(!device.KnownDrawRejection(state, shaders).has_value(), "a geometry program took the refusal of another one with the same export and pixel programs " + when);
+    };
+    requireRefused("before the valid draw");
+    draw(shaders);
     device.WaitIdle();
+    requireRefused("after the valid draw");
     for (const auto [centre, red, name] : {std::tuple{-0.5f, 80u, "first"}, std::tuple{0.5f, 48u, "second"}}) {
         for (const auto [dx, dy] : {std::pair{0.0f, 0.0f}, std::pair{-0.15f, 0.0f}, std::pair{0.15f, 0.0f}, std::pair{0.0f, -0.15f}, std::pair{0.0f, 0.15f}}) {
             const auto pixel = PixelAt(centre + dx, dy);
