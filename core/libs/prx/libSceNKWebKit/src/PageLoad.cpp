@@ -51,6 +51,7 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
@@ -190,6 +191,7 @@ const void* APS5_VABI WKViewCreate(const void* configurationRef) {
     auto page = Make<Page>();
     page->configuration = configuration;
     page->backForwardList = Make<BackForwardList>();
+    page->allowsRemoteInspection = ProgramWebKitVersion() != WebKitVersion::V616 || JSRemoteInspectorGetInspectionEnabledByDefault();
     page->isControlledByAutomation = related && related->isControlledByAutomation;
     auto view = Make<View>(Retained<Object>::Share(page.Get()));
     const bool startsInUse = ViewsStartInUse();

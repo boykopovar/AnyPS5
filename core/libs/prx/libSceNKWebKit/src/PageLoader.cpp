@@ -375,6 +375,21 @@ void ThrowOnMainRunLoop(const FirstError& error) {
     if (error) DispatchOnMainRunLoop([error] { error.Throw(); });
 }
 
+void RunOnMainRunLoop(std::function<void()> task) {
+    if (_ZN3WTF13isMainRunLoopEv()) task();
+    else DispatchOnMainRunLoop(std::move(task));
+}
+
+std::shared_ptr<DocumentLoad> MakeLoad() {
+    return {new DocumentLoad, [](DocumentLoad* load) { RunOnMainRunLoop([load] { delete load; }); }};
+}
+
+void Read(DocumentLoad& load, const std::string& address, const char* function) {
+    load.source.url = ParseURL(address).url;
+    load.content = ReadDocument(load.source, load.settings, function);
+    if (!load.content.decoded.usesDefaultEncoding) RequireEncoding(load, function);
+}
+
 }  // namespace
 
 WebProcess::~WebProcess() {
@@ -408,6 +423,27 @@ void WebProcess::AnswerOpenQuestions() {
 void PageLoader::Link::Show(Load load) {
     if (document && document->content.document) Dom::LeavePage(*document->content.document);
     document = std::move(load);
+}
+
+void PageLoader::Link::ForgetDocuments() {
+    Show(nullptr);
+    if (!page) return;
+    page->loader->policyLoad = nullptr;
+    page->loader->provisionalLoad = nullptr;
+}
+
+PageLoader::MessageHold::MessageHold(std::shared_ptr<Link> link) : link(std::move(link)) {
+    if (!_ZN3WTF13isMainRunLoopEv()) DispatchOnMainRunLoop([link = this->link] { ++link->messageHolds; });
+}
+
+PageLoader::MessageHold::~MessageHold() noexcept(false) {
+    if (_ZN3WTF13isMainRunLoopEv()) return;
+    DispatchOnMainRunLoop([link = std::move(link)] {
+        if (--link->messageHolds) return;
+        FirstError error;
+        for (const auto& message : std::exchange(link->heldMessages, {})) error.Keep(message);
+        error.Throw();
+    });
 }
 
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
@@ -459,21 +495,25 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     if (page.customTextEncodingName && !page.customTextEncodingName->empty())
         NotImplemented_nid_no_patch((std::string(function) + ": a custom text encoding").c_str());
 
-    auto load = std::make_shared<DocumentLoad>();
+    auto load = MakeLoad();
     load->url = request.text;
     load->mimeType = mimeType;
-    load->source = {data, encoding ? *encoding : std::u16string(), request.url, isMarkup, std::u16string(mimeType.begin(), mimeType.end())};
+    load->source = {data, encoding ? *encoding : std::u16string(), {}, isMarkup, std::u16string(mimeType.begin(), mimeType.end())};
     load->settings = documentSettings();
-    load->content = ReadDocument(load->source, load->settings, function);
-    if (!load->content.decoded.usesDefaultEncoding) RequireEncoding(*load, function);
     load->usesNetwork = IsOfNetwork(request);
+    const bool isOnMainRunLoop = _ZN3WTF13isMainRunLoopEv();
+    if (isOnMainRunLoop) Read(*load, baseURL, function);
 
+    const MessageHold hold(link);
     if (!hasRunningProcess()) launchProcess(function);
     load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({lastNavigationID, std::move(baseURL)});
-    post([load = Load(std::move(load))](PageLoader& loader) { loader.webPageLoadData(load); });
+    pageLoadState.SetPendingAPIRequest({lastNavigationID, baseURL});
+    post([load = Load(std::move(load)), address = std::move(baseURL), isRead = isOnMainRunLoop, function](PageLoader& loader) {
+        if (!isRead) Read(*load, address, function);
+        loader.webPageLoadData(load);
+    });
 }
 
 void PageLoader::StopLoading() {
@@ -503,10 +543,7 @@ void PageLoader::Close() {
         if (link->page) link->page->loader->isWebPageClosed = true;
         DispatchOnMainRunLoop([link] {
             DispatchOnMainRunLoop([link] {
-                link->Show(nullptr);
-                if (!link->page) return;
-                link->page->loader->policyLoad = nullptr;
-                link->page->loader->provisionalLoad = nullptr;
+                link->ForgetDocuments();
             });
         });
         closing->shutdownPreventingScopes -= shutdownPreventingScope;
@@ -639,11 +676,15 @@ bool PageLoader::HasReadableWebPage() const {
 }
 
 void PageLoader::post(std::function<void(PageLoader&)> message) {
-    DispatchOnMainRunLoop([link = link, sender = std::weak_ptr(process), message = std::move(message)] {
+    std::function<void()> deliver = [link = link, sender = std::weak_ptr(process), message = std::move(message)] {
         const auto sending = sender.lock();
         if (!link->page || link->page->isClosed || !sending || !sending->running) return;
         const auto protectedPage = Retained<Page>::Share(link->page);
         message(*protectedPage->loader);
+    };
+    DispatchOnMainRunLoop([link = link, deliver = std::move(deliver)] {
+        if (link->messageHolds) link->heldMessages.push_back(deliver);
+        else deliver();
     });
 }
 
@@ -739,9 +780,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
     page.inspector->page = nullptr;
-    policyLoad = nullptr;
-    provisionalLoad = nullptr;
-    link->Show(nullptr);
+    RunOnMainRunLoop([link = link] { link->ForgetDocuments(); });
     FirstError error;
     error.Keep([this] { endQuestions(); });
     pageLoadState.Reset();
@@ -789,6 +828,7 @@ void PageLoader::setUpPolicyListener(const Load& load, FramePolicyListener& list
     if (activeListener) activeListener->Answer(FramePolicyListener::Decision::Ignore);
     activeListener = Retained<FramePolicyListener>::Share(&listener);
     listener.completionHandler = [link = link, load](FramePolicyListener& answered) {
+        const MessageHold hold(link);
         const auto protectedPage = Retained<Page>::Share(link->page);
         const auto protectedListener = Retained<FramePolicyListener>::Share(&answered);
         auto& loader = *protectedPage->loader;
