@@ -816,6 +816,19 @@ static void CheckThrdAbort(const char* executable) {
 static void CheckZeroedMutexAndCondition() {
     void* unowned = nullptr;
     Require(_Mtx_unlock_nid_postfix(&unowned) == success);
+    _Mtx_destroy_nid_postfix(&unowned);
+    void* condition = nullptr;
+    void* destroyedCondition = nullptr;
+    Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_init_nid_postfix(&destroyedCondition) == success);
+    _Cnd_destroy_nid_postfix(&destroyedCondition);
+    const Xtime past{};
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(nullptr, &unowned); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&destroyedCondition, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, nullptr, &past); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, &unowned, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, &condition, &past); });
+    Require(_Cnd_wait_nid_postfix(&destroyedCondition, &unowned) == success);
+    _Cnd_destroy_nid_postfix(&condition);
     for (int round = 0; round < 50; ++round) {
         void* mutex = nullptr;
         void* condition = nullptr;

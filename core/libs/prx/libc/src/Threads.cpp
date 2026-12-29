@@ -385,12 +385,24 @@ bool CreateInZeroedHandle(void** handle) {
     if (!handle || __atomic_load_n(handle, __ATOMIC_ACQUIRE)) return true;
     const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
     if (!slotWrite.Open() || !GuestWritable_nid_no_patch(handle, sizeof(*handle))) return true;
-    auto* created = new (std::nothrow) TObject();
-    if (!created) return false;
+    std::unique_ptr<TObject> created;
+    try {
+        created = std::make_unique<TObject>();
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     void* expected = nullptr;
-    if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        delete created;
+    if (__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created.get()), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        created.release();
     return true;
+}
+
+bool ReadyToWait(void** conditionHandle, void** mutexHandle, const char* function) {
+    const bool condition = !DestroyedCondition(conditionHandle) && CreateInZeroedHandle<DinkumwareCondition>(conditionHandle);
+    if (condition) ResolveCondition(conditionHandle, function);
+    const bool mutex = !DestroyedMutex(mutexHandle) && CreateInZeroedHandle<DinkumwareMutex>(mutexHandle);
+    if (mutex) ResolveMutex(mutexHandle, function);
+    return condition && mutex;
 }
 
 bool IsOwnedByCaller(const DinkumwareMutex* mutex) {
@@ -645,8 +657,7 @@ void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Cnd_wait_nid_no_patch(void** conditionHandle, void** mutexHandle) {
-    if (DestroyedCondition(conditionHandle) || DestroyedMutex(mutexHandle) ||
-        !CreateInZeroedHandle<DinkumwareCondition>(conditionHandle) || !CreateInZeroedHandle<DinkumwareMutex>(mutexHandle))
+    if (!ReadyToWait(conditionHandle, mutexHandle, "_Cnd_wait"))
         return threadSuccess;
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_wait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_wait");
@@ -672,8 +683,7 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
 }
 
 int APS5_VABI _Cnd_timedwait_nid_no_patch(void** conditionHandle, void** mutexHandle, const Xtime* target) {
-    if (DestroyedCondition(conditionHandle) || DestroyedMutex(mutexHandle) ||
-        !CreateInZeroedHandle<DinkumwareCondition>(conditionHandle) || !CreateInZeroedHandle<DinkumwareMutex>(mutexHandle))
+    if (target && !ReadyToWait(conditionHandle, mutexHandle, "_Cnd_timedwait"))
         return threadError;
     if (!target)
         APS5_INVALID_ARG_EX;
