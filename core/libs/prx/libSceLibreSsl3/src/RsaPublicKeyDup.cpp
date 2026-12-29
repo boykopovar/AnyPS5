@@ -15,7 +15,7 @@ extern "C" {
 LibreSsl3Rsa* APS5_VABI RSAPublicKey_dup_nid_postfix(const LibreSsl3Rsa* rsa) {
     if (!rsa) return nullptr;
     LibreSsl3Rsa localRsa{};
-    if (!GuestCopyIn_nid_no_patch(&localRsa, rsa, sizeof(localRsa))) return nullptr;
+    if (!GuestCopyIn_nid_no_patch(&localRsa, rsa, sizeof(localRsa))) GuestFault_nid_no_patch(__func__);
     if (!localRsa.n || !localRsa.e) return nullptr;
     auto* copy = static_cast<LibreSsl3Rsa*>(calloc_nid_postfix(1, sizeof(LibreSsl3Rsa)));
     if (!copy) return nullptr;
