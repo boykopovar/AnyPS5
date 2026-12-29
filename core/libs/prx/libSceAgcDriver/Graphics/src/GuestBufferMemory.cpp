@@ -5587,7 +5587,38 @@ SnapshotStats& Snapshots() {
     return stats;
 }
 
+bool verifiesSpaceUpdates() {
+    static const bool verifies = std::getenv("APS5_VERIFY_SPACE_UPDATE") != nullptr;
+    return verifies;
+}
+
+[[noreturn]] void failImportLookup(const char* what, std::uint64_t begin, std::uint64_t end) {
+    std::fprintf(stderr, "FATAL: retired import lookup: %s at 0x%llx-0x%llx\n", what, static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end));
+    std::fflush(stderr);
+    std::abort();
+}
+
+std::pair<std::uint64_t, std::uint64_t> registeredExtent(std::uint64_t address, std::uint64_t end) {
+    std::pair extent{address, end};
+    if (address >= end) return extent;
+    if (const auto first = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false)) extent.first = std::min<std::uint64_t>(address, first->address);
+    if (const auto last = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(end - 1), false)) extent.second = std::max<std::uint64_t>(end, last->address + last->bytes);
+    return extent;
+}
+
+void verifyRetired(const HostImports& imports, std::uint64_t address, std::uint64_t end, const std::pair<std::uint64_t, std::uint64_t>& extent) {
+    for (const auto& [base, entry] : imports.imports) {
+        if (!holdsRangeOver(entry, address, end)) continue;
+        for (const auto& range : entry.ranges) {
+            if (range->address >= end || address >= range->address + range->bytes || GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(range->address), false) != range) continue;
+            if (registeredExtent(address, end) == extent) failImportLookup("an import still holds a range that is being released", entry.base, entry.base + entry.bytes);
+        }
+    }
+}
+
 bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_t end) {
+    const bool every = address >= end || RuntimeSwitches::Set(RuntimeSwitch::NoRetireImportLookup);
+    const auto extent = registeredExtent(address, end);
     GuestAllocations::Lease lease;
     bool leased = false;
     bool retired = false;
@@ -5595,7 +5626,9 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
         bool needed = false;
         {
             std::lock_guard importsLock(imports.mutex);
-            for (auto it = imports.imports.begin(); it != imports.imports.end();) {
+            auto it = every ? imports.imports.begin() : imports.imports.lower_bound(extent.first);
+            if (!every && it != imports.imports.begin() && std::prev(it)->second.base + std::prev(it)->second.bytes > extent.first) --it;
+            while (it != imports.imports.end() && (every || it->first < extent.second)) {
                 if (!holdsRangeOver(it->second, address, end)) {
                     ++it;
                     continue;
@@ -5609,6 +5642,7 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
                 it = next;
                 retired = true;
             }
+            if (!needed && !every && verifiesSpaceUpdates()) verifyRetired(imports, address, end, extent);
         }
         if (!needed) break;
         lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();

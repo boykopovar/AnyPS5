@@ -1689,6 +1689,34 @@ void importPiecesOverAllocationLimitTests(const Context& context) {
     SetHostImportMaxBytes(0);
 }
 
+void retireImportLookupTests(const Context& context) {
+    const bool before = RuntimeSwitches::Set(RuntimeSwitch::NoRetireImportLookup);
+    for (const bool lookup : {true, false}) {
+        RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, !lookup);
+        for (const std::size_t cell : {2u, 3u, 5u}) {
+            WindowedRange range(context, 2 * WindowedRange::piece, 6);
+            const auto first = range.First();
+            SetHostImportMaxBytes(2 * range.window);
+            {
+                GuestBufferMemory leased(range.importing);
+                leased.AcquireRegistered();
+                leased.Upload(true);
+                leased.WriteBack();
+            }
+            const auto* low = ExistingHostImportFor(range.importing, first, 16);
+            const auto* high = ExistingHostImportFor(range.importing, first + 5 * range.window, 16);
+            Require(low != nullptr && high != nullptr && low != high, "a range over the allocation limit was not imported in pieces");
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Unmap(reinterpret_cast<const void*>(first + cell * range.window), range.window, [](const void*, std::size_t, const void*, bool) {});
+            }
+            for (std::size_t at = 0; at < 6; ++at) Require(ExistingHostImportFor(range.importing, first + at * range.window, 16) == nullptr, std::string(lookup ? "the lookup" : "the walk over every import") + " left an import that holds a range being unmapped (cell " + std::to_string(cell) + ", import of cell " + std::to_string(at) + ")");
+            SetHostImportMaxBytes(0);
+        }
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, before);
+}
+
 // Two uses across neighbouring cell edges of one range, each in a build of its own, share one import: the second grows
 // the first's window to their union, and later rounds of both keep it. Before, each replaced the other's window at
 // every use.
@@ -3549,9 +3577,33 @@ void spaceUpdateTests(const Context& context) {
         check("range across two import windows, step " + std::to_string(step));
     }
     for (std::size_t index = 0; index + 1 < pieces; ++index) setWide(index, false);
+    const auto cover = [&](std::size_t index, std::size_t count, Access access, bool protect) {
+        auto* range = guest + index * piece;
+        const auto bytes = count * piece;
+        GuestAllocations::Mutation mutation;
+        const bool mapped = std::all_of(model.begin() + static_cast<std::ptrdiff_t>(index), model.begin() + static_cast<std::ptrdiff_t>(index + count), [](Access held) { return held != Access::None; });
+        if (protect && mapped && access != Access::None) {
+            mutation.Protect(range, bytes, true, access == Access::Write, access != Access::Cpu, [] {});
+        } else {
+            if (std::any_of(model.begin() + static_cast<std::ptrdiff_t>(index), model.begin() + static_cast<std::ptrdiff_t>(index + count), [](Access held) { return held != Access::None; })) mutation.Unmap(range, bytes, [](const void*, std::size_t, const void*, bool) {});
+            if (access != Access::None) mutation.Add(range, bytes, true, access == Access::Write, access != Access::Cpu);
+        }
+        std::fill_n(model.begin() + static_cast<std::ptrdiff_t>(index), count, access);
+    };
+    const bool looksUp = !RuntimeSwitches::Set(RuntimeSwitch::NoRetireImportLookup);
+    for (std::uint32_t step = 0; step < 200; ++step) {
+        if (looksUp && step >= 100) RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, next(3) == 0);
+        const auto changes = next(3) + 1u;
+        for (std::uint32_t change = 0; change < changes; ++change) {
+            const auto index = next(pieces);
+            cover(index, std::min<std::size_t>(next(9) + 1u, pieces - index), static_cast<Access>(next(4)), next(2) != 0);
+        }
+        check("range step " + std::to_string(step));
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, !looksUp);
     Require(updates ? after.updated - before.updated > 100 : after.updated == before.updated, "only " + std::to_string(after.updated - before.updated) + " of 200 builds after a change took the address space from the change log");
     std::cout << "address space update tests passed: " << after.updated - before.updated << " of 200 builds updated, " << after.updateKeptRanges - before.updateKeptRanges << " of " << after.updateRanges - before.updateRanges << " ranges kept\n";
-    for (std::size_t index = 0; index < pieces; ++index) set(index, Access::None);
+    cover(0, pieces, Access::None, false);
     SetHostImportWindow(0);
     ::operator delete(block, std::align_val_t{window});
 }
@@ -7234,6 +7286,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     importRefusedWholeRangeTests(context);
     importPartlyCommittedWindowTests(context);
     importPiecesOverAllocationLimitTests(context);
+    retireImportLookupTests(context);
     importNeighbouringEdgesTests(context);
     importAtMapOverBudgetTests(context);
     importRequesterTests(context, access);
