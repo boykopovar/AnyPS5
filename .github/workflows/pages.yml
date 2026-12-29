@@ -10,6 +10,7 @@ on:
       - core/relinker/**
       - demo/web/**
       - tools/build_web.py
+      - tools/input-mapper/**
       - tools/package_release.py
       - tools/nid_names.py
       - tools/progress.py
@@ -33,8 +34,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -45,14 +44,13 @@ jobs:
     if: ${{ !github.event.repository.fork && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
+      - run: git commit-graph write --reachable
+        continue-on-error: true
       - name: Download matching release converter and libraries
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -74,9 +72,37 @@ jobs:
         continue-on-error: true
         run: python3 tools/progress_prs.py --output "$RUNNER_TEMP/open-pr-progress.json"
       - run: python3 tools/progress.py --require-shader-source --open-pr-estimate "$RUNNER_TEMP/open-pr-progress.json" build-wasm/web
-      - run: python3 tools/progress_history.py build-wasm/web
+      - name: Stage the input mapper
+        run: |
+          install -d build-wasm/web/input-mapper
+          install -m 0644 -t build-wasm/web/input-mapper \
+            tools/input-mapper/{index.html,styles.css,app.js,mapping.js,keys.js,capture.js,validation.js,i18n.js,dropdown.js}
+      - uses: actions/cache/restore@v6
+        with:
+          path: progress-history-cache.json
+          key: progress-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: progress-history-
+      - run: python3 tools/progress_history.py --cache progress-history-cache.json build-wasm/web
+      - if: ${{ hashFiles('progress-history-cache.json') != '' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: progress-history-cache.json
+          key: progress-history-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-pages-artifact@v5
         with:
           path: build-wasm/web
+  deploy:
+    needs: pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v5

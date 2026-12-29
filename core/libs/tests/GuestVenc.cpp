@@ -1,4 +1,5 @@
 #include "prx/libSceVenc/libSceVenc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -9,6 +10,10 @@
 #include <initializer_list>
 
 namespace {
+
+void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
 
 constexpr int VencError(std::uint32_t code) {
     return static_cast<int>(0x80C70000u | code);
@@ -54,7 +59,9 @@ void CheckEncoderParameters() {
     void* encoder = target;
 
     Require(sceVencCreateEncoder(nullptr, nullptr, nullptr) == VencError(0x00), "Create: null output first");
+    errno = 71;
     Require(sceVencCreateEncoder(nullptr, &memory, &encoder) == VencError(0x01), "Create: null parameters");
+    Require(errno == 71, "Create: errno preserved on output clear");
     Require(encoder == nullptr, "Create: output cleared before the parameter checks");
     encoder = target;
     Require(sceVencCreateEncoder(&parameters, &memory, &encoder) == VencError(0x04), "Create: parameter +8");
@@ -139,7 +146,7 @@ void CheckEncoderCalls() {
     Require(sceVencStopEncode(nullptr) == VencError(0x00), "Stop");
     Require(sceVencStartEncode(nullptr, argument) == VencError(0x00), "Start");
     Require(sceVencGetConfig(nullptr, argument) == VencError(0x00), "GetConfig");
-    Require(libSceVencUnknown_2FTI1YJYNBw_nid_no_patch(nullptr, argument) == VencError(0x00), "2FTI1YJYNBw");
+    Require(sceVencGetCoded(nullptr, argument) == VencError(0x00), "GetCoded");
 
     PointerBlock frame;
     Require(sceVencSetDecodedFrame(nullptr, &frame) == VencError(0x00), "SetDecodedFrame: null encoder");
@@ -163,28 +170,32 @@ void CheckEncoderCalls() {
     CheckSetConfig(sceVencSetNormalPrivacyProtectionConfig, 0x0A, "SetNormalPrivacyProtectionConfig");
     CheckSetConfig(libSceVencUnknown_B5iyzWMm_plus_DY_nid_no_patch, 0x0B, "B5iyzWMm+DY");
     CheckSetConfig(libSceVencUnknown_Vm5uPoERWmg_nid_no_patch, 0x0C, "Vm5uPoERWmg");
-    CheckSetConfig(libSceVencUnknown_6nGfjRPqCUM_nid_no_patch, 0x0D, "6nGfjRPqCUM");
+    CheckSetConfig(sceVencSetSliceSizeControlConfig, 0x0D, "SetSliceSizeControlConfig");
     CheckSetConfig(sceVencSetReferenceFrameInvalidationConfig, 0x0E, "SetReferenceFrameInvalidationConfig");
-    CheckSetConfig(libSceVencUnknown_JoBLKJB_minus_Nck_nid_no_patch, 0x13, "JoBLKJB-Nck");
-    CheckSetConfig(libSceVencUnknown_766UkIIwtxU_nid_no_patch, 0x14, "766UkIIwtxU");
+    CheckSetConfig(sceVencSetLongTermReferenceConfig, 0x13, "SetLongTermReferenceConfig");
+    CheckSetConfig(sceVencSetTemporalSvcConfig, 0x14, "SetTemporalSvcConfig");
 }
 
 void CheckSocSupport() {
     const bool socSupports = static_cast<std::uint32_t>(sceKernelGetMainSocId()) >= 0x840F80u;
     for (const int type : {100, 200}) {
-        Require(libSceVencUnknown_39_plus_oWg0ZObY_nid_no_patch(type) == socSupports, "39+oWg0ZObY: types 100 and 200");
+        Require(sceVencHasCapability(type) == socSupports, "HasCapability: types 100 and 200");
     }
     for (const int type : {0, 1, 99, 101, 150, 199, 201, -100}) {
-        Require(!libSceVencUnknown_39_plus_oWg0ZObY_nid_no_patch(type), "39+oWg0ZObY: other types");
+        Require(!sceVencHasCapability(type), "HasCapability: other types");
     }
 }
 
 }
 
 int main() {
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     CheckEncoderParameters();
     CheckEncoderCalls();
     CheckSocSupport();
     std::puts("Venc tests passed");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;
 }

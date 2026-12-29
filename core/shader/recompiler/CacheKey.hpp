@@ -2,7 +2,9 @@
 #define CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 
 #include "Recompiler.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <bit>
@@ -57,9 +59,11 @@ public:
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
         append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
@@ -72,6 +76,10 @@ public:
         target.featureDigest = digestFeatures(target.supportedCapabilities, target.supportedExtensions);
         target.featureDigestSpans = featureSpans(target);
         target.featureDigestSealed = true;
+    }
+
+    static std::array<std::uint64_t, 2> FeatureDigest(const SpirvTarget& target) {
+        return target.featureDigestSealed && target.featureDigestSpans == featureSpans(target) ? target.featureDigest : digestFeatures(target.supportedCapabilities, target.supportedExtensions);
     }
 
     // A 64-bit hash of the code, two dwords per step; collisions are resolved by comparing the code.
@@ -89,6 +97,7 @@ public:
 
 private:
     static void appendInterface(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
@@ -98,9 +107,11 @@ private:
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
         append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         append(key, request.target);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
@@ -110,11 +121,16 @@ private:
     static void appendFallbacks(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         append(key, request.context.linkedCallFallbacks.size());
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
+        append(key, request.context.splitState.size());
+        for (const auto word : request.context.splitState) append(key, word);
+        append(key, request.context.liftedOffsets.size());
+        for (const auto programCounter : request.context.liftedOffsets) append(key, programCounter);
     }
 
     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         if (request.shader.stage == ShaderStage::Fragment) {
             append(key, request.graphics && request.graphics->mesh);
+            if (request.graphics && request.graphics->emulateBarycentrics) append(key, 0x62617279ull);
             return;
         }
         const auto* mesh = request.graphics && request.graphics->mesh ? &*request.graphics->mesh : nullptr;
@@ -125,7 +141,7 @@ private:
         if (request.shader.stage != ShaderStage::Mesh) return;
         append(key, mesh != nullptr);
         if (mesh == nullptr) return;
-        for (const auto value : {mesh->inputPrimitive, mesh->primitivesPerGroup, mesh->verticesPerGroup, mesh->maxVertices, mesh->maxPrimitives, mesh->threadsPerGroup, mesh->ldsSizeDwords, mesh->provokingVertex, mesh->esgsItemSize, mesh->outputPrimitiveSize}) append(key, value);
+        for (const auto value : {mesh->inputPrimitive, mesh->primitivesPerGroup, mesh->verticesPerGroup, mesh->maxVertices, mesh->maxPrimitives, mesh->threadsPerGroup, mesh->ldsSizeDwords, mesh->provokingVertex, mesh->esgsItemSize, mesh->outputPrimitiveSize, mesh->verticesPerPrimitive}) append(key, value);
         if (request.graphics->tessellation) append(key, 0x63617074ull);
         const auto& barycentrics = request.graphics->meshBarycentrics;
         append(key, barycentrics.has_value());
@@ -139,6 +155,10 @@ private:
             append(key, parameter.sourceLocation);
             append(key, parameter.perVertex);
         }
+    }
+
+    static void appendImageSelectors(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (request.graphics && request.graphics->specializedImageSelectors) append(key, 0x73656c6563746f72ull);
     }
 
     static void appendTessellation(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -235,7 +255,8 @@ private:
         append(key, value.stencilOperationValueExport);
         append(key, value.ditheredAlphaToCoverage);
         append(key, value.ditheredAlphaSamples);
-        append(key, value.quadPixelMask);
+        append(key, static_cast<std::uint8_t>(value.singleSampleDither));
+        append(key, value.RuntimeQuadPixelMask() ? std::uint8_t{0} : value.quadPixelMask);
         append(key, value.quadSampleMask);
         append(key, value.iteratesSamples);
         append(key, value.positionLocation);
@@ -307,6 +328,12 @@ private:
         append(key, value.outputPerPrimitiveGranularity);
     }
 
+    static void append(std::vector<std::uint64_t>& key, const DescriptorTargetLimits& value) {
+        for (const auto limit : {value.stageResources, value.stageStorageBuffers, value.stageSampledImages, value.stageStorageImages, value.stageSamplers, value.setStorageBuffers, value.setSampledImages, value.setStorageImages, value.setSamplers, value.imageTable, value.storageTable, value.samplerTable}) append(key, limit);
+        for (const auto limit : {value.heapSamplers, value.heapSampledImages, value.heapStorageImages, value.afterBindStageResources, value.afterBindStageStorageBuffers, value.afterBindStageSampledImages, value.afterBindStageStorageImages, value.afterBindStageSamplers, value.afterBindSetStorageBuffers, value.afterBindSetSampledImages, value.afterBindSetStorageImages, value.afterBindSetSamplers}) append(key, limit);
+        append(key, value.missingPlaceholderHeaps);
+    }
+
     static void append(std::vector<std::uint64_t>& key, const TessellationTargetLimits& value) {
         append(key, value.maxPatchSize);
         append(key, value.maxControlPerVertexInputComponents);
@@ -344,7 +371,7 @@ private:
     }
 
     static void appendFeatureDigest(std::vector<std::uint64_t>& key, const SpirvTarget& target) {
-        const auto digest = target.featureDigestSealed && target.featureDigestSpans == featureSpans(target) ? target.featureDigest : digestFeatures(target.supportedCapabilities, target.supportedExtensions);
+        const auto digest = FeatureDigest(target);
         key.push_back(digest[0]);
         key.push_back(digest[1]);
     }
@@ -363,17 +390,24 @@ private:
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
         append(key, value.srgbDecodeFormats);
+        append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);
         append(key, value.narrowSubgroupClock);
         append(key, value.fragmentBarycentricBuiltins);
+        append(key, value.barycentricBuiltinsReadFragCoord);
         append(key, value.float64DenormPreserve);
         append(key, value.depthRangeRemap);
         append(key, value.registrationModules);
         append(key, value.registrationWordLimit);
         append(key, value.vertexSubgroups);
         append(key, value.tessellationEvaluationSubgroups);
+        append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
+        append(key, value.coupledF16F64Denorms);
         append(key, value.spannedWaves);
+        append(key, value.spannedAnySubgroup);
+        append(key, value.windowSelects);
+        append(key, value.splitWaveGroups);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
         append(key, value.waveLdsMemoryBarriers);
@@ -384,12 +418,29 @@ private:
         append(key, value.pixelFunctionStorageDwords);
         append(key, value.deviceScopeLdsMemoryBarriers);
         append(key, value.ldsLockFences);
+        append(key, value.deviceAtomicWorkgroupMemoryBarriers);
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);
         append(key, value.tessellationPrimitiveIdPerInstance);
+        append(key, value.nullDescriptor);
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
+        append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
+        append(key, value.meshInlineFunctions);
+        append(key, value.spannedShuffleThroughMemory);
+        append(key, value.spannedUnreachableStays);
+        append(key, value.spannedUnreachableVerify);
+        append(key, value.bindlessImages);
+        append(key, value.bindlessFragmentSubgroups);
+        append(key, value.twoLaneSpanReadInline);
+        if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.laneReadShuffle);
+        if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
+        append(key, value.allowBdaLookupUnroll);
+        append(key, value.inlineNanRepairs);
+        append(key, value.sharedInt64Atomics);
     }
 };
 

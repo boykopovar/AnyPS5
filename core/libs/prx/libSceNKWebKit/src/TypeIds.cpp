@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 extern "C" {
 std::uint32_t APS5_VABI WKAXObjectGetTypeID() {
@@ -63,7 +64,7 @@ std::uint32_t APS5_VABI WKBundleInspectorGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKBundleNavigationActionGetTypeID() {
-    return 0;
+    return NKWebKit::TypeID(NKWebKit::ObjectType::BundleNavigationAction);
 }
 
 std::uint32_t APS5_VABI WKBundleNodeHandleGetTypeID() {
@@ -72,6 +73,10 @@ std::uint32_t APS5_VABI WKBundleNodeHandleGetTypeID() {
 
 std::uint32_t APS5_VABI WKBundlePageGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::BundlePage);
+}
+
+std::uint32_t APS5_VABI WKBundlePageGroupGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::BundlePageGroup);
 }
 
 std::uint32_t APS5_VABI WKBundlePageOverlayGetTypeID() {
@@ -87,7 +92,8 @@ std::uint32_t APS5_VABI WKBundleScriptWorldGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKCertificateInfoGetTypeID() {
-    return 0;
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return 0;
+    return NKWebKit::TypeID(NKWebKit::ObjectType::CertificateInfo);
 }
 
 std::uint32_t APS5_VABI WKConnectionGetTypeID() {
@@ -186,6 +192,11 @@ std::uint32_t APS5_VABI WKKeyValueStorageManagerGetTypeID() {
     return 0;
 }
 
+std::uint32_t APS5_VABI WKMediaSessionMetadataGetTypeID() {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return 0;
+    return NKWebKit::TypeID(NKWebKit::ObjectType::MediaSessionMetadata);
+}
+
 std::uint32_t APS5_VABI WKMessageListenerGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::MessageListener);
 }
@@ -264,6 +275,10 @@ std::uint32_t APS5_VABI WKPointGetTypeID() {
 
 std::uint32_t APS5_VABI WKPopupMenuItemGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::PopupMenuItem);
+}
+
+std::uint32_t APS5_VABI WKPreferencesGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::Preferences);
 }
 
 std::uint32_t APS5_VABI WKProtectionSpaceGetTypeID() {

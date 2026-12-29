@@ -1,12 +1,14 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "SceTypes.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 
 namespace {
@@ -42,6 +44,17 @@ bool Throws(TCall call) {
     return false;
 }
 
+template<typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 bool GetAppIdThrows(const char* titleId) {
     return Throws([&] { static_cast<void>(sceSystemServiceGetAppId(titleId)); });
 }
@@ -60,6 +73,9 @@ void CheckRunningTitleLookups(const char* titleId, int runningAppId) {
     bool launched = false;
     Require(sceLncUtilIsAppLaunched(titleId, &launched) == 0 && launched);
     Require(sceLncUtilIsAppLaunched(titleId, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    errno = 71;
+    Require(sceLncUtilIsAppLaunched(titleId, reinterpret_cast<bool*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(errno == 71);
 }
 
 bool GetAppTitleIdThrows(int appId, GuardedBuffer& buffer) {
@@ -86,8 +102,18 @@ void CheckNullBuffers(int runningAppId) {
     Require(Throws([&] { static_cast<void>(sceSystemServiceGetAppTitleId(runningAppId, nullptr)); }));
     Require(Throws([&] { static_cast<void>(sceLncUtilGetAppTitleId(runningAppId, nullptr)); }));
     Require(Throws([&] { static_cast<void>(sceSystemServiceGetAppTitleId(runningAppId + 1, nullptr)); }));
+    Require(sceSystemServiceGetMainAppTitleId(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(GetAppIdRejects(nullptr));
     Require(IsAppLaunchedRejects(nullptr));
+    const auto* const unreadableTitleId = reinterpret_cast<const char*>(0x10);
+    errno = 71;
+    Require(Faults([&] { static_cast<void>(sceSystemServiceGetAppId(unreadableTitleId)); }, "sceSystemServiceGetAppId"));
+    Require(errno == 71);
+    bool launched = false;
+    Require(Faults([&] { static_cast<void>(sceLncUtilIsAppLaunched(unreadableTitleId, &launched)); }, "sceLncUtilIsAppLaunched") && !launched);
+    Require(Faults([&] { static_cast<void>(sceLncUtilIsAppLaunched(unreadableTitleId, nullptr)); }, "sceLncUtilIsAppLaunched"));
+    Require(errno == 71);
+    Require(sceLncUtilGetAppId(unreadableTitleId) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID && errno == 71);
 }
 
 void CheckKnownTitle(int runningAppId) {
@@ -119,6 +145,11 @@ void CheckKnownTitle(int runningAppId) {
     Require(std::memcmp(lncBuffer.bytes, "PPSA00000", titleId.size() + 1) == 0);
     Require(lncBuffer.GuardIntact());
 
+    GuardedBuffer mainBuffer;
+    Require(sceSystemServiceGetMainAppTitleId(mainBuffer.bytes) == 0);
+    Require(std::memcmp(mainBuffer.bytes, "PPSA00000", titleId.size() + 1) == 0);
+    Require(mainBuffer.GuardIntact());
+
     GuardedBuffer dirty;
     std::memset(dirty.bytes, 'x', 10);
     Require(sceSystemServiceGetAppTitleId(runningAppId, dirty.bytes) == 0);
@@ -128,6 +159,9 @@ void CheckKnownTitle(int runningAppId) {
     Require(Throws([&] { static_cast<void>(sceLncUtilGetAppTitleId(runningAppId, inaccessible)); }));
     Require(sceSystemServiceGetAppTitleId(runningAppId, dirty.bytes) == 0);
     Require(std::strcmp(dirty.bytes, "PPSA00000") == 0 && dirty.GuardIntact());
+    Require(sceSystemServiceGetMainAppTitleId(dirty.bytes) == 0);
+    Require(std::strcmp(dirty.bytes, "PPSA00000") == 0 && dirty.GuardIntact());
+    Require(Throws([&] { static_cast<void>(sceSystemServiceGetMainAppTitleId(inaccessible)); }));
 
     CheckOtherApplications(runningAppId);
     CheckNullBuffers(runningAppId);
@@ -141,6 +175,8 @@ void CheckLongTitle(int runningAppId) {
     GuardedBuffer buffer;
     Require(GetAppTitleIdThrows(runningAppId, buffer));
     Require(LncGetAppTitleIdThrows(static_cast<std::uint32_t>(runningAppId), buffer));
+    GuardedBuffer mainBuffer;
+    Require(Throws([&] { static_cast<void>(sceSystemServiceGetMainAppTitleId(mainBuffer.bytes)); }) && mainBuffer.Untouched());
 }
 
 void CheckMissingMetadata(int runningAppId) {
@@ -150,6 +186,8 @@ void CheckMissingMetadata(int runningAppId) {
     GuardedBuffer buffer;
     Require(GetAppTitleIdThrows(runningAppId, buffer));
     Require(LncGetAppTitleIdThrows(static_cast<std::uint32_t>(runningAppId), buffer));
+    GuardedBuffer mainBuffer;
+    Require(Throws([&] { static_cast<void>(sceSystemServiceGetMainAppTitleId(mainBuffer.bytes)); }) && mainBuffer.Untouched());
 }
 
 }
@@ -158,6 +196,7 @@ int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
     const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
     if (mode == "known") CheckKnownTitle(runningAppId);
     else if (mode == "long") CheckLongTitle(runningAppId);
     else if (mode == "missing") CheckMissingMetadata(runningAppId);

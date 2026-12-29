@@ -76,7 +76,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "prx/libSceNKWebKit/include/VPCodecExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedOptional.hpp"
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -127,7 +130,11 @@ bool operator==(const String& string, const char* text) {
     return true;
 }
 
-bool IsWhitespace(char16_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+bool IsWhitespace(char16_t c) {
+    if (c <= 0xFF) return c == ' ' || (c >= '\t' && c <= '\r');
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return false;
+    return c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x205F || c == 0x3000;
+}
 
 std::optional<uint8_t> ParseInteger(View view) {
     unsigned position = 0;
@@ -273,12 +280,12 @@ std::optional<VPCodecConfigurationRecord> ParseVPCodecParameters(View codecView)
     configuration.codecName = (*nextElement).ToString();
     ++nextElement;
 
-    if (configuration.codecName == "vp8" || configuration.codecName == "vp9") {
+    const auto version = NKWebKit::ProgramWebKitVersion();
+    if (version != NKWebKit::WebKitVersion::V610 && (configuration.codecName == "vp8" || configuration.codecName == "vp9")) {
         if (nextElement == codecSplit.end())
             return configuration;
-
-        auto codecString = codecView.ToString();
-        if (codecString == "vp8.0" || codecString == "vp9.0")
+        const String codecString = codecView.ToString();
+        if (version == NKWebKit::WebKitVersion::V616 && (codecString == "vp8.0" || codecString == "vp9.0"))
             return configuration;
     }
 
@@ -360,8 +367,8 @@ std::optional<VPCodecConfigurationRecord> ParseVPCodecParameters(View codecView)
 
 }  // namespace
 
-std::optional<WebCore::VPCodecConfigurationRecord> APS5_VABI _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE(NKWebKit::WtfAbi::StringView input) {
+void* APS5_VABI _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE(void* result, NKWebKit::WtfAbi::StringView input) {
     if (!input.data && input.length)
         throw std::invalid_argument("null VP codec StringView storage");
-    return ParseVPCodecParameters({input, 0, input.length});
+    return NKWebKit::WebCoreAbi::ReturnOptional(result, ParseVPCodecParameters({input, 0, input.length}));
 }

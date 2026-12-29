@@ -14,6 +14,7 @@ Stripes StripesOf(std::uint64_t begin, std::uint64_t end);
 bool LockOrderChecked();
 void NoteLeafLock() noexcept;
 void NoteLeafUnlock() noexcept;
+bool LeafLockHeld() noexcept;
 void RequireNoLeafLockHeld(const char* where);
 
 template<typename TMutex> class LeafMutex {
@@ -75,6 +76,7 @@ struct Counters {
 
 Counters CountersForTest();
 std::uint32_t WaitingPublishersForTest();
+std::uint32_t WaitingImportsForTest();
 std::uint32_t DrainingImportsForTest();
 void CountRetry() noexcept;
 void SetUnlockedHookForTest(void (*hook)());

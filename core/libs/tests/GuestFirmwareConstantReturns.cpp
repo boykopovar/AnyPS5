@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -88,7 +89,13 @@ void CheckAvSettingModeHelpers() {
     source = 0x12345678;
     sceAvSettingSetVideoOutSource(nullptr, 7);
     Require(source == 0x12345678);
-    sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(0x10), 7);
+    bool unreadableFaulted = false;
+    try {
+        sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(0x10), 7);
+    } catch (const std::runtime_error& error) {
+        unreadableFaulted = std::strstr(error.what(), "sceAvSettingSetVideoOutSource called with an input the console module faults on") != nullptr;
+    }
+    Require(unreadableFaulted);
 }
 
 void CheckComposite() {
@@ -99,6 +106,11 @@ void CheckComposite() {
     Require(sceCompositorSetIndirectCompositionCommand() == 0);
     Require(sceCompositorSetIndirectRenderTargetConfigCommand() == 0);
     Require(sceCompositorGetDummySize() == 0x400);
+    Require(sceCompositorGetMemoryPoolAddress() == 0);
+    Require(sceCompositorGetMemoryPoolSize() == 0);
+    Require(sceCompositorGetNullCanvasHandle() == 0);
+    Require(sceCompositorGetSecondaryMemoryAddress() == 0);
+    Require(sceCompositorGetSecondaryMemorySize() == 0);
     Require(libSceCompositeUnknown_NMGq0MJ2iGo_nid_no_patch() == 0);
     const std::uint32_t virtualHandles[] = {0xff00, 0xff01, 0xffff, 0xffffff00, 0x1234ff78, 0xffffffff, 0x8000ff00};
     const std::uint32_t otherHandles[] = {0, 0xfe00, 0x7f00, 0x12345678, 0x100, 0xff};
@@ -158,6 +170,22 @@ void CheckSsl() {
     std::memcpy(&initialized, key, sizeof(initialized));
     Require(initialized == 1);
     for (int index = 4; index < 24; ++index) Require(key[index] == 0xa5);
+
+    const auto sslFaults = [](auto call, const char* function) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+        }
+        return false;
+    };
+    auto* const unmapped = reinterpret_cast<void*>(0x10);
+    errno = 71;
+    Require(sslFaults([&] { CRYPTO_initAsymmetricKey(nullptr); }, "CRYPTO_initAsymmetricKey") && errno == 71);
+    Require(sslFaults([&] { CRYPTO_initAsymmetricKey(unmapped); }, "CRYPTO_initAsymmetricKey") && errno == 71);
+    Require(sslFaults([&] { sceSslGetNanoSSLModuleId(7, static_cast<int*>(unmapped)); }, "sceSslGetNanoSSLModuleId") && errno == 71);
+    Require(sslFaults([&] { CA_MGMT_extractKeyBlobEx(0, blob, 4, unmapped); }, "CA_MGMT_extractKeyBlobEx") && errno == 71);
 }
 
 void CheckVisionManager() {
@@ -198,15 +226,26 @@ void CheckVisionManager() {
         Require(sceVisionManagerGetWorkingMemorySize(&sizes[0], &sizes[1], &sizes[2]) == 0);
         Require(sizes[0] == 0 && sizes[1] == 0x1600000 && sizes[2] == 0x4200000);
     }
-    std::uint32_t mem1 = 0, mem2 = 0, mem3 = 0;
-    Require(sceVisionManagerGetWorkingMemorySize(nullptr, &mem2, &mem3) == VisionInvalid);
-    Require(sceVisionManagerGetWorkingMemorySize(&mem1, nullptr, &mem3) == VisionInvalid);
-    Require(sceVisionManagerGetWorkingMemorySize(&mem1, &mem2, nullptr) == VisionInvalid);
-    errno = 71;
-    Require(sceVisionManagerGetWorkingMemorySize(reinterpret_cast<std::uint32_t*>(0x10), &mem2, &mem3) == VisionInvalid);
-    Require(sceVisionManagerGetWorkingMemorySize(&mem1, reinterpret_cast<std::uint32_t*>(0x10), &mem3) == VisionInvalid);
-    Require(sceVisionManagerGetWorkingMemorySize(&mem1, &mem2, reinterpret_cast<std::uint32_t*>(0x10)) == VisionInvalid);
-    Require(errno == 71);
+    const auto workingMemorySizeFaults = [](std::uint32_t* first, std::uint32_t* second, std::uint32_t* third) {
+        try {
+            sceVisionManagerGetWorkingMemorySize(first, second, third);
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "sceVisionManagerGetWorkingMemorySize called with an input the console module faults on") != nullptr;
+        }
+        return false;
+    };
+    auto* const unmapped = reinterpret_cast<std::uint32_t*>(0x10);
+    for (std::uint32_t* const bad : {static_cast<std::uint32_t*>(nullptr), unmapped}) {
+        std::uint32_t mem1 = 0xaaaaaaaa, mem2 = 0xaaaaaaaa, mem3 = 0xaaaaaaaa;
+        errno = 71;
+        Require(workingMemorySizeFaults(bad, &mem2, &mem3) && errno == 71);
+        Require(mem2 == 0xaaaaaaaa && mem3 == 0xaaaaaaaa);
+        Require(workingMemorySizeFaults(&mem1, bad, &mem3) && errno == 71);
+        Require(mem1 == 0 && mem3 == 0xaaaaaaaa);
+        mem1 = 0xaaaaaaaa;
+        Require(workingMemorySizeFaults(&mem1, &mem2, bad) && errno == 71);
+        Require(mem1 == 0 && mem2 == 0x1600000);
+    }
 
     int context = 0;
     const std::int32_t parameters[] = {0, 1, 3, 4, 5, 6, -1, 0x7fffffff, static_cast<std::int32_t>(0x80000000)};

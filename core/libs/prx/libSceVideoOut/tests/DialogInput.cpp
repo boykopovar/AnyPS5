@@ -1,9 +1,11 @@
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
 #include "SDL.h"
 #include "SDL_events.h"
 #include "SDL_keyboard.h"
 #include "SDL_mouse.h"
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,11 +32,12 @@ SDL_Event Key(SDL_Scancode scancode, unsigned window = Window, std::uint8_t repe
     return event;
 }
 
-SDL_Event Wheel(int y, unsigned window = Window) {
+SDL_Event Wheel(int y, unsigned window = Window, std::uint32_t direction = SDL_MOUSEWHEEL_NORMAL) {
     SDL_Event event{};
     event.type = SDL_MOUSEWHEEL;
     event.wheel.windowID = window;
     event.wheel.y = y;
+    event.wheel.direction = direction;
     return event;
 }
 
@@ -99,6 +102,18 @@ int main() {
     Require(Focus() == 0, "the wheel up did not focus the previous button");
     input.HandleEvent(Wheel(0), Window);
     Require(Focus() == 0, "a zero wheel step moved the focus");
+    input.HandleEvent(Wheel(1, Window, SDL_MOUSEWHEEL_FLIPPED), Window);
+    Require(Focus() == 1, "a flipped wheel up did not focus the next button");
+    input.HandleEvent(Wheel(-1, Window, SDL_MOUSEWHEEL_FLIPPED), Window);
+    Require(Focus() == 0, "a flipped wheel down did not focus the previous button");
+    input.HandleEvent(Wheel(1, Window, SDL_MOUSEWHEEL_FLIPPED), Window);
+    Require(Focus() == 1, "a flipped wheel up did not focus the next button before INT_MIN check");
+    input.HandleEvent(Wheel(INT_MIN, Window, SDL_MOUSEWHEEL_FLIPPED), Window);
+    Require(Focus() == 0, "a flipped INT_MIN wheel did not focus the previous button");
+    input.HandleEvent(Wheel(0, Window, SDL_MOUSEWHEEL_FLIPPED), Window);
+    Require(Focus() == 0, "a zero flipped wheel step moved the focus");
+    input.HandleEvent(Wheel(1, Window + 1, SDL_MOUSEWHEEL_FLIPPED), Window);
+    Require(Focus() == 0, "a flipped wheel event for another window moved the focus");
 
     input.HandleEvent(Key(SDL_SCANCODE_RIGHT, Window + 1), Window);
     input.HandleEvent(Wheel(-1, Window + 1), Window);
@@ -136,5 +151,22 @@ int main() {
     Open();
     input.HandleEvent(Key(SDL_SCANCODE_KP_ENTER), Window);
     Require(State(&chosen) == ModalDialogState::Answered && chosen == 0, "the keypad Enter did not choose the focused button");
+    for (const auto key : {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_ESCAPE}) {
+        Open();
+        static ImeHostInputKind action;
+        static int calls;
+        calls = 0;
+        ImeSetHostTextSink_nid_no_patch([](ImeHostInputKind kind, const char16_t*, std::size_t) {
+            action = kind;
+            ++calls;
+            ImeSetHostTextSink_nid_no_patch(nullptr);
+        });
+        input.HandleEvent(Key(key), Window);
+        const bool cancel = key == SDL_SCANCODE_ESCAPE;
+        Require(calls == 1 && action == (cancel ? ImeHostInputKind::Escape : ImeHostInputKind::Enter), "the key did not finish the IME");
+        Require(!ImeCapturesKeyboard_nid_postfix() && State() == ModalDialogState::Showing, "the same key also answered the dialog under the IME");
+        input.HandleEvent(Key(key), Window);
+        Require(State(&chosen) == ModalDialogState::Answered && chosen == (cancel ? 2u : 0u), "the next key did not reach the dialog");
+    }
     ModalDialogSetPresenter_nid_postfix(false);
 }

@@ -1,19 +1,40 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "../src/WtfTextAbi.hpp"
 
 namespace {
 
+using NKWebKit::WtfAbi::LegacyTextStream;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilder;
 using NKWebKit::WtfAbi::TextStream;
+
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 constexpr unsigned SVGStyleRect = 1;
 constexpr unsigned NumberRespectingIntegers = 2;
@@ -36,10 +57,40 @@ template<typename T> void Throws(T action, std::source_location location = std::
     Check(threw, location);
 }
 
+class GuardPage {
+public:
+    GuardPage() : pageSize(HostPageSize()) {
+#ifdef _WIN32
+        memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE, PAGE_NOACCESS));
+        Check(memory != nullptr);
+        Check(VirtualAlloc(memory, pageSize, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+#else
+        void* mapped = mmap(nullptr, 2 * pageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Check(mapped != MAP_FAILED);
+        Check(mprotect(mapped, pageSize, PROT_READ | PROT_WRITE) == 0);
+        memory = static_cast<std::uint8_t*>(mapped);
+#endif
+    }
+
+    ~GuardPage() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, 2 * pageSize);
+#endif
+    }
+
+    std::uint8_t* readableEnd() { return memory + pageSize; }
+
+    std::size_t pageSize;
+
+private:
+    std::uint8_t* memory;
+};
+
 TextStream NewStream(unsigned flags = 0, bool multiLine = true) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = flags;
     stream.multiLineMode = multiLine;
@@ -55,11 +106,52 @@ std::string Release(TextStream& stream) {
     return result;
 }
 
-template<typename Function> std::string Dump(Function function, unsigned flags = 0, bool multiLine = true) {
+template<typename Function> std::string DumpLegacy(Function function, unsigned flags, bool multiLine, int indent) {
+    LegacyTextStream legacy{{String()}};
+    legacy.text.shouldCrashOnOverflow = true;
+    legacy.text.is8Bit = true;
+    legacy.formattingFlags = flags;
+    legacy.indent = indent;
+    legacy.multiLineMode = multiLine;
+    auto& stream = reinterpret_cast<TextStream&>(legacy);
+    Check(&function(stream) == &stream);
+    Check(legacy.formattingFlags == flags && legacy.indent == indent && legacy.multiLineMode == multiLine);
+    const auto length = static_cast<unsigned>(legacy.text.length);
+    Check(!length || (legacy.text.is8Bit && legacy.text.buffer && legacy.text.characters == legacy.text.buffer->data));
+    auto text = Release(stream);
+    Check(text.size() == length && !legacy.text.length && legacy.text.is8Bit);
+    return text;
+}
+
+std::string WithoutPositionAddresses(std::string text) {
+    constexpr std::string_view label = "(Position ";
+    for (auto address = text.find(label); address != std::string::npos; address = text.find(label, address)) {
+        address += label.size();
+        text.erase(address, text.find_first_not_of("0123456789abcdef", address) - address);
+    }
+    return text;
+}
+
+template<typename Function> std::string Dump(Function function, unsigned flags = 0, bool multiLine = true, int indent = 0) {
     TextStream stream = NewStream(flags, multiLine);
-    TextStream& returned = function(stream);
-    Check(&returned == &stream);
-    Check(stream.formattingFlags == flags);
+    stream.indent = indent;
+    Check(&function(stream) == &stream);
+    Check(stream.formattingFlags == flags && stream.indent == indent && stream.multiLineMode == multiLine);
+    auto text = Release(stream);
+    Check(WithoutPositionAddresses(DumpLegacy(function, flags, multiLine, indent)) == WithoutPositionAddresses(text));
+    return text;
+}
+
+template<typename T> std::string ThrowsKeepingStream(T action, std::source_location location = std::source_location::current()) {
+    TextStream stream = NewStream();
+    _ZN3WTF10TextStreamlsEPKc(&stream, "kept");
+    bool threw = false;
+    try {
+        action(stream);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Check(threw, location);
     return Release(stream);
 }
 
@@ -219,11 +311,8 @@ void TestTransforms() {
     Check(Dump(dumpMatrix, 0, false) ==
         "\n[1.00 2.00 0.00 0.00]\n[0.00 1.00 0.00 0.00]\n[0.00 0.00 1.00 -0.50]\n[7.25 0.00 0.00 1.00]");
 
-    TextStream indented = NewStream();
-    indented.indent = 2;
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(indented, WebCore::TransformationMatrix{});
-    Check(indented.indent == 2);
-    Check(Release(indented) ==
+    matrix = WebCore::TransformationMatrix{};
+    Check(Dump(dumpMatrix, 0, true, 2) ==
         "\n      [1.00 0.00 0.00 0.00]\n      [0.00 1.00 0.00 0.00]\n      [0.00 0.00 1.00 0.00]\n      [0.00 0.00 0.00 1.00]");
 }
 
@@ -257,6 +346,81 @@ void TestScrollingAndLayerEnums() {
     }
 }
 
+void TestActivityState() {
+    auto dump = [](std::uint32_t flags) {
+        return Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamENS0_9OptionSetINS_13ActivityState4FlagEEE(s, flags); });
+    };
+    Check(dump(0) == "");
+    const char* names[] = {"active window", "focused", "visible", "visible or occluded", "in-window", "visually idle", "audible", "loading", "capturing media"};
+    std::string all;
+    for (unsigned bit = 0; bit < 9; ++bit) {
+        Check(dump(1u << bit) == names[bit]);
+        if (bit) all += ", ";
+        all += names[bit];
+    }
+    Check(dump(0x1FF) == all);
+    Check(dump(0xFFFFFFFFu) == all);
+    Check(dump((1u << 1) | (1u << 6)) == "focused, audible");
+    Check(dump((1u << 8) | (1u << 0)) == "active window, capturing media");
+    Check(dump(1u << 9) == "");
+    Check(dump((1u << 9) | (1u << 7)) == "loading");
+}
+
+void TestTouchAction() {
+    auto dump = [](unsigned value) {
+        return Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamENS_11TouchActionE(s, static_cast<WebCore::TouchAction>(value)); });
+    };
+    Check(dump(1) == "auto");
+    Check(dump(2) == "none");
+    Check(dump(4) == "manipulation");
+    Check(dump(8) == "pan-x");
+    Check(dump(16) == "pan-y");
+    Check(dump(32) == "pinch-zoom");
+    for (unsigned value : {0u, 3u, 24u, 64u, 128u, 255u}) Check(dump(value) == "");
+}
+
+void TestRegion() {
+    struct Storage {
+        alignas(alignof(WebCore::Region)) char storage[sizeof(WebCore::Region)];
+        WebCore::Region* ptr() { return reinterpret_cast<WebCore::Region*>(storage); }
+    };
+    auto dump = [](WebCore::Region* region, unsigned flags = 0, bool multiLine = true, int indent = 0) {
+        return Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_6RegionE(s, *region); }, flags, multiLine, indent);
+    };
+    Storage empty;
+    _ZN7WebCore6RegionC1Ev(empty.ptr());
+    Check(dump(empty.ptr()) == "\n");
+    Storage one;
+    WebCore::IntRect rect{{1, 2}, {3, 4}};
+    _ZN7WebCore6RegionC1ERKNS_7IntRectE(one.ptr(), rect);
+    Check(dump(one.ptr()) == "\n  (rect (1,2) width=3 height=4)\n");
+    Check(dump(one.ptr(), SVGStyleRect) == "\n  (rect at (1,2) size 3x4)\n");
+    Check(dump(one.ptr(), 0, false) == "\n(rect (1,2) width=3 height=4)\n");
+    Storage shape;
+    WebCore::IntRect top{{0, 0}, {10, 10}};
+    WebCore::IntRect bottom{{0, 10}, {5, 5}};
+    Storage other;
+    _ZN7WebCore6RegionC1ERKNS_7IntRectE(shape.ptr(), top);
+    _ZN7WebCore6RegionC1ERKNS_7IntRectE(other.ptr(), bottom);
+    _ZN7WebCore6Region5uniteERKS0_(shape.ptr(), *other.ptr());
+    Check(dump(shape.ptr()) == "\n  (rect (0,0) width=10 height=10)\n  (rect (0,10) width=5 height=5)\n");
+    Check(dump(shape.ptr(), 0, true, 2) == "\n      (rect (0,0) width=10 height=10)\n      (rect (0,10) width=5 height=5)\n");
+    for (Storage* region : {&empty, &one, &shape, &other}) _ZN7WebCore6RegionD1Ev(region->ptr());
+}
+
+void TestPositionConstraints() {
+    WebCore::AbsolutePositionConstraints absolute{{7.0f, 8.0f}, {1.0f, 2.5f}};
+    auto dumpAbsolute = [&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_27AbsolutePositionConstraintsE(s, absolute); };
+    Check(Dump(dumpAbsolute) == "\n(layer-position-at-last-layout (1,2.50))");
+    Check(Dump(dumpAbsolute, 0, false) == " (layer-position-at-last-layout (1,2.50))");
+    WebCore::FixedPositionViewportConstraints fixed{nullptr, {7.0f, 8.0f}, 5, {{1.0f, 2.5f}, {3.0f, 4.0f}}, {-1.5f, 2.0f}};
+    auto dumpFixed = [&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_32FixedPositionViewportConstraintsE(s, fixed); };
+    Check(Dump(dumpFixed) == "\n(viewport-rect-at-last-layout (1,2.50) width=3 height=4)\n(layer-position-at-last-layout (-1.50,2))");
+    Check(Dump(dumpFixed, SVGStyleRect) == "\n(viewport-rect-at-last-layout at (1,2.50) size 3x4)\n(layer-position-at-last-layout (-1.50,2))");
+    Check(Dump(dumpFixed, 0, false) == " (viewport-rect-at-last-layout (1,2.50) width=3 height=4) (layer-position-at-last-layout (-1.50,2))");
+    Check(Dump(dumpFixed, 0, true, 2) == "\n    (viewport-rect-at-last-layout (1,2.50) width=3 height=4)\n    (layer-position-at-last-layout (-1.50,2))");
+}
+
 void TestChaining() {
     TextStream stream = NewStream();
     WebCore::IntPoint point{1, 2};
@@ -265,6 +429,135 @@ void TestChaining() {
     _ZN3WTF10TextStreamlsEPKc(&stream, " b=");
     _ZN7WebCorelsERN3WTF10TextStreamENS_7LineCapE(stream, WebCore::LineCap::Round);
     Check(Release(stream) == "a=(1,2) b=ROUND");
+}
+
+void TestVectorOfUnsignedLong() {
+    auto dump = [](const NKWebKit::WtfAbi::Vector<std::uint64_t>& vector) {
+        return Dump([&](TextStream& s) -> TextStream& {
+            return _ZN7WebCorelsERN3WTF10TextStreamERKNS0_6VectorImLm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(s, vector);
+        });
+    };
+    NKWebKit::WtfAbi::Vector<std::uint64_t> empty;
+    Check(dump(empty).empty());
+
+    NKWebKit::WtfAbi::Vector<std::uint64_t> vector(3);
+    vector.size = 3;
+    vector[0] = 5;
+    vector[1] = 7;
+    vector[2] = 9;
+    Check(dump(vector) == "5 7 9");
+    vector.size = 1;
+    Check(dump(vector) == "5");
+
+    NKWebKit::WtfAbi::Vector<std::uint64_t> chunked(100);
+    chunked.size = 100;
+    for (unsigned i = 0; i < 100; ++i) chunked[i] = i;
+    std::string expected = "0";
+    for (unsigned i = 1; i < 100; ++i) expected += " " + std::to_string(i);
+    Check(dump(chunked) == expected);
+
+    NKWebKit::WtfAbi::Vector<std::uint64_t> broken(1);
+    broken.buffer = nullptr;
+    broken.size = 1;
+    Throws([&] { dump(broken); });
+}
+
+void TestVectorThrowKeepsStream() {
+    GuardPage guard;
+    NKWebKit::WtfAbi::Vector<std::uint64_t> vector;
+    vector.buffer = reinterpret_cast<std::uint64_t*>(guard.readableEnd() - 64 * sizeof(std::uint64_t));
+    vector.capacity = 100;
+    vector.size = 100;
+    for (unsigned i = 0; i < 64; ++i) vector.buffer[i] = i + 1;
+    std::string kept = ThrowsKeepingStream([&](TextStream& s) -> TextStream& {
+        return _ZN7WebCorelsERN3WTF10TextStreamERKNS0_6VectorImLm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(s, vector);
+    });
+    Check(kept == "kept");
+    vector.buffer = nullptr;
+}
+
+void TestScrollableAreaParameters() {
+    auto dump = [](WebCore::ScrollableAreaParameters value) {
+        return Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamENS_24ScrollableAreaParametersE(s, value); });
+    };
+    WebCore::ScrollableAreaParameters parameters;
+    Check(dump(parameters) ==
+        "\n(horizontal scroll elasticity 1)\n(vertical scroll elasticity 1)\n(horizontal scrollbar mode 0)\n(vertical scrollbar mode 0)");
+    parameters.horizontalScrollElasticity = WebCore::ScrollElasticity::Automatic;
+    parameters.verticalScrollElasticity = WebCore::ScrollElasticity::Allowed;
+    parameters.horizontalScrollbarMode = WebCore::ScrollbarMode::AlwaysOff;
+    parameters.verticalScrollbarMode = WebCore::ScrollbarMode::AlwaysOn;
+    Check(dump(parameters) ==
+        "\n(horizontal scroll elasticity 0)\n(vertical scroll elasticity 2)\n(horizontal scrollbar mode 1)\n(vertical scrollbar mode 2)");
+    parameters.allowsHorizontalScrolling = true;
+    parameters.allowsVerticalScrolling = true;
+    parameters.horizontalNativeScrollbarVisibility = WebCore::NativeScrollbarVisibility::HiddenByStyle;
+    parameters.verticalNativeScrollbarVisibility = WebCore::NativeScrollbarVisibility::HiddenByStyle;
+    Check(dump(parameters) ==
+        "\n(horizontal scroll elasticity 0)\n(vertical scroll elasticity 2)\n(horizontal scrollbar mode 1)\n(vertical scrollbar mode 2)"
+        "\n(allows horizontal scrolling 1)\n(allows vertical scrolling 1)"
+        "\n(horizontal scrollbar hidden by style 1)\n(vertical scrollbar hidden by style 1)");
+    parameters.horizontalNativeScrollbarVisibility = WebCore::NativeScrollbarVisibility::Visible;
+    Check(dump(parameters) ==
+        "\n(horizontal scroll elasticity 0)\n(vertical scroll elasticity 2)\n(horizontal scrollbar mode 1)\n(vertical scrollbar mode 2)"
+        "\n(allows horizontal scrolling 1)\n(allows vertical scrolling 1)"
+        "\n(vertical scrollbar hidden by style 1)");
+}
+
+std::string PointerText(const void* pointer) {
+    TextStream stream = NewStream();
+    _ZN3WTF10TextStreamlsEPKv(&stream, pointer);
+    return Release(stream);
+}
+
+std::string PositionDumpText(const char* label, const void* position, const void* anchorNode, const std::string& offset, const char* anchorType) {
+    return std::string("\n  (") + label + " \n    (Position " + PointerText(position) +
+        "\n      (anchor node " + PointerText(anchorNode) + ")" +
+        "\n      (offset " + offset + ")" +
+        "\n      (anchor type " + anchorType + ")))";
+}
+
+void TestVisibleSelectionDump() {
+    WebCore::VisibleSelection selection;
+    selection.m_base.m_anchorNode = reinterpret_cast<void*>(0x2001);
+    selection.m_base.m_offset = 1;
+    selection.m_base.m_anchorTypeBits = 0;
+    selection.m_extent.m_anchorNode = reinterpret_cast<void*>(0x2002);
+    selection.m_extent.m_offset = 2;
+    selection.m_extent.m_anchorTypeBits = 1;
+    selection.m_start.m_anchorNode = reinterpret_cast<void*>(0x2003);
+    selection.m_start.m_offset = 3;
+    selection.m_start.m_anchorTypeBits = 3;
+    selection.m_end.m_anchorNode = reinterpret_cast<void*>(0x2004);
+    selection.m_end.m_offset = 0xFFFFFFFF;
+    selection.m_end.m_anchorTypeBits = 4;
+    auto dump = [&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_16VisibleSelectionE(s, selection); };
+    std::string expected = "\n(VisibleSelection " + PointerText(&selection) +
+        PositionDumpText("base", &selection.m_base, reinterpret_cast<void*>(0x2001), "1", "offset in anchor") +
+        PositionDumpText("extent", &selection.m_extent, reinterpret_cast<void*>(0x2002), "2", "before anchor") +
+        PositionDumpText("start", &selection.m_start, reinterpret_cast<void*>(0x2003), "3", "before children") +
+        PositionDumpText("end", &selection.m_end, reinterpret_cast<void*>(0x2004), "-1", "after children") + ")";
+    Check(Dump(dump) == expected);
+}
+
+void TestVisiblePositionDump() {
+    WebCore::VisiblePosition visiblePosition;
+    visiblePosition.m_deepPosition.m_anchorNode = reinterpret_cast<void*>(0x1000);
+    visiblePosition.m_deepPosition.m_offset = 5;
+    visiblePosition.m_deepPosition.m_anchorTypeBits = 0;
+    visiblePosition.m_affinity = 1;
+    auto dump = [&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_15VisiblePositionE(s, visiblePosition); };
+    std::string result = Dump(dump);
+    Check(result.rfind("\n(VisiblePosition " + PointerText(&visiblePosition) + "\n  (position \n    (Position ", 0) == 0);
+    Check(result.find("\n      (anchor node " + PointerText(reinterpret_cast<void*>(0x1000)) + ")") != std::string::npos);
+    Check(result.find("\n      (offset 5)") != std::string::npos);
+    Check(result.find("\n      (anchor type offset in anchor)))") != std::string::npos);
+    Check(result.find("\n  (affinity downstream))") != std::string::npos);
+
+    visiblePosition.m_affinity = 0;
+    Check(Dump(dump).find("\n  (affinity upstream))") != std::string::npos);
+    visiblePosition.m_affinity = 7;
+    Check(Dump(dump).find("\n  (affinity ))") != std::string::npos);
 }
 
 }  // namespace
@@ -277,6 +570,15 @@ int main() {
     TestScrollingAndLayerEnums();
     TestLayoutValues();
     TestTransforms();
+    TestActivityState();
+    TestTouchAction();
+    TestRegion();
+    TestPositionConstraints();
     TestChaining();
+    TestVectorOfUnsignedLong();
+    TestVectorThrowKeepsStream();
+    TestScrollableAreaParameters();
+    TestVisiblePositionDump();
+    TestVisibleSelectionDump();
     return 0;
 }

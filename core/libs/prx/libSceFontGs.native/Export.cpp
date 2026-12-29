@@ -6,6 +6,8 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
+void* AgcFontBackend_nid_no_patch(std::uint32_t index);
+
 namespace {
 
 constexpr int FontGsInvalidParameter = static_cast<int>(0x80460002);
@@ -16,21 +18,31 @@ constexpr std::uint8_t FontAgcSurfaceTag = 0x58;
 constexpr std::uint16_t FontAgcSequenceTag = 0xf80;
 constexpr float FontAgcDrawupLimit = 16834.0f;
 constexpr std::size_t FontAgcRecordStateOffset = 0x10;
+constexpr std::size_t FontAgcSurfaceTagBytes = 0x0e;
+constexpr std::size_t FontAgcSurfaceBytes = 0x3c;
 
-template<class T>
-bool ReadGuest(T* destination, const T* source) {
+bool ReadGuestBytes(void* destination, const void* source, std::size_t bytes) {
     const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, sizeof(T));
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool WriteGuestBytes(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
     return copied;
 }
 
 template<class T>
+bool ReadGuest(T* destination, const T* source) {
+    return ReadGuestBytes(destination, source, sizeof(T));
+}
+
+template<class T>
 bool WriteGuest(T* destination, const T& value) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
-    errno = savedErrno;
-    return copied;
+    return WriteGuestBytes(destination, &value, sizeof(value));
 }
 
 struct FontAgcSurface {
@@ -52,6 +64,8 @@ static_assert(offsetof(FontAgcSurface, mode) == 0x0f);
 static_assert(offsetof(FontAgcSurface, busy) == 0x1c);
 static_assert(offsetof(FontAgcSurface, fillObject) == 0x28);
 static_assert(offsetof(FontAgcSurface, initialized) == 0x38);
+static_assert(FontAgcSurfaceTagBytes == offsetof(FontAgcSurface, tag) + sizeof(std::uint8_t));
+static_assert(FontAgcSurfaceBytes == offsetof(FontAgcSurface, initialized) + sizeof(std::uint32_t));
 
 struct FontAgcCommands {
     std::uint8_t reserved[0x28];
@@ -77,16 +91,34 @@ struct FontAgcSequence {
 static_assert(offsetof(FontAgcSequence, lock) == 0x1b);
 static_assert(offsetof(FontAgcSequence, commands) == 0x28);
 
-const FontAgcSurface* ReadAgcSurface(const void* surface) {
-    const auto* const agc = static_cast<const FontAgcSurface*>(surface);
-    if (agc->tag != FontAgcSurfaceTag || agc->head == nullptr || agc->initialized != 1 || agc->busy != 0) {
-        return nullptr;
+bool CopyAgcSurface(FontAgcSurface* destination, const void* surface, bool* invalid) {
+    *destination = {};
+    *invalid = false;
+    if (!ReadGuestBytes(destination, surface, FontAgcSurfaceTagBytes)) {
+        return false;
     }
-    return agc;
+    if (destination->tag != FontAgcSurfaceTag || destination->head == nullptr) {
+        *invalid = true;
+        return true;
+    }
+    if (!ReadGuestBytes(reinterpret_cast<std::uint8_t*>(destination) + FontAgcSurfaceTagBytes,
+                        static_cast<const std::uint8_t*>(surface) + FontAgcSurfaceTagBytes,
+                        FontAgcSurfaceBytes - FontAgcSurfaceTagBytes)) {
+        return false;
+    }
+    if (destination->tag != FontAgcSurfaceTag || destination->head == nullptr || destination->initialized != 1 ||
+        destination->busy != 0) {
+        *invalid = true;
+    }
+    return true;
 }
 
-void MarkAgcRecord(void* output) {
-    *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(output) + FontAgcRecordStateOffset) = 1;
+bool MarkAgcRecord(void* output) {
+    if (output == nullptr) {
+        return false;
+    }
+    const std::uint32_t state = 1;
+    return WriteGuestBytes(static_cast<std::uint8_t*>(output) + FontAgcRecordStateOffset, &state, sizeof(state));
 }
 
 }
@@ -94,15 +126,7 @@ void MarkAgcRecord(void* output) {
 extern "C" {
 
 void* APS5_VABI sceFontSelectGraphicsAgc(std::uint32_t index) {
-    if (index == 0) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    return nullptr;
-}
-
-int APS5_VABI sceFontGraphicsAgcSurfaceInit(void* surface, const void* config) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return AgcFontBackend_nid_no_patch(index);
 }
 
 int APS5_VABI sceFontGraphicsAgcDrawupFillTextureImage(FontGraphicsFrame* graphicsObject, const void* surface, void** output,
@@ -113,9 +137,12 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTextureImage(FontGraphicsFrame* graphi
     if (graphicsObject == nullptr || surface == nullptr) {
         return FontGsInvalidParameter;
     }
-    const auto* const agc = static_cast<const FontAgcSurface*>(surface);
-    if (agc->tag != FontAgcSurfaceTag || agc->head == nullptr || agc->initialized != 1 || !(x >= 0.0f) || agc->busy != 0 ||
-        !(y >= 0.0f)) {
+    FontAgcSurface agc{};
+    bool invalidSurface = false;
+    if (!CopyAgcSurface(&agc, surface, &invalidSurface)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (invalidSurface || !(x >= 0.0f) || !(y >= 0.0f)) {
         return FontGsInvalidParameter;
     }
     const float right = x + width;
@@ -123,7 +150,7 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTextureImage(FontGraphicsFrame* graphi
     if (!(right >= x) || !(right <= FontAgcDrawupLimit) || !(bottom >= y) || !(bottom <= FontAgcDrawupLimit)) {
         return FontGsInvalidParameter;
     }
-    const int error = sceFontGraphicsDrawupFillTextureImageObject(graphicsObject, agc->fillObject, agc->mode, output, x, y,
+    const int error = sceFontGraphicsDrawupFillTextureImageObject(graphicsObject, agc.fillObject, agc.mode, output, x, y,
                                                                 width, height);
     if (error != 0) {
         return error;
@@ -132,7 +159,9 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTextureImage(FontGraphicsFrame* graphi
     if (!ReadGuest(&record, output)) {
         return FontGsInvalidParameter;
     }
-    MarkAgcRecord(record);
+    if (!MarkAgcRecord(record)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 
@@ -145,11 +174,15 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTexturePattern(FontGraphicsFrame* grap
     if (graphicsObject == nullptr || surface == nullptr) {
         return FontGsInvalidParameter;
     }
-    const auto* const agc = ReadAgcSurface(surface);
-    if (agc == nullptr) {
+    FontAgcSurface agc{};
+    bool invalidSurface = false;
+    if (!CopyAgcSurface(&agc, surface, &invalidSurface)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (invalidSurface) {
         return FontGsInvalidParameter;
     }
-    const int error = sceFontGraphicsDrawupFillTexturePatternObject(graphicsObject, agc->fillObject, agc->mode, format,
+    const int error = sceFontGraphicsDrawupFillTexturePatternObject(graphicsObject, agc.fillObject, agc.mode, format,
                                                                   select, dimension1, option1, option2, dimension2, output);
     if (error != 0) {
         return error;
@@ -158,7 +191,9 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTexturePattern(FontGraphicsFrame* grap
     if (!ReadGuest(&record, output)) {
         return FontGsInvalidParameter;
     }
-    MarkAgcRecord(record);
+    if (!MarkAgcRecord(record)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 

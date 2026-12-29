@@ -4,17 +4,49 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace Pad {
+namespace Detail {
+
+inline std::FILE* OpenInputCommandFile(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto handle = ::CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return nullptr;
+    const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
+    if (descriptor == -1) {
+        ::CloseHandle(handle);
+        return nullptr;
+    }
+    std::FILE* file = ::_fdopen(descriptor, "rb");
+    if (file == nullptr) ::_close(descriptor);
+    return file;
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
+}
+
 class InputCommandFile {
 public:
     struct Input {
@@ -28,6 +60,7 @@ public:
         std::uint16_t touchY = 0;
         std::uint8_t touchId = 0;
         bool touchActive = false;
+        std::uint8_t stickMask = 3;
 
         bool operator==(const Input&) const = default;
     };
@@ -44,20 +77,75 @@ public:
             auto command = read();
             if (command.sequence > lastSequence) {
                 lastSequence = command.sequence;
+                const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1, true);
+                const auto replacedButtons = now == started ? inheritedButtons : now > started ? InputAt(now - started - 1).buttons : 0u;
+                appendTransitions(history, reportedAt, now);
+                if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
                 events = std::move(command.events);
                 started = now;
+                inherited = replaced;
+                inheritedButtons = replacedButtons;
             }
         }
         if (events.empty() || now < started) return {};
-        const auto elapsed = now - started;
-        const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
-            [](std::uint64_t time, const Event& event) { return time < event.start; });
-        if (next == events.begin()) return {};
-        const auto& event = *std::prev(next);
-        return elapsed < event.end ? event.input : Input{};
+        return InputAt(now - started, true);
     }
 
+    void Capture(std::uint64_t now) {
+        if (events.empty() || now < started) return;
+        const auto elapsed = now - started;
+        auto event = std::upper_bound(events.begin(), events.end(), elapsed,
+            [](std::uint64_t time, const Event& candidate) { return time < candidate.end; });
+        if (event == events.end() || event->start > elapsed) return;
+        const auto pressed = event->input.buttons & ~event->captured;
+        if (!pressed) return;
+        reported.buttons &= ~pressed;
+        event->captured |= pressed;
+        auto held = pressed;
+        for (auto it = event; it != events.begin() && std::prev(it)->end == it->start;) {
+            --it;
+            held &= it->input.buttons & ~it->captured;
+            if (!held) break;
+            it->captured |= held;
+        }
+        held = pressed;
+        for (auto it = std::next(event); it != events.end() && std::prev(it)->end == it->start; ++it) {
+            held &= it->input.buttons & ~it->captured;
+            if (!held) break;
+            it->captured |= held;
+        }
+        for (auto& [at, input] : history) {
+            if (at >= started && input.buttons != 0) input.buttons &= InputAt(at - started).buttons;
+        }
+    }
+
+    std::vector<std::pair<std::uint64_t, Input>> PendingTransitions(std::uint64_t now) const {
+        auto changes = history;
+        appendTransitions(changes, reportedAt, now);
+        return changes;
+    }
+
+    std::vector<std::pair<std::uint64_t, Input>> TakeTransitions(std::uint64_t now) {
+        auto changes = PendingTransitions(now);
+        history.clear();
+        reportedAt = std::max(reportedAt, now);
+        reported = events.empty() || now < started ? Input{} : InputAt(now - started);
+        return changes;
+    }
+
+    void TakeTransitions(std::uint64_t now, std::size_t count) {
+        auto changes = PendingTransitions(now == std::numeric_limits<std::uint64_t>::max() ? now : now + 1);
+        count = std::min(count, changes.size());
+        if (count > 0) reported = changes[count - 1].second;
+        history.assign(changes.begin() + static_cast<std::ptrdiff_t>(count), changes.end());
+        if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
+        reportedAt = std::max(reportedAt, now);
+    }
+
+    const Input& Reported() const { return reported; }
+
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
+    bool Empty() const { return path.empty(); }
 
     std::uint32_t HeldThrough(std::uint64_t since, std::uint64_t now) const {
         if (events.empty() || since < started || now < since) return 0;
@@ -82,6 +170,7 @@ private:
         std::uint64_t start = 0;
         std::uint64_t end = 0;
         Input input;
+        std::uint32_t captured = 0;
     };
 
     struct Command {
@@ -89,25 +178,57 @@ private:
         std::vector<Event> events;
     };
 
+    void appendTransitions(std::vector<std::pair<std::uint64_t, Input>>& changes, std::uint64_t since, std::uint64_t now) const {
+        if (events.empty() || now <= since) return;
+        const std::size_t first = changes.size();
+        const auto add = [&](std::uint64_t edge) {
+            const std::uint64_t at = started + edge;
+            if (at <= since || at >= now) return;
+            const Input input = InputAt(edge, true);
+            if (changes.size() > first && changes.back().first == at) changes.back().second = input;
+            else changes.emplace_back(at, input);
+        };
+        add(0);
+        for (const auto& event : events) {
+            add(event.start);
+            add(event.end);
+        }
+        std::size_t kept = first;
+        for (std::size_t index = first; index < changes.size(); ++index) {
+            const auto& [at, input] = changes[index];
+            const Input before = kept > first ? changes[kept - 1].second : at == started ? inherited : InputAt(at - started - 1, true);
+            if (input != before || (at == started && InputAt(0).buttons != inheritedButtons)) changes[kept++] = changes[index];
+        }
+        changes.resize(kept);
+        for (std::size_t index = first; index < kept; ++index) {
+            auto& [at, input] = changes[index];
+            if (input.buttons != 0) input.buttons = InputAt(at - started).buttons;
+        }
+    }
+
+    Input InputAt(std::uint64_t elapsed, bool raw = false) const {
+        const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
+            [](std::uint64_t time, const Event& event) { return time < event.start; });
+        if (next == events.begin()) return {};
+        const auto& event = *std::prev(next);
+        if (elapsed >= event.end) return {};
+        auto input = event.input;
+        if (!raw) input.buttons &= ~event.captured;
+        return input;
+    }
+
     Command read() const {
-#ifdef _WIN32
-        std::FILE* file = _wfopen(path.c_str(), L"rb");
-#else
-        std::FILE* file = std::fopen(path.c_str(), "rb");
-#endif
-        if (file == nullptr) return {};
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(Detail::OpenInputCommandFile(path), std::fclose);
+        if (!file) return {};
         std::string contents;
         char chunk[2048];
         std::size_t got = 0;
-        while ((got = std::fread(chunk, 1, sizeof(chunk), file)) != 0) {
-            if (contents.size() + got > 64 * 1024) {
-                std::fclose(file);
-                return {};
-            }
+        while ((got = std::fread(chunk, 1, sizeof(chunk), file.get())) != 0) {
+            if (contents.size() + got > 64 * 1024) return {};
             contents.append(chunk, got);
         }
-        const bool failed = std::ferror(file) != 0;
-        std::fclose(file);
+        const bool failed = std::ferror(file.get()) != 0;
+        file.reset();
 #ifdef _WIN32
         const auto endOfText = contents.find('\x1a');
         if (endOfText != std::string::npos) contents.resize(endOfText);
@@ -196,7 +317,7 @@ private:
                 if (!parseUnsigned(touch.substr(0, comma), coordinates[i])) return {};
                 if (i < 3) touch.remove_prefix(comma + 1);
             }
-            if (coordinates[0] >= 1920 || coordinates[1] >= 943 || coordinates[2] > 127 || coordinates[3] > 1) return {};
+            if (coordinates[0] >= 1920 || coordinates[1] >= 1080 || coordinates[2] > 127 || coordinates[3] > 1) return {};
             input.hasTouch = true;
             input.touchX = static_cast<std::uint16_t>(coordinates[0]);
             input.touchY = static_cast<std::uint16_t>(coordinates[1]);
@@ -258,6 +379,12 @@ private:
     std::uint64_t nextPoll = 0;
     std::uint64_t started = 0;
     std::vector<Event> events;
+    Input inherited;
+    std::uint32_t inheritedButtons = 0;
+    std::vector<std::pair<std::uint64_t, Input>> history;
+    std::uint64_t reportedAt = 0;
+    Input reported;
+    static constexpr std::size_t HistoryLimit = 64;
 };
 }
 

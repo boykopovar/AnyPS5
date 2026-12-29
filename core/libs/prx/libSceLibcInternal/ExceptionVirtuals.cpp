@@ -1,3 +1,7 @@
+/* Iostream category message derived from Microsoft STL stl/inc/system_error (7581ffdf333eb8d85f5daf254687a0cc332f9336)
+ * https://github.com/microsoft/STL/blob/7581ffdf333eb8d85f5daf254687a0cc332f9336/stl/inc/system_error */
+/* Copyright (c) Microsoft Corporation.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "prx/libSceLibcInternal/include/ExceptionVirtuals.hpp"
 #include "prx/libc/include/General.hpp"
 #include <bit>
@@ -22,6 +26,10 @@ using CategoryMessage = GuestLocale::String* (APS5_VABI *)(GuestLocale::String*,
 constexpr std::size_t WhatSlot = 4;
 constexpr std::size_t DoraiseSlot = 5;
 constexpr std::size_t MessageSlot = 5;
+constexpr std::size_t CategoryMessageSlot = 3;
+constexpr std::size_t ConditionSlot = 4;
+constexpr int IostreamStreamError = 1;
+using CategoryCondition = LibcException::ErrorCode (APS5_VABI *)(const LibcException::CategoryObject*, int);
 
 template <typename TFunction>
 TFunction Slot(const void* const* table, std::size_t index) {
@@ -38,7 +46,7 @@ extern "C" {
 
 [[noreturn]] void APS5_VABI sceLibcInternalBadAllocDoraise_nid_no_patch(const LibcException::ExceptionObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
-    _ZSt11_Xbad_allocv_nid_postfix();
+    _ZSt11_Xbad_allocv_nid_no_patch();
 }
 APS5_EXPORT("pS-t9AJblSM", sceLibcInternalBadAllocDoraise_nid_no_patch);
 
@@ -47,6 +55,11 @@ APS5_EXPORT("pS-t9AJblSM", sceLibcInternalBadAllocDoraise_nid_no_patch);
     __cxa_bad_typeid_nid_postfix();
 }
 APS5_EXPORT("WMw8eIs0kjM", sceLibcInternalBadTypeidDoraise_nid_no_patch);
+
+[[noreturn]] void APS5_VABI _ZNKSt13bad_exception8_DoraiseEv_nid_postfix(const LibcException::ExceptionObject* self) {
+    if (!self) throw std::invalid_argument("exception object is null");
+    LibcThrowBadException_nid_no_patch();
+}
 
 const char* APS5_VABI sceLibcInternalBadVariantAccessWhat_nid_no_patch(const LibcException::ExceptionObject* self) {
     return Slot<PlainWhat>(_ZTVSt18bad_variant_access_nid_postfix, WhatSlot)(self);
@@ -69,6 +82,24 @@ GuestLocale::String* APS5_VABI sceLibcInternalFutureErrorCategoryMessage_nid_no_
 }
 APS5_EXPORT("nWfZplDjbxQ", sceLibcInternalFutureErrorCategoryMessage_nid_no_patch);
 
+GuestLocale::String* APS5_VABI _ZNKSt22_System_error_category7messageEi_nid_postfix(GuestLocale::String* result, const LibcException::CategoryObject* self, int value) {
+    const auto* table = static_cast<const void* const*>(_ZSt15system_categoryv_nid_postfix()->vtable);
+    return Slot<CategoryMessage>(table, CategoryMessageSlot)(result, self, value);
+}
+
+LibcException::ErrorCode APS5_VABI _ZNKSt22_System_error_category23default_error_conditionEi_nid_postfix(const LibcException::CategoryObject* self, int value) {
+    const auto* table = static_cast<const void* const*>(_ZSt15system_categoryv_nid_postfix()->vtable);
+    return Slot<CategoryCondition>(table, ConditionSlot)(self, value);
+}
+
+GuestLocale::String* APS5_VABI _ZNKSt24_Iostream_error_category7messageEi_nid_postfix(GuestLocale::String* result, const LibcException::CategoryObject* self, int value) {
+    if (value == IostreamStreamError) {
+        LibcAssignCString_nid_no_patch(result, "iostream stream error")->reserved = 0;
+        return result;
+    }
+    return _ZNKSt23_Generic_error_category7messageEi_nid_postfix(result, self, value);
+}
+
 [[noreturn]] void APS5_VABI sceLibcInternalSystemErrorDoraise_nid_no_patch(const LibcException::SystemErrorObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
     auto* object = static_cast<LibcException::SystemErrorObject*>(__cxa_allocate_exception_nid_postfix(sizeof(LibcException::SystemErrorObject)));
@@ -77,5 +108,9 @@ APS5_EXPORT("nWfZplDjbxQ", sceLibcInternalFutureErrorCategoryMessage_nid_no_patc
         reinterpret_cast<void (*)(void*)>(DestroySystemError_nid_no_patch));
 }
 APS5_EXPORT("uWZBRxLAvEg", sceLibcInternalSystemErrorDoraise_nid_no_patch);
+
+LibcRaiseHandler APS5_VABI _ZNSt9exception18_Set_raise_handlerEPFvRKS_E_nid_postfix(LibcRaiseHandler handler) {
+    return LibcExchangeRaiseHandler_nid_no_patch(handler);
+}
 
 }

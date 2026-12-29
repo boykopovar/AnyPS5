@@ -384,6 +384,36 @@ public:
         AwaitImages(0, "recorded MSAA targets were not fully released");
     }
 
+    void ResidentRetirement() {
+        GuestBlock block;
+        const auto target = Target(block);
+        VkImage oldImage = VK_NULL_HANDLE;
+        Image old{};
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            old = ImageFor(MultisampleTargetView(context, target), &oldImage);
+        }
+        Sync();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto keptBefore = context.recorder->OpenKeptBytes();
+            Require(ImageFor(MultisampleTargetView(context, target)).generation == old.generation, "a resident MSAA lookup changed its owner");
+            Require(context.recorder->OpenKeptBytes() == keptBefore, "a resident, unchanged MSAA target is charged again in a new batch");
+        }
+        block.Unmap();
+        block.Map();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto keptBefore = context.recorder->OpenKeptBytes();
+            const auto replacement = ImageFor(MultisampleTargetView(context, target));
+            CheckPendingImages();
+            Require(replacement.generation != old.generation && Alive(oldImage, old), "a resident MSAA target held by the open batch lost its image on remap");
+            Require(context.recorder->OpenKeptBytes() >= keptBefore + AllocationBytesOf(old) + AllocationBytesOf(replacement), "a retired MSAA target held by the open batch is missing from its budget");
+        }
+        Sync();
+        AwaitImages(1, "the completed retired resident MSAA target was not released");
+    }
+
     void SampledRemap() {
         GuestBlock block;
         const auto target = Target(block);
@@ -463,13 +493,40 @@ public:
         AwaitImages(0, "reordered MSAA targets were not fully released");
     }
 
-    void StorageRemap() {
+    void PromotedResident() {
         GuestBlock block;
         const auto target = Target(block);
         if (MayReorderSamples(context, target.samples) && SampleOrderStorageFormat(context, target.format, target.elementBytes, target.samples) != VK_FORMAT_UNDEFINED) {
-            std::puts("the device stores a multisampled color target in the guest sample order, so it is born storable with no promotion to retire; the MSAA storage-promotion remap is skipped");
+            std::puts("the device stores a multisampled color target in the guest sample order, so it is born storable; the promoted-resident budget case is skipped");
             return;
         }
+        const auto resource = Resource(block);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            MultisampleTargetView(context, target);
+        }
+        Sync();
+        VkImageView storageView = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            storageView = MultisampleTargetStorageView(context, resource);
+        }
+        Sync();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto keptBefore = context.recorder->OpenKeptBytes();
+            Require(MultisampleTargetStorageView(context, resource) == storageView, "a resident promoted MSAA target changed its storage view");
+            Require(context.recorder->OpenKeptBytes() == keptBefore, "a promoted MSAA target is charged again in the batch after its promotion");
+        }
+        block.Unmap();
+        Clear();
+        AwaitImages(0, "a promoted resident MSAA target was not released");
+    }
+
+    void StorageRemap() {
+        const auto locations = std::exchange(context.sampleLocationSampleCounts, 0u);
+        GuestBlock block;
+        const auto target = Target(block);
         const auto resource = Resource(block);
         std::shared_ptr<Texture> held;
         VkImageView sampledView = VK_NULL_HANDLE, storageView = VK_NULL_HANDLE;
@@ -508,9 +565,9 @@ public:
             const auto keptBefore = context.recorder->OpenKeptBytes();
             Require(MultisampleTargetStorageView(context, resource) == storageView, "a later MSAA storage lookup changed its promoted image");
             const auto kept = context.recorder->OpenKeptBytes();
-            Require(kept == keptBefore + totalBytes, "an already-storable MSAA target is missing allocations from the new batch budget");
+            Require(kept == keptBefore, "a resident, unchanged MSAA target is charged again in a new batch");
             Require(MultisampleTargetStorageView(context, resource) == storageView, "a repeated promoted MSAA lookup changed its view");
-            Require(context.recorder->OpenKeptBytes() == kept, "an already-storable MSAA target double-counts its allocations in one batch");
+            Require(context.recorder->OpenKeptBytes() == kept, "a repeated lookup of a resident MSAA target changes the batch budget");
         }
         block.Unmap();
         block.Map();
@@ -527,6 +584,7 @@ public:
         block.Unmap();
         Clear();
         AwaitImages(0, "promoted MSAA targets were not fully released");
+        context.sampleLocationSampleCounts = locations;
     }
 
     void StorageTwin() {
@@ -591,8 +649,106 @@ public:
         AwaitImages(0, "the sRGB storage twin targets were not fully released");
     }
 
+    void SampledReinterpretation() {
+        VkImageFormatProperties supported{};
+        if (context.imageFormatProperties(context.physical, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &supported) != VK_SUCCESS || (supported.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+            std::puts("the device cannot sample a 4x R32_UINT image; the same-size reinterpretation case is skipped");
+            return;
+        }
+        GuestBlock block;
+        const auto target = Target(block, VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        auto resource = Resource(block);
+        resource.format = 20;
+        VkImage renderedImage = VK_NULL_HANDLE, copyImage = VK_NULL_HANDLE, againImage = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            ImageFor(MultisampleTargetView(context, target), &renderedImage);
+            const auto texture = MultisampleTargetTexture(context, resource, {});
+            Require(texture != nullptr, "a 4x B10G11R11 target sampled as R32_UINT has no texture");
+            ImageFor(texture->View(), &copyImage);
+            Require(copyImage != renderedImage, "a 4x B10G11R11 target sampled as R32_UINT was viewed in place instead of copied into an image of that format");
+            const auto again = MultisampleTargetTexture(context, resource, {});
+            ImageFor(again->View(), &againImage);
+            Require(againImage == copyImage, "a repeated R32_UINT read of a 4x B10G11R11 target made another copy image");
+        }
+        Sync();
+        block.Unmap();
+        Clear();
+        AwaitImages(0, "a reinterpreted MSAA target and its copy were not fully released");
+    }
+
 private:
     AgcDriver::VulkanDevice& device;
+
+public:
+    void LiveBinds() {
+        GuestBlock block;
+        const auto target = Target(block);
+        const auto walks = GpuOwnerInventoryWalksForTest();
+        for (unsigned bind = 0; bind < 64; ++bind) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "a rebound MSAA target has no view");
+        }
+        Sync();
+        Require(GpuOwnerInventoryWalksForTest() == walks, "binding a resident MSAA target walked the owner inventory of the replay reset");
+        const auto owned = GpuOwnedRanges(block.Address(), BlockBytes);
+        Require(GpuOwnerInventoryWalksForTest() == walks + 1u, "listing the GPU-owned ranges did not walk the owner inventory once");
+        Require(std::ranges::count_if(owned, [&](const auto& range) { return range.first == block.Address(); }) == 1, "a target bound 64 times is not listed exactly once among the GPU-owned ranges");
+        Clear();
+    }
+
+    void ReplacedPlane() {
+        constexpr std::size_t Half = BlockBytes / 2u;
+        for (const auto [offset, bytes] : {std::pair<std::size_t, std::size_t>{0u, 4096u}, {Half - 4096u, 8192u}, {BlockBytes - 4096u, 4096u}}) {
+            GuestBlock block;
+            const auto target = Target(block);
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "a replaced MSAA plane has no view");
+            }
+            Sync();
+            RetireResidentImagesOver_nid_no_patch(block.Address() + offset, bytes);
+            RequireNoMultisampleTarget(block.Address(), BlockBytes, "a partly replaced plane");
+            Clear();
+        }
+        GuestBlock block;
+        const auto target = Target(block);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "a plane replaced in two parts has no view");
+        }
+        Sync();
+        RetireResidentImagesOver_nid_no_patch(block.Address(), Half);
+        RetireResidentImagesOver_nid_no_patch(block.Address() + Half, Half);
+        RequireNoMultisampleTarget(block.Address(), BlockBytes, "a plane replaced in two parts");
+        RetireResidentImagesOver_nid_no_patch(block.Address(), BlockBytes);
+        block.Unmap();
+        Clear();
+        AwaitImages(0, "a plane replaced in two parts was not released");
+    }
+
+    void ReplacedCmask() {
+        GuestBlock block;
+        GuestBlock metadata;
+        auto target = Target(block);
+        target.cmaskAddress = metadata.Address();
+        target.cmaskBytes = CmaskBytes(Side, Side);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "a target with CMASK and no DCC has no view");
+        }
+        Sync();
+        Require(!MultisampleColorTargetsOver(block.Address(), BlockBytes).empty(), "a drawn target with CMASK and no DCC is not resident");
+        Require(ResidentOwnersOver(block.Address() + BlockBytes - 1u, 1u, false) == 1 && ResidentOwnersOver(metadata.Address() + target.cmaskBytes - 1u, 1u, false) == 1, "a target is not resident over the last byte of its colour plane or CMASK");
+        Require(ResidentOwnersOver(metadata.Address() + target.cmaskBytes, 1u, false) == 0, "a target is resident past the end of its CMASK");
+        RetireResidentImagesOver_nid_no_patch(metadata.Address(), 4096u);
+        Require(MultisampleColorTargetsOver(block.Address(), BlockBytes).empty(), "a target whose CMASK alone was replaced stayed resident");
+        Require(!GuestAllocations::GuestAllocationsUnmapObservedForTest_nid_postfix(), "the unmap observer stayed installed after the last resident image was retired");
+        RequireNoMultisampleTarget(block.Address(), BlockBytes, "a target whose CMASK alone was replaced");
+        Clear();
+    }
+
+private:
     Context context;
 };
 
@@ -607,9 +763,17 @@ int main() {
         Run run(*device);
         run.IdleRemaps();
         run.RecordedRemap();
+        run.ResidentRetirement();
         run.SampledRemap();
+        run.LiveBinds();
+        run.ReplacedPlane();
+        run.ReplacedCmask();
+        run.SampledReinterpretation();
         const bool storage = context.storageImageMultisample;
-        if (storage) run.StorageRemap();
+        if (storage) {
+            run.StorageRemap();
+            run.PromotedResident();
+        }
         run.StorageSrgbTwin();
         run.OrderRemap();
         if (context.storageImageMultisample) run.StorageTwin();

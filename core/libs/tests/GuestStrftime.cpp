@@ -28,8 +28,6 @@ GuestTm MakeTime() {
     time.tm_sec = 9;
     time.tm_wday = 5;
     time.tm_yday = 274;
-    time.tm_gmtoff = 19800;
-    time.tm_zone = "XYZ";
     return time;
 }
 
@@ -123,7 +121,6 @@ int main() {
 
     GuestTm zone = base;
     zone.tm_isdst = 1;
-    zone.tm_gmtoff = -1;
     Check("zone in daylight time", zone, "%z", "-0200");
     zone.tm_isdst = -1;
     Check("zone with unknown daylight time", zone, "%z", "-0300");
@@ -292,6 +289,20 @@ int main() {
         std::fprintf(stderr, "strftime writes part of a conversion that does not fit\n");
         correct = false;
     }
+    if (strftime_nid_postfix(reinterpret_cast<char*>(0x10), sizeof(text), "%Y", &base) != 0) {
+        std::fprintf(stderr, "strftime into an unwritable buffer does not return 0\n");
+        correct = false;
+    }
+    bool unreadableTimeThrew = false;
+    try {
+        strftime_nid_postfix(text, sizeof(text), "%Y", reinterpret_cast<const GuestTm*>(0x10));
+    } catch (const std::invalid_argument&) {
+        unreadableTimeThrew = true;
+    }
+    if (!unreadableTimeThrew) {
+        std::fprintf(stderr, "strftime with an unreadable time does not throw\n");
+        correct = false;
+    }
     std::memset(text, '#', sizeof(text));
     if (strftime_nid_postfix(text, 8, "%t%D", &base) != 0 || std::memcmp(text, "\t10/02/#", 8) != 0) {
         std::fprintf(stderr, "strftime does not write the parts of a composite conversion that fit\n");
@@ -315,11 +326,11 @@ int main() {
     bool threw = false;
     try {
         strftime_nid_postfix(text, sizeof(text), "%E", &base);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     if (!threw) {
-        std::fprintf(stderr, "strftime does not throw for a format ending after a modifier\n");
+        std::fprintf(stderr, "strftime does not fault for a format ending after a modifier\n");
         correct = false;
     }
 

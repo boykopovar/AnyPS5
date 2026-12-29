@@ -4,6 +4,7 @@
 #include "prx/libSceHmd/include/InventoryExports.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -38,12 +39,24 @@ void SetCompiledSdkVersion(std::uint32_t version) {
     std::memcpy(process.data() + 0x10, &version, sizeof(version));
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void CheckDisconnected() {
     Hmd::DeviceStatus status = Hmd::DeviceStatus::Ready;
     Require(sceHmdInternalGetDeviceStatus(&status) == 0, "status query failed");
     Require(status == Hmd::DeviceStatus::NotDetected, "headset reported connected");
     Require(sceHmdInternalGetDeviceStatus(nullptr) == Hmd::ParameterNull, "null status");
-    Require(sceHmdInternalGetDeviceStatus(reinterpret_cast<Hmd::DeviceStatus*>(static_cast<std::uintptr_t>(0x10))) == Hmd::ParameterNull, "unwritable status");
+    Require(Faults("sceHmdInternalGetDeviceStatus", [] { static_cast<void>(sceHmdInternalGetDeviceStatus(reinterpret_cast<Hmd::DeviceStatus*>(static_cast<std::uintptr_t>(0x10)))); }), "unwritable status");
     Require(sceHmdInternalMmapIsConnect() == 0, "connection reported present");
     Require(!sceHmdInternalIsGameVr2d(), "game reported in VR2D without a headset");
     Require(!sceHmdInternalIsMiniAppVr2d(), "mini app reported in VR2D without a headset");
@@ -56,6 +69,13 @@ void CheckUnnamedConstants() {
     Require(libSceHmdUnknown_nlAZlOKJy_plus_c_nid_no_patch() == 0, "nlAZlOKJy+c result");
     Require(libSceHmdUnknown_rczCXLh2_minus_b4_nid_no_patch() == 0, "rczCXLh2-b4 result");
     Require(libSceHmdUnknown_smQw6nT8PcA_nid_no_patch() == Hmd::ParameterInvalid, "smQw6nT8PcA result");
+}
+
+void Check3dAudioClose() {
+    Require(sceHmdInternal3dAudioClose(1) == Hmd::ParameterInvalid, "3D audio close accepted port 1");
+    Require(sceHmdInternal3dAudioClose(-1) == Hmd::ParameterInvalid, "3D audio close accepted a negative port");
+    Require(sceHmdInternal3dAudioClose(0) == Hmd::AudioNotOpened, "3D audio close before open");
+    Require(sceHmdInternal3dAudioClose(0) == Hmd::AudioNotOpened, "3D audio close twice before open");
 }
 
 void CheckBufferQueries() {
@@ -131,6 +151,9 @@ void CheckCommandQueries(bool handleZeroMeasured) {
         for (const auto query : {sceHmdGet2dVrCommand, sceHmdDistortionGet2dVrCommand}) {
             Require(query(handle, zeroedVr2d, commandBuffer) == Hmd::ParameterNull, "2D VR command took a parameter with null pointers");
             Require(query(handle, nullptr, commandBuffer) == Hmd::ParameterNull, "2D VR command took a null parameter");
+            errno = 71;
+            Require(query(handle, reinterpret_cast<const Hmd2dVrCommandParameter*>(static_cast<std::uintptr_t>(0x10)), commandBuffer) == Hmd::ParameterNull, "2D VR command took an unreadable parameter");
+            Require(errno == 71, "2D VR command changed errno on unreadable parameter");
             Require(query(handle, vr2d, nullptr) == Hmd::ParameterNull, "2D VR command took a null command buffer");
             for (const std::size_t offset : {0x00u, 0x08u, 0x20u}) {
                 vr2dWith(offset, 0, 8, [&](const Hmd2dVrCommandParameter* changed) {
@@ -183,6 +206,7 @@ int main() {
     CheckDisconnected();
     CheckBufferQueries();
     CheckUnnamedConstants();
+    Check3dAudioClose();
     Require(sceHmdTerminate() == Hmd::NotInitialized, "terminate before initialize");
     Require(sceHmdOpen(1, 0, 0, nullptr) == Hmd::NotInitialized, "open before initialize");
     Require(sceHmdClose(0) == Hmd::NotInitialized, "close before initialize");
@@ -204,6 +228,13 @@ int main() {
     CheckAssyError(Hmd::NotInitialized);
     Require(sceHmdInitialize(nullptr) == Hmd::ParameterNull, "null initialize");
     Require(sceHmdInitialize315(nullptr) == Hmd::ParameterNull, "null initialize315");
+    auto* const unreadableParam = reinterpret_cast<Hmd::InitializeParam*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceHmdInitialize(unreadableParam) == Hmd::ParameterNull, "unreadable initialize");
+    Require(errno == 71, "unreadable initialize changed errno");
+    errno = 71;
+    Require(sceHmdInitialize315(unreadableParam) == Hmd::ParameterNull, "unreadable initialize315");
+    Require(errno == 71, "unreadable initialize315 changed errno");
     param.reserved0 = &param;
     Require(sceHmdInitialize(&param) == Hmd::UnsupportedFeature, "distortion unsupported");
     Require(sceHmdInitialize315(&param) == Hmd::UnsupportedFeature, "distortion315 unsupported");
@@ -221,7 +252,9 @@ int main() {
         expected.userId = -1;
         Require(std::memcmp(&info, &expected, sizeof(info)) == 0, "incorrect absent-device output");
         Require(sceHmdGetDeviceInformation(nullptr) == Hmd::ParameterNull, "null device query");
-        Require(sceHmdGetDeviceInformation(reinterpret_cast<Hmd::DeviceInformation*>(static_cast<std::uintptr_t>(0x10))) == Hmd::ParameterNull, "unwritable device query");
+        Require(Faults("sceHmdGetDeviceInformation", [&] {
+            sceHmdGetDeviceInformation(reinterpret_cast<Hmd::DeviceInformation*>(static_cast<std::uintptr_t>(0x10)));
+        }), "unwritable device query");
 
         Require(sceHmdOpen(-1, 0, 0, nullptr) == Hmd::ParameterInvalid, "invalid user");
         Require(sceHmdOpen(0xff, 0, 0, nullptr) == Hmd::ParameterInvalid, "system user");

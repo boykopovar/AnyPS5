@@ -1,13 +1,18 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #ifdef APS5_NGS2_PS4_LIBRARY
+#include "prx/libSceNgs2/include/Api.hpp"
 #include "tests/ProcessParametersFixture.hpp"
+#include <cerrno>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <numbers>
 #include <utility>
 #include <vector>
@@ -21,6 +26,7 @@ static Ngs2CustomSubmixerRackOption RackOption(std::uint32_t count, std::uint32_
     custom.rack_option.max_matrices = 1;
     custom.rack_option.max_ports = count;
     custom.num_buffers = count;
+    custom.state_size = 16;
     for (std::uint32_t port = 0; port < count; port++) custom.port[port].source_buffer_id = port;
     option.max_channels = channels;
     option.max_inputs = count == 1 ? 1 : 2;
@@ -257,7 +263,7 @@ static void TestSubmixerKeyInput() {
     option.rack_option.max_ports = 1;
     option.max_channels = 2;
     option.max_envelope_points = 1;
-    option.max_inputs = 2;
+    option.max_inputs = 3;
     option.num_peak_meter_blocks = 1;
     Ngs2ContextBufferInfo query{};
     Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_SUBMIXER, &option.rack_option, &query) == SCE_NGS2_OK);
@@ -280,6 +286,35 @@ static void TestSubmixerKeyInput() {
     Render(system, {-0.5f});
     Route(input1, 0, submixer, 1);
     Render(system, {0.25f});
+#ifndef APS5_NGS2_PS4_LIBRARY
+    Ngs2SubmixerVoiceCompressorParam param{{}, 0x8, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0};
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, param);
+    Render(system, {0.25f * 0.5f / 0.75f});
+    Route(input0, 1, submixer, 2);
+    Render(system, {0.25f * 0.5f / 0.75f});
+    param.flags = 0xa;
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, param);
+    Render(system, {0.25f * 0.5f / 0.75f});
+    param.flags = 0;
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, param);
+    Render(system, {0.25f});
+    param.flags = 0xa;
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, param);
+    Route(input1, 0, 0);
+    Render(system, {0.25f});
+    Route(input1, 0, submixer, 1);
+    param.flags = 0;
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, param);
+    Render(system, {0.25f});
+    param.flags = 0x8;
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, param);
+    Route(input0, 1, submixer, 1);
+    Render(system, {0.25f});
+    Route(input0, 0, 0);
+    Render(system, {0.0f});
+    Route(input1, 0, submixer);
+    Render(system, {-0.75f});
+#endif
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
@@ -495,6 +530,235 @@ static void TestSubmixerCompressor() {
 #endif
 }
 
+#ifdef APS5_NGS2_PS4_LIBRARY
+static std::vector<std::complex<double>> ReferenceDft(const std::vector<float>& input) {
+    const std::size_t n = input.size();
+    std::vector<std::complex<double>> out(n);
+    for (std::size_t k = 0; k < n; ++k) {
+        std::complex<double> sum(0.0, 0.0);
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            const double angle = (-2.0 * std::numbers::pi * static_cast<double>(k) * static_cast<double>(idx)) / static_cast<double>(n);
+            sum += static_cast<double>(input[idx]) * std::complex<double>(std::cos(angle), std::sin(angle));
+        }
+        out[k] = sum;
+    }
+    return out;
+}
+
+static bool ApproxEqual(float actual, float expected, float tolerance) {
+    return std::fabs(actual - expected) <= tolerance;
+}
+
+static void TestFft() {
+    std::uint64_t size = 0;
+    std::vector<std::uint8_t> smallWork(64);
+    void* handle = nullptr;
+    Require(sceNgs2FftInit(smallWork.data(), smallWork.size(), 7, 2, &handle) == -1);
+    Require(sceNgs2FftInit(smallWork.data(), smallWork.size(), 13, 2, &handle) == -1);
+    Require(sceNgs2FftQuerySize(8, 2, &size) == 0 && size == 1088);
+    Require(sceNgs2FftInit(smallWork.data(), size - 1, 8, 2, &handle) == -1);
+    Require(sceNgs2FftInit(nullptr, size, 8, 2, &handle) == -1);
+    Require(sceNgs2FftInit(smallWork.data(), size, 8, 2, nullptr) == -1);
+    errno = 71;
+    Require(sceNgs2FftInit(reinterpret_cast<void*>(std::uintptr_t{0x10}), size, 8, 2, &handle) == -1 && errno == 71);
+    std::vector<std::uint8_t> initWork(size);
+    Require(sceNgs2FftInit(initWork.data(), size, 8, 2, reinterpret_cast<void**>(std::uintptr_t{0x10})) == -1 && errno == 71);
+
+    Require(sceNgs2FftQuerySize(8, 0, &size) == 0 && size == 2112);
+    std::vector<std::uint8_t> flags0Work(size);
+    handle = nullptr;
+    Require(sceNgs2FftInit(flags0Work.data(), size, 8, 0, &handle) == 0 && handle == flags0Work.data());
+    std::int32_t readLength = 0;
+    std::uint32_t readFlags = 1;
+    std::memcpy(&readLength, flags0Work.data() + 0x10, sizeof(readLength));
+    std::memcpy(&readFlags, flags0Work.data() + 0x14, sizeof(readFlags));
+    Require(readLength == 8 && readFlags == 0);
+    std::vector<float> dummyIn(512, 1.0f);
+    std::vector<float> scratch0(512);
+    for (std::size_t i = 0; i < scratch0.size(); ++i) scratch0[i] = static_cast<float>(i) * 0.25f - 10.0f;
+    std::vector<float> out0(512, -1.0f);
+    Require(sceNgs2FftProcess(handle, dummyIn.data(), out0.data(), scratch0.data(), 0, 0) == 0);
+    Require(out0 == scratch0);
+
+    for (int length = 8; length <= 12; ++length) {
+        Require(sceNgs2FftQuerySize(static_cast<std::uint32_t>(length), 2, &size) == 0);
+        std::vector<std::uint8_t> fftWork(size);
+        void* fftHandle = nullptr;
+        Require(sceNgs2FftInit(fftWork.data(), size, length, 2, &fftHandle) == 0 && fftHandle == fftWork.data());
+        std::uint64_t p0 = 0;
+        std::uint64_t p1 = 0;
+        std::memcpy(&p0, fftWork.data() + 0x00, sizeof(p0));
+        std::memcpy(&p1, fftWork.data() + 0x08, sizeof(p1));
+        std::memcpy(&readLength, fftWork.data() + 0x10, sizeof(readLength));
+        std::memcpy(&readFlags, fftWork.data() + 0x14, sizeof(readFlags));
+        Require(p0 >= reinterpret_cast<std::uintptr_t>(fftWork.data()) && (p0 & 0x3fu) == 0 && p1 > p0);
+        Require(readLength == length && readFlags == 2);
+
+        const std::size_t n = std::size_t{1} << length;
+        const std::size_t half = n / 2;
+        const std::size_t quarterBins = n / 8;
+        std::vector<float> timeIn(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            timeIn[i] = static_cast<float>(std::sin(0.13 * static_cast<double>(i)) + 0.5 * std::cos(0.37 * static_cast<double>(i)));
+        }
+        const auto dft = ReferenceDft(timeIn);
+
+        std::vector<float> scratch(n, 0.0f);
+        std::vector<float> nat1(n * 2, 0.0f);
+        std::vector<float> nat1Null(n * 2, 0.0f);
+        Require(sceNgs2FftProcess(fftHandle, timeIn.data(), nat1.data(), scratch.data(), 0, 0x1) == 0);
+        Require(sceNgs2FftProcess(fftHandle, timeIn.data(), nat1Null.data(), nullptr, 0, 0x1) == 0);
+        Require(nat1 == nat1Null);
+
+        std::vector<float> nat9(n * 2, 0.0f);
+        Require(sceNgs2FftProcess(fftHandle, timeIn.data(), nat9.data(), nullptr, 0, 0x9) == 0);
+
+        const float scale = 1.0f / static_cast<float>(n);
+        std::vector<float> packedSpectrum(n, 0.0f);
+        for (std::size_t k = 0; k < half; ++k) {
+            const float expRe = static_cast<float>(dft[k].real());
+            const float expIm = static_cast<float>(k == 0 ? dft[half].real() : dft[k].imag());
+            packedSpectrum[k * 2] = expRe;
+            packedSpectrum[k * 2 + 1] = expIm;
+
+            const std::size_t q = k / quarterBins;
+            const std::size_t r = k % quarterBins;
+            const std::size_t dstOffset = ((q & 1u) != 0 && r > 0) ? (quarterBins - r) : r;
+            const std::size_t floatIdx = q * half + dstOffset * 2;
+            Require(ApproxEqual(nat1[floatIdx], expRe, 2e-2f));
+            Require(ApproxEqual(nat1[floatIdx + 1], expIm, 2e-2f));
+            if (floatIdx < n) {
+                Require(ApproxEqual(nat9[floatIdx], expRe * scale, 1e-4f));
+                Require(ApproxEqual(nat9[floatIdx + 1], expIm * scale, 1e-4f));
+            } else {
+                Require(nat9[floatIdx] == nat1[floatIdx] && nat9[floatIdx + 1] == nat1[floatIdx + 1]);
+            }
+        }
+
+        std::vector<float> inv0(n, 0.0f);
+        std::vector<float> inv8(n, 0.0f);
+        Require(sceNgs2FftProcess(fftHandle, packedSpectrum.data(), inv0.data(), nullptr, 0, 0x0) == 0);
+        Require(sceNgs2FftProcess(fftHandle, packedSpectrum.data(), inv8.data(), nullptr, 0, 0x8) == 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            Require(ApproxEqual(inv0[i], timeIn[i] * static_cast<float>(n), 1e-1f));
+            Require(ApproxEqual(inv8[i], timeIn[i], 1e-4f));
+        }
+
+        std::vector<float> int5(n, 0.0f);
+        std::vector<float> intD(n, 0.0f);
+        std::vector<float> round4(n, 0.0f);
+        std::vector<float> roundC(n, 0.0f);
+        Require(sceNgs2FftProcess(fftHandle, timeIn.data(), int5.data(), scratch.data(), 0, 0x5) == 0);
+        Require(sceNgs2FftProcess(fftHandle, timeIn.data(), intD.data(), nullptr, 0, 0xd) == 0);
+        Require(sceNgs2FftProcess(fftHandle, int5.data(), round4.data(), nullptr, 0, 0x4) == 0);
+        Require(sceNgs2FftProcess(fftHandle, int5.data(), roundC.data(), nullptr, 0, 0xc) == 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            Require(ApproxEqual(intD[i], int5[i] * scale, 1e-5f));
+            Require(ApproxEqual(round4[i], timeIn[i] * static_cast<float>(n), 1e-1f));
+            Require(ApproxEqual(roundC[i], timeIn[i], 1e-4f));
+        }
+    }
+}
+#endif
+
+static void TestPs4RackOption(std::uint32_t rackId, std::size_t optionSize, std::uint32_t voices, const std::uint32_t* specific, std::size_t specificWords) {
+    alignas(Ngs2RackOption) std::array<unsigned char, 168> raw{};
+    const std::uint64_t size = optionSize;
+    std::memcpy(raw.data(), &size, sizeof(size));
+    const std::uint32_t header[] {0, 512, voices, 0, 1, 8};
+    std::memcpy(raw.data() + 24, header, sizeof(header));
+    std::memcpy(raw.data() + 128, specific, specificWords * sizeof(std::uint32_t));
+    const auto* option = reinterpret_cast<const Ngs2RackOption*>(raw.data());
+    const auto system = CreateSystem();
+    Ngs2ContextBufferInfo query{};
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(sceNgs2RackQueryBufferSize(rackId, option, &query) == SCE_NGS2_OK && query.host_buffer_size != 0);
+    const auto info = Buffer(query);
+    std::uintptr_t rack = 0;
+    Require(TestRackCreate(system, rackId, option, &info, &rack) == SCE_NGS2_OK && rack != 0);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+#else
+    bool rejected = false;
+    try { sceNgs2RackQueryBufferSize(rackId, option, &query); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Require(rejected);
+#endif
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestPs4ZeroVoiceEvent() {
+    const auto system = CreateSystem();
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_MASTERING));
+    const Ngs2VoiceEventParam event{{sizeof(Ngs2VoiceEventParam), 0, SCE_NGS2_VOICE_PARAM_EVENT}, 0};
+    const Ngs2VoiceCommand zeroCommand{2, 0, 4, 0, {.u = 0}};
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(sceNgs2VoiceControl(voice, &event.header) == SCE_NGS2_OK);
+    Require(sceNgs2VoiceRunCommands(voice, &zeroCommand, 1) == SCE_NGS2_OK);
+    Require(Flags(voice) == 0);
+#else
+    bool rejected = false;
+    try { sceNgs2VoiceControl(voice, &event.header); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Require(rejected);
+    rejected = false;
+    try { sceNgs2VoiceRunCommands(voice, &zeroCommand, 1); }
+    catch (const std::exception&) { rejected = true; }
+    Require(rejected);
+#endif
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestPs4CombinedVoiceEvent() {
+    const auto system = CreateSystem();
+    const auto empty = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    const Ngs2VoiceEventParam combined{{sizeof(Ngs2VoiceEventParam), 0, SCE_NGS2_VOICE_PARAM_EVENT}, SCE_NGS2_VOICE_EVENT_PLAY | SCE_NGS2_VOICE_EVENT_STOP};
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(sceNgs2VoiceControl(empty, &combined.header) == SCE_NGS2_ERROR_INVALID_VOICE_ACCESS);
+    Require(Flags(empty) == 0);
+    const auto master = Mastering(system, 2);
+    Require(sceNgs2VoiceControl(master, &combined.header) == SCE_NGS2_OK);
+    Require(Flags(master) == SCE_NGS2_VOICE_STATE_FLAG_INUSE);
+#else
+    for (const auto voice : {empty, Mastering(system, 2)}) {
+        bool rejected = false;
+        try { sceNgs2VoiceControl(voice, &combined.header); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        Require(rejected);
+    }
+#endif
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestPs4SamplerState() {
+    const auto system = CreateSystem();
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    Ngs2Ps4SamplerVoiceState ps4{};
+    const auto ps4Size = sizeof(ps4);
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(sceNgs2VoiceGetState(voice, reinterpret_cast<Ngs2VoiceState*>(&ps4), ps4Size) == SCE_NGS2_OK);
+    Require(ps4.state_flags == 0);
+    Require(ps4.num_decoded_samples == 0 && ps4.decoded_data_size == 0);
+#else
+    Require(sceNgs2VoiceGetState(voice, reinterpret_cast<Ngs2VoiceState*>(&ps4), ps4Size) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+#endif
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestPs4SamplerOption() {
+    const std::uint32_t specific[] {256, 32, 4, 4, 8, 256, 256, 0, 8, 0};
+    TestPs4RackOption(SCE_NGS2_RACK_ID_SAMPLER, 168, 256, specific, 10);
+}
+
+static void TestPs4MasteringOption() {
+    const std::uint32_t specific[] {8, 8};
+    TestPs4RackOption(SCE_NGS2_RACK_ID_MASTERING, 136, 1, specific, 2);
+}
+
+static void TestPs4ReverbOption() {
+    const std::uint32_t specific[] {8, 1};
+    TestPs4RackOption(SCE_NGS2_RACK_ID_REVERB, 136, 1, specific, 2);
+}
+
 int main() {
 #ifdef APS5_NGS2_PS4_LIBRARY
     const std::uint64_t processSize = processParameters.size();
@@ -502,12 +766,19 @@ int main() {
     std::memcpy(processParameters.data(), &processSize, sizeof(processSize));
     std::memcpy(processParameters.data() + 8, &processMagic, sizeof(processMagic));
     Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
+    TestFft();
 #endif
     TestNoModules(1, {0.25f});
     TestNoModules(2, {-0.75f, 0.25f});
     TestNoModules(3, {0.0f, -0.75f, 0.25f});
     TestNoModules(4, {0.0f, 0.0f, -0.75f, 0.25f});
     TestGainRouting();
+    TestPs4SamplerOption();
+    TestPs4MasteringOption();
+    TestPs4ReverbOption();
+    TestPs4ZeroVoiceEvent();
+    TestPs4CombinedVoiceEvent();
+    TestPs4SamplerState();
     TestSubmixerKeyInput();
     TestSubmixerFilterOff();
     TestSubmixerCompressor();

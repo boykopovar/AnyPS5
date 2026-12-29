@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -7,10 +8,14 @@ import tempfile
 import struct
 
 from test_guest_host_libc import DYNAMIC, importing
+from test_guest_symbol_names import file_offset
+from test_relr_relocations import imported_relocation_image
 from test_guest_intel_trampolines import PLAIN_SITE, SITE, elf_loads, guest_fixture, main_fixture
 from test_guest_syscall_trap import GENERIC_STUB
 import test_jmprel_table_bounds
 from test_guest_none_relocations import JUMP_SLOT, RELATIVE, TARGET, module
+
+SCALAR_RESULT = bytes.fromhex("c5f251c1 c5fa1107 c5f8284710 c5ea59c0 c3")
 
 
 def patch_site(image):
@@ -148,6 +153,31 @@ def main():
         result = run("--verify-patches", str(manifest), str(output), "--verify-output", "--executable", "picker/picker.bin")
         assert result.returncode == 2 and "output not found" in result.stderr, result.stderr
 
+        root, source, output = case("windows")
+        output = output.with_suffix(".exe")
+        (root / "in" / "picker").mkdir()
+        (root / "in" / "picker" / "picker.bin").write_bytes(image)
+        (root / "in" / "sce_module").mkdir()
+        (root / "p.toml").write_text(patch_text(address, expected, "flip_bit") + patch_text(address, expected, target="picker/picker.bin").replace("format = 1\n", "", 1))
+        result = run("--windows", "--executable", "picker/picker.bin", "--patches", str(root / "p.toml"), str(source), str(output))
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        manifest = output.parent / "app.patches.toml"
+        text = manifest.read_text(encoding="utf-8")
+        assert "linux_base" not in text and text.count(f"va = {address:#x}\noutput_rva = 0x") == 2, text
+        before = sorted(str(path) for path in work.rglob("*"))
+        result = run("--verify-patches", str(manifest), str(output), "--verify-output", "--executable", "picker/picker.bin")
+        assert result.returncode == 0 and "applied: flip_bit eboot.bin" in result.stdout and "applied: picker/picker.bin" in result.stdout, (result.stdout, result.stderr)
+        assert sorted(str(path) for path in work.rglob("*")) == before, "verify wrote files"
+        offset = int(re.search(r"applied: flip_bit eboot\.bin va=0x[0-9a-f]+ off=0x([0-9a-f]+) ", result.stdout).group(1), 16)
+        tampered = bytearray(output.read_bytes())
+        assert tampered[offset] == expected ^ 1, (offset, tampered[offset])
+        tampered[offset] = expected
+        output.write_bytes(tampered)
+        result = run("--verify-patches", str(manifest), str(output), "--verify-output", "--executable", "picker/picker.bin")
+        assert result.returncode == 1 and "mismatch: flip_bit eboot.bin" in result.stdout and "patch is not applied" in result.stdout and "applied: picker/picker.bin" in result.stdout, (result.stdout, result.stderr)
+        result = run("--verify-patches", str(work / "plain" / "out" / "app.patches.toml"), str(output), "--verify-output")
+        assert result.returncode == 2 and "linux_base" in result.stderr, (result.stdout, result.stderr)
+
         relocation_overlap(relinker, work)
         writer_overlap(relinker, work)
 
@@ -177,6 +207,7 @@ def relocation_overlap(relinker, work):
                 assert result.returncode == 0, (kind, result.stdout, result.stderr)
 
     image = bytearray(importing())
+    struct.pack_into("<I", image, 64 + 4, 7)
     struct.pack_into("<qQ", image, DYNAMIC + 5 * 16, 8, 24)
     address = 0x4d00
     struct.pack_into("<QQq", image, 0x4700, address, 8, 0x4000)
@@ -192,17 +223,32 @@ def relocation_overlap(relinker, work):
         else:
             assert result.returncode == 0, (result.stdout, result.stderr)
 
+    for kind in (2, 10):
+        image = bytes(imported_relocation_image(0x780, kind))
+        for offset, overlaps in ((0x782, True), (0x784, False)):
+            case = work / f"exe-32-{kind}-{offset:x}"
+            (case / "out").mkdir(parents=True)
+            (case / "eboot.bin").write_bytes(image)
+            patch_file(case / "p.toml", "eboot.bin", offset, image[offset:offset + 2].hex())
+            result = run("--skip-sce-module", "--patches", str(case / "p.toml"), str(case / "eboot.bin"), str(case / "out" / "app.elf"))
+            if overlaps:
+                assert result.returncode == 2 and "RelaData relocation target" in result.stderr, (kind, result.stdout, result.stderr)
+                assert not list((case / "out").iterdir())
+            else:
+                assert result.returncode == 0, (kind, result.stdout, result.stderr)
+                output = (case / "out" / "app.elf").read_bytes()
+                assert output[file_offset(output, 0x400000 + offset):][:2] == b"\xff\xff", kind
 
 
 def writer_overlap(relinker, work):
     def run(*arguments):
         return subprocess.run([str(relinker), *arguments], capture_output=True, text=True, encoding="utf-8", timeout=60)
 
-    def attempt(name, module, options, address, expected, value="ff", target="sce_module/sample.prx"):
+    def attempt(name, module, options, address, expected, value="ff", target="sce_module/sample.prx", main_image=None):
         case = work / name
         (case / "in" / "sce_module").mkdir(parents=True)
         (case / "in" / "sce_module" / "sample.prx").write_bytes(module)
-        (case / "in" / "eboot.bin").write_bytes(main_fixture())
+        (case / "in" / "eboot.bin").write_bytes(main_image or main_fixture())
         (case / "out").mkdir()
         (case / "p.toml").write_text(f'format = 1\n\n[[patch]]\ntarget = "{target}"\nva = {address:#x}\nexpected = "{expected}"\nvalue = "{value}"\n')
         result = run(*options, "--patches", str(case / "p.toml"), str(case / "in" / "eboot.bin"), str(case / "out" / "app.elf"))
@@ -214,6 +260,23 @@ def writer_overlap(relinker, work):
     assert not list(out.iterdir())
     result, out = attempt("intel-clear", intel, ["--to-intel"], 0x1020, "90")
     assert result.returncode == 0, (result.stdout, result.stderr)
+
+    module_image, main_image = guest_fixture(PLAIN_SITE), main_fixture()
+    module_image[0x420:0x420 + len(SCALAR_RESULT)] = SCALAR_RESULT
+    main_image[0x4000:0x4000 + len(SCALAR_RESULT)] = SCALAR_RESULT
+    for name, target, address in (("module", "sce_module/sample.prx", 0x1020), ("main", "eboot.bin", 0x4000)):
+        for place, offset, summary in (("hit", 7, "0 stubs, 1 kept"), ("clear", 12, "1 stubs, 0 kept")):
+            result, out = attempt(f"rosetta-{name}-{place}", bytes(module_image), ["--to-rosetta"], address + offset, f"{SCALAR_RESULT[offset]:02x}", "20", target, main_image)
+            assert result.returncode == 0, (name, place, result.stdout, result.stderr)
+            kept = "scalar result at " in result.stdout and "kept: a patch covers its site\n" in result.stdout
+            assert kept == (place == "hit"), (name, place, result.stdout)
+            if name == "main":
+                assert summary in result.stdout, (place, result.stdout)
+                continue
+            assert ("Intel substitution: sce_module/sample.prx: scalar result at 0x420 " in result.stdout) == kept, (place, result.stdout)
+            output = (out / "app0" / "sce_module" / "sample.prx.guest.prx").read_bytes()
+            site = output[file_offset(output, address):][:4]
+            assert site == SCALAR_RESULT[:4] if kept else site[0] == 0xE9, (place, site.hex())
 
     trap = bytearray(guest_fixture(PLAIN_SITE))
     trap[0x400:0x400 + len(GENERIC_STUB)] = GENERIC_STUB

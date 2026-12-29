@@ -17,7 +17,7 @@ void Require(bool value, const char* message) {
 void Submit(std::uint32_t context, const AjmBatchInfo& info) {
     AjmBatchError error{};
     std::uint32_t id = 0;
-    Require(sceAjmBatchStart(context, &info, 0, &error, &id) == 0 && sceAjmBatchWait(context, id, 0, &error) == 0, "batch submit");
+    Require(sceAjmBatchStart(context, &info, SCE_AJM_PRIORITY_MIN, &error, &id) == 0 && sceAjmBatchWait(context, id, 0, &error) == 0, "batch submit");
 }
 
 std::array<std::uint8_t, 4> Config(unsigned channels) {
@@ -133,6 +133,7 @@ int main() {
         Parse();
         std::uint32_t context = 0;
         Require(sceAjmInitialize(0, &context) == 0, "initialize AJM");
+        Require(sceAjmModuleRegister(context, 1, 0) == 0, "register ATRAC9");
         Require(sceAjmInstanceCreate(context, 1, 0, nullptr) == static_cast<int>(0x80930005), "null instance pointer accepted");
         Require(sceAjmInstanceDestroy(context, 0x99999) == static_cast<int>(0x80930003), "destroy invalid instance succeeded");
         AjmBatchInfo batchInfo{};

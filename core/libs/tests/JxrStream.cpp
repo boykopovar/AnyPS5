@@ -4,6 +4,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,15 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 
@@ -37,6 +47,11 @@ struct Mutation {
     Jxr::Stream* afterSeekStream = nullptr;
     std::uint8_t* afterRead = nullptr;
     std::uint8_t* afterWrite = nullptr;
+    Jxr::Stream* afterWriteStream = nullptr;
+    std::uint8_t* afterWriteCurrent = nullptr;
+    std::uint32_t* afterWriteBitsUsed = nullptr;
+    std::int64_t* nextWriteResult = nullptr;
+    bool throwWrite = false;
 } mutation;
 
 void Require(bool result, const char* message) {
@@ -66,14 +81,21 @@ std::int64_t APS5_VABI Read(Jxr::Stream* stream, void* buffer, std::size_t size)
     return readResult;
 }
 
-std::int64_t APS5_VABI Write(Jxr::Stream*, const void* buffer, std::size_t size) {
+std::int64_t APS5_VABI Write(Jxr::Stream* stream, const void* buffer, std::size_t size) {
     calls.push_back('w');
+    lastStream = stream;
     lastBuffer = const_cast<void*>(buffer);
     lastSize = size;
-    Require(size == output.size(), "write length differs from one packet");
+    if (mutation.throwWrite) throw std::runtime_error("packet write");
+    Require(size <= output.size(), "write length exceeds the test buffer");
     std::memcpy(output.data(), buffer, size);
     if (mutation.afterWrite) mutation.io->start = mutation.afterWrite;
-    return writeResult;
+    if (mutation.afterWriteStream) mutation.io->stream = mutation.afterWriteStream;
+    if (mutation.afterWriteCurrent) mutation.io->current = mutation.afterWriteCurrent;
+    if (mutation.afterWriteBitsUsed) mutation.io->bitsUsed = *mutation.afterWriteBitsUsed;
+    const auto result = writeResult;
+    if (mutation.nextWriteResult) writeResult = *mutation.nextWriteResult;
+    return result;
 }
 
 std::int64_t APS5_VABI SetPosition(Jxr::Stream*, std::size_t position) {
@@ -176,6 +198,120 @@ void CallbackMutation(Jxr::Stream& stream) {
         Require(io.referenceOffset == 789 && io.shadow == 7, "mutating write changed unrelated state");
     }
     mutation = {};
+}
+
+std::int64_t APS5_VABI RejectWrappedWrite(Jxr::Stream* stream, const void* buffer, std::size_t size) {
+    calls.push_back('n');
+    lastStream = stream;
+    lastBuffer = const_cast<void*>(buffer);
+    lastSize = size;
+    return -INT64_C(0x123456789ab);
+}
+
+void DetachWrites(Jxr::Stream& stream) {
+    Jxr::Stream replacement = stream;
+    std::fill(ring.begin(), ring.end(), 0x3c);
+    output.fill(0xa5);
+    calls.clear();
+    mutation = {};
+    writeResult = 0x123456789ll;
+    Jxr::BitIo io{7, 19, 8, ~8192, ring.data() + 100, ring.data() + 200, &stream, 321};
+    const auto firstStart = io.start;
+    Require(detachISWrite_nid_postfix(nullptr, &io) == writeResult, "detach partial write result was truncated");
+    Require(calls == std::vector<char>({'w'}) && lastStream == &stream && lastBuffer == firstStart && lastSize == 101,
+            "detach partial write callback arguments differ");
+    Require(std::equal(output.begin(), output.begin() + 101, firstStart) && output[101] == 0xa5,
+            "detach partial write bytes or output guard differ");
+    Require(io.stream == nullptr && io.start == firstStart && io.current == ring.data() + 200 && io.bitsUsed == 8,
+            "detach partial write state differs");
+
+    calls.clear();
+    writeResult = -73;
+    io = {7, 19, 8, ~8192, ring.data(), ring.data() + PacketSize, &stream, 321};
+    const auto failedStart = io.start;
+    Require(detachISWrite_nid_postfix(nullptr, &io) == -73, "detach propagated packet write error");
+    Require(calls == std::vector<char>({'w'}) && lastStream == &stream && lastBuffer == failedStart &&
+                lastSize == PacketSize && io.stream == &stream && io.start == failedStart,
+            "failed packet write reached final output or detached the stream");
+
+    calls.clear();
+    writeResult = -91;
+    io = {7, 19, 8, ~8192, ring.data() + 100, ring.data() + 200, &stream, 321};
+    Require(detachISWrite_nid_postfix(nullptr, &io) == -91 && calls == std::vector<char>({'w'}) && io.stream == &stream,
+            "detach propagated final write error without detaching");
+
+    calls.clear();
+    writeResult = 0x100000001ll;
+    std::int64_t finalWriteResult = 0x23456789abll;
+    std::uint32_t finalBitsUsed = 16;
+    io = {7, 19, 8, ~8192, ring.data(), ring.data() + PacketSize, &stream, 654};
+    mutation = {&io, nullptr, nullptr, nullptr, ring.data() + PacketSize, &replacement, ring.data() + PacketSize - 2,
+                &finalBitsUsed, &finalWriteResult, false};
+    Require(detachISWrite_nid_postfix(nullptr, &io) == finalWriteResult, "detach returned final wide write result");
+    Require(calls == std::vector<char>({'w', 'w'}) && lastStream == &replacement && lastBuffer == ring.data() &&
+                lastSize == PacketSize,
+            "detach used fields updated by the packet write callback");
+    Require(std::equal(output.begin(), output.end(), ring.begin()) && io.stream == nullptr &&
+                io.start == ring.data() + PacketSize && io.current == ring.data() + PacketSize - 2 && io.bitsUsed == 16,
+            "detach final output or callback-updated state differs");
+
+    calls.clear();
+    mutation = {};
+    mutation.throwWrite = true;
+    io = {7, 19, 8, ~8192, ring.data() + 100, ring.data() + 200, &stream, 321};
+    bool propagated = false;
+    try {
+        detachISWrite_nid_postfix(nullptr, &io);
+    } catch (const std::runtime_error&) {
+        propagated = true;
+    }
+    Require(propagated && calls == std::vector<char>({'w'}) && io.stream == &stream,
+            "detach propagated callback exception without clearing stream");
+
+    calls.clear();
+    mutation = {};
+    Jxr::Stream rejecting = stream;
+    rejecting.write = &RejectWrappedWrite;
+    io = {7, 19, 8, ~8192, ring.data() + 200, ring.data() + 100, &rejecting, 321};
+    Require(detachISWrite_nid_postfix(nullptr, &io) == -INT64_C(0x123456789ab),
+            "detach forwards the negative-length callback error without truncation");
+    Require(calls == std::vector<char>({'n'}) && lastStream == &rejecting && lastBuffer == ring.data() + 200 &&
+                lastSize == std::numeric_limits<std::size_t>::max() - 98 && io.stream == &rejecting,
+            "detach converts negative pointer difference to size_t for the callback");
+
+    for (std::int64_t result : {std::int64_t{0}, INT64_C(0x123456789), -INT64_C(0x123456789)}) {
+        calls.clear();
+        mutation = {};
+        output.fill(0xa5);
+        writeResult = result;
+        io = {7, 19, 0, ~8192, ring.data() + 100, ring.data() + 100, &stream, 321};
+        Require(detachISWrite_nid_postfix(nullptr, &io) == result, "detach returns an empty final callback result unchanged");
+        Require(calls == std::vector<char>({'w'}) && lastStream == &stream && lastBuffer == ring.data() + 100 && lastSize == 0,
+                "detach invokes the final callback with an empty output");
+        Require(output[0] == 0xa5 && io.stream == (result < 0 ? &stream : nullptr),
+                "empty final callback preserves output guard and detaches only on success");
+    }
+
+    calls.clear();
+    mutation = {};
+    output.fill(0xa5);
+    writeResult = 0;
+    std::int64_t finalEmptyResult = -INT64_C(0x123456789);
+    io = {7, 19, 0, ~8192, ring.data(), ring.data() + PacketSize, &stream, 654};
+    mutation = {&io, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &finalEmptyResult, false};
+    Require(detachISWrite_nid_postfix(nullptr, &io) == finalEmptyResult, "detach returns a negative empty-final result unchanged after packet flush");
+    Require(calls == std::vector<char>({'w', 'w'}) && lastStream == &stream && lastBuffer == ring.data() + PacketSize && lastSize == 0,
+            "successful full packet flush is followed by an empty final callback");
+    Require(std::equal(output.begin(), output.end(), ring.begin()) && io.stream == &stream && io.start == ring.data() + PacketSize,
+            "negative empty-final result preserves attachment after a successful packet flush");
+    mutation = {};
+
+    calls.clear();
+    mutation = {};
+    io.stream = &stream;
+    io.bitsUsed = 7;
+    RequireInvalidArgument([&] { detachISWrite_nid_postfix(nullptr, &io); }, "detach rejected an unaligned bit position");
+    Require(calls.empty() && io.stream == &stream, "unaligned detach performed I/O or cleared stream");
 }
 
 std::int64_t APS5_VABI ObserveRead(Jxr::Stream*, void* buffer, std::size_t size) {
@@ -318,7 +454,25 @@ void Allocation() {
     memory = &calls;
     Require(WMPAlloc_nid_postfix(&memory, Max) == -101 && memory == nullptr, "failed allocation did not report out of memory");
     RequireInvalidArgument([] { WMPAlloc_nid_postfix(nullptr, 24); }, "allocation accepted a null pointer");
+    RequireInvalidArgument([] { WMPAlloc_nid_postfix(reinterpret_cast<void**>(0x10), 24); }, "allocation accepted an unmapped pointer");
     RequireInvalidArgument([] { WMPFree_nid_postfix(nullptr); }, "free accepted a null pointer");
+    RequireInvalidArgument([] { WMPFree_nid_postfix(reinterpret_cast<void**>(0x10)); }, "free accepted an unmapped pointer");
+    constexpr std::size_t slotSize = 0x4000;
+    std::int64_t slotPhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, slotSize, 0, 0, &slotPhys) == 0, "allocate direct memory for slot");
+    void* slotMap = nullptr;
+    Require(sceKernelMapDirectMemory(&slotMap, slotSize, 3, 0, slotPhys, 0) == 0 && slotMap != nullptr, "map direct memory for slot");
+    void* allocBuf = nullptr;
+    Require(WMPAlloc_nid_postfix(&allocBuf, 32) == 0 && allocBuf != nullptr, "allocate buffer for slot test");
+    auto** slotPtr = static_cast<void**>(slotMap);
+    slotPtr[0] = allocBuf;
+    Require(sceKernelMprotect(slotMap, slotSize, 1) == 0, "protect slot read-only");
+    RequireInvalidArgument([slotPtr] { WMPFree_nid_postfix(slotPtr); }, "free accepted a read-only slot");
+    Require(slotPtr[0] == allocBuf, "read-only slot still contains original pointer");
+    Require(sceKernelMprotect(slotMap, slotSize, 3) == 0, "restore slot writability");
+    Require(WMPFree_nid_postfix(slotPtr) == 0 && slotPtr[0] == nullptr, "free succeeds after restoring writability");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(slotMap), slotSize) == 0, "unmap direct memory for slot");
+    Require(sceKernelReleaseDirectMemory(slotPhys, slotSize) == 0, "release direct memory for slot");
 }
 
 void MemoryCreate() {
@@ -340,6 +494,11 @@ void MemoryCreate() {
         CloseMemory(stream);
     }
     RequireInvalidArgument([&] { CreateWS_Memory_nid_postfix(nullptr, bytes.data(), bytes.size()); }, "memory stream creation accepted a null stream pointer");
+    errno = 71;
+    RequireInvalidArgument([&] {
+        CreateWS_Memory_nid_postfix(reinterpret_cast<Jxr::Stream**>(0x10), bytes.data(), bytes.size());
+    }, "memory stream creation accepted an unmapped stream pointer");
+    Require(errno == 71, "CreateWS_Memory unmapped stream changed errno");
 }
 
 void MemoryRead() {
@@ -396,6 +555,43 @@ void MemoryPosition() {
     RequireInvalidArgument([] { SetPosWS_Memory_nid_postfix(nullptr, 0); }, "set position accepted a null stream");
     RequireInvalidArgument([&] { GetPosWS_Memory_nid_postfix(nullptr, &position); }, "get position accepted a null stream");
     RequireInvalidArgument([&] { GetPosWS_Memory_nid_postfix(stream, nullptr); }, "get position accepted a null result");
+    errno = 71;
+    RequireInvalidArgument([&] { GetPosWS_Memory_nid_postfix(stream, reinterpret_cast<std::size_t*>(0x10)); }, "get position accepted an inaccessible guest result");
+    Require(errno == 71, "get position invalid guest result changed errno");
+
+    auto* unmappedStream = reinterpret_cast<Jxr::Stream*>(0x10);
+    static const std::array<std::uint8_t, 8> readOnlyBytes{10, 20, 30, 40, 50, 60, 70, 80};
+    static const Jxr::Stream readOnlyStream{{reinterpret_cast<std::uintptr_t>(readOnlyBytes.data()), readOnlyBytes.size(), 0, 0}, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    Jxr::Stream writableToReadOnlyTarget{{reinterpret_cast<std::uintptr_t>(readOnlyBytes.data()), readOnlyBytes.size(), 0, 0}, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    std::array<std::uint8_t, 8> scratch{1, 2, 3, 4, 5, 6, 7, 8};
+
+    errno = 71;
+    RequireInvalidArgument([&] { EOSWS_Memory_nid_postfix(unmappedStream); }, "end of stream accepted an unmapped stream");
+    Require(errno == 71, "EOSWS_Memory unmapped stream changed errno");
+    RequireInvalidArgument([&] { GetPosWS_Memory_nid_postfix(unmappedStream, &position); }, "get position accepted an unmapped stream");
+    Require(errno == 71, "GetPosWS_Memory unmapped stream changed errno");
+    RequireInvalidArgument([&] { SetPosWS_Memory_nid_postfix(unmappedStream, 0); }, "set position accepted an unmapped stream");
+    Require(errno == 71, "SetPosWS_Memory unmapped stream changed errno");
+    RequireInvalidArgument([&] { SetPosWS_Memory_nid_postfix(const_cast<Jxr::Stream*>(&readOnlyStream), 3); }, "set position accepted a read-only stream");
+    Require(errno == 71 && readOnlyStream.state[2] == 0, "SetPosWS_Memory read-only stream mutated state or errno");
+    RequireInvalidArgument([&] { ReadWS_Memory_nid_postfix(unmappedStream, scratch.data(), 1); }, "read accepted an unmapped stream");
+    Require(errno == 71, "ReadWS_Memory unmapped stream changed errno");
+    RequireInvalidArgument([&] { WriteWS_Memory_nid_postfix(unmappedStream, scratch.data(), 1); }, "write accepted an unmapped stream");
+    Require(errno == 71, "WriteWS_Memory unmapped stream changed errno");
+
+    Require(SetPosWS_Memory_nid_postfix(stream, 2) == 0, "seek failed before guest read/write checks");
+    RequireInvalidArgument([&] { ReadWS_Memory_nid_postfix(stream, reinterpret_cast<void*>(0x10), 1); }, "read accepted an unmapped destination");
+    Require(errno == 71 && stream->state[2] == 2, "ReadWS_Memory unmapped destination moved stream or changed errno");
+    RequireInvalidArgument([&] { ReadWS_Memory_nid_postfix(stream, const_cast<std::uint8_t*>(readOnlyBytes.data()), 1); }, "read accepted a read-only destination");
+    Require(errno == 71 && stream->state[2] == 2 && readOnlyBytes[0] == 10, "ReadWS_Memory read-only destination moved stream or changed errno");
+    RequireInvalidArgument([&] { ReadWS_Memory_nid_postfix(const_cast<Jxr::Stream*>(&readOnlyStream), scratch.data(), 0); }, "read accepted a read-only stream");
+    Require(errno == 71 && readOnlyStream.state[2] == 0, "ReadWS_Memory read-only stream changed errno");
+    RequireInvalidArgument([&] { WriteWS_Memory_nid_postfix(stream, reinterpret_cast<const void*>(0x10), 1); }, "write accepted an unmapped source");
+    Require(errno == 71 && stream->state[2] == 2, "WriteWS_Memory unmapped source moved stream or changed errno");
+    RequireInvalidArgument([&] { WriteWS_Memory_nid_postfix(&writableToReadOnlyTarget, scratch.data(), 1); }, "write accepted a read-only target buffer");
+    Require(errno == 71 && writableToReadOnlyTarget.state[2] == 0 && readOnlyBytes[0] == 10, "WriteWS_Memory read-only target moved stream or changed errno");
+    RequireInvalidArgument([&] { WriteWS_Memory_nid_postfix(const_cast<Jxr::Stream*>(&readOnlyStream), scratch.data(), 0); }, "write accepted a read-only stream");
+    Require(errno == 71 && readOnlyStream.state[2] == 0, "WriteWS_Memory read-only stream changed errno");
     CloseMemory(stream);
 }
 
@@ -426,6 +622,96 @@ void MemoryBitIo() {
     CloseMemory(stream);
 }
 
+void PacketBitIoGuestPointers(Jxr::Stream& stream) {
+    auto* unmappedIo = reinterpret_cast<Jxr::BitIo*>(0x10);
+    auto* unmappedStream = reinterpret_cast<Jxr::Stream*>(0x10);
+
+    errno = 71;
+    RequireInvalidArgument([&] { readIS_nid_postfix(nullptr, unmappedIo); }, "readIS accepted unmapped io");
+    Require(errno == 71, "readIS unmapped io changed errno");
+    RequireInvalidArgument([&] { writeIS_nid_postfix(nullptr, unmappedIo); }, "writeIS accepted unmapped io");
+    Require(errno == 71, "writeIS unmapped io changed errno");
+    RequireInvalidArgument([&] { detachISRead_nid_postfix(nullptr, unmappedIo); }, "detachISRead accepted unmapped io");
+    Require(errno == 71, "detachISRead unmapped io changed errno");
+    RequireInvalidArgument([&] { detachISWrite_nid_postfix(nullptr, unmappedIo); }, "detachISWrite accepted unmapped io");
+    Require(errno == 71, "detachISWrite unmapped io changed errno");
+
+    constexpr std::int32_t readMask = ~static_cast<std::int32_t>(8192) & ~std::int32_t{1};
+    Jxr::BitIo badStreamIo{0, 0, 0, readMask, ring.data(), ring.data() + PacketSize, unmappedStream, 0};
+    RequireInvalidArgument([&] { readIS_nid_postfix(nullptr, &badStreamIo); }, "readIS accepted unmapped stream");
+    Require(errno == 71, "readIS unmapped stream changed errno");
+    RequireInvalidArgument([&] { writeIS_nid_postfix(nullptr, &badStreamIo); }, "writeIS accepted unmapped stream");
+    Require(errno == 71, "writeIS unmapped stream changed errno");
+    RequireInvalidArgument([&] { detachISRead_nid_postfix(nullptr, &badStreamIo); }, "detachISRead accepted unmapped stream");
+    Require(errno == 71, "detachISRead unmapped stream changed errno");
+    RequireInvalidArgument([&] { detachISWrite_nid_postfix(nullptr, &badStreamIo); }, "detachISWrite accepted unmapped stream");
+    Require(errno == 71, "detachISWrite unmapped stream changed errno");
+    Jxr::BitIo badDetachReadStreamIo{0, 0, 0, readMask, ring.data(), ring.data(), unmappedStream, 8192};
+    RequireInvalidArgument([&] { detachISRead_nid_postfix(nullptr, &badDetachReadStreamIo); }, "detachISRead accepted unmapped stream after buffered read");
+    Require(errno == 71, "detachISRead buffered unmapped stream changed errno");
+
+#ifdef _WIN32
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const std::size_t pageSize = si.dwPageSize;
+    void* roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr, "allocate read-only bit io page");
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 0, "query page size");
+    const std::size_t pageSize = static_cast<std::size_t>(page);
+    void* roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED, "allocate read-only bit io page");
+#endif
+    Require(pageSize >= 4 * sizeof(Jxr::BitIo), "read-only page too small for test records");
+    auto* roIos = static_cast<Jxr::BitIo*>(roPage);
+    roIos[0] = {0, 0, 0, ~8192, ring.data(), ring.data() + PacketSize, &stream, 0};
+    roIos[1] = {0, 0, 0, ~8192, ring.data(), ring.data() + PacketSize, &stream, 0};
+    roIos[2] = {0, 0, 0, readMask, ring.data(), ring.data(), &stream, 8192};
+    roIos[3] = {0, 0, 0, ~8192, ring.data(), ring.data(), &stream, 0};
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect bit io page read-only");
+#else
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect bit io page read-only");
+#endif
+
+    mutation = {};
+    readResult = 0;
+    writeResult = 0;
+    seekResult = 0;
+
+    calls.clear();
+    errno = 71;
+    RequireInvalidArgument([&] { writeIS_nid_postfix(nullptr, &roIos[0]); }, "writeIS accepted read-only io");
+    Require(errno == 71, "writeIS read-only io changed errno");
+    Require(calls == std::vector<char>({'w'}) && roIos[0].start == ring.data(), "writeIS read-only io mutated state");
+
+    calls.clear();
+    errno = 71;
+    RequireInvalidArgument([&] { readIS_nid_postfix(nullptr, &roIos[1]); }, "readIS accepted read-only io");
+    Require(errno == 71, "readIS read-only io changed errno");
+    Require(calls == std::vector<char>({'s', 'r'}) && roIos[1].referenceOffset == 0, "readIS read-only io mutated state");
+
+    calls.clear();
+    errno = 71;
+    RequireInvalidArgument([&] { detachISRead_nid_postfix(nullptr, &roIos[2]); }, "detachISRead accepted read-only io");
+    Require(errno == 71, "detachISRead read-only io changed errno");
+    Require(calls.empty() && roIos[2].stream == &stream, "detachISRead read-only io invoked callbacks or cleared stream");
+
+    calls.clear();
+    errno = 71;
+    RequireInvalidArgument([&] { detachISWrite_nid_postfix(nullptr, &roIos[3]); }, "detachISWrite accepted read-only io");
+    Require(errno == 71, "detachISWrite read-only io changed errno");
+    Require(calls == std::vector<char>({'w'}) && roIos[3].stream == &stream, "detachISWrite read-only io cleared stream");
+
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0, "release read-only bit io page");
+#else
+    Require(munmap(roPage, pageSize) == 0, "release read-only bit io page");
+#endif
+}
+
 }
 
 int main() {
@@ -439,6 +725,7 @@ int main() {
     Writes(stream);
     Buffered();
     CallbackMutation(stream);
+    DetachWrites(stream);
     NullState(stream);
     GuestMapping(stream);
     Allocation();
@@ -447,5 +734,6 @@ int main() {
     MemoryWrite();
     MemoryPosition();
     MemoryBitIo();
+    PacketBitIoGuestPointers(stream);
     return 0;
 }

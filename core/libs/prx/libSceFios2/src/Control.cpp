@@ -1,13 +1,17 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -47,6 +51,13 @@ struct OverlayRecord {
 
 static_assert(sizeof(OverlayRecord) == 0x258);
 
+struct ResolvedOverlay {
+    std::uint8_t type;
+    std::uint8_t order;
+    std::string destination;
+    std::string source;
+};
+
 struct CacheFilterConfig {
     std::uint64_t size{};
     std::uint64_t workBufferSize{};
@@ -81,6 +92,7 @@ std::mutex g_ioFiltersMutex;
 std::vector<CacheFilterRegistration> g_cacheFilters;
 std::mutex g_cacheFiltersMutex;
 std::vector<OverlayRecord> g_overlays;
+std::shared_ptr<const std::vector<ResolvedOverlay>> g_overlaySnapshot;
 std::mutex g_overlaysMutex;
 std::int32_t g_lastOverlayId = 0;
 
@@ -100,6 +112,31 @@ std::string NormalizeOverlayPath(const std::string& path) {
     return normalized.empty() && absolute ? "/" : normalized;
 }
 
+std::string_view DirectorySyntax(std::string_view path) {
+    std::size_t keep = path.size();
+    while (keep != 0) {
+        const std::size_t slash = path.find_last_of('/', keep - 1);
+        if (slash == std::string_view::npos) break;
+        const std::string_view part = path.substr(slash + 1, keep - slash - 1);
+        if (!part.empty() && part != ".") break;
+        keep = slash;
+    }
+    return path.substr(keep);
+}
+
+std::shared_ptr<const std::vector<ResolvedOverlay>> OverlaySnapshot() {
+    const std::lock_guard lock(g_overlaysMutex);
+    if (g_overlaySnapshot) return g_overlaySnapshot;
+    auto snapshot = std::make_shared<std::vector<ResolvedOverlay>>();
+    snapshot->reserve(g_overlays.size());
+    for (const auto& overlay : g_overlays) {
+        if (overlay.order <= 0x7f) snapshot->push_back({overlay.type, overlay.order, NormalizeOverlayPath(overlay.destination), NormalizeOverlayPath(overlay.source)});
+    }
+    std::stable_sort(snapshot->begin(), snapshot->end(), [](const auto& left, const auto& right) { return left.order < right.order; });
+    g_overlaySnapshot = snapshot;
+    return snapshot;
+}
+
 bool OverlayTakesSource(std::uint8_t type, std::int32_t flag, const std::string& source, const std::string& original) {
     if (type == 0) return true;
     if (type == 3 && flag == 1) return true;
@@ -108,8 +145,28 @@ bool OverlayTakesSource(std::uint8_t type, std::int32_t flag, const std::string&
     if (type != 2) return true;
     SceFiosStat originalStat{};
     if (Fios::StatPath(original, originalStat) != SCE_FIOS_OK) return true;
-    if (sourceStat.modificationDate == originalStat.modificationDate) NotImplemented_nid_no_patch(__func__);
-    return sourceStat.modificationDate > originalStat.modificationDate;
+    return !originalStat.modificationDate || sourceStat.modificationDate > originalStat.modificationDate;
+}
+
+std::optional<std::string> OverlayTarget(const std::string& path, std::int32_t flag) {
+    const auto overlays = OverlaySnapshot();
+    const std::string normalized = NormalizeOverlayPath(path);
+    for (const auto& overlay : *overlays) {
+        const std::string& destination = overlay.destination;
+        if (!normalized.starts_with(destination)) continue;
+        std::string_view suffix = std::string_view(normalized).substr(destination.size());
+        if (!suffix.empty() && destination != "/") {
+            if (suffix.front() != '/') continue;
+            suffix.remove_prefix(1);
+        }
+        std::string candidate = overlay.source;
+        if (!suffix.empty()) {
+            if (candidate != "/") candidate += '/';
+            candidate += suffix;
+        }
+        if (OverlayTakesSource(overlay.type, flag, candidate, normalized)) return candidate;
+    }
+    return std::nullopt;
 }
 
 struct PsarcDescriptor {
@@ -152,6 +209,70 @@ void ClearIOFilters() {
     const std::lock_guard cacheLock(g_cacheFiltersMutex);
     g_cacheFilters.clear();
 }
+SceFiosOp StartArchiveGetMountBufferSize(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize, Fios::ExecutionPolicy policy) {
+    Fios::OpInfo info;
+    if (const std::int32_t error = Fios::CopyPath(path, info.path)) return Fios::SubmitFailed(attr, std::move(info), error, policy);
+    const std::string target = info.path;
+    return Fios::Submit(attr, std::move(info), [target, outSize](Fios::Completion& completion) {
+        std::int64_t size = 0;
+        const std::int32_t error = Fios::ArchiveQueryMountBufferSize(Fios::ResolveOverlay(target, 0), size);
+        if (error != SCE_FIOS_OK) {
+            completion.error = error;
+            return;
+        }
+        completion.result = size;
+        if (outSize != nullptr && !Fios::CopyOut(outSize, &size, sizeof(size))) completion.error = SCE_FIOS_ERROR_BAD_PTR;
+    }, policy);
+}
+
+SceFiosOp StartArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order, Fios::ExecutionPolicy policy) {
+    if (mountParams != nullptr) NotImplemented_nid_no_patch(__func__);
+    Fios::OpInfo info;
+    info.buffer = const_cast<void*>(buffer);
+    info.request = static_cast<std::int64_t>(bufferSize);
+    std::int32_t invalid = SCE_FIOS_OK;
+    std::string mountTarget;
+    if (outArchive == nullptr || buffer == nullptr) invalid = SCE_FIOS_ERROR_BAD_PTR;
+    else if (const std::int32_t error = Fios::CopyPath(archivePath, info.path)) invalid = error;
+    else if (const std::int32_t error = Fios::CopyPath(mountPath, mountTarget)) invalid = error;
+    const std::string archiveTarget = info.path;
+    return Fios::Submit(attr, std::move(info), [=](Fios::Completion& completion) {
+        if (invalid != SCE_FIOS_OK) {
+            completion.error = invalid;
+            return;
+        }
+        SceFiosFH handle = 0;
+        const std::int32_t error = Fios::ArchiveMount(Fios::ResolveOverlay(archiveTarget, 0), mountTarget, bufferSize, order, handle);
+        if (error != SCE_FIOS_OK) {
+            completion.error = error;
+            return;
+        }
+        if (!Fios::CopyOut(outArchive, &handle, sizeof(handle))) {
+            Fios::ArchiveUnmount(handle);
+            completion.error = SCE_FIOS_ERROR_BAD_PTR;
+            return;
+        }
+        completion.result = handle;
+    }, policy);
+}
+
+SceFiosOp StartArchiveUnmount(const SceFiosOpAttr* attr, SceFiosFH archive, Fios::ExecutionPolicy policy) {
+    Fios::OpInfo info;
+    if (const auto file = Fios::FindFile(archive)) info.path = file->path;
+    return Fios::Submit(attr, std::move(info), [archive](Fios::Completion& completion) {
+        completion.error = Fios::ArchiveUnmount(archive);
+    }, policy);
+}
+}
+
+namespace Fios {
+std::string ResolveOverlay(const std::string& path, std::int32_t flag) {
+    auto target = OverlayTarget(path, flag);
+    if (!target) return path;
+    const std::string_view syntax = DirectorySyntax(path);
+    *target += !target->empty() && target->back() == '/' && !syntax.empty() ? syntax.substr(1) : syntax;
+    return std::move(*target);
+}
 }
 
 extern "C" {
@@ -166,36 +287,36 @@ int APS5_VABI sceFiosArchiveSetDecompressorThreadCount(std::uint8_t count) {
     return updated;
 }
 
-SceFiosOp APS5_VABI sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr*, const char*, SceFiosSize*) {
-    return 0;
+SceFiosOp APS5_VABI sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize) {
+    return StartArchiveGetMountBufferSize(attr, path, outSize, Fios::Async);
 }
 
-SceFiosSize APS5_VABI sceFiosArchiveGetMountBufferSizeSync(const SceFiosOpAttr*, const char*, SceFiosSize*) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+SceFiosSize APS5_VABI sceFiosArchiveGetMountBufferSizeSync(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize) {
+    return Fios::SyncCount(StartArchiveGetMountBufferSize(attr, path, outSize, Fios::Inline));
 }
 
-SceFiosOp APS5_VABI sceFiosArchiveMount(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*) {
-    return 0;
+SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order) {
+    return StartArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, order, Fios::Async);
 }
 
-int APS5_VABI sceFiosArchiveMountSync(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+int APS5_VABI sceFiosArchiveMountWithOrderSync(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order) {
+    return Fios::SyncStatus(StartArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, order, Fios::Inline));
 }
 
-SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*, std::uint32_t) {
-    return 0;
+SceFiosOp APS5_VABI sceFiosArchiveMount(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams) {
+    return sceFiosArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, 0);
 }
 
-int APS5_VABI sceFiosArchiveMountWithOrderSync(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*, std::uint32_t) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+int APS5_VABI sceFiosArchiveMountSync(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams) {
+    return Fios::SyncStatus(StartArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, 0, Fios::Inline));
 }
 
-SceFiosOp APS5_VABI sceFiosArchiveUnmount(const SceFiosOpAttr*, SceFiosFH) {
-    return 0;
+SceFiosOp APS5_VABI sceFiosArchiveUnmount(const SceFiosOpAttr* attr, SceFiosFH archive) {
+    return StartArchiveUnmount(attr, archive, Fios::Async);
 }
 
-int APS5_VABI sceFiosArchiveUnmountSync(const SceFiosOpAttr*, SceFiosFH) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+int APS5_VABI sceFiosArchiveUnmountSync(const SceFiosOpAttr* attr, SceFiosFH archive) {
+    return Fios::SyncStatus(StartArchiveUnmount(attr, archive, Fios::Inline));
 }
 
 int APS5_VABI sceFiosIOFilterAdd(std::int32_t index, SceFiosIOFilterCallback callback, void* context) {
@@ -221,7 +342,12 @@ int APS5_VABI sceFiosIOFilterAdd(std::int32_t index, SceFiosIOFilterCallback cal
 }
 
 int APS5_VABI sceFiosIOFilterPsarcDearchiver(void* descriptor, std::int32_t mode, void* data) {
-    const auto* psarc = static_cast<const PsarcDescriptor*>(descriptor);
+    PsarcDescriptor copied{};
+    const PsarcDescriptor* psarc = nullptr;
+    if (descriptor != nullptr) {
+        if (!Fios::CopyIn(&copied, descriptor, sizeof(copied))) return SCE_FIOS_ERROR_BAD_PTR;
+        psarc = &copied;
+    }
     if (mode == 0) return StartPsarcDearchiver(psarc);
     {
         const std::lock_guard lock(g_psarcMutex);
@@ -346,14 +472,14 @@ bool APS5_VABI sceFiosIsValidHandle(SceFiosHandle handle) {
     return Fios::IsValidHandle(handle);
 }
 
-void APS5_VABI sceFiosOpRescheduleWithPriority(SceFiosOp op, const void*, std::int32_t) {
-    if (Fios::OpAttr(op) == nullptr || Fios::OpDone(op)) return;
+void APS5_VABI sceFiosOpRescheduleWithPriority(SceFiosOp op, const void*, std::int32_t priority) {
+    Fios::SetOpPriority(op, priority);
 }
 
 void APS5_VABI sceFiosOpReschedule(SceFiosOp op, const void* scheduler) {
-    const SceFiosOpAttr* attr = Fios::OpAttr(op);
-    if (attr == nullptr || Fios::OpDone(op)) return;
-    sceFiosOpRescheduleWithPriority(op, scheduler, attr->priority);
+    std::int32_t priority = 0;
+    if (!Fios::OpPriority(op, priority)) return;
+    sceFiosOpRescheduleWithPriority(op, scheduler, priority);
 }
 
 void APS5_VABI sceFiosCacheFlushSync() {}
@@ -452,7 +578,7 @@ std::int64_t APS5_VABI sceFiosCacheContainsFileSync(const char* path, std::uint6
     Fios::OpInfo info;
     if (const std::int32_t error = Fios::CopyPath(path, info.path)) return error;
     SceFiosStat stat{};
-    if (const std::int32_t error = Fios::StatPath(info.path, stat)) return error;
+    if (const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(info.path, 0), stat)) return error;
     if ((stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0) return SCE_FIOS_ERROR_NOT_A_FILE;
     return SCE_FIOS_OK;
 }
@@ -482,6 +608,7 @@ int APS5_VABI sceFiosOverlayRemove(std::int32_t id) {
     const auto found = std::find_if(g_overlays.begin(), g_overlays.end(), [id](const OverlayRecord& overlay) { return overlay.id == id; });
     if (found == g_overlays.end()) return SCE_FIOS_ERROR_BAD_OVERLAY;
     g_overlays.erase(found);
+    g_overlaySnapshot.reset();
     return SCE_FIOS_OK;
 }
 
@@ -501,6 +628,7 @@ int APS5_VABI sceFiosOverlayModify(std::int32_t id, const void* overlay) {
     if (found == g_overlays.end()) return SCE_FIOS_ERROR_BAD_OVERLAY;
     record.id = id;
     *found = record;
+    g_overlaySnapshot.reset();
     return SCE_FIOS_OK;
 }
 
@@ -522,6 +650,7 @@ int APS5_VABI sceFiosOverlayAdd(const void* overlay, void* context) {
     record.id = id;
     if (context != nullptr && !Fios::CopyOut(context, &id, sizeof(id))) return SCE_FIOS_ERROR_BAD_PTR;
     g_overlays.push_back(record);
+    g_overlaySnapshot.reset();
     return SCE_FIOS_OK;
 }
 
@@ -534,22 +663,9 @@ int APS5_VABI sceFiosOverlayResolveSync(std::int32_t flag, const char* path, cha
     if (copyError != 0) return SCE_FIOS_ERROR_PATH_TOO_LONG;
     if (!Fios::CopyOut(result, input.c_str(), input.size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
     if (flag != 0 && flag != 1) return SCE_FIOS_ERROR_BAD_RESOLVE_FLAG;
-    std::vector<OverlayRecord> overlays;
-    {
-        const std::lock_guard lock(g_overlaysMutex);
-        overlays = g_overlays;
-    }
-    std::erase_if(overlays, [](const OverlayRecord& overlay) { return overlay.order > 0x7f; });
-    std::stable_sort(overlays.begin(), overlays.end(), [](const OverlayRecord& left, const OverlayRecord& right) { return left.order < right.order; });
-    const std::string normalized = NormalizeOverlayPath(input);
-    for (const OverlayRecord& overlay : overlays) {
-        const std::string destination = NormalizeOverlayPath(overlay.destination);
-        if (normalized != destination && !(normalized.size() > destination.size() && normalized.compare(0, destination.size(), destination) == 0 && normalized[destination.size()] == '/')) continue;
-        const std::string candidate = NormalizeOverlayPath(overlay.source) + normalized.substr(destination.size());
-        if (!OverlayTakesSource(overlay.type, flag, candidate, normalized)) continue;
-        if (candidate.size() + 1 > capacity) return SCE_FIOS_ERROR_PATH_TOO_LONG;
-        if (!Fios::CopyOut(result, candidate.c_str(), candidate.size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
-        break;
+    if (const auto candidate = OverlayTarget(input, flag)) {
+        if (candidate->size() + 1 > capacity) return SCE_FIOS_ERROR_PATH_TOO_LONG;
+        if (!Fios::CopyOut(result, candidate->c_str(), candidate->size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
     }
     return SCE_FIOS_OK;
 }
@@ -571,7 +687,7 @@ SceFiosOp APS5_VABI sceFiosResolve(const SceFiosOpAttr* attr, const void* reques
         }
         std::uint8_t copied[0x410];
         if (!Fios::CopyIn(copied, request, sizeof(copied)) || !Fios::CopyOut(result, copied, sizeof(copied))) completion.error = SCE_FIOS_ERROR_BAD_PTR;
-    });
+    }, Fios::Async);
 }
 
 bool APS5_VABI sceFiosOpIsDone(SceFiosOp op) {

@@ -133,10 +133,10 @@ static int FinishAllocationResults(const AllocationResult* results, std::size_t 
 int main() {
     RequireStub(&JSRemoteInspectorDisableAutoStart);
     RequireStub(&WKAccessibilityEnableEnhancedAccessibility);
-    RequireStub(&WKContextGetApplicationCacheManager);
-    RequireStub(&WKContextGetKeyValueStorageManager);
-    RequireStub(&WKContextGetResourceCacheManager);
-    RequireStub(&WKContextGetWebsiteDataStore);
+    Require(WKContextGetApplicationCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
+    Require(WKContextGetKeyValueStorageManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
+    Require(WKContextGetResourceCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
+    Require(WKContextGetWebsiteDataStore(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
     RequireStub(&_ZN3JSC11createErrorEPNS_14JSGlobalObjectENS_9ErrorTypeERKN3WTF6StringE);
     RequireStub(&_ZN3JSC17DeferredWorkTimerD1Ev);
     RequireStub(&_ZN3JSC18GCActivityCallbackD2Ev);
@@ -149,59 +149,13 @@ int main() {
     RequireStub(&_ZN7WebCore12ISOWebVTTCueD1Ev);
     RequireStub(&_ZN7WebCore13MIMETypeCacheD1Ev);
     RequireStub(&_ZN7WebCore16HTMLMediaElement15clearMediaCacheERKN3WTF6StringENS1_8WallTimeE);
-    RequireStub(&_ZN7WebCore18CustomHeaderFieldsD1Ev);
     RequireStub(&_ZN7WebCore26ISOProtectionSchemeInfoBoxD1Ev);
     RequireStub(&_ZN7WebCore30InspectorInstrumentationWebKit16interceptRequestERNS_14ResourceLoaderEON3WTF8FunctionIFvRKNS_15ResourceRequestEEEE);
     RequireStub(&_ZN7WebCore36ISOProtectionSystemSpecificHeaderBoxC1ERKS0_);
     RequireStub(&_ZN9Inspector15RemoteInspectorD1Ev);
-    RequireStub(&_ZN9Inspector17BackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector20CSSBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector20CSSBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector20DOMBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector20DOMBackendDispatcherD2Ev);
     RequireStub(&_ZN9Inspector20InjectedScriptModuleD1Ev);
     RequireStub(&_ZN9Inspector20InjectedScriptModuleD2Ev);
-    RequireStub(&_ZN9Inspector21HeapBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector21HeapBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector21PageBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector21PageBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector22AuditBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector22AuditBackendDispatcherD2Ev);
     RequireStub(&_ZN9Inspector22RemoteInspectionTargetD2Ev);
-    RequireStub(&_ZN9Inspector23CanvasBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector23CanvasBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector23TargetBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector23TargetBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector23WorkerBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector23WorkerBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector24BrowserBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector24BrowserBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector24ConsoleBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector24ConsoleBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector24NetworkBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector24NetworkBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector24RuntimeBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector24RuntimeBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector25DatabaseBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector25DatabaseBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector25DebuggerBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector25DebuggerBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector25TimelineBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector25TimelineBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector26AnimationBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector26AnimationBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector26InspectorBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector26InspectorBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector26LayerTreeBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector26LayerTreeBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector27DOMStorageBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector27DOMStorageBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector28DOMDebuggerBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector28DOMDebuggerBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector31ScriptProfilerBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector31ScriptProfilerBackendDispatcherD2Ev);
-    RequireStub(&_ZN9Inspector33ApplicationCacheBackendDispatcherD1Ev);
-    RequireStub(&_ZN9Inspector33ApplicationCacheBackendDispatcherD2Ev);
     RequireStub(&_ZNK9Inspector15ScriptCallFrameeqERKS0_);
 
     auto* object = static_cast<std::uint8_t*>(reinterpret_cast<Allocate>(&_ZN3JSC19HeapSnapshotBuildernwEm)(128));
@@ -244,7 +198,13 @@ int main() {
         TestDelete(&_ZN7WebCore17LibWebRTCProviderdlEPv, "_ZN7WebCore17LibWebRTCProviderdlEPv"),
         TestDelete(&_ZN7WebCore17LibWebRTCProviderdaEPv, "_ZN7WebCore17LibWebRTCProviderdaEPv"),
         TestPlacement(&_ZN7WebCore17LibWebRTCProvidernwEmPv, "_ZN7WebCore17LibWebRTCProvidernwEmPv"),
-        TestPlacement(&_ZN7WebCore17LibWebRTCProvidernaEmPv, "_ZN7WebCore17LibWebRTCProvidernaEmPv")
+        TestPlacement(&_ZN7WebCore17LibWebRTCProvidernaEmPv, "_ZN7WebCore17LibWebRTCProvidernaEmPv"),
+        TestAllocation(&_ZN7WebCore6ISOBoxnwEm, &_ZN7WebCore6ISOBoxdlEPv, "_ZN7WebCore6ISOBoxnwEm"),
+        TestAllocation(&_ZN7WebCore6ISOBoxnaEm, &_ZN7WebCore6ISOBoxdaEPv, "_ZN7WebCore6ISOBoxnaEm"),
+        TestDelete(&_ZN7WebCore6ISOBoxdlEPv, "_ZN7WebCore6ISOBoxdlEPv"),
+        TestDelete(&_ZN7WebCore6ISOBoxdaEPv, "_ZN7WebCore6ISOBoxdaEPv"),
+        TestPlacement(&_ZN7WebCore6ISOBoxnwEmPv, "_ZN7WebCore6ISOBoxnwEmPv"),
+        TestPlacement(&_ZN7WebCore6ISOBoxnaEmPv, "_ZN7WebCore6ISOBoxnaEmPv")
     };
 
     return FinishAllocationResults(allocationResults, sizeof(allocationResults) / sizeof(allocationResults[0]));

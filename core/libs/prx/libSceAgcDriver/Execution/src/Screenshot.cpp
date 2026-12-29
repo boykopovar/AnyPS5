@@ -2,10 +2,13 @@
 #include "Decoder/Png.hpp"
 #include "SDL_filesystem.h"
 #include "SDL_error.h"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <memory>
 #include <stdexcept>
@@ -17,6 +20,10 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -34,7 +41,7 @@ std::filesystem::path directory() {
 #endif
     if (configured != nullptr && configured[0] != 0) return configured;
     const std::unique_ptr<char, decltype(&SDL_free)> basePath(SDL_GetBasePath(), SDL_free);
-    if (!basePath) throw std::runtime_error(std::string("Screenshot: cannot locate the executable: ") + SDL_GetError());
+    if (!basePath) throw AgcDriver::Screenshot::WriteError(std::string("Screenshot: cannot locate the executable: ") + SDL_GetError());
     return std::filesystem::path(reinterpret_cast<const char8_t*>(basePath.get())) / "anyps5-screenshots";
 }
 
@@ -54,7 +61,12 @@ bool triggered() {
     if (error) throw std::runtime_error("Screenshot: cannot inspect trigger file: " + error.message());
     if (!std::filesystem::is_regular_file(status)) throw std::runtime_error("Screenshot: trigger must be a regular file");
     const bool consumed = std::filesystem::remove(trigger, error);
-    if (error) throw std::runtime_error("Screenshot: cannot consume trigger file: " + error.message());
+    static std::atomic<bool> reported{false};
+    if (error) {
+        if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] screenshot trigger cannot be consumed yet, trying again at the next frame: %s\n", error.message().c_str());
+        return false;
+    }
+    reported.store(false);
     return consumed;
 }
 
@@ -103,24 +115,72 @@ bool closeFile(int descriptor) {
 #endif
 }
 
+#ifdef _WIN32
+bool copyPngToClipboard(std::span<const std::uint8_t> png) {
+    const UINT format = RegisterClipboardFormatW(L"PNG");
+    if (format == 0) return false;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, png.size());
+    if (data == nullptr) return false;
+    if (void* bytes = GlobalLock(data)) {
+        std::memcpy(bytes, png.data(), png.size());
+        GlobalUnlock(data);
+    } else {
+        GlobalFree(data);
+        return false;
+    }
+
+    const HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    bool copied = false;
+    if (owner != nullptr) {
+        if (OpenClipboard(owner)) {
+            copied = EmptyClipboard() && SetClipboardData(format, data) != nullptr;
+            CloseClipboard();
+        }
+        DestroyWindow(owner);
+    }
+    if (!copied) GlobalFree(data);
+    return copied;
+}
+#endif
+
+void copyScreenshotIfRequested(std::span<const std::uint8_t> png) {
+#ifdef _WIN32
+    const char* clipboard = std::getenv("ANYPS5_SCREENSHOT_CLIPBOARD");
+    if (clipboard != nullptr && std::string_view(clipboard) == "1") {
+        const bool copied = copyPngToClipboard(png);
+        std::fprintf(stderr, "%s\n", copied ? "[gpu] screenshot copied to the clipboard" : "[gpu] screenshot could not be copied to the clipboard");
+    }
+#else
+    static_cast<void>(png);
+#endif
+}
+
 std::filesystem::path writeUnusedPng(const std::filesystem::path& folder, const std::string& stem, const std::vector<std::uint8_t>& png) {
     for (int index = 0; index < 1000; ++index) {
         const auto path = folder / (index == 0 ? stem + ".png" : stem + "-" + std::to_string(index) + ".png");
         const int descriptor = createExclusive(path);
         if (descriptor < 0) {
             if (errno == EEXIST) continue;
-            throw std::runtime_error("Screenshot: cannot create output file");
+            throw AgcDriver::Screenshot::WriteError("Screenshot: cannot create output file");
         }
         const bool written = writeAll(descriptor, png.data(), png.size());
         const bool closed = closeFile(descriptor);
-        if (written && closed) return path;
+        if (written && closed) {
+            copyScreenshotIfRequested(png);
+            return path;
+        }
         std::error_code error;
         std::filesystem::remove(path, error);
-        throw std::runtime_error("Screenshot: cannot write output file");
+        throw AgcDriver::Screenshot::WriteError("Screenshot: cannot write output file");
     }
-    throw std::runtime_error("Screenshot: no unused file name for " + stem + " in " + folder.string());
+    throw AgcDriver::Screenshot::WriteError("Screenshot: no unused file name for " + stem);
 }
 
+}
+
+bool AgcDriver::Screenshot::HdrRequested() {
+    const char* value = std::getenv("ANYPS5_SCREENSHOT_HDR");
+    return value != nullptr && std::string_view(value) == "1";
 }
 
 void AgcDriver::Screenshot::Request() {
@@ -133,18 +193,43 @@ bool AgcDriver::Screenshot::Take() {
     return manual || file;
 }
 
-std::filesystem::path AgcDriver::Screenshot::Write(std::string_view titleId, std::uint32_t width, std::uint32_t height, std::span<const std::byte> bgra) {
+std::filesystem::path AgcDriver::Screenshot::Write(std::string_view titleId, std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels, PixelFormat format) {
     if (titleId.empty()) throw std::invalid_argument("Screenshot: empty title ID");
-    const auto pixelCount = static_cast<std::size_t>(width) * height;
-    if (width == 0 || height == 0 || bgra.size() != pixelCount * 4) throw std::invalid_argument("Screenshot: invalid BGRA8 frame");
-    std::vector<std::uint8_t> rgb(pixelCount * 3);
-    for (std::size_t pixel = 0; pixel < pixelCount; ++pixel) {
-        rgb[pixel * 3] = std::to_integer<std::uint8_t>(bgra[pixel * 4 + 2]);
-        rgb[pixel * 3 + 1] = std::to_integer<std::uint8_t>(bgra[pixel * 4 + 1]);
-        rgb[pixel * 3 + 2] = std::to_integer<std::uint8_t>(bgra[pixel * 4]);
+    const auto pixelCount = pixels.size() / 4;
+    if (width == 0 || height == 0 || pixels.size() % 4 != 0 || pixelCount != static_cast<std::uint64_t>(width) * height) {
+        throw std::invalid_argument("Screenshot: invalid frame size");
     }
-    const auto png = Decoder::Png::Encode(rgb, width, height, 3);
+    const bool hdr = format != PixelFormat::Bgra8;
+    const std::size_t rgbBytes = hdr ? 6 : 3;
+    std::vector<std::uint8_t> rgb;
+    if (pixelCount > rgb.max_size() / rgbBytes) throw std::invalid_argument("Screenshot: image is too large");
+    rgb.resize(pixelCount * rgbBytes);
+    Decoder::Png::EncodeOptions options{.compressionLevel = 1};
+    if (hdr) {
+        options.bitDepth = 16;
+        options.bt2100Pq = true;
+        const std::array shifts = format == PixelFormat::Rgb10Pq ? std::array{0u, 10u, 20u} : std::array{20u, 10u, 0u};
+        for (std::size_t pixel = 0; pixel < pixelCount; ++pixel) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, pixels.data() + pixel * 4, sizeof(word));
+            for (std::size_t channel = 0; channel < shifts.size(); ++channel) {
+                const auto code = (word >> shifts[channel]) & 1023u;
+                const auto sample = (code * 65535u + 511u) / 1023u;
+                rgb[pixel * 6 + channel * 2] = static_cast<std::uint8_t>(sample >> 8u);
+                rgb[pixel * 6 + channel * 2 + 1] = static_cast<std::uint8_t>(sample & 255u);
+            }
+        }
+    } else {
+        for (std::size_t pixel = 0; pixel < pixelCount; ++pixel) {
+            rgb[pixel * 3] = std::to_integer<std::uint8_t>(pixels[pixel * 4 + 2]);
+            rgb[pixel * 3 + 1] = std::to_integer<std::uint8_t>(pixels[pixel * 4 + 1]);
+            rgb[pixel * 3 + 2] = std::to_integer<std::uint8_t>(pixels[pixel * 4]);
+        }
+    }
+    const auto png = Decoder::Png::Encode(rgb, width, height, 3, options);
     const auto folder = directory();
-    std::filesystem::create_directories(folder);
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    if (error) throw WriteError("Screenshot: cannot create output directory: " + error.message());
     return writeUnusedPng(folder, std::string(titleId) + "-" + localTimestamp(), png);
 }

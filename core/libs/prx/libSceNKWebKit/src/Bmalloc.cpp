@@ -133,6 +133,30 @@ void APS5_VABI _ZN7bmalloc3api13freeOutOfLineEPvNS_8HeapKindE(void* ptr, std::ui
     NKWebKit::Deallocate(ptr);
 }
 
+void* APS5_VABI _ZN7bmalloc11IsoTLSEntrynwEm(std::size_t size) {
+    return _ZN7bmalloc3api15mallocOutOfLineEmNS_8HeapKindE(size, 0);
+}
+
+void APS5_VABI _ZN7bmalloc11IsoTLSEntrydlEPv(void* ptr) {
+    _ZN7bmalloc3api13freeOutOfLineEPvNS_8HeapKindE(ptr, 0);
+}
+
+void* APS5_VABI _ZN7bmalloc11IsoTLSEntrynaEm(std::size_t size) {
+    return _ZN7bmalloc3api15mallocOutOfLineEmNS_8HeapKindE(size, 0);
+}
+
+void* APS5_VABI _ZN7bmalloc15IsoHeapImplBasenwEm(std::size_t size) {
+    return _ZN7bmalloc3api15mallocOutOfLineEmNS_8HeapKindE(size, 0);
+}
+
+void APS5_VABI _ZN7bmalloc15IsoHeapImplBasedlEPv(void* ptr) {
+    _ZN7bmalloc3api13freeOutOfLineEPvNS_8HeapKindE(ptr, 0);
+}
+
+void* APS5_VABI _ZN7bmalloc15IsoHeapImplBasenaEm(std::size_t size) {
+    return _ZN7bmalloc3api15mallocOutOfLineEmNS_8HeapKindE(size, 0);
+}
+
 void* APS5_VABI _ZN7bmalloc3api29tryLargeZeroedMemalignVirtualEmmNS_8HeapKindE(std::size_t alignment, std::size_t size, std::uint32_t) {
     void* ptr = NKWebKit::TryAllocate(size, alignment);
     if (ptr) {
@@ -174,6 +198,35 @@ bool APS5_VABI _ZN7bmalloc16isActiveHeapKindENS_8HeapKindE(std::uint32_t kind) {
 
 std::uint32_t APS5_VABI _ZN7bmalloc19mapToActiveHeapKindENS_8HeapKindE(std::uint32_t) {
     return 0;
+}
+
+
+void* APS5_VABI _ZN7bmalloc5Cache25allocateSlowCaseNullCacheENS_8HeapKindEm(std::uint32_t, std::size_t size) {
+    return NKWebKit::Allocate(size);
+}
+
+void* APS5_VABI _ZN7bmalloc5Cache25allocateSlowCaseNullCacheENS_8HeapKindEmm(std::uint32_t, std::size_t alignment, std::size_t size) {
+    return NKWebKit::Allocate(size, alignment);
+}
+
+void* APS5_VABI _ZN7bmalloc5Cache28tryAllocateSlowCaseNullCacheENS_8HeapKindEm(std::uint32_t, std::size_t size) {
+    return NKWebKit::TryAllocate(size);
+}
+
+void* APS5_VABI _ZN7bmalloc5Cache28tryAllocateSlowCaseNullCacheENS_8HeapKindEmm(std::uint32_t, std::size_t alignment, std::size_t size) {
+    return NKWebKit::TryAllocate(size, alignment);
+}
+
+void APS5_VABI _ZN7bmalloc5Cache27deallocateSlowCaseNullCacheENS_8HeapKindEPv(std::uint32_t, void* object) {
+    NKWebKit::Deallocate(object);
+}
+
+void* APS5_VABI _ZN7bmalloc5Cache27reallocateSlowCaseNullCacheENS_8HeapKindEPvm(std::uint32_t, void* object, std::size_t newSize) {
+    return NKWebKit::Reallocate(object, newSize);
+}
+
+void* APS5_VABI _ZN7bmalloc5Cache30tryReallocateSlowCaseNullCacheENS_8HeapKindEPvm(std::uint32_t, void* object, std::size_t newSize) {
+    return NKWebKit::TryReallocate(object, newSize);
 }
 
 }

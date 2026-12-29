@@ -26,7 +26,11 @@
 #include "prx/libSceNKWebKit/include/CacheControlExports.hpp"
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
+#include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ResponseTimes.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <string_view>
@@ -160,4 +164,12 @@ extern "C" NKWebKit::HttpAbi::CacheControlDirectives APS5_VABI _ZN7WebCore27pars
             result.noCache = pragma.impl->hashAndFlags & 4 ? PragmaNoCache<unsigned char>(pragma) : PragmaNoCache<char16_t>(pragma);
     }
     return result;
+}
+
+extern "C" WTF::Seconds APS5_VABI _ZN7WebCore17computeCurrentAgeERKNS_16ResourceResponseEN3WTF8WallTimeE(const NKWebKit::WebCoreAbi::ResourceResponseBase& response, WTF::WallTime responseTime) {
+    const auto dateValue = NKWebKit::WebCoreAbi::ResponseDate(response);
+    const double apparentAge = dateValue ? std::max(0.0, responseTime.m_value - *dateValue) : 0.0;
+    const double correctedInitialAge = std::max(apparentAge, NKWebKit::WebCoreAbi::ResponseAge(response).value_or(0.0));
+    const double residentTime = _ZN3WTF8WallTime3nowEv().m_value - responseTime.m_value;
+    return WTF::Seconds{correctedInitialAge + residentTime};
 }

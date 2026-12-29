@@ -2,7 +2,9 @@
 
 void CheckIcuCalendar();
 void CheckIcuCollator();
+void CheckIcuDataMemory();
 void CheckIcuDateFormat();
+void CheckIcuDateFormatBehavior();
 void CheckIcuDateTimePatternGenerator();
 void CheckIcuDateIntervalFormat();
 void CheckIcuFieldPositionIterator();
@@ -22,7 +24,9 @@ void CheckIcuUText();
 int main() {
     CheckIcuCalendar();
     CheckIcuCollator();
+    CheckIcuDataMemory();
     CheckIcuDateFormat();
+    CheckIcuDateFormatBehavior();
     CheckIcuDateTimePatternGenerator();
     CheckIcuDateIntervalFormat();
     CheckIcuFieldPositionIterator();

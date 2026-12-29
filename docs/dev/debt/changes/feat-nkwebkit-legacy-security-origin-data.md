@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [SecurityOriginData::fromDatabaseIdentifier (3.20)](../../../core/libs/prx/libSceNKWebKit/src/LegacySecurityOriginTuple.cpp) (libSceNKWebKit) - not compared with a console module. Only in the 3.20 inventory. Below 6.00 the result is a flag and then the data, the port read like `String::toInt` ([2020](https://github.com/WebKit/WebKit/blob/73a35b43be7ae44c084885bd3fa4b403e59723c8/Source/WebCore/page/SecurityOriginData.cpp)); from 6.00 to 8.60, or without a version, the data and then the flag, the port read like `parseIntegerAllowingTrailingJunk` ([613](https://github.com/WebKit/WebKit/blob/5b9a715490246c58c0957c2d1e8102c5f965d98f/Source/WebCore/page/SecurityOriginData.cpp)). From 9.00 on WebKit takes a `StringView` here, which is another export; for this one the form below 6.00 is kept. An absent result has only its flag written. A zero port is absent. Null or unreadable arguments and an unwritable result throw `std::invalid_argument`. Closes when: compared with a console module.

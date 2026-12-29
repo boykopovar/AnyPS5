@@ -13,7 +13,7 @@ namespace NKWebKit {
 class Preferences final : public ObjectOf<ObjectType::Preferences> {
 public:
     using StringValue = std::optional<std::u16string>;
-    using Value = std::variant<std::monostate, bool, std::uint32_t, double, StringValue>;
+    using Value = std::variant<bool, std::uint32_t, double, StringValue, std::monostate>;
 
     explicit Preferences(StringValue identifier = std::nullopt);
     Preferences(const Preferences& other);
@@ -22,7 +22,8 @@ public:
     double GetDouble(std::u16string_view key) const;
     StringValue GetString(std::u16string_view key) const;
     void Set(std::u16string_view key, Value value);
-    void SetFeature(std::u16string_view key, bool value);
+    void SetExperimentalFeature(std::u16string_view key, bool value);
+    void SetInternalDebugFeature(std::u16string_view key, bool value);
     void EnableAllExperimentalFeatures();
     void ResetAllInternalDebugFeatures();
 
@@ -72,6 +73,7 @@ const void* APS5_VABI WKPreferencesCreateWithIdentifier(const void* identifierRe
 void APS5_VABI WKPreferencesEnableAllExperimentalFeatures(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAVFoundationEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAVFoundationNSURLSessionEnabled(const void* preferencesRef);
+bool APS5_VABI WKPreferencesGetAccelerated2DCanvasEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAcceleratedCompositingEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAcceleratedDrawingEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAggressiveTileRetentionEnabled(const void* preferencesRef);
@@ -83,6 +85,7 @@ bool APS5_VABI WKPreferencesGetAnimatedImageAsyncDecodingEnabled(const void* pre
 bool APS5_VABI WKPreferencesGetAntialiasedFontDilationEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetApplePayCapabilityDisclosureAllowed(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetApplePayEnabled(const void* preferencesRef);
+bool APS5_VABI WKPreferencesGetApplicationChromeModeEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetArtificialPluginInitializationDelayEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAsynchronousPluginInitializationEnabled(const void* preferencesRef);
 bool APS5_VABI WKPreferencesGetAsynchronousPluginInitializationEnabledForAllPlugins(const void* preferencesRef);
@@ -276,6 +279,7 @@ void APS5_VABI WKPreferencesResetAllInternalDebugFeatures(const void* preference
 void APS5_VABI WKPreferencesResetTestRunnerOverrides(const void* preferencesRef);
 void APS5_VABI WKPreferencesSetAVFoundationEnabled(const void* preferencesRef, bool enabled);
 void APS5_VABI WKPreferencesSetAVFoundationNSURLSessionEnabled(const void* preferencesRef, bool value);
+void APS5_VABI WKPreferencesSetAccelerated2DCanvasEnabled(const void* preferencesRef, bool flag);
 void APS5_VABI WKPreferencesSetAcceleratedCompositingEnabled(const void* preferencesRef, bool flag);
 void APS5_VABI WKPreferencesSetAcceleratedDrawingEnabled(const void* preferencesRef, bool flag);
 void APS5_VABI WKPreferencesSetAggressiveTileRetentionEnabled(const void* preferencesRef, bool enabled);

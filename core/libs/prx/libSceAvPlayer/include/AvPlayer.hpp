@@ -33,11 +33,15 @@ constexpr std::int32_t EventWarningId = 0x20;
 
 constexpr std::uint32_t StreamTypeVideo = 1;
 constexpr std::uint32_t StreamTypeAudio = 0;
+constexpr std::uint32_t Ps4StreamTypeVideo = 0;
+constexpr std::uint32_t Ps4StreamTypeAudio = 1;
+constexpr std::uint32_t Ps5StreamTypeVideo = 1;
 constexpr std::uint32_t Ps5StreamTypeAudio = 2;
 constexpr std::uint32_t StreamTypeTimedText = 2;
 
 constexpr std::uint32_t SourceTypeUnknown = 0;
 constexpr std::uint32_t SourceTypeFileMp4 = 1;
+constexpr std::uint32_t SourceTypeWebm = 2;
 constexpr std::uint32_t SourceTypeHls = 8;
 
 constexpr std::uint32_t SyncModeDefault = 0;
@@ -64,6 +68,7 @@ struct SourceSettings {
     AvPlayerMemAllocator memory;
     AvPlayerFileReplacement file;
     std::uint32_t videoBuffers;
+    bool ps4Process;
 };
 
 class ISource {
@@ -75,6 +80,7 @@ public:
     virtual bool EnableStream(std::uint32_t index) = 0;
     virtual bool DisableStream(std::uint32_t index) = 0;
     virtual bool ChangeStream(std::uint32_t from, std::uint32_t to) = 0;
+    virtual bool StartAccepted(std::uint64_t startTime) const = 0;
     virtual int Start(std::uint64_t startTime) = 0;
     virtual void Stop() = 0;
     virtual void Pause() = 0;
@@ -92,6 +98,7 @@ public:
     virtual void SetHoldAudioEofForTest(bool hold) = 0;
     virtual bool AudioEofHeldForTest() = 0;
     virtual bool AudioEndedForTest() = 0;
+    virtual bool HasDeferredLoopErrorForTest() = 0;
     virtual int QueuedAudioForTest() = 0;
     virtual bool NextQueuedAudioTimestampForTest(std::uint64_t& timestamp) = 0;
 };
@@ -100,12 +107,17 @@ std::unique_ptr<ISource> OpenSource(const SourceSettings& settings, const std::s
 
 std::uint32_t DetectSourceType(std::string_view path);
 
+void SetBufferWaitObserverForTest(void (*observer)(std::uint64_t, std::uint64_t));
+
 extern "C" {
 
+void SetAvPlayerBufferWaitObserverForTest_nid_no_patch(void (*observer)(std::uint64_t, std::uint64_t));
 void SetAvPlayerClockForTest_nid_no_patch(AvPlayerInternal* h, double milliseconds);
+std::int32_t GetAvPlayerTrickSpeedForTest_nid_no_patch(AvPlayerInternal* h);
 void HoldAvPlayerAudioEofForTest_nid_no_patch(AvPlayerInternal* h, bool hold);
 bool AvPlayerAudioEofHeldForTest_nid_no_patch(AvPlayerInternal* h);
 bool AvPlayerAudioEndedForTest_nid_no_patch(AvPlayerInternal* h);
+bool AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(AvPlayerInternal* h);
 int QueuedAvPlayerAudioForTest_nid_no_patch(AvPlayerInternal* h);
 bool NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(AvPlayerInternal* h, std::uint64_t* timestamp);
 
@@ -140,10 +152,12 @@ public:
     bool GetAudioData(AvPlayerFrameInfo& info);
     bool IsActive();
     std::uint64_t CurrentTime();
+    std::int32_t TrickSpeedForTest();
     void SetClockTimeForTest(double milliseconds);
     void SetHoldAudioEofForTest(bool hold);
     bool AudioEofHeldForTest();
     bool AudioEndedForTest();
+    bool HasDeferredLoopErrorForTest();
     int QueuedAudioForTest();
     bool NextQueuedAudioTimestampForTest(std::uint64_t& timestamp);
 
@@ -156,6 +170,7 @@ private:
         bool autoStart;
         bool error;
         std::uint64_t ticket = 0;
+        std::uint64_t playback = 0;
     };
 
     std::uint64_t OnWarning(std::int32_t code) override;
@@ -169,11 +184,14 @@ private:
     bool readyLocked() const;
     int startLocked(std::uint64_t startTime = 0);
     int stopLocked();
+    bool takePicture(AvPlayerFrameInfoEx& info);
+    std::uint32_t guestStreamType(std::uint32_t type) const;
 
     AvPlayerFileReplacement file{};
     AvPlayerMemAllocator memory{};
     AvPlayerEventReplacement callback{};
     bool autoStartEnabled = false;
+    bool ps4Process = false;
     char language[4]{};
     std::uint32_t videoBuffers = 2;
 
@@ -181,8 +199,10 @@ private:
     std::unique_ptr<ISource> source;
     State state = State::Initial;
     State previous = State::Initial;
+    std::uint64_t playback = 0;
     bool looping = false;
     std::int32_t speed = NormalSpeed;
+    std::uint32_t activeSourceType = SourceTypeUnknown;
     std::uint32_t syncMode = SyncModeDefault;
     std::uint32_t demuxVideoBytes = 0;
 

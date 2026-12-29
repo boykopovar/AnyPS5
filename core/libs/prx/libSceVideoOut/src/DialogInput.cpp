@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 
 #include "SDL_keyboard.h"
@@ -7,8 +8,17 @@
 void DialogInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     ModalDialogInputKind kind;
     switch (event.type) {
+        case SDL_TEXTEDITING:
+        case SDL_TEXTEDITING_EXT:
+        case SDL_TEXTINPUT:
+            textInput.HandleEvent(event, windowId);
+            return;
         case SDL_KEYDOWN:
             if (event.key.windowID != windowId) return;
+            if (ImeCapturesKeyboard_nid_postfix()) {
+                textInput.HandleEvent(event, windowId);
+                return;
+            }
             switch (event.key.keysym.scancode) {
                 case SDL_SCANCODE_LEFT:
                 case SDL_SCANCODE_UP:
@@ -35,10 +45,12 @@ void DialogInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
                     return;
             }
             break;
-        case SDL_MOUSEWHEEL:
+        case SDL_MOUSEWHEEL: {
             if (event.wheel.windowID != windowId || event.wheel.y == 0) return;
-            kind = event.wheel.y > 0 ? ModalDialogInputKind::Previous : ModalDialogInputKind::Next;
+            const bool previous = (event.wheel.y > 0) != (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED);
+            kind = previous ? ModalDialogInputKind::Previous : ModalDialogInputKind::Next;
             break;
+        }
         case SDL_MOUSEBUTTONDOWN:
             if (event.button.windowID != windowId) return;
             if (event.button.button == SDL_BUTTON_LEFT) kind = ModalDialogInputKind::Confirm;

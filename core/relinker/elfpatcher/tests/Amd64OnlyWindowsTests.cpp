@@ -1,16 +1,18 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <ClzeroEmulation.hpp>
 #include <Sse4aEmulation.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
+#include <codegen/x86/SharedStubData.hpp>
 #include <codegen/x86/Sse4aOperands.hpp>
+#include <codegen/x86/StubBodyBuilder.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <elfpatcher/windows/WindowsPeWriter.hpp>
 #include <elfpatcher/windows/WindowsTrampolineBuilder.hpp>
 #include <io/BufferUtils.hpp>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -111,7 +113,7 @@ public:
         VirtualFree(_memory, 0, MEM_RELEASE);
     }
 
-    void Run(const Bytes& body, const std::size_t returnBranchOffset, State& state, const bool wide = false) const {
+    void Run(const Bytes& body, const std::size_t returnBranchOffset, State& state, const bool wide = false, const std::span<const Codegen::StubRelocation> relocations = {}) const {
         Bytes code;
         emit(code, {0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00});
         for (std::uint8_t reg = 6; reg < 16; ++reg) movdquXmmRsp(code, reg, true, (reg - 6) * 16);
@@ -150,14 +152,21 @@ public:
         code.insert(code.end(), body.begin(), body.end());
         write<std::int32_t>(code, jumpOffset, static_cast<std::int32_t>(bodyOffset - (jumpOffset + 4)));
         write<std::int32_t>(code, bodyOffset + returnBranchOffset + 1, static_cast<std::int32_t>(continuation - (bodyOffset + returnBranchOffset + 5)));
-        if (code.size() > kSize) throw std::runtime_error("Harness code exceeds its page");
+        if (!relocations.empty()) {
+            code.resize(Io::AlignUp(code.size(), std::size_t{16}), 0xCC);
+            const auto sharedOffset = code.size();
+            const auto shared = Codegen::SharedStubData();
+            code.insert(code.end(), shared.begin(), shared.end());
+            Codegen::ApplyStubRelocations(std::span<std::uint8_t>(code.data() + bodyOffset, returnBranchOffset), relocations, bodyOffset, bodyOffset, 0, sharedOffset);
+        }
+        if (code.size() > kSize) throw std::runtime_error("Harness code exceeds its memory");
         std::memcpy(_memory, code.data(), code.size());
         FlushInstructionCache(GetCurrentProcess(), _memory, code.size());
         reinterpret_cast<void (*)(State*)>(_memory)(&state);
     }
 
 private:
-    static constexpr std::size_t kSize = 4096;
+    static constexpr std::size_t kSize = 32768;
     void* _memory;
 };
 
@@ -237,11 +246,16 @@ void reciprocalExecution() {
     const Harness harness;
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher();
     const bool wide = __builtin_cpu_supports("avx");
-    const float inputs[][4] = {
-        {1.0f, 4.0f, 0.25f, 2.0f},
-        {0.0f, -0.0f, INFINITY, -1.0f},
-        {1.00000012f, 0.99999994f, 3.0e-38f, 1.0e30f},
-        {NAN, -INFINITY, -4.0f, 16.0f}};
+    struct Measured {
+        std::uint32_t Input;
+        std::uint32_t Reciprocal;
+        std::uint32_t SquareRoot;
+    };
+    constexpr Measured inputs[][4] = {
+        {{0x3F800000, 0x3F7FF000, 0x3F7FF800}, {0x40800000, 0x3E7FF000, 0x3EFFF800}, {0x3E800000, 0x407FF000, 0x3FFFF800}, {0x40000000, 0x3EFFF000, 0x3F350000}},
+        {{0x00000000, 0x7F800000, 0x7F800000}, {0x80000000, 0xFF800000, 0xFF800000}, {0x7F800000, 0x00000000, 0x00000000}, {0xBF800000, 0xBF7FF000, 0xFFC00000}},
+        {{0x3F800001, 0x3F7FF000, 0x3F7FF800}, {0x3F7FFFFF, 0x3F800000, 0x3F800000}, {0x006CE3EE, 0x7F800000, 0x7F800000}, {0x7149F2CA, 0x0DA24000, 0x26902000}},
+        {{0x7FC00000, 0x7FC00000, 0x7FC00000}, {0xFF800000, 0x80000000, 0xFFC00000}, {0xC0600000, 0xBE924000, 0xFFC00000}, {0x40400000, 0x3EAAA800, 0x3F13C800}}};
     for (const bool vex : {false, true}) {
         if (vex && !wide)
             continue;
@@ -268,19 +282,18 @@ void reciprocalExecution() {
                                 input.Ymm[reg][byte + 16] = static_cast<std::uint8_t>(reg * 16 + byte + 1);
                             }
                         }
-                        std::memcpy(input.Xmm[source], lanes, sizeof(lanes));
+                        for (std::size_t lane = 0; lane < 4; ++lane)
+                            std::memcpy(input.Xmm[source] + lane * 4, &lanes[lane].Input, 4);
                         for (std::size_t reg = 0; reg < 16; ++reg)
                             std::memcpy(input.Ymm[reg], input.Xmm[reg], 16);
                         input.FlagsIn = 0xAC7;
                         State state = input;
-                        harness.Run(match->StubBody, match->ReturnBranchOffset, state, wide);
+                        harness.Run(match->StubBody, match->ReturnBranchOffset, state, wide, match->Relocations);
                         ++g_executions;
-                        float actual[4];
+                        std::uint32_t actual[4];
                         std::memcpy(actual, state.Xmm[destination], sizeof(actual));
-                        for (std::size_t lane = 0; lane < 4; ++lane) {
-                            const float expected = opcode == 0x52 ? 1.0f / std::sqrt(lanes[lane]) : 1.0f / lanes[lane];
-                            require(std::isnan(expected) ? std::isnan(actual[lane]) : std::memcmp(&expected, &actual[lane], sizeof(float)) == 0, "Packed reciprocal result differs from division and square root");
-                        }
+                        for (std::size_t lane = 0; lane < 4; ++lane)
+                            require(actual[lane] == (opcode == 0x52 ? lanes[lane].SquareRoot : lanes[lane].Reciprocal), "Packed reciprocal result does not match the desktop Zen 2 result");
                         requireEnvironment(input, state, static_cast<std::uint16_t>(1u << destination), "packed reciprocal");
                         if (wide) {
                             const std::uint8_t zero[16] = {};
@@ -614,6 +627,46 @@ void clzeroExecution(const Harness& harness, const Codegen::IAmd64OnlyInstructio
     VirtualFree(low, 0, MEM_RELEASE);
 }
 
+void clzeroEmulation() {
+    const std::array<std::uint8_t, 3> plain = {0x0F, 0x01, 0xFC};
+    const std::array<std::uint8_t, 4> addressSize32 = {0x67, 0x0F, 0x01, 0xFC};
+    constexpr std::size_t size = 3 * 4096;
+    constexpr std::uint64_t rip = 0x140001000ull;
+    std::mt19937_64 random(0xC1E0);
+    auto* high = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    std::uint8_t* low = nullptr;
+    for (std::uintptr_t hint = 0x10000000; low == nullptr && hint < 0x80000000; hint += 0x10000000)
+        low = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    require(high != nullptr && low != nullptr, "Cannot allocate the libc CLZERO buffers");
+    struct EmulationCase {
+        std::span<const std::uint8_t> Code;
+        std::uint8_t* Buffer;
+        std::uint64_t Junk;
+        std::string Name;
+    };
+    const std::vector<EmulationCase> cases = {{plain, high, 0, "libc clzero"}, {addressSize32, low, 0x5A5A5A5A00000000ull, "libc 67h clzero"}};
+    for (const auto& item : cases) {
+        require(clzero::Decode(item.Code.data(), item.Code.size()) == item.Code.size(), "The libc CLZERO decoder did not take the whole instruction: " + item.Name);
+        for (int image = 0; image < 64; ++image) {
+            const auto address = reinterpret_cast<std::uint64_t>(item.Buffer) + 64 + random() % (size - 128);
+            const auto line = address & ~std::uint64_t{63};
+            CONTEXT context{};
+            context.Rax = address | item.Junk;
+            context.Rip = rip;
+            require(clzero::Line(item.Code.data(), item.Code.size(), context) == line, "The libc CLZERO emulation did not address the line rax names: " + item.Name);
+            std::memset(item.Buffer, 0xA5, size);
+            require(clzero::Emulate(item.Code.data(), item.Code.size(), context), "The libc CLZERO emulation did not clear a writable line: " + item.Name);
+            require(context.Rip == rip + item.Code.size() && context.Rax == (address | item.Junk), "The libc CLZERO emulation did not step over the instruction alone: " + item.Name);
+            for (std::size_t index = 0; index < size; ++index) {
+                const auto at = reinterpret_cast<std::uint64_t>(item.Buffer + index);
+                require(item.Buffer[index] == (at >= line && at < line + 64 ? 0x00 : 0xA5), "The libc CLZERO emulation did not clear exactly the addressed line: " + item.Name);
+            }
+        }
+    }
+    VirtualFree(high, 0, MEM_RELEASE);
+    VirtualFree(low, 0, MEM_RELEASE);
+}
+
 void cpuExecution() {
     const Harness harness;
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher();
@@ -720,6 +773,7 @@ void peBuilder() {
 int main() {
     try {
         cpuExecution();
+        clzeroEmulation();
         reciprocalExecution();
         peBuilder();
         std::cout << "AMD64-only Windows tests passed (" << g_executions << " lowered sequences executed)\n";

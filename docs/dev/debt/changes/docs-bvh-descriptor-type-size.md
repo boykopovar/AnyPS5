@@ -1,0 +1,5 @@
+# shader
+
+## add Functional
+
+- [BVH descriptor type and size](../../../core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp) (`EmitImageBvhIntersectRay`) follow RDNA2 (gfx1036, AMD drivers 32.0.21045.16010 and 32.0.21045.29003, [hardware oracle](../HW_ORACLE.md)): every query through a T# of type 0 to 7 (word 3 bits 28-31) returns four zero dwords without reading the node, and types 8 to 15 test it (RADV writes 8). Past the size, a triangle returns a miss (+inf, 1.0, triangle id 0xffffffff and 0, or +inf, 1.0, 0 and 0 with barycentrics returned) and every other node type four invalid dwords; a 32-bit box needs its node index below the size, the others at most the size. Measured with `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`, with and without A16, for all 16 types, both return modes and sizes 0 to 0x300. The PS5's gfx1013 is not measured. A 32-bit node pointer inside the size of a T# with base address 0 returns four invalid dwords instead of reading guest address 0.

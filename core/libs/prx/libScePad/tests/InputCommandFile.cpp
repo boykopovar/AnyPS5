@@ -1,16 +1,105 @@
 #include "prx/libScePad/include/InputCommandFile.hpp"
+#include "prx/libScePad/include/PadAudioHapticQueue.hpp"
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <new>
+#include <utility>
+
+static thread_local bool failNextAllocation = false;
+
+void* operator new(std::size_t size) {
+    if (std::exchange(failNextAllocation, false)) throw std::bad_alloc();
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+#endif
 
 void Check(bool condition) {
     if (!condition) throw std::runtime_error("input command assertion failed");
 }
+
+#ifndef _WIN32
+void CheckReadAllocationFailure(const std::filesystem::path& path) {
+    std::ofstream(path) << "1 0 300\n";
+    Pad::InputCommandFile input(path);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 2 1\n0 300 16384\n";
+    std::FILE* probe = Pad::Detail::OpenInputCommandFile(path);
+    Check(probe != nullptr);
+    const int descriptor = fileno(probe);
+    Check(std::fclose(probe) == 0 && descriptor >= 0);
+
+    bool threw = false;
+    failNextAllocation = true;
+    try {
+        input.Poll(0);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    failNextAllocation = false;
+    Check(threw);
+    if (fcntl(descriptor, F_GETFD) != -1 || errno != EBADF)
+        throw std::runtime_error("command file descriptor leaked after buffering threw");
+    Check(input.Buttons(100000) == 16384);
+}
+
+void CheckHapticAppendAllocationFailure() {
+    constexpr std::uint64_t capacity = PadAudioHapticQueue::MaxBlocksPerSource;
+    PadAudioHapticQueue queue;
+    for (std::uint64_t index = 0; index < capacity; ++index) {
+        queue.Queue(1, index, index + 1, static_cast<std::uint8_t>(index % 200 + 1), static_cast<std::uint8_t>(index % 180 + 10));
+    }
+    queue.Queue(2, capacity * 4, capacity * 4 + 1, 220, 230);
+
+    bool allocationFailed = false;
+    std::uint64_t accepted = 0;
+    for (std::uint64_t attempt = 0; attempt < capacity * 2; ++attempt) {
+        const std::array<std::uint8_t, 2> oldest{
+            static_cast<std::uint8_t>(accepted % 200 + 1),
+            static_cast<std::uint8_t>(accepted % 180 + 10)};
+        Check(queue.Read(accepted) == oldest);
+
+        failNextAllocation = true;
+        try {
+            queue.Queue(1, capacity + attempt, capacity + attempt + 1, 200, 201);
+        } catch (const std::bad_alloc&) {
+            allocationFailed = true;
+        }
+        failNextAllocation = false;
+        if (allocationFailed) {
+            Check(queue.Read(accepted) == oldest);
+            break;
+        }
+        ++accepted;
+    }
+    Check(allocationFailed);
+
+    queue.Queue(1, capacity + accepted, capacity + accepted + 1, 200, 201);
+    Check(queue.Read(accepted) == std::array<std::uint8_t, 2>{0, 0});
+    queue.Clear(1);
+    Check(queue.Read(capacity * 4) == std::array<std::uint8_t, 2>{220, 230});
+}
+#endif
 
 int main() {
     const auto path = std::filesystem::temp_directory_path() /
@@ -18,6 +107,21 @@ int main() {
     const auto write = [&](const std::string& text) { std::ofstream(path) << text; };
     try {
         write("1 16384 300\n");
+#ifdef _WIN32
+        {
+            std::FILE* reader = Pad::Detail::OpenInputCommandFile(path);
+            Check(reader != nullptr);
+            auto replacement = path;
+            replacement += L".next";
+            std::ofstream(replacement) << "2 8 300\n";
+            Check(::ReplaceFileW(path.c_str(), replacement.c_str(), nullptr, 0, nullptr, nullptr) != 0);
+            char old[16]{};
+            Check(std::fgets(old, sizeof(old), reader) != nullptr);
+            Check(std::string_view(old).starts_with("1 16384 300"));
+            Check(std::fclose(reader) == 0);
+            write("1 16384 300\n");
+        }
+#endif
         Pad::InputCommandFile input(path);
         Check(input.Buttons(0) == 0);
         write("APS5_PAD_TIMELINE 1 2 3\n200 100 18432\n500 200 16\n800 100 0\n");
@@ -174,6 +278,62 @@ int main() {
         Pad::InputCommandFile overlongFirst(path);
         write(std::string(113, ' ') + "2001 16384 300\n");
         Check(overlongFirst.Buttons(100000) == 0);
+        for (unsigned next : {0u, 16384u}) {
+            write("1 0 300\n");
+            Pad::InputCommandFile dialog(path);
+            write("APS5_PAD_TIMELINE 1 2 2\n10 30 16384\n40 100 16384\n");
+            dialog.Poll(0);
+            dialog.TakeTransitions(45000, 0);
+            dialog.Capture(50000);
+            Check(dialog.Buttons(50000) == 16384);
+            write("3 " + std::to_string(next) + " 50\n");
+            Check(dialog.Buttons(100000) == next);
+            const auto changes = dialog.TakeTransitions(100001);
+            Check(changes.size() == 2);
+            Check(changes[0].first == 10000 && changes[0].second.buttons == 0);
+            Check(changes[1].first == 100000 && changes[1].second.buttons == next);
+        }
+        {
+            write("1 0 300\n");
+            Pad::InputCommandFile dialog(path);
+            write("2 16384 250\n");
+            Check(dialog.Buttons(100000) == 16384);
+            write("3 16384 50\n");
+            Check(dialog.Buttons(200000) == 16384);
+            dialog.Capture(200000);
+            const auto changes = dialog.TakeTransitions(200001);
+            Check(changes.size() == 2);
+            Check(changes[0].second.buttons == 16384);
+            Check(changes[1].first == 200000 && changes[1].second.buttons == 0);
+        }
+        for (unsigned y : {942u, 943u, 1079u}) {
+            write("1 0 300\n");
+            Pad::InputCommandFile touch(path);
+            write("2 0 300 touch(1919," + std::to_string(y) + ",127,1)\n");
+            const auto contact = touch.Poll(0);
+            Check(contact.hasTouch && contact.touchX == 1919 && contact.touchY == y && contact.touchId == 127 && contact.touchActive);
+            write("3 0 300 touch(1919,1080,127,1)\n");
+            Check(touch.Poll(100000) == contact);
+            write("3 0 300 touch(1919," + std::to_string(y) + ",127,0)\n");
+            const auto lifted = touch.Poll(200000);
+            Check(lifted.hasTouch && lifted.touchY == y && lifted.touchId == 127 && !lifted.touchActive);
+        }
+        {
+            constexpr std::uint64_t capacity = PadAudioHapticQueue::MaxBlocksPerSource;
+            PadAudioHapticQueue queue;
+            for (std::uint64_t i = 0; i <= capacity; ++i) {
+                const std::uint8_t large = i == 0 ? 11 : (i == 1 ? 22 : (i == capacity ? 33 : 44));
+                const std::uint8_t small = i == 0 ? 55 : (i == 1 ? 66 : (i == capacity ? 77 : 88));
+                queue.Queue(1, i, i + 1, large, small);
+            }
+            Check(queue.Read(0) == std::array<std::uint8_t, 2>{0, 0});
+            Check(queue.Read(1) == std::array<std::uint8_t, 2>{22, 66});
+            Check(queue.Read(capacity) == std::array<std::uint8_t, 2>{33, 77});
+        }
+#ifndef _WIN32
+        CheckReadAllocationFailure(path);
+        CheckHapticAppendAllocationFailure();
+#endif
         std::filesystem::remove(path);
         std::cout << "Controller timeline runtime cases passed\n";
         return 0;

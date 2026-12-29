@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestTime.hpp"
@@ -376,6 +377,11 @@ static void CheckSwprintf() {
     Require(swprintf_nid_postfix(buffer, 3, u"abc") < 0, "swprintf terminator does not fit");
     buffer[0] = u'x';
     Require(swprintf_nid_postfix(buffer, 0, u"a") < 0 && buffer[0] == u'x', "swprintf zero size");
+    errno = 0;
+    Require(swprintf_nid_postfix(buffer, 0, u"a") == -1 && errno == 0 && buffer[0] == u'x', "swprintf zero size keeps errno");
+    Require(swprintf_nid_postfix(buffer, 0, u"%s", "") == 0 && errno == 0 && buffer[0] == u'x', "swprintf zero size with an empty result");
+    Require(swprintf_nid_postfix(nullptr, 0, u"") == 0 && swprintf_nid_postfix(nullptr, 0, u"a") == -1 && errno == 0, "swprintf null buffer of size zero");
+    Require(swprintf_nid_postfix(buffer, 0, u"%c", 0x80) == -1 && errno == 86 && buffer[0] == u'x', "swprintf zero size still reports EILSEQ");
     Require(swprintf_nid_postfix(nullptr, 8, u"a") < 0, "swprintf null buffer");
     Require(swprintf_nid_postfix(buffer, 5, u"%ls", u"abcd") == 4 && buffer == std::u16string(u"abcd"), "swprintf exact fit");
     char16_t wide[16];
@@ -417,6 +423,16 @@ static void CheckMeasuredWideConversions() {
         buffer == std::u16string(u"  %😀|"), "swprintf right-aligned surrogate pair");
     Require(swprintf_nid_postfix(buffer, 48, u"%3\xd83d|") == 4 &&
         buffer == std::u16string(u" %\xd83d|"), "swprintf lone surrogate prints as itself");
+    Require(swprintf_nid_postfix(buffer, 48, u"100%\u5b8c|") == 6 &&
+        buffer == std::u16string(u"100%\u5b8c|"), "swprintf ideograph as an unknown conversion");
+    Require(swprintf_nid_postfix(buffer, 48, u"%4\u00e9|") == 5 &&
+        buffer == std::u16string(u"  %\u00e9|"), "swprintf right-aligned Latin-1 unit as an unknown conversion");
+    Require(swprintf_nid_postfix(buffer, 48, u"%-4\u3067|") == 5 &&
+        buffer == std::u16string(u"%\u3067  |"), "swprintf left-aligned kana as an unknown conversion");
+    Require(swprintf_nid_postfix(buffer, 48, u"%\x80" u"%d|%d%\uffe5", 7, 8) == 7 &&
+        buffer == std::u16string(u"%\x80" u"7|8%\uffe5"), "swprintf keeps its arguments around non-ASCII unknown conversions");
+    Require(swprintf_nid_postfix(buffer, 48, u"%3\xdc00|") == 4 &&
+        buffer == std::u16string(u" %\xdc00|"), "swprintf lone low surrogate prints as itself");
 }
 
 
@@ -517,7 +533,6 @@ static void CheckWcsftime() {
     time.tm_year = 124;
     time.tm_wday = 4;
     time.tm_yday = 59;
-    time.tm_zone = "UTC";
     struct Case {
         const char16_t* wide;
         const char* narrow;
@@ -570,7 +585,15 @@ static void CheckWcsftime() {
     buffer[0] = u'x';
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 0, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 0 && error == 5 && buffer[0] == u'x', "wcsftime zero size");
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 32, reinterpret_cast<const std::uint16_t*>(u""), &time) == 0 && error == 5 && buffer[0] == 0, "wcsftime empty format");
-    Require(wcsftime_nid_postfix(nullptr, 32, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 0 && error == 5, "wcsftime null buffer");
+    {
+        bool faulted = false;
+        try {
+            wcsftime_nid_postfix(nullptr, 32, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time);
+        } catch (const GuestFaultError&) {
+            faulted = true;
+        }
+        Require(faulted, "wcsftime null buffer faults");
+    }
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 32, reinterpret_cast<const std::uint16_t*>(u"%Y \u20ac"), &time) == 6 && buffer == std::u16string(u"2024 \u20ac"),
         "wcsftime copies a character above 0xff");
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), 7, reinterpret_cast<const std::uint16_t*>(u"%Y \u20ac"), &time) == 6, "wcsftime counts wide units");
@@ -578,15 +601,20 @@ static void CheckWcsftime() {
     error = 5;
     const std::size_t oversized = SIZE_MAX / static_cast<std::size_t>(_Getmbcurmax_nid_postfix());
     for (const std::size_t capacity : {oversized, oversized + 1, SIZE_MAX}) {
+        for (auto& unit : buffer) unit = u'x';
         error = 5;
-        Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), capacity, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 0 && error == 22 && buffer[0] == u'x',
-            "wcsftime oversized buffer");
+        Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), capacity, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 4 && error == 5 && buffer == std::u16string(u"2024"),
+            "wcsftime oversized buffer formats as usual");
     }
     error = 5;
     Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(buffer), oversized - 1, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 4 && error == 5
         && buffer == std::u16string(u"2024") && buffer[5] == u'x', "wcsftime largest accepted capacity");
     Require(WcsftimeThrows(buffer, nullptr, &time), "wcsftime null format");
     Require(WcsftimeThrows(buffer, u"%Y", nullptr), "wcsftime null time");
+    error = 71;
+    Require(wcsftime_nid_postfix(reinterpret_cast<std::uint16_t*>(0x10), 32, reinterpret_cast<const std::uint16_t*>(u"%Y"), &time) == 0 && error == 71,
+        "wcsftime unwritable buffer");
+    Require(WcsftimeThrows(buffer, u"%Y", reinterpret_cast<const GuestTm*>(0x10)), "wcsftime unreadable time");
     Require((hadZone ? setenv_nid_postfix("TZ", savedZone.c_str(), 1) : unsetenv_nid_postfix("TZ")) == 0, "wcsftime restore guest time zone");
 }
 
@@ -623,6 +651,94 @@ static void CheckNanSign() {
     Require(buffer == std::u16string(u"[nan   ][  -nan][-NAN][-inf][+NAN]"), "NaN flags");
 }
 
+static void CheckNullBuffer() {
+    const auto returns = [](int result, int expected, int error) {
+        const bool matches = result == expected && errno == error;
+        errno = 77;
+        return matches;
+    };
+    char16_t buffer[8] = {};
+    errno = 77;
+    for (const std::size_t size : {0u, 1u}) {
+        Require(returns(swprintf_nid_postfix(nullptr, size, u"abc"), -1, 77), "swprintf null buffer without room for text");
+        Require(returns(FormatList(vswprintf_nid_postfix, nullptr, size, u"abc"), -1, 77), "vswprintf null buffer without room for text");
+    }
+    for (const std::size_t size : {1u, 8u}) {
+        Require(returns(swprintf_nid_postfix(nullptr, size, u""), 0, 77), "swprintf null buffer with an empty result");
+        Require(returns(FormatList(vswprintf_nid_postfix, nullptr, size, u""), 0, 77), "vswprintf null buffer with an empty result");
+    }
+    Require(returns(swprintf_nid_postfix(nullptr, 8, u"abc"), -1, 22), "swprintf null buffer with room for text");
+    Require(returns(swprintf_nid_postfix(nullptr, 8, u"%d", 7), -1, 22), "swprintf null buffer with room for a number");
+    Require(returns(FormatList(vswprintf_nid_postfix, nullptr, 8, u"abc"), -1, 22), "vswprintf null buffer with room for text");
+    Require(returns(swprintf_nid_postfix(buffer, 8, nullptr), -1, 22), "swprintf null format");
+    Require(returns(swprintf_nid_postfix(buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "swprintf truncation keeps errno");
+    Require(returns(FormatList(vswprintf_nid_postfix, buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "vswprintf truncation keeps errno");
+}
+
+static void CheckLargeFields() {
+    char16_t buffer[8] = {};
+    int count = 0;
+    errno = 77;
+    for (const char16_t* format : {u"%5000000d%n", u"%-5000000d%n", u"%05000000d%n", u"%.5000000d%n"}) {
+        Require(swprintf_nid_postfix(buffer, 8, format, 7, &count) == -1 && errno == 77 && count == 5000000, "swprintf large field in a short buffer");
+        for (const std::size_t size : {0u, 1u}) {
+            count = 0;
+            Require(swprintf_nid_postfix(nullptr, size, format, 7, &count) == -1 && errno == 77 && count == 5000000, "swprintf large field without room");
+        }
+        Require(swprintf_nid_postfix(nullptr, 8, format, 7, &count) == -1 && errno == 22, "swprintf large field through a null buffer");
+        errno = 77;
+    }
+    std::u16string text(5002, u'x');
+    const auto writes = [&text](const char16_t* format, const std::u16string& expected) {
+        return swprintf_nid_postfix(text.data(), text.size(), format, -7) == static_cast<int>(expected.size()) && text.c_str() == expected;
+    };
+    Require(writes(u"%5000d", std::u16string(4998, u' ') + u"-7"), "swprintf large width");
+    Require(writes(u"%-5000d", u"-7" + std::u16string(4998, u' ')), "swprintf large left aligned width");
+    Require(writes(u"%05000d", u"-" + std::u16string(4998, u'0') + u"7"), "swprintf large zero padded width");
+    Require(writes(u"%.5000d", u"-" + std::u16string(4999, u'0') + u"7"), "swprintf large precision");
+    Require(writes(u"%#5000x", std::u16string(4990, u' ') + u"0xfffffff9"), "swprintf large hexadecimal width");
+}
+
+static void CheckUnwritableBuffer() {
+    auto* unmapped = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
+    errno = 0;
+    Require(swprintf_nid_postfix(unmapped, 8, u"%d", 42) == -1 && errno == 22, "swprintf rejects an unmapped buffer");
+    errno = 0;
+    Require(swprintf_nid_postfix(unmapped, 2, u"%d", 42) == -1 && errno == 22, "swprintf rejects an unmapped buffer it would truncate into");
+    errno = 0;
+    Require(swprintf_nid_postfix(unmapped, 8, u"[%s]", "\xf0\x9f\x98\x80") == -1 && errno == 22,
+        "swprintf rejects an unmapped buffer before reporting an encoding error");
+}
+
+#ifdef _WIN32
+static bool ConsoleFaultMessage(const std::runtime_error& error) {
+    return std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
+}
+
+static void CheckGuestFaultPropagates() {
+    char16_t buffer[16]{};
+    bool bufferFaulted = false;
+    try {
+        (void)vswprintf_nid_postfix(buffer, 16, u"%d", reinterpret_cast<VaList*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        bufferFaulted = ConsoleFaultMessage(error);
+    }
+    Require(bufferFaulted, "vswprintf raises the guest fault for an unreadable argument list");
+
+    auto* stream = fopen_nid_postfix("guest_wide_formatting_fault.tmp", "wb");
+    Require(stream != nullptr, "the guest fault test needs a writable stream");
+    bool streamFaulted = false;
+    try {
+        (void)vfwprintf_nid_postfix(stream, u"%d", reinterpret_cast<VaList*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        streamFaulted = ConsoleFaultMessage(error);
+    }
+    Require(streamFaulted, "vfwprintf raises the guest fault for an unreadable argument list");
+    Require(fclose_nid_postfix(stream) == 0, "the guest fault test closes its stream");
+    std::remove("guest_wide_formatting_fault.tmp");
+}
+#endif
+
 int main() {
     set_constraint_handler_s_nid_postfix(reinterpret_cast<void*>(&RecordViolation));
     CheckAlternateOctalZero();
@@ -632,6 +748,9 @@ int main() {
     CheckPointer();
     CheckCount();
     CheckSwprintf();
+    CheckNullBuffer();
+    CheckLargeFields();
+    CheckUnwritableBuffer();
     CheckFloat();
     CheckSecureWideBoundary();
     CheckSecureWideConstraints();
@@ -650,4 +769,7 @@ int main() {
     Check(u"%.3s", "\xed\xa0\xbd\xed\xb8\x80x", u"\U0001f600x");
     CheckGroupingFlag();
     CheckUnsignedSignFlags();
+#ifdef _WIN32
+    CheckGuestFaultPropagates();
+#endif
 }

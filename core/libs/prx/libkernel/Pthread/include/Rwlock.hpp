@@ -2,10 +2,13 @@
 #define CORE_LIBS_PRX_LIBKERNEL_PTHREAD_RWLOCK_HPP
 
 #include "SceTypes.hpp"
+#include <cstdint>
 
 class RwlockOperations {
 public:
     static bool LoadAttribute(const PthreadRwlockattr* attr, PthreadRwlockattr& handle);
+    static int ReadLockUntil(PthreadRwlock* rwlock, std::uint64_t deadlineNanos);
+    static int WriteLockUntil(PthreadRwlock* rwlock, std::uint64_t deadlineNanos);
 };
 
 extern "C" {

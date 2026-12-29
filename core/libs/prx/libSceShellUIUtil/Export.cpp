@@ -5,9 +5,10 @@
 #include <cstddef>
 #include <cstring>
 #include <mutex>
-#include <vector>
+#include <string>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -22,8 +23,23 @@ std::recursive_mutex g_mutex;
 bool g_initialized = false;
 std::atomic<std::uint32_t> g_taskTokens{0};
 
+bool IsValidGuestWrite(void* pointer, std::size_t size) {
+    if (pointer == nullptr) return false;
+    const std::size_t checkedSize = size != 0 ? size : 1;
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(pointer, checkedSize);
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(pointer, checkedSize);
+    errno = savedErrno;
+    return writable;
+}
+
 bool StringTooLong(const char* text) {
-    return strnlen(text, StringLimit) > StringLimit - 1;
+    if (text == nullptr) return true;
+    std::string copy;
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(text, StringLimit, copy);
+    errno = savedErrno;
+    return error != 0 || copy.length() > StringLimit - 1;
 }
 
 int CallService(const char* name) {
@@ -48,11 +64,13 @@ int APS5_VABI sceShellUIUtilCreateTaskToken() {
 }
 
 int APS5_VABI sceShellUIUtilGetAppUrl(const char* application, const char* parameter, char* output, std::uint32_t capacity, std::uint32_t* outputSize) {
-    (void)outputSize;
     if (application == nullptr || parameter == nullptr || StringTooLong(application)) {
         return ErrorInvalidArgument;
     }
-    if (capacity > AppUrlCapacityLimit || StringTooLong(parameter) || (capacity != 0 && output == nullptr)) {
+    if (capacity > AppUrlCapacityLimit || StringTooLong(parameter) || (capacity != 0 && !IsValidGuestWrite(output, capacity))) {
+        return ErrorInvalidArgument;
+    }
+    if (outputSize != nullptr && !IsValidGuestWrite(outputSize, sizeof(*outputSize))) {
         return ErrorInvalidArgument;
     }
     return CallService(__func__);
@@ -83,12 +101,25 @@ int APS5_VABI sceShellUIUtilLaunchTask(std::int32_t taskToken, const char* uri, 
     if (uri == nullptr || capacity < TaskOutputMinimumCapacity || output == nullptr || StringTooLong(uri)) {
         return ErrorInvalidArgument;
     }
-    const std::vector<char> zeros(capacity, 0);
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(output, zeros.data(), capacity);
+    const bool writable = GuestWritable_nid_no_patch(output, capacity);
     errno = savedErrno;
-    if (!copied) {
+    if (!writable) {
         return ErrorInvalidArgument;
+    }
+    constexpr std::size_t zeroChunkBytes = 0x1000;
+    const char zeros[zeroChunkBytes]{};
+    char* destination = output;
+    std::size_t remaining = capacity;
+    while (remaining != 0) {
+        const std::size_t chunk = remaining < zeroChunkBytes ? remaining : zeroChunkBytes;
+        const bool copied = GuestCopyOut_nid_no_patch(destination, zeros, chunk);
+        errno = savedErrno;
+        if (!copied) {
+            return ErrorInvalidArgument;
+        }
+        destination += chunk;
+        remaining -= chunk;
     }
     return CallService(__func__);
 }

@@ -113,6 +113,22 @@ void CheckGetter(GetU32 get, std::uint32_t expected, const char* message) {
     Require(errno == 71, "errno preserved");
 }
 
+void CheckExposureDefaults(std::uint32_t channel) {
+    CameraAttribute attribute{};
+    attribute.sizeThis = sizeof(attribute);
+    attribute.channel = channel;
+    Require(sceCameraGetAttribute(1, &attribute) == 0, "the channel attributes must be readable");
+    Require(attribute.exposureGain.exposure == 83 && attribute.exposureGain.gain == 100,
+            "the aggregate exposure defaults are wrong");
+
+    CameraExposureGain exposure{9, 9, 9, 9};
+    Require(sceCameraGetExposureGain(1, channel, &exposure, nullptr) == 0,
+            "the channel exposure must be readable");
+    Require(exposure.exposureControl == 0 && exposure.exposure == 20 &&
+                exposure.gain == 100 && exposure.mode == 0,
+            "the standalone exposure defaults are wrong");
+}
+
 void CheckGetters() {
     CheckGetter(sceCameraGetAutoWhiteBalance, 0, "automatic white balance must be off");
     CheckGetter(sceCameraGetDefectivePixelCancellation, 0, "defective pixel cancellation must be off");
@@ -125,9 +141,8 @@ void CheckGetters() {
     errno = 71;
     Require(sceCameraGetHue(1, Channel0, reinterpret_cast<std::int32_t*>(0x10), nullptr) == ErrorParam, "an unmapped hue pointer must report PARAM");
     Require(errno == 71, "errno preserved");
-    CameraExposureGain exposure{9, 9, 9, 9};
-    Require(sceCameraGetExposureGain(1, Channel0, &exposure, nullptr) == 0, "the exposure must be readable");
-    Require(exposure.exposureControl == 0 && exposure.exposure == 20 && exposure.gain == 100 && exposure.mode == 0, "the exposure defaults are wrong");
+    CheckExposureDefaults(Channel0);
+    CheckExposureDefaults(Channel1);
     errno = 71;
     Require(sceCameraGetExposureGain(1, Channel0, reinterpret_cast<CameraExposureGain*>(0x10), nullptr) == ErrorParam, "an unmapped exposure pointer must report PARAM");
     Require(errno == 71, "errno preserved");
@@ -153,6 +168,20 @@ void CheckGetters() {
     target.sizeThis = 4;
     Require(sceCameraGetAutoExposureGain(1, Channel0, &enable, &target) == ErrorParam, "a target of the wrong size must be rejected");
     Require(sceCameraGetAutoExposureGain(1, Channel0, &enable, nullptr) == 0, "automatic exposure must be readable without a target");
+    errno = 71;
+    Require(sceCameraGetAutoExposureGain(1, Channel0, reinterpret_cast<std::uint32_t*>(0x10), nullptr) == ErrorParam, "an unwritable enable pointer must report PARAM");
+    Require(errno == 71, "errno was altered on unwritable enable pointer");
+    Require(sceCameraGetAutoExposureGain(1, Channel0, &enable, reinterpret_cast<CameraAutoExposureGainTarget*>(0x10)) == ErrorParam, "an unwritable target pointer must report PARAM");
+    Require(errno == 71, "errno was altered on unwritable target pointer");
+    alignas(16) std::uint32_t enableBuffer[3] = {0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a};
+    alignas(16) CameraAutoExposureGainTarget targetBuffer[3] = {
+        {0x5a5a5a5a, 0x5a5a5a5a},
+        {sizeof(CameraAutoExposureGainTarget), 0x10},
+        {0x5a5a5a5a, 0x5a5a5a5a}
+    };
+    Require(sceCameraGetAutoExposureGain(1, Channel0, &enableBuffer[1], &targetBuffer[1]) == 0, "reading auto exposure gain to buffer failed");
+    Require(enableBuffer[0] == 0x5a5a5a5a && enableBuffer[1] == 0 && enableBuffer[2] == 0x5a5a5a5a, "adjacent enable memory was corrupted");
+    Require(targetBuffer[0].sizeThis == 0x5a5a5a5a && targetBuffer[1].sizeThis == 0 && targetBuffer[1].target == 0 && targetBuffer[2].sizeThis == 0x5a5a5a5a, "adjacent target memory was corrupted");
 }
 
 void CheckAttribute() {
@@ -205,6 +234,9 @@ void CheckAttribute() {
     attribute->sizeThis = sizeof(CameraAttribute) - 4;
     Require(sceCameraGetAttribute(1, attribute) == ErrorParam && sceCameraSetAttribute(1, attribute) == ErrorParam, "an attribute of the wrong size must be rejected");
     Require(sceCameraGetAttribute(1, nullptr) == ErrorParam && sceCameraSetAttribute(1, nullptr) == ErrorParam, "a null attribute must be rejected");
+    errno = 71;
+    Require(sceCameraSetAttribute(1, reinterpret_cast<const CameraAttribute*>(0x10)) == ErrorParam, "unreadable attribute rejected");
+    Require(errno == 71, "errno preserved");
 }
 
 void CheckSetter(SetU32 set, std::uint32_t largestValue) {
@@ -237,6 +269,10 @@ void CheckSetters() {
     Require(sceCameraSetExposureGain(1, Channel0, nullptr, nullptr) == ErrorParam, "a null exposure must be rejected");
     Require(sceCameraSetWhiteBalance(1, Channel0, nullptr, nullptr) == ErrorParam, "a null white balance must be rejected");
     Require(sceCameraSetGamma(1, Channel0, nullptr, nullptr) == ErrorParam, "a null gamma must be rejected");
+    errno = 71;
+    Require(sceCameraSetExposureGain(1, Channel0, reinterpret_cast<const CameraExposureGain*>(0x10), nullptr) == ErrorParam && errno == 71, "an unmapped exposure must be rejected");
+    Require(sceCameraSetWhiteBalance(1, Channel0, reinterpret_cast<const CameraWhiteBalance*>(0x10), nullptr) == ErrorParam && errno == 71, "an unmapped white balance must be rejected");
+    Require(sceCameraSetGamma(1, Channel0, reinterpret_cast<const CameraGamma*>(0x10), nullptr) == ErrorParam && errno == 71, "an unmapped gamma must be rejected");
     CameraAutoExposureGainTarget target{sizeof(CameraAutoExposureGainTarget), 0x20};
     Require(sceCameraSetAutoExposureGain(1, Channel0, 1, &target) == ErrorNotConnected, "the largest exposure target must be accepted");
     Require(sceCameraSetAutoExposureGain(1, Channel0, 1, nullptr) == ErrorNotConnected, "automatic exposure without a target must be accepted");
@@ -250,6 +286,25 @@ void CheckSetters() {
     }
     target = {4, 0x10};
     Require(sceCameraSetAutoExposureGain(1, Channel0, 1, &target) == ErrorParam, "an exposure target of the wrong size must be rejected");
+    errno = 71;
+    Require(sceCameraSetAutoExposureGain(1, Channel0, 1, reinterpret_cast<const CameraAutoExposureGainTarget*>(0x10)) == ErrorParam, "an unmapped exposure target must be rejected");
+    Require(errno == 71, "errno must be preserved");
+}
+
+void CheckExposureWritePreservesDefaults() {
+    CheckExposureDefaults(Channel0);
+    CheckExposureDefaults(Channel1);
+    const CameraExposureGain requested{1, 37, 41, 2};
+    for (const std::uint32_t channel : {Channel0, Channel1}) {
+        CameraExposureGain input = requested;
+        Require(sceCameraSetExposureGain(1, channel, &input, nullptr) == ErrorNotConnected,
+                "an exposure update must report NOT_CONNECTED");
+        Require(input.exposureControl == requested.exposureControl && input.exposure == requested.exposure &&
+                    input.gain == requested.gain && input.mode == requested.mode,
+                "a refused exposure update changed caller input");
+    }
+    CheckExposureDefaults(Channel0);
+    CheckExposureDefaults(Channel1);
 }
 
 void CheckConfig() {
@@ -269,6 +324,12 @@ void CheckConfig() {
     Require(getConfigBuffer[0].sizeThis == 0x5a5a5a5a && getConfigBuffer[1].sizeThis == sizeof(CameraConfig) && getConfigBuffer[1].configType == 1 && getConfigBuffer[2].sizeThis == 0x5a5a5a5a, "adjacent memory was corrupted");
     Require(sceCameraSetConfig(1, &config) == ErrorNotConnected, "a new configuration must report NOT_CONNECTED");
     Require(sceCameraSetConfigInternal(1, &config) == ErrorNotConnected, "an internal configuration must report NOT_CONNECTED");
+    errno = 71;
+    Require(sceCameraSetConfig(1, reinterpret_cast<CameraConfig*>(0x10)) == ErrorParam, "an unreadable config pointer must be rejected");
+    Require(errno == 71, "errno was altered on unreadable config pointer");
+    errno = 71;
+    Require(sceCameraSetConfigInternal(1, reinterpret_cast<CameraConfig*>(0x10)) == ErrorParam, "an unreadable internal config pointer must be rejected");
+    Require(errno == 71, "errno was altered on unreadable internal config pointer");
     config = SizedConfig();
     Require(sceCameraGetDeviceConfig(1, &config) == 0 && config.sizeThis == sizeof(CameraConfig) && config.configType == 0, "the device configuration must be empty");
     Require(config.extension[1].baseOption == nullptr, "the device configuration must be cleared");
@@ -310,7 +371,7 @@ void CheckDevice() {
     std::uint32_t count = 9;
     Require(sceCameraGetMmapConnectedCount(&count) == 0 && count == 0, "no camera may be mapped");
     Require(sceCameraGetMmapConnectedCount(nullptr) == ErrorParam, "a null count must be rejected");
-    Require(sceCameraGetCalibDataFromDevice() == ErrorNotConnected, "device calibration must report NOT_CONNECTED");
+    Require(sceCameraGetCalibDataFromDevice(1, out.data()) == ErrorNotConnected, "device calibration must report NOT_CONNECTED");
     CameraGetCalibrationDataParameter param{sizeof(CameraGetCalibrationDataParameter), 0, 1};
     Require(sceCameraGetCalibrationData(&param, out.data()) == ErrorNotConnected, "calibration data must report NOT_CONNECTED");
     Require(sceCameraGetCalibrationData(&param, nullptr) == ErrorParam && sceCameraGetCalibrationData(nullptr, out.data()) == ErrorParam, "missing calibration arguments must be rejected");
@@ -331,6 +392,7 @@ int main() {
     CheckGetters();
     CheckAttribute();
     CheckSetters();
+    CheckExposureWritePreservesDefaults();
     CheckConfig();
     CheckDevice();
     Require(sceCameraClose(1) == 0, "the camera must close");

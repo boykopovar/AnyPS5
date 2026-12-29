@@ -1,0 +1,5 @@
+# libc
+
+## change [fseeko and fsetpos]
+
+- [fseeko and fsetpos](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) leave a failed `SEEK_END` seek on a stream in write mode or on a nonregular file to the host C library, which on Windows then drops the read buffer, so the stream continues at the read-ahead offset. On macOS an update stream stays in write mode after a seek until it reads. Other targets are checked first, without the flush the console's `_Fspos` does first: `SEEK_SET` -1 returns -1 with `errno` untouched, as on firmware 11.60; any other negative `SEEK_SET`, `SEEK_CUR` or regular-file `SEEK_END` target is `EINVAL` and one past `OFF_MAX` is `EOVERFLOW`, leaving the stream state alone. On a pipe only `SEEK_CUR` 0 without unread input succeeds on Windows, as in a PS5 payload process; here a failed flush raises no `SIGPIPE`; Linux and macOS return `ESPIPE`, and `EINVAL` for `SEEK_SET` below -1. A stream that is not open sets `errno` 9; the console leaves it. A failed host seek on a valid target is not checked.

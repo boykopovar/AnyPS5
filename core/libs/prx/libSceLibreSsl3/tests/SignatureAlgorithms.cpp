@@ -3,14 +3,32 @@
 
 #include <array>
 #include <bit>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
-constexpr std::array<std::array<int, 3>, 33> Expected = {{
+constexpr std::array<std::array<int, 3>, 51> Expected = {{
     {7, 3, 6},
     {8, 4, 6},
     {42, 41, 6},
@@ -44,6 +62,24 @@ constexpr std::array<std::array<int, 3>, 33> Expected = {{
     {948, 941, 811},
     {949, 942, 811},
     {952, 0, 952},
+    {980, 64, 990},
+    {981, 675, 990},
+    {982, 672, 990},
+    {983, 673, 990},
+    {984, 674, 990},
+    {985, 64, 991},
+    {986, 675, 991},
+    {987, 672, 991},
+    {988, 673, 991},
+    {989, 674, 991},
+    {1045, 1031, 408},
+    {1046, 1032, 408},
+    {1047, 1033, 408},
+    {1048, 1034, 408},
+    {1049, 1031, 6},
+    {1050, 1032, 6},
+    {1051, 1033, 6},
+    {1052, 1034, 6},
 }};
 
 std::size_t checks = 0;
@@ -102,9 +138,6 @@ void RunCase(int signatureNid) {
 }
 
 void CreatedObjects() {
-    constexpr std::array<int, 18> collidingIds = {
-        980, 981, 982, 983, 984, 985, 986, 987, 988, 989, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052
-    };
     std::array<int, 100> allocated{};
     OBJ_cleanup_nid_postfix();
     ERR_clear_error_nid_postfix();
@@ -126,8 +159,6 @@ void CreatedObjects() {
             RunCase(row[0]);
     }
     Require(allocated[24] == 980);
-    for (int nid : collidingIds)
-        RunCase(nid);
     Require(ERR_get_error_nid_postfix() == error);
     Require(ERR_get_error_nid_postfix() == 0);
     const int repeated = OBJ_create_nid_postfix("1.3.6.1.4.1.55555.24", nullptr, nullptr);
@@ -137,18 +168,90 @@ void CreatedObjects() {
     OBJ_cleanup_nid_postfix();
     for (int nid : allocated)
         RunCase(nid);
-    for (int nid : collidingIds)
-        RunCase(nid);
     for (const auto& row : Expected)
         RunCase(row[0]);
     const int afterCleanup = OBJ_create_nid_postfix("1.3.6.1.4.1.55555.24", nullptr, nullptr);
     ++customObjects;
     Require(afterCleanup == repeated + 1);
     RunCase(afterCleanup);
-    for (int nid : collidingIds)
-        RunCase(nid);
     Require(ERR_get_error_nid_postfix() == 0);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int moduleCreated = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.55555.200", "customModuleSig", nullptr);
+    Require(moduleCreated >= 1056);
+    ++customObjects;
+    RunCase(moduleCreated);
     OBJ_cleanup_nid_postfix();
+    RunCase(moduleCreated);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    RunCase(moduleCreated);
+    for (const auto& row : Expected)
+        RunCase(row[0]);
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+class ReadOnlyPage {
+public:
+    explicit ReadOnlyPage(const void* initial = nullptr, std::size_t size = 0) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        _size = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+        _page = VirtualAlloc(nullptr, _size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(_page != nullptr);
+        if (initial && size > 0) std::memcpy(_page, initial, size);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(_page, _size, PAGE_READONLY, &oldProtect) != 0);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        _size = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 4096u;
+        _page = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(_page != MAP_FAILED);
+        if (initial && size > 0) std::memcpy(_page, initial, size);
+        Require(mprotect(_page, _size, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyPage() {
+        if (!_page) return;
+#ifdef _WIN32
+        VirtualFree(_page, 0, MEM_RELEASE);
+#else
+        munmap(_page, _size);
+#endif
+    }
+
+    ReadOnlyPage(const ReadOnlyPage&) = delete;
+    ReadOnlyPage& operator=(const ReadOnlyPage&) = delete;
+
+    int* IntPtr() const { return static_cast<int*>(_page); }
+
+private:
+    void* _page = nullptr;
+    std::size_t _size = 0;
+};
+
+void TestGuestOutputs() {
+    const int initialValue = -17019;
+    ReadOnlyPage roOut(&initialValue, sizeof(initialValue));
+    errno = 73;
+    Require(OBJ_find_sigid_algs_nid_postfix(999999, roOut.IntPtr(), roOut.IntPtr()) == 0);
+    Require(errno == 73);
+
+    Guarded digest;
+    Guarded key;
+    bool threwFirst = false;
+    errno = 73;
+    try { OBJ_find_sigid_algs_nid_postfix(668, roOut.IntPtr(), &key.value); }
+    catch (const std::runtime_error& error) { threwFirst = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
+    Require(threwFirst && errno == 73 && key.value == -17019);
+    CheckGuard(key);
+
+    bool threwSecond = false;
+    errno = 73;
+    try { OBJ_find_sigid_algs_nid_postfix(668, &digest.value, roOut.IntPtr()); }
+    catch (const std::runtime_error& error) { threwSecond = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
+    Require(threwSecond && errno == 73 && digest.value == -17019);
+    CheckGuard(digest);
 }
 
 }
@@ -174,6 +277,7 @@ int main() {
         state = state * 1664525u + 1013904223u;
         RunCase(std::bit_cast<int>(state));
     }
+    TestGuestOutputs();
     std::printf("signature mappings: %zu cases, %zu checks, %zu mappings, %zu custom objects\n",
         cases, checks, Expected.size(), customObjects);
 }

@@ -41,6 +41,38 @@ std::size_t Chosen(ModalDialogState expected) {
     return chosen;
 }
 
+void PreserveAnswerAcrossOwners() {
+    ModalDialogRequest first = YesNo(0, 1);
+    first.owner = ModalDialogOwnerMsgDialog;
+    ModalDialogRequest second;
+    second.owner = ModalDialogOwnerErrorDialog;
+    second.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(first), "message refused");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(ModalDialogOpen_nid_postfix(second), "answer blocked another owner");
+    Require(!ModalDialogOpen_nid_postfix(first), "message replaced a showing dialog");
+    std::size_t chosen = 0;
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Answered && chosen == 1, "another open lost the answer");
+    Require(Chosen(ModalDialogState::Showing) == ModalDialogNoButton, "wildcard saw the previous answer");
+    ModalDialogReset_nid_postfix(first.owner);
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Idle && chosen == ModalDialogNoButton, "reset retained an answer");
+    Require(ModalDialogPoll_nid_postfix(chosen, second.owner) == ModalDialogState::Showing, "reset removed another dialog");
+
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(ModalDialogOpen_nid_postfix(first), "message reopen refused");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
+    Require(ModalDialogOpen_nid_postfix(second), "error reopen refused");
+    ModalDialogClose_nid_postfix(second.owner);
+    Require(ModalDialogOpen_nid_postfix(first), "reopen after close refused");
+    Require(ModalDialogPoll_nid_postfix(chosen, second.owner) == ModalDialogState::Idle && chosen == ModalDialogNoButton, "reopen revived a previous answer");
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Showing && chosen == ModalDialogNoButton, "message inherited an answer");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(ModalDialogOpen_nid_postfix(second), "error refused before reset");
+    ModalDialogReset_nid_postfix();
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Idle && chosen == ModalDialogNoButton, "wildcard reset retained an answer");
+}
+
 }
 
 int main() {
@@ -158,6 +190,8 @@ int main() {
     ModalDialogReset_nid_postfix();
     ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
 
+    PreserveAnswerAcrossOwners();
+
     ModalDialogRequest owned = YesNo(0, 1);
     owned.owner = ModalDialogOwnerMsgDialog;
     Require(ModalDialogOpen_nid_postfix(owned), "an owned dialog was refused");
@@ -179,6 +213,52 @@ int main() {
     Require(ModalDialogOpen_nid_postfix(owned), "the dialog did not open again");
     ModalDialogClose_nid_postfix(ModalDialogOwnerMsgDialog);
     Require(ModalDialogPoll_nid_postfix(other, ModalDialogOwnerMsgDialog) == ModalDialogState::Closed, "the owner could not close its dialog");
+
+    ModalDialogReset_nid_postfix();
+    ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
+    ModalDialogRequest first = YesNo(0, 1);
+    first.owner = ModalDialogOwnerMsgDialog;
+    Require(ModalDialogOpen_nid_postfix(first), "first owned dialog was refused before open expire check");
+
+    ModalDialogRequest second = YesNo(0, 1);
+    second.owner = ModalDialogOwnerErrorDialog;
+    Require(!ModalDialogOpen_nid_postfix(second), "second dialog opened before timeout");
+
+    ModalDialogSetShowTimeout_nid_postfix(0);
+    Require(ModalDialogOpen_nid_postfix(second), "undrawn timed-out dialog wedged subsequent open");
+
+    ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
+    Require(ModalDialogPoll_nid_postfix(other, ModalDialogOwnerMsgDialog) == ModalDialogState::Idle && other == ModalDialogNoButton, "expired first owner still active");
+    Require(ModalDialogPoll_nid_postfix(other, ModalDialogOwnerErrorDialog) == ModalDialogState::Showing && other == ModalDialogNoButton, "second owner not showing");
+
+    Require(ModalDialogReadView_nid_postfix(view), "second owner could not be drawn");
+    ModalDialogSetShowTimeout_nid_postfix(0);
+    Require(!ModalDialogOpen_nid_postfix(first), "drawn dialog was expired by open");
+
+    ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
+    ModalDialogReset_nid_postfix();
+
+    Require(ModalDialogOpen_nid_postfix(YesNo(0, 1)), "reopen refused before IME pad edge check");
+    ModalDialogPublishPad_nid_postfix(Pad(0));
+    ModalDialogPublishPad_nid_postfix(Pad(Right));
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons[1].selected, "D-pad right did not move focus before IME");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Previous);
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons[0].selected, "previous input did not reset focus");
+    ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    ModalDialogPublishPad_nid_postfix(Pad(0));
+    ImeSetHostTextSink_nid_no_patch(nullptr);
+    ModalDialogPublishPad_nid_postfix(Pad(Right));
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons[1].selected, "held button was not cleared while IME owned input");
+
+    ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    ModalDialogPublishPad_nid_postfix(Pad(Cross));
+    ImeSetHostTextSink_nid_no_patch(nullptr);
+    ModalDialogPublishPad_nid_postfix(Pad(Cross));
+    Chosen(ModalDialogState::Showing);
+    ModalDialogPublishPad_nid_postfix(Pad(0));
+    ModalDialogPublishPad_nid_postfix(Pad(Cross));
+    Require(Chosen(ModalDialogState::Answered) == 1, "Cross did not confirm after release following IME ownership");
+
     ModalDialogReset_nid_postfix();
     ModalDialogSetPresenter_nid_postfix(false);
 }

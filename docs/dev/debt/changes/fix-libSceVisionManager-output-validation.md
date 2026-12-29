@@ -1,0 +1,3 @@
+# libSceVisionManager
+
+## remove [sceVisionManagerGetWorkingMemorySize]

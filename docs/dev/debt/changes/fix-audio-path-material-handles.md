@@ -1,0 +1,5 @@
+# libSceAudioPropagation
+
+## change [sceAudioPropagationSourceSetAudioPath]
+
+- [sceAudioPropagationSourceSetAudioPath](../../../core/libs/prx/libSceAudioPropagation/Export.cpp) copies a 224-byte path with four 48-byte points and opaque trailing eight-byte fields. The point handle at offset 16 names a registered material, as declared by [SharpProspero](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/src/SharpProspero/Interop/Audio/AudioPropagation.cs#L271-L287) and observed in SAROS. Error codes and their order follow the firmware 13.40 probes of [#31020](https://github.com/boykopovar/AnyPS5/pull/31020): a path needs exactly three points, a material must be live and of the same system, and a path flagged invalid only stores its flags and multiplies the gain. The 6 or 36 slots of a source start invalid with no points, which is inferred. Which stored paths can be rendered is described under `sceAudioPropagationSourceRender`. Source/system destruction invalidates owned slots.

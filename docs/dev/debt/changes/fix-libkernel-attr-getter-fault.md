@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_attr_getdetachstate, getguardsize, getinheritsched, getschedparam, getschedpolicy, getscope, getstacksize and the matching setters]
+
+- [pthread_attr_getdetachstate, getguardsize, getinheritsched, getschedparam, getschedpolicy, getscope, getstacksize and the matching setters](../../../core/libs/prx/libkernel/Pthread/Posix/Attr.cpp) (libkernel) - a non-null attribute pointer that is not accessible fails with `EFAULT` (14) as a host-safety fallback, where FreeBSD 11.4's [`thr_attr.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/libthr/thread/thr_attr.c) dereferences it; it was not measured. An unwritable output of each getter named here and an unreadable parameter of `pthread_attr_setschedparam` call `GuestFault_nid_no_patch`, where a payload process on a PS5 (firmware 11.60) took `SIGSEGV`. It returned `EINVAL` for a null output and a null attribute, as here; what a getter writes to its output for a null attribute was not read. A null parameter gives `ENOTSUP` (45) there and here. `pthread_attr_getstack` and `pthread_attr_getstackaddr` were not measured and keep `EFAULT`.

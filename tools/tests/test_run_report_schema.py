@@ -1,11 +1,22 @@
 import copy
 import json
 import os
+import subprocess
+import sys
+import tempfile
 from importlib import metadata
 from pathlib import Path
 import unittest
 
-import jsonschema
+try:
+    import jsonschema
+except ModuleNotFoundError:
+    jsonschema = None
+
+
+def setUpModule():
+    if jsonschema is None:
+        raise unittest.SkipTest("jsonschema not installed (see tools/requirements-run-report.txt)")
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads((ROOT / "docs/run-report.schema.json").read_text(encoding="utf-8"))
@@ -136,6 +147,22 @@ def schema_keywords(node, path="schema"):
             else:
                 yield path, key
                 yield from schema_keywords(value, f"{path}.{key}")
+
+
+class DumpValidatorTests(unittest.TestCase):
+    def test_cli_continues_after_unparseable_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "a-truncated.json").write_bytes(b'{"run":')
+            (folder / "b-invalid-encoding.json").write_bytes(b'{"title":"\xff"}')
+            (folder / "c-valid.json").write_bytes((ROOT / "docs/run-report-fixtures/stop-none.json").read_bytes())
+            command = [sys.executable, str(Path(__file__).with_name("validate_run_report_dump.py")), directory]
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("FAIL a-truncated.json\n  invalid JSON:", result.stdout)
+        self.assertIn("FAIL b-invalid-encoding.json\n  invalid JSON:", result.stdout)
+        self.assertIn("PASS c-valid.json\n1 valid, 2 invalid\n", result.stdout)
 
 
 class PinnedValidatorTests(unittest.TestCase):
@@ -361,6 +388,19 @@ class RejectionTests(ReportTests):
         document["run"]["stage"] = "unknown"
         self.assertRejected(document)
 
+    def test_stage_matches_furthest_observed_milestone(self):
+        stages = (("loads", "loaded"), ("starts", "started"), ("first-draw", "firstDraw"), ("presents", "firstPresent"))
+        for index, (stage, milestone) in enumerate(stages):
+            document = load("stop-none" if stage == "presents" else "zero-present")
+            run = document["run"]
+            run.update(stage=stage, milestones={milestone: 1.0})
+            with self.subTest(stage=stage):
+                self.assertEqual(self.errors(document), [])
+            for earlier, key in stages[:index]:
+                with self.subTest(stage=earlier, furthest=milestone):
+                    run.update(stage=earlier, milestones={key: 0.0, milestone: 1.0})
+                    self.assertRejected(document)
+
     def test_a_section_with_coverage_off_cannot_list_entries(self):
         for flag, change in (("missing", lambda d: d["missing"].update(functions=[{"library": None, "name": "f", "calls": 1}])),
                              ("unsupported", lambda d: d["shaders"].update(unsupported=[{"encoding": None, "opcode": None, "opcodeValue": None, "modifiers": None, "count": 1}])),
@@ -444,6 +484,17 @@ class RejectionTests(ReportTests):
     def test_milestone_keys_are_optional_but_typed(self):
         document = load("stop-none")
         document["run"]["milestones"]["firstDraw"] = "8.9"
+        self.assertRejected(document)
+
+    def test_red_zone_is_optional_nullable_and_strict(self):
+        document = load("stop-none")
+        document["run"]["redZone"] = {"leaves": 760, "unframed": 0, "imagesWithoutBounds": 0}
+        self.assertEqual(self.errors(document), [])
+        document["run"]["redZone"] = None
+        self.assertEqual(self.errors(document), [])
+        document["run"]["redZone"] = {"leaves": 760, "unframed": 0}
+        self.assertRejected(document)
+        document["run"]["redZone"] = {"leaves": 760, "unframed": 0, "imagesWithoutBounds": 0, "extra": 1}
         self.assertRejected(document)
 
 

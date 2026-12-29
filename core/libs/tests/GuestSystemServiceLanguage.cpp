@@ -1,15 +1,27 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
+#include <cerrno>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 void SetLanguage(const char* value) {
 #ifdef _WIN32
@@ -64,9 +76,11 @@ int main() {
         Require(value == -12345);
     }
     SetLanguage(nullptr);
-    Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US);
+    Require(Language() == SystemServiceHostLanguage());
     SetLanguage("");
-    Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US);
+    Require(Language() == SystemServiceHostLanguage());
+    SetLanguage("auto");
+    Require(Language() == SystemServiceHostLanguage());
     SetLanguage("21");
     Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ARABIC);
     SetLanguage("0");
@@ -98,5 +112,6 @@ int main() {
         Require(sceSystemServiceParamGetInt(paramId, &value) == SYSTEM_SERVICE_OK);
         Require(value == expected);
         Require(sceSystemServiceParamGetInt(paramId, nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+        Require(Faults([paramId] { sceSystemServiceParamGetInt(paramId, reinterpret_cast<int*>(0x10)); }));
     }
 }

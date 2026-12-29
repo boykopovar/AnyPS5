@@ -4,11 +4,15 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -16,6 +20,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -69,7 +74,7 @@ bool GuestWriteWatchAvailable_nid_postfix() {
     return true;
 }
 
-bool GuestWriteWatchUnregister_nid_postfix(const void*, std::size_t) {
+bool GuestWriteWatchUnregister_nid_postfix(const void*, std::size_t, bool) {
     return true;
 }
 
@@ -78,7 +83,7 @@ bool GuestWriteWatchCovers_nid_postfix(std::uintptr_t address, std::size_t bytes
     return address >= Base && bytes <= Span && address - Base <= Span - bytes && (limit == 0 || bytes <= limit);
 }
 
-bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+bool GuestWriteWatchCollectReporting_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void (*)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
     auto& fake = Fake();
     const auto end = address + bytes;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
@@ -101,6 +106,10 @@ bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t byte
     }
     for (const auto& [from, to] : runs) written(context, from, to);
     return true;
+}
+
+bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+    return GuestWriteWatchCollectReporting_nid_postfix(address, bytes, written, nullptr, context);
 }
 
 }
@@ -512,6 +521,101 @@ void CheckFailedRequestPublishesNothing() {
     Require(CollectWrites(address + Page, Page) != 0 && OsWalks() == before + 1, "a block of an incomplete request was answered without a walk");
 }
 
+#ifdef _WIN32
+void CheckRefusedRequestIsWalkedOnce() {
+    BumpCollectEpoch();
+    const auto address = Base + 126 * Block;
+    const auto refused = [&] { return Observe(address, 4 * Block).status == Observation::Status::Refused; };
+    const auto walksOf = [&] {
+        const auto before = OsWalks();
+        Require(refused(), "a request past the committed range was not refused");
+        return OsWalks() - before;
+    };
+    const auto start = TrackerGeneration();
+    Store(address + Page);
+    Require(walksOf() != 0, "the first refused request was not walked");
+    Require(!UnchangedSince(address, Block, start), "a refused walk did not report the store beside the missing range");
+    Require(walksOf() == 0, "a refused request was walked again in the same epoch");
+    Require(CollectWrites(address, 2 * Block) != 0, "the committed part of a refused request was refused");
+    Require(Observe(address, 5 * Block).status == Observation::Status::Refused, "a longer request past the committed range was not refused");
+
+    const auto later = TrackerGeneration();
+    Store(address + Page);
+    BumpCollectEpoch();
+    Require(walksOf() != 0, "a refused request was not walked in a new epoch");
+    Require(!UnchangedSince(address, Block, later), "a store before the new epoch was not found beside the missing range");
+    Require(walksOf() == 0, "the walk of the new epoch was not remembered");
+
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(Base + 100 * Block), Page);
+    Require(walksOf() != 0, "a mapping change did not force a refused request to be walked");
+
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t, std::uintptr_t) {}), "read traps are not available");
+    const auto trapped = static_cast<std::uintptr_t>(Base + 90 * Block);
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped, Block), "the read trap was not set");
+    Require(walksOf() == 0, "setting a read trap forgot the refused request");
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, Block);
+    Require(walksOf() != 0, "a released read trap did not force a refused request to be walked");
+}
+
+struct SharedBlock {
+    static constexpr std::size_t Bytes = 4 * Block;
+    std::uint8_t* memory = nullptr;
+    HANDLE section = nullptr;
+    SharedBlock() {
+        memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Block));
+        Require(memory != nullptr, "the shared block allocation failed");
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Block, nullptr);
+        if (section == nullptr) {
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+            throw std::runtime_error("the shared block backing failed");
+        }
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory, Block, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory + 3 * Block, Block, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaCompareWhenShared_nid_no_patch(reinterpret_cast<std::uintptr_t>(memory), Block);
+    }
+    ~SharedBlock() {
+        GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+    SharedBlock(const SharedBlock&) = delete;
+    SharedBlock& operator=(const SharedBlock&) = delete;
+};
+
+void CheckEarlierComparedPagesDoNotBlockMemo() {
+    const SharedBlock shared;
+    const auto address = reinterpret_cast<std::uint64_t>(shared.memory);
+    const auto comparedPages = [&] {
+        std::array<void*, Block / Page> pages{};
+        auto count = pages.size();
+        GuestArena::GuestArenaComparedPages_nid_no_patch(static_cast<std::uintptr_t>(address), Block, pages.data(), &count);
+        return count;
+    };
+    const auto walksOf = [&] {
+        const auto before = OsWalks();
+        Require(Observe(address, 2 * Block).status == Observation::Status::Refused, "a request past the shared block was not refused");
+        return OsWalks() - before;
+    };
+    Require(comparedPages() == Block / Page, "a block mapped twice is not compared memory");
+    BumpCollectEpoch();
+    const auto start = TrackerGeneration();
+    Require(walksOf() != 0, "the first request over compared pages was not walked");
+    Require(!UnchangedSince(address, Block, start), "a refused walk reported compared pages as unchanged");
+    const auto repeated = TrackerGeneration();
+    Require(walksOf() != 0, "a refusal over compared pages was remembered");
+    Require(!UnchangedSince(address, Block, repeated), "a repeated request reported compared pages as unchanged");
+
+    GuestArena::GuestArenaReset_nid_postfix(shared.memory, Block);
+    GuestArena::GuestArenaCommit_nid_postfix(shared.memory, Block, PAGE_READWRITE, Block);
+    Require(comparedPages() == 0, "a block with memory of its own is still compared memory");
+    BumpCollectEpoch();
+    Require(walksOf() != 0, "the first request after the pages were replaced was not walked");
+    Require(walksOf() == 0, "an earlier refusal over compared pages kept a later refusal from being remembered");
+}
+#endif
+
 void CheckPartialGroupIsNotAHit() {
     for (std::uint64_t offset = 0; offset < 64; ++offset) {
         BumpCollectEpoch();
@@ -590,10 +694,189 @@ void CheckCoverageThreadAndDriverWrites() {
     Require(Walked(Base + Block, 2 * Block, Base + Block + Page, false), "an uncached collection reused an observation");
 }
 
+template <typename Body>
+void OnThread(Body body) {
+    std::exception_ptr failure;
+    std::thread thread([&] {
+        try {
+            body();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    thread.join();
+    if (failure != nullptr) std::rethrow_exception(failure);
+}
+
+void CheckSharedWalks() {
+    const auto range = Base + 87 * Block;
+    const auto probe = range + Page;
+    std::uint64_t pointBeforeWalk = 0;
+    OnThread([&] {
+        BumpCollectEpoch();
+        pointBeforeWalk = CollectSince();
+        Require(Walked(range, Block, probe), "the first collect of the block did not reach the write watch");
+    });
+    OnThread([&] {
+        BumpCollectEpochSince(pointBeforeWalk);
+        Require(!Walked(range, Block, probe), "a collect whose ordering point precedes another thread's walk walked again");
+        RaiseCollectSince(SteadyNanoseconds());
+        Require(Walked(range, Block, probe), "a raised ordering point reused another thread's walk made before it");
+    });
+    OnThread([&] {
+        BumpCollectEpoch();
+        Require(Walked(range, Block, probe), "a collect whose ordering point follows a store reused a walk made before it");
+    });
+    OnThread([&] {
+        BumpCollectEpoch();
+        const auto point = CollectSince();
+        BumpCollectEpochSince(pointBeforeWalk);
+        Require(CollectSince() >= point, "an ordering point moved earlier than the thread's previous one");
+        RaiseCollectSince(point + 1);
+        Require(CollectSince() >= point + 1, "raising the ordering point did not move it");
+    });
+    ShareCollectWalks(false);
+    OnThread([&] {
+        BumpCollectEpochSince(pointBeforeWalk);
+        Require(Walked(range, Block, probe), "a collect reused another thread's walk with sharing off");
+    });
+    ShareCollectWalks(true);
+}
+
+void CheckStoreAfterSubmit() {
+    const auto range = Base + 91 * Block;
+    const auto probe = range + 3 * Page;
+    const auto page = probe & ~(Page - 1);
+    const auto submitted = SteadyNanoseconds();
+    OnThread([&] {
+        BumpCollectEpoch();
+        Require(CollectWrites(range, Block) != 0, "another queue's collect of the range failed");
+    });
+    const auto beforeStore = TrackerGeneration();
+    Store(probe);
+    OnThread([&] {
+        BumpCollectEpochSince(submitted);
+        Require(CollectWrites(range, Block) != 0, "the collect of the packet failed");
+        Require(UnchangedSince(page, Page, beforeStore), "a collect ordered at the submission walked again although another queue walked the range after the submission");
+        BumpCollectEpochSince(0);
+        Require(CollectWrites(range, Block) != 0, "the collect after the wait failed");
+        Require(!UnchangedSince(page, Page, beforeStore), "a collect ordered by a wait the CPU released after its store took a walk made before the store");
+    });
+    for (const bool inherited : {false, true}) {
+        OnThread([&] {
+            BumpCollectEpoch();
+            Require(CollectWrites(range, Block) != 0, "another queue's collect of the range failed");
+        });
+        const auto before = TrackerGeneration();
+        Store(probe);
+        std::uint64_t point = 0;
+        if (inherited) {
+            OnThread([&] {
+                BumpCollectEpoch();
+                point = CollectSince();
+            });
+        } else {
+            point = SteadyNanoseconds();
+        }
+        OnThread([&] {
+            BumpCollectEpochSince(point);
+            Require(CollectWrites(range, Block) != 0, "the collect of the packet failed");
+            Require(!UnchangedSince(page, Page, before), inherited ? "a collect ordered by a label another queue stored after the CPU's store took a walk made before the store" : "a collect of a submission made after the CPU's store took a walk made before the store");
+        });
+    }
+}
+
+bool WaitForPrefetch(std::uint64_t before) {
+    const auto until = std::chrono::steady_clock::now() + Patience;
+    while (CollectPrefetchWalks() <= before) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void WalkTwoRangePeriods(std::uint64_t first, std::uint64_t second) {
+    for (int round = 0; round < 8; ++round) {
+        BumpCollectEpoch();
+        Require(CollectWrites(first, Block) != 0, "the first range's collect failed");
+        BumpCollectEpoch();
+        Require(CollectWrites(second, Block) != 0, "the second range's collect failed");
+    }
+}
+
+void CheckPrefetchAnswersNextPeriod() {
+    const auto first = Base + 100 * Block;
+    const auto second = Base + 104 * Block;
+    WalkTwoRangePeriods(first, second);
+    SetCollectPrefetch(true);
+    const auto probe = first + 3 * Page;
+    const auto before = TrackerGeneration();
+    Store(probe);
+    const auto prefetched = CollectPrefetchWalks();
+    BumpCollectEpoch();
+    Require(WaitForPrefetch(prefetched), "the prefetch did not walk the range of the previous period");
+    const auto walks = OsWalks();
+    Require(CollectWrites(first, Block) != 0, "the collect after the prefetch failed");
+    Require(OsWalks() == walks, "a range prefetched after the ordering point was walked again");
+    Require(!UnchangedSince(probe & ~(Page - 1), Page, before), "a store made before the ordering point was hidden by the prefetched walk");
+    const auto next = CollectPrefetchWalks();
+    const auto unrelated = Base + 108 * Block;
+    BumpCollectEpoch();
+    Require(WaitForPrefetch(next), "the prefetch did not walk the second range");
+    const auto unrelatedWalks = OsWalks();
+    Require(CollectWrites(unrelated, Block) != 0 && OsWalks() == unrelatedWalks + 1, "a range no earlier period walked was not walked by its collect");
+    SetCollectPrefetch(false);
+}
+
+std::atomic<bool> ExitWalkHeld{false};
+std::atomic<bool> ExitWalkReleased{false};
+std::atomic<std::uint64_t> WalksBeforeExit{0};
+
+bool WaitUntilSet(const std::atomic<bool>& flag) {
+    const auto until = std::chrono::steady_clock::now() + Patience;
+    while (!flag.load()) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void HoldExitWalk(int point) {
+    if (point != 1 || ExitWalkHeld.exchange(true) || WaitUntilSet(ExitWalkReleased)) return;
+    std::fputs("collect prefetch exit test failed: the process did not exit while the walk was held\n", stderr);
+    std::_Exit(1);
+}
+
+void FinishExitWalk() {
+    if (!ExitWalkHeld.load()) return;
+    ExitWalkReleased.store(true);
+    if (!WaitForPrefetch(WalksBeforeExit.load())) {
+        std::fputs("collect prefetch exit test failed: the held walk did not finish during exit\n", stderr);
+        std::_Exit(1);
+    }
+    std::puts("collect prefetch exit test passed");
+}
+
+[[noreturn]] void ExitDuringPrefetchWalk() {
+    WalkTwoRangePeriods(Base + 100 * Block, Base + 104 * Block);
+    SetCollectPrefetch(true);
+    WalksBeforeExit.store(CollectPrefetchWalks());
+    SetObservationHookForTest(&HoldExitWalk);
+    BumpCollectEpoch();
+    Require(WaitUntilSet(ExitWalkHeld), "the prefetch did not start a walk");
+    std::exit(0);
+}
+
 }
 
 int main(int argc, char** argv) {
+    const bool exitDuringPrefetch = argc == 2 && std::string_view(argv[1]) == "--prefetch-at-exit";
+#ifndef _WIN32
+    static_cast<void>(Fake());
+#endif
+    if (exitDuringPrefetch && std::atexit(FinishExitWalk) != 0) return 1;
     try {
+        SetCollectPrefetch(false);
         SetObservationHookForTest(&Hook);
 #ifdef _WIN32
         if (!WriteWatched()) {
@@ -601,7 +884,9 @@ int main(int argc, char** argv) {
             return 77;
         }
         const Arena arena;
+        if (exitDuringPrefetch) ExitDuringPrefetchWalk();
 #else
+        if (exitDuringPrefetch) ExitDuringPrefetchWalk();
         CheckMemoHitDuringWalk();
         CheckFailedWalkIsRetried();
         CheckSubBlockCollectThatCannotWidenIsObservedOnce();
@@ -636,6 +921,13 @@ int main(int argc, char** argv) {
         CheckWaiterNeedingLaterTickWalks();
         CheckMappingChangeForcesWalk();
         CheckFailedRequestPublishesNothing();
+#ifdef _WIN32
+        CheckRefusedRequestIsWalkedOnce();
+        CheckEarlierComparedPagesDoNotBlockMemo();
+#endif
+        CheckSharedWalks();
+        CheckStoreAfterSubmit();
+        CheckPrefetchAnswersNextPeriod();
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
         return 1;

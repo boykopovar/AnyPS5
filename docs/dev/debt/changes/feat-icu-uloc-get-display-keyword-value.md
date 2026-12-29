@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [Locale keyword display values](../../../core/libs/prx/libSceIcu/DisplayKeywordValue.cpp) have no console ABI or behavior verification, and `icu_common` ships currency names but no language display bundles, so `uloc_getDisplayKeywordValue` localizes `currency` and copies the value of any other keyword with `U_USING_DEFAULT_WARNING`. It compiles pinned ICU 78.1 [locdispnames.cpp](https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/locdispnames.cpp) and [locresdata.cpp](https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/locresdata.cpp), resolves a null `displayLocale` through `uloc_getDefault`, and rejects unreadable or unwritable guest pointers with `std::invalid_argument` while preserving `errno`. ICU 68.2 vs 78.1 edge-case differences for null `locale` or empty `keyword` are unverified. Closes when: compared with the console and language display resources are available.

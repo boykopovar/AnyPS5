@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -7,7 +8,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -75,30 +82,175 @@ bool Contains(const Vector<String>& vec, const char* str) {
     return false;
 }
 
-void TestFixedVectorLists() {
-    auto pdfTypes = _ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv();
+using ListFunction = const void*(APS5_VABI*)(void* result);
+
+constexpr std::uint32_t sdkVersionsWithSets[] = {0x03200000, 0x04000000, 0x05000000, 0x05ffffff};
+constexpr std::uint32_t sdkVersionsWithVectors[] = {0x06000000, 0x08600000, 0x09000000, 0x13400000, 0};
+
+class MimeTypeVector {
+public:
+    explicit MimeTypeVector(ListFunction function) {
+        const void* const returned = function(words);
+        Require(returned == words);
+        Require(words[1] == untouched);
+    }
+
+    ~MimeTypeVector() {
+        std::destroy_at(&List());
+    }
+
+    MimeTypeVector(const MimeTypeVector&) = delete;
+    MimeTypeVector& operator=(const MimeTypeVector&) = delete;
+
+    const FixedVector<ASCIILiteral>& List() const { return *std::launder(reinterpret_cast<const FixedVector<ASCIILiteral>*>(words)); }
+
+private:
+    static constexpr std::uint64_t untouched = 0x5a5a5a5a5a5a5a5a;
+    std::uint64_t words[2]{untouched, untouched};
+};
+
+unsigned CaseFoldedHash(std::string_view text) {
+    const auto lower = [](char character) { return static_cast<unsigned>(character >= 'A' && character <= 'Z' ? character | 0x20 : character); };
+    unsigned hash = 0x9e3779b9;
+    std::size_t index = 0;
+    for (; index + 1 < text.size(); index += 2) {
+        hash += lower(text[index]);
+        hash = (hash << 16) ^ ((lower(text[index + 1]) << 11) ^ hash);
+        hash += hash >> 11;
+    }
+    if (index < text.size()) {
+        hash += lower(text[index]);
+        hash ^= hash << 11;
+        hash += hash >> 17;
+    }
+    hash ^= hash << 3;
+    hash += hash >> 5;
+    hash ^= hash << 2;
+    hash += hash >> 15;
+    hash ^= hash << 10;
+    hash &= 0xffffff;
+    return hash ? hash : 0x800000;
+}
+
+unsigned SecondHash(unsigned key) {
+    key = ~key + (key >> 23);
+    key ^= key << 12;
+    key ^= key >> 7;
+    key ^= key << 2;
+    key ^= key >> 20;
+    return key;
+}
+
+struct MimeTypeSet {
+    const String* table;
+
+    explicit MimeTypeSet(ListFunction function) {
+        const auto* const returned = static_cast<const MimeTypeSet*>(function(nullptr));
+        Require(returned && returned == function(reinterpret_cast<void*>(std::uintptr_t{1})));
+        table = returned->table;
+        Require(table);
+    }
+
+    unsigned Metadata(int index) const { return reinterpret_cast<const unsigned*>(table)[index]; }
+
+    bool Contains(std::string_view text) const {
+        const unsigned mask = Metadata(-2);
+        const unsigned hash = CaseFoldedHash(text);
+        unsigned slot = hash & mask;
+        while (table[slot].impl) {
+            const auto* const impl = table[slot].impl;
+            const std::string_view entry(static_cast<const char*>(impl->data), impl->length);
+            if (entry.size() == text.size() && CaseFoldedHash(entry) == hash) return true;
+            slot = (slot + (1 | SecondHash(hash))) & mask;
+        }
+        return false;
+    }
+
+    void Expect(unsigned tableSize, std::initializer_list<const char*> namesInTableOrder) const {
+        Require(Metadata(-1) == tableSize);
+        Require(Metadata(-2) == tableSize - 1);
+        Require(Metadata(-3) == namesInTableOrder.size());
+        Require(Metadata(-4) == 0);
+        const auto* expected = namesInTableOrder.begin();
+        for (unsigned slot = 0; slot < tableSize; ++slot) {
+            const auto* const impl = table[slot].impl;
+            if (!impl) continue;
+            Require(impl->hashAndFlags & 4);
+            Require(expected != namesInTableOrder.end());
+            Require(std::string_view(static_cast<const char*>(impl->data), impl->length) == *expected++);
+        }
+        Require(expected == namesInTableOrder.end());
+        for (const std::string_view name : namesInTableOrder) {
+            std::string upper(name);
+            for (char& character : upper)
+                if (character >= 'a' && character <= 'z') character = static_cast<char>(character & ~0x20);
+            Require(Contains(name));
+            Require(Contains(upper));
+        }
+    }
+};
+
+void TestVectors(bool listsImageJpg) {
+    const MimeTypeVector pdfResult(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
+    const auto& pdfTypes = pdfResult.List();
     Require(pdfTypes.size() == 2);
     Require(std::strcmp(pdfTypes[0].characters, "application/pdf") == 0);
     Require(std::strcmp(pdfTypes[1].characters, "text/pdf") == 0);
 
-    auto imgTypes = _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv();
-    Require(imgTypes.size() == 10);
-    Require(std::strcmp(imgTypes[0].characters, "image/apng") == 0);
-    Require(std::strcmp(imgTypes[1].characters, "image/bmp") == 0);
-    Require(std::strcmp(imgTypes[2].characters, "image/gif") == 0);
-    Require(std::strcmp(imgTypes[3].characters, "image/jpeg") == 0);
-    Require(std::strcmp(imgTypes[4].characters, "image/jpg") == 0);
-    Require(std::strcmp(imgTypes[5].characters, "image/png") == 0);
-    Require(std::strcmp(imgTypes[6].characters, "image/vnd.microsoft.icon") == 0);
-    Require(std::strcmp(imgTypes[7].characters, "image/webp") == 0);
-    Require(std::strcmp(imgTypes[8].characters, "image/x-icon") == 0);
-    Require(std::strcmp(imgTypes[9].characters, "image/x-xbitmap") == 0);
+    const MimeTypeVector imageResult(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
+    const auto& imgTypes = imageResult.List();
+    unsigned index = 0;
+    for (const char* type : {"image/apng", "image/bmp", "image/gif", "image/jpeg", "image/jpg", "image/png", "image/vnd.microsoft.icon", "image/webp", "image/x-icon", "image/x-xbitmap"}) {
+        if (!listsImageJpg && std::strcmp(type, "image/jpg") == 0) continue;
+        Require(index < imgTypes.size());
+        Require(std::strcmp(imgTypes[index++].characters, type) == 0);
+    }
+    Require(index == imgTypes.size());
 
-    auto unsuppText = _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv();
+    const MimeTypeVector textResult(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
+    const auto& unsuppText = textResult.List();
     Require(unsuppText.size() == 13);
     Require(std::strcmp(unsuppText[0].characters, "text/calendar") == 0);
     Require(std::strcmp(unsuppText[4].characters, "text/rtf") == 0);
     Require(std::strcmp(unsuppText[12].characters, "text/x-vcf") == 0);
+}
+
+void TestSets(bool hasWebP) {
+    const MimeTypeSet pdfTypes(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
+    pdfTypes.Expect(8, {"application/pdf", "text/pdf"});
+    Require(!pdfTypes.Contains("application/postscript"));
+
+    const MimeTypeSet imageTypes(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
+    if (hasWebP)
+        imageTypes.Expect(16, {"image/webp", "image/x-icon", "image/gif", "image/x-xbitmap", "image/jpeg", "image/apng", "image/bmp", "image/png", "image/vnd.microsoft.icon"});
+    else
+        imageTypes.Expect(16, {"image/x-icon", "image/gif", "image/x-xbitmap", "image/jpeg", "image/apng", "image/bmp", "image/png", "image/vnd.microsoft.icon"});
+    Require(imageTypes.Contains("image/webp") == hasWebP);
+    Require(!imageTypes.Contains("image/svg+xml"));
+
+    const MimeTypeSet textTypes(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
+    textTypes.Expect(32, {"text/x-vcalendar", "text/x-calendar", "text/rtf", "text/qif", "text/vcard", "text/x-qif", "text/ldif", "text/x-vcard", "text/calendar", "text/x-csv", "text/vcalendar", "text/x-vcf", "text/directory"});
+    Require(!textTypes.Contains("text/plain"));
+}
+
+void TestLists() {
+    for (const auto sdkVersion : sdkVersionsWithSets) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestSets(sdkVersion >= 0x05000000);
+    }
+    for (const auto sdkVersion : sdkVersionsWithVectors) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestVectors(sdkVersion >= 0x09000000);
+        for (const ListFunction function : {_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv, _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv, _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv}) {
+            bool rejected = false;
+            try {
+                function(nullptr);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            Require(rejected);
+        }
+    }
 }
 
 void TestTypePredicates() {
@@ -125,6 +277,8 @@ void TestTypePredicates() {
     Require(!_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("image/png")));
     Require(!_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("")));
     Require(!_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString(nullptr)));
+    Require(!_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("tex\xC5\xB4/plain")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("a/b+\xC5\xAA\xC5\xB3\xC5\xAF\xC5\xAE")));
 
     Require(!_ZN7WebCore16MIMETypeRegistry19isXMLEntityMIMETypeEN3WTF10StringViewE(MakeView("text/xml")));
     Require(!_ZN7WebCore16MIMETypeRegistry19isXMLEntityMIMETypeEN3WTF10StringViewE(MakeView("application/xml")));
@@ -137,7 +291,7 @@ void TestTypePredicates() {
 
     Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application/json")));
     Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("APPLICATION/JSON")));
-    Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("text/json")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("text/json")));
     Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application/problem+json")));
     Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application/javascript")));
     Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("image/png")));
@@ -162,10 +316,10 @@ void TestTypePredicates() {
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/webp")));
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-icon")));
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/vnd.microsoft.icon")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("application/ico")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/ico")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/jpg")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-ms-bmp")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("application/ico")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/ico")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/jpg")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-ms-bmp")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/html")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("video/mp4")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("")));
@@ -186,6 +340,8 @@ void TestTypePredicates() {
     Require(_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("image/svg+xml")));
     Require(_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("application/json")));
     Require(_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("application/javascript")));
+    Require(!_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("application/x-ftp-directory")));
+    Require(!_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("APPLICATION/X-FTP-DIRECTORY")));
     Require(_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("multipart/x-mixed-replace")));
     Require(!_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("application/pdf")));
     Require(!_ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(MakeString("image/png")));
@@ -239,6 +395,32 @@ void TestExtensions() {
         MakeString(""), MakeString("image/png")), ""));
     Require(Equals(_ZN7WebCore16MIMETypeRegistry30appendFileExtensionIfNecessaryERKN3WTF6StringES4_(
         MakeString(nullptr), MakeString("image/png")), nullptr));
+
+    const unsigned char latin[] = {'c', 'a', 'f', 0xE9};
+    const unsigned char latinNamed[] = {'c', 'a', 'f', 0xE9, '.', 'p', 'n', 'g'};
+    const String narrow = _ZN7WebCore16MIMETypeRegistry30appendFileExtensionIfNecessaryERKN3WTF6StringES4_(
+        _ZN3WTF10StringImpl6createEPKhj(latin, sizeof(latin)), MakeString("image/png"));
+    Require(narrow.impl && (narrow.impl->hashAndFlags & 4) != 0 && narrow.impl->length == sizeof(latinNamed));
+    Require(std::memcmp(narrow.impl->data, latinNamed, sizeof(latinNamed)) == 0);
+
+    const char16_t kana[] = {0x30B2, 0x30FC, 0x30E0};
+    const char16_t kanaNamed[] = {0x30B2, 0x30FC, 0x30E0, u'.', u'h', u't', u'm'};
+    const String wide = _ZN7WebCore16MIMETypeRegistry30appendFileExtensionIfNecessaryERKN3WTF6StringES4_(
+        _ZN3WTF10StringImpl6createEPKDsj(kana, 3), MakeString("text/html"));
+    Require(wide.impl && (wide.impl->hashAndFlags & 4) == 0 && wide.impl->length == 7);
+    Require(std::memcmp(wide.impl->data, kanaNamed, sizeof(kanaNamed)) == 0);
+
+    const char16_t plain[] = {u't', u'e', u's', u't'};
+    const char16_t plainNamed[] = {u't', u'e', u's', u't', u'.', u'p', u'n', u'g'};
+    const String plainWide = _ZN7WebCore16MIMETypeRegistry30appendFileExtensionIfNecessaryERKN3WTF6StringES4_(
+        _ZN3WTF10StringImpl6createEPKDsj(plain, 4), MakeString("image/png"));
+    Require(plainWide.impl && (plainWide.impl->hashAndFlags & 4) == 0 && plainWide.impl->length == 8);
+    Require(std::memcmp(plainWide.impl->data, plainNamed, sizeof(plainNamed)) == 0);
+
+    const char16_t dotted[] = {0x30B2, u'.', u'x'};
+    const String kept = _ZN7WebCore16MIMETypeRegistry30appendFileExtensionIfNecessaryERKN3WTF6StringES4_(
+        _ZN3WTF10StringImpl6createEPKDsj(dotted, 3), MakeString("image/png"));
+    Require(kept.impl && kept.impl->length == 3 && std::memcmp(kept.impl->data, dotted, sizeof(dotted)) == 0);
 }
 
 void TestAllowedAndEncoding() {
@@ -270,6 +452,33 @@ void TestAllowedAndEncoding() {
     Require(Contains(combinedMimes, "image/jpeg"));
     Require(_ZN7WebCore16MIMETypeRegistry32containsImageMIMETypeForEncodingERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_(sampleMimes, emptyExts));
     Require(Equals(_ZN7WebCore16MIMETypeRegistry33preferredImageMIMETypeForEncodingERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_(sampleMimes, emptyExts), "image/png"));
+
+    const auto units = [](const String& value) {
+        std::u16string text;
+        if (!value.impl) return text;
+        for (unsigned i = 0; i < value.impl->length; ++i)
+            text.push_back((value.impl->hashAndFlags & 4) ? static_cast<const unsigned char*>(value.impl->data)[i] : static_cast<const char16_t*>(value.impl->data)[i]);
+        return text;
+    };
+    Vector<String> accentedMimes;
+    accentedMimes.append(MakeString("A/\xC3\x89t\xC3\xA9"));
+    accentedMimes.append(MakeString("a/\xC3\xA8"));
+    accentedMimes.append(MakeString(nullptr));
+    accentedMimes.append(MakeString("a/\xC3\x89T\xC3\xA9"));
+    accentedMimes.append(MakeString("a/\xE2\x82\xAC"));
+    accentedMimes.append(MakeString(""));
+    accentedMimes.append(MakeString(nullptr));
+    accentedMimes.append(MakeString("a/\xC3\xA9t\xC3\xA9"));
+    auto accented = _ZN7WebCore16MIMETypeRegistry16allowedMIMETypesERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_(accentedMimes, sampleExts);
+    Require(accented.size == 8);
+    Require(units(accented[0]) == u"a/\u00C9t\u00E9");
+    Require(units(accented[1]) == u"a/\u00E8");
+    Require(!accented[2].impl);
+    Require(units(accented[3]) == u"a/\u20AC");
+    Require(accented[4].impl && !accented[4].impl->length);
+    Require(units(accented[5]) == u"a/\u00E9t\u00E9");
+    Require(Equals(accented[6], "image/png"));
+    Require(Equals(accented[7], "text/html"));
 
     Vector<String> nonPngMimes;
     nonPngMimes.append(MakeString("image/jpeg"));
@@ -351,14 +560,232 @@ void TestLegacySchemeRegistry() {
     Require(Contains(corsSchemes, "custom-cors"));
 }
 
+void TestLegacyLookups() {
+    String png = _ZN7WebCore16MIMETypeRegistry20mimeTypeForExtensionERKN3WTF6StringE(MakeString("PNG"));
+    Require(Equals(png, "image/png"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry20mimeTypeForExtensionERKN3WTF6StringE(MakeString("txt")), "text/plain"));
+    String unknown = _ZN7WebCore16MIMETypeRegistry20mimeTypeForExtensionERKN3WTF6StringE(MakeString("unknownext"));
+    Require(unknown.impl && unknown.impl->length == 0);
+    String fromNull = _ZN7WebCore16MIMETypeRegistry20mimeTypeForExtensionERKN3WTF6StringE(MakeString(nullptr));
+    Require(fromNull.impl && fromNull.impl->length == 0);
+
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("a/b.Jpg")), "image/jpeg"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("archive.tar.HTML")), "text/html"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("noext")), "application/octet-stream"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("x.unknown")), "application/octet-stream"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("x.png.")), "application/octet-stream"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("")), "application/octet-stream"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString(nullptr)), "application/octet-stream"));
+
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("ogg")), "audio/ogg"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("MPA")), "audio/mpeg"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("webm")), "video/webm"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("m4a")), "audio/x-m4a"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("m3u8")), "application/vnd.apple.mpegurl"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("wav")), "audio/x-wav"));
+    Require(Equals(_ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("png")), "image/png"));
+    String mediaUnknown = _ZN7WebCore16MIMETypeRegistry25mediaMIMETypeForExtensionERKN3WTF6StringE(MakeString("unknownext"));
+    Require(mediaUnknown.impl && mediaUnknown.impl->length == 0);
+
+    Require(_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString("application/x-java-applet;version=1.5")));
+    Require(_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString("APPLICATION/X-JAVA-VM")));
+    Require(_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString("application/x-java-bean")));
+    Require(!_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString("application/java")));
+    Require(!_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString("application/x-java")));
+    Require(!_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString("")));
+    Require(!_ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6StringE(MakeString(nullptr)));
+
+    Require(_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("model/usd")));
+    Require(_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("model/vnd.pixar.usd")));
+    Require(_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("model/vnd.reality")));
+    Require(_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("Model/VND.usdz+zip")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("model/gltf")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("model/usdz")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("model/us")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString("")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString(nullptr)));
+}
+
+void RequireThrowsNotImplemented(const std::function<void()>& fn) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
+void TestLettersComparison() {
+    auto& textTrack = _ZN7WebCore16MIMETypeRegistry28isSupportedTextTrackMIMETypeERKN3WTF6StringE;
+    Require(textTrack(MakeString("text\x0Fvtt")));
+    Require(textTrack(MakeString("TEXT\x0FVTT")));
+    Require(!textTrack(MakeString("text\x1Fvtt")));
+    Require(!textTrack(MakeString("text\x2Evtt")));
+    Require(!textTrack(MakeString("tex\x14\x0Fvtt")));
+    auto& text = _ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE;
+    Require(text(MakeString("text\x0Fplain")));
+    Require(text(MakeString("text\x0Fjavascript")));
+    Require(text(MakeString("application\x0Fjson")));
+    Require(text(MakeString("text\x0Fjson")));
+    Require(!text(MakeString("text\x0Fhtml")));
+    Require(!text(MakeString("text\x0Fxml")));
+    Require(!text(MakeString("text\x0Fxsl")));
+    Require(_ZN7WebCore16MIMETypeRegistry29isSupportedJavaScriptMIMETypeERKN3WTF6StringE(MakeString("text\x0Fjavascript")));
+    Require(_ZN7WebCore16MIMETypeRegistry29isSupportedJavaScriptMIMETypeERKN3WTF6StringE(MakeString("application/x\x0D" "ecmascript")));
+    Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application\x0Fjson")));
+    auto& xml = _ZN7WebCore16MIMETypeRegistry13isXMLMIMETypeERKN3WTF6StringE;
+    Require(xml(MakeString("text\x0Fxml")));
+    Require(xml(MakeString("application\x0Fxml")));
+    auto& entity = _ZN7WebCore16MIMETypeRegistry19isXMLEntityMIMETypeEN3WTF10StringViewE;
+    Require(entity(MakeView("text\x0Fxml-external-parsed-entity")));
+    Require(entity(MakeView("application/xml\x0D" "external\x0Dparsed\x0D" "entity")));
+    Require(!entity(MakeView("text/xml\x1D" "external-parsed-entity")));
+    auto& pdf = _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE;
+    Require(pdf(MakeString("application\x0Fpdf")));
+    Require(pdf(MakeString("text\x0Fpdf")));
+    Require(pdf(MakeString("application\x0Fpostscript")));
+    auto& svg = _ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE;
+    Require(svg(MakeString("image\x0Fsvg+xml")));
+    Require(svg(MakeString("image/svg\x0Bxml")));
+    Require(!svg(MakeString("image\x0Fpng")));
+    auto& preview = _ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE;
+    Require(preview(MakeString("model\x0Fusd")));
+    Require(preview(MakeString("model/vnd\x0Ereality")));
+    Require(preview(MakeString("model/vnd\x0Epixar\x0Eusd")));
+    Require(preview(MakeString("model/vnd.usdz\x0Bzip")));
+    Require(!preview(MakeString("model/vnd\x1Ereality")));
+    auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
+    Require(canShow(MakeString("text\x0Fplain")));
+    Require(canShow(MakeString("text\x0Funknown")));
+    Require(!canShow(MakeString("text\x0F" "calendar")));
+    Require(!canShow(MakeString("text/x\x0D" "vcard")));
+    Require(canShow(MakeString("application\x0Fjavascript")));
+    auto& nonImage = _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE;
+    Require(nonImage(MakeString("TEXT/JavaScript")));
+    Require(!nonImage(MakeString("text\x0Fjavascript")));
+    Require(!nonImage(MakeString("text\x0Fhtml")));
+}
+
+void TestCanShowMIMEType() {
+    auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
+    Require(canShow(MakeString("image/png")));
+    Require(canShow(MakeString("IMAGE/PNG")));
+    Require(!canShow(MakeString("image/jpg")));
+    Require(canShow(MakeString("image/svg+xml")));
+    Require(canShow(MakeString("text/html")));
+    Require(canShow(MakeString("TEXT/PLAIN")));
+    Require(canShow(MakeString("application/xhtml+xml")));
+    Require(canShow(MakeString("application/javascript")));
+    Require(canShow(MakeString("application/ecmascript")));
+    Require(canShow(MakeString("text/javascript")));
+    Require(canShow(MakeString("application/json")));
+    Require(canShow(MakeString("application/vnd.api+json")));
+    Require(canShow(MakeString("text/anything-else")));
+    Require(canShow(MakeString("text/")));
+    Require(!canShow(MakeString("text/rtf")));
+    Require(!canShow(MakeString("TEXT/RTF")));
+    Require(!canShow(MakeString("text/vcard")));
+    Require(!canShow(MakeString("text/calendar")));
+    Require(!canShow(MakeString("")));
+    Require(!canShow(MakeString(nullptr)));
+    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("video/mp4")); });
+    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("application/octet-stream")); });
+    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("application/x-ftp-directory")); });
+    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("application/x-mpegurl")); });
+}
+
+void TestExtensionsForMIMEType() {
+    auto& extensionsForMIMEType = _ZN7WebCore16MIMETypeRegistry21extensionsForMIMETypeERKN3WTF6StringE;
+    auto fromType = extensionsForMIMEType(MakeString("image/png"));
+    Require(fromType.size == 0);
+    Require(fromType.buffer == nullptr);
+    auto fromNull = extensionsForMIMEType(MakeString(nullptr));
+    Require(fromNull.size == 0);
+    auto fromEmpty = extensionsForMIMEType(MakeString(""));
+    Require(fromEmpty.size == 0);
+}
+
+void TestAllowedFileExtensions() {
+    auto& allowedFileExtensions = _ZN7WebCore16MIMETypeRegistry21allowedFileExtensionsERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_;
+    Vector<String> noMimes;
+    Vector<String> noExts;
+    auto empty = allowedFileExtensions(noMimes, noExts);
+    Require(empty.size == 0);
+
+    Vector<String> pngMimes;
+    pngMimes.append(MakeString("image/png"));
+    auto fromMimes = allowedFileExtensions(pngMimes, noExts);
+    Require(fromMimes.size == 0);
+
+    Vector<String> nullMimes;
+    nullMimes.append(MakeString(nullptr));
+    auto fromNullMime = allowedFileExtensions(nullMimes, noExts);
+    Require(fromNullMime.size == 0);
+
+    Vector<String> exts;
+    exts.append(MakeString("png"));
+    exts.append(MakeString(".html"));
+    exts.append(MakeString("unknown"));
+    exts.append(MakeString("PNG"));
+    exts.append(MakeString("png"));
+    exts.append(MakeString(".png"));
+    exts.append(MakeString("."));
+    exts.append(MakeString(".x"));
+    auto trimmed = allowedFileExtensions(noMimes, exts);
+    Require(trimmed.size == 6);
+    Require(Equals(trimmed[0], "png"));
+    Require(Equals(trimmed[1], "html"));
+    Require(Equals(trimmed[2], "unknown"));
+    Require(Equals(trimmed[3], "PNG"));
+    Require(trimmed[4].impl != nullptr && trimmed[4].impl->length == 0);
+    Require(Equals(trimmed[5], "x"));
+
+    Vector<String> nullExts;
+    nullExts.append(MakeString(nullptr));
+    nullExts.append(MakeString(nullptr));
+    auto nullResult = allowedFileExtensions(noMimes, nullExts);
+    Require(nullResult.size == 1);
+    Require(nullResult[0].impl == nullptr);
+
+    Vector<String> emptyExts;
+    emptyExts.append(MakeString(""));
+    emptyExts.append(MakeString(""));
+    auto emptyResult = allowedFileExtensions(noMimes, emptyExts);
+    Require(emptyResult.size == 1);
+    Require(emptyResult[0].impl != nullptr && emptyResult[0].impl->length == 0);
+
+    Vector<String> pngExtPair;
+    pngExtPair.append(MakeString("png"));
+    pngExtPair.append(MakeString(".png"));
+    auto combined = allowedFileExtensions(pngMimes, pngExtPair);
+    Require(combined.size == 1);
+    Require(Equals(combined[0], "png"));
+}
+
+void TestIsSupportedMediaMIMEType() {
+    auto& isSupportedMedia = _ZN7WebCore16MIMETypeRegistry24isSupportedMediaMIMETypeERKN3WTF6StringE;
+    Require(!isSupportedMedia(MakeString("")));
+    Require(!isSupportedMedia(MakeString(nullptr)));
+    RequireThrowsNotImplemented([&] { (void)isSupportedMedia(MakeString("video/mp4")); });
+    RequireThrowsNotImplemented([&] { (void)isSupportedMedia(MakeString("audio/mpeg")); });
+}
+
 }  // namespace
 
 int main() {
-    TestFixedVectorLists();
+    ProgramSdkVersion::Set(0);
+    TestLists();
     TestTypePredicates();
     TestExtensions();
     TestAllowedAndEncoding();
     TestLegacySchemeRegistry();
+    TestLegacyLookups();
+    TestCanShowMIMEType();
+    TestExtensionsForMIMEType();
+    TestAllowedFileExtensions();
+    TestIsSupportedMediaMIMEType();
+    TestLettersComparison();
     std::printf("All libSceNKWebKit MimeTypeRegistry tests passed!\n");
     return 0;
 }

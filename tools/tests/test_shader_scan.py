@@ -1,9 +1,13 @@
+import contextlib
 import importlib.util
 import hashlib
+import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -152,10 +156,13 @@ class IsaTests(unittest.TestCase):
             table.write_text(progress.ISA_FORMS.read_text(encoding="utf-8"), encoding="utf-8")
             old = progress.ISA_FORMS
             progress.ISA_FORMS = table
+            out = io.StringIO()
             try:
-                self.assertEqual(progress.regenerate_isa_forms(xml), 0)
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(progress.regenerate_isa_forms(xml), 0)
             finally:
                 progress.ISA_FORMS = old
+            self.assertIn(f"{table}: ", out.getvalue())
             self.assertEqual(shader_scan.load_isa_forms(table), shader_scan.parse_isa_xml(ISA_XML))
             regenerated = table.read_text(encoding="utf-8")
             self.assertIn(hashlib.sha256(xml.read_bytes()).hexdigest(), regenerated)
@@ -231,6 +238,23 @@ class Gfx1013ProfileTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
+    def test_raw_literals_keep_braces_and_comment_markers_inside_the_string(self):
+        body = 'auto text = u8R"tag(" } // inside\n/* inside */ { \\ )tag"; return 7;'
+        source = f'int first() {{ {body} }} // removed\nint second() {{ return 2; }}'
+        stripped = shader_scan.strip_comments(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertEqual(shader_scan.function_body(stripped, "first").strip(), body)
+        self.assertEqual(shader_scan.function_body(stripped, "second").strip(), "return 2;")
+        self.assertNotIn("removed", stripped)
+
+    def test_digit_separators_keep_following_braces_and_comments_visible(self):
+        source = "int first() { return 0xDEAD'BEEF'CAFE'0001; } // removed\nint second() { return 1'000; }"
+        stripped = shader_scan.strip_comments(source)
+        self.assertNotIn("removed", stripped)
+        self.assertEqual(shader_scan.function_body(stripped, "first").strip(), "return 0xDEAD'BEEF'CAFE'0001;")
+        self.assertEqual(shader_scan.function_body(stripped, "second").strip(), "return 1'000;")
+        self.assertEqual(shader_scan.function_body("int letter() { return u8'}'; }", "letter").strip(), "return u8'}';")
+
     def test_known_answers_on_a_small_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             write_tree(directory)
@@ -269,6 +293,47 @@ class ScanTests(unittest.TestCase):
             sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
+
+    def test_unsupported_throws_ignore_throws_quoted_inside_literals(self):
+        source = ('const char* example = R"probe(\n'
+                  '    throw UnsupportedInstructionError(op);\n'
+                  ')probe";\n'
+                  'const char* plain = "throw UnsupportedInstructionError(op);";\n'
+                  'void b() { throw UnsupportedInstructionError(1'"'"'024); }\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Examples.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text(source, encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"], s["message"]) for s in sites],
+                         [("Ir/Examples.cpp", 5, "throw UnsupportedInstructionError(1'024);")])
+
+    def test_unsupported_throws_match_digit_separators(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("void a() {}\n"
+                            "void b() { throw std::runtime_error(\"unsupported \" + std::to_string(1'024)); }\n",
+                            encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 2)])
+
+    def test_unsupported_throws_keep_digit_separators_apart_from_character_literals(self):
+        for call in ("make_error(1'024, ';', \"unsupported\")", "make_error(0xFF'FF, u8';', L';', \"unsupported\")",
+                     "make_error(u8'a', 'b', \"unsupported;\")"):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"void b() {{ throw {call}; }}\n", encoding="utf-8")
+                sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+                self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 1)])
+
+    def test_throw_scan_of_unterminated_digit_runs_finishes_quickly(self):
+        for text in ("throw " + " ".join("0" * 40), "throw " + " ".join(["12'34"] * 40), "throw " + " ".join(["0x1F"] * 40)):
+            with self.subTest(text=text[:16]):
+                start = time.perf_counter()
+                self.assertIsNone(shader_scan.THROW.search(text))
+                self.assertLess(time.perf_counter() - start, 1)
 
     def test_a_missing_opcode_table_stops_the_scan_naming_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -325,6 +390,51 @@ class ReportTests(unittest.TestCase):
             progress.write_site(output, dict(self.GROUP), dict(self.GROUP))
             self.assertIn("unavailable", (output / "badge-shaders-gfx1013.svg").read_text(encoding="utf-8"))
 
+    def test_profile_comparisons_list_named_changes_when_totals_match(self):
+        def form(kind, missing, untranslated=()):
+            return {"encoding": "VOP2", "form": kind, "total": 3, "decoded": 1,
+                    "translated": 0, "missing": list(missing), "untranslated": list(untranslated)}
+
+        before_forms = [form("base", ("V_A", "V_B"), ("V_U",)),
+                        form("dpp8", ("D_A",), ("D_U",))]
+        after_forms = [form("dpp8", ("D_B",), ("D_U",)),
+                       form("base", ("V_C", "V_B"), ("V_V",))]
+
+        def snapshot(forms):
+            profile = {"instructions": {"total": 3, "decoded": 1, "translated": 0},
+                       "dpp": {"total": 3, "decoded": 1}, "forms": forms}
+            return {"libraries": self.GROUP, "shaders": self.GROUP,
+                    "shader_source": {"profiles": {"gfx1013": profile}}}
+
+        before, after = snapshot(before_forms), snapshot(after_forms)
+        report = progress.report(before, after)
+        self.assertIn("No longer listed as not decoded | VOP2 | base | `V_A`", report)
+        self.assertIn("Newly listed as not decoded | VOP2 | base | `V_C`", report)
+        self.assertIn("Newly listed as not decoded | VOP2 | dpp8 | `D_B`", report)
+        self.assertIn("No longer listed as without translator | VOP2 | base | `V_U`", report)
+        self.assertIn("Newly listed as without translator | VOP2 | base | `V_V`", report)
+
+        reordered = snapshot([
+            {**item, "missing": list(reversed(item["missing"])),
+             "untranslated": list(reversed(item["untranslated"]))}
+            for item in reversed(after_forms)])
+        self.assertEqual(progress.report(after, reordered), "")
+
+    def test_profile_comparison_separates_form_inventory_changes(self):
+        before = {"encoding": "VOP2", "form": "base", "total": 2,
+                  "missing": [], "untranslated": []}
+        after = [{**before, "total": 3}, {**before, "form": "dpp8"}]
+
+        def snapshot(forms):
+            profile = {"instructions": {"total": 3, "decoded": 1, "translated": 1},
+                       "dpp": {"total": 2, "decoded": 1}, "forms": forms}
+            return {"libraries": self.GROUP, "shaders": self.GROUP,
+                    "shader_source": {"profiles": {"gfx1013": profile}}}
+
+        changes = progress.gfx1013_form_changes(snapshot([before]), snapshot(after))
+        self.assertEqual(changes, [("Form total changed", "VOP2", "base", "2 → 3"),
+                                   ("Form added", "VOP2", "dpp8", "2")])
+
     def test_profile_comparisons_show_introduction_and_skip_unchanged_counts(self):
         before = {"libraries": self.GROUP, "shaders": self.GROUP}
         profile = {"instructions": self.SOURCE["instructions"], "dpp": self.SOURCE["dpp"]}
@@ -334,6 +444,28 @@ class ReportTests(unittest.TestCase):
         invalid = {**before, "shader_source": {"profiles": {"gfx1013": {**profile, "dpp": {"total": 1, "decoded": 2}}}}}
         with self.assertRaisesRegex(ValueError, "count exceeds"):
             progress.validate_snapshot(invalid)
+        invalid = {**before, "shader_source": {"profiles": {"gfx1013": {
+            "instructions": {"total": 10, "decoded": 2, "translated": 9},
+            "dpp": {"total": 0, "decoded": 0}}}}}
+        with self.assertRaisesRegex(ValueError, "gfx1013.instructions.translated must not exceed decoded"):
+            progress.validate_snapshot(invalid)
+        for instructions in ({"total": 10, "decoded": 2, "translated": 2},
+                             {"total": 0, "decoded": 0, "translated": 0}):
+            valid = {**before, "shader_source": {"profiles": {"gfx1013": {
+                "instructions": instructions, "dpp": {"total": 0, "decoded": 0}}}}}
+            progress.validate_snapshot(valid)
+        progress.validate_snapshot(before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.json"
+            candidate = Path(directory) / "candidate.json"
+            baseline.write_text(json.dumps(before), encoding="utf-8")
+            candidate.write_text(json.dumps(invalid), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOLS / "progress.py"), "--compare", str(baseline), str(candidate)],
+                                    capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("translated must not exceed decoded", result.stderr)
 
     def test_badge_shows_decoded_over_total_and_says_what_it_measures(self):
         svg = progress.shader_source_badge(self.SOURCE)
@@ -400,6 +532,17 @@ class ReportTests(unittest.TestCase):
         rows = re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="14" fill="(#[0-9a-f]{6})"/>', svg)
         texts = re.findall(r'<text x="([\d.]+)" y="([\d.]+)" font-family="[\w-]+" font-size="\d+" fill="#ffffff" text-anchor="(\w+)">([^<]*)</text>', svg)
         return [(float(x), float(y), float(w), fill) for x, y, w, fill in rows], [(float(x), float(y), anchor, value) for x, y, anchor, value in texts]
+
+    def test_still_needed_panel_starts_below_both_shader_maps(self):
+        profile = {key: self.SOURCE[key] for key in ("instructions", "dpp", "forms", "untranslated")}
+        both = {**self.SOURCE, "profiles": {"gfx1013": {"isa": "LLVM gfx1013 reference", **profile}}}
+
+        def heading_y(svg, title):
+            return float(re.search(r'<text x="[^"]+" y="([^"]+)"[^>]*>' + re.escape(title), svg).group(1))
+
+        for source, offset in ((both, 0.0), (self.SOURCE, float(progress.HEADER + progress.MAP_HEIGHT))):
+            svg = progress.render(dict(self.GROUP), dict(self.GROUP), source)
+            self.assertEqual(heading_y(svg, "Unsupported-throw sites by area") - heading_y(svg, "Instruction forms still needed"), offset)
 
     def test_still_needed_panel_lists_names_and_draws_the_bars(self):
         svg = progress.render(dict(self.GROUP), dict(self.GROUP), self.SOURCE)
@@ -496,6 +639,67 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(out, "")
             self.assertIn("no SOP1 opcode table", err)
+
+
+class StripCommentsTests(unittest.TestCase):
+    def test_strip_comments_blanks_comments_and_keeps_strings(self):
+        source = 'int a; // gone\n/* gone too */ int b; const char* s = "// kept";\n'
+        cleaned = shader_scan.strip_comments(source)
+        self.assertIn("int a;", cleaned)
+        self.assertIn("int b;", cleaned)
+        self.assertNotIn("gone", cleaned)
+        self.assertIn('"// kept"', cleaned)
+        self.assertEqual(cleaned.count("\n"), source.count("\n"))
+
+
+class SkipLiteralTests(unittest.TestCase):
+    def test_skip_literal_honours_escapes(self):
+        source = 'x"ab\\"c"y'
+        self.assertEqual(source[shader_scan.skip_literal(source, 1)], '"')
+        self.assertEqual(shader_scan.skip_literal(source, 1), len(source) - 2)
+
+
+class FunctionBodyTests(unittest.TestCase):
+    def test_function_body_returns_text_between_braces(self):
+        source = "int f(int x) { return 1; }\nint g() { }\n"
+        self.assertEqual(shader_scan.function_body(source, "f"), " return 1; ")
+        self.assertIsNone(shader_scan.function_body(source, "missing"))
+
+
+class ArrayAndCaseTests(unittest.TestCase):
+    def test_array_body_and_case_names(self):
+        source = "static const int arr[] = { 1, 2 };"
+        self.assertEqual(shader_scan.array_body(source, "arr"), " 1, 2 ")
+        body = "case Kind::A: case Kind::B: case Other::C:"
+        self.assertEqual(shader_scan.case_names(body, "Kind"), {"A", "B"})
+class ValueHelperTests(unittest.TestCase):
+    def test_need_returns_a_value_and_refuses_none(self):
+        self.assertEqual(shader_scan.need(3, "count"), 3)
+        with self.assertRaisesRegex(shader_scan.ScanError, "no count"):
+            shader_scan.need(None, "count")
+
+    def test_throw_areas_counts_sites_by_first_path_part_most_first(self):
+        sites = [{"file": "a/x.cpp"}, {"file": "a/y.cpp"}, {"file": "b.cpp"}]
+        self.assertEqual(shader_scan.throw_areas(sites),
+                         [{"name": "a", "count": 2}, {"name": "Recompiler", "count": 1}])
+
+    def test_classify_maps_flat_and_own_encoding_tags(self):
+        self.assertEqual(shader_scan.classify("ENC_FLAT_GLBL", "x"), ("GLOBAL", "base"))
+        self.assertEqual(shader_scan.classify("ENC_FLAT_SCRATCH", "x"), ("SCRATCH", "base"))
+        self.assertEqual(shader_scan.classify("ENC_SMEM", "x"), ("SMEM", "base"))
+        self.assertIsNone(shader_scan.classify("OTHER", "x"))
+
+    def test_classify_reads_dpp_forms_of_vector_encodings(self):
+        self.assertEqual(shader_scan.classify("VOP2_VOP_DPP16", "x"), ("VOP2", "dpp16"))
+        self.assertEqual(shader_scan.classify("VOPC_VOP_DPP8", "x"), ("VOPC", "dpp8"))
+class BodyAfterTests(unittest.TestCase):
+    def test_body_after_returns_the_text_between_the_matching_braces(self):
+        self.assertEqual(shader_scan.body_after('int f() { return 1; }', re.compile(r'int f\(\)')), ' return 1; ')
+        self.assertEqual(shader_scan.body_after('int f() { if (a) { b(); } }', re.compile(r'int f\(\)')), ' if (a) { b(); } ')
+
+    def test_body_after_is_none_without_a_header_or_a_body(self):
+        self.assertIsNone(shader_scan.body_after('int g();', re.compile(r'int g\(\)')))
+        self.assertIsNone(shader_scan.body_after('x', re.compile(r'int h\(')))
 
 
 if __name__ == "__main__":

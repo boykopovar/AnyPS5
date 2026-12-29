@@ -32,17 +32,29 @@ SceSsl::Data Data(const char* text) {
     return {reinterpret_cast<std::uint8_t*>(const_cast<char*>(text)), std::strlen(text)};
 }
 
+void CheckStatsPadding(const SceSsl::MemoryPoolStats& stats) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&stats);
+    Check(bytes[28] == 0 && bytes[29] == 0 && bytes[30] == 0 && bytes[31] == 0, "memory pool stats padding is not zeroed");
+}
+
 SceSsl::MemoryPoolStats Stats(int id) {
     SceSsl::MemoryPoolStats stats{};
+    std::memset(&stats, 0x5a, sizeof(stats));
     Check(sceSslGetMemoryPoolStats(id, &stats) == 0, "stats failed");
     Check(stats.currentInuseSize <= stats.maxInuseSize && stats.maxInuseSize <= stats.poolSize && !stats.reserved,
         "pool accounting bounds failed");
+    CheckStatsPadding(stats);
     return stats;
 }
 
 void CheckRoot(const SceSsl::CaCerts& snapshot) {
     Check(snapshot.num == 1 && snapshot.certs[0].size == RootDer.size(), "CA count or DER size differs");
     Check(std::memcmp(snapshot.certs[0].ptr, RootDer.data(), RootDer.size()) == 0, "CA bytes changed");
+}
+
+void CheckCaListPadding(const SceSsl::CaList& list) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&list);
+    Check(bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0, "CA list padding is not zeroed");
 }
 
 void Lifecycle() {
@@ -57,16 +69,23 @@ void Lifecycle() {
     Check(sceSslGetCaCerts(id, &bytes) == 0, "encoded CA query failed");
     CheckRoot(bytes);
     SceSsl::CaList handles{};
+    std::memset(&handles, 0x5a, sizeof(handles));
     Check(sceSslGetCaList(id, &handles) == 0 && handles.num == 1 && handles.certs[0], "CA handle absent");
+    CheckCaListPadding(handles);
     const int other = sceSslInit_nid_postfix(1024 * 1024);
     SceSsl::CaList empty{};
+    std::memset(&empty, 0x5a, sizeof(empty));
     Check(sceSslGetCaList(other, &empty) == NotFound, "CA escaped its context");
+    CheckCaListPadding(empty);
     auto foreign = handles;
     Throws([&] { sceSslFreeCaList(other, &foreign); });
     Check(sceSslUnloadCert(id) == 0, "unload failed");
     Check(sceSslGetCaList(id, &empty) == NotFound && !empty.certs && !empty.num, "unload retained active CA");
+    CheckCaListPadding(empty);
     CheckRoot(bytes);
+    std::memset(reinterpret_cast<unsigned char*>(&handles) + 12, 0x5a, 4);
     Check(sceSslFreeCaList(id, &handles) == 0 && !handles.certs && !handles.num, "handle snapshot release failed");
+    CheckCaListPadding(handles);
     Check(sceSslFreeCaCerts(id, &bytes) == 0 && !bytes.certs && !bytes.pool && !bytes.num, "encoded snapshot release failed");
     Check(Stats(id).currentInuseSize == 0, "certificate allocation leaked after release");
     Throws([&] { sceSslFreeCaList(id, &foreign); });
@@ -88,7 +107,9 @@ void ConnectionLifetime() {
     SceSsl::CaCerts empty{};
     Check(sceSslGetCaCerts(other, &empty) == NotFound, "CA escaped into another context");
     SceSsl::MemoryPoolStats stats{};
+    std::memset(&stats, 0x5a, sizeof(stats));
     Check(sceSslGetMemoryPoolStats(connection, &stats) == static_cast<int>(0x8095F006), "connection accepted as context");
+    CheckStatsPadding(stats);
     const int retained = sceSslCreateConnection(id, -1, "example.invalid");
     Check(retained > 0 && retained != connection && retained != other, "SSL connection handle was reused");
     Check(sceSslDeleteConnection(connection) == 0, "connection deletion failed");
@@ -129,6 +150,63 @@ void AtomicFailures() {
     Throws([&] { sceSslLoadCert(tiny, 1, &pointer, nullptr, nullptr); });
     Check(Stats(tiny).currentInuseSize == 0, "failed small-pool load leaked");
     Check(sceSslTerm_nid_postfix(tiny) == 0, "small-pool term failed");
+}
+
+void AtomicIdentityFailures() {
+    constexpr int InvalidValue = static_cast<int>(0x8095F007);
+    constexpr int NullDataPtr = static_cast<int>(0x80951771);
+    const int id = sceSslInit_nid_postfix(1024 * 1024);
+    auto ca = Data(RootPem);
+    auto* caPointer = &ca;
+    auto client = Data(ClientPem);
+    auto key = Data(ClientKey);
+    auto badCert = Data("not a certificate");
+    SceSsl::Data missing{};
+    SceSsl::Data unreadableKey{reinterpret_cast<std::uint8_t*>(0x10), 16};
+    SceSsl::Data oversizedKey{reinterpret_cast<std::uint8_t*>(const_cast<char*>(ClientKey)), 2 * 1024 * 1024};
+
+    Check(sceSslLoadCert(id, 0, nullptr, &ca, nullptr) == 0, "baseline root certificate load failed");
+    const auto rootCertOnly = Stats(id).currentInuseSize;
+    Check(sceSslLoadCert(id, 0, nullptr, &client, nullptr) == 0, "initial client certificate load failed");
+    const auto certOnly = Stats(id).currentInuseSize;
+    Check(certOnly != rootCertOnly, "fixture certificates share pool size");
+    Check(sceSslLoadCert(id, 0, nullptr, nullptr, &key) == 0, "initial client key load failed");
+    const auto before = Stats(id).currentInuseSize;
+    Check(before > certOnly && rootCertOnly != before, "client key or fixture size check failed");
+
+    Throws([&] { sceSslLoadCert(id, 0, nullptr, &badCert, nullptr); });
+    Check(Stats(id).currentInuseSize == before, "malformed certificate replaced previous identity");
+
+    errno = 71;
+    Check(sceSslLoadCert(id, 0, nullptr, nullptr, &unreadableKey) == InvalidValue, "unreadable key error mismatch");
+    Check(errno == 71, "errno modified by unreadable key");
+    Check(Stats(id).currentInuseSize == before, "unreadable key cleared previous key");
+
+    Throws([&] { sceSslLoadCert(id, 0, nullptr, nullptr, &oversizedKey); });
+    Check(Stats(id).currentInuseSize == before, "oversized key cleared previous key");
+
+    errno = 71;
+    Check(sceSslLoadCert(id, 0, nullptr, &ca, &unreadableKey) == InvalidValue, "cert with unreadable key error mismatch");
+    Check(errno == 71, "errno modified by cert with unreadable key");
+    Check(Stats(id).currentInuseSize == before, "cert with unreadable key replaced previous identity");
+
+    Check(sceSslLoadCert(id, 0, nullptr, &ca, &missing) == NullDataPtr, "cert with null key error mismatch");
+    Check(Stats(id).currentInuseSize == before, "cert with null key replaced previous identity");
+
+    Throws([&] { sceSslLoadCert(id, 0, nullptr, &ca, &oversizedKey); });
+    Check(Stats(id).currentInuseSize == before, "cert with oversized key replaced previous identity");
+
+    SceSsl::CaList empty{};
+    Check(sceSslLoadCert(id, 1, &caPointer, &missing, nullptr) == NullDataPtr, "CA with null cert error mismatch");
+    Check(Stats(id).currentInuseSize == before, "CA with null cert modified pool usage");
+    Check(sceSslGetCaList(id, &empty) == NotFound && !empty.certs && !empty.num, "CA committed despite null cert failure");
+
+    Check(sceSslLoadCert(id, 1, &caPointer, &ca, &unreadableKey) == InvalidValue, "CA with unreadable key error mismatch");
+    Check(Stats(id).currentInuseSize == before, "CA with unreadable key modified pool usage");
+    Check(sceSslGetCaList(id, &empty) == NotFound && !empty.certs && !empty.num, "CA committed despite unreadable key failure");
+
+    Check(sceSslUnloadCert(id) == 0 && Stats(id).currentInuseSize == 0, "atomic identity unload failed");
+    Check(sceSslTerm_nid_postfix(id) == 0, "atomic identity term failed");
 }
 
 void ClientIdentity() {
@@ -345,6 +423,7 @@ int main() {
     try {
         Lifecycle();
         AtomicFailures();
+        AtomicIdentityFailures();
         ClientIdentity();
         ConnectionLifetime();
         CertificateReaders();

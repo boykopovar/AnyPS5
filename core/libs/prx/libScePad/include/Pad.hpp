@@ -12,6 +12,9 @@ constexpr int PAD_ERROR_NOT_INITIALIZED = static_cast<int>(0x80920005u);
 constexpr int PAD_PORT_TYPE_STANDARD = 0;
 constexpr int PAD_PORT_TYPE_SPECIAL = 2;
 constexpr int PAD_PORT_TYPE_REMOTE = 16;
+constexpr int PAD_PORT_TYPE_VR_FIRST = 3;
+constexpr int PAD_VR_PORT_TYPE_COUNT = 2;
+constexpr std::uint32_t PAD_VR_PORT_ATTRIBUTE3 = 0x400;
 constexpr int PAD_USER_ID_SYSTEM = 0xff;
 constexpr int PAD_MAX_CONTROLLERS = 4;
 constexpr int PAD_HANDLE_BASE = 1;
@@ -19,6 +22,7 @@ constexpr int PAD_HANDLE = 1;
 constexpr int PAD_REMOTE_HANDLE = 0x10;
 constexpr int PAD_SPECIAL_HANDLE = 0x20;
 constexpr int PAD_SPECIAL_HANDLE_COUNT = 16;
+constexpr int PAD_VR_HANDLE = 0x40;
 
 constexpr int PAD_CONNECTION_TYPE_LOCAL = 0;
 constexpr int PAD_DEVICE_CLASS_STANDARD = 0;
@@ -88,7 +92,13 @@ struct PadVrControllerData {
     std::uint8_t unused80[24];
 };
 
-struct PadVrControllerDeviceInformation;
+struct PadVrControllerDeviceInformation {
+    std::uint8_t unknown0[6];
+    std::uint8_t connectedCount;
+    std::uint8_t connected;
+    std::uint8_t unknown8[24];
+};
+
 struct PadVrTriggerEffect;
 struct PadVrTriggerEffects;
 struct PadTriggerEffectExtended;
@@ -204,6 +214,11 @@ int APS5_VABI scePadVrControllerSetTriggerEffects(std::int32_t leftHandle, std::
 int APS5_VABI scePadIsRemoteController(int handle, bool* remote);
 int APS5_VABI scePadSetAngularVelocityBiasCorrectionState(int handle, bool enabled);
 int APS5_VABI scePadUnknown_n3kSX62fgNo();
+int APS5_VABI scePadInternalSetAssignLed();
+int APS5_VABI scePadIsChargingCableConnected();
+int APS5_VABI scePadSetVibrationRawStrength();
+int APS5_VABI scePadVirtualDeviceInsertTriggerState();
+int APS5_VABI scePadAstonGetDeviceInformation();
 int APS5_VABI scePadVrControllerGetTriggerEffectStates(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states);
 int APS5_VABI scePadGetAccessibilityControllerState(int handle, std::uint32_t* state);
 int APS5_VABI scePadSetTriggerEffectExt(std::int32_t handle, const PadTriggerEffectExtended* effect);
