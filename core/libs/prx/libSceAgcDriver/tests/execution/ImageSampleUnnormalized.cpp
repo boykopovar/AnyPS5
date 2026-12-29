@@ -423,9 +423,11 @@ int main(int argc, char** argv) {
             const auto clamp = static_cast<std::uint32_t>(std::stoul(argv[2]));
             const bool oneD = argc == 6 && std::string_view(argv[5]) == "1d";
             Require(argc == 5 || oneD || std::string_view(argv[5]) == "2d", "invalid MC image dimension");
-            const bool linear = std::string_view(argv[3]) == "linear";
+            const std::string_view filter(argv[3]);
+            const bool minified = filter == "min-point" || filter == "min-linear";
+            const bool linear = filter == "linear" || filter == "min-linear";
             const bool trunc = std::string_view(argv[4]) == "1";
-            Require((clamp <= 3u || clamp == 6u) && (linear || std::string_view(argv[3]) == "point") && (trunc || std::string_view(argv[4]) == "0"), "invalid MC test mode");
+            Require((clamp <= 3u || clamp == 6u) && (linear || minified || filter == "point") && (trunc || std::string_view(argv[4]) == "0"), "invalid MC test mode");
             alignas(256) std::array<std::uint8_t, 16384> texels{};
             for (std::uint32_t y = 0; y < 4u; ++y) {
                 for (std::uint32_t x = 0; x < 64u; ++x) {
@@ -438,7 +440,7 @@ int main(int argc, char** argv) {
             }
             const auto address = reinterpret_cast<std::uintptr_t>(texels.data());
             std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (56u << 20u) | (3u << 30u), 15u | (3u << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
-            const std::array<std::uint32_t, 4> sampler{clamp | (clamp << 3u) | (2u << 6u) | (1u << 15u) | (1u << 19u) | (trunc ? 1u << 27u : 0u), 0u, linear ? 0x500000u : 0u, 0u};
+            const std::array<std::uint32_t, 4> sampler{clamp | (clamp << 3u) | (2u << 6u) | (1u << 15u) | (1u << 19u) | (trunc ? 1u << 27u : 0u), minified ? 0x100100u : 0u, minified ? (linear ? 0x400000u : 0x100000u) : linear ? 0x500000u : 0u, 0u};
             constexpr std::array<float, 8> xs{-0.25f, 0.5f - 1.0f / 1024.0f, 0.5f, 1.0f - 1.0f / 65536.0f, 1.0f + 1.0f / 512.0f, 31.75f, 63.75f, 64.25f};
             constexpr std::array<float, 8> ys{-0.25f, 0.5f - 1.0f / 1024.0f, 0.5f, 1.0f - 1.0f / 65536.0f, 1.0f + 1.0f / 512.0f, 2.75f, 3.75f, 4.25f};
             std::vector<Coordinate> coordinates;

@@ -436,7 +436,8 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
         const auto halfBorder = [](std::uint32_t clamp) { return clamp == 4u || clamp == 5u; };
         proof.halfBorderAxes[r] = (halfBorder(clampX) ? 1u : 0u) | (halfBorder(clampY) ? 2u : 0u);
         const auto& words = snapshot.samplers[r].dwords;
-        if ((words[0] & (1u << 19u)) != 0u) proof.coordinateControl[r] |= (1u | (((words[0] >> 27u) & 1u) << 1u) | ((((words[2] >> 20u) & 3u) == 1u ? 1u : 0u) << 2u)) << 2u;
+        const auto usedFilter = (words[2] >> (SamplerMinLod(words[1]) != 0u ? 22u : 20u)) & 3u;
+        if ((words[0] & (1u << 19u)) != 0u) proof.coordinateControl[r] |= (1u | (((words[0] >> 27u) & 1u) << 1u) | ((usedFilter == 1u ? 1u : 0u) << 2u)) << 2u;
         proof.scaledSamplers[r] = proof.coordinateControl[r] == 0u && SamplesScaledIfUnnormalized(sampler, stage == IrShaderStage::Compute) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
     }
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
