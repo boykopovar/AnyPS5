@@ -551,7 +551,7 @@ constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMs
 constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
 constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
 constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
-constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::ViewportIndex; }
+constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::StereoX; }
 constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
 constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
@@ -879,6 +879,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.dispatchThreadLimit);
     writer.Value(result.splitStateLanes);
     writer.Value(result.scratchPoolSlotDwords);
+    writer.Value(result.orderedAppend);
     writer.Value(result.geometryItemDwords);
     writer.Values(std::span<const std::uint32_t>(result.parameterExports));
     writer.List(result.fragmentParameters, [](Writer& out, const FragmentParameter& parameter) {
@@ -954,6 +955,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.dispatchThreadLimit);
     reader.Value(result.splitStateLanes);
     reader.Value(result.scratchPoolSlotDwords);
+    reader.Value(result.orderedAppend);
     reader.Value(result.geometryItemDwords);
     reader.Values(result.parameterExports);
     reader.List(result.fragmentParameters, 10, [](Reader& in, FragmentParameter& parameter) {

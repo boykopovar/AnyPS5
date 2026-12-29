@@ -943,6 +943,7 @@ PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std
         result.pointSize = component == 0u && (control & (1u << 16u)) != 0u;
         result.layer = component == 2u && (control & (1u << 18u)) != 0u;
         result.viewport = component == (gcn ? 3u : 2u) && (control & (1u << 19u)) != 0u;
+        result.stereoX = !gcn && component == 3u && (control & (1u << 24u)) != 0u;
         return result;
     }
     const auto scalar = (vector - 1u) * 4u + component;

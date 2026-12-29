@@ -137,11 +137,6 @@ void TestRejectedArguments() {
     Require(sceAmprCommandBufferSetMarker(&recorder.buffer, nullptr) == invalidArgument);
     Require(sceAmprCommandBufferSetMarkerWithColor(&recorder.buffer, nullptr, &color) == invalidArgument);
     Require(sceAmprCommandBufferSetMarkerWithColor(&recorder.buffer, "frame", nullptr) == invalidArgument);
-    Require(sceAmprCommandBufferPushMarker(nullptr, "frame") == invalidArgument);
-    Require(sceAmprCommandBufferPushMarkerWithColor(nullptr, "frame", color) == invalidArgument);
-    Require(sceAmprCommandBufferSetMarker(nullptr, "frame") == invalidArgument);
-    Require(sceAmprCommandBufferSetMarkerWithColor(nullptr, "frame", &color) == invalidArgument);
-    Require(sceAmprCommandBufferPopMarker(nullptr) == invalidArgument);
     Require(recorder.Offset() == 0 && recorder.Commands() == 0);
 
     const auto rejected = static_cast<std::uint64_t>(static_cast<std::uint32_t>(invalidArgument));
@@ -632,11 +627,12 @@ void TestNopObjectFaults() {
         Require(faults([&] { sceAmprCommandBufferNop(object, 2); }));
         Require(faults([&] { sceAmprCommandBufferNopWithData(object, 2, words.data()); }));
         Require(faults([&] { sceAmprCommandBufferConstructNop(object, 3, payload.data(), static_cast<std::uint32_t>(payload.size()), nullptr); }));
-        if (object == nullptr) return;
         for (const auto& record : recorders) Require(faults([&] { record(object); }));
     };
-    for (const auto& record : recorders) Require(record(nullptr) == invalidArgument);
     requireFaults(nullptr);
+    const auto* const unreadable = reinterpret_cast<const char*>(0x10);
+    Require(faults([&] { sceAmprCommandBufferSetMarker(nullptr, unreadable); }));
+    Require(faults([&] { sceAmprCommandBufferPushMarker(nullptr, unreadable); }));
     requireFaults(reinterpret_cast<Apr::CommandBufferObject*>(0x10));
 
 #ifdef _WIN32
@@ -1065,7 +1061,6 @@ void TestVersionedCounters() {
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 128, size4, 0, store, 0) == invalidArgument);
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 0, 8, 0, store, 0) == invalidArgument);
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 0, size4, 0, 5, 0) == invalidArgument);
-    Require(sceAmprCommandBufferWriteCounter_04_00(nullptr, 0, size4, 0, store, 0) == invalidArgument);
     Require(empty.Offset() == 0 && empty.Commands() == 0);
     Require(sceAmprMeasureCommandSizeWaitOnCounter_04_00(200, size1Offset3, 0, 6, 1, 0, 1) == sizeof(Apr::WaitCommand));
     Require(sceAmprMeasureCommandSizeWaitOnCounter_04_00(0, 8, 0, 0, 0, 0, 0) == rejected);
@@ -1606,7 +1601,13 @@ void TestGatherScatter() {
         Require(sceAmprMeasureCommandSizeReadFileGather(bytes, 0xFFFFFFFF) == 12);
         Require(sceAmprMeasureCommandSizeReadFileGather(bytes, 0x100000000ull) == 12);
     }
-    Require(sceAmprMeasureCommandSizeReadFileGather(0x100000000ull, 0x10000000000ull - 1u) == sizeof(Apr::CompactReadFileGatherCommand));
+    Require(sceAmprMeasureCommandSizeReadFileGather(0xFFFFFFFFull, 0x10000000000ull - 1u) == sizeof(Apr::CompactReadFileGatherCommand));
+    for (const std::uint64_t offset : {std::uint64_t{0}, std::uint64_t{0x3FFFF}, std::uint64_t{0x40000}, std::uint64_t{0x100000000}, std::uint64_t{0x8000000000}}) {
+        Require(sceAmprMeasureCommandSizeReadFileGather(0x100000000ull, offset) == rejected);
+        Require(sceAmprMeasureCommandSizeReadFileGather(0x100000001ull, offset) == rejected);
+    }
+    Require(sceAmprMeasureCommandSizeReadFileScatter(first.data(), 0x100000000ull) == 12);
+    Require(sceAmprMeasureCommandSizeReadFileGatherScatter(first.data(), 0x100000000ull, 0) == 16);
     Require(sceAmprMeasureCommandSizeReadFileGather(4, 0x10000000000ull) == rejected);
     Require(sceAmprMeasureCommandSizeReadFileScatter(first.data(), 0x100000001ull) == rejected);
     Require(sceAmprMeasureCommandSizeReadFileScatter(high, 4) == rejected);
