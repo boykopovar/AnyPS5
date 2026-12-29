@@ -27,6 +27,7 @@
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/SessionState.hpp"
@@ -167,6 +168,7 @@ void BackForwardList::Clear() {
 void BackForwardList::Restore(std::vector<SessionItem> items, std::size_t index) {
     if (!attached) return;
     if (index > items.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: the restored index is past the end");
+    if (!(items.empty() && entries.empty()) && !_ZN3WTF13isMainRunLoopEv()) WTFCrash();
     std::vector<Retained<BackForwardListItem>> restored;
     restored.reserve(items.size());
     for (auto& item : items) {

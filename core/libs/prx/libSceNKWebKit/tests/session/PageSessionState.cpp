@@ -4,14 +4,18 @@
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <semaphore>
 #include <set>
 #include <source_location>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -407,6 +411,56 @@ void TestPageAfterARestoredItem() {
     Require(history.items.size() == 3 && history.items[1].mainFrame.scrollY == 40 && history.items[1].mainFrame.stateObject);
 }
 
+std::binary_semaphore threadIsDone(0);
+bool threadCameBack;
+
+void HoldThread(int) {
+    threadIsDone.release();
+    while (true) std::this_thread::sleep_for(std::chrono::hours(1));
+}
+
+template<typename Call>
+bool EndsOnAnotherThread(Call call) {
+    threadCameBack = false;
+    const auto previous = std::signal(SIGABRT, &HoldThread);
+    std::thread thread([call] {
+        call();
+        threadCameBack = true;
+        threadIsDone.release();
+    });
+    threadIsDone.acquire();
+    std::signal(SIGABRT, previous);
+    if (threadCameBack) thread.join();
+    else thread.detach();
+    return !threadCameBack;
+}
+
+void TestAnotherThread() {
+    const Scene empty;
+    const auto* const emptyPage = empty.page;
+    SessionHistory nothing;
+    const Owned withoutIndex = DataOf(nothing);
+    nothing.currentIndex = 0;
+    const Owned withoutItems = DataOf(nothing);
+    const Owned three = DataOf(SavedThree());
+    Require(EndsOnAnotherThread([&] { WKPageRestoreFromSessionStateWithoutNavigation(emptyPage, three.Get()); }));
+    RequireText(empty.ListText(), kEmptyList);
+    Require(!EndsOnAnotherThread([&] { WKPageRestoreFromSessionStateWithoutNavigation(emptyPage, withoutItems.Get()); }));
+    RequireText(empty.ListText(), kEmptyList);
+
+    const Scene scene;
+    const auto* const page = scene.page;
+    scene.Restore(SavedThree());
+    Require(EndsOnAnotherThread([&] { WKPageRestoreFromSessionStateWithoutNavigation(page, withoutItems.Get()); }));
+    Require(!EndsOnAnotherThread([&] { WKPageRestoreFromSessionStateWithoutNavigation(page, withoutIndex.Get()); }));
+    RequireText(scene.ListText(), kRestoredList);
+
+    const void* copy = nullptr;
+    const bool ends = EndsOnAnotherThread([&] { copy = WKPageCopySessionState(page, nullptr, nullptr); });
+    Require(ends == (program.webKitVersion != WebKitVersion::V610));
+    if (!ends) Require(BytesOf(Owned(copy).Get()) == BytesOf(Owned(WKPageCopySessionState(page, nullptr, nullptr)).Get()));
+}
+
 void TestStateOfData() {
     Require(!WKSessionStateCreateFromData(nullptr) && !WKSessionStateCopyData(nullptr));
     const auto bytes = BytesOf(DataOf(SavedThree()).Get());
@@ -443,6 +497,7 @@ void TestProgram() {
     TestStatesThatChangeNothing();
     TestIndexOfARestoredList();
     TestPageAfterARestoredItem();
+    TestAnotherThread();
 }
 
 }  // namespace

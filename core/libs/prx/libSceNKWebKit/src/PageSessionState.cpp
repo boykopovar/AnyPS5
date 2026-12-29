@@ -50,6 +50,7 @@
  */
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
@@ -103,6 +104,7 @@ extern "C" {
 const void* APS5_VABI WKPageCopySessionState(const void* pageRef, void* context, WKPageSessionStateFilterCallback filter) {
     constexpr std::uintptr_t kReturnsSessionState = 1;
     const auto page = NKWebKit::Retained<NKWebKit::Page>::Share(NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__));
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610 && !_ZN3WTF13isMainRunLoopEv()) WTFCrash();
     const auto flags = reinterpret_cast<std::uintptr_t>(context);
     const SessionFilter sessionFilter(pageRef, reinterpret_cast<void*>(flags & ~kReturnsSessionState), filter);
     const auto list = NKWebKit::Retained<NKWebKit::BackForwardList>::Share(static_cast<NKWebKit::BackForwardList*>(page->backForwardList.Get()));
