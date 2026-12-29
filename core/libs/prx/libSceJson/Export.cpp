@@ -1922,7 +1922,7 @@ const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc_nid_no_patch(const Value* self,
         offset += step;
     }
     LocalString text;
-    Append(text.text, localKey.c_str());
+    Append(text.text, key, localKey.size());
     return _ZNK3sce4Json5Value8getValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(self, &text.text);
 }
 APS5_EXPORT("HwDt5lD9Bfo", _ZNK3sce4Json5ValueixEPKc_nid_no_patch);
