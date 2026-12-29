@@ -65,11 +65,13 @@ static void TestAtan2() {
     for (const auto& value : measured) Require(FT_Atan2_nid_postfix(value.x, value.y) == value.angle);
     constexpr std::int64_t wideX = -0x100000000LL;
     constexpr std::int64_t wideY = 0x100000000LL;
-    if (wideX < std::numeric_limits<FT_Fixed>::min() || wideX > std::numeric_limits<FT_Fixed>::max()
-        || wideY < std::numeric_limits<FT_Fixed>::min() || wideY > std::numeric_limits<FT_Fixed>::max()) {
-        Require(FT_Atan2_nid_postfix(wideX, wideY) == (135 << 16));
-        Require(FT_Atan2_nid_postfix(wideY, wideX) == -(45 << 16));
-    }
+    Require(FT_Atan2_nid_postfix(wideX, wideY) == (135 << 16));
+    Require(FT_Atan2_nid_postfix(wideY, wideX) == -(45 << 16));
+    constexpr std::int64_t large = 1LL << 60;
+    Require(FT_Atan2_nid_postfix(large, large + 1) == (45 << 16));
+    Require(FT_Atan2_nid_postfix(-large, large + 1) == (135 << 16));
+    Require(FT_Atan2_nid_postfix(large, -large - 1) == -(45 << 16));
+    Require(FT_Atan2_nid_postfix(-large, -large - 1) == -(135 << 16));
 }
 
 static void TestLength() {

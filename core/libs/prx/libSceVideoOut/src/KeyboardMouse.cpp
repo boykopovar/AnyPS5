@@ -228,9 +228,10 @@ bool Pad::KeyboardMouse::bindingHeld(std::size_t index) const {
 
 bool Pad::KeyboardMouse::turboOn(std::size_t index) const {
     if (!pressed[index]) return false;
-    const double period = 1.0 / configuration.settings.turboRateHz;
-    const double elapsed = std::max(std::chrono::duration<double>(lastAdvance - pressedAt[index]).count(), 0.0);
-    return std::fmod(elapsed, period) < period / 2.0;
+    const auto elapsed = std::max(lastAdvance - pressedAt[index], Clock::duration::zero());
+    const auto subsecond = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed % std::chrono::seconds{1}).count();
+    const auto phase = (subsecond * configuration.settings.turboRateHz) % 1'000'000'000;
+    return phase < 500'000'000;
 }
 
 std::array<double, 2> Pad::KeyboardMouse::triggerTargets() const {
@@ -293,6 +294,7 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
 
 void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
     if (enabled) setMouseTouch(std::nullopt);
+    if (mouseMode && !enabled) clearMouseGyroMotion();
     if (mouseMode && !enabled && titleReadsMouse) {
         for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
             const auto& binding = configuration.bindings[index];
@@ -316,6 +318,7 @@ void Pad::KeyboardMouse::Release() {
     std::fill(wheelReleaseTimes.begin(), wheelReleaseTimes.end(), Clock::time_point{});
     stickAxes = {};
     triggerAxes = {};
+    clearMouseGyroMotion();
 }
 
 void Pad::KeyboardMouse::SetMouseTouchpad(bool enabled) {
@@ -325,11 +328,13 @@ void Pad::KeyboardMouse::SetMouseTouchpad(bool enabled) {
 
 void Pad::KeyboardMouse::SetMouseGyro(bool enabled) {
     mouseGyro = enabled;
-    if (!enabled) {
-        gyroCountsX = 0.0;
-        gyroCountsY = 0.0;
-        gyroRate = {};
-    }
+    if (!enabled) clearMouseGyroMotion();
+}
+
+void Pad::KeyboardMouse::clearMouseGyroMotion() {
+    gyroCountsX = 0.0;
+    gyroCountsY = 0.0;
+    gyroRate = {};
 }
 
 void Pad::KeyboardMouse::SetViewport(int width, int height) {
@@ -431,6 +436,7 @@ Pad::InputRequests Pad::KeyboardMouse::PadChordRequests(std::uint32_t buttons) {
         const bool held = (buttons & binding.padButtons) == binding.padButtons;
         if (!held || wasHeld) continue;
         if (binding.control == InputControl::ToggleFullscreen) requests.toggleFullscreen = true;
+        if (binding.control == InputControl::ToggleBorderless) requests.toggleBorderless = true;
         if (binding.control == InputControl::TogglePerformanceOverlay) requests.togglePerformanceOverlay = true;
         if (binding.control == InputControl::Screenshot) requests.screenshot = true;
         if (binding.control == InputControl::ShowPadStatus) requests.showPadStatus = true;

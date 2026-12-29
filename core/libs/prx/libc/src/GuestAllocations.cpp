@@ -63,6 +63,7 @@ struct Registry {
     std::vector<ListedBlock> listed;
     std::uint64_t backingSerials = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
+    std::vector<std::weak_ptr<const Range>> carriedPins;
 };
 
 Registry& registry() {
@@ -149,6 +150,15 @@ bool isRetiring(const Range& range) {
         if (range.address < end && begin < range.address + range.bytes) return true;
     }
     return false;
+}
+
+bool carriedPinOver(std::uint64_t begin, std::uint64_t end) {
+    auto& carried = registry().carriedPins;
+    std::erase_if(carried, [](const auto& pin) { return pin.expired(); });
+    return std::any_of(carried.begin(), carried.end(), [&](const auto& pin) {
+        const auto part = pin.lock();
+        return part != nullptr && part->address < end && begin < part->address + part->bytes;
+    });
 }
 
 bool continuesRun(const Range& before, const Range& after) {
@@ -824,6 +834,12 @@ void GuestAllocationsAdd_nid_postfix(void* mutation, void* pointer, std::size_t 
     throw std::runtime_error(message);
 }
 
+void GuestAllocationsCarryPin_nid_no_patch(const std::shared_ptr<const Range>& part) {
+    require(part != nullptr && part->bytes != 0, "a carried pin needs a part of a guest allocation");
+    std::lock_guard lock(registry().mutex);
+    registry().carriedPins.emplace_back(part);
+}
+
 std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix() {
     return std::chrono::steady_clock::now() + pinWait();
 }
@@ -860,6 +876,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     const auto pinned = std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
         const auto [address, bytes] = span;
         const auto end = address + bytes;
+        if (carriedPinOver(address, end)) return true;
         auto it = ranges.upper_bound(address);
         if (it != ranges.begin()) --it;
         for (; it != ranges.end(); ++it) {
@@ -1328,6 +1345,17 @@ std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintp
     std::lock_guard lock(registry().mutex);
     auto range = lookupLocked(address, false);
     if (range == nullptr || !range->HostReadable() || bytes > range->bytes - (address - range->address) || isRetiring(*range)) return nullptr;
+    return range;
+}
+
+std::shared_ptr<const Range> GuestAllocationsReadablePart_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    std::lock_guard lock(registry().mutex);
+    auto range = lookupLocked(address, false);
+    if (range == nullptr || !range->HostReadable() || bytes > range->bytes - (address - range->address)) return nullptr;
+    for (const auto& [begin, end] : registry().retiring) {
+        if (address < end && begin < address + bytes) return nullptr;
+    }
     return range;
 }
 

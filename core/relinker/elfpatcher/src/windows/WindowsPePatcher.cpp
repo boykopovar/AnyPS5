@@ -158,8 +158,17 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
             const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
             const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
             if (relroEnd <= relroStart) continue;
-            const auto size = relroEnd - relroStart;
-            relroRanges.push_back({image.GetRva(relroStart, size), CheckedRva(size)});
+            for (const auto& load : originalHeaders) {
+                if (load.Type != PT_LOAD || load.MemorySize == 0 || (load.Flags & PF_W) == 0) continue;
+                if (load.MemorySize > std::numeric_limits<std::uint64_t>::max() - pageMask - load.MappedAddress) continue;
+                const auto loadStart = load.MappedAddress & ~pageMask;
+                const auto loadEnd = (load.MappedAddress + load.MemorySize + pageMask) & ~pageMask;
+                const auto start = std::max(relroStart, loadStart);
+                const auto end = std::min(relroEnd, loadEnd);
+                if (end <= start) continue;
+                const auto mapped = std::max(start, load.MappedAddress);
+                relroRanges.push_back({CheckedRva(image.GetRva(mapped) - (mapped - start)), CheckedRva(end - start)});
+            }
         }
     }
     report(8500);
