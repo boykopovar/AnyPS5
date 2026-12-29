@@ -36,6 +36,9 @@ void PlanBuilder::Run() {
     for (auto& block : _program.Blocks()) {
         for (IrValue* inst : block->Instructions()) {
             const bool tableLiteral = inst->Opcode() == IrOpcode::ReadConstBuffer && IsRawRead(_program.Resources(), *inst) && _program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index].tableLiteral;
+            if (tableLiteral && !(inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst))) {
+                Fail(_program.Resources(), inst->Flags<MemoryFlags>().pc, "a table literal read cannot be captured by the CPU");
+            }
             if ((inst->Opcode() == IrOpcode::LoadAddressU32 || tableLiteral) && IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
                 Collect(inst, inst->Flags<MemoryFlags>().pc);
             }

@@ -926,6 +926,41 @@ bool ShaderMemory::snapshotCurrent(void* context, std::span<const ShaderRecompil
     return pages && DriverDetail::CaptureRegisteredViewsCurrent(views);
 }
 
+void ShaderMemory::ProvideLinkWords(const ShaderRecompiler::SrtGuestWords& words) {
+    std::size_t at = 0;
+    for (const auto& [address, count] : words.runs) {
+        const auto bytes = static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+        if (count != 0 && address % sizeof(std::uint32_t) == 0 && at + count <= words.words.size() && address <= std::numeric_limits<std::uint64_t>::max() - bytes && !overlapsInitial(address, address + bytes) && place(address, words.words.data() + at, count, true, true)) {
+            for (auto cursor = address; cursor < address + bytes;) {
+                const auto base = cursor & ~static_cast<std::uint64_t>(PageBytes - 1);
+                const auto index = static_cast<std::size_t>((cursor % PageBytes) / sizeof(std::uint32_t));
+                const auto run = static_cast<std::size_t>(std::min<std::uint64_t>((address + bytes - cursor) / sizeof(std::uint32_t), PageWords - index));
+                page(base).kept.SetRun(index, run);
+                cursor += static_cast<std::uint64_t>(run) * sizeof(std::uint32_t);
+            }
+        }
+        at += count;
+    }
+}
+
+bool ShaderMemory::MatchesLinkWords(const ShaderRecompiler::SrtGuestWords& words) const {
+    const auto regions = Regions();
+    std::size_t at = 0;
+    for (const auto& [address, count] : words.runs) {
+        for (std::size_t word = 0; word < count && at + word < words.words.size(); ++word) {
+            const auto wordAddress = address + word * sizeof(std::uint32_t);
+            for (const auto& region : regions) {
+                if (wordAddress < region.guestAddress || wordAddress + sizeof(std::uint32_t) > region.guestAddress + region.bytes.size()) continue;
+                std::uint32_t value;
+                std::memcpy(&value, region.bytes.data() + (wordAddress - region.guestAddress), sizeof(value));
+                if (value != words.words[at + word]) return false;
+            }
+        }
+        at += count;
+    }
+    return true;
+}
+
 bool ShaderMemory::KeepTable(std::uint64_t address) {
     constexpr std::size_t Words = KeepBytes / sizeof(std::uint32_t);
     if (address % sizeof(std::uint32_t) != 0 || address > std::numeric_limits<std::uint64_t>::max() - KeepBytes) return false;

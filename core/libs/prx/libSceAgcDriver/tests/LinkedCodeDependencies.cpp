@@ -301,7 +301,9 @@ void Run(const std::string& mode, std::string_view watch) {
         Table[0] = second;
         const auto capture = AgcDriver::DriverDetail::CaptureInvocation(*memory, *shader, 0, request, invocation, &linking);
         Require(capture != nullptr && linking != nullptr, "the capture after a table change returned nothing");
-        Require(holds(second) && !holds(first), "a table entry changed after the link and the capture kept the old callee");
+        const auto& flat = capture->snapshot.flattenedSrt;
+        Require(holds(first) && !holds(second), "the link changed after the table entry did");
+        Require(std::ranges::find(flat, static_cast<std::uint32_t>(first)) != flat.end() && std::ranges::find(flat, static_cast<std::uint32_t>(second)) == flat.end(), "the flat words captured a table entry that its link did not read");
         return;
     }
     auto original = DriverTestAccess::Insert(shader, request);
