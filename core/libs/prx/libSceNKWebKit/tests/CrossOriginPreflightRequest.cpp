@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -153,7 +154,7 @@ struct Preflight {
         const auto& map = Map(base);
         for (unsigned index = 0; index < map.common.size; ++index) {
             const auto& header = map.common.buffer[index];
-            text += NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key)];
+            text += NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key.Name().value())];
             text += ": " + Contents(header.value.impl) + "\n";
         }
         Require(map.uncommon.size == 0);
@@ -383,6 +384,7 @@ static void TestArguments() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestFields();
     TestCredentials();
     TestReferrer();

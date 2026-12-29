@@ -196,10 +196,8 @@ void conversionTest(const Context& context, std::uint64_t pixelFormat, VkFormat 
         barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
         transfer.Detile(commands, redLow, tenBit, halfFloat, pqWhiteNits);
         readback(commands, fromGuest);
-        if (!pq) {
-            transfer.DetileImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, width, height, ColorTileMode::RenderTarget, redLow, tenBit, halfFloat, layer);
-            readback(commands, fromImage);
-        }
+        transfer.DetileImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, width, height, ColorTileMode::RenderTarget, redLow, tenBit, halfFloat, layer, pqWhiteNits);
+        readback(commands, fromImage);
         batch.SubmitAndWait();
     }
     const auto name = std::string(halfFloat ? "16-bit float " : pq ? "PQ " : tenBit ? "10-bit " : "8-bit ") + (redLow ? "red-low" : "blue-low") + " display from layer " + std::to_string(layer) + " of VkFormat " + std::to_string(static_cast<int>(format));
@@ -207,7 +205,7 @@ void conversionTest(const Context& context, std::uint64_t pixelFormat, VkFormat 
         return std::equal(expected.begin(), expected.end(), actual.begin(), [&](std::byte want, std::byte got) { return std::abs(std::to_integer<int>(want) - std::to_integer<int>(got)) <= (pq ? 1 : 0); });
     };
     Require(matches(fromGuest.Bytes()), "the GPU detile differs from the CPU decode: " + name);
-    Require(pq || matches(fromImage.Bytes()), "the resident image presents other pixels than guest memory: " + name);
+    Require(matches(fromImage.Bytes()), "the resident image presents other pixels than guest memory: " + name);
 }
 
 }

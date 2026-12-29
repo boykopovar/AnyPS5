@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +79,7 @@ static void TestEncloseRectToDevicePixels() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestEnclosingIntRectFromFloatRect();
     TestEnclosingIntRectFromLayoutRect();
     TestEnclosingLayoutRect();

@@ -41,12 +41,15 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -77,9 +80,12 @@ FilePrintStream* RequireFile(FilePrintStream* stream) {
 
 LockedPrintStream* RequireLocked(PrintStream* stream) {
     if (!stream) throw std::invalid_argument("WTF::LockedPrintStream: null stream");
-    auto* locked = reinterpret_cast<LockedPrintStream*>(stream);
-    if (!locked->target) throw std::logic_error("WTF::LockedPrintStream: null target");
-    return locked;
+    return reinterpret_cast<LockedPrintStream*>(stream);
+}
+
+PrintStream* RequireTarget(const LockedPrintStream& locked) {
+    if (!locked.target) throw std::logic_error("WTF::LockedPrintStream: null target");
+    return locked.target;
 }
 
 void APS5_VABI FilePrintStreamCompleteDestructor_nid_no_patch(PrintStream* stream) {
@@ -120,19 +126,23 @@ void APS5_VABI LockedPrintStreamDeletingDestructor_nid_no_patch(PrintStream*) {
 void APS5_VABI LockedPrintStreamVprintf_nid_no_patch(PrintStream* stream, const char* format, VaList* args) {
     auto* locked = RequireLocked(stream);
     std::lock_guard guard(locked->lock);
-    Slot<Vprintf>(locked->target, Jsc::WtfAbi::PrintStreamVprintf)(locked->target, format, args);
+    PrintStream* target = RequireTarget(*locked);
+    Slot<Vprintf>(target, Jsc::WtfAbi::PrintStreamVprintf)(target, format, args);
 }
 
 void APS5_VABI LockedPrintStreamFlush_nid_no_patch(PrintStream* stream) {
     auto* locked = RequireLocked(stream);
     std::lock_guard guard(locked->lock);
-    Slot<Flush>(locked->target, Jsc::WtfAbi::PrintStreamFlush)(locked->target);
+    PrintStream* target = RequireTarget(*locked);
+    Slot<Flush>(target, Jsc::WtfAbi::PrintStreamFlush)(target);
 }
 
 PrintStream* APS5_VABI LockedPrintStreamBegin_nid_no_patch(PrintStream* stream) {
     auto* locked = RequireLocked(stream);
-    locked->lock.lock();
-    return locked->target;
+    std::unique_lock guard(locked->lock);
+    PrintStream* target = RequireTarget(*locked);
+    guard.release();
+    return target;
 }
 
 void APS5_VABI LockedPrintStreamEnd_nid_no_patch(PrintStream* stream) {
@@ -170,18 +180,41 @@ PrintStream* LockedFileData() {
     return reinterpret_cast<PrintStream*>(lockedFileData);
 }
 
-void SetDefaultDataFile() {
-    auto* file = new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow};
+void InstallDataFile(FilePrintStream* file) {
+    static auto* const locked = new (lockedFileData) LockedPrintStream{LockedPrintStreamVtable + 2, {}, nullptr};
+    std::lock_guard guard(locked->lock);
     if (PrintStream* previous = dataFile.load(std::memory_order_acquire)) Slot<Flush>(previous, Jsc::WtfAbi::PrintStreamFlush)(previous);
-    auto* locked = new (lockedFileData) LockedPrintStream{};
-    locked->vtable = LockedPrintStreamVtable + 2;
     locked->target = reinterpret_cast<PrintStream*>(file);
     dataFile.store(LockedFileData(), std::memory_order_release);
+}
+
+void SetDefaultDataFile() {
+    static auto* const file = new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow};
+    InstallDataFile(file);
 }
 
 void InitializeLogFileOnce() {
     if (dataFile.load(std::memory_order_acquire)) return;
     SetDefaultDataFile();
+}
+
+std::string DataFilePath(const char* path) {
+    constexpr std::size_t MaxPathLength = 1024;
+    constexpr int GuestNameTooLong = 63;
+    std::string text;
+    std::size_t capacity = MaxPathLength + 1;
+    const int savedErrno = errno;
+    int error = CopyGuestString_nid_no_patch(path, capacity, text);
+    while (error == GuestNameTooLong) error = CopyGuestString_nid_no_patch(path, capacity *= 2, text);
+    errno = savedErrno;
+    if (error) GuestFault_nid_no_patch("_ZN3WTF11setDataFileEPKc");
+    const std::size_t format = text.find("%pid");
+    if (format == std::string::npos) return text;
+    std::string result = text.substr(0, std::min(format, MaxPathLength));
+    const std::string process = std::to_string(getpid_nid_postfix());
+    const std::size_t available = MaxPathLength - result.size();
+    if (process.size() < available) return result + process + text.substr(format + 4, available - process.size());
+    return result + process.substr(0, available ? available - 1 : 0);
 }
 
 void RequireGuestCopy(bool copied, int savedErrno, const char* message) {
@@ -221,6 +254,19 @@ void APS5_VABI _ZN3WTF11setDataFileEOSt10unique_ptrINS_11PrintStreamESt14default
     PrintStream* const released = nullptr;
     RequireGuestCopy(GuestCopyOut_nid_no_patch(&file->pointer, &released, sizeof(released)), savedErrno, "WTF::setDataFile: unwritable unique_ptr");
     dataFile.store(stream, std::memory_order_release);
+}
+
+void WtfSetDataFilePath_nid_no_patch(const char* path) {
+    constexpr int Unbuffered = 2;
+    if (!path) return SetDefaultDataFile();
+    const std::string opened = DataFilePath(path);
+    Jsc::WtfAbi::FilePrintStreamPtr file{};
+    _ZN3WTF15FilePrintStream4openEPKcS2_(&file, opened.c_str(), "w");
+    const std::string message = file.pointer ? "*** DataLog output to \"" + opened + "\" ***\n" : "Warning: Could not open DataLog file " + opened + " for writing.\n";
+    fputs_nid_postfix(message.c_str(), &_Stderr_nid_postfix);
+    if (!file.pointer) return SetDefaultDataFile();
+    setvbuf_nid_postfix(file.pointer->file, nullptr, Unbuffered, 0);
+    InstallDataFile(file.pointer);
 }
 
 Jsc::WtfAbi::FilePrintStreamPtr* APS5_VABI _ZN3WTF15FilePrintStream4openEPKcS2_(Jsc::WtfAbi::FilePrintStreamPtr* result, const char* filename, const char* mode) {
