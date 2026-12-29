@@ -143,6 +143,7 @@ private:
         if (mesh == nullptr) return;
         for (const auto value : {mesh->inputPrimitive, mesh->primitivesPerGroup, mesh->verticesPerGroup, mesh->maxVertices, mesh->maxPrimitives, mesh->threadsPerGroup, mesh->ldsSizeDwords, mesh->provokingVertex, mesh->esgsItemSize, mesh->outputPrimitiveSize, mesh->verticesPerPrimitive}) append(key, value);
         if (request.graphics->tessellation) append(key, 0x63617074ull);
+        append(key, request.graphics->meshLayerLocation);
         const auto& barycentrics = request.graphics->meshBarycentrics;
         append(key, barycentrics.has_value());
         if (!barycentrics.has_value()) return;
@@ -308,6 +309,7 @@ private:
         append(key, std::bit_cast<std::uint32_t>(value.pointSize));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMin));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMax));
+        append(key, value.instanceStepRate);
         if (value.resourcesNum > value.resources.size()) throw std::runtime_error("Shader cache: invalid vertex resource count");
         append(key, value.resourcesNum);
         for (std::uint32_t i = 0; i < value.resourcesNum; ++i) {

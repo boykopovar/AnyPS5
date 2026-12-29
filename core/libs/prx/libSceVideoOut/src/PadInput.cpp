@@ -18,6 +18,7 @@
 #include "prx/libScePad/include/PadTriggerEffect.hpp"
 #include "prx/libSceVideoOut/include/PadStatusSdl.hpp"
 #include "prx/libSceVideoOut/include/DualSenseHaptics.hpp"
+#include "prx/libSceVideoOut/include/DualSenseMicrophone.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
@@ -36,6 +37,7 @@
 #include "prx/libSceVideoOut/include/HostVolumeInput.hpp"
 #include "prx/libScePad/include/HostVolumeSettings.hpp"
 #include "prx/libScePad/include/HostVolumeControl.hpp"
+#include "prx/libScePad/include/HostAudioInControl.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 
 namespace {
@@ -181,6 +183,8 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].lightBar.Reset();
     slots[slot].triggerEffect.Reset();
     openStatus(slot);
+    if (SDL_GameControllerGetType(gc) == SDL_CONTROLLER_TYPE_PS5) sendMicrophoneMute(slot, false);
+    else observeMicrophoneMute(slot, false);
     slots[slot].identify = Pad::IdentifyScheduler{};
     const char* name = SDL_GameControllerName(gc);
     slots[slot].kind = PadKindFromSdl(SDL_GameControllerGetType(gc));
@@ -244,6 +248,7 @@ void PadInput::pollStatus(int slot) {
         DualSenseStatus::TriggerStatus status;
         if (!DualSenseStatus::Parse(report.data(), static_cast<std::size_t>(read), status)) continue;
         PadPublishTriggerStatus_nid_postfix(slot, status.leftEffect, status.leftStatus, status.rightEffect, status.rightStatus);
+        observeMicrophoneMute(slot, status.microphoneMuted);
     }
 }
 
@@ -253,6 +258,29 @@ void PadInput::closeStatus(int slot) {
     if (slots[slot].statusHid == nullptr) return;
     SDL_hid_close(slots[slot].statusHid);
     slots[slot].statusHid = nullptr;
+}
+
+void PadInput::sendMicrophoneMute(int slot, bool muted) {
+    const auto effect = DualSenseMicrophone::MuteEffect(muted);
+    if (SDL_GameControllerSendEffect(slots[slot].controller, effect.data(), static_cast<int>(effect.size())) != 0) {
+        APS5_LOG_ERR("Pad: could not %s the DualSense microphone (slot %d): %s", muted ? "mute" : "unmute", slot, SDL_GetError());
+        return;
+    }
+    if (slot == 0) hapticsMicrophoneMuted = muted;
+    if (slots[slot].statusHid == nullptr) observeMicrophoneMute(slot, muted);
+}
+
+void PadInput::observeMicrophoneMute(int slot, bool muted) {
+    if (slots[slot].microphoneMuted == muted) return;
+    slots[slot].microphoneMuted = muted;
+    if (slot == 0) HostAudioInSetControllerMute_nid_no_patch(muted);
+    APS5_LOG_OUT("Pad: the DualSense microphone is %s (slot %d)", muted ? "muted" : "unmuted", slot);
+}
+
+void PadInput::pressMuteButton(int slot) {
+    if (SDL_GameControllerGetType(slots[slot].controller) != SDL_CONTROLLER_TYPE_PS5) return;
+    if (appliedMapping->ControllerButton(slot, SDL_CONTROLLER_BUTTON_MISC1).has_value()) return;
+    sendMicrophoneMute(slot, !slots[slot].microphoneMuted);
 }
 
 void PadInput::openHaptics(SDL_GameController* controller) {
@@ -286,7 +314,7 @@ void PadInput::streamHaptics() {
         hapticsRunning = false;
         return false;
     };
-    if (!write(DualSenseHaptics::PowerReport(sequence++))) return;
+    if (!write(DualSenseHaptics::PowerReport(sequence++, hapticsMicrophoneMuted))) return;
     auto next = std::chrono::steady_clock::now() - DualSenseHaptics::ReportInterval;
     while (hapticsRunning) {
         std::array<std::int8_t, DualSenseHaptics::SamplesBytes> samples{};
@@ -296,7 +324,7 @@ void PadInput::streamHaptics() {
         PreciseSleepUntil(next);
         if (const auto due = hapticsReconfigureAt.load(); due != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= due) {
             hapticsReconfigureAt = 0;
-            if (!write(DualSenseHaptics::PowerReport(sequence++))) return;
+            if (!write(DualSenseHaptics::PowerReport(sequence++, hapticsMicrophoneMuted))) return;
         }
         if (!write(DualSenseHaptics::Report(sequence++, counter++, samples))) return;
     }
@@ -319,6 +347,10 @@ void PadInput::closeController(int slot) {
     if (slot == 0) closeHaptics();
     if (slots[slot].controller == nullptr) return;
     controllerAssignment.Disconnect(slot);
+    if (slots[slot].microphoneMuted && SDL_GameControllerGetType(slots[slot].controller) == SDL_CONTROLLER_TYPE_PS5) {
+        const auto effect = DualSenseMicrophone::MuteEffect(false);
+        SDL_GameControllerSendEffect(slots[slot].controller, effect.data(), static_cast<int>(effect.size()));
+    }
     SDL_GameControllerClose(slots[slot].controller);
     slots[slot].controller = nullptr;
     slots[slot].instanceId = -1;
@@ -694,6 +726,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
                     else if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = event.caxis.value;
                 } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
                     const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
+                    if (button == SDL_CONTROLLER_BUTTON_MISC1 && event.type == SDL_CONTROLLERBUTTONDOWN) pressMuteButton(slot);
                     if (slots[slot].readTogether[button] != 0) readPolled(slot, slots[slot].readTogether[button]);
                     else slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
                 }

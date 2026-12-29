@@ -18,6 +18,10 @@ target_include_directories(agc_driver_recorder_tests PRIVATE
 
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/Recorder.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(agc_driver_recorder_tests PRIVATE $<$<CONFIG:Release>:-O1>)
+endif()
+
 target_link_libraries(agc_driver_recorder_tests PRIVATE
         libSceAgc
         libkernel
@@ -712,6 +716,12 @@ if(BUILD_TESTING)
     set_tests_properties(agc_draw_index_flush PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_draw_index_flush PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_draw_snapshot_bindings COMMAND agc_driver_recorder_tests --draw-snapshot-bindings-only)
+    set_tests_properties(agc_draw_snapshot_bindings PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(agc_draw_snapshot_bindings PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_draw_inputs_in_place COMMAND agc_driver_recorder_tests --draw-inputs-in-place-only)

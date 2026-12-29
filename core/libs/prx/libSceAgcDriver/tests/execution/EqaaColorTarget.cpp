@@ -310,7 +310,13 @@ int main() {
         const auto covered = std::count(eqaaTexels.begin(), eqaaTexels.end(), std::uint8_t{255});
         Require(covered > 0 && covered < static_cast<std::ptrdiff_t>(eqaaTexels.size()), "the EQAA resolve holds no fully covered or no uncovered texels");
 
-        auto sliceDifferences = SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceVolumeAttrib3, "3D target");
+        Block volume(msaaTexels.size() * 2u);
+        std::memset(volume.data, Untouched, volume.bytes);
+        const auto resolved = Resolve(*device, msaa, volume, 0u, TwoSliceVolumeAttrib3);
+        const std::span<const std::uint8_t> slices(resolved);
+        auto sliceDifferences = Differences("3D target slice 0 after a CB resolve into it", slices.first(msaaTexels.size()), msaaTexels);
+        sliceDifferences += Differences("3D target slice 1 after a CB resolve into slice 0", slices.subspan(msaaTexels.size()), std::vector<std::uint8_t>(msaaTexels.size(), Untouched));
+        sliceDifferences += SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceVolumeAttrib3, "3D target");
         sliceDifferences += SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceArrayAttrib3, "2D array target");
         Require(sliceDifferences.empty(), sliceDifferences);
 
