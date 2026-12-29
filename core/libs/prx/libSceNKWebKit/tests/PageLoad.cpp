@@ -1895,6 +1895,61 @@ void TestPresentation() {
     }
 }
 
+void APS5_VABI StopTheLoop(void*) {
+    WKRunLoopStopMain();
+}
+
+struct NestedLoop {
+    Scene& scene;
+    const Presentation& inside;
+
+    void Run(const std::string& name) const {
+        scene.Add(name);
+        inside.Ask();
+        WKRunLoopCallOnMainThread(&StopTheLoop, nullptr);
+        WKRunLoopRunMain();
+        scene.Add(name + " ends");
+    }
+
+    static void APS5_VABI InATask(void* context) { static_cast<const NestedLoop*>(context)->Run("loop"); }
+    static void APS5_VABI InAnAnswer(const void* error, void* context) {
+        Require(!error);
+        static_cast<const NestedLoop*>(context)->Run("answer");
+    }
+};
+
+void TestPresentationInANestedLoop() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        Scene scene("a presentation in a nested loop");
+        Scene other("a presentation beside a nested loop", false, scene.page);
+        for (auto* opened : {&scene, &other}) {
+            opened->Load("<p>text");
+            opened->Turn();
+            opened->TakeEvents();
+        }
+        const Presentation inside{scene, "inside"};
+        const Presentation behind{other, "behind"};
+        NestedLoop nested{scene, inside};
+        WKRunLoopCallOnMainThread(&NestedLoop::InATask, &nested);
+        WKRunLoopCallOnMainThread(&TaskRan, &scene);
+        scene.Turn();
+        RequireEvents(scene, "\nloop\ninside\ntask\nloop ends");
+
+        WKPageCallAfterNextPresentationUpdate(scene.page, &nested, &NestedLoop::InAnAnswer);
+        const Presentation last{scene, "last"};
+        behind.Ask();
+        WKRunLoopCallOnMainThread(&TaskRan, &scene);
+        WKRunLoopCallOnMainThread(&TaskRan, &other);
+        scene.Turn();
+        RequireEvents(scene, "\nanswer\ninside\ntask\nanswer ends");
+        RequireEvents(other, "\ntask\nbehind");
+        last.Ask();
+        scene.Turn();
+        RequireEvents(scene, "\nlast");
+    }
+}
+
 std::string LivePages() {
     WKContextStatistics statistics{9, 9, 9};
     WKContextGetGlobalStatistics(&statistics);
@@ -4108,6 +4163,7 @@ int main() {
     TestDiagnosticLogging();
     TestPageEndedByItsLog();
     TestPresentation();
+    TestPresentationInANestedLoop();
     TestFrameHandles();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
