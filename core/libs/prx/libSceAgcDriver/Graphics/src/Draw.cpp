@@ -2917,15 +2917,13 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         Require(*highest <= context.limits.maxDrawIndexedIndexValue, "index exceeds the device's indexed draw limit");
         inputs.maxIndex = *highest;
         inputs.minIndex = lowest;
-        const auto indexSpan = import != nullptr ? std::span<const std::byte>(reinterpret_cast<const std::byte*>(draw.indexAddress), static_cast<std::size_t>(indexBytes)) : copy.buffer->Bytes().first(static_cast<std::size_t>(indexBytes));
-        const auto holdsRestart = [&] {
+        if (skipRestart && state.stages.mesh) {
+            const auto indexSpan = import != nullptr ? std::span<const std::byte>(reinterpret_cast<const std::byte*>(draw.indexAddress), static_cast<std::size_t>(indexBytes)) : copy.buffer->Bytes().first(static_cast<std::size_t>(indexBytes));
             const auto last = import != nullptr ? InPlaceIndexRange(*context.recorder, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, false).highest : DrawIndexRange(indexSpan, draw.indexSize, false)->highest;
-            return last == (draw.indexSize == 2 ? 0xffffu : std::numeric_limits<std::uint32_t>::max());
-        };
-        if (skipRestart && state.stages.mesh && holdsRestart()) {
-            if (!listTopology) {
+            const bool holdsRestart = last == (draw.indexSize == 2 ? 0xffffu : std::numeric_limits<std::uint32_t>::max());
+            if (holdsRestart && !listTopology) {
                 inputs.restartTable = MeshStripRestartTable(indexSpan, draw.indexSize);
-            } else {
+            } else if (holdsRestart) {
                 if (args != nullptr && args->capturedRecords) {
                     inputs.result = DrawResult::NeedsIndividualRecords;
                     return inputs;
