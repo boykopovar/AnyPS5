@@ -40,7 +40,7 @@ constexpr std::uint32_t GreaterEqualWrite = 0x66u;
 constexpr std::uint32_t AlwaysTest = 0x72u;
 constexpr std::size_t Shaders = 12;
 
-constexpr std::size_t BlockCount = 5;
+constexpr std::size_t BlockCount = 6;
 using Block = std::array<std::uint32_t, BlockBytes / 4u>;
 Block* Blocks = nullptr;
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{0xe0382000, 0x80020005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000};
@@ -69,9 +69,11 @@ void Register(RegisteredShader& registered, const void* code, std::uint32_t byte
 struct PixelProgram {
     const std::uint32_t* code = nullptr;
     std::uint32_t texel = 0;
+    const void* stored = nullptr;
+    std::uint32_t word = 0;
 };
 
-PixelProgram NewPixelProgram() {
+PixelProgram NewPixelProgram(const void* stored = nullptr) {
     const auto index = registeredPixels++;
     Require(index < Shaders, "the test registers more pixel programs than it has room for");
     auto& code = Programs[index];
@@ -81,11 +83,15 @@ PixelProgram NewPixelProgram() {
         code[at++] = 0x7e0002ffu | ((4u + vgpr) << 17u);
         code[at++] = std::bit_cast<std::uint32_t>(static_cast<float>(level) / 255.0f);
     }
+    if (stored != nullptr) {
+        code[at++] = 0xe0700000u;
+        code[at++] = 0x80000400u;
+    }
     code[at++] = 0xf800180fu;
     code[at++] = 0x07060504u;
     code[at++] = 0xbf810000u;
     Register(PixelShaders[index], code.data(), static_cast<std::uint32_t>(at * sizeof(std::uint32_t)), 1);
-    return {code.data(), level * 0x01010101u};
+    return {code.data(), level * 0x01010101u, stored, code[1]};
 }
 
 void SetRegister(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::uint32_t offset, std::uint32_t value) {
@@ -110,12 +116,12 @@ void Draw(const PixelProgram& program, const void* colorMemory, const void* dept
     const auto extent = (Height << 16u) | Width;
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
-        {0x1b3, 0x300}, {0x1b4, 0x300}, {0x1b6, 0}, {0x207, 0}, {0x200, depthMemory != nullptr ? depthControl : 0u}, {0x203, 0},
+        {0x1b3, 0x300}, {0x1b4, 0x300}, {0x1b6, 0}, {0x207, 0}, {0x200, depthMemory != nullptr ? depthControl : 0u}, {0x203, program.stored != nullptr ? 0x400u : 0u},
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
-        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x8e, program.stored != nullptr ? 0u : 0xfu}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4},
         {0x318, static_cast<std::uint32_t>(color >> 8u)}, {0x390, static_cast<std::uint32_t>(color >> 40u)},
         {0x31b, 0}, {0x31c, 0x8028}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b8, 0x4dc6c000},
@@ -136,7 +142,12 @@ void Draw(const PixelProgram& program, const void* colorMemory, const void* dept
     for (const auto& [offset, value] : context) SetRegister(words, SetContextReg, offset, value);
     SetRegister(words, SetShReg, 0x008, static_cast<std::uint32_t>(pixel >> 8u));
     SetRegister(words, SetShReg, 0x009, static_cast<std::uint32_t>(pixel >> 40u));
-    SetRegister(words, SetShReg, 0x00b, 0u);
+    SetRegister(words, SetShReg, 0x00b, program.stored != nullptr ? 4u << 1u : 0u);
+    if (program.stored != nullptr) {
+        const auto stored = AddressOf(program.stored);
+        const std::array<std::uint32_t, 4> buffer{static_cast<std::uint32_t>(stored), static_cast<std::uint32_t>((stored >> 32u) & 0xffffu), 16u, 0x31016facu};
+        for (std::uint32_t i = 0; i < buffer.size(); ++i) SetRegister(words, SetShReg, 0x00c + i, buffer[i]);
+    }
     SetRegister(words, SetShReg, 0x0c8, static_cast<std::uint32_t>(vertex >> 8u));
     SetRegister(words, SetShReg, 0x0c9, static_cast<std::uint32_t>(vertex >> 40u));
     SetRegister(words, SetShReg, 0x08b, 4u << 1u);
@@ -195,7 +206,8 @@ void Run() {
     auto& once = Blocks[1];
     auto& twice = Blocks[2];
     auto& late = Blocks[3];
-    auto& depth = Blocks[4];
+    auto& stored = Blocks[4];
+    auto& depth = Blocks[5];
     const auto known = NewPixelProgram();
     for (int frame = 0; frame < 3; ++frame) {
         DrawUntilReady(known, redrawn.data());
@@ -204,6 +216,17 @@ void Run() {
     RequireFilled(redrawn, known.texel, "a target drawn in every frame with a shader that is ready");
 
     PixelProgram program;
+    const auto withoutTarget = WhileShadersWait([&] {
+        program = NewPixelProgram(stored.data());
+        Draw(program, redrawn.data(), depth.data(), GreaterEqual);
+    });
+    Require(withoutTarget == 0, "a draw that writes only a buffer was skipped while its shader was still being prepared");
+    std::uint32_t word = 0;
+    AgcDriver::GuestMemory::Read(AddressOf(stored.data()), std::as_writable_bytes(std::span(&word, 1u)), 1);
+    Require(word == program.word, "a draw that writes only a buffer, whose shader was still being prepared, left " + std::to_string(word) + " there, expected " + std::to_string(program.word));
+    RequireFilled(redrawn, known.texel, "a target whose color writes are masked off");
+    Flip();
+
     WhileShadersWait([&] {
         program = NewPixelProgram();
         Draw(program, once.data());
