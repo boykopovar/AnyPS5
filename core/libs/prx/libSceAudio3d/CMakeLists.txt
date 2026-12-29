@@ -1,4 +1,4 @@
-add_library(libSceAudio3d SHARED EXCLUDE_FROM_ALL Export.cpp)
+add_library(libSceAudio3d SHARED EXCLUDE_FROM_ALL Export.cpp ../libSceAudioOut/src/AudioOut2Spatial.cpp)
 target_include_directories(libSceAudio3d PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libSceAudio3d PRIVATE libSceAudioOut libkernel_sys)
 configure_windows_unwind(libSceAudio3d)
@@ -43,7 +43,7 @@ if(BUILD_TESTING)
         set_tests_properties(guest_audio3d_speaker_array PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudio3d>")
     endif()
-    add_test_executable(guest_audio3d_mixer_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudio3dMixer.cpp)
+    add_test_executable(guest_audio3d_mixer_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudio3dMixer.cpp ../libSceAudioOut/src/AudioOut2Spatial.cpp)
     target_include_directories(guest_audio3d_mixer_tests PRIVATE
         ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_audio3d_mixer_tests PRIVATE libc)
