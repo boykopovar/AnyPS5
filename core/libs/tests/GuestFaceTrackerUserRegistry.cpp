@@ -1,9 +1,17 @@
 #include "prx/libSceFaceTracker/include/Api.hpp"
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -49,6 +57,49 @@ std::uint64_t ReadU64(const std::uint8_t* p) {
     std::memcpy(&v, p, sizeof(v));
     return v;
 }
+
+class SplitPage {
+public:
+    SplitPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0);
+        size = static_cast<std::size_t>(page);
+        void* mapped = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<std::uint8_t*>(mapped);
+#endif
+    }
+
+    ~SplitPage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size * 2);
+#endif
+    }
+
+    void SetSecondWritable(bool writable) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base + size, size, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(base + size, size, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0);
+#endif
+    }
+
+    std::uint8_t* FirstEnd() const { return base + size; }
+
+private:
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+};
 
 }
 
@@ -142,5 +193,22 @@ int main() {
     Require(sceFaceTrackerRegisterUser(12, feature.data(), 16, context.data()) == kErrInvalid && errno == 71);
     Require(entries[0] == 0);
     Require(sceFaceTrackerUnregisterUser(9, context.data()) == kErrInvalid && errno == 71);
+
+    std::vector<std::uint8_t> guardContext(kContextSize, 0);
+    guardContext[kInitFlag] = 1;
+    SplitPage split;
+    auto* const guardEntry = split.FirstEnd() - 4;
+    const std::array<std::uint8_t, kUserEntryStride> original{};
+    std::memcpy(guardEntry, original.data(), original.size());
+    split.SetSecondWritable(false);
+    WritePtr(guardContext.data() + kUserDb + kUserDbEntries, guardEntry);
+    WritePtr(guardContext.data() + kUserDb + kUserDbFeatures, features.data());
+    WriteI32(guardContext.data() + kUserDb + kUserDbCount, 1);
+    errno = 71;
+    Require(sceFaceTrackerRegisterUser(21, feature.data(), 16, guardContext.data()) == kErrInvalid && errno == 71);
+    Require(std::memcmp(guardEntry, original.data(), original.size()) == 0);
+    split.SetSecondWritable(true);
+    Require(sceFaceTrackerRegisterUser(21, feature.data(), 16, guardContext.data()) == 0);
+    Require(guardEntry[0] == 1 && ReadI32(guardEntry + 8) == 21);
     return 0;
 }

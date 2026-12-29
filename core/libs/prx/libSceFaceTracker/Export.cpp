@@ -123,7 +123,11 @@ bool WriteUserEntry(const void *context, int32_t index, const std::array<std::ui
     if (!CopyFieldIn(context, kUserDb + kUserDbEntries, &entries, sizeof(entries))) return false;
     void *address = nullptr;
     if (!OffsetPointer(entries, static_cast<std::size_t>(index) * kUserEntryStride, address)) return false;
-    return CopyOut(address, entry.data(), entry.size());
+    std::array<std::uint8_t, kUserEntryStride> previous{};
+    if (!CopyIn(previous.data(), address, previous.size())) return false;
+    if (CopyOut(address, entry.data(), entry.size())) return true;
+    CopyOut(address, previous.data(), previous.size());
+    return false;
 }
 
 bool UserFeatureBlock(const void *context, int32_t index, std::uint8_t *&block) {
