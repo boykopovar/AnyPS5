@@ -2153,9 +2153,42 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyTargetOptionsField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool wave32 : {false, true}) {
+        for (const bool shuffle : {false, true}) {
+            for (const bool others : {false, true}) {
+                RecompileRequest request{};
+                request.target.pixelWave32Subgroups = wave32;
+                request.target.spannedShuffleThroughMemory = shuffle;
+                request.target.robustBufferAccess2 = others;
+                request.target.exactRobustLoads = others;
+                request.target.waveLdsMemoryBarriers = others;
+                request.target.deviceScopeLdsMemoryBarriers = others;
+                request.target.ldsLockFences = others;
+                request.target.deviceAtomicWorkgroupMemoryBarriers = others;
+                request.target.meshWindowBuffer = others;
+                request.target.float16HostNans = others;
+                request.target.meshInlineFunctions = others;
+                request.target.spannedAnySubgroup = others;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (wave32 || shuffle));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.pixelWave32Subgroups == wave32 && replay.request.target.spannedShuffleThroughMemory == shuffle);
+                Require(replay.request.target.robustBufferAccess2 == others && replay.request.target.exactRobustLoads == others && replay.request.target.waveLdsMemoryBarriers == others);
+                Require(replay.request.target.deviceScopeLdsMemoryBarriers == others && replay.request.target.ldsLockFences == others && replay.request.target.deviceAtomicWorkgroupMemoryBarriers == others);
+                Require(replay.request.target.meshWindowBuffer == others && replay.request.target.float16HostNans == others && replay.request.target.meshInlineFunctions == others && replay.request.target.spannedAnySubgroup == others);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
+    VerifyTargetOptionsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
