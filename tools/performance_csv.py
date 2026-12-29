@@ -29,6 +29,7 @@ def configuration_cell(value):
 INTERVAL_UNITS = {
     "count": "count", "total_ms": "ms", "mean_ms": "ms", "p50_ms": "ms", "p90_ms": "ms", "p95_ms": "ms",
     "p99_ms": "ms", "p99_9_ms": "ms", "max_ms": "ms", "one_pct_low_fps": "fps",
+    "one_pct_low_samples": "count",
     "hitches_50ms": "count", "hitches_100ms": "count",
     "hitches_50ms_per_min": "events/min", "hitches_100ms_per_min": "events/min",
 }
