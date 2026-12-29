@@ -3041,7 +3041,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         } else GuestMemory::CheckRange(source, bytes, 1);
         RequireNoMultisampleTarget(begin, bytes, "a vertex buffer read", DepthReadCause::Reuse);
         const auto bindingLimit = VertexCopyGrowEnd(state, end, rangeBindingEnd[range]);
-        const bool safeBindingTail = bindingLimit == rangeBindingEnd[range] && (bindingBytes == bytes || (context.recorder != nullptr && vertexCopyTailReadable(*context.recorder, begin, bytes, bindingBytes)));
+        const bool safeBindingTail = bindingLimit == rangeBindingEnd[range] && (bindingBytes == bytes || GuestMemory::Accessible(source, bindingBytes));
         if (safeBindingTail) {
             if (const auto* import = InPlaceDrawInput(context, begin, bytes, plan.alignments[range], &inputs.vertexInputBehindGpuWrite, bytes - std::min(rangeFrom[range], bytes), reads, bindingBytes)) {
                 rangeHandles.push_back(import->buffer);
