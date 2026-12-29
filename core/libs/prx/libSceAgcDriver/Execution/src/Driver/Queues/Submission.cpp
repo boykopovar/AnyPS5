@@ -179,7 +179,7 @@ bool EopRelease(std::span<const std::uint32_t> words) {
 }
 
 bool ScannedPacket(std::uint32_t header, std::uint32_t opcode) {
-    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u || opcode == 0x40u || opcode == 0x50u || opcode == 0x83u;
+    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u || opcode == 0x1eu || opcode == 0x40u || opcode == 0x50u || opcode == 0x83u;
 }
 
 template<typename TAction>
@@ -1583,7 +1583,7 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
         }
         return;
     }
-    if (opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
+    if (opcode == 0x1e || opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
         for (const auto& store : Pm4::DecodeStores(packet)) submission.storedRanges.emplace_back(store.address, store.address + store.bytes);
         return;
     }
