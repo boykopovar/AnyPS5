@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/WtfUtf8Error.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <array>
@@ -14,7 +15,7 @@ namespace {
 
 constexpr std::uint32_t Sdk1000 = 0x10000000;
 constexpr unsigned StrictConversion = 1;
-constexpr unsigned MaxUtf16Length = 0x7fffffff / 3;
+constexpr unsigned MaxUtf16Length = 715827882;
 
 void Check(bool value, int line) {
     if (!value) {
@@ -57,7 +58,10 @@ void TestErrors(bool hasNone) {
     require(Call(fromUtf16, endsWithLead.data(), 2u, StrictConversion), 3);
     require(Call(fromUtf16, loneTrail.data(), 1u, StrictConversion), 2);
     require(Call(fromUtf16, loneTrail.data(), MaxUtf16Length + 1, StrictConversion), 1);
-    require(Call(fromLatin1, reinterpret_cast<const unsigned char*>("a"), 0xffffffffu), 1);
+    const unsigned maxLatin1Length = hasNone ? 715827882 : 1073741823;
+    Require(NKWebKit::WtfAbi::MaxUtf8SourceLength(false) == MaxUtf16Length);
+    Require(NKWebKit::WtfAbi::MaxUtf8SourceLength(true) == maxLatin1Length);
+    require(Call(fromLatin1, reinterpret_cast<const unsigned char*>("a"), maxLatin1Length + 1), 1);
 
     StringPrintStream stream;
     stream.next = 0x80000000u;

@@ -13,4 +13,10 @@ inline std::uint32_t ProgramNumber(UTF8ConversionError error) {
     return ProgramWebKitVersion() == WebKitVersion::V616 ? number - 1 : number;
 }
 
+inline unsigned MaxUtf8SourceLength(bool is8Bit) {
+    constexpr unsigned MaxLength = 0x7FFFFFFF;
+    const bool needsTwoBytes = is8Bit && ProgramWebKitVersion() == WebKitVersion::V616;
+    return MaxLength / (needsTwoBytes ? 2 : 3);
+}
+
 }  // namespace NKWebKit::WtfAbi

@@ -359,6 +359,7 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::CStringBuffer;
 using NKWebKit::WtfAbi::ExpectedCString;
+using NKWebKit::WtfAbi::MaxUtf8SourceLength;
 using NKWebKit::WtfAbi::UTF8ConversionError;
 
 constexpr unsigned MaxStringLength = 0x7FFFFFFF;
@@ -951,7 +952,7 @@ CString APS5_VABI _ZNK3WTF10StringImpl4utf8ENS_14ConversionModeE(const StringImp
 
 ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKDsjNS_14ConversionModeE(const char16_t* characters, unsigned length, unsigned mode) {
     if (!characters && length) throw std::invalid_argument("null WTF UTF-16 character buffer");
-    if (length > MaxStringLength / 3) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
+    if (length > MaxUtf8SourceLength(false)) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     if (mode == 1) {
         const auto error = StrictConversionError(characters, length);
         if (error != UTF8ConversionError::None) return ExpectedCString(ProgramNumber(error));
@@ -961,7 +962,7 @@ ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKDsjNS_14Conve
 
 ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKhj(const unsigned char* characters, unsigned length) {
     if (!characters && length) throw std::invalid_argument("null WTF Latin-1 character buffer");
-    if (length > MaxStringLength / 3) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
+    if (length > MaxUtf8SourceLength(true)) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     return ExpectedCString(ToUTF8({characters, length, true}, 0));
 }
 
