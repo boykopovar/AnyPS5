@@ -12360,7 +12360,7 @@ void verifyPixelRequestSerialization() {
         RecompileCacheKey::Build(blending, replayKey);
         require(key != replayKey && RecompileCacheKey::ContextHash(request) != RecompileCacheKey::ContextHash(blending), "an unclamped color target blend did not change the static shader identity");
         const auto blendKey = replayKey;
-        for (const auto change : {0, 1, 2, 3, 4, 5, 6, 7, 8}) {
+        for (const auto change : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
             auto other = blending;
             auto& blend = other.context.pixel->targetMerges.at(0).blend;
             if (change == 0) blend.snorm = true;
@@ -12372,6 +12372,7 @@ void verifyPixelRequestSerialization() {
             if (change == 6) blend.alphaOperation = 1u;
             if (change == 7) blend.writeMask = 0x5u;
             if (change == 8) blend.constants[2] = 0x3f800000u;
+            if (change == 9) other.context.pixel->targetMerges.at(0).storageFormat = StorageImageFormat::Rgba8Snorm;
             RecompileCacheKey::Build(other, replayKey);
             require(blendKey != replayKey, "a field of the unclamped color target blend did not change the static shader identity");
         }

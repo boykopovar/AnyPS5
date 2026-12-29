@@ -857,10 +857,6 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device lacks fragmentShaderPixelInterlock");
             return VulkanTestSkipped;
         }
-        if (!TargetHasCapability(device->Target(), spv::CapabilityStorageImageReadWithoutFormat)) {
-            std::puts("skipped, the device lacks shaderStorageImageReadWithoutFormat");
-            return VulkanTestSkipped;
-        }
         const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
         Block block(layout.Bytes());
         Block countedDepth(static_cast<std::size_t>(Width) * Height * 4u);

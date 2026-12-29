@@ -1763,6 +1763,47 @@ void VerifyLiftedOffsetsWithSplitState() {
     }
 }
 
+void VerifyMergeStorageFormatsField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    RecompileRequest merging{};
+    merging.shader.stage = ShaderStage::Fragment;
+    merging.context.pixel.emplace();
+    merging.context.pixel->targetMerges = {{.target = 1u, .mask = 0xffffu, .samples = 1u, .descriptor = {0x100u}, .blend = {true, false, 4u, 5u, 0u, 4u, 5u, 0u, 0xfu, {}}, .storageFormat = StorageImageFormat::Rgba16Snorm}};
+    const auto encoded = serializer.Serialize(merging);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.pixel->targetMerges == merging.context.pixel->targetMerges);
+    Require(replay.pixel.has_value() && replay.pixel->targetMerges == merging.context.pixel->targetMerges);
+    Require(serializer.Serialize(replay.request) == encoded);
+    auto other = merging;
+    other.context.pixel->targetMerges.at(0).storageFormat = StorageImageFormat::Rgba8Snorm;
+    const auto bytes = DecodeBase64(encoded);
+    const auto otherBytes = DecodeBase64(serializer.Serialize(other));
+    Require(bytes[4] == FieldListRequestVersion && bytes.size() == otherBytes.size());
+    std::size_t formatByte = 0u;
+    std::size_t formatDifferences = 0u;
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        if (bytes[index] == otherBytes[index]) continue;
+        formatByte = index;
+        ++formatDifferences;
+    }
+    Require(formatDifferences == 1u && bytes[formatByte] == static_cast<std::uint8_t>(StorageImageFormat::Rgba16Snorm));
+    auto invalid = bytes;
+    invalid[formatByte] = StorageImageFormatCount;
+    bool invalidRejected = false;
+    try {
+        static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+    } catch (const std::runtime_error& error) {
+        invalidRejected = std::string_view(error.what()) == "invalid recompile request target merge storage format";
+    }
+    Require(invalidRejected);
+    auto unknown = merging;
+    unknown.context.pixel->targetMerges.at(0).storageFormat = StorageImageFormat::Unknown;
+    const auto plain = DecodeBase64(serializer.Serialize(unknown));
+    Require(plain[4] != FieldListRequestVersion && plain.size() < bytes.size());
+    Require(serializer.Deserialize(EncodeBase64(plain)).request.context.pixel->targetMerges == unknown.context.pixel->targetMerges);
+}
+
 void VerifyLiftedOffsets() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -2361,6 +2402,7 @@ int main(int argc, char** argv) {
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
+    VerifyMergeStorageFormatsField();
     VerifyTexelOffsetLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
