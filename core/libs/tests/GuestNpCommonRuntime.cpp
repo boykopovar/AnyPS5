@@ -1,5 +1,6 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
@@ -1127,14 +1128,22 @@ void TestTitleSecretObjects() {
 
     NpTitleSecretObject fromData {};
     _ZN3sce2np13NpTitleSecretC1EPKvm(&fromData, data, 128);
-    bool refused = false;
+    int faults = 0;
     NpTitleSecretObject wrongSize {};
-    try {
-        _ZN3sce2np13NpTitleSecretC1EPKvm(&wrongSize, data, 129);
-    } catch (const std::invalid_argument&) {
-        refused = true;
+    for (const std::size_t size : {std::size_t{0}, std::size_t{127}, std::size_t{129}}) {
+        try {
+            _ZN3sce2np13NpTitleSecretC1EPKvm(&wrongSize, data, size);
+        } catch (const GuestFaultError&) {
+            ++faults;
+        }
+        try {
+            _ZN3sce2np13NpTitleSecretC2EPKvm(&wrongSize, data, size);
+        } catch (const GuestFaultError&) {
+            ++faults;
+        }
     }
-    Require(refused && _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(&fromData, &secret), "constructing from data asserts the 128-byte size");
+    Require(faults == 6 && _ZNK3sce2np13NpTitleSecret7IsEmptyEv(&wrongSize) && _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(&fromData, &secret),
+        "constructing from data asserts the 128-byte size");
 
     NpTitleSecret plain = secret.secret;
     plain.data[127] ^= 1;
