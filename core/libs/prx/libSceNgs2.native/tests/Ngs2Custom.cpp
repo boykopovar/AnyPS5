@@ -1225,8 +1225,7 @@ static void TestNativeSamplerConvolution(bool gainBefore, bool shortSource) {
 }
 #endif
 
-static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
-#ifndef APS5_NGS2_PS4_LIBRARY
+static void TestCustomConvolution(std::uint32_t grain, bool routed = false, std::vector<std::uint32_t> sizes = {}) {
     const auto system = CreateSystem();
     Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
     const auto master = Mastering(system, 2);
@@ -1276,10 +1275,12 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     const auto sampler = Sampler(system, impulse);
     Patch(sampler, convVoice);
     Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
-    for (std::uint32_t frame = 0; frame < 3; ++frame) {
-        const auto out = Render(system, grain);
-        for (std::uint32_t sample = 0; sample < grain; ++sample) {
-            const auto absolute = frame * grain + sample;
+    if (sizes.empty()) sizes.assign(3, grain);
+    std::uint32_t absolute = 0;
+    for (const auto frames : sizes) {
+        Require(sceNgs2SystemSetGrainSamples(system, frames) == SCE_NGS2_OK);
+        const auto out = Render(system, frames);
+        for (std::uint32_t sample = 0; sample < frames; ++sample, ++absolute) {
             float expected = 0.0f;
             if (absolute == impulseSample + 3 + 10) expected = 0.25f;
             if (absolute == impulseSample + 3 + grain + 9) expected = -0.125f;
@@ -1289,6 +1290,7 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     }
     Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
     Render(system, grain);
     Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Event(convVoice, SCE_NGS2_VOICE_EVENT_STOP_IMM);
@@ -1298,7 +1300,6 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     }
     Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
-#endif
 }
 
 static void TestCustomSamplerGain(std::uint32_t bufferCount) {
@@ -2487,6 +2488,7 @@ int main() {
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
     TestCustomConvolution(Grain, true);
+    for (const bool routed : {false, true}) TestCustomConvolution(512, routed, {512, 64, 320, 256});
     TestUserFxChain();
     TestWideCustomSubmixer();
     TestRackOptions();
