@@ -43,6 +43,7 @@
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
 #endif
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
@@ -645,6 +646,9 @@ bool VideoOutDriver::close(int handle) {
         std::lock_guard cfgLock(cfg->mutex);
         cfg->opened = false;
         cfg->closing = true;
+        if (handle == VIDEO_OUT_HMD_HANDLE) {
+            for (std::uint32_t index = 0; index < cfg->buffers.size(); ++index) AgcDriverHmdUnregisterBuffer_nid_no_patch(index);
+        }
         master = std::move(cfg->flipMaster);
         const auto removeEvents = [handle](const auto& events, int kind) {
             for (const auto& event : events) {
