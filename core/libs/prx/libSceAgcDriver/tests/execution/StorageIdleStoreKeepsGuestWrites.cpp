@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -679,6 +680,53 @@ void StoreMixedUnits(GuestSurface& surface, AgcDriver::VulkanDevice& device, boo
     Require(older && newer, "overlapping pending images: two images that are each newer in one unit left older results in guest memory");
 }
 
+struct QueuedRead {
+    const char* name;
+    bool readerStores;
+    bool laterUnit;
+};
+
+void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& device, const QueuedRead& queued) {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    const auto context = device.graphicsContext();
+    const auto olderTexels = Texels(SurfaceBytes, 13);
+    FillGuest(surface, 0, olderTexels);
+    const auto older = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address(), 2u * Width), 0);
+    device.WaitIdle();
+    const auto address = surface.Address() + UnitBytes;
+    FillGuest(surface, UnitBytes, Texels(UnitBytes, 14));
+    const auto newer = StorageTexture::Create(context, *context.detiler, StorageSurface(address, Width), 0);
+    device.WaitIdle();
+    FillGuest(surface, 0, Texels(SurfaceBytes, 3));
+    std::atomic<bool> open{false};
+    std::vector<std::byte> read(UnitBytes);
+    auto& queue = DrawPipeline::Queue0();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        older->MarkWholeWritten();
+    }
+    queue.Enqueue([&] {
+        while (!open.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (queued.readerStores) StorageTexture::FlushPending(address, UnitBytes);
+        AgcDriver::GuestMemory::ReadCommittedUnsynced(address, read);
+    }, {}, 0, {}, {{address, address + UnitBytes}});
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        newer->MarkWholeWritten();
+        if (queued.laterUnit) older->MarkUnitsWritten({true, false});
+        if (!queued.readerStores) older->WriteBack();
+    }
+    open.store(true, std::memory_order_release);
+    while (DrawPipeline::QueuedItems() != 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::size_t wrong = 0;
+    for (std::size_t at = 0; at < UnitBytes; ++at) wrong += read[at] != olderTexels[UnitBytes + at] ? 1u : 0u;
+    const bool held = newer->PendingOverlapsRange(address, UnitBytes);
+    StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
+    std::printf("overlapping pending images, a queued read between two images, %s: %zu of %zu bytes it reads are not the older image's\n", queued.name, wrong, UnitBytes);
+    Require(held, "overlapping pending images: the newer image was stored before the queued read in front of it");
+    Require(wrong == 0, "overlapping pending images: a newer image behind a queued read kept the older results from that read");
+}
+
 void StoreBesideNeighbor(GuestSurface& surface, AgcDriver::VulkanDevice& device) {
     const auto context = device.graphicsContext();
     constexpr std::size_t imageBytes = 0x8000;
@@ -844,6 +892,10 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"an older image over a unit with saved guest bytes and a guest write during its store", UnitBytes, Width, whole, false, true, false, true},
     };
     if (!imported) {
+        for (const auto& queued : {QueuedRead{"stored by the read", true, false}, QueuedRead{"stored ahead of it", false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true}}) {
+            StoreBeforeQueuedRead(surface, *device, queued);
+            device->WaitIdle();
+        }
         for (const bool together : {false, true}) {
             for (const auto& pair : pairs) {
                 if (together && pair.evicted) continue;
