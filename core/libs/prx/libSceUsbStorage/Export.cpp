@@ -325,13 +325,26 @@ std::int32_t RegisterMapCallback(std::vector<MapRegistration>& registrations, st
     return 0;
 }
 
+std::unique_lock<std::recursive_mutex> HoldDispatch(Service& service) {
+    bool fromCallback = false;
+    {
+        std::lock_guard lock(service.mutex);
+        fromCallback = service.monitor != nullptr && scePthreadEqual(scePthreadSelf(), service.monitor) != 0;
+    }
+    std::unique_lock calling(service.dispatch, std::defer_lock);
+    if (!fromCallback) calling.lock();
+    return calling;
+}
+
 std::int32_t UnregisterMapCallback(std::vector<MapRegistration>& registrations, std::uint32_t device, const char* directory,
                                    UsbStorageCallback callback, const char* function) {
     if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr || callback == nullptr) return UsbStorage::InvalidArgument;
     const std::string canonical = CanonicalDirectory(directory, function);
     auto& service = State();
+    const auto calling = HoldDispatch(service);
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto found = std::find_if(registrations.begin(), registrations.end(), [&](const auto& registration) {
         return registration.device == device && registration.directory == canonical && registration.callback == callback;
     });
@@ -446,14 +459,9 @@ std::int32_t APS5_VABI sceUsbStorageUnregisterCallback(std::int32_t eventType, U
         return UsbStorage::InvalidArgument;
     }
     auto& service = State();
-    bool fromCallback = false;
-    {
-        std::lock_guard lock(service.mutex);
-        fromCallback = service.monitor != nullptr && scePthreadEqual(scePthreadSelf(), service.monitor) != 0;
-    }
-    std::unique_lock calling(service.dispatch, std::defer_lock);
-    if (!fromCallback) calling.lock();
+    const auto calling = HoldDispatch(service);
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto found = Registered(service, eventType, callback);
     if (found != service.registrations.end()) {
         service.registrations.erase(found);

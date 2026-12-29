@@ -191,6 +191,23 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_lone_surrogate_cannot_collide_with_a_literal_escape_spelling(self):
+        self.before["top_phases_ms_per_frame"] = {"worker\ud800": 12, "worker\\ud800": 9}
+        self.after["top_phases_ms_per_frame"] = {"worker\ud800": 6, "worker\\ud800": 4}
+        result = self.run_csv()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"not valid UTF-8", result.stderr)
+        self.assertIn(b"lone surrogate", result.stderr)
+
+    def test_distinct_worker_names_remain_distinct_rows(self):
+        self.before["top_phases_ms_per_frame"] = {"worker\\ud800": 9}
+        self.after["top_phases_ms_per_frame"] = {"worker\\ud800": 4}
+        rows = self.rows(self.run_csv())
+        phase = next(row for row in rows if row["kind"] == "phase")
+        self.assertEqual(phase["name"], "worker\\ud800")
+
     def test_duplicate_json_field_does_not_emit_an_ambiguous_csv(self):
         baseline = json.dumps(self.before).replace(
             '"commit": "abc123"', '"commit": "wrong", "commit": "abc123"', 1)

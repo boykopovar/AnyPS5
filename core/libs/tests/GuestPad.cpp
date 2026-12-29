@@ -1303,7 +1303,7 @@ static void CheckRapidTriggerTransitions(int handle) {
         param[0] = 0x02;
         setCommand(1, 5, gallop);
         Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
-        Require(OutputOf(0).trigger[1].valid && OutputOf(0).trigger[1].mode == 5 && OutputOf(0).trigger[1].effect[0] == 0x21);
+        Require(OutputOf(0).trigger[1].valid && OutputOf(0).trigger[1].mode == 5 && OutputOf(0).trigger[1].effect[0] == 0x22);
 
         param[0] = 0x03;
         setCommand(0, 6, machine);
@@ -1381,7 +1381,7 @@ static void CheckTriggerEffect(int user, int handle) {
     Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, param.data()) == PAD_ERROR_INVALID_HANDLE);
     for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, nullptr) == PAD_ERROR_INVALID_HANDLE);
-    for (const std::uint8_t invalidMask : {0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x0c, 0xff}) {
+    for (const std::uint8_t invalidMask : {0x00, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x0c, 0xff}) {
         param[0] = invalidMask;
         Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG);
     }
@@ -1396,7 +1396,7 @@ static void CheckTriggerEffect(int user, int handle) {
     param[0] = 0;
     command(0, 0xb65951b8u, {0, 0, 0});
     command(1, 0xffffffffu, {0, 0, 0});
-    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, {}, 0) && TriggerIs(1, false, 0, {}, 0));
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, {}, 0) && TriggerIs(1, false, 0, {}, 0));
     command(1, 0, {0, 0, 0});
     param[0] = 0x2;
     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, {}, 0) && TriggerIs(1, false, 0, off, 0));
@@ -1498,29 +1498,32 @@ static void CheckTriggerEffect(int user, int handle) {
     command(1, 0, {80, 90, 100});
     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, off, 0) && TriggerIs(1, false, 0, off, 0));
     for (const auto& data : {
-            std::array<std::uint8_t, 3>{2, 0, 40},
             std::array<std::uint8_t, 3>{2, 9, 40},
             std::array<std::uint8_t, 3>{10, 5, 40},
             std::array<std::uint8_t, 3>{10, 0, 0}}) {
         command(0, 3, data);
-        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 3, off, 0));
+        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, off, 0));
     }
     for (const auto& data : {
             std::array<std::uint8_t, 3>{1, 5, 8},
             std::array<std::uint8_t, 3>{8, 9, 8},
             std::array<std::uint8_t, 3>{5, 5, 8},
-            std::array<std::uint8_t, 3>{2, 5, 0},
             std::array<std::uint8_t, 3>{2, 5, 9}}) {
         command(0, 2, data);
-        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 2, off, 0));
+        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, off, 0));
     }
     for (const auto& data : {
             std::array<std::uint8_t, 3>{10, 3, 0},
-            std::array<std::uint8_t, 3>{7, 0, 0},
             std::array<std::uint8_t, 3>{7, 9, 0}}) {
         command(0, 1, data);
-        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 1, off, 0));
+        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, off, 0));
     }
+    command(0, 3, {2, 0, 40});
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 3, off, 0));
+    command(0, 2, {2, 5, 0});
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 2, off, 0));
+    command(0, 1, {7, 0, 0});
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 1, off, 0));
     command(0, 0, {0, 0, 0});
     command(1, 0, {0, 0, 0});
     param[0] = 0x3;
@@ -2459,7 +2462,9 @@ int main() {
     Require(scePadSetLightBar(handle2, nullptr) == PAD_ERROR_INVALID_ARG);
 
     const std::array<std::uint8_t, 120> triggerZero{};
-    Require(scePadSetTriggerEffect(handle2, triggerZero.data()) == PAD_OK);
+    const std::array<std::uint8_t, 120> triggerOff{0x3};
+    Require(scePadSetTriggerEffect(handle2, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
+    Require(scePadSetTriggerEffect(handle2, triggerOff.data()) == PAD_OK);
     Require(scePadSetTriggerEffect(handle2 + 99, triggerZero.data()) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetTriggerEffect(-1, triggerZero.data()) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetTriggerEffect(handle2, nullptr) == PAD_ERROR_INVALID_ARG);
