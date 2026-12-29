@@ -101,9 +101,9 @@ std::uint32_t Behind(const Depths& depths) {
     return static_cast<std::uint32_t>(std::count_if(depths.begin(), depths.end(), [](std::uint16_t depth) { return depth > 0x8000u; }));
 }
 
-void StoreRow(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t address, std::uint32_t format) {
+void StoreRow(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t address, std::uint32_t format, VkExtent2D extent = Extent, std::uint32_t swizzle = 24u) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Extent.width - 1u) & 3u) << 30u), ((Extent.width - 1u) >> 2u) | ((Extent.height - 1u) << 14u), 0xfacu | (24u << 20u) | (9u << 28u), 0u, 0u, 0u, 0u};
+    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((extent.width - 1u) & 3u) << 30u), ((extent.width - 1u) >> 2u) | ((extent.height - 1u) << 14u), 0xfacu | (swizzle << 20u) | (9u << 28u), 0u, 0u, 0u, 0u};
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{StoreThreads, 1, 1}, 0, {false, false, false}, false, 1};
@@ -382,6 +382,28 @@ void TestStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::S
     plane.ExpectStored("after an R16_UINT store of 4 and a draw below it");
 }
 
+void TestLinearStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::size_t texels = static_cast<std::size_t>(extent.width) * extent.height;
+    const ColorTargetLayout layout(extent.width, extent.height, ColorTileMode::Z64KBX, 2u, 0u);
+    Require(layout.Bytes() == 2u * Unit, "a 256x256 plane of 16-bit depth is not two 64 KiB tiles");
+    auto* memory = static_cast<std::uint16_t*>(AllocateWatched(2u * Unit));
+    std::fill_n(memory, texels, Untouched);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    StoreRow(device, StoreOneCode, reinterpret_cast<std::uintptr_t>(memory), Unorm16, extent, 0u);
+    std::vector<std::uint16_t> stored(texels, Untouched);
+    std::fill_n(stored.begin(), StoreThreads, std::uint16_t{0xffff});
+    Depths depths(texels);
+    layout.Detile(std::as_bytes(std::span(stored)), std::as_writable_bytes(std::span(depths)));
+    Surface surface{reinterpret_cast<std::uintptr_t>(memory), 0, 0, false, format, 0, 0, 24u};
+    if (format == VK_FORMAT_D16_UNORM_S8_UINT) surface.stencil = reinterpret_cast<std::uintptr_t>(AllocateWatched(2u * Unit));
+    const auto pixels = std::span(Pixels).first(texels * 4u);
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, surface, {}, extent, pixels));
+    std::size_t wrong = 0;
+    for (std::size_t texel = 0; texel < texels; ++texel) wrong += (pixels[texel * 4u] == std::byte{255}) != (depths[texel] > 0x8000u) ? 1u : 0u;
+    Require(wrong == 0u, std::to_string(wrong) + " texels of a " + name + " do not hold the bytes a linear R16_UNORM image stored under it");
+}
+
 void Run(AgcDriver::VulkanDevice& device, VkFormat format, const std::string& name) {
     const auto shaders = DepthFastClearHarness::Compile(device);
     TestUnits(device, shaders, format, 0, name);
@@ -395,6 +417,7 @@ void Run(AgcDriver::VulkanDevice& device, VkFormat format, const std::string& na
     TestClearedForOtherExtent(device, shaders, format, false, name);
     TestClearedForOtherExtent(device, shaders, format, true, name);
     TestStorage(device, shaders, format, name);
+    TestLinearStorage(device, shaders, format, name);
     TestFailedLoad(device, shaders, format, false, name);
     TestFailedLoad(device, shaders, format, true, name);
 }
