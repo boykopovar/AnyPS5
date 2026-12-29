@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -282,6 +283,7 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 void SetPipelineInputsReadLimitForTest(std::size_t bytes);
+[[nodiscard]] bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason);
 [[nodiscard]] std::uint64_t PipelineInputsMaxBytes();
 [[nodiscard]] std::uint64_t PipelineInputsPerPipeline();
 [[nodiscard]] std::filesystem::path PipelineInputsLockPath(const std::filesystem::path& path);
@@ -305,6 +307,8 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
     const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
+[[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordCopiedGraphicsPipelineStage(
+    const ShaderRecompiler::RecompileResult& source, std::shared_ptr<const ShaderRecompiler::RecompileResult> copy);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordPatchedGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileResult& donor, ShaderRecompiler::RecompileResult&& patched);
 [[nodiscard]] std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result);
