@@ -61,12 +61,12 @@ void Require(bool value, std::source_location location = std::source_location::c
 
 struct alignas(8) Object { std::array<std::byte, 512> bytes{}; };
 
-bool Waiting(void* queue) {
+bool Waiting(void* queue, std::uint32_t count = 2) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do {
         UltQueueInfo info{};
         Require(sceUltGetQueueInfo(queue, &info, nullptr, 0) == ULT_OK);
-        if ((push ? info.waitingPushers : info.waitingPoppers) == 2) return true;
+        if ((push ? info.waitingPushers : info.waitingPoppers) == count) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
@@ -80,6 +80,53 @@ bool Completed(std::array<std::future<int>, 2>& results) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
+}
+
+void FinalizeSharedPoolPush() {
+    Object pool;
+    std::array<Object, 2> queues;
+    auto* first = &queues[0];
+    auto* second = &queues[1];
+    if (SyncShardIndex(first) > SyncShardIndex(second)) std::swap(first, second);
+    Require(SyncShardIndex(first) < SyncShardIndex(second));
+    const std::uint64_t original = 11, pending = 22;
+    const auto create = [&] {
+        Require(sceUltQueueDataResourcePoolCreate(&pool, "pool", 1, sizeof(original), 2, nullptr, nullptr, nullptr, 0) == ULT_OK);
+        Require(sceUltQueueCreate(first, "first", sizeof(original), nullptr, &pool, nullptr, 0) == ULT_OK);
+        Require(sceUltQueueCreate(second, "second", sizeof(original), nullptr, &pool, nullptr, 0) == ULT_OK);
+    };
+    create();
+    Require(sceUltQueuePush(first, &original) == ULT_OK);
+    auto producer = std::async(std::launch::async, [&] { return sceUltQueuePush(second, &pending); });
+    Require(Waiting(second, 1));
+
+    std::shared_ptr<UltQueueState> state;
+    Require(queueGetState(second, &state) == ULT_OK);
+    std::unique_lock gate(gQueueShards[SyncShardIndex(second)].mutex);
+    auto finalizer = std::async(std::launch::async, [] { return sceUltFinalize(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::shared_ptr<UltQueueState> earlier;
+    while (queueGetState(first, &earlier) == ULT_OK) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard lock(state->_pool->_mutex);
+        Require(state->_pool->_free == UINT32_MAX && state->_queuedItems == 0);
+    }
+    gate.unlock();
+    Require(finalizer.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    Require(finalizer.get() == ULT_OK);
+    Require(producer.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    Require(producer.get() == ULT_ERROR_STATE);
+    Require(std::memcmp(state->_pool->_data.data(), &original, sizeof(original)) == 0);
+
+    Require(sceUltInitialize() == ULT_OK);
+    create();
+    Require(sceUltQueueTryPush(second, &pending) == ULT_OK);
+    Require(sceUltQueueDestroy(first) == ULT_OK);
+    Require(sceUltQueueDestroy(second) == ULT_OK);
+    Require(sceUltQueueDataResourcePoolDestroy(&pool) == ULT_OK);
 }
 
 void Run() {
@@ -147,6 +194,11 @@ void Run() {
 
 int main(int argc, char** argv) {
     Require(argc == 2);
+    if (std::strcmp(argv[1], "finalize-shared-push") == 0) {
+        push = true;
+        FinalizeSharedPoolPush();
+        return 0;
+    }
     Require(std::strcmp(argv[1], "push") == 0 || std::strcmp(argv[1], "pop") == 0 ||
             std::strcmp(argv[1], "push-exception") == 0 || std::strcmp(argv[1], "pop-exception") == 0);
     push = std::strncmp(argv[1], "push", 4) == 0;

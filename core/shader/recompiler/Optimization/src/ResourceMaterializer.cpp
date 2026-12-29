@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,7 @@ struct DecodedImage {
     bool fmask = false;
     bool depthBits = false;
     bool depthUnorm16 = false;
+    bool remappedDepth1D = false;
     IrBufferFormat packedFormat = IrBufferFormat::Invalid;
     bool srgbDecode = false;
     bool layerRows = false;
@@ -219,6 +221,10 @@ DescriptorValue gcnTableImageWords(DescriptorValue descriptor, bool gcn) {
     return descriptor;
 }
 
+bool nativeLineCompareRemap(const ImageResource& image) {
+    return image.depthCompare && !image.remappedDepth1D && image.dimension == RdnaImageDimension::Dim2D && image.resourceClass == ImageResourceClass::Sampled && image.table == NoTable && image.flatLineCompatible && image.depthBitsCompatible && !image.r128 && !image.packed && image.byElements == 0u;
+}
+
 bool undefinedImageWords(const DescriptorValue& descriptor) {
     const auto type = static_cast<std::uint32_t>(rawImageType(descriptor));
     return !nullImageDescriptor(descriptor) && type >= 2u && (type < static_cast<std::uint32_t>(ImageType::Color1D) || !IsDefinedImageFormat(rawImageFormat(descriptor)));
@@ -320,6 +326,7 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
 ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound = false) {
     ImageDecode result;
     auto& decoded = result.decoded;
+    decoded.remappedDepth1D = base.remappedDepth1D;
     decoded.mipCount = storageMipCount(base, descriptor);
     if (decoded.mipCount == 0u) {
         return rejectImage(PoisonReason::InvalidFormat, "storage image descriptor has an invalid mip range");
@@ -351,6 +358,10 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         return rejectImage(PoisonReason::Dimension, "a GCN depth comparison through a 1D descriptor is not implemented: its address would be read as 2D");
     }
     if (base.depthCompare) {
+        if ((decoded.dimension == RdnaImageDimension::Dim1D || decoded.dimension == RdnaImageDimension::Dim1DArray) && !base.remappedDepth1D) {
+            const auto format = rawImageFormat(descriptor);
+            decoded.remappedDepth1D = rawImageType(descriptor) == ImageType::Color1D && nativeLineCompareRemap(base) && (format == IrBufferFormat::Format32Float || format == IrBufferFormat::Format16UNorm);
+        }
         if (decoded.dimension == RdnaImageDimension::Dim1D) {
             decoded.dimension = RdnaImageDimension::Dim2D;
         } else if (decoded.dimension == RdnaImageDimension::Dim1DArray) {
@@ -428,7 +439,11 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
             }
         }
     }
-    if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
+    if (IsConvertedScaledTextureFormat(format)) {
+        if (base.written || base.packed) return rejectImage(PoisonReason::Conversion, "writes or packs a converted scaled image, which is not implemented");
+        if (table) return rejectImage(PoisonReason::Conversion, "selects a converted scaled image through an image table, which is not implemented");
+    }
+    if (IsConvertedSampleTextureFormat(format) || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
         if (!base.srgbDecodeCompatible) {
@@ -440,7 +455,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
             if (!base.depthBitsCompatible) return rejectImage(PoisonReason::Conversion, "samples a converted image with 16-bit data, which is not implemented");
         }
         for (std::uint32_t component = 0; component < 4u; ++component) {
-            if (format != IrBufferFormat::Format2_10_10_10UNorm && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && shaderSwizzle == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((shaderSwizzle >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            if (format != IrBufferFormat::Format2_10_10_10UNorm && !IsConvertedScaledTextureFormat(format) && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && shaderSwizzle == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((shaderSwizzle >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
         }
     }
     if (decoded.fmask && format != IrBufferFormat::Fmask32_S8_F8) decoded.conversionFormat = FmaskExpansion;
@@ -630,6 +645,8 @@ struct ColumnRecords {
     bool outside = false;
     bool nested = false;
     bool sealed = false;
+    bool layoutOnly = false;
+    bool lazyLinear = false;
     std::vector<RecordState> states;
     std::vector<std::uint32_t> words;
     std::vector<std::uint64_t> pointers;
@@ -679,6 +696,8 @@ struct ColumnKey {
     std::uint32_t foldedCarry = 0;
     bool address = false;
     bool sampler = false;
+    bool narrowed = false;
+    std::uint64_t domainHash = 0;
 
     bool operator==(const ColumnKey& other) const = default;
 };
@@ -708,16 +727,28 @@ bool BindlessLayoutOnly() {
     return enabled;
 }
 
+bool BindlessLazy() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_BINDLESS_LAZY");
+        return text != nullptr && std::string_view(text) == "1";
+    }();
+    return enabled;
+}
+
+constexpr std::uint64_t LazyLinearPageLimit = 1024u;
+
 struct LayoutMemo {
     ColumnKey key;
     std::vector<std::pair<std::uint64_t, bool>> pages;
     std::vector<std::pair<std::uint64_t, bool>> words;
+    std::vector<std::uint64_t> outside;
     ColumnContents contents;
     std::uint64_t low = 0;
     std::uint64_t high = 0;
+    bool lazyLinear = false;
 
     std::size_t Footprint() const {
-        return (pages.size() + words.size()) * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
+        return (pages.size() + words.size() + outside.size()) * 3u + contents.codes.size() + contents.words.size() * 9u + contents.readRanges.size() * 4u;
     }
 };
 
@@ -971,15 +1002,33 @@ private:
         return runtime.accessible == nullptr || runtime.accessible(runtime.userContext, address, bytes);
     }
 
+    struct PageRangeKey {
+        std::uint64_t page = 0;
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+
+        bool operator==(const PageRangeKey& other) const = default;
+    };
+
+    struct PageRangeKeyHash {
+        std::size_t operator()(const PageRangeKey& key) const {
+            std::uint64_t hash = key.page;
+            hash ^= key.first + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            hash ^= key.last + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            return static_cast<std::size_t>(hash);
+        }
+    };
+
     bool PageAccessible(std::uint64_t address, std::uint64_t begin, std::uint64_t end) {
         indirectDword = 0u;
         accessibleChecks = 0u;
         const auto page = address & ~(PageBytes - 1u);
-        if (const auto found = pages.find(page); found != pages.end()) return found->second;
         const auto first = std::max(page, begin);
         const auto last = std::min(page + PageBytes, end);
+        const PageRangeKey key{page, first, last};
+        if (const auto found = pages.find(key); found != pages.end()) return found->second;
         const bool accessible = first < last && Accessible(first, last - first);
-        pages.emplace(page, accessible);
+        pages.emplace(key, accessible);
         return accessible;
     }
 
@@ -1115,8 +1164,8 @@ private:
         }
         tableCounters().selected.fetch_add(1, std::memory_order_relaxed);
         const auto offset = selection.dwords[0];
-        const auto entry = (column.addend + column.offset) & ~3u;
-        records.base = base + ((offset + column.offset) & ~3u) - entry;
+        const auto entry = (column.addend & ~3u) + (column.offset & ~3u);
+        records.base = base + ((offset & ~3u) + (column.offset & ~3u)) - entry;
         records.size = entry + static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
         records.records = 1u;
         records.keys = 1u;
@@ -1349,14 +1398,62 @@ private:
     }
 
     bool LayoutOnlyColumn(const TableColumn& column, std::uint32_t source) const {
-        if (!runtime.bindlessImages || !BindlessLayoutOnly() || !column.address || column.buffer || column.sampler || column.indirect) return false;
+        if (!runtime.bindlessImages || !BindlessLayoutOnly() || column.buffer || column.dynamic || column.selected) return false;
+        if (column.sampler) {
+            if (!BindlessLazy()) return false;
+            bool paired = false;
+            for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
+                if (plan.info.images[resource].source == source) return false;
+            }
+            for (std::uint32_t index = 0; index < plan.info.samplers.size(); ++index) {
+                const auto& sampler = plan.info.samplers[index];
+                if (sampler.source != source) continue;
+                if (sampler.table == NoTable || sampler.nestedTable) return false;
+                for (const auto& pair : plan.info.sampledPairs) {
+                    if (pair.sampler != index) continue;
+                    if (pair.image >= plan.info.images.size() || plan.info.images[pair.image].table == NoTable || !ResourceMaterializer::BindlessImage(plan.info, plan.stage, pair.image)) return false;
+                    paired = true;
+                }
+            }
+            return paired;
+        }
         bool used = false;
         for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
             if (plan.info.images[resource].source != source) continue;
-            if (!ResourceMaterializer::BindlessImage(plan.info, plan.stage, resource)) return false;
+            const auto& image = plan.info.images[resource];
+            if (image.table == NoTable || !ResourceMaterializer::BindlessImage(plan.info, plan.stage, resource)) return false;
+            if (runtime.normalizeImageView != nullptr && registeredSampledArrayCandidate(image)) return false;
             used = true;
         }
         return used && std::ranges::none_of(plan.info.samplers, [&](const SamplerResource& sampler) { return sampler.source == source; });
+    }
+
+    bool ColumnWritePending(const TableColumn& column, const ColumnRecords& records) const {
+        if (runtime.pendingWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
+        if (static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys - 1u) * column.stride > 0xffffffffull) return true;
+        const std::uint64_t span = static_cast<std::uint64_t>(records.keys - 1u) * column.stride + (column.dwordCount - 1u) * 4u + 4u;
+        if (column.address) {
+            const auto first = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset);
+            if (!first.has_value() || *first > std::numeric_limits<std::uint64_t>::max() - span) return true;
+            return runtime.pendingWrite(runtime.userContext, *first, span);
+        }
+        const auto first = ImageTableAbi::ScalarBufferDword(column.addend, column.offset, records.size);
+        if (!first.has_value() || *first >= records.size) return false;
+        return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min<std::uint64_t>(span, records.size - *first));
+    }
+
+    void WaitColumnWrite(std::uint64_t address, std::uint64_t bytes) const {
+        if (runtime.pendingWrite == nullptr || bytes == 0u || !runtime.pendingWrite(runtime.userContext, address, bytes)) return;
+        if (runtime.readWords != nullptr) {
+            std::array<std::uint32_t, 8> words{};
+            for (std::uint64_t offset = 0; offset < bytes; offset += words.size() * sizeof(std::uint32_t)) {
+                const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes - offset, words.size() * sizeof(std::uint32_t)) / sizeof(std::uint32_t));
+                if (count == 0u) break;
+                if (!runtime.readWords(runtime.userContext, address + offset, words.data(), count)) throw std::runtime_error("image table: failed to read guest memory at 0x" + hexText(address + offset));
+            }
+            return;
+        }
+        for (std::uint64_t offset = 0; offset < bytes; offset += sizeof(std::uint32_t)) static_cast<void>(Read(address + offset));
     }
 
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
@@ -1377,6 +1474,15 @@ private:
         const auto end = records.base + records.size;
         if (column.indirect) {
             unread();
+            if (layoutOnly) {
+                tableCounters().layoutOnly.fetch_add(1, std::memory_order_relaxed);
+                tables.layoutOnly = true;
+                records.layoutOnly = true;
+                DescriptorValue value;
+                value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
+                value.availableDwordMask = static_cast<std::uint8_t>((1u << column.dwordCount) - 1u);
+                records.distinct.push_back(value);
+            }
             if (column.buffer || column.pointerKeyed) records.pointers.assign(records.keys, ImageTableAbi::UncapturedPointer);
             std::size_t slotCount = 16u;
             while (slotCount < static_cast<std::size_t>(records.keys) * 2u) slotCount *= 2u;
@@ -1394,6 +1500,50 @@ private:
                     tables.ranges.emplace_back(*low, 2u * sizeof(std::uint32_t));
                 }
                 if (column.buffer) records.pointers[entry] = pointer;
+                if (layoutOnly) {
+                    if (column.dwordCount == 0u) {
+                        records.states[entry] = RecordState::Unmapped;
+                        return;
+                    }
+                    std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
+                    std::uint64_t past = 0;
+                    std::array<std::uint64_t, 8> addresses{};
+                    bool contiguous = column.dwordCount > 1u && column.dwordCount <= addresses.size();
+                    for (std::uint32_t dword = 0; contiguous && dword < column.dwordCount; dword++) {
+                        const auto address = ImageTableAbi::ScalarAddressDword(pointer, column.indirectOffset, column.indirectImmediate + dword * 4u);
+                        contiguous = address.has_value() && (*address & 3u) == 0u && (dword == 0u || *address == addresses[0] + dword * 4u);
+                        if (contiguous) addresses[dword] = *address;
+                    }
+                    if (contiguous) {
+                        for (std::uint32_t dword = 0; dword < column.dwordCount; dword++) {
+                            if (!AddressAccessible(addresses[dword])) {
+                                records.states[entry] = RecordState::Unmapped;
+                                return;
+                            }
+                        }
+                        WaitColumnWrite(addresses[0], static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t));
+                        first = addresses[0];
+                        past = addresses[0] + column.dwordCount * sizeof(std::uint32_t);
+                    } else {
+                        for (std::uint32_t dword = 0; dword < column.dwordCount; dword++) {
+                            auto address = ImageTableAbi::ScalarAddressDword(pointer, column.indirectOffset, column.indirectImmediate + dword * 4u);
+                            if (address.has_value() && (*address & 3u) != 0u) address.reset();
+                            if (!address.has_value() || !AddressAccessible(*address)) {
+                                records.states[entry] = RecordState::Unmapped;
+                                return;
+                            }
+                            WaitColumnWrite(*address, sizeof(std::uint32_t));
+                            first = std::min(first, *address);
+                            past = std::max(past, *address + sizeof(std::uint32_t));
+                        }
+                    }
+                    if (records.states[entry] != RecordState::Read) return;
+                    records.words[entry] = 0u;
+                    records.addresses[entry] = first;
+                    tables.ranges.emplace_back(first, past - first);
+                    if (column.buffer) records.readRanges.emplace_back(first, past - first);
+                    return;
+                }
                 DescriptorValue value;
                 value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
                 std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
@@ -1459,6 +1609,7 @@ private:
                 if (const auto seen = pointerSlots[slot].second; seen != NoRecord) {
                     records.states[record] = records.states[seen];
                     records.words[record] = records.words[seen];
+                    records.addresses[record] = records.addresses[seen];
                     if (column.buffer || column.pointerKeyed) records.pointers[record] = records.pointers[seen];
                     continue;
                 }
@@ -1469,12 +1620,12 @@ private:
             if (column.pointerKeyed && column.pointerChaseDepth != 0u) ChaseClosure(column, records, limit, readEntry);
             return;
         }
-        if (layoutOnly && !records.narrowed && records.outside) {
+        if (layoutOnly && !ColumnWritePending(column, records)) {
             ReadLayout(column, records);
             return;
         }
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
-        const auto key = KeyOf(column, records);
+        const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
         if (memoized && Reuse(key, column, records, false)) return;
         if (memoized && !column.address && records.size != 0u && runtime.stampWrites != nullptr) {
             const auto span = std::min<std::uint64_t>(records.size, static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys) * column.stride + column.dwordCount * 4u);
@@ -1497,7 +1648,7 @@ private:
         IndexRecords(column, records, walk, &read);
         const bool ranged = column.address && walk.low < walk.high;
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
-        MergeReadRanges(records);
+        ResourceMaterializer::MergeRanges(records.readRanges);
         Seal(records);
         if (memoized) Remember(key, records, std::move(walk.runs), std::move(read), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
     }
@@ -1519,7 +1670,12 @@ private:
     };
 
     static ColumnKey KeyOf(const TableColumn& column, const ColumnRecords& records) {
-        return {records.base, records.size, records.records, records.keys, column.stride, column.addend, column.offset, column.dwordCount, column.maxKey, column.foldedAddend, column.foldedCarry, column.address, column.sampler};
+        std::uint64_t domainHash = 0;
+        if (records.narrowed) {
+            domainHash = 0xcbf29ce484222325ull;
+            for (const auto state : records.states) domainHash = (domainHash ^ static_cast<std::uint8_t>(state)) * 0x100000001b3ull;
+        }
+        return {records.base, records.size, records.records, records.keys, column.stride, column.addend, column.offset, column.dwordCount, column.maxKey, column.foldedAddend, column.foldedCarry, column.address, column.sampler, records.narrowed, domainHash};
     }
 
     ColumnWalk WalkColumn(const TableColumn& column, ColumnRecords& records, LayoutChecks* checks) {
@@ -1530,9 +1686,11 @@ private:
         bool checkedAccessible = false;
         const auto accessible = [&](std::uint64_t address) {
             if (column.address) return checks != nullptr ? CheckedAddressAccessible(address, *checks) : AddressAccessible(address);
-            if ((address & ~(PageBytes - 1u)) != checkedPage) {
-                checkedPage = address & ~(PageBytes - 1u);
+            const auto page = address & ~(PageBytes - 1u);
+            if (page != checkedPage) {
+                checkedPage = page;
                 checkedAccessible = PageAccessible(address, records.base, end);
+                if (checks != nullptr) checks->pages.emplace_back(page, checkedAccessible);
             }
             return checkedAccessible;
         };
@@ -1623,41 +1781,98 @@ private:
         }
     }
 
-    static void MergeReadRanges(ColumnRecords& records) {
-        std::sort(records.readRanges.begin(), records.readRanges.end());
-        std::size_t ranges = 0;
-        for (const auto& range : records.readRanges) {
-            if (ranges != 0u && range.first - records.readRanges[ranges - 1u].first <= records.readRanges[ranges - 1u].second) {
-                auto& previous = records.readRanges[ranges - 1u];
-                previous.second = std::max(previous.second, range.first - previous.first + range.second);
-            } else {
-                records.readRanges[ranges++] = range;
-            }
+    bool LazyLinearColumn(const TableColumn& column, const ColumnRecords& records) const {
+        if (!BindlessLazy() || !BindlessLayoutOnly() || column.address || column.indirect || column.selected || column.buffer || column.dynamic || column.pointerKeyed) return false;
+        if (!column.pointerHops.empty() || !column.pointerChases.empty() || column.foldedCarry != 0u || records.nested) return false;
+        if (records.narrowed && std::any_of(records.states.begin(), records.states.end(), [](RecordState state) { return state != RecordState::Read; })) return false;
+        if (column.stride == 0u || (column.stride & 3u) != 0u || (column.addend & 3u) != 0u || (column.offset & 3u) != 0u) return false;
+        if (column.dwordCount == 0u || column.dwordCount > 8u || column.stride < column.dwordCount * 4u) return false;
+        if (records.keys == 0u || records.size == 0u || records.records < records.keys) return false;
+        if (records.base > std::numeric_limits<std::uint64_t>::max() - records.size) return false;
+        const auto lastOffset = static_cast<std::uint64_t>(column.addend) + column.offset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride;
+        const auto bytes = static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
+        return lastOffset <= 0xffffffffull && lastOffset <= std::numeric_limits<std::uint64_t>::max() - bytes && lastOffset + bytes <= 0x100000000ull && lastOffset + bytes <= records.size;
+    }
+
+    bool ReadLayoutLinear(const TableColumn& column, ColumnRecords& records) {
+        if (!LazyLinearColumn(column, records)) return false;
+        const bool memoized = TableSnapshotReuse();
+        const auto key = KeyOf(column, records);
+        const std::vector<std::uint64_t> outside;
+        if (memoized && ReuseLayout(key, records, outside, true)) return true;
+        const auto firstOffset = static_cast<std::uint64_t>(column.addend) + column.offset;
+        const auto lastOffset = firstOffset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride + static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
+        const auto first = records.base + firstOffset;
+        const auto last = records.base + lastOffset;
+        if (first > last) return false;
+        const auto firstPage = first & ~(PageBytes - 1u);
+        if ((last - 1u) / PageBytes - firstPage / PageBytes + 1u > LazyLinearPageLimit) return false;
+        LayoutChecks checks;
+        for (auto page = firstPage; page < last;) {
+            const bool accessible = PageAccessible(page, records.base, records.base + records.size);
+            checks.pages.emplace_back(page, accessible);
+            if (!accessible) return false;
+            if (page > std::numeric_limits<std::uint64_t>::max() - PageBytes) break;
+            page += PageBytes;
         }
-        records.readRanges.resize(ranges);
+        records.contents = {};
+        records.contents.codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>(records.keys, 0u));
+        DescriptorValue value;
+        value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
+        value.availableDwordMask = static_cast<std::uint8_t>((1u << column.dwordCount) - 1u);
+        records.contents.words = SharedValues<DescriptorValue>(std::vector<DescriptorValue>{value});
+        records.sealed = true;
+        if (memoized) RememberLayout(key, records, true, std::move(checks), std::vector<std::uint64_t>{}, 0u, 0u);
+        return true;
     }
 
     void ReadLayout(const TableColumn& column, ColumnRecords& records) {
         tableCounters().layoutOnly.fetch_add(1, std::memory_order_relaxed);
         tables.layoutOnly = true;
-        records.states.assign(records.keys, RecordState::Read);
+        records.layoutOnly = true;
+        if (ReadLayoutLinear(column, records)) {
+            records.lazyLinear = true;
+            return;
+        }
+        if (!records.narrowed) {
+            records.states.assign(records.keys, RecordState::Read);
+        } else {
+            for (auto& state : records.states) {
+                if (state != RecordState::OutsideDomain) state = RecordState::Read;
+            }
+        }
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;
-        const auto key = KeyOf(column, records);
-        if (memoized && ReuseLayout(key, records)) return;
+        const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
+        std::vector<std::uint64_t> outside;
+        if (memoized && records.narrowed) {
+            outside.assign((records.keys + 63u) / 64u, 0u);
+            for (std::uint32_t record = 0; record < records.keys; ++record) {
+                if (records.states[record] == RecordState::OutsideDomain) outside[record / 64u] |= std::uint64_t{1} << (record % 64u);
+            }
+        }
+        if (memoized && ReuseLayout(key, records, outside, false)) return;
         LayoutChecks checks;
         const auto walk = WalkColumn(column, records, &checks);
         IndexRecords(column, records, walk, nullptr);
-        const bool ranged = walk.low < walk.high;
+        const bool ranged = column.address && walk.low < walk.high;
         if (ranged) tables.ranges.emplace_back(walk.low, walk.high - walk.low);
-        MergeReadRanges(records);
+        ResourceMaterializer::MergeRanges(records.readRanges);
         Seal(records);
-        if (memoized) RememberLayout(key, records, std::move(checks), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
+        if (memoized) RememberLayout(key, records, false, std::move(checks), std::move(outside), ranged ? walk.low : 0u, ranged ? walk.high : 0u);
     }
 
     bool LayoutHolds(const LayoutMemo& memo) {
         for (const auto& [page, accessible] : memo.pages) {
-            if (WholePageAccessible(page) != accessible) return false;
+            bool current = false;
+            if (memo.key.address) {
+                current = WholePageAccessible(page);
+            } else {
+                const auto first = std::max(page, memo.key.base);
+                const auto last = std::min(page + PageBytes, memo.key.base + memo.key.size);
+                current = first < last && Accessible(first, last - first);
+            }
+            if (current != accessible) return false;
         }
         for (const auto& [address, accessible] : memo.words) {
             if (Accessible(address, sizeof(std::uint32_t)) != accessible) return false;
@@ -1665,11 +1880,12 @@ private:
         return true;
     }
 
-    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records) {
+    bool ReuseLayout(const ColumnKey& key, ColumnRecords& records, const std::vector<std::uint64_t>& outside, bool lazyLinear) {
         auto& memos = LayoutMemos();
-        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
+        const auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside && entry.lazyLinear == lazyLinear; });
         if (found == memos.end() || !LayoutHolds(*found)) return false;
         records.contents = found->contents;
+        records.lazyLinear = found->lazyLinear;
         records.sealed = true;
         if (found->low < found->high) tables.ranges.emplace_back(found->low, found->high - found->low);
         tableCounters().layoutReused.fetch_add(1, std::memory_order_relaxed);
@@ -1678,9 +1894,9 @@ private:
         return true;
     }
 
-    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, LayoutChecks&& checks, std::uint64_t low, std::uint64_t high) {
+    void RememberLayout(const ColumnKey& key, const ColumnRecords& records, bool lazyLinear, LayoutChecks&& checks, std::vector<std::uint64_t>&& outside, std::uint64_t low, std::uint64_t high) {
         auto& memos = LayoutMemos();
-        auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key; });
+        auto found = std::find_if(memos.begin(), memos.end(), [&](const LayoutMemo& entry) { return entry.key == key && entry.outside == outside && entry.lazyLinear == lazyLinear; });
         if (found == memos.end()) found = memos.emplace(memos.end());
         std::sort(checks.pages.begin(), checks.pages.end());
         checks.pages.erase(std::unique(checks.pages.begin(), checks.pages.end()), checks.pages.end());
@@ -1689,9 +1905,11 @@ private:
         found->key = key;
         found->pages = std::move(checks.pages);
         found->words = std::move(checks.words);
+        found->outside = std::move(outside);
         found->contents = records.contents;
         found->low = low;
         found->high = high;
+        found->lazyLinear = lazyLinear;
         if (found->Footprint() > ColumnMemoWords) {
             memos.erase(found);
             return;
@@ -1843,6 +2061,8 @@ private:
         out.fault = records.fault;
         out.outside = records.outside;
         out.nested = records.nested;
+        out.layoutOnly = records.layoutOnly;
+        out.lazyLinear = records.lazyLinear;
         if (!records.pointers.empty()) out.pointers = SharedValues<std::uint64_t>(records.pointers);
         out.codes = records.contents.codes;
         out.words = records.contents.words;
@@ -2009,7 +2229,7 @@ private:
     std::vector<ParentScan> parentScans;
     std::map<std::uint32_t, ColumnRecords> columns;
     HashScratchIndex wordsIndex{threadScratch<HashSlot, WordsIndexTag>()};
-    std::unordered_map<std::uint64_t, bool> pages;
+    std::unordered_map<PageRangeKey, bool, PageRangeKeyHash> pages;
     std::unordered_map<std::uint64_t, bool> wholePages;
     SrtWriteStamp stamp;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> comparedRuns;
@@ -2150,12 +2370,16 @@ void materializeForcedDegamma(const IrResourcePlan& plan, ResourceSnapshot& snap
 
 std::uint32_t colorCompareReference(IrBufferFormat format) {
     const auto value = static_cast<std::uint32_t>(format);
-    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedUnormTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
+    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedSampleTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
     throw std::runtime_error("comparison sampling of a color texture is implemented only for floating-point, UNORM and SNORM formats (format " + std::to_string(value) + ")");
 }
 
 bool convertedSampleCompatible(const ImageResource& image) {
     return image.resourceClass != ImageResourceClass::Storage && !image.depthCompare && !image.atomic && !image.packed && image.table == NoTable && image.depthBitsCompatible && (image.emulatedCompare & EmulatedCompare::ConvertedSampleUnsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray);
+}
+
+bool scaledLoadCompatible(const ImageResource& image) {
+    return image.resourceClass != ImageResourceClass::Storage && !image.depthCompare && !image.written && !image.packed && image.table == NoTable;
 }
 
 std::uint32_t convertedSampleState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
@@ -2320,8 +2544,11 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
         }
         const auto& descriptor = snapshot.images.at(i);
-        if (!image.convertedSamples && !image.srgbDecodeCompatible && convertedSampleCompatible(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
-            if (IsConvertedSampleTextureFormat(rawImageFormat(descriptor))) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
+        if (!image.convertedSamples && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
+            const auto format = rawImageFormat(descriptor);
+            const bool sample = IsConvertedSampleTextureFormat(format) && !image.srgbDecodeCompatible && convertedSampleCompatible(image);
+            const bool scaledLoad = IsConvertedScaledTextureFormat(format) && image.srgbDecodeCompatible && scaledLoadCompatible(image);
+            if (sample || scaledLoad) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
         }
         if (image.maxArrayLayers == 0u && plan.maxImageArrayLayers != 0u && layerRowsCandidate(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             auto rows = image;
@@ -3137,6 +3364,20 @@ std::uint32_t ResourceMaterializer::ImageTableCount(const ShaderInfo& info) {
     return imageTableCount(info);
 }
 
+void ResourceMaterializer::MergeRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::sort(ranges.begin(), ranges.end());
+    std::size_t merged = 0;
+    for (const auto& range : ranges) {
+        if (merged != 0u && ranges[merged - 1u].first != 0u && range.first - ranges[merged - 1u].first <= ranges[merged - 1u].second) {
+            auto& previous = ranges[merged - 1u];
+            previous.second = std::max(previous.second, range.first - previous.first + range.second);
+        } else {
+            ranges[merged++] = range;
+        }
+    }
+    ranges.resize(merged);
+}
+
 std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
     const auto count = imageTableCount(info);
     if (count == 0u) {
@@ -3311,6 +3552,21 @@ bool ResourceMaterializer::UsesBindlessImages(const ShaderInfo& info, IrShaderSt
     return false;
 }
 
+bool ResourceMaterializer::AllBindlessImageTables(const ShaderInfo& info, IrShaderStage stage) {
+    bool tables = false;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (info.images[resource].table == NoTable) continue;
+        if (!BindlessImage(info, stage, resource)) return false;
+        tables = true;
+    }
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table == NoTable) continue;
+        if (!BindlessImage(info, stage, pair.image)) return false;
+        tables = true;
+    }
+    return tables;
+}
+
 bool ResourceMaterializer::RequiresPointSampler(const ImageResource& mode) {
     return requiresPointSampler(mode);
 }
@@ -3404,6 +3660,10 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
             }
             if (sampler.table >= columns.size() || columns[sampler.table].fault != 0u) continue;
             const auto& samplerColumn = columns[sampler.table];
+            if (samplerColumn.layoutOnly) {
+                tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
+                continue;
+            }
             for (std::uint32_t key = 0; key < samplerColumn.codes.size(); ++key) {
                 const auto* words = readable(samplerColumn, key, Bindless::Table::SamplerWords);
                 if (words == nullptr) continue;
@@ -3426,15 +3686,21 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
         std::uint64_t first = 0;
         std::uint32_t count = 0;
-        const auto flush = [&] {
-            if (count != 0u) {
-                const auto [run, inserted] = runs.try_emplace({first, count, stride, dwords}, shared);
-                if (!inserted && run->second != shared) {
-                    std::vector<Bindless::TableUse> combined;
-                    std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
-                    run->second = Bindless::TableUses(std::move(combined));
-                }
+        const auto addRun = [&](std::uint64_t runFirst, std::uint32_t runCount) {
+            if (runCount == 0u) return;
+            const auto [run, inserted] = runs.try_emplace({runFirst, runCount, stride, dwords}, shared);
+            if (!inserted && run->second != shared) {
+                std::vector<Bindless::TableUse> combined;
+                std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                run->second = Bindless::TableUses(std::move(combined));
             }
+        };
+        if (column.lazyLinear && linear && column.keys != 0u) {
+            addRun(column.base + column.addend + column.offset, column.keys);
+            continue;
+        }
+        const auto flush = [&] {
+            addRun(first, count);
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
@@ -3500,6 +3766,11 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             modes.push_back(cube);
             return;
         }
+        if (nativeLineCompareRemap(image) && numeric == IrTextureNumericClass::Float && conversion == IrBufferFormat::Invalid && packed == IrBufferFormat::Invalid && !depth) {
+            auto line = mode;
+            line.remappedDepth1D = true;
+            modes.push_back(line);
+        }
         const bool volumeLoad = (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray) && image.fmaskCompatible && conversion != FmaskExpansion;
         const bool volumeStore = image.dimension == RdnaImageDimension::Dim2DArray && storage && image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage;
         const bool volumePlaneBias = image.dimension == RdnaImageDimension::Dim2D && image.singleMipPlaneBiasCompatible && !storage && image.table == NoTable && conversion == IrBufferFormat::Invalid;
@@ -3553,7 +3824,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             face.cube = true;
             modes.push_back(face);
         }
-        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray) && image.flatLineCompatible && !storage && !depth && conversion == IrBufferFormat::Invalid && packed == IrBufferFormat::Invalid) {
+        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray) && image.flatLineCompatible && !image.depthCompare && !storage && !depth && conversion == IrBufferFormat::Invalid && packed == IrBufferFormat::Invalid) {
             auto line = mode;
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
@@ -3629,6 +3900,9 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10UInt, IrBufferFormat::Invalid, false, false);
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11UInt, IrBufferFormat::Invalid, false, false);
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format2_10_10_10UInt, IrBufferFormat::Invalid, false, false);
+            if (image.convertedSamples && (image.srgbDecodeCompatible ? scaledLoadCompatible(image) : convertedSampleCompatible(image))) {
+                for (const auto format : {IrBufferFormat::Format11_11_10UScaled, IrBufferFormat::Format11_11_10SScaled, IrBufferFormat::Format10_11_11UScaled, IrBufferFormat::Format10_11_11SScaled, IrBufferFormat::Format2_10_10_10UScaled, IrBufferFormat::Format2_10_10_10SScaled}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+            }
             if (image.srgbDecodeCompatible || (image.convertedSamples && convertedSampleCompatible(image))) {
                 for (const auto format : {IrBufferFormat::Format11_11_10UNorm, IrBufferFormat::Format10_11_11UNorm, IrBufferFormat::Format2_10_10_10UNorm}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
             }
@@ -3753,6 +4027,30 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
     return runtimeImageModes(image, GcnGuestShaders());
 }
 
+std::string ResourceMaterializer::RuntimeImageModeName(const ImageResource& mode) {
+    const auto numeric = [](IrTextureNumericClass value) -> const char* {
+        switch (value) {
+            case IrTextureNumericClass::Unsupported: return "unsupported";
+            case IrTextureNumericClass::Float: return "float";
+            case IrTextureNumericClass::Uint: return "uint";
+            case IrTextureNumericClass::Sint: return "sint";
+        }
+        throw std::invalid_argument("unsupported image numeric class for string conversion");
+    };
+    std::string name = std::string(numeric(mode.numericClass)) + " " + RdnaImageDimensionToString(mode.dimension);
+    if (mode.conversionFormat != IrBufferFormat::Invalid) name += " conversion=" + std::to_string(static_cast<std::uint32_t>(mode.conversionFormat));
+    if (mode.packedFormat != IrBufferFormat::Invalid) name += " packed=" + std::to_string(static_cast<std::uint32_t>(mode.packedFormat));
+    if (mode.cube) name += " cube";
+    if (mode.depthBits) name += " depth-bits";
+    if (mode.depthUnorm16) name += " d16";
+    if (mode.srgbDecode) name += " srgb";
+    if (mode.layerRows) name += " layer-rows";
+    if ((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) name += " emulated-compare";
+    if (mode.constantSwizzle) name += " constant-swizzle";
+    if (mode.byTexelBytes != 0u) name += " texel-bytes=" + std::to_string(mode.byTexelBytes);
+    return name;
+}
+
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
     return nullImageDescriptor(image, descriptor);
 }
@@ -3832,7 +4130,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         const auto& mode = modes[index];
         if (mode.constantSwizzle || (image.cubeTexelOffsetsOnly && !mode.cube)) continue;
         if (((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) != emulated) continue;
-        if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
+        if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.remappedDepth1D == decoded.remappedDepth1D && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
             result.mode = index;
             return result;
         }
@@ -3841,11 +4139,11 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
     if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
-    const auto describe = [](IrTextureNumericClass numeric, RdnaImageDimension dimension, IrBufferFormat conversion, IrBufferFormat packed, bool cube, bool depthBits, bool depthUnorm16, bool srgb) {
-        return "{class " + std::to_string(static_cast<int>(numeric)) + ", dim " + std::to_string(static_cast<int>(dimension)) + ", conversion " + std::to_string(static_cast<int>(conversion)) + ", packed " + std::to_string(static_cast<int>(packed)) + ", cube " + std::to_string(cube) + ", depthBits " + std::to_string(depthBits) + ", unorm16 " + std::to_string(depthUnorm16) + ", srgb " + std::to_string(srgb) + "}";
+    const auto describe = [](IrTextureNumericClass numeric, RdnaImageDimension dimension, IrBufferFormat conversion, IrBufferFormat packed, bool cube, bool depthBits, bool depthUnorm16, bool remappedDepth1D, bool srgb) {
+        return "{class " + std::to_string(static_cast<int>(numeric)) + ", dim " + std::to_string(static_cast<int>(dimension)) + ", conversion " + std::to_string(static_cast<int>(conversion)) + ", packed " + std::to_string(static_cast<int>(packed)) + ", cube " + std::to_string(cube) + ", depthBits " + std::to_string(depthBits) + ", unorm16 " + std::to_string(depthUnorm16) + ", remappedDepth1D " + std::to_string(remappedDepth1D) + ", srgb " + std::to_string(srgb) + "}";
     };
-    std::string message = "image descriptor is incompatible with the static runtime image interface: descriptor format " + std::to_string(static_cast<int>(format)) + " decodes to " + describe(decoded.numericClass, decoded.dimension, decoded.conversionFormat, decoded.packedFormat, decoded.cube, decoded.depthBits, decoded.depthUnorm16, decoded.srgbDecode) + (emulated ? " (emulated compare)" : "") + "; modes:";
-    for (const auto& mode : modes) message += " " + describe(mode.numericClass, mode.dimension, mode.conversionFormat, mode.packedFormat, mode.cube, mode.depthBits, mode.depthUnorm16, mode.srgbDecode);
+    std::string message = "image descriptor is incompatible with the static runtime image interface: descriptor format " + std::to_string(static_cast<int>(format)) + " decodes to " + describe(decoded.numericClass, decoded.dimension, decoded.conversionFormat, decoded.packedFormat, decoded.cube, decoded.depthBits, decoded.depthUnorm16, decoded.remappedDepth1D, decoded.srgbDecode) + (emulated ? " (emulated compare)" : "") + "; modes:";
+    for (const auto& mode : modes) message += " " + describe(mode.numericClass, mode.dimension, mode.conversionFormat, mode.packedFormat, mode.cube, mode.depthBits, mode.depthUnorm16, mode.remappedDepth1D, mode.srgbDecode);
     char words[96];
     std::snprintf(words, sizeof(words), "; T# %08x %08x %08x %08x %08x %08x %08x %08x", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
     const auto reason = emulated ? PoisonReason::ColorCompare

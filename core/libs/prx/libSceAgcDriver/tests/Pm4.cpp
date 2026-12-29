@@ -637,10 +637,12 @@ void testIndexedDraw() {
     const auto explicitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x27, {4, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 4, 0}), state);
     check(explicitDraw.indexed && explicitDraw.firstVertex == 0xd4d4 && explicitDraw.indexAddress == address, "DRAW_INDEX_2 ignored GE_INDX_OFFSET");
     const auto clippedOffsetDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {3, 2, 6, 0}), state);
-    check(clippedOffsetDraw.indexAddress == state.indexBase + 4 && clippedOffsetDraw.indexCount == 3, "DRAW_INDEX_OFFSET_2 read past MAX_SIZE");
+    check(clippedOffsetDraw.indexAddress == state.indexBase + 4 && clippedOffsetDraw.indexCount == 6 && clippedOffsetDraw.GuestIndexCount() == 3, "DRAW_INDEX_OFFSET_2 did not keep INDEX_COUNT with a MAX_SIZE read limit");
     const auto clippedExplicitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x27, {2, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 5, 0}), state);
-    check(clippedExplicitDraw.indexAddress == address && clippedExplicitDraw.indexCount == 2, "DRAW_INDEX_2 read past MAX_SIZE");
-    check(AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {0, 0, 4, 0}), state).indexCount == 0, "DRAW_INDEX_OFFSET_2 with MAX_SIZE 0 read indices");
+    check(clippedExplicitDraw.indexAddress == address && clippedExplicitDraw.indexCount == 5 && clippedExplicitDraw.GuestIndexCount() == 2, "DRAW_INDEX_2 did not keep INDEX_COUNT with a MAX_SIZE read limit");
+    check(clippedExplicitDraw.PatchIndexCount(5) == 5 && clippedExplicitDraw.PatchIndexCount(2) == 2 && clippedExplicitDraw.PatchIndexCount(3) == 2, "a patch draw past MAX_SIZE with a partial patch in INDEX_COUNT did not keep only the indices inside MAX_SIZE");
+    const auto emptyLimitDraw = AgcDriver::Pm4::ResolveDraw(makePacket(0x35, {0, 0, 4, 0}), state);
+    check(emptyLimitDraw.indexCount == 4 && emptyLimitDraw.GuestIndexCount() == 0, "DRAW_INDEX_OFFSET_2 with MAX_SIZE 0 read indices");
     state.userConfig.erase(0x24a);
     expectFailure([&] { AgcDriver::Pm4::ResolveDraw(packet, state); }, "GE_INDX_OFFSET");
     state.userConfig[0x24a] = 0;
@@ -778,6 +780,45 @@ void testIndirectDraw() {
     expectFailure([&] { AgcDriver::Pm4::ReadDrawCount(*local.indirect); }, "count address");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 16, 2}), 0); }, "invalid indirect draw count address");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x280 | (1u << 30u), 5, low(&countValue), 0x10000, 20, 0}), 0); }, "invalid indirect draw count address");
+}
+
+void testMultiDrawStartIndex() {
+    alignas(4) std::array<std::uint16_t, 8> indices{};
+    alignas(16) std::array<std::uint32_t, 15> records{3, 1, 4, 11, 12, 3, 1, 1, 13, 14, 3, 1, 5, 15, 16};
+    AgcDriver::QueueState state;
+    state.indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+    state.indexBufferSize = static_cast<std::uint32_t>(indices.size());
+    state.indexType = 0;
+    state.drawIndirectBase = reinterpret_cast<std::uintptr_t>(records.data());
+    const auto build = [&](std::uint64_t modifier) {
+        std::array<std::uint32_t, 16> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        sceAgcDcbDrawIndexIndirectMulti(&buffer, 0, 0, 3, nullptr, 20, modifier);
+        return std::vector<std::uint32_t>(words.begin() + 3, words.begin() + 13);
+    };
+    const auto packet = build(2);
+    const auto message = validationMessage(packet, 0);
+    if (!message.empty()) throw std::runtime_error("a built indexed multi draw that names a start-index register was refused: " + message);
+    const auto draw = AgcDriver::Pm4::ResolveDraw(packet, state);
+    check(draw.indirect->startIndexEnabled && draw.indirect->startIndexLocation == 0x8cu, "an indexed multi draw did not decode its start-index register");
+    check(draw.indirect->baseVertexLocation == 0x280u && draw.indirect->startInstanceLocation == 0x280u && draw.indirect->drawIndexLocation == 0x280u && !draw.indirect->drawIndexEnabled && !draw.indirect->countIndirect && draw.indirect->count == 3, "a start-index register changed the other fields of an indexed multi draw");
+    for (std::uint32_t record = 0; record < 3; ++record) check(AgcDriver::Pm4::ReadDrawArguments(*draw.indirect, record).firstVertexOrIndex == records[record * 5 + 2], "an indexed multi draw read the wrong start index");
+    const auto plain = AgcDriver::Pm4::ResolveDraw(build(0), state);
+    check(!plain.indirect->startIndexEnabled && plain.indirect->startIndexLocation == 0x280u, "an indexed multi draw without modifier bit 1 decoded a start-index write");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x00210280u, 0x280, 0x10000280u, 3, 0, 0, 20, 0}), 0); }, "register location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x10000280u, 0x280, 3, 0, 0, 20, 0}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x280, 0x20000280u, 3, 0, 0, 20, 0}), 0); }, "control bits");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x008c0280u, 0x280, 0x280, 3, 0, 0, 16, 2}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x2c, {0, 0x280, 0x280, 0x10000280u, 3, 0, 0, 16, 2}), 0); }, "control bits");
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    struct Restore {
+        ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } restore;
+    AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x4c, 0x280, 0x280, 3, 0, 0, 20, 0}), 0);
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x008c0280u, 0x280, 0x280, 3, 0, 0, 20, 0}), 0); }, "start-index location");
+    expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x38, {0, 0x280, 0x280, 0x10000280u, 3, 0, 0, 20, 0}), 0); }, "control bits");
 }
 
 void testMultiDrawUnusedFields() {
@@ -4168,6 +4209,19 @@ int main(int argc, char** argv) {
             std::puts("PM4 asynchronous memory failure propagated to idle, suspend, submit and shutdown");
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "shared-gds-pages") {
+            AgcDriver::Pm4::RequestImportableGds(true);
+            const auto gds = AgcDriver::Pm4::GdsAddress();
+            if (!AgcDriver::Pm4::GdsShared()) {
+                std::puts("shared memory is unavailable, so the shared GDS mapping is not checked");
+                return 77;
+            }
+            constexpr std::size_t unit = 0x10000;
+            const auto covered = (AgcDriver::Pm4::GdsBindingBytes + unit - 1) & ~(unit - 1);
+            check(AgcDriver::GuestMemory::Accessible(reinterpret_cast<const void*>(gds), covered, true), "the shared GDS mapping does not cover the whole 64 KiB unit that holds its binding, so a host import of it runs past the end of its file");
+            std::puts("PM4 shared GDS pages test passed");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "priority-refused") {
             testRefusedWorkerPriority();
             std::puts("PM4 refused queue worker priority propagated to idle and shutdown");
@@ -4215,6 +4269,7 @@ int main(int argc, char** argv) {
         testAutoDraw();
         testIndirectDrawRange();
         testIndirectDraw();
+        testMultiDrawStartIndex();
         testMultiDrawUnusedFields();
         testEmptyRegisterRange();
         testIndexAttributesIndirect();

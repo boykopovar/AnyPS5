@@ -99,10 +99,10 @@ std::filesystem::path ShaderCacheDirectory() {
 namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(CompiledShaderArtifact) == 336, "CompiledShaderArtifact changed: update the artifact encoder");
+static_assert(sizeof(CompiledShaderArtifact) == 344, "CompiledShaderArtifact changed: update the artifact encoder");
 static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 672, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 680, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -551,7 +551,7 @@ constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMs
 constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
 constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
 constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
-constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::ViewportIndex; }
+constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::StereoX; }
 constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
 constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
@@ -867,6 +867,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.instanceOffsetSgpr);
     writer.Value(result.vertexOffsetShared);
     writer.Value(result.instanceOffsetShared);
+    writer.Value(result.observesVertexIndex);
     writer.Value(result.vertexOffsetConflict);
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
@@ -878,6 +879,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.dispatchThreadLimit);
     writer.Value(result.splitStateLanes);
     writer.Value(result.scratchPoolSlotDwords);
+    writer.Value(result.orderedAppend);
     writer.Value(result.geometryItemDwords);
     writer.Values(std::span<const std::uint32_t>(result.parameterExports));
     writer.List(result.fragmentParameters, [](Writer& out, const FragmentParameter& parameter) {
@@ -905,8 +907,10 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
             out.Value(parameter.perVertex);
         });
     }
+    writer.Value(result.meshLayerLocation);
     writer.Values(std::span<const std::uint32_t>(result.stencilReferences));
     writer.Value(result.stencilReplaySafe);
+    writer.Value(result.stencilAttachmentExport);
     writer.Value(result.bdaWrites);
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
@@ -941,6 +945,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.instanceOffsetSgpr);
     reader.Value(result.vertexOffsetShared);
     reader.Value(result.instanceOffsetShared);
+    reader.Value(result.observesVertexIndex);
     reader.Value(result.vertexOffsetConflict);
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);
@@ -952,6 +957,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.dispatchThreadLimit);
     reader.Value(result.splitStateLanes);
     reader.Value(result.scratchPoolSlotDwords);
+    reader.Value(result.orderedAppend);
     reader.Value(result.geometryItemDwords);
     reader.Values(result.parameterExports);
     reader.List(result.fragmentParameters, 10, [](Reader& in, FragmentParameter& parameter) {
@@ -983,8 +989,10 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
         });
         result.meshBarycentrics = std::move(layout);
     }
+    reader.Value(result.meshLayerLocation);
     reader.Values(result.stencilReferences);
     reader.Value(result.stencilReplaySafe);
+    reader.Value(result.stencilAttachmentExport);
     reader.Value(result.bdaWrites);
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);
@@ -2052,6 +2060,10 @@ std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)
             if (!PipelineSpecialization::SwitchValueOn(value)) continue;
             value = "1";
         }
+        if (name == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) {
+            value = PipelineSpecialization::RuntimeGraphicsFieldsValue(value);
+            if (value == nullptr) continue;
+        }
         writer.Text(text);
         writer.Text(value);
     }
@@ -2873,8 +2885,14 @@ std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& 
 }
 
 std::string PipelineJournalName() {
-    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
-    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    const bool compute = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool graphics = PipelineSpecialization::RuntimeGraphicsFields(false);
+    if (!compute && !graphics) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
+        const std::string_view text(name);
+        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return std::getenv(name);
+        return compute && text == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr;
+    }));
     return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 

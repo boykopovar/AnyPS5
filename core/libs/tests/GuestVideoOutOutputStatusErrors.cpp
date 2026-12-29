@@ -31,7 +31,7 @@ int Status(int handle, VideoOutOutputStatus* status, const char* what) {
 
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
 
     int handle = 0;
@@ -56,4 +56,8 @@ int main() {
     std::printf("guest VideoOut output status error tests passed\n");
     LibcRunShutdown_nid_postfix();
     return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

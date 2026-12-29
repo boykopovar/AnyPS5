@@ -44,6 +44,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/StereoGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaOpcode.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaProgram.cpp
@@ -212,7 +213,10 @@ function(add_shader_recompiler target runtimeTarget)
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/*.cmake"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CMakeLists.txt"
     )
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/RequestFields.cmake")
+    add_request_fields(${target} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/src/RequestFields")
     get_target_property(shaderCacheCompiledSources ${target} SOURCES)
+    list(REMOVE_ITEM shaderCacheCompiledSources "${CMAKE_CURRENT_BINARY_DIR}/${target}_generated/RequestFieldTable.cpp")
     list(APPEND shaderCacheRecompilerSources ${shaderCacheCompiledSources})
     list(REMOVE_DUPLICATES shaderCacheRecompilerSources)
     set(shaderCacheKeySources
@@ -282,6 +286,10 @@ function(add_shader_recompiler target runtimeTarget)
             BdaAbi::WrittenBufferBytes
             BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
+            BuildStereoGeometryShader
+            StereoGeometryRoute
+            SharedStereoGeometryShader
+            SharedStereoGeometryShaderCount
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
             BuildRectListShaders
@@ -317,6 +325,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::IsPipelineAddress
             PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
+            PipelineSpecialization::RuntimeGraphicsFields
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
@@ -359,10 +368,12 @@ function(add_shader_recompiler target runtimeTarget)
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
+            GcnImageWords
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
             IsConvertedSignedTextureFormat
+            IsConvertedScaledTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
@@ -379,6 +390,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::PipelineCacheFileName
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::SwitchKey
+            RecompileCacheKey::Build
             PipelineSpecialization::RuntimeDescriptorFields
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit

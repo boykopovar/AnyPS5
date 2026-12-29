@@ -136,6 +136,9 @@ void CheckFrameBufferInfo() {
     RequireFrameBuffer(Config(64, 40, 256, 4), 0x10000, 5, 256, 64, 40, "64x40, DPB 4");
     RequireFrameBuffer(Config(3840, 2160, 0, 0), 0xbe0000, 17, 256, 3840, 2160, "3840x2160");
     RequireFrameBuffer(Config(1280, 720, 100, 0), 0x160000, 17, 100, 1280, 720, "1280x720 with a horizontal alignment of 100");
+    RequireFrameBuffer(Config(720, 480, 16, 0), 0x90000, 17, 16, 720, 480, "720x480 needs room for a 768-byte output pitch");
+    RequireFrameBuffer(Config(1440, 1080, 32, 4), 0x250000, 5, 32, 1440, 1080, "1440x1080 needs a 1472-byte pitch and 1088 rows");
+    RequireFrameBuffer(Config(1300, 1080, 100, 0), 0x220000, 17, 100, 1300, 1080, "an alignment above 64 can still give a smaller pitch");
 }
 
 void CheckComputeResourceInfo() {
@@ -518,7 +521,7 @@ std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::u
     BitWriter sps;
     sps.Bits(chromaFormat == 2 ? 122 : 244, 8);
     sps.Bits(0, 8);
-    sps.Bits(10, 8);
+    sps.Bits(21, 8);
     sps.Golomb(0);
     sps.Golomb(chromaFormat);
     if (chromaFormat == 3) sps.Bits(0, 1);
@@ -587,6 +590,26 @@ void CheckFullRangeChromaFormats() {
         Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range PCM decoder");
     }
     Require(matches, "full range 4:2:2 and 4:4:4 pictures keep their samples");
+}
+
+void CheckQueriedSlotSize() {
+    constexpr std::uint32_t macroblocks = 18;
+    constexpr std::uint32_t side = macroblocks * 16;
+    const auto config = Config(side, side, 16, 0);
+    VdecCoreFrameBufferInfo info{};
+    Require(sceVdecCoreQueryFrameBufferInfo(&config, &info) == 0, "query the slot for a 288x288 picture");
+    void* decoder = nullptr;
+    Require(sceVdecCoreCreateDecoder(&config, nullptr, nullptr, &decoder) == 0, "create the 288x288 decoder");
+    std::vector<std::uint8_t> memory(info.frameBufferSize);
+    const VdecCoreMemoryBlock block{memory.data(), memory.size(), info.frameBufferAlignment, 0};
+    Require(sceVdecCoreMapMemoryBlock(decoder, &block, 1) == 0, "map exactly the queried size");
+    const auto stream = FullRangePcmPicture(2, macroblocks, 16);
+    const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a 288x288 picture");
+    const auto output = Output(decoder, nullptr);
+    Require(output.frameBuffer == memory.data() && output.framePitch == 320 && output.frameHeight == side, "the picture uses the queried slot and output pitch");
+    Require(output.pictures[0].frameBufferSize == 320 * side * 3 / 2 && HwInfo(output, memory.size()).valid == 1, "the slot holds the NV12 picture and its metadata");
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the 288x288 decoder");
 }
 
 void CheckDestinations() {
@@ -800,6 +823,7 @@ int main() {
     CheckAspectRatioAndFullRange();
     CheckFullRangeChromaFormats();
     CheckDestinations();
+    CheckQueriedSlotSize();
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();
     CheckDeleteWithQueuedInput();
