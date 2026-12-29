@@ -2446,6 +2446,7 @@ void APS5_VABI _ZSt14_Throw_C_errori_nid_no_patch(int code);
 [[noreturn]] char* APS5_VABI fgetln_nid_postfix(FileStream*, std::size_t*);
 [[noreturn]] void APS5_VABI _Assert_nid_postfix(const char* message, const char* location);
 [[noreturn]] void APS5_VABI _Assert_nid_no_patch(const char* message, const char* location);
+[[noreturn]] void APS5_VABI __assert_nid_postfix(const char* function, const char* file, int line, const char* expression);
 [[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_postfix(int code);
 [[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_no_patch(int code);
 [[noreturn]] void APS5_VABI _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix(const char* message, LibcException::ErrorCode code);
