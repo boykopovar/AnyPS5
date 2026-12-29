@@ -427,4 +427,9 @@ if(BUILD_TESTING)
     configure_host_test_executable(pad_press_expiry_tests)
     add_test(NAME pad_press_expiry COMMAND pad_press_expiry_tests)
     set_tests_properties(pad_press_expiry PROPERTIES TIMEOUT 20)
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script" "100 cross 250\n300 cross+circle 100\n450 cross 100\n")
+    add_test(NAME pad_script_dialog COMMAND pad_press_expiry_tests script)
+    set_tests_properties(pad_script_dialog PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 endif()

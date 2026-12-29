@@ -140,6 +140,29 @@ void CheckBoundaries() {
     }
 }
 
+void CheckScriptDialog() {
+    const auto origin = nowUs;
+    Expect("script start", 0);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    if (dialog.buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "dialog expected Cross, got %x\n", dialog.buttons);
+    }
+    Publish(0, 0, 0, true);
+    Publish(0);
+    nowUs = origin + 370000;
+    PadData samples[2]{};
+    if (Pad::Read(samples, 2) != 2 || samples[1].buttons != Circle) {
+        ++failures;
+        std::fprintf(stderr, "buffered read after dialog expected only Circle, got %x\n", samples[1].buttons);
+    }
+    Expect("overlapping scripted hold after dialog", Circle);
+    nowUs = origin + 460000;
+    Expect("new scripted press after an unsampled release", Cross);
+}
+
 void CheckInteractions() {
     Tap(R2, 189);
     nowUs += 100001;
@@ -350,8 +373,12 @@ extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
 extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept { return false; }
 extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long long) noexcept {}
 
-int main() {
+int main(int argc, char**) {
     Pad::Initialize();
+    if (argc == 2) {
+        CheckScriptDialog();
+        return failures == 0 ? 0 : 1;
+    }
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
     CheckInteractions();

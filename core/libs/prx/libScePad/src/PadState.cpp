@@ -387,6 +387,7 @@ Pad::InputScript* Script() {
 }
 
 Pad::InputScript::Frame scriptFrame;
+std::uint64_t scriptSampleAt = 0;
 
 void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
     injected.buttons |= scriptFrame.buttons;
@@ -412,6 +413,7 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
         if (!report.fired.empty() || !report.errors.empty()) std::fflush(stderr);
         static Pad::InputCommandFile::Input lastScripted;
         scriptFrame = frame;
+        scriptSampleAt = now;
         Pad::InputCommandFile::Input scripted;
         MergeScriptFrame(scripted);
         if (scripted != lastScripted) {
@@ -428,10 +430,13 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
 }
 
 Pad::InputCommandFile::Input InjectedTitleInput(std::uint64_t now) {
-    if (InjectedCommands().Empty() && Script() == nullptr) return {};
+    auto* script = Script();
+    if (InjectedCommands().Empty() && !script) return {};
+    const auto captured = injectedHeldThroughCapture & scriptFrame.buttons;
+    const auto held = script && captured && !slots[0].state.intercepted ? script->HeldUntil(scriptSampleAt, now, captured) : 0u;
     auto injected = InjectedInput(now, true);
     if (slots[0].state.intercepted) injectedHeldThroughCapture |= injected.buttons;
-    else injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now);
+    else injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now) | (held & scriptFrame.buttons);
     injectedHeldAt = now;
     injected.buttons &= ~injectedHeldThroughCapture;
     return injected;
