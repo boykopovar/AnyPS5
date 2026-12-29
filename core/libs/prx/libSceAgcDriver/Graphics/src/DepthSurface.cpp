@@ -310,7 +310,7 @@ struct DepthSamplingState {
     std::optional<float> aliasDepth;
     std::optional<std::uint8_t> aliasStencil;
     std::optional<MultisampleColorAlias> unprovenStencil;
-    std::optional<MultisampleColorAlias> depthAlias;
+    std::vector<MultisampleColorAlias> depthAliases;
     bool unevenPlanes = false;
     std::optional<std::uint8_t> overwriteStencil;
     std::optional<MultisampleColorAlias> stencilAlias;
@@ -327,30 +327,26 @@ struct DepthSamplingState {
 constexpr const char* stencilAliasRefusal = "native multisample stencil plane aliases a multisampled colour target whose samples are only on the host";
 constexpr const char* depthAliasRefusal = "native multisample depth or HTILE aliases a multisampled colour target whose samples are only on the host";
 
-std::optional<MultisampleColorAlias> soleDepthAlias(const GuestMemory::UnchangedQuery& plane, std::uint32_t samples) {
-    const auto aliases = MultisampleColorTargetsOver(plane.address, plane.bytes);
-    if (aliases.size() != 1u || aliases.front().samples != samples || aliases.front().active == nullptr) return std::nullopt;
-    return aliases.front();
+bool ownedAliases(std::span<const MultisampleColorAlias> aliases, std::uint32_t samples) {
+    return std::ranges::all_of(aliases, [&](const auto& alias) { return alias.samples == samples && alias.active != nullptr; });
 }
 
 bool sameAliasValue(const MultisampleColorAlias& recorded, const MultisampleColorAlias& current) {
     return recorded.value.has_value() == current.value.has_value() && (!recorded.value || std::memcmp(&*recorded.value, &*current.value, sizeof(VkClearColorValue)) == 0);
 }
 
-bool unchangedAlias(const MultisampleColorAlias& recorded, const GuestMemory::UnchangedQuery& plane) {
-    const auto aliases = MultisampleColorTargetsOver(plane.address, plane.bytes);
-    if (aliases.size() != 1u) return false;
-    const auto& current = aliases.front();
-    return current.active == recorded.active && current.contents == recorded.contents && current.newest == recorded.newest && current.fills == recorded.fills && sameAliasValue(recorded, current);
+bool sameAlias(const MultisampleColorAlias& recorded, const MultisampleColorAlias& current, bool refillAllowed) {
+    const bool refilled = refillAllowed && recorded.newest == MultisampleColorContent::Clear && current.newest == MultisampleColorContent::Fill && current.fills > recorded.fills && current.fills - recorded.fills == current.sameRun && current.filledBytes >= current.bytes;
+    return current.active == recorded.active && current.contents == recorded.contents && (current.newest == recorded.newest || refilled) && (current.fills == recorded.fills || refilled) && sameAliasValue(recorded, current);
 }
 
-bool sameDepthAlias(const MultisampleColorAlias& recorded, const GuestMemory::UnchangedQuery& plane) {
-    const auto aliases = MultisampleColorTargetsOver(plane.address, plane.bytes);
-    if (aliases.size() != 1u) return false;
-    const auto& current = aliases.front();
-    const auto sameValue = sameAliasValue(recorded, current);
-    const bool refilled = recorded.newest == MultisampleColorContent::Clear && current.newest == MultisampleColorContent::Fill && current.fills > recorded.fills && current.fills - recorded.fills == current.sameRun && current.filledBytes >= current.bytes;
-    return current.active == recorded.active && current.contents == recorded.contents && (current.newest == recorded.newest || refilled) && (current.fills == recorded.fills || refilled) && sameValue;
+bool sameAliases(std::span<const MultisampleColorAlias> recorded, std::span<const MultisampleColorAlias> aliases, bool refillAllowed) {
+    const auto known = [&](const MultisampleColorAlias& current) { return std::ranges::any_of(recorded, [&](const MultisampleColorAlias& alias) { return sameAlias(alias, current, refillAllowed); }); };
+    return !aliases.empty() && std::ranges::all_of(aliases, known);
+}
+
+bool storedOverAliases(std::span<const MultisampleColorAlias> aliases) {
+    return std::ranges::all_of(aliases, &MultisampleColorAlias::stored);
 }
 
 std::optional<std::uint8_t> aliasedStencil(const MultisampleColorAlias& alias, const GuestMemory::UnchangedQuery& plane, std::uint32_t samples) {
@@ -708,20 +704,21 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     }
     for (std::size_t index = 0u; index < state.initial.size(); ++index) {
         const auto& range = state.initial[index];
-        const auto alias = MultisampleColorTargetOver(range.address, range.bytes);
-        if (!alias) continue;
+        const auto aliases = MultisampleColorTargetsOver(range.address, range.bytes);
+        if (aliases.empty() || (index == 1u && storedOverAliases(aliases))) continue;
+        const auto& alias = aliases.front();
         std::optional<float> depthValue;
         std::optional<std::uint8_t> stencilValue;
         if (index == 0u) {
-            depthValue = aliasedDepth(*alias, range, target.samples);
-            if (const auto sole = soleDepthAlias(range, target.samples)) {
-                reportAlias(*sole, range, "depth");
-                state.depthAlias = sole;
+            if (aliases.size() == 1u) depthValue = aliasedDepth(alias, range, target.samples);
+            if (ownedAliases(aliases, target.samples)) {
+                reportAlias(alias, range, "depth");
+                state.depthAliases = aliases;
                 if (!depthValue) continue;
             }
-        } else if (index == 2u && stencilPlane) stencilValue = aliasedStencil(*alias, range, target.samples);
+        } else if (index == 2u && stencilPlane) stencilValue = aliasedStencil(alias, range, target.samples);
         if (!depthValue && !stencilValue) {
-            reportAlias(*alias, range, index == 2u ? "stencil plane" : index == 1u ? "HTILE" : "depth");
+            reportAlias(alias, range, index == 2u ? "stencil plane" : index == 1u ? "HTILE" : "depth");
             if (index == 2u && stencilPlane) {
                 state.unprovenStencil = alias;
                 continue;
@@ -731,7 +728,7 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
         if (depthValue) state.aliasDepth = *depthValue;
         else {
             state.aliasStencil = *stencilValue;
-            state.stencilAlias = *alias;
+            state.stencilAlias = alias;
         }
     }
     const auto& htile = state.initial[1];
@@ -747,9 +744,9 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     std::vector<std::uint32_t> metadata(htile.bytes / sizeof(std::uint32_t));
     GuestMemory::Read(target.htileAddress, std::as_writable_bytes(std::span(metadata)), 256u);
     if (!target.htilePipeAligned && std::adjacent_find(metadata.begin(), metadata.end(), [](std::uint32_t first, std::uint32_t second) { return first != second; }) != metadata.end()) return refuse("native multisample depth HTILE that is not pipe-aligned holds more than one word");
-    if (state.aliasDepth && state.depthAlias && !std::all_of(metadata.begin(), metadata.end(), [&](std::uint32_t word) { return htileProvesClear(word, target.htileDepthOnly, *state.aliasDepth); })) state.aliasDepth.reset();
+    if (state.aliasDepth && !state.depthAliases.empty() && !std::all_of(metadata.begin(), metadata.end(), [&](std::uint32_t word) { return htileProvesClear(word, target.htileDepthOnly, *state.aliasDepth); })) state.aliasDepth.reset();
     const float depthClear = state.aliasDepth.value_or(target.clearDepth);
-    const bool rawDepth = target.htileDepthOnly && !target.gcn && !state.depthAlias && !state.aliasDepth && std::ranges::all_of(metadata, [](std::uint32_t word) { return (word & 15u) == 15u; });
+    const bool rawDepth = target.htileDepthOnly && !target.gcn && state.depthAliases.empty() && !state.aliasDepth && std::ranges::all_of(metadata, [](std::uint32_t word) { return (word & 15u) == 15u; });
     if (rawDepth) {
         if (target.format == VK_FORMAT_D16_UNORM || HostDepthFormat(context, target.format) != target.format) return refuse("native multisample depth import from expanded HTILE requires a D32 host image of the guest format");
         const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
@@ -1263,21 +1260,22 @@ public:
             const auto parts = mappedParts(range);
             if (parts.size() == 1u && parts.front().address == range.address && parts.front().bytes == range.bytes) GuestMemory::CollectWritesForGpuUse(range, samplingObservations[index]);
             else static_cast<void>(collectMappedWrites(range));
-            const auto alias = MultisampleColorTargetOver(range.address, range.bytes);
-            if (!alias || (index == 2u && sampling.unprovenStencil && stencilClearGeneration == 0u)) continue;
-            if (index == 0u && sampling.depthAlias && sameDepthAlias(*sampling.depthAlias, range)) continue;
+            const auto aliases = MultisampleColorTargetsOver(range.address, range.bytes);
+            if (aliases.empty() || (index == 2u && sampling.unprovenStencil && stencilClearGeneration == 0u)) continue;
             const bool uniform = uniformPlaneTarget(target);
+            if (index == 0u && sameAliases(sampling.depthAliases, aliases, true)) continue;
+            const auto& alias = aliases.front();
             std::optional<float> depthValue;
             std::optional<std::uint8_t> stencilValue;
-            if (index == 0u) depthValue = aliasedDepth(*alias, range, target.samples);
-            else if (index == 2u && separatePlane) stencilValue = aliasedStencil(*alias, range, target.samples);
+            if (index == 0u && aliases.size() == 1u) depthValue = aliasedDepth(alias, range, target.samples);
+            else if (index == 2u && separatePlane) stencilValue = aliasedStencil(alias, range, target.samples);
             bool kept = false;
             if (depthValue) kept = !sampling.importedPerSample && std::bit_cast<std::uint32_t>(*depthValue) == std::bit_cast<std::uint32_t>(sampling.initialDepth.value_or(target.clearDepth));
             else if (stencilValue) kept = stencilClearGeneration != 0u ? *stencilValue == *stencilClearValue : *stencilValue == sampling.aliasStencil;
             const bool stencilRange = index == 2u || (index == 1u && uniform);
-            if (!kept) reportAlias(*alias, range, stencilRange ? "stencil plane" : index == 1u ? "HTILE" : "depth");
+            if (!kept) reportAlias(alias, range, stencilRange ? "stencil plane" : index == 1u ? "HTILE" : "depth");
             Require(kept, stencilRange ? stencilAliasRefusal : depthAliasRefusal);
-            if (index == 2u && stencilClearGeneration != 0u) sampling.stencilAlias = *alias;
+            if (index == 2u && stencilClearGeneration != 0u) sampling.stencilAlias = alias;
             if (stencilValue) stencilPlaneAliased = true;
         }
         if (stencilClearGeneration != 0u) {
@@ -1741,7 +1739,7 @@ public:
     bool GuestReplacedSincePublication() {
         if (target.samples == 1u || !samplingActive || !sampling.refusal.empty() || hostWritten->load(std::memory_order_acquire) || publicationInProgress) return false;
         if (clearPending || clearGeneration != 0u || stencilClearGeneration != 0u || pendingClear != 0u) return false;
-        if (sampling.aliasDepth || sampling.aliasStencil || sampling.depthAlias || sampling.stencilAlias) return false;
+        if (sampling.aliasDepth || sampling.aliasStencil || !sampling.depthAliases.empty() || sampling.stencilAlias) return false;
         for (const auto& range : sampling.initial) GuestMemory::CollectWrites(range.address, range.bytes);
         return !GuestMemory::UnchangedSinceAll(sampling.initial);
     }
@@ -4524,7 +4522,8 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         }
     }
     const auto supersedes = [&] {
-        return std::array{sampling.depthAlias && unchangedAlias(*sampling.depthAlias, sampling.initial[0]), false, sampling.stencilAlias && unchangedAlias(*sampling.stencilAlias, sampling.initial[2])};
+        const auto over = [&](std::size_t index) { return MultisampleColorTargetsOver(sampling.initial[index].address, sampling.initial[index].bytes); };
+        return std::array{sameAliases(sampling.depthAliases, over(0u), false), false, sampling.stencilAlias && sameAliases(std::span(&*sampling.stencilAlias, 1u), over(2u), false)};
     };
     const auto superseded = supersedes();
     for (std::size_t index = 0u; index < live.size(); ++index) {
@@ -4702,7 +4701,9 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     if (publishedExpanded) expanded = true;
     hostWritten->store(false, std::memory_order_release);
     publication.clear();
-    if (superseded[0]) RetireMultisampleColorTarget(sampling.depthAlias->active);
+    if (superseded[0]) {
+        for (const auto& alias : sampling.depthAliases) RetireMultisampleColorTarget(alias.active);
+    }
     if (superseded[2]) RetireMultisampleColorTarget(sampling.stencilAlias->active);
     if (rewritten) {
         active->store(false, std::memory_order_release);

@@ -55,16 +55,25 @@ public:
     void Discard();
     std::optional<std::uint32_t> Pending() const { return filled; }
     const std::string& Refusal() const { return refusal; }
-    std::uint64_t Noted() const { return noted; }
+    std::uint64_t NotedOver(std::uint64_t begin, std::uint64_t end) const;
+    bool StoredOver(std::uint64_t begin, std::uint64_t end) const;
+    bool MixedOver(std::uint64_t begin, std::uint64_t end) const;
     std::uint64_t SameRun() const { return sameRun; }
 
 private:
+    struct Partial {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t note = 0;
+    };
+
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::optional<std::uint32_t> filled;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> partial;
+    std::vector<Partial> partial;
     std::string refusal;
     std::uint64_t noted = 0;
+    std::uint64_t whole = 0;
     std::uint64_t sameRun = 0;
 };
 
@@ -83,6 +92,7 @@ struct MultisampleColorAlias {
     std::uint64_t filledBytes = 0;
     std::uint64_t fills = 0;
     std::uint64_t sameRun = 0;
+    bool stored = false;
 };
 
 std::optional<MultisampleColorAlias> MultisampleColorTargetOver(std::uint64_t address, std::size_t bytes);

@@ -5190,6 +5190,150 @@ void CheckExpandedHtileUnderColorTargets(Context context, std::uint32_t samples,
     std::printf("Native depth samples=%u: a depth plane with expanded HTILE under %zu colour target(s) refused\n", samples, colorTargets);
 }
 
+enum class UnderColorTargets { Imported, NextFrame, Published, HtileUnstored, HtilePartlyStored, OtherSamples, DrawnAfterImport, NewTargetAfterImport, FillOverPlaneAfterImport };
+
+void CheckDepthUnderColorTargets(Context context, VkFormat format, std::uint32_t samples, UnderColorTargets which) {
+    constexpr std::size_t block = 65536u;
+    constexpr std::uint32_t clearWord = 0xfffffff0u;
+    const bool d16 = format == VK_FORMAT_D16_UNORM;
+    const auto depthElementBytes = d16 ? 2u : 4u;
+    VkExtent2D extent{1u, 3u};
+    while (MultisampledDepthBytes_nid_no_patch(extent, depthElementBytes, samples) < 2u * block) ++extent.width;
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, depthElementBytes, samples));
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    Require(depthBytes == 2u * block && metadataBytes < block, "the depth planes under colour targets do not have the footprint the case needs");
+    TargetMemory memory(5u * block, true), metadata(block, true);
+    const auto storeWords = [](std::uint64_t address, std::size_t bytes, std::uint32_t word) { std::fill_n(reinterpret_cast<std::uint32_t*>(address), bytes / sizeof(word), word); };
+    std::memset(memory.Data(), 0x5c, 5u * block);
+    storeWords(memory.Address() + 2u * block, metadataBytes, clearWord);
+    storeWords(metadata.Address(), metadataBytes, clearWord);
+    const auto depthTarget = [&](std::uint64_t address, std::uint64_t htile) {
+        DepthTarget target{address, 0u, extent, format, 1.0f, 0u, htile, false, samples};
+        target.depthSwizzle = 24u;
+        target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+        return target;
+    };
+    const auto inside = depthTarget(memory.Address(), memory.Address() + 2u * block), outside = depthTarget(memory.Address() + 3u * block, metadata.Address());
+    const auto colorTarget = [&](VkFormat colorFormat, std::uint32_t colorSamples, bool dcc) {
+        ColorTarget color{};
+        color.address = color.surfaceAddress = memory.Address();
+        color.extent = color.surfaceExtent = {colorSamples == 2u ? 256u : 128u, colorSamples == 8u ? 64u : 128u};
+        color.format = colorFormat;
+        color.elementBytes = 4u;
+        color.tileMode = ColorTileMode::RenderTarget;
+        color.samples = colorSamples;
+        color.bytes = static_cast<std::size_t>(color.extent.width) * color.extent.height * color.elementBytes;
+        Require(MultisampledColorBytes(color) == 4u * block, "the colour targets over the depth planes do not have the footprint the case needs");
+        if (dcc) {
+            color.dccAddress = memory.Address() + 4u * block;
+            color.dccPipeAligned = true;
+            Require(MultisampledDccBytes(color) <= block, "the DCC of a colour target over the depth planes reaches past them");
+            std::memset(reinterpret_cast<void*>(color.dccAddress), 0xc0, MultisampledDccBytes(color));
+        }
+        return color;
+    };
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+    } cleanup{recorder, context};
+    const auto fill = [&](std::uint64_t address, std::size_t bytes, std::uint32_t word) {
+        NoteDepthMetadataFill(address, bytes, word);
+        NoteColorMetadataFill(address, bytes, word);
+        AgcDriver::GuestMemory::StoreOwnBytes(address, bytes, [&] { storeWords(address, bytes, word); });
+    };
+    const auto read = [&](const DepthTarget& target, const std::function<float(std::uint32_t)>& expected, const char* what) {
+        auto texture = CachedSampledTexture(context, DepthSampleWords(target));
+        Require(texture != nullptr, std::string(what) + " was not sampled natively");
+        recorder.Sync();
+        const auto count = extent.width * extent.height * samples;
+        Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memset(output.Bytes().data(), 0xa5, output.Bytes().size());
+        const Fetch fetch(context, *texture, output, FetchShader(extent.width, extent.height, samples, false, true));
+        CommandBatch batch(context);
+        fetch.Run(batch.Handle(), count);
+        RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        batch.SubmitAndWait();
+        output.Invalidate();
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            std::array<float, 4> value{};
+            std::memcpy(value.data(), output.Bytes().data() + (index + 1u) * 16u, sizeof(value));
+            Require(std::abs(value[0] - expected(index % samples)) <= (d16 ? 1.0f / 65535.0f : 0.0f) && value[3] == 1.0f, std::string(what) + " lost sample " + std::to_string(index) + ": read " + std::to_string(value[0]) + ", expected " + std::to_string(expected(index % samples)));
+        }
+    };
+    const auto cleared = [](std::uint32_t) { return 1.0f; };
+    const auto drawn = [&](const DepthTarget& target, float base) {
+        const auto view = DepthSurfaceView(context, target);
+        const DepthRaster raster(context, target, view);
+        CommandBatch batch(context);
+        raster.Run(batch.Handle(), base);
+        batch.SubmitAndWait();
+        NoteDepthSurfaceWrite(context, target);
+        read(target, [&](std::uint32_t sample) { return base + static_cast<float>(sample + 1u) / 16.0f; }, "a drawn depth plane under two colour targets");
+    };
+    const auto colorTargets = [&](const DepthTarget& target) { return MultisampleColorTargetsOver(target.address, depthBytes).size(); };
+    const auto refused = [&](const DepthTarget& target) { TargetRefuses([&] { CachedSampledTexture(context, DepthSampleWords(target)); }, depthAliasRefusal); };
+    const auto first = colorTarget(VK_FORMAT_R32_UINT, samples, false), second = colorTarget(VK_FORMAT_R8G8B8A8_UNORM, which == UnderColorTargets::OtherSamples ? (samples == 4u ? 2u : 4u) : samples, true);
+    for (std::uint32_t frame = 0u; frame < (which == UnderColorTargets::NextFrame ? 2u : 1u); ++frame) {
+        if (frame != 0u) {
+            PrepareMultisampleTargetForDraw_nid_no_patch(context, first);
+            fill(second.dccAddress, MultisampledDccBytes(second), 0xc0c0c0c0u);
+        }
+        MultisampleTargetView(context, first);
+        MultisampleTargetView(context, second);
+        Require(colorTargets(inside) == 2u && colorTargets(outside) == 2u, "the depth planes do not lie under two colour targets");
+        fill(outside.htileAddress, metadataBytes, clearWord);
+        if (which == UnderColorTargets::HtileUnstored || which == UnderColorTargets::HtilePartlyStored) {
+            if (which == UnderColorTargets::HtilePartlyStored) fill(inside.htileAddress, metadataBytes / 2u, clearWord);
+            DepthSurfaceView(context, inside);
+            refused(inside);
+            continue;
+        }
+        DepthSurfaceView(context, outside);
+        if (which == UnderColorTargets::OtherSamples) {
+            refused(outside);
+            continue;
+        }
+        read(outside, cleared, "a cleared depth plane under two drawn colour targets");
+        Require(colorTargets(outside) == 2u, "a depth plane whose HTILE proves its clear retired the colour targets over it");
+        if (which == UnderColorTargets::DrawnAfterImport) {
+            MultisampleTargetView(context, first);
+            refused(outside);
+            continue;
+        }
+        fill(memory.Address() + 2u * block + metadataBytes, block - metadataBytes, 0x12345678u);
+        read(outside, cleared, "a cleared depth plane after a fill of other bytes of its colour targets");
+        if (which == UnderColorTargets::NewTargetAfterImport || which == UnderColorTargets::FillOverPlaneAfterImport) {
+            if (which == UnderColorTargets::NewTargetAfterImport) MultisampleTargetView(context, colorTarget(VK_FORMAT_R16G16_SFLOAT, samples, false));
+            else NoteColorMetadataFill(outside.address, block / 2u, 0u);
+            refused(outside);
+            continue;
+        }
+        if (which == UnderColorTargets::Published) {
+            drawn(outside, 0.5f);
+            std::array<std::byte, 4> probe{};
+            AgcDriver::GuestMemory::Read(outside.address, probe);
+            Require(MultisampleColorTargetsOver(memory.Address(), 4u * block).empty(), "a published depth plane kept a colour target it replaced");
+            Require(*reinterpret_cast<const std::uint32_t*>(outside.htileAddress) == 0xfffc000fu, "a depth plane published under two colour targets did not leave its HTILE expanded");
+            float published = 0.0f;
+            const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u);
+            std::memcpy(&published, reinterpret_cast<const std::byte*>(outside.address) + layout.Offset(0u, 0u, 0u, 0u), sizeof(published));
+            Require(published == 0.5f + 1.0f / 16.0f, "a depth plane published under two colour targets did not store its samples");
+            continue;
+        }
+        fill(inside.htileAddress, metadataBytes, clearWord);
+        DepthSurfaceView(context, inside);
+        read(inside, cleared, "a cleared depth plane whose HTILE a fill stored over two drawn colour targets");
+        Require(MultisampleColorTargetsOver(memory.Address(), 4u * block).empty(), "reading the HTILE a fill stored over two colour targets kept them");
+        read(outside, cleared, "a cleared depth plane whose colour targets ended");
+        drawn(inside, 0.25f);
+        drawn(outside, 0.5f);
+    }
+    std::printf("Native depth format=%d samples=%u under two colour targets: case %u passed\n", static_cast<int>(format), samples, static_cast<std::uint32_t>(which));
+}
+
 int CheckFillOverPendingImports() {
     std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
     if (device == nullptr) return VulkanTestSkipped;
@@ -7727,6 +7871,26 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("Native depth expanded-HTILE cases checked=%u unavailable=%u\n", checked, unavailable);
+            return checked != 0u ? 0 : VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--under-color-targets") {
+            const Device sampleDevice(false, true);
+            auto importing = sampleDevice.GetContext();
+            std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex());
+            TextureDetiler detiler(importing);
+            importing.detiler = &detiler;
+            std::uint32_t checked = 0u, unavailable = 0u;
+            for (const auto format : {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
+                for (const auto samples : {2u, 4u, 8u}) {
+                    if (HostDepthFormat(importing, format) != format || !DepthSupported(importing, format, samples) || (importing.limits.framebufferColorSampleCounts & samples) == 0u || (importing.limits.framebufferColorSampleCounts & (samples == 4u ? 2u : 4u)) == 0u) { ++unavailable; continue; }
+                    for (const auto which : {UnderColorTargets::Imported, UnderColorTargets::NextFrame, UnderColorTargets::Published, UnderColorTargets::HtileUnstored, UnderColorTargets::HtilePartlyStored, UnderColorTargets::OtherSamples, UnderColorTargets::DrawnAfterImport, UnderColorTargets::NewTargetAfterImport, UnderColorTargets::FillOverPlaneAfterImport}) {
+                        if ((which == UnderColorTargets::Published || which == UnderColorTargets::NextFrame) && format == VK_FORMAT_D16_UNORM) continue;
+                        CheckDepthUnderColorTargets(importing, format, samples, which);
+                        ++checked;
+                    }
+                }
+            }
+            std::printf("Native depth under two colour targets cases checked=%u unavailable=%u\n", checked, unavailable);
             return checked != 0u ? 0 : VulkanTestSkipped;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-plane-alias") {

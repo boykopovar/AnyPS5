@@ -1014,19 +1014,20 @@ public:
         if (fmaskRange) save(*fmaskRange, fmaskCopy);
     }
 
-    MultisampleColorAlias Alias() const {
+    MultisampleColorAlias Alias(std::uint64_t begin, std::uint64_t end) const {
         MultisampleColorAlias alias{target.address, guardedColorBytes(target), target.format, target.samples};
         alias.active = active;
         alias.contents = contents;
-        alias.fills = colorFill.Noted();
+        alias.fills = colorFill.NotedOver(begin, end);
         alias.sameRun = colorFill.SameRun();
+        alias.stored = colorFill.StoredOver(begin, end);
         const auto newest = [&](MultisampleColorContent content, std::optional<VkClearColorValue> value) {
             alias.newest = content;
             alias.value = value;
             alias.byte = value ? texelByte(target.format, *value) : std::nullopt;
             return alias;
         };
-        if (!cmask.Refusal().empty() || !colorFill.Refusal().empty() || !htileRefusal.empty() || dccFill || cmaskFill) return newest(MultisampleColorContent::Unknown, std::nullopt);
+        if (!cmask.Refusal().empty() || colorFill.MixedOver(begin, end) || !htileRefusal.empty() || dccFill || cmaskFill) return newest(MultisampleColorContent::Unknown, std::nullopt);
         if (cmask.Keys() == DccKeys::Clear0000) {
             try {
                 return newest(MultisampleColorContent::FastClear, fastClearColor(target));
@@ -2096,30 +2097,50 @@ void MultisampledColorFill::NoteFill(std::uint64_t fillAddress, std::size_t fill
     if (bytes == 0) {
         std::snprintf(text, sizeof(text), "a fill of 0x%llx+0x%zx covers the color memory at 0x%llx of a multisampled target whose footprint is not modeled", static_cast<unsigned long long>(fillAddress), fillBytes, static_cast<unsigned long long>(address));
         refusal = text;
+        whole = noted;
         sameRun = 0;
         return;
     }
     if (fillAddress > address || fillAddress + fillBytes < address + bytes) {
         std::snprintf(text, sizeof(text), "a fill of 0x%llx+0x%zx partly covers the color memory 0x%llx+0x%llx of a multisampled target, leaving its samples mixed", static_cast<unsigned long long>(fillAddress), fillBytes, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         refusal = text;
-        const std::pair covered{std::max(fillAddress, address), std::min<std::uint64_t>(fillAddress + fillBytes, address + bytes)};
-        if (std::ranges::find(partial, covered) == partial.end()) partial.push_back(covered);
+        const Partial covered{std::max(fillAddress, address), std::min<std::uint64_t>(fillAddress + fillBytes, address + bytes), noted};
+        std::erase_if(partial, [&](const Partial& earlier) { return covered.begin <= earlier.begin && earlier.end <= covered.end; });
+        partial.push_back(covered);
         sameRun = 0;
         return;
     }
     refusal.clear();
     partial.clear();
+    whole = noted;
     sameRun = filled == pattern ? sameRun + 1u : 1u;
     filled = pattern;
 }
 
 std::optional<std::uint32_t> MultisampledColorFill::TakeFill(std::span<const std::pair<std::uint64_t, std::uint64_t>> kept) {
     const bool held = !partial.empty() && std::ranges::all_of(partial, [&](const auto& fill) {
-        return std::ranges::any_of(kept, [&](const auto& range) { return range.first <= fill.first && fill.second <= range.second; });
+        return std::ranges::any_of(kept, [&](const auto& range) { return range.first <= fill.begin && fill.end <= range.second; });
     });
     Require(refusal.empty() || held, refusal);
     sameRun = 0;
     return std::exchange(filled, std::nullopt);
+}
+
+std::uint64_t MultisampledColorFill::NotedOver(std::uint64_t begin, std::uint64_t end) const {
+    auto newest = whole;
+    for (const auto& fill : partial) {
+        if (fill.begin < end && begin < fill.end) newest = std::max(newest, fill.note);
+    }
+    return newest;
+}
+
+bool MultisampledColorFill::StoredOver(std::uint64_t begin, std::uint64_t end) const {
+    const auto first = std::max(begin, address), last = std::min(end, address + bytes);
+    return first < last && std::ranges::any_of(partial, [&](const Partial& fill) { return fill.begin <= first && last <= fill.end; });
+}
+
+bool MultisampledColorFill::MixedOver(std::uint64_t begin, std::uint64_t end) const {
+    return !refusal.empty() && (partial.empty() || std::ranges::any_of(partial, [&](const Partial& fill) { return fill.begin < end && begin < fill.end; }));
 }
 
 void MultisampledColorFill::Discard() {
@@ -3195,7 +3216,7 @@ std::vector<MultisampleColorAlias> MultisampleColorTargetsOver(std::uint64_t add
         if (std::any_of(aliases.begin(), aliases.end(), [&](const MultisampleColorAlias& alias) { return alias.active == range.active; })) continue;
         const auto target = std::find_if(targets().begin(), targets().end(), [&](const auto& candidate) { return candidate->active == range.active; });
         if (target != targets().end()) {
-            aliases.push_back((*target)->Alias());
+            aliases.push_back((*target)->Alias(address, address + bytes));
             continue;
         }
         MultisampleColorAlias alias{range.address, range.bytes, VK_FORMAT_UNDEFINED, range.samples};
