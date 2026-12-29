@@ -780,7 +780,8 @@ bool StoreSourceAttribute(SourceInfo& info, const Attribute& attribute) {
             std::memcpy(&info.reserved20, values.data() + 3, sizeof(info.reserved20));
             break;
         case 1: {
-            const float length = std::sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]);
+            float length = std::sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]);
+            if (length < 1.1920928955078125e-07f) length = 1.0f;
             info.direction[0] = values[0] / length;
             info.direction[1] = values[1] / length;
             info.direction[2] = values[2] / length;
@@ -868,14 +869,14 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
     const auto& data = updated.data;
     render.active = false;
     render.unsupported = nullptr;
-    render.filtered = false;
-    render.filterSpectrum.reset();
     render.ambTarget.fill(0.0f);
     render.panTarget.fill(0.0f);
     render.weightTarget = 0.0f;
     if (updated.gain <= 0.0f || data.pointCount == 0 || (data.flags & PathInvalid) != 0) {
         return render;
     }
+    render.filtered = false;
+    render.filterSpectrum.reset();
     render.active = true;
     if ((data.flags & PathPortal) != 0) {
         render.unsupported = "a portal path";

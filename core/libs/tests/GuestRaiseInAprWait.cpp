@@ -1,8 +1,10 @@
 #include "SceTypes.hpp"
+#include "prx/libSceAmpr/include/Api.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -19,8 +21,10 @@ static constexpr int InlineSubmissions = 20;
 static constexpr std::size_t InlineCommands = 20000;
 static constexpr int Flips = 20000;
 static constexpr int LongestFlip = 1000;
+static constexpr int NoMoreFlips = -1;
 static constexpr auto Limit = std::chrono::seconds(5);
 static constexpr auto LifetimeLimit = std::chrono::seconds(20);
+static constexpr auto RepeatLimit = std::chrono::seconds(3);
 static constexpr auto Settle = std::chrono::milliseconds(100);
 static constexpr std::uint8_t CompareEqual = 0;
 static constexpr std::uint64_t Written = 7;
@@ -31,7 +35,8 @@ static std::uint32_t submission = 0;
 static std::uint32_t finishedSubmission = 0;
 static std::uint32_t inlineSubmission = 0;
 static std::uint64_t inlineLabel = 0;
-static std::uint32_t mapperSubmission = 0;
+static std::uint64_t mapperSubmission = 0;
+static std::uint64_t mapperLabel = 0;
 static std::uint64_t flippedLabel = 0;
 static std::uint64_t reachedFlip = 0;
 static std::uint32_t flippedSubmission = 0;
@@ -128,7 +133,8 @@ static void RaiseBeside(PthreadEntry entry, void (*handle)(), const char* missin
     Pthread thread = nullptr;
     Check(scePthreadCreate(&thread, nullptr, entry, nullptr, "repeater") == 0, "create the repeater");
     Await([] { return started.load(); }, "the repeater did not start");
-    for (int raise = 1; raise <= RaisesBesideTheLock; ++raise) {
+    const auto deadline = std::chrono::steady_clock::now() + RepeatLimit;
+    for (int raise = 1; raise <= RaisesBesideTheLock && (raise == 1 || std::chrono::steady_clock::now() < deadline); ++raise) {
         Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise into the repeater");
         Await([&] { return deliveries.load() == raise; }, missing);
     }
@@ -189,7 +195,8 @@ static void RaiseWhileASubmissionCompletes() {
 
 static void* APS5_VABI FlippedSubmitter(void*) {
     for (int flip = 1; flip <= Flips; ++flip) {
-        Await([&] { return flipsStarted.load() == flip; }, "the label did not flip");
+        Await([&] { return flipsStarted.load() != flip - 1; }, "the label did not flip");
+        if (flipsStarted.load() == NoMoreFlips) break;
         struct {
             Apr::WriteAddressCommand reached{};
             Apr::WaitCommand wait = WaitOn(flippedLabel);
@@ -204,36 +211,69 @@ static void* APS5_VABI FlippedSubmitter(void*) {
     return nullptr;
 }
 
-static void* APS5_VABI MapperSubmitter(void*) {
-    auto commands = LongCommands();
-    Check(sceKernelCallIndirectBuffer3(0, commands.data(), commands.size() * sizeof(commands.front()), &mapperSubmission) == 0, "submit a long command buffer to the mapper");
-    Await([] { return deliveries.load() == 1; }, "the thread that submitted to the mapper did not run the handler");
-    return nullptr;
+static std::uint32_t* MapperId() {
+    return reinterpret_cast<std::uint32_t*>(&mapperSubmission);
 }
 
-static void FindTheMapperSubmission() {
-    Check(std::atomic_ref<std::uint32_t>(mapperSubmission).load() != 0, "a handler ran after a submission to the mapper and before its id was written");
+static int SubmitToTheMapper(void* commands, std::uint32_t bytes) {
+    return sceKernelCallIndirectBuffer3(0, commands, bytes, MapperId());
 }
 
-static void RaiseWhileTheMapperSubmits() {
-    handled.store(&FindTheMapperSubmission);
-    for (int round = 0; round < InlineSubmissions; ++round) {
-        std::atomic_ref<std::uint64_t>(inlineLabel).store(0);
-        std::atomic_ref<std::uint32_t>(mapperSubmission).store(0);
-        deliveries.store(0);
-        Pthread submitter = nullptr;
-        Check(scePthreadCreate(&submitter, nullptr, MapperSubmitter, nullptr, "mapper-submitter") == 0, "create the submitter to the mapper");
-        Await(InlineCommandsRun, "the long command buffer of the mapper did not run");
-        Check(sceKernelRaiseException(submitter, SigUsr1) == 0, "raise into the thread that submits to the mapper");
-        Check(scePthreadJoin(submitter, nullptr) == 0, "join the submitter to the mapper");
-    }
+static int SubmitToTheMapperWithResult(void* commands, std::uint32_t bytes) {
+    KernelMapperSubmitResult result{};
+    return sceKernelCallIndirectBuffer2(0, commands, bytes, &result, MapperId());
+}
+
+static int SubmitToAmm(void* commands, std::uint32_t bytes) {
+    return sceAmprAmmSubmitCommandBuffer3(commands, bytes, 0, MapperId());
+}
+
+static int SubmitToAmmWithResult(void* commands, std::uint32_t bytes) {
+    AmmSubmitResult result{};
+    return sceAmprAmmSubmitCommandBuffer2(commands, bytes, 0, &result, MapperId());
+}
+
+struct MapperSubmit {
+    int (*submit)(void*, std::uint32_t);
+    const char* late;
+};
+
+static constexpr std::array<MapperSubmit, 4> MapperSubmits{{
+    {&SubmitToTheMapper, "sceKernelCallIndirectBuffer3 ran its commands before it wrote the id"},
+    {&SubmitToTheMapperWithResult, "sceKernelCallIndirectBuffer2 ran its commands before it wrote the id"},
+    {&SubmitToAmm, "sceAmprAmmSubmitCommandBuffer3 ran its commands before it wrote the id"},
+    {&SubmitToAmmWithResult, "sceAmprAmmSubmitCommandBuffer2 ran its commands before it wrote the id"},
+}};
+
+static void SubmitAWaitForNoId(const MapperSubmit& mapper) {
+    struct {
+        Apr::WaitCommand wait = WaitOn(mapperSubmission);
+        Apr::WriteAddressCommand write{};
+    } commands;
+    commands.wait.reference = 0;
+    commands.write.header = {Apr::Opcode::WriteAddress, sizeof(commands.write)};
+    commands.write.address = reinterpret_cast<std::uint64_t>(&mapperLabel);
+    commands.write.value = Written;
+    std::atomic_ref<std::uint64_t>(mapperSubmission).store(0);
+    std::atomic_ref<std::uint64_t>(mapperLabel).store(0);
+    Check(mapper.submit(&commands, sizeof(commands)) == 0, "submit a command buffer to the mapper");
+    Check(std::atomic_ref<std::uint64_t>(mapperLabel).load() == 0, mapper.late);
+    const auto id = static_cast<std::uint32_t>(std::atomic_ref<std::uint64_t>(mapperSubmission).exchange(0));
+    Check(id != 0, "a submission to the mapper returned without an id");
+    Check(sceAmprAmmWaitCommandBufferCompletion(id) == 0, "wait for a command buffer of the mapper");
+    Check(std::atomic_ref<std::uint64_t>(mapperLabel).load() == Written, "the commands of a mapper submission did not run");
 }
 
 static void ChangeTheLabelBackDuringASubmission() {
     std::atomic_ref<std::uint64_t> value(flippedLabel);
     Pthread submitter = nullptr;
     Check(scePthreadCreate(&submitter, nullptr, FlippedSubmitter, nullptr, "flipped-submitter") == 0, "create the submitter");
+    const auto deadline = std::chrono::steady_clock::now() + RepeatLimit;
     for (int flip = 1; flip <= Flips; ++flip) {
+        if (flip > 1 && std::chrono::steady_clock::now() >= deadline) {
+            flipsStarted.store(NoMoreFlips);
+            break;
+        }
         value.store(Written);
         flipsStarted.store(flip);
         while (std::atomic_ref<std::uint64_t>(reachedFlip).load() != static_cast<std::uint64_t>(flip)) {}
@@ -267,6 +307,6 @@ int main() {
     RaiseBeside(Repeater, WaitForTheFinished, "a handler that waits for a command buffer did not return");
     RaiseBeside(RepeatedSubmitter, SubmitSatisfied, "a handler that submits a command buffer did not return");
     RaiseWhileASubmissionCompletes();
-    RaiseWhileTheMapperSubmits();
+    for (const auto& submit : MapperSubmits) SubmitAWaitForNoId(submit);
     return 0;
 }

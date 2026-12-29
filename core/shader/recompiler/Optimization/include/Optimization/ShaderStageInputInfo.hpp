@@ -24,6 +24,14 @@ struct ShaderBufferResource {
     [[nodiscard]] bool SwizzleEnabled() const { return ((fields[1] >> 31u) & 0x1u) == 1u; }
     [[nodiscard]] std::uint32_t NumRecords() const { return fields[2]; }
     [[nodiscard]] std::uint64_t GetSize() const { return Stride() == 0 ? NumRecords() : static_cast<std::uint64_t>(Stride()) * NumRecords(); }
+    [[nodiscard]] std::uint64_t BoundBytes() const {
+        const auto bytes = GetSize();
+        if (bytes == 0u || Base48() == 0u || Type() != 0u || Stride() == 0u || !SwizzleEnabled()) return bytes;
+        if (OutOfBounds() != 0u && OutOfBounds() != 3u) return bytes;
+        const auto step = std::uint64_t{8} << IndexStride();
+        const auto groups = (static_cast<std::uint64_t>(NumRecords()) + step - 1u) / step;
+        return groups * step * Stride();
+    }
     [[nodiscard]] std::uint8_t DstSelX() const { return (fields[3] >> 0u) & 0x7u; }
     [[nodiscard]] std::uint8_t DstSelY() const { return (fields[3] >> 3u) & 0x7u; }
     [[nodiscard]] std::uint8_t DstSelZ() const { return (fields[3] >> 6u) & 0x7u; }
@@ -138,6 +146,7 @@ struct ShaderVertexInputInfo {
     float pointSize = 1.0f;
     float pointSizeMin = 0.0f;
     float pointSizeMax = 0.0f;
+    std::uint32_t instanceStepRate = 1;
     ShaderClipSpaceTransform clipSpace;
     ShaderDepthRemap depthRemap;
     ShaderMeshInputInfo mesh;

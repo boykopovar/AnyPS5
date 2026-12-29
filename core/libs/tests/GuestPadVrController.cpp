@@ -27,24 +27,14 @@ constexpr int kCallerErrno = 71;
 constexpr std::uint32_t kLastSdkWithThreeVibrationModes = 0x07ffffff;
 constexpr std::uint32_t kFirstSdkWithFiveVibrationModes = 0x08000000;
 
-alignas(16) std::array<std::byte, 0x40> process{};
-
 void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
 }
 
-void InstallProcessParameters() {
-    const std::uint64_t size = process.size();
-    const std::uint32_t magic = 0x4942524f;
-    std::memcpy(process.data(), &size, sizeof(size));
-    std::memcpy(process.data() + 8, &magic, sizeof(magic));
-    Require(ProcessParametersFixture::Install(process.data(), process.size()));
-}
-
 void SetCompiledSdkVersion(std::uint32_t version) {
-    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(version));
 }
 
 template <std::size_t Size>
@@ -138,11 +128,13 @@ void RequireDeviceInformationRefused(int handle, int status) {
     Require(Filled(information.guard));
 }
 
-void RequireDisconnectedDevice(int handle) {
+void RequireDisconnectedDevice(int handle, std::uint8_t connectedCount = 0) {
     DeviceInformation information{};
+    std::array<std::uint8_t, kDeviceInformationSize> expected{};
+    expected[6] = connectedCount;
     Require(scePadVrControllerGetDeviceInformation(handle, nullptr) == kInvalidArg);
     Require(scePadVrControllerGetDeviceInformation(handle, information.Reset()) == PAD_OK);
-    Require(information.record == std::array<std::uint8_t, kDeviceInformationSize>{});
+    Require(information.record == expected);
     Require(Filled(information.guard));
     errno = kCallerErrno;
     Require(scePadVrControllerGetDeviceInformation(handle, reinterpret_cast<PadVrControllerDeviceInformation*>(kUnmappedAddress)) == kInvalidArg);
@@ -178,7 +170,6 @@ void TestVibrationModeBySdk(int handle) {
 }
 
 int main() {
-    InstallProcessParameters();
     SetCompiledSdkVersion(kFirstSdkWithFiveVibrationModes);
 
     for (int handle : {-1, 0, 1, PAD_REMOTE_HANDLE, PAD_SPECIAL_HANDLE, 0x3710704, 0x3770705}) {
@@ -206,8 +197,10 @@ int main() {
     RequireDisconnectedDevice(remote);
     PadSetPortConnected_nid_postfix(kFirstPort, true);
     RequireConnectedDeviceThrows(standard);
+    PadData state{};
+    Require(scePadReadState(standard, &state) == PAD_OK && state.connected_count == 1);
     PadSetPortConnected_nid_postfix(kFirstPort, false);
-    RequireDisconnectedDevice(standard);
+    RequireDisconnectedDevice(standard, 1);
     const int second = scePadOpen_nid_postfix(kFirstUser + kSecondPort, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(second == PAD_HANDLE_BASE + kSecondPort);
     RequireDisconnectedDevice(second);
@@ -224,6 +217,6 @@ int main() {
     Require(scePadClose_nid_postfix(standard) == PAD_OK);
     RequireDeviceInformationRefused(remote, kInvalidHandle);
     RequireDeviceInformationRefused(special, kInvalidHandle);
-    RequireDisconnectedDevice(standard);
+    RequireDeviceInformationRefused(standard, kInvalidHandle);
     return 0;
 }

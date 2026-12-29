@@ -126,6 +126,16 @@ def main():
                 assert partial_res.returncode == 0, (case_name, partial_res.stdout, partial_res.stderr)
                 partial_run = subprocess.run([str(partial_out)], capture_output=True, timeout=20)
                 assert partial_run.returncode == 42, (case_name, partial_run.returncode, partial_run.stderr)
+        padded = [(PT_LOAD, 6, 0x1000, 0x1000, 0xb20, 0xb20, 0x1000), (PT_GNU_RELRO, 4, 0x1000, 0x1000, 0xb20, 0x1000, 0x1000)]
+        padded_image = fixture(padded)
+        padded_image[0x210:0x21d] = b"\xc6\x05" + struct.pack("<i", 0x1010 - 0x217) + b"\x01\xb8\x2a\x00\x00\x00\xc3"
+        for case_name, options, code in (("padded-windows", ["--windows"], 0xC0000005),
+                                         ("padded-windows-lazy", ["--windows", "--lazy-binding"], 42)):
+            result, output = relink(relinker, work, case_name, padded_image, options)
+            assert result.returncode == 0, (case_name, result.stdout, result.stderr)
+            if os.name == "nt":
+                run = subprocess.run([str(output)], capture_output=True, timeout=20)
+                assert run.returncode == code and b"cannot protect RELRO pages" not in run.stderr, (case_name, run.returncode, run.stderr)
         for name, load in (("tail", (PT_LOAD, 6, 0x1000, 0x1000, 0x800, 0x800, 0x1000)),
                            ("head", (PT_LOAD, 6, 0x1800, 0x1800, 0x800, 0x800, 0x1000))):
             for options in ([], ["--windows"]):

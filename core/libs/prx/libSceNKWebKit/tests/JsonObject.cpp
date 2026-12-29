@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/JsonTitleValue.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -53,6 +55,26 @@ static unsigned Hash(const String& key) {
     return hash ? hash : _ZNK3WTF10StringImpl12hashSlowCaseEv(key.impl);
 }
 
+static bool TitleDoubleHashes = true;
+
+static void UseProgram(std::uint32_t version) {
+    ProgramSdk::Use(version);
+    TitleDoubleHashes = version < ProgramSdk::Sdk900;
+}
+
+static unsigned DoubleHashStep(unsigned key) {
+    key = ~key + (key >> 23);
+    key ^= (key << 12);
+    key ^= (key >> 7);
+    key ^= (key << 2);
+    key ^= (key >> 20);
+    return 1U | key;
+}
+
+static unsigned TitleStep(const String& key, unsigned collisions) {
+    return TitleDoubleHashes ? DoubleHashStep(Hash(key)) : collisions;
+}
+
 static void AllocateTable(ObjectBase& object, unsigned size) {
     auto* storage = static_cast<unsigned char*>(_ZN3WTF16fastZeroedMallocEm(16U + std::size_t(size) * sizeof(StringValuePair)));
     object.map.table = reinterpret_cast<StringValuePair*>(storage + 16U);
@@ -70,8 +92,7 @@ static void Set(ObjectBase& object, const String& key, Ref<Value> value) {
     unsigned probe = 0;
     while (table[i].key.impl) {
         Require(table[i].key.impl == DeletedKey || !_ZN3WTF5equalEPKNS_10StringImplES2_(table[i].key.impl, key.impl));
-        ++probe;
-        i = (i + probe) & mask;
+        i = (i + TitleStep(key, ++probe)) & mask;
     }
     key.impl->refCount += 2U;
     table[i].key.impl = key.impl;
@@ -134,6 +155,7 @@ static std::vector<String> CollidingKeys(unsigned mask, unsigned count) {
         std::string text = "key" + std::to_string(n);
         String key = Make(text.c_str());
         unsigned slot = Hash(key) & mask;
+        if ((DoubleHashStep(Hash(key)) & mask) == 1U) continue;
         if (!haveTarget) {
             target = slot;
             haveTarget = true;
@@ -158,7 +180,7 @@ static void TestCreate() {
     auto asObject = object->vptr->asObject(object.Get());
     Require(asObject.Get() == object.Get());
     Require(object->refCount == 2U);
-    auto asConst = object->vptr->asObjectConst(object.Get());
+    auto asConst = JsonTitle::Slot<NKWebKit::JsonAbi::RefPtr<const Object> (APS5_VABI *)(const Value*)>(object.Get(), 3)(object.Get());
     Require(asConst.Get() == object.Get());
     Require(!object->vptr->asArray(object.Get()));
 
@@ -297,10 +319,9 @@ static void TestRemoveCollisions() {
 static void TestRemoveShrinks() {
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     AllocateTable(*object, 32U);
-    std::vector<String> keys;
+    std::vector<String> keys = CollidingKeys(15U, 6U);
     std::vector<String> values;
     for (unsigned i = 0U; i < 6U; ++i) {
-        keys.push_back(Make(("shrink" + std::to_string(i)).c_str()));
         values.push_back(Make(("value" + std::to_string(i)).c_str()));
         Set(*object, keys[i], _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(values[i]));
     }
@@ -321,8 +342,7 @@ static void TestRemoveShrinks() {
         unsigned probe = 0U;
         while (object->map.table[slot].key.impl != keys[i].impl) {
             Require(object->map.table[slot].key.impl != nullptr);
-            ++probe;
-            slot = (slot + probe) & 15U;
+            slot = (slot + TitleStep(keys[i], ++probe)) & 15U;
         }
     }
 
@@ -344,7 +364,7 @@ static void TestRemoveShrinks() {
     Require(object->order.size == 1U);
     Require(object->order.buffer[0].impl == keys[5].impl);
 
-    std::size_t expected = sizeof(Value*) + 7U + sizeof(Value*) + sizeof(StringImpl) + 6U;
+    std::size_t expected = sizeof(Value*) + keys[5].impl->length + sizeof(Value*) + sizeof(StringImpl) + 6U;
     Require(_ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(object.Get()) == expected);
 }
 
@@ -410,6 +430,16 @@ static void TestWriteJSONEscapesKeys() {
     Require(Serialize(object.Get()) == "{\"a\\\"\\\\\\n\\u003C\\u003E\\u0001\\u007F\\u00E9\":1,\"k\\u20AC\\uD83D\\uDE00\":2,\"\":3}");
 }
 
+static void TestWriteJSONKeysByProgram() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*object, Make("<\x1f\xe9"), _ZN3WTF8JSONImpl5Value6createEi(1));
+    UseProgram(ProgramSdk::Sdk900);
+    Require(Serialize(object.Get()) == "{\"<\\u001f\xe9\":1}");
+    UseProgram(ProgramSdk::Sdk800);
+    Require(Serialize(object.Get()) == "{\"\\u003C\\u001F\\u00E9\":1}");
+    UseProgram(0);
+}
+
 static void TestWriteJSONInvalidStorage() {
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     String key = Make("key");
@@ -463,8 +493,8 @@ static void TestNestedOutput() {
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     auto value = _ZN3WTF8JSONImpl5Value6createEi(1);
     auto& vptr = value->vptr;
-    const auto* const original = vptr;
-    auto recording = *original;
+    const auto original = vptr;
+    NKWebKit::JsonAbi::ValueVtable recording{};
     recording.writeJSON = &RecordOutput;
     vptr = &recording;
     Set(*object, Make("key"), std::move(value));
@@ -477,6 +507,34 @@ static void TestNestedOutput() {
     Require(NestedOutput == &output && builder.length == 8 && !builder.string.impl);
     Require(std::string(static_cast<const char*>(builder.characters), 8) == "{\"key\":}");
     NKWebKit::WtfAbi::Release(builder.buffer);
+}
+
+static bool ToJSONStringThrows(const Value* value) {
+    try {
+        _ZNK3WTF8JSONImpl5Value12toJSONStringEv(value);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+static void TestValuesOfTheTitle() {
+    for (const JsonTitle::Program& program : JsonTitle::Programs) {
+        UseProgram(program.version);
+        JsonTitle::TitleValue title(program);
+        auto inner = _ZN3WTF8JSONImpl6Object6createEv();
+        Set(*inner, Make("a"), Ref<Value>::Share(&title.value));
+        auto object = _ZN3WTF8JSONImpl6Object6createEv();
+        Set(*object, Make("b"), Ref<Value>(inner));
+        Set(*object, Make("c"), Ref<Value>::Share(&title.value));
+        const String text = _ZNK3WTF8JSONImpl5Value12toJSONStringEv(object.Get());
+        Require(std::string(static_cast<const char*>(text.impl->data), text.impl->length) == "{\"b\":{\"a\":title},\"c\":title}");
+        Require(_ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(object.Get()) == 8 + 1 + (8 + 1 + 1000) + 1 + 1000);
+        Require(title.value.refCount == 3);
+        title.table[program.WriteJSONSlot()] = nullptr;
+        Require(ToJSONStringThrows(inner.Get()) && ToJSONStringThrows(object.Get()));
+    }
+    UseProgram(0);
 }
 
 static void TestNullObject() {
@@ -506,16 +564,23 @@ static void TestNullObject() {
 }
 
 int main() {
+    ProgramSdk::Install();
     TestCreate();
     TestGetStringAndMemoryCost();
-    TestRemoveCollisions();
-    TestRemoveShrinks();
+    for (const JsonTitle::Program& program : JsonTitle::Programs) {
+        UseProgram(program.version);
+        TestRemoveCollisions();
+        TestRemoveShrinks();
+    }
+    UseProgram(0);
     TestRelease();
     TestWriteJSONOrder();
     TestWriteJSONNested();
     TestWriteJSONEscapesKeys();
+    TestWriteJSONKeysByProgram();
     TestWriteJSONInvalidStorage();
     TestNestedOutput();
+    TestValuesOfTheTitle();
     TestNullObject();
     return 0;
 }
