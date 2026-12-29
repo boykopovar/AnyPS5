@@ -35,7 +35,8 @@ void PlanBuilder::Run() {
     }
     for (auto& block : _program.Blocks()) {
         for (IrValue* inst : block->Instructions()) {
-            if (inst->Opcode() == IrOpcode::LoadAddressU32 && IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
+            const bool tableLiteral = inst->Opcode() == IrOpcode::ReadConstBuffer && IsRawRead(_program.Resources(), *inst) && _program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index].tableLiteral;
+            if ((inst->Opcode() == IrOpcode::LoadAddressU32 || tableLiteral) && IsRawRead(_program.Resources(), *inst) && inst->Argument(1)->Resolve()->HasImmediate() && RuntimeValidator(_program.Resources(), RuntimeValueType::Any).Run(inst)) {
                 Collect(inst, inst->Flags<MemoryFlags>().pc);
             }
         }

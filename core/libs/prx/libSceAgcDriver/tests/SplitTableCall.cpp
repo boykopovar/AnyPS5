@@ -191,6 +191,14 @@ void CheckMovedCalleesKeepTheModule() {
         const auto bootModule = RecompileSplit(*bootPrograms.callees[callee], userData, 0x760000u + callee * 0x1000u);
         const auto movedModule = RecompileSplit(*movedPrograms.callees[callee], userData, 0x760000u + callee * 0x1000u);
         Check(std::ranges::equal(bootModule.spirv.Words(), movedModule.spirv.Words()), name + ": moved callees give another SPIR-V module");
+        const auto flatWords = [](const auto& module) {
+            std::vector<std::uint32_t> words;
+            for (const auto& binding : module.bindings) {
+                if (binding.role == DescriptorRole::FlattenedSrt) words.insert(words.end(), binding.guestDescriptor.begin(), binding.guestDescriptor.end());
+            }
+            return words;
+        };
+        Check(!flatWords(bootModule).empty(), name + ": the module has no flat words for the compares against the table");
     }
 }
 

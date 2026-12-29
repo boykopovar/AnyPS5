@@ -101,8 +101,9 @@ IrValue* TranslationContext::readTableLiteral(std::size_t index, std::uint32_t p
     const auto reg = tableLiterals[index + 2u];
     const auto descriptorOffset = tableLiterals[index + 3u];
     const auto nested = tableLiterals[index + 4u];
-    const auto bufferRead = [&](IrValue* resource, std::uint32_t offset) -> IrValue* {
+    const auto bufferRead = [&](IrValue* resource, std::uint32_t offset, bool value = false) -> IrValue* {
         MemoryInfo memory;
+        memory.tableLiteral = value;
         memory.kind = ResourceKind::ScalarBuffer;
         memory.resource = reg / 4u;
         memory.offset = offset;
@@ -136,7 +137,7 @@ IrValue* TranslationContext::readTableLiteral(std::size_t index, std::uint32_t p
         for (std::uint32_t dword = 0; dword < 4u; ++dword) inner[dword] = bufferRead(table, nested + dword * 4u);
         table = bufferResource(inner);
     }
-    return bufferRead(table, tableLiterals[index + 7u]);
+    return bufferRead(table, tableLiterals[index + 7u], true);
 }
 
 std::optional<std::size_t> TranslationContext::findTableLiteral(std::uint32_t position) const {
