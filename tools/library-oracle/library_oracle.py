@@ -31,7 +31,7 @@ LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
-RETRY_DELAYS = (2, 5)
+RETRY_DELAYS = (2, 5, 10, 20)
 UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
