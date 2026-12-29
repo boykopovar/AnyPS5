@@ -494,7 +494,9 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
 }
 
 LibreSslStack* APS5_VABI SSL_get_peer_cert_chain_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl || !ssl->session) return nullptr;
+    if (!ssl) return nullptr;
+    LibreSslSession* session = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&session, &ssl->session, sizeof(session)) || !session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -633,19 +635,26 @@ void* APS5_VABI d2i_PKCS12_bio_nid_postfix(LibreSsl::Bio* bio, void** output) {
     constexpr int HeaderSize = 8;
     char header[HeaderSize]{};
     int count = 0;
-    if (!bio || !bio->method || !bio->method->read) {
+    LibreSsl::Bio localBio{};
+    LibreSsl::BioMethod localMethod{};
+    const bool hasBio = bio && GuestCopyIn_nid_no_patch(&localBio, bio, sizeof(localBio));
+    const bool hasMethod = hasBio && localBio.method && GuestCopyIn_nid_no_patch(&localMethod, localBio.method, sizeof(localMethod));
+    if (!hasMethod || !localMethod.read) {
         LibreSslPutError_nid_no_patch(32, 0xfff, 121, __FILE__, __LINE__);
         count = -2;
     } else {
-        const auto callback = bio->callback;
+        const auto callback = localBio.callback;
         count = callback ? static_cast<int>(callback(bio, 2, header, HeaderSize, 0, 1)) : 1;
         if (count > 0) {
-            if (!bio->initialized) {
+            if (!localBio.initialized) {
                 LibreSslPutError_nid_no_patch(32, 0xfff, 120, __FILE__, __LINE__);
                 count = -2;
             } else {
-                count = bio->method->read(bio, header, HeaderSize);
-                if (count > 0) bio->bytesRead += static_cast<std::uint64_t>(count);
+                count = localMethod.read(bio, header, HeaderSize);
+                if (count > 0) {
+                    std::uint64_t nextBytesRead = localBio.bytesRead + static_cast<std::uint64_t>(count);
+                    GuestCopyOut_nid_no_patch(&bio->bytesRead, &nextBytesRead, sizeof(nextBytesRead));
+                }
                 if (callback) count = static_cast<int>(callback(bio, 0x82, header, HeaderSize, 0, count));
             }
         }
