@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include "prx/libc/include/General.hpp"
@@ -575,6 +576,23 @@ int APS5_VABI scePadSetTiltCorrectionState(int handle, bool enabled) {
  return PAD_OK;
 }
 
+static bool ValidTriggerCommand(const std::uint8_t* command) {
+ std::uint32_t mode = 0;
+ std::memcpy(&mode, command, sizeof(mode));
+ const std::uint8_t* p = command + 8;
+ const auto level = [](std::uint8_t value) { return value <= 8; };
+ switch (mode) {
+  case 0: return true;
+  case 1:
+  case 3: return p[0] <= 9 && level(p[1]);
+  case 2: return p[0] >= 2 && p[1] > p[0] && p[1] <= 8 && level(p[2]);
+  case 4: return std::all_of(p, p + 10, level);
+  case 5: return p[1] > p[0] && p[1] <= 9 && p[2] >= 1 && level(p[2]) && p[3] >= 1 && level(p[3]);
+  case 6: return std::all_of(p + 1, p + 11, level);
+  default: return false;
+ }
+}
+
 int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
  if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (param == nullptr) return PAD_ERROR_INVALID_ARG;
@@ -586,13 +604,11 @@ int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
  if (!copied) return PAD_ERROR_INVALID_ARG;
  const std::uint8_t* bytes = local.data();
  const std::uint8_t mask = bytes[0];
- if ((mask & ~0x3u) != 0) {
+ if (mask == 0 || (mask & ~0x3u) != 0) {
   return PAD_ERROR_INVALID_ARG;
  }
- std::uint32_t mode[2] = {};
- for (int trigger = 0; trigger < 2; ++trigger) std::memcpy(&mode[trigger], bytes + 8 + 56 * trigger, 4);
  for (int trigger = 0; trigger < 2; ++trigger) {
-  if ((mask & (1u << trigger)) != 0 && mode[trigger] > 6) return PAD_ERROR_INVALID_ARG;
+  if ((mask & (1u << trigger)) != 0 && !ValidTriggerCommand(bytes + 8 + 56 * trigger)) return PAD_ERROR_INVALID_ARG;
  }
  const int port = PortOf(handle);
  for (int trigger = 0; trigger < 2; ++trigger) {
