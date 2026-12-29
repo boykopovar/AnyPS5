@@ -353,7 +353,8 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     const auto counts = " (" + std::to_string(inserts) + " inserts, " + std::to_string(evictions) + " evictions, " + std::to_string(byteEvictions) + " over the byte budget, at most " + std::to_string(entries) + " entries holding " + std::to_string(most >> 10u) + " KiB, " + std::to_string(driver.DrawCacheChunks().chunks) + " shared page groups)";
     Require(BrightestColor(block) == 3u || (LazyDraws() && BrightestColor(block) == 0u), "image table draw cache bounds: the draws through the table wrote " + std::to_string(BrightestColor(block)) + ", expected 3");
     Require(entries >= 2 && inserts >= DrawKeys / 2, "image table draw cache bounds: the draws were not kept in the draw cache" + counts);
-    Require(inserts * copyBytes > 2 * budget, "image table draw cache bounds: the draws did not capture more than twice the budget, counting every entry's pages as its own (" + std::to_string(copyBytes >> 10u) + " KiB per entry)" + counts);
+    if (HeapPath) Require(inserts * copyBytes <= budget, "image table draw cache bounds: the heap path's draws captured the pages of their table (" + std::to_string(copyBytes >> 10u) + " KiB per entry)" + counts);
+    else Require(inserts * copyBytes > 2 * budget, "image table draw cache bounds: the draws did not capture more than twice the budget, counting every entry's pages as its own (" + std::to_string(copyBytes >> 10u) + " KiB per entry)" + counts);
     if (HeapPath) Require(byteEvictions == evictions, "image table draw cache bounds: the heap path's draw cache evicted entries for a reason other than its byte budget" + counts);
     else Require(byteEvictions >= 1 && byteEvictions == evictions, "image table draw cache bounds: the draw cache was not bounded by its byte budget" + counts);
 
