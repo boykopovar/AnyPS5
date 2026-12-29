@@ -5628,19 +5628,17 @@ std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& su
     return {surface.target.stencilAddress, surface.target.stencilAddress + surface.StencilMirrorBytes()};
 }
 
-void forgetStaleStencil(const DepthSurface& surface) {
-    const auto plane = staleStencilRange(surface);
-    if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return other->stencilStale && staleStencilRange(*other) == plane; })) return;
+void forgetStaleRange(std::pair<std::uint64_t, std::uint64_t> plane) {
+    if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return (other->AnyStale() && stalePlaneRange(*other) == plane) || (other->stencilStale && staleStencilRange(*other) == plane); })) return;
     auto& planes = stalePlanes();
     std::lock_guard lock(planes.mutex);
-    std::erase(planes.ranges, plane);
-    publishStaleHull(planes);
+    if (std::erase(planes.ranges, plane) != 0u) publishStaleHull(planes);
 }
 
 void retireStencil(DepthSurface& surface) {
     if (!surface.stencilStale) return;
     surface.stencilStale = false;
-    forgetStaleStencil(surface);
+    forgetStaleRange(staleStencilRange(surface));
 }
 
 void settleUntouchedPages(DepthSurface& surface) {
@@ -5675,7 +5673,7 @@ void storeStaleStencil(DepthSurface& surface) {
         return;
     }
     const auto mirror = surface.StoreStencilPlane(stencilResource(surface.target));
-    forgetStaleStencil(surface);
+    forgetStaleRange(staleStencilRange(surface));
     if (!storeMirror(*mirror, begin, end, "stencil plane store")) return;
     GuestMemory::CollectWrites(begin, bytes);
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
@@ -5684,14 +5682,8 @@ void storeStaleStencil(DepthSurface& surface) {
 void retireDepth(DepthSurface& surface) {
     surface.unstoredDepthMemory = 0;
     surface.latestUnstoredDepthMemory = 0;
-    if (!surface.AnyStale()) return;
     surface.ClearStale();
-    const auto plane = stalePlaneRange(surface);
-    if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return other->AnyStale() && stalePlaneRange(*other) == plane; })) return;
-    auto& planes = stalePlanes();
-    std::lock_guard lock(planes.mutex);
-    std::erase(planes.ranges, plane);
-    publishStaleHull(planes);
+    if (mirrorable(surface.target)) forgetStaleRange(stalePlaneRange(surface));
 }
 
 void retire(DepthSurface& surface) {
@@ -6225,6 +6217,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
         if (!created) surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     if (!created) surface->NoteHtileClear(htileCleared);
+    cleared = cleared || (htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u || ((surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && !surface->depthFill.has_value());
     settleUntouchedPages(*surface);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, created && retiled);
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
