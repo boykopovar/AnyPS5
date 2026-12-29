@@ -23,6 +23,8 @@ bool endpointAbsent = false;
 bool unplugged = false;
 bool failOpen = false;
 std::atomic<std::uint64_t> nowUs = 1000000;
+std::atomic<bool> holdLookup = false;
+std::atomic<bool> lookupHeld = false;
 std::atomic<bool> holdOpen = false;
 std::atomic<bool> openHeld = false;
 std::atomic<bool> holdClose = false;
@@ -77,6 +79,10 @@ extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *
 extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return driver; }
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
     Require(capture == 0 && spec != nullptr, "the default output was not queried as an output");
+    if (holdLookup) {
+        lookupHeld = true;
+        while (holdLookup) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     if (defaultName == nullptr) return -1;
     const auto bytes = std::strlen(defaultName) + 1;
     *name = static_cast<char*>(std::malloc(bytes));
@@ -175,6 +181,7 @@ int main(int argc, char** argv) {
             Require(virtualPort >= 1 && opened == 1, "open the port without a host device");
             failOpen = false;
             holdOpen = true;
+            defaultName = "Main speakers";
             std::atomic<int> voicePort = 0;
             std::thread opener([&] { voicePort = sceAudioOutOpen(0x10000000, 2, 0, 256, 48000, 1); });
             while (!openHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -183,6 +190,18 @@ int main(int argc, char** argv) {
                 Require(sceAudioOutSetVolume(virtualPort, 3, volume) == 0, "volume while another port opened");
             }), "another port's host device open stalled this port");
             Require(voicePort >= 1 && voicePort != virtualPort && opened == 2, "open the port with a host device");
+            nowUs += 1000000;
+            holdLookup = true;
+            int outputResult = 0;
+            std::thread lookup([&] { outputResult = sceAudioOutOutput(voicePort, samples.data()); });
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (!lookupHeld && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(FinishesWhileHeld(lookup, holdLookup, [&] {
+                Require(lookupHeld, "the default output lookup was not held");
+                Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while another port checked the default output");
+                Require(sceAudioOutSetVolume(virtualPort, 3, volume) == 0, "volume while another port checked the default output");
+            }), "another port's default output check stalled this port");
+            Require(outputResult == 256 && opened == 2, "the default output check did not keep the same device");
             holdClose = true;
             std::atomic<int> closeResult = -1;
             std::thread closer([&] { closeResult = sceAudioOutClose(voicePort); });

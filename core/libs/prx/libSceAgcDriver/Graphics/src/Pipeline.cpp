@@ -236,6 +236,10 @@ bool GeneratedAfterVertex(const State& state, std::span<const CompiledShader> sh
     return state.rectList || BarycentricPatches(state, shaders) || (state.stages.path == ShaderPath::Vertex && std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; }));
 }
 
+bool StereoGeometryStage(const State& state, std::span<const CompiledShader> shaders) {
+    return state.stereoViewport != 0u && state.stages.path == ShaderPath::Vertex && !shaders.empty() && shaders.back().program != nullptr && !shaders.back().program->barycentricEmulation.active;
+}
+
 bool FragmentInterlock(std::span<const CompiledShader> shaders) {
     return std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) {
         if (shader.stage != ShaderRecompiler::ShaderStage::Fragment || shader.program == nullptr) return false;
@@ -318,6 +322,12 @@ bool ReadsProvokingVertex(const ShaderRecompiler::RecompileResult& program) {
     });
 }
 
+bool WritesViewportIndex(const ShaderRecompiler::RecompileResult& program) {
+    ProvokingDecorations decorations;
+    if (!ReadProvokingDecorations(program, decorations)) return true;
+    return std::ranges::any_of(decorations.builtIns, [](const auto& builtIn) { return builtIn.second == spv::BuiltInViewportIndex; });
+}
+
 bool WritesProvokingVertexBuiltIn(const ShaderRecompiler::RecompileResult& program) {
     ProvokingDecorations decorations;
     if (!ReadProvokingDecorations(program, decorations)) return true;
@@ -372,6 +382,7 @@ void ValidateProvokingVertex(const Context& context, const State& state, std::sp
     if (!context.provokingVertexLast) {
         const bool observed = std::any_of(shaders.begin(), shaders.end(), [&](const CompiledShader& shader) {
             if (shader.stage == ShaderRecompiler::ShaderStage::Fragment) return shader.program == nullptr || ReadsProvokingVertex(*shader.program);
+            if (shader.stage == ShaderRecompiler::ShaderStage::Geometry && StereoGeometryStage(state, shaders)) return false;
             return shader.program != nullptr && WritesProvokingVertexBuiltIn(*shader.program);
         });
         if (!observed) return;
@@ -1273,7 +1284,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineViewportDepthClipControlCreateInfoEXT depthClip{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
         depthClip.negativeOneToOne = state.negativeOneToOne;
         if (state.negativeOneToOne) viewports.pNext = &depthClip;
-        Require(!patches || state.extraViewports.empty(), "a viewport index through the barycentric patch stages is unsupported");
+        Require(!patches || state.extraViewports.empty() || !WritesViewportIndex(*shaders.front().program), "a viewport index through the barycentric patch stages is unsupported");
         viewports.viewportCount = ViewportCount(state);
         viewports.scissorCount = ViewportCount(state);
         PipelineLibraryKeys keys;
@@ -1468,7 +1479,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
 }
 
 bool Pipeline::Prebuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders) {
-    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return !shader.program->stencilReferences.empty(); })) return false;
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return !shader.program->stencilReferences.empty() || shader.program->stencilAttachmentExport; })) return false;
     struct Scope {
         Scope() { prebuilding = true; prebuilt = false; }
         ~Scope() { prebuilding = false; }

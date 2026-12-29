@@ -305,6 +305,11 @@ std::uint32_t possibleU32UpperBound(const IrResourcePlan& resources, BlockDomina
     return possibleU32UpperBoundDepth(resources, dominance, value, 8u).value;
 }
 
+std::uint32_t possibleTableKey(const IrResourcePlan& resources, BlockDominance& dominance, const IrValue* key, std::optional<std::uint32_t> recordMask) {
+    const auto bound = possibleU32UpperBoundDepth(resources, dominance, key, 8u);
+    return recordMask.has_value() && bound.sentinel != UpperSentinel::None ? *recordMask : bound.value;
+}
+
 std::uint32_t byteExtent(const MemoryInfo& memory) {
     const auto bytes = std::max((memory.dataBits + 7u) / 8u, 1u);
     const auto count = std::max(memory.dataDwords, 1u);
@@ -771,7 +776,7 @@ private:
         return matched && stride >= 4u && stride % 4u == 0u && key->Type() == IrType::U32;
     }
 
-    static bool MatchMaskedOffset(IrValue* value, IrValue*& key, std::uint32_t& stride) {
+    static bool MatchMaskedOffset(IrValue* value, IrValue*& key, std::uint32_t& stride, std::optional<std::uint32_t>& recordMask) {
         value = value->Resolve();
         if (value->Opcode() != IrOpcode::BitwiseAnd32 || value->ArgumentCount() != 2u) {
             return false;
@@ -785,7 +790,11 @@ private:
         } else {
             return false;
         }
-        return MatchScale(scaled, key, stride) && std::has_single_bit(stride) && stride >= 4u && (mask & ~(stride - 1u)) != 0u && key->Type() == IrType::U32;
+        if (!MatchScale(scaled, key, stride) || !std::has_single_bit(stride) || stride < 4u || (mask & ~(stride - 1u)) == 0u || key->Type() != IrType::U32) {
+            return false;
+        }
+        recordMask = mask >> std::countr_zero(stride);
+        return true;
     }
 
     IrValue* ActiveLaneValue(IrValue* value, const LaneMasks& masks) const {
@@ -1145,6 +1154,7 @@ private:
             plan.hopMemory.clear();
             return runtimeAddress();
         }
+        std::optional<std::uint32_t> recordMask;
         std::uint32_t fixedOffset = 0;
         const bool fixed = !address && !buffer && immediateU32(offset, fixedOffset);
         if (fixed) {
@@ -1152,7 +1162,7 @@ private:
             stride = width * static_cast<std::uint32_t>(sizeof(std::uint32_t));
             addend = fixedOffset;
         } else if (!MatchAffineOffset(offset, key, stride, addend)) {
-            if (!MatchMaskedOffset(SplitImmediateAddend(offset, addend), key, stride) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
+            if (!MatchMaskedOffset(SplitImmediateAddend(offset, addend), key, stride, recordMask) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
                 return runtimeAddress();
             }
             masked = true;
@@ -1167,11 +1177,12 @@ private:
                 IrValue* armKey = nullptr;
                 std::uint32_t armStride = 0;
                 std::uint32_t armAddend = 0;
-                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
+                std::optional<std::uint32_t> armRecordMask;
+                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride, armRecordMask) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
                 if (!armMatched || armStride != stride || armAddend != addend) {
                     return false;
                 }
-                carriedMaxKey = std::max(carriedMaxKey, possibleU32UpperBound(m_program.Resources(), m_dominance, armKey));
+                carriedMaxKey = std::max(carriedMaxKey, possibleTableKey(m_program.Resources(), m_dominance, armKey, armRecordMask));
             }
         }
         DescriptorSource heapSource;
@@ -1209,8 +1220,7 @@ private:
         column.addend = addend;
         column.offset = first;
         column.dwordCount = words;
-        const auto bound = possibleU32UpperBound(m_program.Resources(), m_dominance, key);
-        column.maxKey = carried ? std::max(carriedMaxKey, bound) : bound;
+        column.maxKey = std::max(carriedMaxKey, possibleTableKey(m_program.Resources(), m_dominance, key, recordMask));
         column.sampler = sampler;
         column.address = address;
         column.buffer = buffer;
