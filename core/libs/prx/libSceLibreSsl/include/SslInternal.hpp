@@ -121,6 +121,8 @@ inline constexpr std::size_t InternalReadState = 416;
 inline constexpr std::size_t InternalSize = 432;
 
 inline constexpr std::size_t Ssl3Size = 144;
+inline constexpr std::size_t Ssl3ServerRandom = 8;
+inline constexpr std::size_t Ssl3ClientRandom = 40;
 inline constexpr std::size_t Ssl3InternalPointer = 136;
 inline constexpr std::size_t Ssl3AlertDispatch = 120;
 inline constexpr std::size_t Ssl3InternalSize = 1040;
@@ -156,15 +158,19 @@ void LibreSslFreeExData_nid_no_patch(int classIndex, void* object, LibreSslExDat
 
 LibreSslX509VerifyParam* LibreSslNewVerifyParam_nid_no_patch();
 void LibreSslFreeVerifyParam_nid_no_patch(LibreSslX509VerifyParam* param, const char* function);
+int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl);
 
 LibreSsl::Bio* LibreSslNewSocketBio_nid_no_patch(int descriptor);
 void LibreSslFreeBioChain_nid_no_patch(LibreSsl::Bio* bio);
 int LibreSslBioDescriptor_nid_no_patch(const LibreSsl::Bio* bio);
-bool LibreSslIsSocketBio_nid_no_patch(const LibreSsl::Bio* bio);
 
 void LibreSslClear_nid_no_patch(LibreSslSsl* ssl);
 void LibreSslClearCipherState_nid_no_patch(LibreSslSsl& ssl, LibreSslSslInternal& internal, const char* function);
 void LibreSslReleaseConnection_nid_no_patch(const LibreSslSsl* ssl);
+using LibreSslReleaseExtraCertificate = void (APS5_VABI*)(void* certificate);
+void LibreSslSetExtraCertificateRelease_nid_no_patch(LibreSslReleaseExtraCertificate release);
 std::size_t LibreSslConnectionCount_nid_no_patch();
 int APS5_VABI LibreSslConnect_nid_no_patch(LibreSslSsl* ssl);
 int APS5_VABI LibreSslAccept_nid_no_patch(LibreSslSsl* ssl);

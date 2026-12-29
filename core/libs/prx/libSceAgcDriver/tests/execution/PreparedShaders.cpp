@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -98,7 +99,7 @@ void RunUnregistered(AgcDriver::VulkanDevice& device, ShaderRecompiler::Recompil
             runtime.userData = request.context.userData;
             const auto capture = repeated.Capture(runtime);
             const auto result = repeated.Materialize(*capture);
-            Require(snapshot.prepared->entries.size() == 1 && result->variantId == artifact.variantId && result->spirv.data() == artifact.spirv.data(), "unregistered compute invocation replaced its cached artifact");
+            Require(snapshot.prepared->entries.size() == 1 && result->variantId == artifact.variantId && result->spirv.Words().data() == artifact.spirv.Words().data(), "unregistered compute invocation replaced its cached artifact");
             device.Dispatch(*result, 1, 1, 1);
         }
         device.WaitIdle();
@@ -149,7 +150,7 @@ void Run(AgcDriver::VulkanDevice& device) {
         runtime.userData = users;
         const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *ready);
         const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *ready);
-        Require(result->variantId == artifact.variantId && result->spirv.data() == artifact.spirv.data(), "invocation replaced the prepared artifact");
+        Require(result->variantId == artifact.variantId && result->spirv.Words().data() == artifact.spirv.Words().data(), "invocation replaced the prepared artifact");
         device.Dispatch(*result, 1, 1, 1);
     }
     device.WaitIdle();
@@ -173,7 +174,7 @@ void Run(AgcDriver::VulkanDevice& device) {
     users[0] += 1;
     const auto changedCapture = invocation.Capture(preparedRuntime);
     const auto changedResult = invocation.Materialize(*changedCapture);
-    Require(changedResult != firstResult && changedResult->spirv.data() == firstResult->spirv.data(), "prepared invocation did not distinguish changed runtime data");
+    Require(changedResult != firstResult && changedResult->spirv.Words().data() == firstResult->spirv.Words().data(), "prepared invocation did not distinguish changed runtime data");
     users[0] -= 1;
     Require(invocation.Materialize(*preparedCapture) == firstResult, "prepared invocation evicted the previous runtime data");
     auto replacement = OpenVulkanTestDevice();
@@ -185,7 +186,7 @@ void Run(AgcDriver::VulkanDevice& device) {
     const auto replacementInvocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, replacementRequest);
     const auto replacementCapture = replacementInvocation.Capture(preparedRuntime);
     const auto replacementResult = replacementInvocation.Materialize(*replacementCapture);
-    Require(replacementResult->spirv.data() == artifact.spirv.data(), "device replacement recompiled the prepared shader");
+    Require(replacementResult->spirv.Words().data() == artifact.spirv.Words().data(), "device replacement recompiled the prepared shader");
     replacement->Dispatch(*replacementResult, 1, 1, 1);
     replacement->WaitIdle();
     replacementRequest.target.nonConstantImageOffsets = !replacementRequest.target.nonConstantImageOffsets;
@@ -405,25 +406,26 @@ void PrepareMultisampledStorage(AgcDriver::VulkanDevice& device) {
         }
         const auto handle = PrepareShader(request);
         const auto& artifact = GetPreparedArtifact(*handle);
+        const auto words = artifact.spirv.Words();
         std::vector<std::uint32_t> samples;
-        for (std::size_t offset = 5; offset < artifact.spirv.size(); offset += artifact.spirv[offset] >> 16u) {
-            const auto instruction = artifact.spirv[offset];
+        for (std::size_t offset = 5; offset < words.size(); offset += words[offset] >> 16u) {
+            const auto instruction = words[offset];
             if ((instruction & 0xffffu) == spv::OpImageWrite) {
-                Require(variant < 3u && (instruction >> 16u) == 6u && artifact.spirv[offset + 4] == spv::ImageOperandsSampleMask, "MSAA storage write lost its sample operand");
-                samples.push_back(artifact.spirv[offset + 5]);
+                Require(variant < 3u && (instruction >> 16u) == 6u && words[offset + 4] == spv::ImageOperandsSampleMask, "MSAA storage write lost its sample operand");
+                samples.push_back(words[offset + 5]);
             }
             if ((instruction & 0xffffu) == spv::OpImageTexelPointer) {
                 Require(variant >= 3u && (instruction >> 16u) == 6u, "MSAA atomic lost its sample operand");
-                samples.push_back(artifact.spirv[offset + 5]);
+                samples.push_back(words[offset + 5]);
             }
         }
         Require(!samples.empty(), "MSAA storage shader has no image writes or atomics");
         const auto expectedSample = variant == 0u ? 0u : variant % 2u != 0u ? 3u : 2u;
         for (const auto sample : samples) {
             bool found = false;
-            for (std::size_t offset = 5; offset < artifact.spirv.size(); offset += artifact.spirv[offset] >> 16u) {
-                if ((artifact.spirv[offset] & 0xffffu) != spv::OpConstant || artifact.spirv[offset + 2] != sample) continue;
-                Require(artifact.spirv[offset + 3] == expectedSample, "MSAA storage operation addresses the wrong sample");
+            for (std::size_t offset = 5; offset < words.size(); offset += words[offset] >> 16u) {
+                if ((words[offset] & 0xffffu) != spv::OpConstant || words[offset + 2] != sample) continue;
+                Require(words[offset + 3] == expectedSample, "MSAA storage operation addresses the wrong sample");
                 found = true;
             }
             Require(found, "MSAA sample constant is missing");
@@ -561,19 +563,40 @@ void ReferencedRegistrationPreparation() {
     Require(unrelatedSettled && unrelatedOrder.load() == 1u, "a submission binding the queued program did not wait for its preparation");
 }
 
-std::chrono::milliseconds SubmitBehindSlowPreparation(std::vector<std::uint32_t>& commands, bool& preparationDone) {
-    std::atomic<bool> ran{false};
-    AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-        ran.store(true, std::memory_order_release);
+void WaitForSubmission(const std::shared_future<void>& gate) {
+    using namespace AgcDriver::DriverDetail;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    std::array<UnacceptedSubmit, MaximumUnacceptedSubmits> pending{};
+    while (gate.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout) {
+        const auto count = UnacceptedSubmits(pending);
+        for (const auto& submit : std::span(pending).first(count)) {
+            if (submit.stage == SubmitStage::ShaderPreparation && submit.stageTenthsOfMs >= 1000) return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return;
+    }
+}
+
+std::future<void> QueueSlowPreparation(std::promise<void>& release) {
+    auto finished = std::make_shared<std::promise<void>>();
+    auto result = finished->get_future();
+    AgcDriver::DriverDetail::SubmitRegistrationPreparation([gate = release.get_future().share(), finished] {
+        WaitForSubmission(gate);
+        finished->set_value();
     });
+    return result;
+}
+
+std::chrono::milliseconds SubmitBehindSlowPreparation(std::vector<std::uint32_t>& commands, bool& preparationDone) {
+    std::promise<void> release;
+    auto finished = QueueSlowPreparation(release);
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     const auto began = std::chrono::steady_clock::now();
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "a submission behind a slow preparation failed");
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
-    preparationDone = ran.load(std::memory_order_acquire);
+    preparationDone = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    release.set_value();
     AgcDriverWaitIdle_nid_postfix();
-    while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    finished.wait();
     return waited;
 }
 
@@ -652,32 +675,28 @@ void UnprovenProgramsAtSubmit() {
     Require(AgcDriver::DriverDetail::ReferencedPrograms(joined({&shortRange, &unrelatedWrite, &pair}), {}).complete, "a pair after a conditional execution range holding another register was reported as not fully scanned");
     alignas(4) static std::array<std::uint32_t, 4> rewound{0xc0005900u, 0, 0xc0001000u, 0};
     {
-        std::atomic<bool> ran{false};
-        AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-            ran.store(true, std::memory_order_release);
-        });
+        std::promise<void> release;
+        auto finished = QueueSlowPreparation(release);
         Packet packet{rewound.data(), static_cast<std::uint32_t>(rewound.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "a submission ending in a REWIND failed");
-        const bool rewindWaited = ran.load(std::memory_order_acquire);
+        const bool rewindWaited = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        release.set_value();
         std::atomic_ref<std::uint32_t>(rewound[1]).store(0x80000000u, std::memory_order_release);
         AgcDriverWaitIdle_nid_postfix();
-        while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        finished.wait();
         Require(!rewindWaited, "a submission ending in a REWIND waited for queued preparations its pre-REWIND commands do not bind");
     }
     alignas(4) static std::array<std::uint32_t, 7> rewoundUnproven{0xc0017600u, 0x20cu, low, 0xc0005900u, 0, 0xc0001000u, 0};
     {
-        std::atomic<bool> ran{false};
-        AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-            ran.store(true, std::memory_order_release);
-        });
+        std::promise<void> release;
+        auto finished = QueueSlowPreparation(release);
         Packet packet{rewoundUnproven.data(), static_cast<std::uint32_t>(rewoundUnproven.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "a REWIND submission with a half-written program address failed");
-        const bool rewindWaited = ran.load(std::memory_order_acquire);
+        const bool rewindWaited = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        release.set_value();
         std::atomic_ref<std::uint32_t>(rewoundUnproven[4]).store(0x80000000u, std::memory_order_release);
         AgcDriverWaitIdle_nid_postfix();
-        while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        finished.wait();
         Require(rewindWaited, "a REWIND submission with a half-written program address did not wait for the queued preparations");
     }
     commands = pair;
@@ -972,8 +991,11 @@ void Registration(bool indirect) {
     header.registers[threadRegisterIndex].value = 0;
     ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&header.shader); }, "must be nonzero");
     header.registers[threadRegisterIndex].value = 1;
+    const auto program = code[0];
     code[0] = 0xffffffffu;
-    ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&header.shader); }, "");
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+    code[0] = program;
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
     std::vector<std::uint32_t> commands;
     for (const auto reg : header.registers) commands.insert(commands.end(), {0xc0017600u, reg.offset, reg.value});
     const std::array<std::uint32_t, 3> arguments{1, 1, 1};
@@ -1929,6 +1951,15 @@ std::shared_ptr<const AgcDriver::DriverDetail::ShaderSnapshot> RegisteredSnapsho
     return snapshot;
 }
 
+std::size_t PendingPreparations() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        if (const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending()) return *pending;
+        Require(std::chrono::steady_clock::now() < deadline, "registration preparation backlog stayed unavailable");
+        std::this_thread::yield();
+    }
+}
+
 std::size_t ResolvingAbis(const AgcDriver::DriverDetail::ShaderSnapshot& snapshot) {
     std::lock_guard lock(snapshot.prepared->mutex);
     return snapshot.prepared->resolving;
@@ -2013,12 +2044,11 @@ void AbiBackgroundClose() {
         AgcDriverResolveShaderAbi_nid_postfix(&header.shader, queuedContext, {});
         Require(ResolvingAbis(*snapshot) == 1, "a resolved static ABI was not queued while every pool worker was busy");
         queued = ShaderRecompiler::FrontEndBuilds();
-        const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending();
-        Require(pending.has_value(), "the pool counters were busy");
+        const auto pending = PendingPreparations();
         closing = std::async(std::launch::async, [] { AgcDriver::DriverDetail::CloseRegistrationPreparation(); });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (AgcDriver::DriverDetail::RegistrationPreparationsPending() == pending && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-        Require(AgcDriver::DriverDetail::RegistrationPreparationsPending() != pending, "closing the pool did not drop the queued ABI");
+        while (PendingPreparations() == pending && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        Require(PendingPreparations() != pending, "closing the pool did not drop the queued ABI");
     }
     closing.get();
     Require(ResolvingAbis(*snapshot) == 0, "a resolved ABI the pool dropped stayed pending");
@@ -2160,6 +2190,112 @@ void DispatchAheadPrewarm() {
     ExpectFailure([] { AgcDriverShutdown_nid_postfix(); }, "s_code_end");
 }
 
+
+std::size_t Occurrences(const std::string& text, std::string_view needle) {
+    std::size_t count = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++count;
+    return count;
+}
+
+struct ComputeProgramHeader {
+    Shader shader{};
+    std::array<ShaderRegister, 8> registers{};
+    ShaderSpecialRegs specials{};
+};
+
+void InitComputeProgramHeader(ComputeProgramHeader& header, const std::uint32_t* code, std::uint32_t size) {
+    const auto address = reinterpret_cast<std::uintptr_t>(code);
+    header.shader.file_header = 0x34333231u;
+    header.shader.version = 0x18;
+    header.shader.header_size = sizeof(header);
+    header.shader.shader_size = size;
+    header.shader.code = code;
+    header.shader.sh_registers = header.registers.data();
+    header.shader.num_sh_registers = header.registers.size();
+    header.shader.specials = &header.specials;
+    header.specials.dispatch_modifier = 0x8000;
+    header.registers = {{{0x20c, static_cast<std::uint32_t>(address >> 8u)}, {0x20d, static_cast<std::uint32_t>(address >> 40u)}, {0x207, 1}, {0x208, 1}, {0x209, 1}, {0x212, 0}, {0x213, 12}, {0x207, 1}}};
+}
+
+void SubmitComputeProgram(const ComputeProgramHeader& header) {
+    std::vector<std::uint32_t> commands;
+    for (const auto reg : header.registers) commands.insert(commands.end(), {0xc0017600u, reg.offset, reg.value});
+    commands.insert(commands.end(), {0xc0031500u, 1, 1, 1, 0x8041});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    sceAgcDriverSubmitAcb(0x20, &packet);
+}
+
+std::string RegisterAndSettle(const Shader& shader) {
+    return Logged([&] {
+        AgcDriverRegisterShader_nid_postfix(&shader);
+        AgcDriver::DriverDetail::AwaitRegistrationPreparation();
+    });
+}
+
+void BackgroundProgramChecks() {
+    constexpr std::string_view deferral = "could not be prepared at registration (";
+    alignas(256) static constexpr std::array<std::uint32_t, 3> undecodableCompute{0xbe842104u, 0xf1949f05u, 0x00060018u};
+    ComputeProgramHeader compute;
+    InitComputeProgramHeader(compute, undecodableCompute.data(), sizeof(undecodableCompute));
+    const auto computeLog = RegisterAndSettle(compute.shader);
+    Require(Occurrences(computeLog, deferral) == 1 && computeLog.find("MIMG") != std::string::npos, "an undecodable registered compute shader was not deferred exactly once");
+
+    alignas(256) static constexpr std::array<std::uint32_t, 2> barrierCode{0xbf8a0000u, 0xbf810000u};
+    struct VertexHeader {
+        Shader shader{};
+        std::array<ShaderRegister, 4> registers{};
+        std::array<ShaderRegister, 3> context{{{0x1ff, 64}, {0x2ab, 4}, {0x2ce, 0}}};
+        ShaderSpecialRegs specials{{0x25b, 0x8040}, {0x2d5, 0}, 0, {}, {}, {0x29b, 2}, {0x260, 0}};
+        ShaderUserData userData{};
+    } vertex;
+    const auto vertexAddress = reinterpret_cast<std::uintptr_t>(barrierCode.data());
+    vertex.shader.file_header = 0x34333231u;
+    vertex.shader.version = 0x18;
+    vertex.shader.header_size = sizeof(vertex);
+    vertex.shader.shader_size = sizeof(barrierCode);
+    vertex.shader.code = barrierCode.data();
+    vertex.shader.type = 2;
+    vertex.shader.user_data = &vertex.userData;
+    vertex.shader.sh_registers = vertex.registers.data();
+    vertex.shader.num_sh_registers = vertex.registers.size();
+    vertex.shader.cx_registers = vertex.context.data();
+    vertex.shader.num_cx_registers = vertex.context.size();
+    vertex.shader.specials = &vertex.specials;
+    vertex.registers = {{{0xc8, static_cast<std::uint32_t>(vertexAddress >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertexAddress >> 40u)}, {0x8a, 0x622c0187}, {0x8b, 5u << 19u}}};
+    const auto vertexLog = RegisterAndSettle(vertex.shader);
+    Require(Occurrences(vertexLog, "its s_barrier depends on draw routing") == 1, "an unrouted s_barrier vertex shader was not deferred exactly once");
+
+    alignas(256) static constexpr std::array<std::uint32_t, 3> undecodablePixel{0xbe842104u, 0xf1949f05u, 0x00060018u};
+    struct PixelHeader {
+        Shader shader{};
+        std::array<ShaderRegister, 3> registers{};
+        ShaderSpecialRegs specials{};
+    } pixel;
+    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(undecodablePixel.data());
+    pixel.shader.file_header = 0x34333231u;
+    pixel.shader.version = 0x18;
+    pixel.shader.header_size = sizeof(pixel);
+    pixel.shader.shader_size = sizeof(undecodablePixel);
+    pixel.shader.code = undecodablePixel.data();
+    pixel.shader.type = 1;
+    pixel.shader.sh_registers = pixel.registers.data();
+    pixel.shader.num_sh_registers = pixel.registers.size();
+    pixel.shader.specials = &pixel.specials;
+    pixel.registers = {{{0x008, static_cast<std::uint32_t>(pixelAddress >> 8u)}, {0x009, static_cast<std::uint32_t>(pixelAddress >> 40u)}, {0x00b, (31u << 1u) | (1u << 27u)}}};
+    const auto pixelLog = RegisterAndSettle(pixel.shader);
+    Require(Occurrences(pixelLog, deferral) == 1 && pixelLog.find("MIMG") != std::string::npos, "an undecodable pixel shader with an invalid user SGPR count was not deferred exactly once");
+}
+
+void BackgroundMalformedProgram() {
+    alignas(256) static constexpr std::array<std::uint32_t, 1> code{0xbf800000u};
+    ComputeProgramHeader header;
+    InitComputeProgramHeader(header, code.data(), sizeof(code));
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+    SubmitComputeProgram(header);
+    ExpectFailure([] { AgcDriverWaitIdle_nid_postfix(); }, "before s_endpgm");
+    ExpectFailure([] { AgcDriverShutdown_nid_postfix(); }, "before s_endpgm");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2171,6 +2307,19 @@ int main(int argc, char** argv) {
 #endif
         const std::string_view abiMode = argc == 2 ? argv[1] : "";
         const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
+        if (abiMode == "--background-program-checks") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            BackgroundProgramChecks();
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "background program check tests passed\n";
+            return 0;
+        }
+        if (abiMode == "--background-malformed-program") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            BackgroundMalformedProgram();
+            std::cout << "background malformed program tests passed\n";
+            return 0;
+        }
         if (abiMode == "--undrawn-graphics-plans") {
             if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
             UndrawnGraphicsPlans();

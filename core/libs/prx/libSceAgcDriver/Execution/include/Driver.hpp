@@ -16,6 +16,8 @@ namespace AgcDriver {
 
 void Submit(const Packet* packet, std::uint32_t queue);
 
+class IPacketObserver;
+
 struct AwaitedWait {
     std::uint64_t address = 0;
     std::uint64_t reference = 0;
@@ -95,6 +97,8 @@ extern "C" void AgcDriverGuestMemoryTransaction_nid_no_patch(void (*body)(void* 
 extern "C" void AgcDriverSetGuestMemoryTransactionHookForTest_nid_no_patch(void (*hook)());
 extern "C" void AgcDriverWaitIdle_nid_postfix();
 extern "C" void AgcDriverResetReplayQueueState_nid_no_patch();
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure);
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure);
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords);
 extern "C" void AgcDriverUseGcnShaders_nid_postfix();
@@ -118,10 +122,12 @@ extern "C" void AgcDriverTrackRewindTails_nid_postfix();
 extern "C" bool AgcDriverRewindTailsUnread_nid_postfix();
 extern "C" void AgcDriverCheckFailure_nid_postfix();
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix();
+extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* building, std::uint64_t* built, std::uint64_t* replayDone, std::uint64_t* replayTotal);
 extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix();
+extern "C" void AgcDriverProfileLine_nid_postfix(const char* line);
 extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTotals* totals);
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)());
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader);

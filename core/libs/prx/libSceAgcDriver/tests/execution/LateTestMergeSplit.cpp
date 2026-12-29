@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -221,6 +222,7 @@ struct Pass {
     std::uint32_t zFormat = 0;
     std::uint32_t aaMask = 0xffffffffu;
     std::uint32_t colorWidth = Width;
+    std::uint32_t countControl = 0;
 };
 
 void Submit(const Pass& pass, const char* what) {
@@ -246,7 +248,7 @@ void Submit(const Pass& pass, const char* what) {
         {0x111, std::bit_cast<std::uint32_t>(-(Height / 2.0f))}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
-        {0x000, pass.renderControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x000, pass.renderControl}, {0x001, pass.countControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
         {0x010, 3}, {0x011, 0},
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
@@ -358,6 +360,7 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
     if (maskExport) refusedPass.zFormat = 9u;
     if (refusal == Refusal::QuadMask) refusedPass.aaMask = 0x0000ffffu;
     if (refusal == Refusal::CountingQuery) {
+        refusedPass.countControl = 0x11000100u;
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         auto* recorder = AgcDriver::Graphics::Recorder::Active();
         Require(recorder != nullptr, what + ": the driver has no command recorder to count samples");
@@ -377,6 +380,8 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
             throw std::runtime_error(what + " changed a target before it was refused" + detail);
         }
     }
+    const auto warnings = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DrawSkipped);
+    Require(warnings == 1u, what + " was counted " + std::to_string(warnings) + " times as a skipped draw");
 }
 
 std::vector<std::uint32_t> FillColor(const ColorTargetLayout& layout) {
@@ -457,6 +462,23 @@ void RunDirectCensus(const ColorTargetLayout& layout) {
     Submit({Middle, killing, DepthTest | DepthWrite | LessEqual, LateKill, 0xfu, PremultipliedOver}, (what + ", the split draw").c_str());
     const auto split = CensusDraws();
     Require(split - background == 1, what + " counted a late-test merge split " + std::to_string(split - background) + " times, not once for its depth and merge passes");
+}
+
+void RunSkippedShader(const ColorTargetLayout& layout) {
+    const auto* killing = PixelProgram(0, {0.5f, 0.25f, 0.125f, 0.5f}, true);
+    char address[32];
+    std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(killing)));
+#ifdef _WIN32
+    Require(_putenv_s("APS5_SKIP_SHADER", address) == 0, "cannot set APS5_SKIP_SHADER");
+#else
+    Require(setenv("APS5_SKIP_SHADER", address, 1) == 0, "cannot set APS5_SKIP_SHADER");
+#endif
+    const auto before = FillColor(layout);
+    Submit({Middle, PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false), DepthTest | DepthWrite | Always, 0u, 0u, 0u}, "the background depth of a late-test merge whose shader is skipped");
+    Submit({Middle, killing, DepthTest | DepthWrite | LessEqual, LateKill, 0xfu, PremultipliedOver}, "a late-test merge whose shader is skipped");
+    Require(ReadBack(layout.Bytes()) == before, "a late-test merge whose shader is skipped wrote its target");
+    const auto warnings = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DrawSkipped);
+    Require(warnings == 1u, "a late-test merge whose shader is skipped was counted " + std::to_string(warnings) + " times as a skipped draw");
 }
 
 void RunNarrowMerge() {
@@ -665,6 +687,12 @@ int main(int argc, char** argv) {
             RunDirectCensus(layout);
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
             std::puts("a late-test merge split was counted once by the direct census across its depth and merge passes");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--skipped-shader") {
+            RunSkippedShader(layout);
+            try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
+            std::puts("a late-test merge whose shader is skipped was counted once and wrote nothing");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--narrow-merge") {

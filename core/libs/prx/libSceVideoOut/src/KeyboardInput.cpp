@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/KeyboardInput.hpp"
+#include "prx/libSceVideoOut/include/HostInputIgnored.hpp"
 #include "prx/libSceKeyboard/include/KeyboardState.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
@@ -6,6 +7,7 @@
 #include "SDL_keyboard.h"
 
 void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
+    if (event.type != SDL_WINDOWEVENT && HostInputIgnored()) return;
     KeyboardInputEvent input{};
     switch (event.type) {
         case SDL_KEYDOWN:

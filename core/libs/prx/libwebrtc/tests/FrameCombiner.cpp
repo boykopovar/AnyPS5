@@ -11,8 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <source_location>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -26,12 +28,29 @@ namespace {
 
 void* lastFreed = nullptr;
 std::size_t allocations = 0;
+std::size_t failAllocationAt = 0;
+std::unordered_set<void*> liveAllocations;
 
 void* APS5_VABI TestAllocate(std::size_t size) {
-    ++allocations;
-    return std::malloc(size);
+    if (failAllocationAt != 0 && --failAllocationAt == 0)
+        return nullptr;
+    void* pointer = std::malloc(size);
+    if (pointer) {
+        ++allocations;
+        liveAllocations.insert(pointer);
+    }
+    return pointer;
 }
-void APS5_VABI TestFree(void* pointer) { lastFreed = pointer; std::free(pointer); }
+void APS5_VABI TestFree(void* pointer) {
+    if (!pointer)
+        return;
+    if (liveAllocations.erase(pointer) != 1) {
+        std::fprintf(stderr, "libwebrtc FrameCombiner unexpected free\n");
+        std::abort();
+    }
+    lastFreed = pointer;
+    std::free(pointer);
+}
 void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
 void* APS5_VABI TestReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
 void* APS5_VABI TestAlign(std::size_t, std::size_t size) { return std::malloc(size); }
@@ -510,6 +529,422 @@ void TestHostWriteGuards() {
     _ZdlPv_nid_postfix(dumper);
 }
 
+struct PacketInfoSpec {
+    std::uint32_t ssrc = 0;
+    std::vector<std::uint32_t> csrcs;
+    std::uint8_t trivialSeed = 0;
+    bool reserveEmptyCsrc = false;
+};
+
+WebRtcRtpPacketInfosData* MakePacketInfos(std::int32_t refCount, const std::vector<PacketInfoSpec>& specs, bool reserveEmptyEntries = false) {
+    auto* data = static_cast<WebRtcRtpPacketInfosData*>(_Znwm_nid_postfix(sizeof(WebRtcRtpPacketInfosData)));
+    WebRtcRtpPacketInfoEntry* entries = nullptr;
+    const std::size_t capacityCount = specs.empty() && reserveEmptyEntries ? 1 : specs.size();
+    if (capacityCount != 0)
+        entries = static_cast<WebRtcRtpPacketInfoEntry*>(_Znwm_nid_postfix(capacityCount * sizeof(WebRtcRtpPacketInfoEntry)));
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        WebRtcRtpPacketInfoEntry entry{};
+        entry.ssrc = specs[i].ssrc;
+        const std::size_t csrcCapacity = specs[i].csrcs.empty() && specs[i].reserveEmptyCsrc ? 1 : specs[i].csrcs.size();
+        if (csrcCapacity != 0) {
+            entry.csrcsBegin = static_cast<std::uint32_t*>(_Znwm_nid_postfix(csrcCapacity * sizeof(std::uint32_t)));
+            entry.csrcsEnd = entry.csrcsBegin + specs[i].csrcs.size();
+            entry.csrcsCapacity = entry.csrcsBegin + csrcCapacity;
+            if (!specs[i].csrcs.empty())
+                std::memcpy(entry.csrcsBegin, specs[i].csrcs.data(), specs[i].csrcs.size() * sizeof(std::uint32_t));
+        }
+        for (std::size_t j = 0; j < sizeof(entry.trivial); ++j)
+            entry.trivial[j] = static_cast<std::uint8_t>(specs[i].trivialSeed + j);
+        entries[i] = entry;
+    }
+    return new (data) WebRtcRtpPacketInfosData{refCount, entries, entries + specs.size(), entries + capacityCount};
+}
+
+void RequireEntryMatches(const WebRtcRtpPacketInfoEntry& actual, const PacketInfoSpec& expected) {
+    Require(actual.ssrc == expected.ssrc);
+    Require(actual.csrcsCapacity == actual.csrcsEnd);
+    if (expected.csrcs.empty()) {
+        Require(actual.csrcsBegin == nullptr && actual.csrcsEnd == nullptr && actual.csrcsCapacity == nullptr);
+    } else {
+        Require(actual.csrcsBegin != nullptr && actual.csrcsEnd != nullptr);
+        Require(static_cast<std::size_t>(actual.csrcsEnd - actual.csrcsBegin) == expected.csrcs.size());
+        Require(std::memcmp(actual.csrcsBegin, expected.csrcs.data(), expected.csrcs.size() * sizeof(std::uint32_t)) == 0);
+    }
+    for (std::size_t j = 0; j < sizeof(actual.trivial); ++j)
+        Require(actual.trivial[j] == static_cast<std::uint8_t>(expected.trivialSeed + j));
+}
+
+void RequirePacketInfosMatch(const WebRtcRtpPacketInfosData* actual, const std::vector<PacketInfoSpec>& expected) {
+    if (expected.empty()) {
+        Require(actual == nullptr);
+        return;
+    }
+    Require(actual != nullptr);
+    Require(actual->refCount.load() == 1);
+    Require(actual->begin != nullptr && actual->end != nullptr);
+    Require(static_cast<std::size_t>(actual->end - actual->begin) == expected.size());
+    Require(actual->capacity == actual->end);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        RequireEntryMatches(actual->begin[i], expected[i]);
+}
+
+void RequirePacketInfosDisjoint(const WebRtcRtpPacketInfosData* actual, const WebRtcRtpPacketInfosData* source) {
+    Require(actual != source);
+    if (actual->begin && source->begin)
+        Require(actual->begin != source->begin);
+    const auto actualCount = static_cast<std::size_t>(actual->end - actual->begin);
+    const auto sourceCount = static_cast<std::size_t>(source->end - source->begin);
+    for (std::size_t i = 0; i < actualCount; ++i) {
+        if (!actual->begin[i].csrcsBegin)
+            continue;
+        for (std::size_t j = 0; j < sourceCount; ++j)
+            Require(actual->begin[i].csrcsBegin != source->begin[j].csrcsBegin);
+    }
+}
+
+void DropPacketInfos(WebRtcRtpPacketInfosData* data) {
+    auto owner = std::make_unique<WebRtcAudioFrame>();
+    auto empty = std::make_unique<WebRtcAudioFrame>();
+    owner->packetInfos = data;
+    empty->muted = true;
+    _ZN6webrtc10AudioFrame8CopyFromERKS0__nid_postfix(owner.get(), empty.get());
+    Require(owner->packetInfos == nullptr);
+}
+
+void TestPacketInfosEmptyCases() {
+    for (std::size_t streams : {std::size_t{1}, std::size_t{2}}) {
+        const std::size_t liveBefore = liveAllocations.size();
+        {
+            Combiner combiner(false);
+            const std::vector<PacketInfoSpec> oldSpec{{11, {1, 2}, 0x10, false}};
+            auto* oldInfos = MakePacketInfos(1, oldSpec);
+            auto output = Filled(16000, 1, 7);
+            output->packetInfos = oldInfos;
+
+            combiner.Combine({}, 1, 16000, streams, output.get());
+            Require(output->packetInfos == oldInfos && oldInfos->refCount.load() == 1);
+            RequirePacketInfosMatch(static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos), oldSpec);
+
+            GuardedPages inaccessible(sizeof(WebRtcRtpPacketInfosData));
+            inaccessible.Protect(Access::None);
+            output->packetInfos = inaccessible.As<WebRtcRtpPacketInfosData>();
+            combiner.Combine({}, 1, 16000, streams, output.get());
+            Require(output->packetInfos == inaccessible.As<WebRtcRtpPacketInfosData>());
+
+            output->packetInfos = oldInfos;
+            auto nullFrame = Filled(16000, 1, 10);
+            auto emptyFrame = Filled(16000, 1, 20);
+            emptyFrame->packetInfos = MakePacketInfos(1, {});
+            const std::size_t liveWithEmpty = liveAllocations.size();
+            combiner.Combine({nullFrame.get(), emptyFrame.get()}, 1, 16000, streams, output.get());
+            Require(output->packetInfos == nullptr);
+            Require(liveAllocations.size() == liveWithEmpty - 3);
+            DropPacketInfos(static_cast<WebRtcRtpPacketInfosData*>(emptyFrame->packetInfos));
+
+            auto* sharedOld = MakePacketInfos(2, oldSpec);
+            output->packetInfos = sharedOld;
+            auto reservedEmpty = Filled(16000, 1, 30);
+            reservedEmpty->packetInfos = MakePacketInfos(1, {}, true);
+            combiner.Combine({reservedEmpty.get()}, 1, 16000, streams, output.get());
+            Require(output->packetInfos == nullptr && sharedOld->refCount.load() == 1);
+            DropPacketInfos(sharedOld);
+            DropPacketInfos(static_cast<WebRtcRtpPacketInfosData*>(reservedEmpty->packetInfos));
+
+            output->packetInfos = MakePacketInfos(1, {}, true);
+            combiner.Combine({nullFrame.get()}, 1, 16000, streams, output.get());
+            Require(output->packetInfos == nullptr);
+        }
+        Require(liveAllocations.size() == liveBefore);
+    }
+}
+
+void TestPacketInfosMergeOrderAndDeepLifetime() {
+    std::vector<std::uint32_t> largeCsrcs(1100);
+    for (std::size_t i = 0; i < largeCsrcs.size(); ++i)
+        largeCsrcs[i] = static_cast<std::uint32_t>(0x1000u + i);
+
+    for (std::size_t streams : {std::size_t{1}, std::size_t{2}}) {
+        const std::size_t liveBefore = liveAllocations.size();
+        {
+            Combiner combiner(false);
+            const std::vector<PacketInfoSpec> specsA{
+                {101, {10, 20}, 0x20, false},
+                {102, {}, 0x40, true},
+            };
+            const std::vector<PacketInfoSpec> specsC{
+                {203, largeCsrcs, 0x80, false},
+            };
+            const std::vector<PacketInfoSpec> expected{specsA[0], specsA[1], specsC[0]};
+
+            auto frameA = Filled(16000, 1, 10);
+            auto frameB = Filled(16000, 1, 20);
+            auto frameC = Filled(16000, 1, 30);
+            auto* infosA = MakePacketInfos(1, specsA);
+            auto* infosC = MakePacketInfos(1, specsC);
+            frameA->packetInfos = infosA;
+            frameC->packetInfos = infosC;
+
+            auto output = Filled(16000, 1, 0);
+            output->packetInfos = MakePacketInfos(1, {{999, {5}, 0x01, false}});
+
+            combiner.Combine({frameA.get(), frameB.get(), frameC.get()}, 1, 16000, streams, output.get());
+            Require(output->data[0] == (streams == 1 ? 10 : 60));
+            auto* merged = static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos);
+            RequirePacketInfosMatch(merged, expected);
+            RequirePacketInfosDisjoint(merged, infosA);
+            RequirePacketInfosDisjoint(merged, infosC);
+
+            infosA->begin[0].csrcsBegin[0] = 0xdeadbeefu;
+            infosA->begin[0].trivial[0] = 0xffu;
+            infosC->begin[0].csrcsBegin[1099] = 0xbadc0de0u;
+            DropPacketInfos(infosA);
+            DropPacketInfos(infosC);
+            frameA->packetInfos = nullptr;
+            frameC->packetInfos = nullptr;
+            RequirePacketInfosMatch(merged, expected);
+            DropPacketInfos(merged);
+            output->packetInfos = nullptr;
+
+            auto* dupInfos = MakePacketInfos(1, specsA);
+            frameA->packetInfos = dupInfos;
+            combiner.Combine({frameA.get(), frameA.get()}, 1, 16000, streams, output.get());
+            auto* duplicated = static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos);
+            RequirePacketInfosMatch(duplicated, {specsA[0], specsA[1], specsA[0], specsA[1]});
+            Require(dupInfos->refCount.load() == 1);
+            Require(duplicated->begin[0].csrcsBegin != duplicated->begin[2].csrcsBegin);
+            duplicated->begin[0].csrcsBegin[0] = 777;
+            Require(duplicated->begin[2].csrcsBegin[0] == 10);
+            DropPacketInfos(duplicated);
+            output->packetInfos = nullptr;
+
+            auto frameD = Filled(16000, 1, 40);
+            dupInfos->refCount.fetch_add(1);
+            frameD->packetInfos = dupInfos;
+            combiner.Combine({frameA.get(), frameD.get()}, 1, 16000, streams, output.get());
+            auto* sharedMerged = static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos);
+            RequirePacketInfosMatch(sharedMerged, {specsA[0], specsA[1], specsA[0], specsA[1]});
+            Require(dupInfos->refCount.load() == 2);
+            Require(sharedMerged->begin[0].csrcsBegin != sharedMerged->begin[2].csrcsBegin);
+            DropPacketInfos(sharedMerged);
+            output->packetInfos = nullptr;
+
+            frameD->packetInfos = nullptr;
+            output->packetInfos = dupInfos;
+            auto* infosC2 = MakePacketInfos(1, specsC);
+            frameC->packetInfos = infosC2;
+            combiner.Combine({frameA.get(), frameC.get()}, 1, 16000, streams, output.get());
+            Require(dupInfos->refCount.load() == 1);
+            Require(infosC2->refCount.load() == 1);
+            auto* replaced = static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos);
+            RequirePacketInfosMatch(replaced, expected);
+            RequirePacketInfosDisjoint(replaced, dupInfos);
+            RequirePacketInfosDisjoint(replaced, infosC2);
+            DropPacketInfos(dupInfos);
+            DropPacketInfos(infosC2);
+            DropPacketInfos(replaced);
+        }
+        Require(liveAllocations.size() == liveBefore);
+    }
+}
+
+template<typename T>
+auto Snapshot(const T& value) {
+    auto bytes = std::make_unique<unsigned char[]>(sizeof(T));
+    std::memcpy(bytes.get(), &value, sizeof(T));
+    return bytes;
+}
+
+void TestPacketInfosAllocationFailureRollsBack() {
+    for (std::size_t streams : {std::size_t{1}, std::size_t{2}}) {
+        const std::size_t baseLive = liveAllocations.size();
+        {
+            Combiner combiner(false);
+            const std::vector<PacketInfoSpec> inputSpecs{
+                {301, {1, 2}, 0x30, false},
+                {302, {3, 4, 5}, 0x60, false},
+            };
+            const std::vector<PacketInfoSpec> oldSpecs{{901, {9}, 0x09, false}};
+            auto first = Filled(16000, 2, 100);
+            auto* inputInfos = MakePacketInfos(1, inputSpecs);
+            first->packetInfos = inputInfos;
+            auto output = Filled(16000, 1, 7);
+            auto* oldInfos = MakePacketInfos(1, oldSpecs);
+            output->packetInfos = oldInfos;
+
+            const auto firstBefore = Snapshot(*first);
+            const auto outputBefore = Snapshot(*output);
+            const auto combinerBefore = Snapshot(*combiner.object);
+            const std::size_t liveBefore = liveAllocations.size();
+
+            for (std::size_t step = 1; step <= 4; ++step) {
+                failAllocationAt = step;
+                errno = 73;
+                bool threw = false;
+                try {
+                    combiner.Combine({first.get()}, 1, 16000, streams, output.get());
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                failAllocationAt = 0;
+                Require(threw && errno == 73);
+                Require(liveAllocations.size() == liveBefore);
+                Require(std::memcmp(first.get(), firstBefore.get(), sizeof(WebRtcAudioFrame)) == 0);
+                Require(std::memcmp(output.get(), outputBefore.get(), sizeof(WebRtcAudioFrame)) == 0);
+                Require(std::memcmp(combiner.object.get(), combinerBefore.get(), sizeof(WebRtcFrameCombiner)) == 0);
+                Require(oldInfos->refCount.load() == 1);
+                RequirePacketInfosMatch(oldInfos, oldSpecs);
+                Require(inputInfos->refCount.load() == 1);
+                RequirePacketInfosMatch(inputInfos, inputSpecs);
+            }
+
+            combiner.Combine({first.get()}, 1, 16000, streams, output.get());
+            Require(first->numChannels == 1);
+            RequirePacketInfosMatch(static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos), inputSpecs);
+            DropPacketInfos(inputInfos);
+            DropPacketInfos(static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos));
+        }
+        Require(liveAllocations.size() == baseLive);
+    }
+}
+
+void TestPacketInfosValidationAndGuards() {
+    const std::size_t baseLive = liveAllocations.size();
+    {
+        Combiner combiner(false);
+        const std::vector<PacketInfoSpec> validSpecs{{401, {7, 8}, 0x55, false}};
+        const std::vector<PacketInfoSpec> oldSpecs{{501, {4}, 0x22, false}};
+
+        GuardedPages roCsrcs(sizeof(std::uint32_t) * 2);
+        roCsrcs.As<std::uint32_t>()[0] = 7;
+        roCsrcs.As<std::uint32_t>()[1] = 8;
+        roCsrcs.Protect(Access::ReadOnly);
+
+        GuardedPages roEntry(sizeof(WebRtcRtpPacketInfoEntry));
+        auto* entry = roEntry.As<WebRtcRtpPacketInfoEntry>();
+        std::memset(entry, 0, sizeof(*entry));
+        entry->ssrc = 401;
+        entry->csrcsBegin = roCsrcs.As<std::uint32_t>();
+        entry->csrcsEnd = entry->csrcsBegin + 2;
+        entry->csrcsCapacity = entry->csrcsEnd;
+        for (std::size_t j = 0; j < sizeof(entry->trivial); ++j)
+            entry->trivial[j] = static_cast<std::uint8_t>(0x55 + j);
+        roEntry.Protect(Access::ReadOnly);
+
+        GuardedPages roInputInfos(sizeof(WebRtcRtpPacketInfosData));
+        new (roInputInfos.As<WebRtcRtpPacketInfosData>()) WebRtcRtpPacketInfosData{1, entry, entry + 1, entry + 1};
+        roInputInfos.Protect(Access::ReadOnly);
+
+        auto input = Filled(16000, 1, 15);
+        input->packetInfos = roInputInfos.As<WebRtcRtpPacketInfosData>();
+        auto output = Filled(16000, 1, 7);
+        combiner.Combine({input.get()}, 1, 16000, 1, output.get());
+        RequirePacketInfosMatch(static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos), validSpecs);
+        DropPacketInfos(static_cast<WebRtcRtpPacketInfosData*>(output->packetInfos));
+        output->packetInfos = nullptr;
+
+        auto first = Filled(16000, 2, 100);
+        auto* oldInfos = MakePacketInfos(1, oldSpecs);
+        output->packetInfos = oldInfos;
+        const auto firstBefore = Snapshot(*first);
+        const auto outputBefore = Snapshot(*output);
+        const std::size_t liveBefore = liveAllocations.size();
+
+        auto checkRejected = [&](WebRtcAudioFrame* frame, std::size_t streams) {
+            errno = 71;
+            RequireInvalidArgument([&] { combiner.Combine({frame}, 1, 16000, streams, output.get()); });
+            Require(errno == 71);
+            Require(liveAllocations.size() == liveBefore);
+            Require(std::memcmp(frame, firstBefore.get(), sizeof(WebRtcAudioFrame)) == 0);
+            Require(std::memcmp(output.get(), outputBefore.get(), sizeof(WebRtcAudioFrame)) == 0);
+            Require(oldInfos->refCount.load() == 1);
+        };
+
+        GuardedPages noneInfos(sizeof(WebRtcRtpPacketInfosData));
+        noneInfos.Protect(Access::None);
+        first->packetInfos = noneInfos.As<WebRtcRtpPacketInfosData>();
+        std::memcpy(firstBefore.get(), first.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+        checkRejected(first.get(), 2);
+
+        WebRtcRtpPacketInfosData misalignedStorage[2]{};
+        first->packetInfos = reinterpret_cast<unsigned char*>(&misalignedStorage[0]) + 4;
+        std::memcpy(firstBefore.get(), first.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+
+        WebRtcRtpPacketInfosData badTriple{1, nullptr, nullptr, reinterpret_cast<WebRtcRtpPacketInfoEntry*>(0x10)};
+        first->packetInfos = &badTriple;
+        std::memcpy(firstBefore.get(), first.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+
+        GuardedPages hugeEntries(noneInfos.pageSize * 2);
+        auto* hugeEntryStart = hugeEntries.As<WebRtcRtpPacketInfoEntry>();
+        hugeEntries.Protect(Access::None, hugeEntries.pageSize);
+        WebRtcRtpPacketInfosData hugeData{
+            1, hugeEntryStart,
+            reinterpret_cast<WebRtcRtpPacketInfoEntry*>(reinterpret_cast<std::uintptr_t>(hugeEntryStart) + sizeof(WebRtcRtpPacketInfoEntry) * (std::size_t{1} << 20)),
+            reinterpret_cast<WebRtcRtpPacketInfoEntry*>(reinterpret_cast<std::uintptr_t>(hugeEntryStart) + sizeof(WebRtcRtpPacketInfoEntry) * (std::size_t{1} << 20))};
+        first->packetInfos = &hugeData;
+        std::memcpy(firstBefore.get(), first.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+
+        GuardedPages hugeCsrcs(noneInfos.pageSize * 2);
+        auto* hugeCsrcStart = hugeCsrcs.As<std::uint32_t>();
+        hugeCsrcs.Protect(Access::None, hugeCsrcs.pageSize);
+        WebRtcRtpPacketInfoEntry hugeCsrcEntry{};
+        hugeCsrcEntry.csrcsBegin = hugeCsrcStart;
+        hugeCsrcEntry.csrcsEnd = reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(hugeCsrcStart) + (std::size_t{1} << 22));
+        hugeCsrcEntry.csrcsCapacity = hugeCsrcEntry.csrcsEnd;
+        WebRtcRtpPacketInfosData hugeCsrcData{1, &hugeCsrcEntry, &hugeCsrcEntry + 1, &hugeCsrcEntry + 1};
+        first->packetInfos = &hugeCsrcData;
+        std::memcpy(firstBefore.get(), first.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+
+        first->packetInfos = nullptr;
+        output->packetInfos = noneInfos.As<WebRtcRtpPacketInfosData>();
+        std::memcpy(firstBefore.get(), first.get(), sizeof(WebRtcAudioFrame));
+        std::memcpy(outputBefore.get(), output.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+
+        WebRtcRtpPacketInfosData zeroRefOld{0, nullptr, nullptr, nullptr};
+        output->packetInfos = &zeroRefOld;
+        std::memcpy(outputBefore.get(), output.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+        Require(zeroRefOld.refCount.load() == 0);
+
+        WebRtcRtpPacketInfoEntry badOldEntry{};
+        badOldEntry.csrcsBegin = reinterpret_cast<std::uint32_t*>(0x102);
+        badOldEntry.csrcsEnd = badOldEntry.csrcsBegin;
+        badOldEntry.csrcsCapacity = badOldEntry.csrcsBegin;
+        WebRtcRtpPacketInfosData badOldData{1, &badOldEntry, &badOldEntry + 1, &badOldEntry + 1};
+        output->packetInfos = &badOldData;
+        std::memcpy(outputBefore.get(), output.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+        Require(badOldData.refCount.load() == 1);
+
+        auto* overlapOld = reinterpret_cast<WebRtcRtpPacketInfosData*>(output.get());
+        output->packetInfos = overlapOld;
+        std::memcpy(outputBefore.get(), output.get(), sizeof(WebRtcAudioFrame));
+        checkRejected(first.get(), 1);
+
+        GuardedPages roOld(sizeof(WebRtcRtpPacketInfosData));
+        new (roOld.As<WebRtcRtpPacketInfosData>()) WebRtcRtpPacketInfosData{1, nullptr, nullptr, nullptr};
+        roOld.Protect(Access::ReadOnly);
+        output->packetInfos = roOld.As<WebRtcRtpPacketInfosData>();
+        std::memcpy(outputBefore.get(), output.get(), sizeof(WebRtcAudioFrame));
+        {
+            const ScopedHostWriteHook hook;
+            g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roOld.As<WebRtcRtpPacketInfosData>());
+            g_expectedHostWriteSize = sizeof(WebRtcRtpPacketInfosData);
+            g_expectedHostWriteHits = 0;
+            checkRejected(first.get(), 1);
+            Require(g_expectedHostWriteHits == 1);
+        }
+
+        DropPacketInfos(oldInfos);
+    }
+    Require(liveAllocations.size() == baseLive);
+}
+
 }
 
 int main() {
@@ -534,5 +969,9 @@ int main() {
     TestLaterFrameFailureLeavesEarlierFramesUnchanged();
     TestHostWriteGuards();
     TestRemixedFramesAreWrittenAfterEveryFrameIsRead();
+    TestPacketInfosEmptyCases();
+    TestPacketInfosMergeOrderAndDeepLifetime();
+    TestPacketInfosAllocationFailureRollsBack();
+    TestPacketInfosValidationAndGuards();
     return 0;
 }

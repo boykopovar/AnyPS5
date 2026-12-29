@@ -15,6 +15,7 @@ std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState_nid_disambig1(std::ui
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState175(std::uint32_t* cmd, std::uint32_t size);
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState200_nid_disambig1(std::uint32_t* cmd, std::uint32_t size);
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState350_nid_disambig1(std::uint32_t* cmd, std::uint32_t size);
+std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState_nid_disambig1(std::uint32_t* cmd, std::uint32_t size);
 std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std::uint32_t* cmd, std::uint32_t size);
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size);
 int APS5_VABI sceGnmSetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t primGroupSizeMinusOne, std::uint32_t partialVsWaveMode, std::uint32_t switchOnlyOnEop);
@@ -58,9 +59,9 @@ int APS5_VABI sceGnmLogicalCuIndexToPhysicalCuIndex(std::uint32_t engine, std::u
 std::uint32_t APS5_VABI sceGnmLogicalCuMaskToPhysicalCuMask(std::uint32_t, std::uint32_t mask);
 int APS5_VABI sceGnmMapComputeQueue(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset);
 int APS5_VABI sceGnmRequestFlipAndSubmitDone();
-int APS5_VABI sceGnmRequestMipStatsReportAndReset();
+int APS5_VABI sceGnmRequestMipStatsReportAndReset(void* reportBuffer, std::uint32_t reportSize);
 int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsvsRingSize);
-int APS5_VABI sceGnmSetupMipStatsReport();
+int APS5_VABI sceGnmSetupMipStatsReport(void* reportBuffer, std::uint32_t reportSize);
 int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id);
 int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t);
 int APS5_VABI sceGnmSetEmbeddedVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t);
@@ -83,6 +84,16 @@ int APS5_VABI sceGnmSetWaveLimitMultipliers_nid_disambig1(std::uint32_t, const s
 int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(std::uint64_t workload, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes,
     std::uint32_t handle, std::uint32_t index, std::uint32_t flipMode, std::int64_t flipArg);
 int APS5_VABI sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(std::uint64_t workload, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes);
+int APS5_VABI sceGnmValidateDisableDiagnostics_nid_disambig1(void);
+int APS5_VABI sceGnmValidateDisableDiagnostics2_nid_disambig1(void);
+int APS5_VABI sceGnmValidateDispatchCommandBuffers_nid_disambig1(void);
+int APS5_VABI sceGnmValidateDrawCommandBuffers_nid_disambig1(void);
+int APS5_VABI sceGnmValidateGetDiagnosticInfo_nid_disambig1(void);
+int APS5_VABI sceGnmValidateGetDiagnostics_nid_disambig1(void);
+int APS5_VABI sceGnmValidateGetVersion_nid_disambig1(void);
+int APS5_VABI sceGnmValidateOnSubmitEnabled_nid_disambig1(void);
+int APS5_VABI sceGnmValidateResetState_nid_disambig1(void);
+int APS5_VABI sceGnmValidationRegisterMemoryCheckCallback_nid_disambig1(void);
 
 
 int APS5_VABI sceGnmComputeWaitOnAddress_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t address, std::uint32_t mask, std::uint32_t compare, std::uint32_t reference);

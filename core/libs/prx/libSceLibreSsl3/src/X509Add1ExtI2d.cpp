@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -53,6 +54,7 @@ constexpr bool IsOperation(std::uint64_t operation) {
     return false;
 }
 
+constexpr unsigned char BooleanTag = 1;
 constexpr unsigned char IntegerTag = 2;
 constexpr unsigned char BitStringTag = 3;
 constexpr unsigned char OctetStringTag = 4;
@@ -60,7 +62,25 @@ constexpr unsigned char ObjectTag = 6;
 constexpr unsigned char EnumeratedTag = 10;
 constexpr unsigned char Ia5StringTag = 22;
 constexpr unsigned char GeneralizedTimeTag = 24;
+constexpr unsigned char SequenceTag = 0x30;
 constexpr std::int32_t OctetStringType = 4;
+
+constexpr unsigned char ContextPrimitive = 0x80;
+constexpr unsigned char ContextConstructed = 0xa0;
+constexpr int Rfc822NameType = 1;
+constexpr int DnsNameType = 2;
+constexpr int X400AddressType = 3;
+constexpr int UriType = 6;
+constexpr int IpAddressType = 7;
+constexpr int RegisteredIdType = 8;
+
+struct AuthorityKeyIdValue {
+    const Asn1String* keyId;
+    const LibreSslStack* issuer;
+    const Asn1String* serial;
+};
+
+static_assert(sizeof(AuthorityKeyIdValue) == 24 && offsetof(AuthorityKeyIdValue, serial) == 16);
 
 enum class Encoder {
     Unsupported,
@@ -72,6 +92,12 @@ enum class Encoder {
     GeneralizedTime,
     Object,
     OcspNonce,
+    BasicConstraints,
+    ExtendedKeyUsage,
+    PrivateKeyUsagePeriod,
+    GeneralNames,
+    AuthorityKeyIdentifier,
+    AccessDescriptions,
 };
 
 struct Method {
@@ -90,20 +116,20 @@ constexpr Method Methods[] = {
     {78, Encoder::Ia5String},
     {82, Encoder::OctetString},
     {83, Encoder::BitString},
-    {84, Encoder::Unsupported},
-    {85, Encoder::Unsupported},
-    {86, Encoder::Unsupported},
-    {87, Encoder::Unsupported},
+    {84, Encoder::PrivateKeyUsagePeriod},
+    {85, Encoder::GeneralNames},
+    {86, Encoder::GeneralNames},
+    {87, Encoder::BasicConstraints},
     {88, Encoder::Integer},
     {89, Encoder::Unsupported},
-    {90, Encoder::Unsupported},
+    {90, Encoder::AuthorityKeyIdentifier},
     {103, Encoder::Unsupported},
-    {126, Encoder::Unsupported},
+    {126, Encoder::ExtendedKeyUsage},
     {140, Encoder::Integer},
     {141, Encoder::Enumerated},
     {142, Encoder::GeneralizedTime},
     {143, Encoder::Unsupported},
-    {177, Encoder::Unsupported},
+    {177, Encoder::AccessDescriptions},
     {290, Encoder::Unsupported},
     {291, Encoder::Unsupported},
     {366, Encoder::OcspNonce},
@@ -112,7 +138,7 @@ constexpr Method Methods[] = {
     {369, Encoder::Unsupported},
     {370, Encoder::GeneralizedTime},
     {371, Encoder::Unsupported},
-    {398, Encoder::Unsupported},
+    {398, Encoder::AccessDescriptions},
     {401, Encoder::Unsupported},
     {430, Encoder::Object},
     {663, Encoder::Unsupported},
@@ -268,6 +294,103 @@ std::vector<unsigned char> ObjectContent(const LibreSslAsn1Object* object) {
     return std::vector<unsigned char>(data, data + length);
 }
 
+std::vector<unsigned char> BasicConstraintsValue(const LibreSslBasicConstraints* constraints) {
+    if (!constraints) throw std::invalid_argument("X509_add1_ext_i2d: null basic constraints value");
+    std::vector<unsigned char> content;
+    if (constraints->ca != -1 && constraints->ca != 0) {
+        const auto boolean = Element(BooleanTag, {static_cast<unsigned char>(constraints->ca)});
+        content.insert(content.end(), boolean.begin(), boolean.end());
+    }
+    if (constraints->pathLength) {
+        const auto pathLength = Element(IntegerTag, IntegerContent(constraints->pathLength));
+        content.insert(content.end(), pathLength.begin(), pathLength.end());
+    }
+    return Element(SequenceTag, content);
+}
+
+std::vector<unsigned char> ExtendedKeyUsageValue(const LibreSslStack* usages) {
+    if (!usages || usages->num < 0 || (usages->num > 0 && !usages->data))
+        throw std::invalid_argument("X509_add1_ext_i2d: invalid extended key usage value");
+    std::vector<unsigned char> content;
+    for (int index = 0; index < usages->num; ++index) {
+        const auto* object = reinterpret_cast<const LibreSslAsn1Object*>(usages->data[index]);
+        const auto encoded = Element(ObjectTag, ObjectContent(object));
+        content.insert(content.end(), encoded.begin(), encoded.end());
+    }
+    return Element(SequenceTag, content);
+}
+
+std::vector<unsigned char> PrivateKeyUsagePeriodValue(const LibreSslPrivateKeyUsagePeriod* period) {
+    if (!period) throw std::invalid_argument("X509_add1_ext_i2d: null private key usage period value");
+    std::vector<unsigned char> content;
+    if (period->notBefore) {
+        const auto notBefore = Element(0x80, StringContent(period->notBefore));
+        content.insert(content.end(), notBefore.begin(), notBefore.end());
+    }
+    if (period->notAfter) {
+        const auto notAfter = Element(0x81, StringContent(period->notAfter));
+        content.insert(content.end(), notAfter.begin(), notAfter.end());
+    }
+    return Element(SequenceTag, content);
+}
+
+std::vector<unsigned char> GeneralNameElement(const LibreSslGeneralName* name) {
+    if (!name) throw std::invalid_argument("X509_add1_ext_i2d: null general name");
+    const auto tag = static_cast<unsigned char>(ContextPrimitive | name->type);
+    switch (name->type) {
+    case Rfc822NameType:
+    case DnsNameType:
+    case UriType:
+    case IpAddressType:
+        return Element(tag, StringContent(static_cast<const Asn1String*>(name->value)));
+    case RegisteredIdType:
+        return Element(tag, ObjectContent(static_cast<const LibreSslAsn1Object*>(name->value)));
+    case X400AddressType:
+        return StringContent(static_cast<const Asn1String*>(name->value));
+    }
+    NotImplemented_nid_no_patch("X509_add1_ext_i2d: otherName, directoryName and ediPartyName");
+}
+
+std::vector<unsigned char> GeneralNamesContent(const LibreSslStack* names) {
+    if (!names || names->num < 0 || (names->num > 0 && !names->data))
+        throw std::invalid_argument("X509_add1_ext_i2d: invalid general names value");
+    std::vector<unsigned char> content;
+    for (int index = 0; index < names->num; ++index) {
+        const auto encoded = GeneralNameElement(reinterpret_cast<const LibreSslGeneralName*>(names->data[index]));
+        content.insert(content.end(), encoded.begin(), encoded.end());
+    }
+    return content;
+}
+
+std::vector<unsigned char> AuthorityKeyIdentifierValue(const AuthorityKeyIdValue* identifier) {
+    if (!identifier) throw std::invalid_argument("X509_add1_ext_i2d: null authority key identifier value");
+    std::vector<unsigned char> content;
+    const auto append = [&content](unsigned char tag, const std::vector<unsigned char>& field) {
+        const auto encoded = Element(tag, field);
+        content.insert(content.end(), encoded.begin(), encoded.end());
+    };
+    if (identifier->keyId) append(ContextPrimitive, StringContent(identifier->keyId));
+    if (identifier->issuer) append(ContextConstructed | 1, GeneralNamesContent(identifier->issuer));
+    if (identifier->serial) append(ContextPrimitive | 2, IntegerContent(identifier->serial));
+    return Element(SequenceTag, content);
+}
+
+std::vector<unsigned char> AccessDescriptionsValue(const LibreSslStack* descriptions) {
+    if (!descriptions || descriptions->num < 0 || (descriptions->num > 0 && !descriptions->data))
+        throw std::invalid_argument("X509_add1_ext_i2d: invalid access descriptions value");
+    std::vector<unsigned char> content;
+    for (int index = 0; index < descriptions->num; ++index) {
+        const auto* description = reinterpret_cast<const LibreSslAccessDescription*>(descriptions->data[index]);
+        if (!description) throw std::invalid_argument("X509_add1_ext_i2d: null access description");
+        auto fields = Element(ObjectTag, ObjectContent(description->method));
+        const auto location = GeneralNameElement(description->location);
+        fields.insert(fields.end(), location.begin(), location.end());
+        const auto encoded = Element(SequenceTag, fields);
+        content.insert(content.end(), encoded.begin(), encoded.end());
+    }
+    return Element(SequenceTag, content);
+}
+
 std::vector<unsigned char> EncodeValue(Encoder encoder, void* value) {
     switch (encoder) {
     case Encoder::BitString:
@@ -286,6 +409,18 @@ std::vector<unsigned char> EncodeValue(Encoder encoder, void* value) {
         return Element(ObjectTag, ObjectContent(static_cast<const LibreSslAsn1Object*>(value)));
     case Encoder::OcspNonce:
         return StringContent(static_cast<const Asn1String*>(value));
+    case Encoder::BasicConstraints:
+        return BasicConstraintsValue(static_cast<const LibreSslBasicConstraints*>(value));
+    case Encoder::ExtendedKeyUsage:
+        return ExtendedKeyUsageValue(static_cast<const LibreSslStack*>(value));
+    case Encoder::PrivateKeyUsagePeriod:
+        return PrivateKeyUsagePeriodValue(static_cast<const LibreSslPrivateKeyUsagePeriod*>(value));
+    case Encoder::GeneralNames:
+        return Element(SequenceTag, GeneralNamesContent(static_cast<const LibreSslStack*>(value)));
+    case Encoder::AuthorityKeyIdentifier:
+        return AuthorityKeyIdentifierValue(static_cast<const AuthorityKeyIdValue*>(value));
+    case Encoder::AccessDescriptions:
+        return AccessDescriptionsValue(static_cast<const LibreSslStack*>(value));
     case Encoder::Unsupported:
         break;
     }

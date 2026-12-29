@@ -1,8 +1,12 @@
 import argparse
+import errno
 import heapq
+import io
 import json
 import os
+import stat
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,11 +72,21 @@ def closed_dependency_status(repo, number):
         data = json.loads(out.stdout)
     except json.JSONDecodeError:
         raise RuntimeError(f"GitHub returned invalid data for dependency pull request #{number}")
-    if not data.get("merged_at"):
+    if not isinstance(data, dict):
+        raise RuntimeError(f"GitHub returned an invalid response for dependency pull request #{number}")
+    if "merged_at" not in data:
+        raise RuntimeError(f"GitHub omitted the merge status for dependency pull request #{number}")
+    merged_at = data["merged_at"]
+    if merged_at is None:
         return None
-    if not data.get("merge_commit_sha"):
+    if not isinstance(merged_at, str) or not merged_at.strip():
+        raise RuntimeError(f"GitHub returned an invalid merge status for dependency pull request #{number}")
+    merge_sha = data.get("merge_commit_sha")
+    if merge_sha is None:
         raise RuntimeError(f"GitHub omitted the merge commit for dependency pull request #{number}")
-    return data["merge_commit_sha"]
+    if not isinstance(merge_sha, str) or not merge_sha.strip():
+        raise RuntimeError(f"GitHub returned an invalid merge commit for dependency pull request #{number}")
+    return merge_sha.strip()
 
 
 def is_ancestor(root, ancestor, descendant):
@@ -85,6 +99,7 @@ def is_ancestor(root, ancestor, descendant):
 def dependency_order(pull_requests, root, base_sha, repo):
     dependencies = {number: set(pr["depends"]) for number, pr in pull_requests.items()}
     excluded = {}
+    closed_dependencies = {}
     for number, required in dependencies.items():
         pr = pull_requests[number]
         if pr.get("unavailable"):
@@ -95,8 +110,12 @@ def dependency_order(pull_requests, root, base_sha, repo):
             continue
         missing = required - pull_requests.keys()
         for dependency in sorted(missing):
-            merge_sha = closed_dependency_status(repo, dependency)
-            if not merge_sha or not is_ancestor(root, merge_sha, base_sha):
+            if dependency not in closed_dependencies:
+                merge_sha = closed_dependency_status(repo, dependency)
+                closed_dependencies[dependency] = bool(
+                    merge_sha and is_ancestor(root, merge_sha, base_sha)
+                )
+            if not closed_dependencies[dependency]:
                 excluded[number] = "unresolved_dependency"
                 break
             dependencies[number].discard(dependency)
@@ -174,6 +193,7 @@ def dependencies_blocked(pr, excluded):
 
 
 def measure(root, commit):
+    previous_prx = progress.PRX
     with tempfile.TemporaryDirectory(prefix="anyps5-open-pr-progress-") as directory:
         tree = Path(directory) / "tree"
         git(root, "worktree", "add", "--detach", str(tree), commit)
@@ -181,11 +201,12 @@ def measure(root, commit):
             progress.PRX = tree / "core" / "libs" / "prx"
             libraries = progress.collect_libraries()
         finally:
+            progress.PRX = previous_prx
             git(root, "worktree", "remove", "--force", str(tree), check=False)
     return {key: libraries[key] for key in ("done", "total", "percent")}
 
 
-def estimate(repo, root, base="main"):
+def estimate(repo, root, base="main", explain=False):
     namespace = f"{REFS}/{uuid4().hex}"
     try:
         pull_requests, base_sha = (collect_open_prs(repo, root, namespace) if base == "main"
@@ -193,11 +214,20 @@ def estimate(repo, root, base="main"):
         baseline = measure(root, base_sha)
         combined_sha, included, excluded = integrate_pull_requests(root, pull_requests, base_sha, repo)
         potential = measure(root, combined_sha)
-        return {"available": True, "generated_at": timestamp(), "base_sha": base_sha,
-                "baseline": baseline, "potential": potential,
-                "pull_requests": {"open": len(pull_requests), "included": len(included), "excluded": len(excluded)},
-                "excluded_reasons": {reason: sum(value == reason for value in excluded.values())
-                                     for reason in sorted(set(excluded.values()))}}
+        result = {"available": True, "generated_at": timestamp(), "base_sha": base_sha,
+                  "baseline": baseline, "potential": potential,
+                  "pull_requests": {"open": len(pull_requests), "included": len(included),
+                                    "excluded": len(excluded)},
+                  "excluded_reasons": {reason: sum(value == reason for value in excluded.values())
+                                       for reason in sorted(set(excluded.values()))}}
+        if explain:
+            result["pull_request_details"] = [
+                {"number": number, "head_sha": pull_requests[number]["sha"], "included": number in included,
+                 "reason": excluded.get(number),
+                 "excluded_dependencies": sorted(pull_requests[number]["depends"] & excluded.keys())}
+                for number in sorted(pull_requests)
+            ]
+        return result
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         return {"available": False, "generated_at": timestamp(), "reason": str(error)}
     finally:
@@ -213,19 +243,80 @@ def estimate(repo, root, base="main"):
                 pass
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="estimate PRX library progress after combining open pull requests")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5"))
     parser.add_argument("--base", default="main", help="target base branch for open pull requests")
     parser.add_argument("--root", type=Path, default=ROOT, help="Git checkout used for fetching and scanning")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--explain", action="store_true", help="include each open pull request's estimate result")
     args = parser.parse_args(argv)
-    if args.output.is_dir():
-        parser.error(f"--output must be a file, not a directory: {args.output}")
-    result = estimate(args.repo, args.root, args.base)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, indent=2))
+    try:
+        output_info = args.output.lstat()
+    except FileNotFoundError:
+        output_info = None
+    except OSError as error:
+        parser.error(f"{args.output}: {error.strerror or error}")
+    if output_info is not None:
+        try:
+            output_info = args.output.stat()
+        except FileNotFoundError:
+            output_info = None
+        except OSError as error:
+            parser.error(f"{args.output}: {error.strerror or error}")
+        if output_info is not None and stat.S_ISDIR(output_info.st_mode):
+            parser.error(f"--output must be a file, not a directory: {args.output}")
+    try:
+        ancestor = args.output.parent
+        while True:
+            try:
+                ancestor_info = ancestor.lstat()
+                break
+            except FileNotFoundError:
+                if ancestor == ancestor.parent:
+                    ancestor_info = None
+                    break
+                ancestor = ancestor.parent
+        if ancestor_info is not None:
+            ancestor_info = ancestor.stat()
+    except OSError as error:
+        parser.error(f"{args.output}: {error.strerror or error}")
+    if ancestor_info is not None and not stat.S_ISDIR(ancestor_info.st_mode):
+        parser.error(f"{args.output}: {ancestor} is not a directory")
+    result = (estimate(args.repo, args.root, args.base, explain=True) if args.explain
+              else estimate(args.repo, args.root, args.base))
+    try:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    except OSError as error:
+        parser.error(f"{args.output}: {error.strerror or error}")
+    write_stdout(json.dumps(result, indent=2) + "\n")
     return 0 if result["available"] else 1
 
 

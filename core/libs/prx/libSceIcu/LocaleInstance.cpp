@@ -209,11 +209,19 @@ void InitBaseName(Locale* self, std::int32_t& status, const char* caller) {
     }
 }
 
+template <std::size_t N>
+void CopyBounded(char (&dst)[N], const char (&src)[N]) {
+    const void* end = std::memchr(src, '\0', N - 1);
+    const std::size_t length = end ? static_cast<std::size_t>(static_cast<const char*>(end) - src) : N - 1;
+    std::memcpy(dst, src, length);
+    dst[length] = '\0';
+}
+
 Locale* Assign(Locale* self, const Locale* other, const char* caller) {
     if (self == other) return self;
     SetToBogus(self);
     if (other->fullName == other->fullNameBuffer) {
-        std::strcpy(self->fullNameBuffer, other->fullNameBuffer);
+        CopyBounded(self->fullNameBuffer, other->fullNameBuffer);
     } else if (!other->fullName) {
         self->fullName = nullptr;
     } else {
@@ -226,27 +234,28 @@ Locale* Assign(Locale* self, const Locale* other, const char* caller) {
         self->baseName = Duplicate(other->baseName, caller);
         if (!self->baseName) return self;
     }
-    std::strcpy(self->language, other->language);
-    std::strcpy(self->script, other->script);
-    std::strcpy(self->country, other->country);
+    CopyBounded(self->language, other->language);
+    CopyBounded(self->script, other->script);
+    CopyBounded(self->country, other->country);
     self->variantBegin = other->variantBegin;
     self->isBogus = other->isBogus;
     return self;
 }
 
 Locale* MoveAssign(Locale* self, Locale* other) {
+    if (self == other) return self;
     if (self->baseName != self->fullName) Free(self->baseName);
     if (self->fullName != self->fullNameBuffer) Free(self->fullName);
     if (other->fullName == other->fullNameBuffer) {
-        std::strcpy(self->fullNameBuffer, other->fullNameBuffer);
+        CopyBounded(self->fullNameBuffer, other->fullNameBuffer);
         self->fullName = self->fullNameBuffer;
     } else {
         self->fullName = other->fullName;
     }
     self->baseName = other->baseName == other->fullName ? self->fullName : other->baseName;
-    std::strcpy(self->language, other->language);
-    std::strcpy(self->script, other->script);
-    std::strcpy(self->country, other->country);
+    CopyBounded(self->language, other->language);
+    CopyBounded(self->script, other->script);
+    CopyBounded(self->country, other->country);
     self->variantBegin = other->variantBegin;
     self->isBogus = other->isBogus;
     other->baseName = other->fullNameBuffer;

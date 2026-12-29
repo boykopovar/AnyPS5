@@ -4,11 +4,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <string>
 #include "general/VabiMacros.hpp"
 
 struct GuestTm;
 
+template <typename TChar>
+struct LibcxxBasicStreambuf;
+
 namespace GuestLocale {
+
+std::string FormatTimeConversion(const GuestTm& time, const char* format, char conversion);
 
 struct LocinfoStorage {
     alignas(std::uint64_t) unsigned char bytes[64];
@@ -96,6 +102,26 @@ static_assert(offsetof(LibcxxIosBase, callbackCount) == 0x48);
 static_assert(offsetof(LibcxxIosBase, integers) == 0x58);
 static_assert(offsetof(LibcxxIosBase, pointers) == 0x70);
 static_assert(sizeof(LibcxxIosBase) == 0x88);
+
+template <typename TValue>
+using LibcxxPutMethod = LibcxxBasicStreambuf<char>* (APS5_VABI*)(const LibcxxFacet*, LibcxxBasicStreambuf<char>*, LibcxxIosBase*, char, TValue);
+
+struct LibcxxNumPutVtable {
+    LibcxxFacetVtable facet;
+    LibcxxPutMethod<bool> putBool;
+    LibcxxPutMethod<std::int64_t> putLong;
+    LibcxxPutMethod<std::int64_t> putLongLong;
+    LibcxxPutMethod<std::uint64_t> putUnsignedLong;
+    LibcxxPutMethod<std::uint64_t> putUnsignedLongLong;
+    LibcxxPutMethod<double> putDouble;
+    LibcxxPutMethod<long double> putLongDouble;
+    LibcxxPutMethod<const void*> putPointer;
+};
+
+static_assert(offsetof(LibcxxNumPutVtable, putBool) == 0x18);
+static_assert(offsetof(LibcxxNumPutVtable, putUnsignedLong) == 0x30);
+static_assert(offsetof(LibcxxNumPutVtable, putPointer) == 0x50);
+static_assert(sizeof(LibcxxNumPutVtable) == 0x58);
 
 struct CtypeFacet {
     Facet base;
@@ -597,5 +623,16 @@ public:
 };
 
 }
+
+extern "C" char APS5_VABI NumpunctDoDecimalPoint_nid_no_patch(const GuestLocale::NumpunctFacet* self);
+extern "C" char APS5_VABI NumpunctDoThousandsSep_nid_no_patch(const GuestLocale::NumpunctFacet* self);
+extern "C" GuestLocale::String* APS5_VABI NumpunctDoGrouping_nid_no_patch(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self);
+extern "C" GuestLocale::String* APS5_VABI NumpunctDoFalsename_nid_no_patch(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self);
+extern "C" GuestLocale::String* APS5_VABI NumpunctDoTruename_nid_no_patch(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self);
+extern "C" char APS5_VABI NumpunctDecimalPoint_nid_no_patch(const GuestLocale::NumpunctFacet* self);
+extern "C" char APS5_VABI NumpunctThousandsSep_nid_no_patch(const GuestLocale::NumpunctFacet* self);
+extern "C" GuestLocale::String* APS5_VABI NumpunctGrouping_nid_no_patch(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self);
+extern "C" GuestLocale::String* APS5_VABI NumpunctFalsename_nid_no_patch(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self);
+extern "C" GuestLocale::String* APS5_VABI NumpunctTruename_nid_no_patch(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self);
 
 #endif

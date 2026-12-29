@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -212,6 +213,7 @@ void DecodeTests() {
     auto vertexWithoutLayer = state;
     AgcDriver::Graphics::ApplyViewportIndex(noLayer, vertexWithoutLayer);
     Require(vertexWithoutLayer.viewportExports == 0u && vertexWithoutLayer.extraViewports.empty() && Same(vertexWithoutLayer.scissor, baseline.scissor), "a vertex draw without VK_EXT_shader_viewport_index_layer kept the extra viewports");
+    Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ViewportIndexIgnored) == 2u, "two draws that ignored the viewport index were not counted as warnings");
     AgcDriver::Graphics::Context supported{};
     supported.multiViewport = true;
     supported.viewportIndexLayer = true;

@@ -182,7 +182,11 @@ static void CheckUnmappedOutputs(int box) {
 #ifndef _WIN32
     rusage afterGuard{};
     getrusage(RUSAGE_SELF, &afterGuard);
+#ifdef __APPLE__
+    Require(afterGuard.ru_maxrss - beforeGuard.ru_maxrss < 64 * 1024 * 1024);
+#else
     Require(afterGuard.ru_maxrss - beforeGuard.ru_maxrss < 64 * 1024);
+#endif
 #endif
     char* const unterminated = guard.end() - 7;
     std::memcpy(unterminated, "edge=ok", 7);
