@@ -705,6 +705,8 @@ void FaultPerUse(Scene& scene) {
     scene.Point(good);
 }
 
+bool drawSetsUnwatched = false;
+
 void DrawSetsReused(Scene& scene) {
     constexpr std::size_t Slot = PointerSlots + 2048;
     constexpr std::size_t PerBatch = 3;
@@ -724,8 +726,8 @@ void DrawSetsReused(Scene& scene) {
     batch();
     batch();
     const auto writes = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - before;
-    if (!AgcDriver::GuestMemory::Watched(scene.vertices.Address(), BlockBytes)) std::puts("host imports are compared, not watched: draw descriptor set reuse not tested");
-    else Require(writes == 0, "address draw space reuse: repeated batches of concurrent draws sharing one cached build wrote " + std::to_string(writes) + " draw descriptor sets, expected none");
+    drawSetsUnwatched = !AgcDriver::GuestMemory::Watched(scene.vertices.Address(), BlockBytes);
+    Require(drawSetsUnwatched || writes == 0, "address draw space reuse: repeated batches of concurrent draws sharing one cached build wrote " + std::to_string(writes) + " draw descriptor sets, expected none");
     Require(scene.Color() == 165, "address draw space reuse: the reused draw-set draws did not read the guest constant");
 }
 
@@ -1511,6 +1513,12 @@ int main(int argc, char** argv) {
                     scene.Wait();
                     return VulkanTestSkipped;
                 }
+                if (drawSetsUnwatched && !only.empty()) {
+                    std::puts("skipped, host imports are compared, not watched: draw descriptor set reuse not tested");
+                    scene.Wait();
+                    return VulkanTestSkipped;
+                }
+                if (drawSetsUnwatched) std::puts("host imports are compared, not watched: draw descriptor set reuse not tested");
                 if (shadowCasesUnwatched) std::puts("address draw space reuse: shadow-publish and shadow-cpu-overwrite not run, the constant's host import is compared, not write-watched");
             }
             if (mode == "--verify") {
