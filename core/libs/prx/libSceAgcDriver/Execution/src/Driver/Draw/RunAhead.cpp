@@ -1,8 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +16,6 @@
 #include <optional>
 #include <thread>
 #include <vector>
-#include <x86intrin.h>
 
 namespace AgcDriver::DriverDetail {
 
@@ -66,6 +68,15 @@ std::size_t capacity() {
     return value;
 }
 
+std::chrono::nanoseconds runAheadSpinWindow() {
+    static const auto window = [] {
+        const char* text = std::getenv("APS5_RUNAHEAD_SPIN_US");
+        if (text != nullptr) return std::chrono::nanoseconds(std::chrono::microseconds(std::clamp<long long>(std::strtoll(text, nullptr, 10), 0, 10000)));
+        return std::min(HandoffSpinWindow(), std::chrono::nanoseconds(std::chrono::microseconds{50}));
+    }();
+    return window;
+}
+
 class HelperPool {
 public:
     static HelperPool& Get() {
@@ -74,12 +85,14 @@ public:
     }
 
     void Submit(InFlight* item) {
+        bool notify = false;
         {
             std::lock_guard lock(mutex);
             work.push_back(item);
+            notify = sleeping != 0;
         }
         queued.fetch_add(1, std::memory_order_release);
-        if (sleeping.load(std::memory_order_acquire) != 0) wake.notify_one();
+        if (notify) wake.notify_one();
     }
 
 private:
@@ -99,13 +112,13 @@ private:
     void run() {
         for (;;) {
             InFlight* item = nullptr;
-            for (std::uint32_t spin = 0; spin < 200000u && queued.load(std::memory_order_acquire) == 0; ++spin) _mm_pause();
+            SpinUntil(runAheadSpinWindow(), [&] { return queued.load(std::memory_order_acquire) != 0; });
             {
                 std::unique_lock lock(mutex);
                 if (work.empty()) {
-                    sleeping.fetch_add(1, std::memory_order_acq_rel);
+                    ++sleeping;
                     wake.wait(lock, [&] { return !work.empty(); });
-                    sleeping.fetch_sub(1, std::memory_order_acq_rel);
+                    --sleeping;
                 }
                 item = work.front();
                 work.pop_front();
@@ -123,8 +136,8 @@ private:
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<InFlight*> work;
-    std::atomic<std::int64_t> queued{0};
-    std::atomic<std::uint32_t> sleeping{0};
+    alignas(64) std::atomic<std::int64_t> queued{0};
+    std::uint32_t sleeping = 0;
 };
 
 struct RunAheadState {
@@ -229,9 +242,8 @@ void Driver::runAheadRetire(QueueState& queue, const Submission& submission, boo
         auto item = std::move(run.items.front());
         run.items.pop_front();
         ++run.drainedItems;
-        for (std::uint32_t spin = 0; !item->ready.load(std::memory_order_acquire); ++spin) {
-            if (spin < 4000u) _mm_pause();
-            else std::this_thread::yield();
+        if (!SpinUntil(runAheadSpinWindow(), [&] { return item->ready.load(std::memory_order_acquire); })) {
+            while (!item->ready.load(std::memory_order_acquire)) std::this_thread::yield();
         }
         if (failure != nullptr) continue;
         std::shared_ptr<const ThinDrawWordsJob> job;
