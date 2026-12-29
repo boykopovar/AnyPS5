@@ -3747,7 +3747,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
                 CaptureTrace::Log("drop-unit image=%llx unit=%u generation=%llu stamped=%d keys=%d", static_cast<unsigned long long>(descriptor.baseAddress), layer, static_cast<unsigned long long>(layerGeneration[layer]), layer < stampedBlocks.size() && stampedBlocks[layer] != 0, static_cast<int>(keys));
                 layerPending[layer] = false;
                 dropped = true;
-                lost = lost || !((keysChanged && IsDccClear(keys)) || unitUnmapped(layer));
+                lost = lost || !((keysChanged && IsDccClear(keys)) || discard == StoreDiscard::Whole || unitUnmapped(layer));
                 continue;
             }
         } else if (direct || selectedCpu) {

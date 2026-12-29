@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -24,6 +25,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,6 +45,8 @@ constexpr std::size_t Page = 0x1000;
 constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::uint32_t Stored = 0x12345678u;
 constexpr std::uint32_t Unread = 0xa5a5a5a5u;
+constexpr std::uint32_t CpuStored = 0x5a5a5a5au;
+constexpr std::uint32_t LateStored = 0x3c3c3c3cu;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000,
@@ -50,6 +54,12 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
 
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreTwoBlocksCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0x7e0602ff, Block / (Side * 4), 0xf0200108, 0x00020102, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 27> StoreRowsCode{
+    0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0x7e0602ff, 16, 0xf0200108, 0x00020102,
+    0x7e0602ff, 32, 0xf0200108, 0x00020102, 0x7e0602ff, 64, 0xf0200108, 0x00020102, 0x7e0602ff, 80, 0xf0200108, 0x00020102,
+    0x7e0602ff, 160, 0xf0200108, 0x00020102, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 8> LoadCode{
@@ -223,9 +233,11 @@ void TestWholeUnit(std::uint32_t view) {
     Require(!AgcDriver::GuestMemory::CommittedRanges(address + Block, SurfaceBytes - Block, true).empty(), "non-resident storage store: the rest of the surface is not committed");
     Load(surface.texels, view);
     RequireTexels(Uniform(0u), "a load from a decommitted block" + through);
+    const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
     Dispatch(surface.texels, StoreCode);
     Load(surface.texels, view);
     RequireTexels(Uniform(0u), "the next dispatch after a store to a decommitted block" + through);
+    Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) == warned, "non-resident storage store: a store that no guest page can keep was counted as lost results" + through);
     Load(surface.texels, view);
     RequireTexels(Uniform(0u), "a second dispatch after a store to a decommitted block" + through);
     Flush();
@@ -333,6 +345,70 @@ void TestNamedBlockStore(bool wholeBlock) {
     }
 }
 
+std::uint32_t* lateTexels = nullptr;
+
+void StoreLate(std::uint64_t address, std::size_t bytes) {
+    if (lateTexels == nullptr || address >= AddressOf(lateTexels) + Page || address + bytes <= AddressOf(lateTexels)) return;
+    std::fill_n(std::exchange(lateTexels, nullptr), 4, LateStored);
+}
+
+struct StoredRows {
+    std::uint32_t tile;
+    std::vector<std::uint32_t> texels;
+    std::vector<std::size_t> pages;
+    std::vector<std::size_t> otherPages;
+    bool watched;
+};
+
+StoredRows StoreRows(std::uint32_t tile) {
+    Surface surface(Untouched);
+    Dispatch(surface.texels, StoreRowsCode, Type2D, tile);
+    Flush();
+    StoredRows rows{tile, {surface.texels, surface.texels + SurfaceBytes / 4u}, {}, {}, AgcDriver::GuestMemory::Watched(AddressOf(surface.texels), SurfaceBytes)};
+    const auto storedPages = [&](std::size_t block) {
+        std::vector<std::size_t> pages;
+        for (auto page = block; page < block + Block; page += Page) {
+            const auto first = rows.texels.begin() + static_cast<std::ptrdiff_t>(page / 4u);
+            if (std::find(first, first + Page / 4u, Stored) != first + Page / 4u) pages.push_back(page);
+        }
+        return pages;
+    };
+    rows.pages = storedPages(0);
+    for (auto block = Block; block < SurfaceBytes && rows.otherPages.size() < 2; block += Block) rows.otherPages = storedPages(block);
+    Require(rows.pages.size() >= 3 && rows.otherPages.size() >= 2, "non-resident storage store: the stored rows reach too few pages");
+    return rows;
+}
+
+enum class Commit { AfterFlush, BeforeFlush, BeforeCpuStore };
+
+void TestCpuStoreBesideDiscarded(const StoredRows& rows, Commit commit, bool otherBlock, bool late) {
+    const auto through = std::string(rows.tile == TileLinear ? " (linear" : " (tiled") + (commit == Commit::AfterFlush ? ", committed after the flush" : commit == Commit::BeforeFlush ? ", committed before the flush" : ", committed before a CPU store") + (otherBlock ? ", CPU store in another block" : ", CPU store in the same block") + (late ? " and during the flush)" : ")");
+    const auto hidden = rows.pages[0];
+    const auto written = otherBlock ? rows.otherPages[0] : rows.pages[1];
+    const auto beside = otherBlock ? rows.otherPages[1] : rows.pages[2];
+    const auto fill = [](std::uint32_t* texels, std::size_t offset, std::uint32_t value) { std::fill_n(texels + offset / 4u, Page / 4u, value); };
+    auto expected = rows.texels;
+    fill(expected.data(), hidden, commit == Commit::BeforeCpuStore ? CpuStored : Untouched);
+    fill(expected.data(), written, CpuStored);
+    if (late) std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(beside / 4u), 4, LateStored);
+    Surface surface(Untouched);
+    Protect(surface.texels, hidden, Page, false);
+    Dispatch(surface.texels, StoreRowsCode, Type2D, rows.tile);
+    if (commit != Commit::AfterFlush) Protect(surface.texels, hidden, Page, true);
+    if (commit == Commit::BeforeCpuStore) fill(surface.texels, hidden, CpuStored);
+    fill(surface.texels, written, CpuStored);
+    lateTexels = late ? surface.texels + beside / 4u : nullptr;
+    AgcDriver::GuestMemory::SetStoreGuard(late ? &StoreLate : nullptr);
+    Flush();
+    AgcDriver::GuestMemory::SetStoreGuard(nullptr);
+    Require(std::exchange(lateTexels, nullptr) == nullptr, "non-resident storage store: the flush did not store the pages beside the CPU's by the CPU" + through);
+    if (commit == Commit::AfterFlush) Protect(surface.texels, hidden, Page, true);
+    for (std::size_t word = 0; word < expected.size(); ++word) {
+        const auto value = surface.texels[word];
+        Require(value == expected[word], "non-resident storage store: guest word " + std::to_string(word) + " holds " + Hex(value) + ", expected " + Hex(expected[word]) + through);
+    }
+}
+
 void Run() {
     const auto offsets = TexelOffsets();
     for (const auto view : {Type2D, Type2DArray}) {
@@ -345,6 +421,19 @@ void Run() {
     }
     TestNamedBlockStore(true);
     TestNamedBlockStore(false);
+    for (const auto tile : {TileLinear, TileR64KBX}) {
+        const auto rows = StoreRows(tile);
+        if (!rows.watched) {
+            std::puts("non-resident storage store: CPU stores beside decommitted pages not run, the image leaves the write watch");
+            continue;
+        }
+        for (const auto commit : {Commit::AfterFlush, Commit::BeforeFlush, Commit::BeforeCpuStore}) {
+            if (commit == Commit::BeforeCpuStore && tile != TileLinear) continue;
+            for (const bool otherBlock : {false, true}) {
+                for (const bool late : {false, true}) TestCpuStoreBesideDiscarded(rows, commit, otherBlock, late);
+            }
+        }
+    }
 }
 
 }
