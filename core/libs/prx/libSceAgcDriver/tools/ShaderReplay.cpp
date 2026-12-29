@@ -1,11 +1,13 @@
 // agc_shader_replay <shader_*.req>...: replays compute recompile requests the driver saved with
 // APS5_DUMP_SHADERS=1, running the same resource analysis and recompile steps without the game.
+#include "BdaAbi.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "ControlFlow/Structurizer.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +29,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -59,6 +64,101 @@ std::string FirstLine(const std::string& text) {
     return shown;
 }
 
+const char* SwitchState(bool on) {
+    return on ? "on" : "off";
+}
+
+const char* GraphicsFieldsState(std::uint32_t mode) {
+    return mode == ShaderRecompiler::RuntimeGraphicsFieldsAll ? "on" : mode == ShaderRecompiler::RuntimeGraphicsFieldsStride ? "stride" : "off";
+}
+
+bool DescriptorFieldsCaptured(const ShaderRecompiler::DeserializedRequest& request) {
+    return request.runtimeDescriptorFields.value_or(request.request.target.descriptorLimits.has_value());
+}
+
+const char* GraphicsFieldsEnvironment() {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    const char* value = RuntimeGraphicsFieldsValue(std::getenv(RuntimeGraphicsFieldsSwitch));
+    return value == nullptr ? "off" : std::string_view(value) == RuntimeGraphicsStrideValue ? "stride" : "on";
+}
+
+const char* GraphicsFieldsCurrent() {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    return !RuntimeGraphicsFields(false) ? "off" : RuntimeGraphicsFormats(false) ? "on" : "stride";
+}
+
+struct CapturedSwitch {
+    std::string_view state;
+    std::filesystem::path path;
+};
+
+bool FollowCapturedSwitch(const char* name, std::vector<CapturedSwitch> captured, const char* current, std::size_t kept = 0) {
+    if (captured.empty()) return true;
+    const auto rank = [](std::string_view state) { return state == "on" ? 0 : state == "stride" ? 1 : 2; };
+    std::ranges::stable_sort(captured, {}, [&](const CapturedSwitch& entry) { return rank(entry.state); });
+    std::vector<std::pair<std::string_view, std::size_t>> seen;
+    for (const auto& entry : captured) {
+        if (seen.empty() || seen.back().first != entry.state) seen.emplace_back(entry.state, 0u);
+        ++seen.back().second;
+    }
+    const char* environment = std::getenv(name);
+    if (seen.size() > 1u) {
+        std::string counts;
+        for (std::size_t index = 0; index < seen.size(); ++index) {
+            const auto& [state, count] = seen[index];
+            if (index == 0u) {
+                counts = std::to_string(count) + (count == 1u ? " request was" : " requests were") + " captured with " + name + " " + std::string(state);
+                continue;
+            }
+            counts += index + 1u == seen.size() ? (seen.size() == 2u ? " and " : ", and ") : ", ";
+            counts += std::to_string(count) + " with it " + std::string(state);
+        }
+        std::printf("%s: %s\n", environment == nullptr ? "error" : "warning", counts.c_str());
+        for (const auto& entry : captured) std::printf("  %s: %s\n", std::string(entry.state).c_str(), Display(entry.path).c_str());
+        if (environment == nullptr) {
+            std::printf("one replay reads %s once, so it cannot replay more than one setting; replay each group separately, or set %s to replay them all under one setting\n", name, name);
+            return false;
+        }
+        std::printf("replaying them all with it %s, as the environment sets it\n", current);
+        return true;
+    }
+    if (environment != nullptr) return true;
+    const std::string state(seen.front().first);
+    if (state == current) return true;
+    if (kept != 0u) {
+        std::printf("warning: the requests were captured with %s %s, and %zu graphics request%s without a mode keep%s it %s from the environment; each is replayed with it %s, as the environment sets it\n", name, state.c_str(), kept, kept == 1u ? "" : "s", kept == 1u ? "s" : "", current, current);
+        return true;
+    }
+    const char* value = state == "stride" ? "stride" : "1";
+#ifdef _WIN32
+    const bool set = _putenv_s(name, value) == 0;
+#else
+    const bool set = setenv(name, value, 1) == 0;
+#endif
+    if (!set) throw std::runtime_error(std::string("cannot set ") + name + " to follow the requests");
+    std::printf("the requests include a capture with %s %s; replaying them with it %s\n", name, state.c_str(), state.c_str());
+    return true;
+}
+
+bool FollowCapturedSwitches(std::span<const std::filesystem::path> paths) {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    std::vector<CapturedSwitch> descriptorFields;
+    std::vector<CapturedSwitch> graphicsFields;
+    std::size_t keptGraphics = 0;
+    for (const auto& path : paths) {
+        try {
+            const auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
+            descriptorFields.push_back({SwitchState(DescriptorFieldsCaptured(request)), path});
+            if (request.request.shader.stage == ShaderRecompiler::ShaderStage::Compute) continue;
+            if (request.runtimeGraphicsFields.has_value()) graphicsFields.push_back({GraphicsFieldsState(*request.runtimeGraphicsFields), path});
+            else ++keptGraphics;
+        } catch (const std::exception&) {
+        }
+    }
+    if (!FollowCapturedSwitch(RuntimeDescriptorFieldsSwitch, std::move(descriptorFields), SwitchState(SwitchOn(RuntimeDescriptorFieldsSwitch)))) return false;
+    return FollowCapturedSwitch(RuntimeGraphicsFieldsSwitch, std::move(graphicsFields), GraphicsFieldsEnvironment(), keptGraphics);
+}
+
 bool g_disassemble = false;
 bool g_assembly = false;
 bool g_memory = false;
@@ -75,12 +175,16 @@ bool g_ldsLockFences = false;
 bool g_deviceAtomicWorkgroupMemoryBarriers = false;
 bool g_shaderFma = false;
 bool g_f16HostNans = false;
+bool g_f16FusedFma = false;
 bool g_spannedShuffleThroughMemory = false;
 bool g_twoLaneSpanReadInline = false;
+bool g_inlineNanRepairs = false;
 bool g_shaderInt16 = false;
 bool g_code = false;
 bool g_float16WidenNans = false;
 bool g_float16NarrowNans = false;
+bool g_unpreservedF16F64Denorms = false;
+bool g_coupledF16F64Denorms = false;
 
 bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_t> spirv) {
     if (g_spirv) {
@@ -113,6 +217,14 @@ bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_
 bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
     const std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride> gcnOverride = request.request.gcnGuestShaders ? std::optional<ShaderRecompiler::ScopedGcnGuestShadersOverride>(std::in_place, *request.request.gcnGuestShaders) : std::nullopt;
+    if (const bool captured = DescriptorFieldsCaptured(request), replayed = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true); captured != replayed) {
+        std::printf("%s: warning: captured with %s %s, replayed with it %s\n", Display(path).c_str(), ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFieldsSwitch, SwitchState(captured), SwitchState(replayed));
+    }
+    if (const auto* captured = request.runtimeGraphicsFields.has_value() && request.request.shader.stage != ShaderRecompiler::ShaderStage::Compute ? GraphicsFieldsState(*request.runtimeGraphicsFields) : GraphicsFieldsCurrent(); std::string_view(captured) != GraphicsFieldsCurrent()) {
+        std::printf("%s: warning: captured with %s %s, replayed with it %s\n", Display(path).c_str(), ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsSwitch, captured, GraphicsFieldsCurrent());
+    }
+    const auto recordedBdaAbi = request.request.target.bdaAbiVersion;
+    if (recordedBdaAbi != 0u) request.request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_bindless) request.request.target.bindlessImages = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
@@ -121,8 +233,10 @@ bool Replay(const std::filesystem::path& path) {
     if (g_ldsLockFences) request.request.target.ldsLockFences = true;
     if (g_deviceAtomicWorkgroupMemoryBarriers) request.request.target.deviceAtomicWorkgroupMemoryBarriers = true;
     if (g_f16HostNans) request.request.target.float16HostNans = true;
+    if (g_f16FusedFma) request.request.target.float16FusedFma = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
+    if (g_inlineNanRepairs) request.request.target.inlineNanRepairs = true;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
         request.supportedExtensions.push_back("SPV_KHR_fma");
@@ -135,7 +249,13 @@ bool Replay(const std::filesystem::path& path) {
     }
     if (g_float16WidenNans) request.request.target.float16WidenNans = true;
     if (g_float16NarrowNans) request.request.target.float16NarrowNans = true;
+    if (g_unpreservedF16F64Denorms || g_coupledF16F64Denorms) {
+        request.request.target.float16DenormPreserve = g_coupledF16F64Denorms;
+        request.request.target.float64DenormPreserve = g_coupledF16F64Denorms;
+        request.request.target.coupledF16F64Denorms = g_coupledF16F64Denorms;
+    }
     std::printf("%s: %zu code words, %zu user data, %zu memory regions, wave%u\n", Display(path).c_str(), request.request.shader.code.size(), request.request.context.userData.size(), request.request.context.memory.size(), request.request.context.waveSize);
+    if (recordedBdaAbi != request.request.target.bdaAbiVersion) std::printf("  recorded for BDA ABI %u, replayed for %u\n", recordedBdaAbi, request.request.target.bdaAbiVersion);
     if (request.request.context.compute.has_value()) {
         const auto& compute = *request.request.context.compute;
         std::printf("  compute: threads %ux%ux%u, lds %u dwords, group ids %d%d%d, tg size %d, thread id components %u\n", compute.numThreads[0], compute.numThreads[1], compute.numThreads[2], compute.ldsSizeDwords, compute.groupIdEnable[0], compute.groupIdEnable[1], compute.groupIdEnable[2], compute.tgSizeEnable, compute.threadIdComponentCount);
@@ -256,9 +376,9 @@ bool Replay(const std::filesystem::path& path) {
                 phase = "materialize";
                 const auto result = invocation->Materialize(*capture);
                 std::printf("  materialized: %zu SPIR-V words\n", result->spirv.size());
-                return OutputSpirv(path, result->spirv);
+                return OutputSpirv(path, result->spirv.Words());
             }
-            return OutputSpirv(path, ShaderRecompiler::GetPreparedArtifact(*handle).spirv);
+            return OutputSpirv(path, ShaderRecompiler::GetPreparedArtifact(*handle).spirv.Words());
         } catch (const ShaderRecompiler::NanSpeculationRetry& retry) {
             if (retried) {
                 std::printf("  %s failed after the retry: %s\n", phase, FirstLine(retry.what()).c_str());
@@ -283,7 +403,7 @@ bool Replay(const std::filesystem::path& path) {
                 }
             }
         }
-        return OutputSpirv(path, result.spirv);
+        return OutputSpirv(path, result.spirv.Words());
     } catch (const std::exception& error) {
         std::printf("  recompile failed: %s\n", FirstLine(error.what()).c_str());
         return false;
@@ -309,10 +429,15 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
+    std::vector<std::filesystem::path> requests;
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+        if (!arguments[i].starts_with("--")) requests.push_back(paths[i]);
+    }
+    if (!FollowCapturedSwitches(requests)) return 2;
     for (std::size_t i = 1; i < arguments.size(); ++i) {
         if (arguments[i] == "--gcn") {
             ShaderRecompiler::SetGcnGuestShaders(true);
@@ -374,6 +499,14 @@ int main(int argc, char** argv) {
             g_float16NarrowNans = true;
             continue;
         }
+        if (arguments[i] == "--unpreserved-f16-f64-denorms") {
+            g_unpreservedF16F64Denorms = true;
+            continue;
+        }
+        if (arguments[i] == "--coupled-f16-f64-denorms") {
+            g_coupledF16F64Denorms = true;
+            continue;
+        }
         if (arguments[i] == "--f16-host-nans") {
             g_f16HostNans = true;
             continue;
@@ -384,6 +517,14 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--two-lane-span-read-inline") {
             g_twoLaneSpanReadInline = true;
+            continue;
+        }
+        if (arguments[i] == "--f16-fused-fma") {
+            g_f16FusedFma = true;
+            continue;
+        }
+        if (arguments[i] == "--inline-nan-repairs") {
+            g_inlineNanRepairs = true;
             continue;
         }
         if (arguments[i] == "--mem") {

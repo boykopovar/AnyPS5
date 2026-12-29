@@ -1,13 +1,13 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <string>
 
 namespace {
 
@@ -17,120 +17,58 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-void CheckHwRealmemSysctl() {
+template <class Read> void RequireAbsent(Read read) {
+    std::uint64_t value = 0x5a5a5a5a5a5a5a5a;
+    for (const std::size_t given : {sizeof(value), std::size_t{4}, std::size_t{0}}) {
+        std::size_t length = given;
+        *__error_nid_postfix() = 13;
+        Require(read(&value, &length, nullptr, 0) == -1);
+        Require(*__error_nid_postfix() == 2);
+        Require(value == 0x5a5a5a5a5a5a5a5a && length == given);
+    }
+
+    std::size_t length = 77;
+    *__error_nid_postfix() = 13;
+    Require(read(nullptr, &length, nullptr, 0) == -1);
+    Require(*__error_nid_postfix() == 2);
+    Require(length == 77);
+
+    *__error_nid_postfix() = 13;
+    Require(read(nullptr, nullptr, nullptr, 0) == -1);
+    Require(*__error_nid_postfix() == 2);
+
+    const std::uint64_t written = 12345;
+    length = sizeof(value);
+    *__error_nid_postfix() = 13;
+    Require(read(&value, &length, &written, sizeof(written)) == -1);
+    Require(*__error_nid_postfix() == 1);
+    Require(value == 0x5a5a5a5a5a5a5a5a && length == sizeof(value));
+}
+
+void CheckAbsentMemorySysctl(const char* name, int number) {
     int mib[4] = {};
     std::size_t mibLen = 4;
-    Require(sysctlnametomib_nid_postfix("hw.realmem", mib, &mibLen) == 0);
+    Require(sysctlnametomib_nid_postfix(name, mib, &mibLen) == 0);
     Require(mibLen == 2);
-    Require(mib[0] == 6 && mib[1] == 12);
+    Require(mib[0] == 6 && mib[1] == number);
 
     mibLen = 1;
     *__error_nid_postfix() = 0;
-    Require(sysctlnametomib_nid_postfix("hw.realmem", mib, &mibLen) == -1);
+    Require(sysctlnametomib_nid_postfix(name, mib, &mibLen) == -1);
     Require(*__error_nid_postfix() == 12);
 
+    const std::string dotted = std::string(name) + '.';
     mibLen = 4;
-    Require(sysctlnametomib_nid_postfix("hw.realmem.", mib, &mibLen) == 0);
+    Require(sysctlnametomib_nid_postfix(dotted.c_str(), mib, &mibLen) == 0);
     Require(mibLen == 2);
-    Require(mib[0] == 6 && mib[1] == 12);
+    Require(mib[0] == 6 && mib[1] == number);
 
-    const std::int64_t pages = sysconf_nid_postfix(121);
-    Require(pages > 0);
-    const std::uint64_t expectedBytes = static_cast<std::uint64_t>(pages) * 16384ULL;
-
-    *__error_nid_postfix() = 77;
-    std::size_t length = 0;
-    Require(sysctlbyname_nid_postfix("hw.realmem", nullptr, &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
+    RequireAbsent([&](auto... arguments) { return sysctlbyname_nid_postfix(name, arguments...); });
+    RequireAbsent([&](auto... arguments) { return sysctlbyname_nid_postfix(dotted.c_str(), arguments...); });
+    RequireAbsent([&](auto... arguments) { return sysctl_nid_postfix(mib, 2, arguments...); });
 
     std::uint64_t value = 0;
-    length = sizeof(value);
-    Require(sysctlbyname_nid_postfix("hw.realmem", &value, &length, nullptr, 0) == 0);
-    Require(length == sizeof(value));
-    Require(value == expectedBytes);
-    Require(*__error_nid_postfix() == 77);
-
-    value = 0;
-    length = sizeof(value);
-    Require(sysctlbyname_nid_postfix("hw.realmem.", &value, &length, nullptr, 0) == 0);
-    Require(length == sizeof(value));
-    Require(value == expectedBytes);
-
-    std::array<std::uint8_t, 8> shortBuf{};
-    shortBuf.fill(0xAA);
-    length = 4;
-    *__error_nid_postfix() = 0;
-    Require(sysctlbyname_nid_postfix("hw.realmem", shortBuf.data(), &length, nullptr, 0) == -1);
-    Require(*__error_nid_postfix() == 12);
-    Require(length == 4);
-    Require(shortBuf[4] == 0xAA && shortBuf[5] == 0xAA && shortBuf[6] == 0xAA && shortBuf[7] == 0xAA);
-
-    shortBuf.fill(0xAA);
-    length = 0;
-    *__error_nid_postfix() = 0;
-    Require(sysctlbyname_nid_postfix("hw.realmem", shortBuf.data(), &length, nullptr, 0) == -1);
-    Require(*__error_nid_postfix() == 12);
-    Require(length == 0);
-    Require(shortBuf[0] == 0xAA);
-
-    std::array<std::uint8_t, 16> bigBuf{};
-    bigBuf.fill(0xCC);
-    length = bigBuf.size();
-    *__error_nid_postfix() = 77;
-    Require(sysctlbyname_nid_postfix("hw.realmem", bigBuf.data(), &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
-    std::uint64_t bigVal = 0;
-    std::memcpy(&bigVal, bigBuf.data(), sizeof(bigVal));
-    Require(bigVal == expectedBytes);
-    for (std::size_t i = sizeof(std::uint64_t); i < bigBuf.size(); ++i) {
-        Require(bigBuf[i] == 0xCC);
-    }
-
-    std::uint64_t newValue = 12345;
-    length = sizeof(value);
-    *__error_nid_postfix() = 0;
-    Require(sysctlbyname_nid_postfix("hw.realmem", &value, &length, &newValue, sizeof(newValue)) == -1);
-    Require(*__error_nid_postfix() == 1);
-
-    *__error_nid_postfix() = 77;
-    length = 0;
-    Require(sysctl_nid_postfix(mib, 2, nullptr, &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
-
-    value = 0;
-    length = sizeof(value);
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, nullptr, 0) == 0);
-    Require(length == sizeof(value));
-    Require(value == expectedBytes);
-    Require(*__error_nid_postfix() == 77);
-
-    shortBuf.fill(0xBB);
-    length = 7;
-    *__error_nid_postfix() = 0;
-    Require(sysctl_nid_postfix(mib, 2, shortBuf.data(), &length, nullptr, 0) == -1);
-    Require(*__error_nid_postfix() == 12);
-    Require(length == 7);
-    Require(shortBuf[7] == 0xBB);
-
-    bigBuf.fill(0xDD);
-    length = bigBuf.size();
-    *__error_nid_postfix() = 77;
-    Require(sysctl_nid_postfix(mib, 2, bigBuf.data(), &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
-    for (std::size_t i = sizeof(std::uint64_t); i < bigBuf.size(); ++i) {
-        Require(bigBuf[i] == 0xDD);
-    }
-
-    length = sizeof(value);
-    *__error_nid_postfix() = 0;
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, &newValue, sizeof(newValue)) == -1);
-    Require(*__error_nid_postfix() == 1);
-
-    length = sizeof(value);
+    std::size_t length = sizeof(value);
     *__error_nid_postfix() = 0;
     Require(sysctl_nid_postfix(mib, 1, &value, &length, nullptr, 0) == -1);
     Require(*__error_nid_postfix() == 22);
@@ -138,92 +76,6 @@ void CheckHwRealmemSysctl() {
     *__error_nid_postfix() = 0;
     Require(sysctl_nid_postfix(mib, 25, &value, &length, nullptr, 0) == -1);
     Require(*__error_nid_postfix() == 22);
-}
-
-void CheckHwPhysmemSysctl() {
-    int mib[4] = {};
-    std::size_t mibLen = 4;
-    Require(sysctlnametomib_nid_postfix("hw.physmem", mib, &mibLen) == 0);
-    Require(mibLen == 2);
-    Require(mib[0] == 6 && mib[1] == 5);
-
-    const std::int64_t pages = sysconf_nid_postfix(121);
-    Require(pages > 0);
-    const std::uint64_t expectedBytes = static_cast<std::uint64_t>(pages) * 16384ULL;
-
-    *__error_nid_postfix() = 77;
-    std::size_t length = 0;
-    Require(sysctlbyname_nid_postfix("hw.physmem", nullptr, &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
-
-    std::uint64_t value = 0;
-    length = sizeof(value);
-    Require(sysctlbyname_nid_postfix("hw.physmem", &value, &length, nullptr, 0) == 0);
-    Require(length == sizeof(value));
-    Require(value == expectedBytes);
-    Require(*__error_nid_postfix() == 77);
-
-    value = 0;
-    length = sizeof(value);
-    Require(sysctlbyname_nid_postfix("hw.physmem.", &value, &length, nullptr, 0) == 0);
-    Require(length == sizeof(value));
-    Require(value == expectedBytes);
-
-    std::array<std::uint8_t, 8> shortBuf{};
-    shortBuf.fill(0xAA);
-    length = 6;
-    *__error_nid_postfix() = 0;
-    Require(sysctlbyname_nid_postfix("hw.physmem", shortBuf.data(), &length, nullptr, 0) == -1);
-    Require(*__error_nid_postfix() == 12);
-    Require(length == 6);
-    Require(shortBuf[6] == 0xAA && shortBuf[7] == 0xAA);
-
-    std::array<std::uint8_t, 16> bigBuf{};
-    bigBuf.fill(0xCC);
-    length = bigBuf.size();
-    *__error_nid_postfix() = 77;
-    Require(sysctlbyname_nid_postfix("hw.physmem", bigBuf.data(), &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
-    std::uint64_t bigVal = 0;
-    std::memcpy(&bigVal, bigBuf.data(), sizeof(bigVal));
-    Require(bigVal == expectedBytes);
-    for (std::size_t i = sizeof(std::uint64_t); i < bigBuf.size(); ++i) {
-        Require(bigBuf[i] == 0xCC);
-    }
-
-    std::uint64_t newValue = 54321;
-    length = sizeof(value);
-    *__error_nid_postfix() = 0;
-    Require(sysctlbyname_nid_postfix("hw.physmem", &value, &length, &newValue, sizeof(newValue)) == -1);
-    Require(*__error_nid_postfix() == 1);
-
-    *__error_nid_postfix() = 77;
-    length = 0;
-    Require(sysctl_nid_postfix(mib, 2, nullptr, &length, nullptr, 0) == 0);
-    Require(length == sizeof(std::uint64_t));
-    Require(*__error_nid_postfix() == 77);
-
-    value = 0;
-    length = sizeof(value);
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, nullptr, 0) == 0);
-    Require(length == sizeof(value));
-    Require(value == expectedBytes);
-    Require(*__error_nid_postfix() == 77);
-
-    shortBuf.fill(0xBB);
-    length = 2;
-    *__error_nid_postfix() = 0;
-    Require(sysctl_nid_postfix(mib, 2, shortBuf.data(), &length, nullptr, 0) == -1);
-    Require(*__error_nid_postfix() == 12);
-    Require(length == 2);
-    Require(shortBuf[2] == 0xBB);
-
-    length = sizeof(value);
-    *__error_nid_postfix() = 0;
-    Require(sysctl_nid_postfix(mib, 2, &value, &length, &newValue, sizeof(newValue)) == -1);
-    Require(*__error_nid_postfix() == 1);
 }
 
 void CheckVmOvercommitSysctl() {
@@ -289,8 +141,8 @@ void CheckVmOvercommitSysctl() {
 } // namespace
 
 int main() {
-    CheckHwRealmemSysctl();
-    CheckHwPhysmemSysctl();
+    CheckAbsentMemorySysctl("hw.physmem", 5);
+    CheckAbsentMemorySysctl("hw.realmem", 12);
     CheckVmOvercommitSysctl();
     return 0;
 }

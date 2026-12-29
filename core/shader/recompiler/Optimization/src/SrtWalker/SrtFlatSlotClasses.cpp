@@ -1,5 +1,6 @@
 #include "Optimization/SrtWalker/SrtFlatSlotClasses.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -23,7 +24,7 @@ std::vector<std::uint8_t> ComputePureFlatSlots(const IrResourcePlan& plan) {
     for (std::uint32_t slot = 0; slot < plan.srtReads.size(); ++slot) {
         if (plan.srtReads[slot].value != nullptr) readSlots.emplace(plan.srtReads[slot].value->Resolve(), slot);
     }
-    std::unordered_set<const IrValue*> visited;
+    IdMap<IrValue, bool> visited;
     std::vector<IrValue*> pending;
     const auto mark = [&](IrValue* root) {
         if (root == nullptr) return;
@@ -31,7 +32,7 @@ std::vector<std::uint8_t> ComputePureFlatSlots(const IrResourcePlan& plan) {
         while (!pending.empty()) {
             IrValue* value = pending.back()->Resolve();
             pending.pop_back();
-            if (!visited.insert(value).second) continue;
+            if (!visited.Emplace(value, true)) continue;
             if (value->Opcode() == IrOpcode::ReadConst && value->ArgumentCount() >= 2 && value->Argument(1) != nullptr) {
                 const IrValue* slot = value->Argument(1)->Resolve();
                 if (slot->HasImmediate() && slot->Type() == IrType::U32 && slot->ImmediateU32() < pure.size()) {

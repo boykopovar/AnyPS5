@@ -845,10 +845,13 @@ void CheckSessionOwnership() {
     Require(SSL_get1_session_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get1_session returns null without a session");
     Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get_peer_certificate returns null without a session");
     Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(nullptr) == nullptr, "SSL_get_peer_certificate returns null for a null SSL");
+    LibreSsl3SslSession returnedSession{};
+    returnedSession.references = 1;
     LibreSsl3Ssl withSession{};
-    withSession.session = &session;
-    Require(refuses([&] { SSL_get1_session_nid_disambig1_nid_postfix(&withSession); }), "SSL_get1_session refuses a libSceLibreSsl3 session");
-    Require(refuses([&] { SSL_get_peer_certificate_nid_disambig1_nid_postfix(&withSession); }), "SSL_get_peer_certificate refuses a libSceLibreSsl3 session");
+    withSession.session = &returnedSession;
+    Require(SSL_get1_session_nid_disambig1_nid_postfix(&withSession) == &returnedSession, "SSL_get1_session returns a libSceLibreSsl3 session");
+    Require(returnedSession.references == 2, "SSL_get1_session retains a libSceLibreSsl3 session");
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(&withSession) == nullptr, "SSL_get_peer_certificate returns null without a peer certificate");
 }
 
 int main() {

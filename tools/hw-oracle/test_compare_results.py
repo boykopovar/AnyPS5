@@ -239,6 +239,16 @@ class CompareResultsTests(unittest.TestCase):
                 self.assertIn("floating_point_modes differs", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_changed_floating_point_modes_name_each_key_in_order(self):
+        before = copy.deepcopy(self.report)
+        before["floating_point_modes"] |= {"round32": 0, "denorm16": 3}
+        after = copy.deepcopy(before)
+        after["floating_point_modes"] |= {"round32": 1, "denorm16": 2}
+        result = self.cli(before=before, after=after)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("floating_point_modes differs: denorm16 3 -> 2, round32 0 -> 1", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_input_order_and_count_must_match(self):
         for rows, error in ((list(reversed(self.report["rows"])), "row 1 input"),
                             (self.report["rows"][:1], "row count")):
