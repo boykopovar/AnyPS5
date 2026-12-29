@@ -61,6 +61,34 @@ The match is a case-sensitive substring of the stage name and limits the display
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
+When a title flips on several video outputs, use `--output-handle 7` to include only lines with `output=7`.
+The time window still starts at the first logged flip across all outputs. The selected flips alone contribute
+to stage averages and the outlier list. Lines without an output handle remain in the default report.
+A filtered JSON report identifies the chosen handle in `output`.
+
+Use `--outliers N` to also list the N longest recorded `flip_interval_ms` values in the selected window:
+
+```sh
+python3 tools/frame_timing_report.py frame-timing.log --outliers 5 --top 3
+```
+
+Each result gives the frame, output, log line, and time since the first logged flip. The end of the interval
+determines whether it falls inside the window. Records without a logged interval are skipped. The per-frame
+stages are ranked by recorded total duration and respect `--match` and `--top`. These inclusive timings can
+overlap. The interval measures host flip completions. With `--json`, requesting outliers adds an `outliers` array.
+
+To inspect the stages recorded for the flip with the longest logged interval, combine the two filters:
+
+```sh
+python3 tools/frame_timing_report.py frame-timing.log --outliers 1 --match Driver.Draw --json
+```
+
+The tool ranks flips before filtering stage names. If the 80 ms record lists only waits
+and the 20 ms record lists a draw, the 80 ms record still wins. Its filtered `stages` list
+is empty even though the aggregate report contains `Driver.Draw`. Rerun without `--match`
+to see all stages recorded for that flip. The worker can start the next frame before the
+flip completes, so a draw during the interval can appear on another log line.
+
 ## GPU and memory
 
 | Switch | Output |
@@ -71,7 +99,7 @@ stage's total by its call count. With `--json`, `max_ms` is the largest recorded
 | `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. On Windows the trace summary line counts the same waits in `gpu_write_waits` without this switch. |
 | `APS5_TRACE_CONTEXT_STATE` | PM4 context-state operations and registers written while context state is pushed. |
 | `APS5_TRACE_COPY_HLE` | Pending host-side copies, their ranges, GPU batches and known writers. |
-| `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears. |
+| `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears, plus declared writable buffer ranges (excluding read-only ranges, BDA reach, and BDA whole-heap spans) and HLE buffer fill and copy destinations intersecting live storage-image DCC key ranges, logged as `[dcc-keys] possible writer` with compute program address, draw stage variant IDs, fill pattern, or copy program and source address, surface, key extent, buffer bounds, overlap, packet opcode and queue. |
 | `APS5_TRACE_DISPATCH_CACHE` | Compute dispatch cache hits, misses and changed user-data words. |
 | `APS5_TRACE_DISPATCH_IO` | Compute dispatch queue, submission serial, shader and resources; value `2` also prints small user-data buffers. |
 | `APS5_TRACE_DRAW_CACHE` | Draw-cache lookups, hits, misses, and key differences, reported every ten seconds. |
@@ -225,6 +253,8 @@ The hit brings `hit_rate` to 0.5 without adding a second execution interval.
 
 `python tools/title_run.py --games <directory> [ID ...]` relinks and runs extracted title packages found under `--games` (a directory holding `eboot.bin` and `sce_sys/param.json`) and writes `summary.json` and a fixed-format `summary.md` under `--out` (default `build/title-runs/<commit>-<time>-<unique>/`). Each title runs `--runs` times (default 2): the first with empty AnyPS5 and Mesa or NVIDIA shader caches, the next ones keeping them. AMD's Windows `VkCache` is not isolated. On Windows the title's windows open behind every other window, without focus and without being minimized, and can be brought forward from the taskbar; elsewhere run it under a virtual display if that matters. A run ends as `relink-failed`, `crashed`, `exited`, `stalled` (no present in the last 20 s, or too few presents for a frame to be dumped), `frame-unreadable` (the last dumped frame is truncated or not a 24- or 32-bit BMP), `blank` (the last frame is one colour) or `rendering`; the first, middle and last dumped frames are kept. A screen that presents only when its view changes stops after a few presents and is reported `stalled` although the title still answers input; pressing a button through `tools/pad_input.py` with `APS5_PAD_INPUT_FILE` set tells it apart from a stuck title. `--compare <summary.json>` lists regressions, improvements and missing titles against an earlier run, limited to the IDs given when there are any. Titles are prepared in `<out>/work/<ID>/`, the same path on every run, so a firewall prompt for a title that opens a port appears once; answering Cancel does not affect the run. An invocation locks `<out>/work/<ID>.lock` for each title it runs before touching anything, and refuses to start while another invocation with the same `--out` holds one of them. Per-title relink flags, run length and environment live in `tools/titles.json`. It also compares the last run of each title that both summaries hold by numbers: the FPS of the trace summary, the `averageFps` and `frameMs` percentiles (p50, p90 and p99) of `anyps5-report.json`, the `compiled`, `failed` and `cacheHits` shader counts, and the functions in `missing.functions` and the instructions in `shaders.unsupported`, each split into only before, only now and in both. A value the report does not hold reads `not recorded` on that side; the lists are partial when `truncated` is above zero. `--json` prints that comparison as JSON instead of the table. `--smoke` runs the titles marked `"smoke": true` in `tools/titles.json` instead of named IDs: a start-up check for changes to the relinker, the module loader or libc start-up, which can break every title at second 0 (#7665). The set is DriftCheck (PPSA98766, the smallest import table), DOOM (PPSA99666), Jelly5 (PPSA99505), SymphonyStation5 (PPSA17641), PS5SX2 (PPSA99203, `--trap-sdk-syscall-stubs` and the most libc imports) and VLC (PPSA85300, `--registry`). A `--module-dir` directory among a title's relink flags is staged for the relinker like `sce_module/`, so a Unity title lists `--module-dir Media/Modules --module-dir Media/Plugins` as [GAME_TESTING.md](GAME_TESTING.md) describes. A module the executable needs from any other folder of the package is converted without an entry: the files there with a module suffix are staged, and when the relinker reports `Needed module not converted: ... add --module-dir <dir>` for one of them the title is relinked once more with those directories, which `relink.log` records as `Relinking with --module-dir <dir>`. A title's `pad` entry holds a controller timeline in the [`tools/pad_timeline.py` format](../user/INPUT_MAPPING.md#controller-timelines) (`events`, and optionally `repeat` and `gap_ms`); each run sets `APS5_PAD_INPUT_FILE` to `pad-input.txt` in the work directory and queues the timeline after both the minimum `after_s` delay (default 5 seconds) and a fresh complete port-0 controller recording sample, since commands already present on the first controller read are ignored. Each run reports `pad_queued_s`, or `null` when no timeline was queued; the log distinguishes an unmet delay from a missing fresh sample. The timeline follows wall time, not frames, so the title's path differs between runs. If another process holds the work directory or the executable being started, clearing that directory and starting the relinker or the title are retried for up to 30 s. Clearing the work directory or starting the title fails the invocation if the lock does not clear within 30 s; if a relinker launch remains locked for 30 s, that title records `relink-failed` (`incomplete` under `--profile performance`) and the invocation continues (and can exit with status 0), so scripts should check `summary.json` rather than relying on a nonzero exit status. Ctrl+C, Ctrl+Break on Windows or SIGTERM elsewhere stops the running title and every process it started, records the interrupted title and run under `cancelled` in `summary.json` (with the runs that title had finished) and in `summary.md`, and exits with status 130.
 
+Blank-frame detection uses the min-to-max range of each RGB channel across all decoded pixels. A range of exactly 8 is blank; alpha, BMP row orientation and row padding are ignored.
+
 Keep `--out` outside extracted packages and inputs, including configured `--content` source files, outside `<out>/work/`; the runner checks for overlapping paths and aliases before clearing work. Title selection does not exclude other discovered packages from these checks. Module directories must be relative paths inside the package (`.` is allowed). On Linux, `/proc/self/fdinfo/` must be readable, and work directories cannot cross mount boundaries.
 
 If a title reads its packaged assets through `/hostapp`, set `"hostapp_from_app0": true` in its `--titles` entry. The runner links `hostapp` to the staged `app0` directory. Both paths see the same file overrides and writes. The extracted package stays unchanged. By default the runner leaves `hostapp` absent. On Windows, creating the directory symlink requires Developer Mode or permission to create symbolic links.
@@ -233,10 +263,12 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 
 `SDL_AUDIODRIVER` is inherited and defaults to `dummy` (silent); set it to `wasapi` or another SDL driver to exercise a title's audio path.
 
+On Windows, pass `--frame-red-zone` to opt into relinker red-zone framing (it is off by default for both smoke and performance runs). When `relink.log` reports red-zone framing counts, `summary.json` records `red_zone` (`leaves`, `unframed`, `images_without_bounds`, `skipped`, and `extra_executables` when additional executables are converted) per title. For smoke runs, `summary.md` covers titles whose final relink pass emitted `red_zone` data (titles whose final pass fails before emitting coverage data are omitted, even if an earlier relink emitted counts), reports how many completed conversions are without coverage gaps (excluding failed conversions with final-pass data as incomplete), and lists titles with gaps and their skip reasons; `--compare` includes `Red-zone unframed (main conversion)` (the main conversion including its converted guest modules, excluding `extra_executables` to avoid double-counting shared modules) when recorded on either side. If Ctrl+C interrupts a title before any run completes, any recorded coverage appears under `cancelled.red_zone` in `summary.json` (not `summary.titles`, and not in `summary.md`). Performance runs write `summary.json` only.
+
 ## CSV exports
 
 - `tools/performance_csv.py <baseline> <candidate>` exports a performance comparison as CSV. Empty metric cells mean the value was not reported. `--require-matching-context` rejects differences in recorded configuration and machine or title metadata. Verify scene and input separately. `--spreadsheet-safe` modifies formula-like text cells for spreadsheet import.
-- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
+- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV, with the MiB moved per present in total (`transfer_mib_per_present`) and by reason (`<reason>_mib_per_present`, empty for a line without `transfer_bytes`, as on Linux and macOS). `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
   CSV rows follow the interval records in file order. `identity_changed` compares each row with the preceding
@@ -263,6 +295,18 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
+
+### Checking a present gap before exporting intervals
+
+Run `python3 tools/trace_intervals_csv.py summary.jsonl --require-complete` before importing
+a capture into a comparison sheet. If the command reports an unexpected present number, open
+the two adjacent interval records in the source file. Add the earlier record's `presents` to
+its `window.first_present`.
+
+For example, a window starting at present 120 with 30 presents requires the next window to start
+at 150. A start of 151 leaves one present unaccounted for even if the time boundaries touch.
+The strict export exits 2 before writing CSV. Inspect the source capture for a missing interval
+before using the default export to examine individual rows.
 
 ## AnyPS5 Diagnostics
 
@@ -332,6 +376,15 @@ as exhaustive. `--against` checks both inputs using the comparison rules below.
 `unavailable` lists absent sections and optional budget support. The guide only adds a frame
 budget to suggested commands when the installed digest supports it. Use `guide --full` for all
 workflows. The topic index and static workflows need no input files.
+
+### Check capture settings and inspect evidence
+
+In the desktop window, open a report, choose a topic or keep **auto**, then select **Guide**.
+Read the proposed checks and missing evidence. Choose a section and select **View evidence**.
+The original report remains available. To check the recording fields without launching anything,
+select **Check setup** or run `python tools/diagnostics.py readiness --exe PATH --output NEW_DIRECTORY`.
+This checks the capture window, directory and permissions, and reports free space.
+Only an actual recording can confirm runtime support.
 
 ### Choose an investigation
 

@@ -32,9 +32,9 @@ class RunTests(unittest.TestCase):
     def test_command_carries_the_affinity_and_the_filter(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1 cpu_0=2\n"
         with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)) as run:
-            bench.run(Path("bench.exe"), "0-3", 4, "mutex")
+            bench.run(Path("bench.exe"), "0xf", 4, "mutex")
         self.assertEqual(run.call_args.args[0],
-                         ["bench.exe", "--bench", "--scale=4", "--affinity=0-3", "--filter=mutex"])
+                         ["bench.exe", "--bench", "--scale=4", "--affinity=0xf", "--filter=mutex"])
 
     def test_a_non_zero_exit_is_reported_with_both_streams(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1000 cpu_0=900\n"
@@ -71,6 +71,25 @@ class RunTests(unittest.TestCase):
             "mutex_mixed": {"wall_ns": 1000.5, "cpu_0": 900.0, "late_us_p50": 3.5},
             "spin_contended": {"wall_ns": 2000.0, "cpu_0": 1800.0, "late_us_p50": 7.0},
         })
+
+    def test_malformed_metric_names_executable_and_line(self):
+        stdout = MARKER + "\nmutex_mixed wall_ns=1\nmutex_mixed wall_ns=2 extra\n"
+        with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+            with self.assertRaises(ValueError) as raised:
+                bench.run(Path("bench.exe"), "", 1, "")
+        message = str(raised.exception)
+        self.assertIn("bench.exe", message)
+        self.assertIn("line 3", message)
+
+    def test_nonfinite_metric_is_rejected(self):
+        stdout = MARKER + "\nmutex_mixed wall_ns=nan cpu_0=1\n"
+        with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+            with self.assertRaises(ValueError) as raised:
+                bench.run(Path("bench.exe"), "", 1, "")
+        message = str(raised.exception)
+        self.assertIn("bench.exe", message)
+        self.assertIn("non-finite", message)
+        self.assertIn("line 2", message)
 
     def test_lines_that_are_not_metrics_are_skipped(self):
         stdout = "\n".join([
@@ -143,6 +162,26 @@ class MainTests(unittest.TestCase):
             bench.main()
         self.assertEqual(order, ["base.exe", "change.exe", "change.exe", "base.exe"])
 
+    def test_invalid_affinity_masks_do_not_launch_the_benchmark(self):
+        for mask in ("", "0", "-1", "2-5", "3,4", "0x10z", "078", "1_0", "18446744073709551616"):
+            with self.subTest(mask=mask), mock.patch.object(bench, "run", side_effect=RuntimeError("launched")) as run, \
+                    mock.patch.object(sys, "argv", self.argv([None, None], [f"--affinity={mask}"])), \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as raised:
+                    bench.main()
+                run.assert_not_called()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--affinity", error.getvalue())
+                self.assertIn("mask", error.getvalue())
+
+    def test_affinity_masks_reach_both_builds_unchanged(self):
+        for mask in ("60", "074", "0x3c", "+60", "0XFFFFFFFFFFFFFFFF"):
+            with self.subTest(mask=mask), mock.patch.object(bench, "run", return_value=self.rows(1, 2)) as run, \
+                    mock.patch.object(sys, "argv", self.argv([None, None], ["--affinity", mask])), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                bench.main()
+                self.assertEqual([call.args[1] for call in run.call_args_list], [mask, mask])
+
     def test_a_zero_run_count_is_refused(self):
         error = io.StringIO()
         with mock.patch.object(sys, "argv", ["libkernel_sync_bench.py", "--base", str(self.base),
@@ -192,6 +231,13 @@ class MainTests(unittest.TestCase):
         code, error = self.exit_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0, name="spin_contended")])
         self.assertEqual(code, 2)
         self.assertIn("scenario or metric set differs", error)
+
+    def test_a_missing_cpu_metric_is_reported(self):
+        sample = {"mutex_mixed": {"wall_ns": 100.0}}
+        code, error = self.exit_main([sample, sample])
+        self.assertEqual(code, 2)
+        self.assertIn("cpu_* metric", error)
+        self.assertNotIn("Traceback", error)
 
     def test_a_different_metric_set_exits_with_code_two(self):
         code, error = self.exit_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0, late=3.5)])

@@ -37,6 +37,7 @@ struct BufferResource {
     bool dynamicAccess = false;
     std::uint32_t staticReadExtent = 0;
     bool baseFormattedReads = false;
+    bool returnsData = false;
     std::vector<BufferReadZeroMask> baseReadZeroMasks;
 
     bool operator==(const BufferResource& other) const = default;
@@ -69,6 +70,19 @@ inline constexpr std::uint32_t ReferenceZero = 3u;
 [[nodiscard]] inline std::uint32_t AddressX(std::uint32_t state) { return (state >> ClampXShift) & 0x3u; }
 [[nodiscard]] inline std::uint32_t AddressY(std::uint32_t state) { return (state >> ClampYShift) & 0x3u; }
 [[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
+}
+
+namespace VolumeFilter {
+
+inline constexpr std::uint32_t NearestSlice = 1u << 0u;
+inline constexpr std::uint32_t BlendSlices = 1u << 1u;
+inline constexpr std::uint32_t Truncate = 1u << 2u;
+inline constexpr std::uint32_t Periodic = 1u << 3u;
+inline constexpr std::uint32_t ReduceMin = 1u << 4u;
+inline constexpr std::uint32_t ReduceMax = 1u << 5u;
+inline constexpr std::uint32_t HoldsBaseLevel = 1u << 6u;
+inline constexpr std::uint32_t LevelZeroReadsBaseLevel = 1u << 7u;
+
 }
 
 namespace VolumeGather {
@@ -121,7 +135,7 @@ struct ImageResource {
     bool adjustedSample = false;
     bool flatLineCompatible = true;
     bool flatVolumeLineCompatible = true;
-    bool dimensionQueryOnly = true;
+    bool dimensionQueryOnly = false;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
     bool cubeTexelOffsetsOnly = false;
@@ -173,10 +187,11 @@ enum SamplerUse : std::uint16_t {
     SamplerUseAdjust = 1u << 7u,
     SamplerUseNonZeroLod = 1u << 8u,
     SamplerUseGatherLod = 1u << 9u,
+    SamplerUsePackedGather = 1u << 10u,
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
-    return (flags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u || stage != IrShaderStage::Pixel;
+    return (flags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u || (stage != IrShaderStage::Pixel && stage != IrShaderStage::Compute);
 }
 
 struct SamplerResource {
@@ -203,12 +218,18 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
-inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler) {
-    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & SamplerUseNonZeroLod) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u;
+// A compute sample without a LOD reads LOD 0 through an unnormalized S#, so it scales like an explicit one. Other stages keep refusing it.
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler, bool compute) {
+    const std::uint32_t implicitLod = compute ? SamplerUseImplicitLod : 0u;
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & (SamplerUseNonZeroLod | implicitLod)) != 0u && (sampler.uses & ~(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset | implicitLod)) == 0u;
 }
 
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {
     return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && ((sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u || SamplesBaseLevelIfUnnormalized(sampler));
+}
+
+inline bool ScalesIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u;
 }
 
 inline bool AppliesLodBiasInShader(const SamplerResource& sampler) {
@@ -220,6 +241,7 @@ struct SampledResourcePair {
     std::uint32_t sampler = 0;
     std::uint32_t firstUsePc = 0;
     bool volumeGather = false;
+    bool packedGather = false;
 
     bool operator==(const SampledResourcePair& other) const = default;
 };

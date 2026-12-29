@@ -1,0 +1,8 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_raise_in_apr_wait_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseInAprWait.cpp)
+    target_include_directories(guest_raise_in_apr_wait_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_raise_in_apr_wait_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_raise_in_apr_wait_tests)
+    add_test(NAME guest_raise_in_apr_wait COMMAND guest_raise_in_apr_wait_tests)
+    set_tests_properties(guest_raise_in_apr_wait PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "APS5_COARSE_TIMED_WAITS=unset:")
+endif()

@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -115,7 +117,7 @@ void reportSlabs(const char* what) {
 
 }
 
-class ResidentMemory {
+class ResidentMemory : public std::enable_shared_from_this<ResidentMemory> {
 public:
     struct Slab {
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -155,6 +157,11 @@ public:
         context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
         if ((requirements.memoryTypeBits & (1u << type)) == 0 || requirements.size > ZeroBytes) throw std::runtime_error("the heap mirrors' zero block memory cannot back a transfer buffer to fill it");
         if (const auto result = context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, buffer, zero, 0); result != VK_SUCCESS) fail("vkBindBufferMemory of the heap mirrors' zero fill", result);
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+            recorder->OnDiscard([memory = weak_from_this()] {
+                if (const auto held = memory.lock(); held != nullptr) held->zeroed.store(false, std::memory_order_release);
+            });
+        }
         context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, buffer, 0, VK_WHOLE_SIZE, 0);
         kept.push_back(std::move(transient));
         zeroed.store(true, std::memory_order_release);
@@ -690,6 +697,7 @@ std::shared_ptr<Buffer> ResidentBuffer::RecordReadback(VkCommandBuffer commands,
     Require(guest >= origin && bytes <= size && guest - origin <= size - bytes, "heap mirror readback outside its buffer");
     auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     CopyBuffer(context, commands, buffer, guest - origin, staging->Handle(), 0, bytes);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirrorReadback, bytes);
     return staging;
 }
 
@@ -746,6 +754,13 @@ void ResidentBuffer::flush() {
         const auto record = [&] {
             if (chunks.empty()) return;
             recordTransfer(context, [&](VkCommandBuffer commands, std::vector<std::shared_ptr<void>>& kept) {
+                if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+                    recorder->OnDiscard([mirror = weak_from_this(), runs] {
+                        const auto held = mirror.lock();
+                        if (held == nullptr) return;
+                        for (const auto& [begin, end] : runs) held->MarkChanged(begin, end);
+                    });
+                }
                 for (const auto& chunk : chunks) {
                     context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, chunk.staging->buffer->Handle(), buffer, static_cast<std::uint32_t>(chunk.copies.size()), chunk.copies.data());
                     kept.push_back(chunk.staging);
@@ -779,6 +794,7 @@ void ResidentBuffer::flush() {
             }
         }
         record();
+        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirror, total);
     } catch (...) {
         {
             std::lock_guard lock(changedMutex);
@@ -841,6 +857,7 @@ void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+        const QueueAccess access(ownQueue ? VK_NULL_HANDLE : context.queue);
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }

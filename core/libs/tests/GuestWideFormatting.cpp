@@ -533,7 +533,6 @@ static void CheckWcsftime() {
     time.tm_year = 124;
     time.tm_wday = 4;
     time.tm_yday = 59;
-    time.tm_zone = "UTC";
     struct Case {
         const char16_t* wide;
         const char* narrow;
@@ -652,6 +651,54 @@ static void CheckNanSign() {
     Require(buffer == std::u16string(u"[nan   ][  -nan][-NAN][-inf][+NAN]"), "NaN flags");
 }
 
+static void CheckNullBuffer() {
+    const auto returns = [](int result, int expected, int error) {
+        const bool matches = result == expected && errno == error;
+        errno = 77;
+        return matches;
+    };
+    char16_t buffer[8] = {};
+    errno = 77;
+    for (const std::size_t size : {0u, 1u}) {
+        Require(returns(swprintf_nid_postfix(nullptr, size, u"abc"), -1, 77), "swprintf null buffer without room for text");
+        Require(returns(FormatList(vswprintf_nid_postfix, nullptr, size, u"abc"), -1, 77), "vswprintf null buffer without room for text");
+    }
+    for (const std::size_t size : {1u, 8u}) {
+        Require(returns(swprintf_nid_postfix(nullptr, size, u""), 0, 77), "swprintf null buffer with an empty result");
+        Require(returns(FormatList(vswprintf_nid_postfix, nullptr, size, u""), 0, 77), "vswprintf null buffer with an empty result");
+    }
+    Require(returns(swprintf_nid_postfix(nullptr, 8, u"abc"), -1, 22), "swprintf null buffer with room for text");
+    Require(returns(swprintf_nid_postfix(nullptr, 8, u"%d", 7), -1, 22), "swprintf null buffer with room for a number");
+    Require(returns(FormatList(vswprintf_nid_postfix, nullptr, 8, u"abc"), -1, 22), "vswprintf null buffer with room for text");
+    Require(returns(swprintf_nid_postfix(buffer, 8, nullptr), -1, 22), "swprintf null format");
+    Require(returns(swprintf_nid_postfix(buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "swprintf truncation keeps errno");
+    Require(returns(FormatList(vswprintf_nid_postfix, buffer, 3, u"abc"), -1, 77) && buffer == std::u16string(u"ab"), "vswprintf truncation keeps errno");
+}
+
+static void CheckLargeFields() {
+    char16_t buffer[8] = {};
+    int count = 0;
+    errno = 77;
+    for (const char16_t* format : {u"%5000000d%n", u"%-5000000d%n", u"%05000000d%n", u"%.5000000d%n"}) {
+        Require(swprintf_nid_postfix(buffer, 8, format, 7, &count) == -1 && errno == 77 && count == 5000000, "swprintf large field in a short buffer");
+        for (const std::size_t size : {0u, 1u}) {
+            count = 0;
+            Require(swprintf_nid_postfix(nullptr, size, format, 7, &count) == -1 && errno == 77 && count == 5000000, "swprintf large field without room");
+        }
+        Require(swprintf_nid_postfix(nullptr, 8, format, 7, &count) == -1 && errno == 22, "swprintf large field through a null buffer");
+        errno = 77;
+    }
+    std::u16string text(5002, u'x');
+    const auto writes = [&text](const char16_t* format, const std::u16string& expected) {
+        return swprintf_nid_postfix(text.data(), text.size(), format, -7) == static_cast<int>(expected.size()) && text.c_str() == expected;
+    };
+    Require(writes(u"%5000d", std::u16string(4998, u' ') + u"-7"), "swprintf large width");
+    Require(writes(u"%-5000d", u"-7" + std::u16string(4998, u' ')), "swprintf large left aligned width");
+    Require(writes(u"%05000d", u"-" + std::u16string(4998, u'0') + u"7"), "swprintf large zero padded width");
+    Require(writes(u"%.5000d", u"-" + std::u16string(4999, u'0') + u"7"), "swprintf large precision");
+    Require(writes(u"%#5000x", std::u16string(4990, u' ') + u"0xfffffff9"), "swprintf large hexadecimal width");
+}
+
 static void CheckUnwritableBuffer() {
     auto* unmapped = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
     errno = 0;
@@ -701,6 +748,8 @@ int main() {
     CheckPointer();
     CheckCount();
     CheckSwprintf();
+    CheckNullBuffer();
+    CheckLargeFields();
     CheckUnwritableBuffer();
     CheckFloat();
     CheckSecureWideBoundary();

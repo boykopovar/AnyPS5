@@ -21,6 +21,7 @@
 namespace ShaderRecompiler {
 
 inline constexpr std::uint32_t NoImageComponent = 0xffffffffu;
+inline constexpr std::uint32_t CondxchgScratchStride = 1u;
 
 struct SpirvInputBinding : StageInput {
     std::uint32_t variableId = 0;
@@ -97,6 +98,7 @@ struct SpirvSwizzleSelector {
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::uint32_t ownExtent = 0;
     std::array<SpirvSwizzleSelector, 4> swizzle{};
     std::uint32_t modeSelector = 0;
     std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
@@ -113,10 +115,10 @@ struct SpirvBindlessProbe {
     std::uint32_t samplerWords = 0;
     std::uint32_t extra = 0;
     std::uint32_t result = 0;
-    std::uint32_t uniform = 0;
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t samplerUnreadable = 0;
 };
 
 struct SpirvInlineSite {
@@ -165,6 +167,7 @@ struct SpirvEmitterState {
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
     bool spannedWave = false;
+    bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
@@ -174,9 +177,15 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    bool laneReadShuffle = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     std::uint32_t spannedExchangeVariable = 0;
+    std::uint32_t condxchgScratchVariable = 0;
+    std::uint32_t condxchgBaseVariable = 0;
+    std::uint32_t condxchgResultVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
     bool narrowSubgroupClock = false;
@@ -184,8 +193,10 @@ struct SpirvEmitterState {
     bool depthRangeRemap = false;
     std::uint32_t depthRemapClipIndex = 0;
     bool registrationModules = false;
+    bool runtimeImageHeaps = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -225,8 +236,8 @@ struct SpirvEmitterState {
     std::uint32_t storageBufferCoherentVariable = 0;
     std::uint32_t storageBufferU8Variable = 0;
     std::vector<std::uint32_t> memoryByteOffsets;
-    std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedBufferFunctions;
-    std::map<std::array<std::uint32_t, 6>, std::uint32_t> formattedGpuBufferFunctions;
+    std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedBufferFunctions;
+    std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedGpuBufferFunctions;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
         std::uint32_t guard = 0;
@@ -246,10 +257,15 @@ struct SpirvEmitterState {
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
     std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t bufferElementOverride = 0;
+    std::uint32_t bufferByteOffsetOverride = 0;
     std::uint32_t nestedRegionDepth = 0;
     std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
     std::uint32_t bdaPagetableVariable = 0;
+    std::uint32_t bdaTableCountFunction = 0;
+    std::uint32_t bdaTableStateVariable = 0;
+    std::uint32_t bdaTableCountVariable = 0;
     std::uint32_t faultBufferVariable = 0;
     std::uint32_t bdaPointerFunction = 0;
     // The lookup without fault recording that wide reads try first (see EmitBdaDwordReads); 0 when
@@ -264,6 +280,7 @@ struct SpirvEmitterState {
     std::uint32_t bdaFaultFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
+    bool f64DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::array<std::uint32_t, 8> fmaScaleF32Functions{};
     std::array<std::uint32_t, 3> datapathTables {};
@@ -275,6 +292,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, std::unordered_map<std::uint32_t, std::uint32_t>> flattenedSrtLoads;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
+    std::uint32_t pointSampleSnapFunction = 0;
     bool integerInterpolation = false;
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
@@ -309,6 +327,7 @@ struct SpirvEmitterState {
     // Execution scope of the barriers that keep one guest wave's LDS accesses in program order across
     // host invocations (see WaveLdsScope); 0 when none are emitted.
     std::uint32_t waveLdsScope = 0;
+    bool waveStoreBarriers = false;
     bool insideLdsLock = false;
     // Debug aid (APS5_LOOP_GUARD=<exits>): after that many evaluated loop exits an invocation leaves its
     // loops, and the first loop that ran out is reported as a LoopLimit fault instead of hanging the GPU.
@@ -324,6 +343,8 @@ struct SpirvEmitterState {
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;
     std::uint32_t ldsVariable = 0;
+    std::uint32_t ldsU64Variable = 0;
+    std::uint32_t nextWorkgroupOffset = 0;
     std::uint32_t ldsBufferVariable = 0;
     std::uint32_t ldsBufferU64Variable = 0;
     std::uint32_t ldsBufferBase = 0;
@@ -357,12 +378,12 @@ struct SpirvEmitterState {
     std::uint32_t tableSamplerVariable = 0;
     std::uint32_t tableMapVariable = 0;
     bool bindlessImages = false;
+    bool reuseBindlessProbes = false;
     std::vector<SpirvTableImageVariable> bindlessImageVariables;
     std::uint32_t bindlessSamplerVariable = 0;
     std::uint32_t bindlessHeaderVariable = 0;
     std::array<std::uint32_t, 2> bindlessProbeFunctions {};
     std::array<std::uint32_t, 2> bindlessLookupFunctions {};
-    bool bindlessWaveUniform = false;
     bool bindlessQuadUniform = false;
     bool bindlessHoistPlanned = false;
     std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
@@ -406,6 +427,7 @@ struct SpirvEmitterState {
     std::uint32_t cachedSpannedWaveBase6 = 0;
     std::uint32_t perVertexVariable = 0;
     std::uint32_t barycentricReciprocalWVariable = 0;
+    std::uint32_t sampleOffsetTable = 0;
     std::uint32_t pointSizeVariable = 0;
     std::uint32_t clipDistanceVariable = 0;
     std::optional<std::uint32_t> zeroPositionClipIndex;

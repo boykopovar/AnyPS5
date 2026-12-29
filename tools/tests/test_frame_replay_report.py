@@ -68,6 +68,8 @@ ANYPS5_HOST_REPORT: 1
 
 def warm_native():
     native = copy.deepcopy(NATIVE)
+    native["frames"] = 12
+    native["frame_ms"] = {"p50": 20.0, "p90": 25.0, "max": 25.0, "each": [20] * 3 + [15] * 3 + [25] * 3}
     native["passes"] = [
         {"replay_s": 1.0, "frames": 4, "p50": 250.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
          "dispatches": 80, "gpu_busy_ms": 100.0, "timed_batches": 8, "draw_packet_ms": 400.0, "dispatch_packet_ms": 40.0},
@@ -127,6 +129,21 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertIn("native replay completed 4 of 5 requested passes",
                       report.parse_replay_result(stdout, HOST, repeat=5)["issues"])
 
+    def test_repeated_pass_frame_counts_must_match_measured_passes(self):
+        native = warm_native()
+        native["passes"][1]["frames"] = 0
+        native["passes"][2]["frames"] = 1
+        native["frames"] = 5
+        native["frame_ms"]["each"] = [25] * 3
+        self.assertEqual(report.parse_replay_result(json.dumps(native), HOST, repeat=4)["issues"], [])
+        for frames, intervals in ((6, 3), (5, 4)):
+            with self.subTest(frames=frames, intervals=intervals):
+                native["frames"] = frames
+                native["frame_ms"]["each"] = [25] * intervals
+                assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
+                self.assertIn("native replay result: native replay pass/frame counts disagree", assessment["issues"])
+                self.assertIsNone(assessment["native"])
+
     def test_one_ready_frame_per_pass_has_no_frame_percentiles(self):
         native = warm_native()
         for entry in native["passes"]:
@@ -138,8 +155,6 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertTrue(any("fewer than two ready frames" in issue for issue in assessment["issues"]))
         self.assertIsNone(report.comparison_metric(native, "p50_ms"))
         native = warm_native()
-        native["frames"] = 12
-        native["frame_ms"]["each"] = [20] * 9
         assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
         self.assertEqual(assessment["issues"], [])
         self.assertEqual(report.comparison_metric(native, "p50_ms"), native["frame_ms"]["p50"])
@@ -386,6 +401,24 @@ class FrameReplayReportTests(unittest.TestCase):
             self.assertEqual(parsed["environment"], {"ANYPS5_GPU": "", "APS5_TRACE": "", "ANYPS5_HOST_REPORT": "1"})
             self.assertEqual(parsed["raw"], raw)
 
+        with self.subTest("memory facts are optional and complete"):
+            memory = "[memory]\nhost_visible_device_local_mib: 256\nhost_import_alignment: 4096\nplaced_maps: unsupported\n"
+            raw = HOST + memory
+            parsed = report.parse_replay_host_report(raw, COMMIT)
+            self.assertEqual(parsed["raw"], raw)
+            self.assertEqual(parsed["memory"], {"host_visible_device_local_mib": "256", "host_import_alignment": "4096", "placed_maps": "unsupported"})
+            self.assertNotIn("memory", report.parse_replay_host_report(HOST, COMMIT))
+            with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
+                report.parse_replay_host_report(raw.replace("placed_maps: unsupported\n", ""), COMMIT)
+            with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
+                report.parse_replay_host_report(raw.replace("placed_maps", "resizable_bar"), COMMIT)
+
+        with self.subTest("a diagnostic after the memory facts ends the host report"):
+            raw = HOST + "[memory]\nhost_visible_device_local_mib: 256\nhost_import_alignment: 4096\nplaced_maps: unsupported\n"
+            parsed = report.parse_replay_host_report(raw + "[float-controls] f16 to f32 NaN results: preserved; f32 to f16 NaN results: preserved (3 ms)\n", COMMIT)
+            self.assertEqual(parsed["memory"], {"host_visible_device_local_mib": "256", "host_import_alignment": "4096", "placed_maps": "unsupported"})
+            self.assertEqual(parsed["raw"], raw)
+
         with self.subTest("a diagnostic after the environment ends the host report"):
             parsed = report.parse_replay_host_report(HOST + "agc_frame_replay: the GPU lacks shaderInt64\n", COMMIT)
             self.assertEqual(parsed["environment"], {"ANYPS5_HOST_REPORT": "1"})
@@ -621,6 +654,31 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertEqual(report.replay_tree_manifest(self.root), before)
         return result
 
+    def test_self_baseline_compares_effective_environment(self):
+        bundle = self.bundle("redundant")
+        path = bundle / "comparison.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        recipe = original["recipe"]
+        recipe["environment"] = dict(recipe["arms"]["candidate"]["environment"])
+        path.write_text(json.dumps(original), encoding="utf-8")
+        self.seal(bundle)
+        rendered = sweep._offline_report(bundle)
+        self.assertTrue(rendered["self_baseline"])
+        markdown = report.replay_comparison_report(rendered, markdown=True)
+        self.assertIn("Self-baseline: yes", markdown)
+        self.assertIn("Self-baselines characterize observed repeatability", markdown)
+
+        self.assertEqual(rendered["paired_observations"]["fps"]["median_change_pct"], 0)
+        different_gpu = copy.deepcopy(rendered)
+        different_gpu["runs"][1]["assessment"]["host"]["gpu"]["device"] = "Other GPU"
+        paired = report.replay_comparison_report(different_gpu)["paired_observations"]
+        self.assertIsNone(paired["fps"]["median_change_pct"])
+
+        for override in ({"APS5_TEST_SETTING": "changed"}, {"APS5_OTHER_SETTING": ""}, None):
+            with self.subTest(override=override):
+                rendered["recipe"]["arms"]["candidate"]["environment"] = override
+                self.assertFalse(report.replay_comparison_report(rendered)["self_baseline"])
+
     def test_renders_success_failure_and_unattempted_cases_from_sealed_evidence(self):
         passed = self.bundle("passed")
         failed = self.bundle("failed", candidate_exit=3)
@@ -688,6 +746,16 @@ class FrameReplaySweepTests(unittest.TestCase):
         mixed = self.sweep(("Repeat 1", self.bundle("r1", repeat=1)), ("Repeat 4", faster))
         self.assertEqual(mixed.returncode, 2)
         self.assertIn("baseline settings differ", mixed.stderr)
+
+    def test_refuses_case_aliases_of_one_bundle(self):
+        first = self.bundle("passed")
+        other = first.with_name("PASSED")
+        if not other.exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        result = self.sweep(("First", first), ("Second", other))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("supply distinct comparison bundles", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_preserves_repeated_spaces_in_case_labels(self):
         first, second = self.bundle("first"), self.bundle("second")
@@ -801,6 +869,26 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         self.assertIn("supply distinct comparison bundles",
                       self.parse_error(("First", case), ("Second", case / ".." / "case")))
 
+        case.mkdir()
+        with patch.object(Path, "stat", return_value=case.stat()):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", case), ("Second", self.root / "alias")))
+
+    def test_refuses_a_repeated_bundle_when_one_stat_fails(self):
+        stat = Path.stat
+        failed = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal failed
+            if path == self.root and not failed:
+                failed = True
+                raise OSError("temporary lookup failure")
+            return stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", fail_once):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", self.root), ("Second", self.root)))
+
     def test_reports_a_missing_bundle_with_its_case_label(self):
         output, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
@@ -849,6 +937,14 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             sweep._arm_settings(recipe, "candidate")
         self.assertEqual(str(raised.exception), "device selection must be shared by both arms: VK_DEVICE_SELECT")
+
+    def test_profiles_are_refused_as_unpinned_inputs(self):
+        for key in ("ANYPS5_PROFILES", "ANYPS5_PROFILE_USER"):
+            for recipe in ({"environment": {key: "profiles"}, "arms": {"candidate": ARM}},
+                           {"arms": {"candidate": {**ARM, "environment": {key: "profiles"}}}}):
+                with self.assertRaises(ValueError) as raised:
+                    sweep._arm_settings(recipe, "candidate")
+                self.assertEqual(str(raised.exception), f"profile files are read outside the pinned inputs: {key}")
 
     def test_staged_inputs_select_one_directory_by_whole_name(self):
         sealed = {"artifacts": [{"path": "capture/b.bin", "bytes": 1, "sha256": "b"},

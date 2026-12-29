@@ -331,6 +331,18 @@ class DiffTests(unittest.TestCase):
         self.assertIn("FAIL", missing.stderr)
 
 
+    def test_absent_stdout_still_checks_both_captures(self):
+        from unittest.mock import patch
+
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000))
+        b = write_trace(self.tmp.name, "b.json.gz", events(12000))
+        with patch.object(sys, "stdout", None):
+            self.assertEqual(trace_diff.main([str(a), str(b)]), 0)
+            self.assertEqual(trace_diff.main([str(a), str(b), "--json"]), 0)
+            with self.assertRaises(FileNotFoundError):
+                trace_diff.main([str(a), str(b) + ".missing"])
+
+
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
         a = write_trace(self.tmp.name, "a.json.gz", events(10000))
         b = write_trace(self.tmp.name, "b.json.gz", events(12000))
@@ -345,6 +357,22 @@ class DiffTests(unittest.TestCase):
                     os.close(write_fd)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(done.stderr, b"")
+
+
+class MarkdownTests(unittest.TestCase):
+    def test_markdown_renders_frames_threads_and_slices(self):
+        result = {
+            "frames": {"a": 3, "b": 4},
+            "threads": [{"thread": "presenter", "a_busy_ms_per_frame": 1.5, "b_busy_ms_per_frame": 0.25,
+                         "busy_delta_ms_per_frame": -1.25, "a_wait_ms_per_frame": 0.0,
+                         "b_wait_ms_per_frame": 2.0, "wait_delta_ms_per_frame": 2.0}],
+            "slices": [{"name": "Driver.Present", "a_ms_per_frame": 0.5, "b_ms_per_frame": 0.75, "delta_ms_per_frame": 0.25}],
+        }
+        text = trace_diff.markdown(result)
+        self.assertEqual(text.splitlines()[0], "Frames: A 3, B 4")
+        self.assertIn("| presenter | 1.500 | 0.250 | -1.250 | 0.000 | 2.000 | +2.000 |", text.splitlines())
+        self.assertIn("| Driver.Present | 0.500 | 0.750 | +0.250 |", text.splitlines())
+        self.assertTrue(text.endswith("\n"))
 
 
 if __name__ == "__main__":
