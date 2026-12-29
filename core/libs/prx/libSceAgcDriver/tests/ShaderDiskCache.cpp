@@ -4338,7 +4338,7 @@ void verifyCachedDepthFormats(const SpirvTarget& target, const ShaderComputeStag
                 require(data != result->bindings.end() && result->pushConstants.empty() && !data->guestDescriptor.empty(), "missing depth storage data");
                 packed = data->guestDescriptor.back();
             }
-            require(packed == (0xfacu | (format << 20u)), "cached dispatch reused another depth comparison format");
+            require(packed == (0xfacu | (format << RuntimeAbi::SampledImageFormatShift)), "cached dispatch reused another depth comparison format");
         }
     }
     ShaderDiskCache::Flush();
