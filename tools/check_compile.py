@@ -21,7 +21,7 @@ DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies"
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj",
         "-fstack-usage", "-fcallgraph-info")
 DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-aux-info",
-                   "-serialize-diagnostics", "--serialize-diagnostics")
+                   "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")

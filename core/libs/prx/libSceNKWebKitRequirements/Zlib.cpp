@@ -80,8 +80,28 @@ void HostFree(voidpf opaque, voidpf address) {
     host->free(host->opaque, address);
 }
 
-void Load(HostStream& host) {
-    const GuestZStream& guest = *host.guest;
+bool LoadStream(GuestZStream& out, const GuestZStream* guest) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&out, guest, sizeof(out));
+    errno = savedErrno;
+    return copied;
+}
+
+bool StoreStream(GuestZStream* guest, const GuestZStream& value) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(guest, &value, sizeof(value));
+    errno = savedErrno;
+    return copied;
+}
+
+bool ReadVersionChar(const char* version, char& out) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&out, version, sizeof(out));
+    errno = savedErrno;
+    return copied;
+}
+
+void Load(HostStream& host, const GuestZStream& guest) {
     z_stream& stream = host.stream;
     stream.next_in = const_cast<Bytef*>(guest.next_in);
     stream.avail_in = guest.avail_in;
@@ -97,8 +117,7 @@ void Load(HostStream& host) {
     host.opaque = guest.opaque;
 }
 
-void Store(HostStream& host, bool totalsReset) {
-    GuestZStream& guest = *host.guest;
+void Store(GuestZStream& guest, const HostStream& host, bool totalsReset) {
     const z_stream& stream = host.stream;
     guest.next_in = stream.next_in;
     guest.avail_in = stream.avail_in;
@@ -116,67 +135,76 @@ void Store(HostStream& host, bool totalsReset) {
     if (guest.adler != static_cast<std::uint64_t>(stream.adler)) guest.adler = stream.adler;
 }
 
-HostStream* Find(GuestZStream* guest, bool inflating) {
-    if (!guest || !guest->zalloc || !guest->zfree || !guest->state) return nullptr;
-    auto* host = static_cast<HostStream*>(guest->state);
+HostStream* Find(GuestZStream* guest, bool inflating, GuestZStream& local) {
+    if (!guest || !LoadStream(local, guest) || !local.zalloc || !local.zfree || !local.state) return nullptr;
+    auto* host = static_cast<HostStream*>(local.state);
     if (host->guest != guest || host->inflating != inflating) return nullptr;
     return host;
 }
 
 template<typename TInit>
 int Initialize(GuestZStream* guest, const char* version, int streamSize, bool inflating, TInit init) {
-    if (!version || version[0] != ZLIB_VERSION[0] || streamSize != GUEST_STREAM_SIZE) return Z_VERSION_ERROR;
+    char versionChar = '\0';
+    if (!version || !ReadVersionChar(version, versionChar) || versionChar != ZLIB_VERSION[0] || streamSize != GUEST_STREAM_SIZE) return Z_VERSION_ERROR;
     if (!guest) return Z_STREAM_ERROR;
-    guest->msg = nullptr;
-    if (!guest->zalloc) {
-        guest->zalloc = DefaultAlloc_nid_no_patch;
-        guest->opaque = nullptr;
+    GuestZStream local{};
+    if (!LoadStream(local, guest)) return Z_STREAM_ERROR;
+    local.msg = nullptr;
+    if (!local.zalloc) {
+        local.zalloc = DefaultAlloc_nid_no_patch;
+        local.opaque = nullptr;
     }
-    if (!guest->zfree) guest->zfree = DefaultFree_nid_no_patch;
+    if (!local.zfree) local.zfree = DefaultFree_nid_no_patch;
+    if (!StoreStream(guest, local)) return Z_STREAM_ERROR;
     auto* host = new (std::nothrow) HostStream{};
     if (!host) return Z_MEM_ERROR;
     host->guest = guest;
     host->inflating = inflating;
-    Load(*host);
-    void* const previous = guest->state;
+    Load(*host, local);
+    void* const previous = local.state;
     host->stream.zalloc = HostAlloc;
     host->stream.zfree = HostFree;
     host->stream.opaque = host;
     host->stream.state = static_cast<internal_state*>(previous);
     const int result = init(host->stream);
-    Store(*host, result == Z_OK);
+    Store(local, *host, result == Z_OK);
     void* const current = host->stream.state;
     if (result == Z_OK) {
-        guest->state = host;
+        local.state = host;
+        if (!StoreStream(guest, local)) return Z_STREAM_ERROR;
         return result;
     }
     if (current != previous && current) throw std::runtime_error("zlib: failed initialization kept a stream state");
-    if (!current) guest->state = nullptr;
+    if (!current) local.state = nullptr;
+    StoreStream(guest, local);
     delete host;
     return result;
 }
 
 template<typename TCall>
 int Process(GuestZStream* guest, bool inflating, bool resets, TCall call) {
-    HostStream* host = Find(guest, inflating);
+    GuestZStream local{};
+    HostStream* host = Find(guest, inflating, local);
     if (!host) return Z_STREAM_ERROR;
-    Load(*host);
+    Load(*host, local);
     const int result = call(host->stream);
-    Store(*host, resets && result == Z_OK);
+    Store(local, *host, resets && result == Z_OK);
+    if (!StoreStream(guest, local)) return Z_STREAM_ERROR;
     return result;
 }
 
 template<typename TEnd>
 int End(GuestZStream* guest, bool inflating, TEnd end) {
-    HostStream* host = Find(guest, inflating);
+    GuestZStream local{};
+    HostStream* host = Find(guest, inflating, local);
     if (!host) return Z_STREAM_ERROR;
-    Load(*host);
+    Load(*host, local);
     const int result = end(host->stream);
-    Store(*host, false);
-    if (!host->stream.state) {
-        guest->state = nullptr;
-        delete host;
-    }
+    Store(local, *host, false);
+    const bool finished = !host->stream.state;
+    if (finished) local.state = nullptr;
+    if (!StoreStream(guest, local)) return Z_STREAM_ERROR;
+    if (finished) delete host;
     return result;
 }
 
@@ -203,9 +231,10 @@ int APS5_VABI deflateEnd_nid_postfix(GuestZStream* stream) {
 }
 
 std::uint64_t APS5_VABI deflateBound_nid_postfix(GuestZStream* stream, std::uint64_t sourceLength) {
-    HostStream* host = Find(stream, false);
+    GuestZStream local{};
+    HostStream* host = Find(stream, false, local);
     if (!host) return deflateBound_z(Z_NULL, sourceLength);
-    Load(*host);
+    Load(*host, local);
     return deflateBound_z(&host->stream, sourceLength);
 }
 

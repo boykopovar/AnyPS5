@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 VAG decoding]
+
+- [NGS2 VAG decoding](../../../core/libs/prx/libSceNgs2.native/src/Vag.cpp) (libSceNgs2.native) - neither the console's decoder output nor `CONTINUE` and `APPEND` on a VAG voice is measured; the flags follow the 16-bit PCM streams run on the module, for blocks without skipped samples or repeats. Appended frames that are partial or come with `RESET`, configuration data, a predictor above 127 and a shift above 12 throw. Data is decoded once, on submission, with vgmstream's HE-VAG decoder (`psv_decoder.c`), whose first five predictors are the original VAG filters, so later edits are not heard. Its history carries into appended data and into a block whose data starts where the previous one ended; a repeated loop replays its first pass. Flag 7 frames decode to silence, as in vgmstream. Decoded bytes and the waveform pointer advance by whole frames. PPSA36591 uses this format ([#5677](https://github.com/boykopovar/AnyPS5/issues/5677)); it is not tested.
