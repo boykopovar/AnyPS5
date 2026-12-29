@@ -392,6 +392,12 @@ bool htileProvesClear(std::uint32_t word, bool depthOnly, float clearDepth) {
     return false;
 }
 
+bool htileHoldsExpandedDepth(const DepthTarget& target, std::span<const std::uint32_t> words) {
+    if (target.gcn || target.htileStencil) return false;
+    if (!target.htilePipeAligned && std::ranges::any_of(words, [&](std::uint32_t word) { return word != words.front(); })) return false;
+    return std::ranges::all_of(words, [](std::uint32_t word) { return (word & 15u) == 15u; });
+}
+
 std::uint64_t fillNoteAfter(const Recorder& recorder, const GuestMemory::UnchangedQuery& range, std::uint64_t floor, std::uint32_t word) {
     std::uint64_t found = 0u;
     for (const auto& write : recorder.PendingWritesOver(range.address, range.bytes)) {
@@ -584,22 +590,31 @@ const char* importSeparateStencil(const Context& context, const DepthTarget& tar
     return detileStencilPlane(context, target, layout, tiled, state);
 }
 
+std::size_t floatDepthBytes(const DepthTarget& target, const MultisampleTextureLayout& layout) {
+    return static_cast<std::size_t>(layout.LinearBytes() / aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT)) * sizeof(float);
+}
+
+void detileDepthAsFloat(const DepthTarget& target, const MultisampleTextureLayout& layout, std::span<const std::byte> tiled, std::span<std::byte> linear) {
+    if (target.format != VK_FORMAT_D16_UNORM) {
+        layout.DetileHoisted(tiled, linear);
+        return;
+    }
+    std::vector<std::uint16_t> stored(linear.size() / sizeof(float));
+    layout.DetileHoisted(tiled, std::as_writable_bytes(std::span(stored)));
+    for (std::size_t index = 0u; index < stored.size(); ++index) {
+        const auto depth = static_cast<float>(stored[index]) / 65535.0f;
+        std::memcpy(linear.data() + index * sizeof(depth), &depth, sizeof(depth));
+    }
+}
+
 const char* readDepthPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, DepthSamplingState& state) {
     const auto& plane = state.initial.front();
     std::vector<std::byte> tiled(plane.bytes);
     GuestMemory::Read(plane.address, std::span(tiled));
-    const auto elements = static_cast<std::size_t>(layout.LinearBytes() / aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT));
-    const auto linearBytes = elements * sizeof(float);
+    const auto linearBytes = floatDepthBytes(target, layout);
     auto samples = std::make_shared<Buffer>(context, linearBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto linear = samples->Bytes().first(linearBytes);
-    if (target.format == VK_FORMAT_D16_UNORM) {
-        std::vector<std::uint16_t> stored(elements);
-        layout.DetileHoisted(tiled, std::as_writable_bytes(std::span(stored)));
-        for (std::size_t index = 0u; index < elements; ++index) {
-            const auto depth = static_cast<float>(stored[index]) / 65535.0f;
-            std::memcpy(linear.data() + index * sizeof(depth), &depth, sizeof(depth));
-        }
-    } else layout.DetileHoisted(tiled, linear);
+    detileDepthAsFloat(target, layout, tiled, linear);
     std::uint32_t first = 0u;
     std::memcpy(&first, linear.data(), sizeof(first));
     bool uniform = true;
@@ -758,7 +773,7 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     if (!target.htilePipeAligned && std::adjacent_find(metadata.begin(), metadata.end(), [](std::uint32_t first, std::uint32_t second) { return first != second; }) != metadata.end()) return refuse("native multisample depth HTILE that is not pipe-aligned holds more than one word");
     if (state.aliasDepth && state.depthAlias && !std::all_of(metadata.begin(), metadata.end(), [&](std::uint32_t word) { return htileProvesClear(word, target.htileDepthOnly, *state.aliasDepth); })) state.aliasDepth.reset();
     const float depthClear = state.aliasDepth.value_or(target.clearDepth);
-    const bool rawDepth = target.htileDepthOnly && !target.gcn && !state.depthAlias && !state.aliasDepth && std::ranges::all_of(metadata, [](std::uint32_t word) { return (word & 15u) == 15u; });
+    const bool rawDepth = !state.depthAlias && !state.aliasDepth && htileHoldsExpandedDepth(target, metadata);
     if (rawDepth) {
         if (HostDepthFormat(context, target.format) != target.format) return refuse("native multisample depth import from expanded HTILE requires a host image of the guest format");
         const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, depthElementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
@@ -4583,6 +4598,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     std::array<std::vector<std::size_t>, 3> undecided;
     bool ambiguous = false;
     bool rewritten = false;
+    bool leftToGuest = false;
     std::vector<GuestMemory::UnchangedQuery> observed;
     for (std::size_t index = 0u; index < publication.size(); ++index) {
         const auto& plane = publication[index];
@@ -4625,10 +4641,10 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     }
     if (ambiguous && std::ranges::find(tookGuest, true) != tookGuest.end()) {
         const auto depthImportable = [&] {
-            const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
+            const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT), target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
             if (result[0].size() != static_cast<std::size_t>(layout.Bytes())) return false;
-            std::vector<std::byte> linear(static_cast<std::size_t>(layout.LinearBytes()));
-            layout.Detile(result[0], linear);
+            std::vector<std::byte> linear(floatDepthBytes(target, layout));
+            detileDepthAsFloat(target, layout, result[0], linear);
             bool uniform = true;
             bool exact = true;
             std::uint32_t first = 0u;
@@ -4664,17 +4680,26 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
             }
             return true;
         };
+        const auto htileExpanded = [&] {
+            std::vector<std::uint32_t> words(result[1].size() / sizeof(std::uint32_t));
+            std::memcpy(words.data(), result[1].data(), words.size() * sizeof(std::uint32_t));
+            return undecided[1].empty() && htileHoldsExpandedDepth(target, words);
+        };
         bool importable = true;
         if (uniformPlaneTarget(target)) importable = depthImportable() && stencilImportable(result[1]);
         else if (bareDepthTarget(target)) importable = depthImportable();
-        else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || stencilImportable(result[2]));
-        else importable = false;
+        else if (target.htileAddress != 0u) {
+            const bool proven = htileProven();
+            importable = (proven || (htileExpanded() && depthImportable())) && (!separateStencil || stencilImportable(result[2]));
+            rewritten = !proven;
+        } else importable = false;
         if (!importable) {
             for (std::size_t index = 0u; index < undecided.size(); ++index) {
                 for (const auto offset : undecided[index]) result[index][offset] = current[index][offset];
                 tookGuest[index] = tookGuest[index] || !undecided[index].empty();
             }
             rewritten = true;
+            leftToGuest = true;
         }
     }
     if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::GuestCopied);
@@ -4720,7 +4745,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.active == active; });
         publishDepthGuards(removed != 0u);
         static std::atomic<std::uint32_t> reports{0};
-        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples) ended at a publication: the guest rewrote its planes and %zu bytes it may have stored were left as the guest's\n", static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, target.samples, undecided[0].size() + undecided[1].size() + undecided[2].size());
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples) ended at a publication: the guest rewrote its planes and %zu bytes it may have stored were left as the %s\n", static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, target.samples, undecided[0].size() + undecided[1].size() + undecided[2].size(), leftToGuest ? "guest's" : "host's");
     }
     return std::ranges::find(tookGuest, true) != tookGuest.end();
 }
