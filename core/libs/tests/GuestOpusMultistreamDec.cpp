@@ -89,13 +89,13 @@ void CheckTimeouts(const std::uint32_t* context) {
     std::vector<float> floats(frame * 2), expectedFloats(frame * 2);
     const int pcmBytes = static_cast<int>(pcm.size() * sizeof(std::int16_t));
     const int floatBytes = static_cast<int>(floats.size() * sizeof(float));
-    const auto packets = EncodeSurroundFrames(48000, 2, frame, 3, {16000.0, 8000.0});
+    auto packets = EncodeSurroundFrames(48000, 2, frame, 3, {16000.0, 8000.0});
+    packets.insert(packets.begin() + 1, std::vector<std::uint8_t>{});
     std::uint32_t batch = 0xA5A5A5A5u;
     for (const std::uint32_t timeout : {0u, 1000u, 0xFFFFFFFFu}) {
-        for (std::size_t index = 0; index <= packets.size(); ++index) {
-            const bool lost = index == packets.size();
-            const std::uint8_t* data = lost ? nullptr : packets[index].data();
-            const std::uint32_t bytes = lost ? 0u : static_cast<std::uint32_t>(packets[index].size());
+        for (const auto& packet : packets) {
+            const std::uint8_t* data = packet.empty() ? nullptr : packet.data();
+            const auto bytes = static_cast<std::uint32_t>(packet.size());
             pcm.assign(pcm.size(), 12345);
             floats.assign(floats.size(), 2.0f);
             REQUIRE(opus_multistream_decode(reference, data, static_cast<opus_int32>(bytes), expected.data(), frame, 0) == frame);
