@@ -66,7 +66,13 @@ void NodeCreate(XmlNode* self, const XmlNodeId& id) {
     local.id.flag = id.flag;
     local.document = id.first;
     local.node = id.second;
-    if (!CopyOutGuest(self, local)) throw std::logic_error("sce::Xml::Dom::Node: writing to an unwritable Node");
+    const int savedErrno = errno;
+    const bool wroteHead = GuestCopyOut_nid_no_patch(self, &local, XmlNodeIdFieldsSize);
+    const auto* srcTail = reinterpret_cast<const std::uint8_t*>(&local) + offsetof(XmlNode, document);
+    auto* dstTail = reinterpret_cast<std::uint8_t*>(self) + offsetof(XmlNode, document);
+    const bool wroteTail = wroteHead && GuestCopyOut_nid_no_patch(dstTail, srcTail, sizeof(XmlNode) - offsetof(XmlNode, document));
+    errno = savedErrno;
+    if (!wroteTail) throw std::logic_error("sce::Xml::Dom::Node: writing to an unwritable Node");
 }
 
 void NodeDestroy(XmlNode*) {
