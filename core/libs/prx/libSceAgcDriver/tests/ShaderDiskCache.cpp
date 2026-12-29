@@ -724,6 +724,7 @@ void verifyZstdRoundTrip() {
     auto stored = std::make_shared<const std::vector<std::byte>>(compressed);
     CompiledVariant decoded;
     require(ShaderDiskCache::DecodeEntry(*stored, key, decoded, stored) == ShaderDiskCache::LoadStatus::Loaded, "a compressed entry does not decode");
+    require(decoded.artifact.spirv.Compressed() && !decoded.artifact.spirv.Mapped() && decoded.artifact.spirv.MappedBytes().empty(), "a compressed entry decoded from a heap owner reports itself as mapped");
     require(decoded.atomicLockTable == false, "decoded entry lost atomicLockTable=false");
     auto lockedVariant = variant;
     lockedVariant.atomicLockTable = true;
@@ -1859,6 +1860,29 @@ void verifyPersist() {
     std::filesystem::remove(path, error);
     require(!error, "cannot remove the replaced cache entry");
     requireSameArtifact(variant.artifact, persisted->artifact, "a persisted entry whose file was replaced and removed");
+}
+
+void verifyHeapOwnerIsNotMapped() {
+    auto result = sampleResult();
+    result.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+    std::vector<std::byte> encoded;
+    ShaderDiskCache::EncodeResult(result, encoded);
+    bool aliased = false;
+    for (std::size_t shift = 0; shift < sizeof(std::uint32_t); ++shift) {
+        auto heap = std::make_shared<std::vector<std::byte>>(shift + encoded.size());
+        std::memcpy(heap->data() + shift, encoded.data(), encoded.size());
+        const std::span<const std::byte> bytes(heap->data() + shift, encoded.size());
+        RecompileResult decoded;
+        require(ShaderDiskCache::DecodeResult(bytes, decoded, heap), "a result with a heap owner does not decode");
+        const auto* first = reinterpret_cast<const std::byte*>(decoded.spirv.Words().data());
+        const bool inside = first >= heap->data() && first < heap->data() + heap->size();
+        aliased = aliased || inside;
+        require(!decoded.spirv.Mapped() && decoded.spirv.MappedBytes().empty(), "SPIR-V decoded from a heap buffer reports itself as mapped");
+        ShaderDiskCache::ReleaseMapped(decoded.spirv);
+        ShaderDiskCache::ReleaseRead(decoded.spirv);
+        require(std::ranges::equal(decoded.spirv.Words(), result.spirv.Words()), "releasing SPIR-V decoded from a heap buffer changed its words");
+    }
+    require(aliased, "no alignment of the heap buffer let the decoded SPIR-V alias its owner");
 }
 
 void verifyReleaseMapped() {
@@ -4579,6 +4603,7 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyHeapOwnerIsNotMapped();
         verifyReadScope();
         verifyMappedBytes();
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");

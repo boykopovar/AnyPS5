@@ -576,7 +576,7 @@ constexpr bool validEnum(std::uint32_t raw, RuntimeAbi::Binding) {
 
 class Reader {
 public:
-    explicit Reader(std::span<const std::byte> bytes, std::shared_ptr<const void> owner = nullptr) : bytes(bytes), owner(std::move(owner)) {}
+    explicit Reader(std::span<const std::byte> bytes, std::shared_ptr<const void> owner = nullptr, bool mapped = false) : bytes(bytes), owner(std::move(owner)), mapped(mapped) {}
 
     [[nodiscard]] bool Ok() const { return ok; }
     [[nodiscard]] bool Done() const { return ok && position == bytes.size(); }
@@ -653,7 +653,7 @@ public:
                 return {};
             }
             const auto* first = payload.data();
-            if (owner != nullptr && reinterpret_cast<std::uintptr_t>(first) % alignof(std::uint32_t) == 0) return SharedSpirv(owner, std::span(reinterpret_cast<const std::uint32_t*>(first), wordCount));
+            if (owner != nullptr && reinterpret_cast<std::uintptr_t>(first) % alignof(std::uint32_t) == 0) return SharedSpirv(owner, std::span(reinterpret_cast<const std::uint32_t*>(first), wordCount), mapped);
             std::vector<std::uint32_t> words(wordCount);
             if (wordCount != 0) std::memcpy(words.data(), first, expectedBytes);
             return SharedSpirv(std::move(words));
@@ -674,7 +674,7 @@ public:
             payload = std::span<const std::byte>(*copy);
             storage = std::move(copy);
         }
-        return SharedSpirv(std::move(storage), payload, wordCount, hash, header, owner != nullptr, MaterializeZstd, TouchMaterializedSpirv);
+        return SharedSpirv(std::move(storage), payload, wordCount, hash, header, mapped && owner != nullptr, MaterializeZstd, TouchMaterializedSpirv);
     }
 
     void Flags(ElementFlags& flags) {
@@ -723,6 +723,7 @@ private:
 
     std::span<const std::byte> bytes;
     std::shared_ptr<const void> owner;
+    bool mapped = false;
     std::size_t position = 0;
     bool ok = true;
 };
@@ -2216,7 +2217,10 @@ public:
 
     bool Load(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
         if (loadPrebuilt(key, variant, nonConstantImageOffsets)) return true;
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) { return DecodeEntry(file, key, variant, std::move(owner)); }, hits, misses, loadFailures);
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) {
+            const bool mapped = owner != nullptr;
+            return DecodeEntry(file, key, variant, std::move(owner), mapped);
+        }, hits, misses, loadFailures);
     }
 
     bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan) {
@@ -2264,7 +2268,7 @@ public:
             if (expectedWords != 0 && payload.size() != expectedWords * sizeof(std::uint32_t)) return LoadStatus::Rejected;
             const auto count = payload.size() / sizeof(std::uint32_t);
             if (owner != nullptr && MapsSpecialized() && reinterpret_cast<std::uintptr_t>(payload.data()) % alignof(std::uint32_t) == 0) {
-                words = SharedSpirv(std::move(owner), std::span(reinterpret_cast<const std::uint32_t*>(payload.data()), count));
+                words = SharedSpirv(std::move(owner), std::span(reinterpret_cast<const std::uint32_t*>(payload.data()), count), true);
                 return LoadStatus::Loaded;
             }
             std::vector<std::uint32_t> copied(count);
@@ -2295,7 +2299,7 @@ public:
         if (mapped == nullptr) return nullptr;
         auto persisted = std::make_shared<CompiledVariant>();
         const auto bytes = mapped->Bytes();
-        if (DecodeEntry(bytes, key, *persisted, std::move(mapped)) != LoadStatus::Loaded) return nullptr;
+        if (DecodeEntry(bytes, key, *persisted, std::move(mapped), true) != LoadStatus::Loaded) return nullptr;
         ReleaseMapped(persisted->artifact.spirv);
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
@@ -3054,11 +3058,11 @@ std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const Compile
     return file;
 }
 
-LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner) {
+LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner, bool mapped) {
     std::span<const std::byte> payload;
     const auto status = unwrapEntry(file, key, payload);
     if (status != LoadStatus::Loaded) return status;
-    Reader reader(payload, std::move(owner));
+    Reader reader(payload, std::move(owner), mapped);
     CompiledVariant decoded;
     decodeArtifact(reader, decoded.artifact);
     decodeInfo(reader, decoded.info);
