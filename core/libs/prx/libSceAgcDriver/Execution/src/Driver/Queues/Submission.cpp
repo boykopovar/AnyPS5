@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -1144,7 +1145,10 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const bool unorderedFlip = cpuFlip && !flipsInOrder && !APS5_ENABLE_TIMING_LOG && !Graphics::AbConfigured() && !submitsQueue0();
     if (queue == 0 && !cpuFlip) submitsQueue0() = true;
     GuestMemory::CheckRange(packet, sizeof(Packet), alignof(Packet));
-    const auto descriptor = *packet;
+    Packet descriptor{};
+    if (!GuestCopyIn_nid_no_patch(&descriptor, packet, sizeof(descriptor))) {
+        throw std::runtime_error("AGC driver: unreadable submission packet");
+    }
     require(descriptor.flags == 0, "nonzero submission flags are not implemented");
     SubmitCall call(queue, static_cast<std::size_t>(descriptor.dw_num));
     Submission submission{};
