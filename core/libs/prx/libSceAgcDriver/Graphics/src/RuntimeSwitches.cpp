@@ -41,6 +41,8 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_STAGE_POOL_REUSE",
     "APS5_INDEX_IN_PLACE_BEHIND_WRITER",
     "APS5_WIDE_LIBRARY_KEYS",
+    "APS5_DIRECT_BATCHES",
+    "APS5_NO_STREAMED_PUSH_DESCRIPTORS",
     "APS5_NO_DISPATCH_RELOCATION",
     "APS5_NO_MOVED_RECIPES",
     "APS5_NO_FINISHER_PREPARE",
@@ -96,6 +98,8 @@ struct SwitchValues {
             std::getenv("APS5_NO_STAGE_POOL_REUSE") != nullptr,
             std::getenv("APS5_INDEX_IN_PLACE_BEHIND_WRITER") != nullptr,
             std::getenv("APS5_WIDE_LIBRARY_KEYS") != nullptr,
+            std::getenv("APS5_DIRECT_BATCHES") != nullptr,
+            std::getenv("APS5_NO_STREAMED_PUSH_DESCRIPTORS") != nullptr,
             std::getenv("APS5_NO_DISPATCH_RELOCATION") != nullptr,
             std::getenv("APS5_NO_MOVED_RECIPES") != nullptr,
             std::getenv("APS5_NO_FINISHER_PREPARE") != nullptr,
@@ -197,6 +201,12 @@ bool InArm(const AbSchedule::Arm& arm, RuntimeSwitch id) {
 
 namespace RuntimeSwitches {
 
+namespace {
+
+std::atomic<std::uint64_t> generation{0};
+
+}
+
 const char* Name(RuntimeSwitch id) {
     return SwitchNames.at(static_cast<std::size_t>(id));
 }
@@ -206,7 +216,11 @@ bool Set(RuntimeSwitch id) {
 }
 
 void Assign(RuntimeSwitch id, bool set) {
-    Values().set.at(static_cast<std::size_t>(id)).store(set, std::memory_order_relaxed);
+    if (Values().set.at(static_cast<std::size_t>(id)).exchange(set, std::memory_order_relaxed) != set) generation.fetch_add(1, std::memory_order_release);
+}
+
+std::uint64_t Generation() {
+    return generation.load(std::memory_order_acquire);
 }
 
 void AssignFromProfile(RuntimeSwitch id) {

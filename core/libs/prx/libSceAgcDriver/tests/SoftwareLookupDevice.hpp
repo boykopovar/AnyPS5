@@ -3,6 +3,7 @@
 
 #include "DeviceImageTableAbi.hpp"
 #include "BindlessImageAbi.hpp"
+#include "FakeHandles.hpp"
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
@@ -82,7 +83,8 @@ inline std::uint64_t StaleSlots() {
 template<typename THandle>
 THandle Handle() {
     const auto value = State().next++;
-    if constexpr (std::is_pointer_v<THandle>) return reinterpret_cast<THandle>(static_cast<std::uintptr_t>(value));
+    if constexpr (std::is_same_v<THandle, VkCommandBuffer>) return FakeCommandBuffer(static_cast<std::uintptr_t>(value));
+    else if constexpr (std::is_pointer_v<THandle>) return reinterpret_cast<THandle>(static_cast<std::uintptr_t>(value));
     else return static_cast<THandle>(value);
 }
 
