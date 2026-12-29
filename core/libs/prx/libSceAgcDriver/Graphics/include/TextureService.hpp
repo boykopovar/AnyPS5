@@ -222,7 +222,7 @@ public:
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
-    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
+    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder, std::uint64_t guestDispatch = 0);
     void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
@@ -256,6 +256,7 @@ private:
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
         std::uint64_t lastUsed = 0;
+        std::uint64_t servedDispatch = 0;
         std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
@@ -432,7 +433,7 @@ private:
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);
 void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRegistration> tables);
-void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
+void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables, std::uint64_t guestDispatch = 0);
 std::uint64_t BindlessOldPathNanoseconds();
 void AddBindlessOldPathNanoseconds(std::uint64_t nanoseconds);
 bool BindlessStatsRequested();

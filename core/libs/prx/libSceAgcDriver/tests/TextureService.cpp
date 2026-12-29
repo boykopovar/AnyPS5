@@ -4065,6 +4065,37 @@ void perUseGainTests(const Device& device) {
     std::cout << "per-use gain: an entry re-proved as per-use with the same view is refreshed at the next serve\n";
 }
 
+void guestDispatchTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 1u))};
+    const std::array<std::uint64_t, 2> both{first[0], service.Register(fixture.Registration(1u, 1u))};
+    const auto expect = [&](std::span<const std::uint64_t> tables, std::uint64_t guestDispatch, std::uint64_t checked, std::uint64_t stale, const std::string& what) {
+        const auto before = service.Totals();
+        service.Serve(tables, recorder, guestDispatch);
+        const auto after = service.Totals();
+        Require(after.servedChecked - before.servedChecked == checked && after.servedStale - before.servedStale == stale, what + ": " + std::to_string(after.servedChecked - before.servedChecked) + " checked and " + std::to_string(after.servedStale - before.servedStale) + " stale");
+    };
+    const auto surface = fixture.resolver->Surface(fixture.records[0].image);
+    expect(first, 1u, 1u, 0u, "first part of a dispatch");
+    const auto slot = service.Find(fixture.Key(0u)).value().slot;
+    fixture.memory->Touch(surface, TextureService::PageBytes);
+    expect(first, 1u, 0u, 0u, "second part of the same dispatch");
+    Require(service.Find(fixture.Key(0u)).value().slot == slot, "a part changed an image its dispatch already uses");
+    expect(both, 1u, 1u, 0u, "part that adds a table");
+    expect(first, 2u, 1u, 1u, "first part of the next dispatch");
+    fixture.memory->Touch(surface, TextureService::PageBytes);
+    expect(first, 0u, 1u, 1u, "serve outside a split dispatch");
+    expect(first, 0u, 1u, 0u, "second serve outside a split dispatch");
+    recorder.Sync();
+    std::cout << "split dispatch: its parts check each table once, the next dispatch checks it again\n";
+}
+
 void surfaceRangeTests(const Device& device) {
     struct Served {
         std::uint64_t rebuilds = 0;
@@ -7728,6 +7759,7 @@ int main(int argc, char** argv) {
         failedSamplerServeRetryTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
+        guestDispatchTests(*device);
         surfaceRangeTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

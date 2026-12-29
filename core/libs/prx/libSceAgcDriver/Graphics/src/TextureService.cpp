@@ -178,12 +178,12 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
     for (const auto& registration : tables) static_cast<void>(context.textureService->Register(registration));
 }
 
-void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
+void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables, std::uint64_t guestDispatch) {
     if (context.textureService == nullptr) return;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
-    context.textureService->Serve(served, recorder);
+    context.textureService->Serve(served, recorder, guestDispatch);
 }
 
 bool BindlessStatsRequested() {
@@ -1918,7 +1918,7 @@ void TextureService::checkMapping(Recorder& recorder) {
     mappingSerial = serial;
 }
 
-void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
+void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder, std::uint64_t guestDispatch) {
     Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
     const auto started = std::chrono::steady_clock::now();
     {
@@ -1932,6 +1932,12 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
             Require(found != tables.end(), "the texture service was asked to serve a table it does not hold (unregistered or unmapped)");
             found->second.lastUsed = serial;
         }
+        std::vector<std::uint64_t> unread;
+        for (const auto id : served) {
+            const auto& tracked = tables.at(id);
+            if (guestDispatch == 0u || tracked.servedDispatch != guestDispatch || tracked.state != TableState::Done) unread.push_back(id);
+        }
+        const auto isUnread = [&](std::uint64_t id) { return std::ranges::find(unread, id) != unread.end(); };
         serving.assign(served.begin(), served.end());
         serveSerial = serial;
         ++victimEpoch;
@@ -1942,19 +1948,20 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                     tracked.unmapped = false;
                     tracked.state = TableState::Queued;
                 }
-                if (tracked.state == TableState::Done) redecode(tracked, lock);
-                else prepareServedTable(tracked, lock);
+                if (tracked.state != TableState::Done) prepareServedTable(tracked, lock);
+                else if (isUnread(id)) redecode(tracked, lock);
             }
             for (const auto id : served) {
                 auto& tracked = tables.at(id);
                 if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
                 if (tracked.state == TableState::Done && tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
-                revalidateServed(tracked, recorder, lock);
+                if (isUnread(id)) revalidateServed(tracked, recorder, lock);
                 completeSamplers(tracked, recorder, lock, false);
             }
             resolveMisses(recorder, lock);
-            refreshPerUse(served, recorder, lock);
+            if (served.empty() || !unread.empty()) refreshPerUse(unread, recorder, lock);
             for (const auto id : served) completeSamplers(tables.at(id), recorder, lock, true);
+            for (const auto id : unread) tables.at(id).servedDispatch = guestDispatch;
             retireNow(recorder);
         } catch (...) {
             if (!lock.owns_lock()) lock.lock();
