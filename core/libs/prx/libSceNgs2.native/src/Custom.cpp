@@ -372,18 +372,16 @@ static void SetCustomUserFxParam(Ngs2Voice& voice, std::uint32_t index, const Ng
     fx.flags |= 2;
 }
 
-int Ngs2ApplyCustomGainParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& header) {
-    auto index = header.id & 0xff;
-    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
-        if (index == 0) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
+std::uint32_t Ngs2CustomGainIndex(const Ngs2Voice& voice, std::uint32_t id) {
+    auto index = id & 0xffu;
+    if (PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
         index--;
     }
-    if (index >= voice.rack->customModuleIds.size()) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
-    if (voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_GAIN) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
-    const auto& param = ParamAs<Ngs2CustomVoiceGainParam>(header);
-    std::copy(std::begin(param.gain), std::end(param.gain), voice.customGain[index].target.begin());
-    voice.customGain[index].configured = true;
-    return SCE_NGS2_OK;
+    if (index >= voice.rack->customModuleIds.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_GAIN) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    return index;
 }
 
 static void RefreshHasSamples(Ngs2Voice& voice) {
@@ -731,12 +729,8 @@ static void ProcessChannelMixer(Ngs2Voice& voice, std::size_t module, std::uint3
 }
 
 Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
-    auto index = param.id & 0xffu;
+    const auto index = param.id & 0xffu;
     if ((index & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Convolution parameter position bits 5 to 7 are not implemented");
-    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && !PS4_LIBRARY) {
-        if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-        --index;
-    }
     if (index >= voice.customConvolution.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
         throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
     }
@@ -781,6 +775,13 @@ const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, c
 
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     const auto rackId = voice.rack->rackId;
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
+        const auto index = Ngs2CustomGainIndex(voice, param.id);
+        const auto& gain = ParamAs<Ngs2CustomVoiceGainParam>(param);
+        std::copy(std::begin(gain.gain), std::end(gain.gain), voice.customGain[index].target.begin());
+        voice.customGain[index].configured = true;
+        return;
+    }
     if (Ngs2IsMasteringModuleParam(voice, param.id)) {
         ApplyMasteringModuleParam(voice, param);
         return;
@@ -813,7 +814,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER) {
         auto index = param.id & 0xff;
-        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
             if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
             index--;
         }
@@ -877,8 +878,6 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
         const auto index = param.id & 0x1f;
         const auto& modules = voice.rack->customModuleIds;
-        if (index >= modules.size()) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-        if (modules[index] != SCE_NGS2_CUSTOM_MODULE_ID_FILTER) throw std::runtime_error("NGS2: a custom filter param naming a module other than a filter is not implemented");
         if (param.size < sizeof(Ngs2CustomVoiceFilterParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
         const auto& custom = reinterpret_cast<const Ngs2CustomVoiceFilterParam&>(param);
         if (custom.type >= 1 && custom.type <= 11 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && voice.customBuffers.empty() &&
@@ -925,7 +924,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
             throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
         }
         auto index = param.id & 0x1f;
-        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
             if (index == 0 || index - 1 >= voice.customUserFx.size()) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
             index--;
         }

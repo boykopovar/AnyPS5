@@ -304,16 +304,18 @@ class PerformanceCompareTests(unittest.TestCase):
                     self.assertIn("after.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped",
                                   result.stderr)
 
-    def test_unbound_draws_and_thread_event_loss_are_reported_independently(self):
-        self.candidate.update(trace_dropped=True, owned_draw_counts={"OwnedDraw.unbound": 3})
-        for lost in (False, True):
-            with self.subTest(lost=lost):
-                if lost:
-                    self.candidate["trace_dropped_threads"] = {"worker": {"events_lost": 2}}
-                report = performance_compare.compare(self.baseline, self.candidate)
-                notes = "\n".join(report["notes"])
-                self.assertIn("candidate: 3 unbound", notes)
-                self.assertEqual("candidate: trace events were dropped" in notes, lost)
+    def test_unbound_counts_and_thread_event_loss_are_reported_independently(self):
+        for draw, storage in ((3, 0), (0, 2), (3, 2)):
+            for lost in (0, 2):
+                with self.subTest(draw=draw, storage=storage, lost=lost):
+                    candidate = dict(self.candidate, trace_dropped=True, owned_draw_counts={"OwnedDraw.unbound": draw},
+                                     owned_storage_counts={"OwnedStorage.unbound": storage})
+                    if lost:
+                        candidate["trace_dropped_threads"] = {"worker": {"events_lost": lost}}
+                    notes = "\n".join(performance_compare.compare(self.baseline, candidate)["notes"])
+                    self.assertEqual("candidate: 3 unbound draw" in notes, bool(draw))
+                    self.assertEqual("candidate: 2 unbound storage" in notes, bool(storage))
+                    self.assertEqual("candidate: trace events were dropped" in notes, bool(lost))
 
     def test_legacy_trace_loss_warning_is_preserved_without_thread_details(self):
         for dropped in (False, True):
@@ -345,6 +347,7 @@ class PerformanceCompareTests(unittest.TestCase):
             (("presents",), 64),
             (("graphics_track", "Graphics.Copy"), 64),
             (("owned_draw_counts", "OwnedDraw.unbound"), 64),
+            (("owned_storage_counts", "OwnedStorage.unbound"), 64),
         )
         for path, bits in fields:
             for value in (1 << bits, (1 << bits) + 1, 10**100):
@@ -908,6 +911,15 @@ def write_ppm(path, width, height, rgb_bytes):
 
 
 class FrameIntervalSummaryTests(unittest.TestCase):
+    def test_one_pct_low_reports_the_samples_it_averages(self):
+        for count, samples in ((100, 1), (101, 2)):
+            with self.subTest(count=count):
+                intervals = [10.0] * (count - samples) + [40.0, 60.0][-samples:]
+                summary = performance_compare.summarize_frame_intervals(intervals)
+                self.assertEqual(summary["one_pct_low_samples"], samples)
+                slowest = sorted(intervals)[-samples:]
+                self.assertAlmostEqual(summary["one_pct_low_fps"], 1000.0 / (sum(slowest) / samples))
+
     def test_summarize_tails_one_pct_low_and_hitches(self):
         intervals = [16.0] * 196 + [40.0, 55.0, 120.0, 200.0]
         summary = performance_compare.summarize_frame_intervals(intervals)
@@ -965,6 +977,24 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             replay_json = Path(directory) / "replay.json"
             replay_json.write_text(json.dumps({"frame_ms": {"each": [16.0, 17.0, 20.0]}}), encoding="utf-8")
             self.assertEqual(performance_compare.load_frame_intervals(replay_json), [16.0, 17.0, 20.0])
+
+            quoted_jsonl = Path(directory) / "quoted.jsonl"
+            quoted_jsonl.write_text(
+                '{"frame_ms": 16.0, "log": "[FrameTiming] frame=9 flip_interval_ms=160.0"}\n'
+                '{"frame_ms": 18.0}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(performance_compare.load_frame_intervals(quoted_jsonl), [16.0, 18.0])
+
+            quoted_array = Path(directory) / "quoted.json"
+            quoted_array.write_text(json.dumps([{"frame_ms": 16.0, "log": "[FrameTiming] flip_interval_ms=160.0"}]),
+                                    encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "interval\\[0\\] must be a number"):
+                performance_compare.load_frame_intervals(quoted_array)
+
+            prefixed_log = Path(directory) / "prefixed.log"
+            prefixed_log.write_text("stderr: [FrameTiming] frame=1 flip_interval_ms=16.500\n", encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(prefixed_log), [16.5])
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

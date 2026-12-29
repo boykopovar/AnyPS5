@@ -98,6 +98,7 @@ struct SpirvSwizzleSelector {
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::uint32_t ownExtent = 0;
     std::array<SpirvSwizzleSelector, 4> swizzle{};
     std::uint32_t modeSelector = 0;
     std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
@@ -176,9 +177,11 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    bool laneReadShuffle = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
@@ -256,6 +259,8 @@ struct SpirvEmitterState {
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
     std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t bufferElementOverride = 0;
+    std::uint32_t bufferByteOffsetOverride = 0;
     std::uint32_t nestedRegionDepth = 0;
     std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
@@ -289,6 +294,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, std::unordered_map<std::uint32_t, std::uint32_t>> flattenedSrtLoads;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
+    std::uint32_t pointSampleSnapFunction = 0;
     bool integerInterpolation = false;
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
@@ -423,6 +429,7 @@ struct SpirvEmitterState {
     std::uint32_t cachedSpannedWaveBase6 = 0;
     std::uint32_t perVertexVariable = 0;
     std::uint32_t barycentricReciprocalWVariable = 0;
+    std::uint32_t sampleOffsetTable = 0;
     std::uint32_t pointSizeVariable = 0;
     std::uint32_t clipDistanceVariable = 0;
     std::optional<std::uint32_t> zeroPositionClipIndex;

@@ -206,16 +206,6 @@ bool LayoutArabic(FontStringData& data) {
     return true;
 }
 
-bool IsRightToLeftLetter(std::uint32_t code) {
-    return (code >= 0x0590u && code <= 0x08FFu) || (code >= 0xFB1Du && code <= 0xFDFFu) || (code >= 0xFE70u && code <= 0xFEFFu) ||
-           (code >= 0x10800u && code <= 0x10FFFu) || (code >= 0x1E800u && code <= 0x1EFFFu);
-}
-
-bool IsDirectionNeutral(std::uint32_t code) {
-    return code < 0x41u || (code >= 0x5Bu && code <= 0x60u) || (code >= 0x7Bu && code <= 0xBFu) || code == 0xD7u || code == 0xF7u ||
-           (code >= 0x2000u && code <= 0x2BFFu) || (code >= 0x3000u && code <= 0x3004u) || (code >= 0xFF00u && code <= 0xFF20u);
-}
-
 std::uint32_t DefaultStringForm(const std::vector<FontTextCharacter>& characters) {
     std::uint32_t isolateDepth = 0;
     for (const FontTextCharacter& character : characters) {
@@ -229,10 +219,9 @@ std::uint32_t DefaultStringForm(const std::vector<FontTextCharacter>& characters
             continue;
         }
         if (isolateDepth != 0) continue;
-        if ((code >= 0x0660u && code <= 0x066Cu) || (code >= 0x06F0u && code <= 0x06F9u)) continue;
-        if (code == 0x200Eu) return WRITING_FORM_HORIZONTAL_LTR;
-        if (code == 0x200Fu || IsRightToLeftLetter(code)) return WRITING_FORM_HORIZONTAL_RTL;
-        if (!IsDirectionNeutral(code)) return WRITING_FORM_HORIZONTAL_LTR;
+        const auto direction = u_charDirection(static_cast<UChar32>(code));
+        if (direction == U_LEFT_TO_RIGHT) return WRITING_FORM_HORIZONTAL_LTR;
+        if (direction == U_RIGHT_TO_LEFT || direction == U_RIGHT_TO_LEFT_ARABIC) return WRITING_FORM_HORIZONTAL_RTL;
     }
     return WRITING_FORM_HORIZONTAL_LTR;
 }

@@ -40,16 +40,7 @@ def unsigned_count(value, name, bits=64, minimum=0):
         raise ValueError(f"{name} must be an unsigned {bits}-bit integer of at least {minimum}")
 
 
-def validate(summary):
-    for key in ("commit", "trace", *CONTEXT):
-        if not isinstance(summary.get(key), str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_STRINGS:
-        if key in summary and not isinstance(summary[key], str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_INTEGERS:
-        if key in summary:
-            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+def validate_trace_drops(summary):
     if type(summary.get("trace_dropped")) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     if "trace_dropped_threads" in summary:
@@ -65,6 +56,19 @@ def validate(summary):
                 raise ValueError(f"trace_dropped_threads.{name}.events_lost must be a non-negative integer")
             if not summary["trace_dropped"] and (thread.get("events_lost", 0) or thread.get("totals_full", False)):
                 raise ValueError(f"trace_dropped_threads.{name} disagrees with trace_dropped")
+
+
+def validate(summary):
+    for key in ("commit", "trace", *CONTEXT):
+        if not isinstance(summary.get(key), str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_STRINGS:
+        if key in summary and not isinstance(summary[key], str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_INTEGERS:
+        if key in summary:
+            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+    validate_trace_drops(summary)
     if "dirty" not in summary or (summary["dirty"] is not None and type(summary["dirty"]) is not bool):
         raise ValueError("dirty must be a boolean or null")
     env = summary.get("env")
@@ -95,7 +99,7 @@ def validate(summary):
             raise ValueError(f"{field} must be an object")
         for name, value in phases.items():
             number(value, f"{field}.{name}")
-    for field in ("graphics_track", "owned_draw_counts"):
+    for field in ("graphics_track", "owned_draw_counts", "owned_storage_counts"):
         counters = summary.get(field, {})
         if not isinstance(counters, dict) or any(not isinstance(name, str) for name in counters):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
@@ -201,6 +205,18 @@ def phase_per_present(summary, name):
     return total / summary["presents"] if total is not None else None
 
 
+def unbound_counts(summary):
+    counts = {"draw": summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0),
+              "storage": summary.get("owned_storage_counts", {}).get("OwnedStorage.unbound", 0)}
+    return {kind: count for kind, count in counts.items() if count}
+
+
+def has_event_loss(summary):
+    threads = summary.get("trace_dropped_threads", {}).values()
+    explained = unbound_counts(summary) or any(thread.get("totals_full", False) for thread in threads)
+    return summary["trace_dropped"] and (not explained or any(thread.get("events_lost", 0) for thread in threads))
+
+
 def compare(baseline, candidate):
     metrics = {f"frame_ms.{key}": delta(baseline["frame_ms"][key], candidate["frame_ms"][key])
                for key in PERCENTILES}
@@ -244,10 +260,9 @@ def compare(baseline, candidate):
         totals_full = any(thread.get("totals_full", False) for thread in threads.values())
         if totals_full:
             notes.append(f"{label}: phase totals are incomplete because a thread's totals table overflowed.")
-        unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
-        if unbound:
-            notes.append(f"{label}: {unbound} unbound draw counts could not be attributed.")
-        if summary["trace_dropped"] and ((not threads and not unbound) or any(thread.get("events_lost", 0) for thread in threads.values())):
+        for kind, count in unbound_counts(summary).items():
+            notes.append(f"{label}: {count} unbound {kind} counts could not be attributed.")
+        if has_event_loss(summary):
             if totals_full:
                 notes.append(f"{label}: trace events were dropped; the event trace is incomplete.")
             else:
@@ -272,7 +287,7 @@ def load_frame_intervals(path):
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
     parsed_whole_json = False
-    if stripped[0] in "[{" and "[FrameTiming]" not in stripped:
+    if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -306,14 +321,6 @@ def load_frame_intervals(path):
             item = line.strip()
             if not item or item.startswith("#"):
                 continue
-            if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
-                continue
             if item.startswith("{"):
                 try:
                     record = json.loads(item, object_pairs_hook=unique_json_object)
@@ -327,6 +334,15 @@ def load_frame_intervals(path):
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
+                continue
+            if "[FrameTiming]" in item:
+                match = FRAME_TIMING_INTERVAL.search(item)
+                if match:
+                    try:
+                        raw_values.append(float(match.group(1)))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
@@ -384,6 +400,7 @@ def summarize_frame_intervals(intervals_ms):
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
         "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
         "hitches_50ms_per_min": hitches_50ms / minutes,
