@@ -701,10 +701,12 @@ public:
     bool ReadyToReadUnlocked() {
         if (!SwitchToReadingUnlocked()) return false;
 #ifdef _WIN32
-        return std::feof(GetHandle()) == 0;
+        const bool ended = std::feof(GetHandle()) != 0;
 #else
-        return feof_unlocked(GetHandle()) == 0;
+        const bool ended = feof_unlocked(GetHandle()) != 0;
 #endif
+        if (ended) RefreshUnlockedStatus();
+        return !ended;
     }
 
     bool ReadyToRead() {
