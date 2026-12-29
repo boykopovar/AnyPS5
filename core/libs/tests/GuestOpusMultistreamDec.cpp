@@ -74,6 +74,42 @@ bool ThrowsRuntimeError(Fn&& fn) {
     return false;
 }
 
+void CheckTimeouts(const std::uint32_t* context) {
+    constexpr int frame = 960;
+    constexpr unsigned char mapping[2]{0, 1};
+    std::vector<std::uint8_t> state(0x290);
+    std::vector<std::uint8_t> floatState(0x290);
+    REQUIRE(sceOpusMultistreamDecCreateEx(context, state.data(), 48000, 2, 0, 1, 1) == 0);
+    REQUIRE(sceOpusMultistreamDecCreateEx(context, floatState.data(), 48000, 2, 0, 1, 1) == 0);
+    int error = OPUS_OK;
+    OpusMSDecoder* reference = opus_multistream_decoder_create(48000, 2, 1, 1, mapping, &error);
+    OpusMSDecoder* floatReference = opus_multistream_decoder_create(48000, 2, 1, 1, mapping, &error);
+    REQUIRE(reference != nullptr && floatReference != nullptr);
+    std::vector<std::int16_t> pcm(frame * 2), expected(frame * 2);
+    std::vector<float> floats(frame * 2), expectedFloats(frame * 2);
+    const int pcmBytes = static_cast<int>(pcm.size() * sizeof(std::int16_t));
+    const int floatBytes = static_cast<int>(floats.size() * sizeof(float));
+    const auto packets = EncodeSurroundFrames(48000, 2, frame, 3, {16000.0, 8000.0});
+    std::uint32_t batch = 0xA5A5A5A5u;
+    for (const std::uint32_t timeout : {0u, 1000u, 0xFFFFFFFFu}) {
+        for (std::size_t index = 0; index <= packets.size(); ++index) {
+            const bool lost = index == packets.size();
+            const std::uint8_t* data = lost ? nullptr : packets[index].data();
+            const std::uint32_t bytes = lost ? 0u : static_cast<std::uint32_t>(packets[index].size());
+            pcm.assign(pcm.size(), 12345);
+            floats.assign(floats.size(), 2.0f);
+            REQUIRE(opus_multistream_decode(reference, data, static_cast<opus_int32>(bytes), expected.data(), frame, 0) == frame);
+            REQUIRE(opus_multistream_decode_float(floatReference, data, static_cast<opus_int32>(bytes), expectedFloats.data(), frame, 0) == frame);
+            REQUIRE(sceOpusMultistreamDecDecodeWithPriorityAndTimeout(state.data(), data, bytes, pcm.data(), pcmBytes, 40, timeout, &batch) == pcmBytes);
+            REQUIRE(sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(floatState.data(), data, bytes, floats.data(), floatBytes, 40, timeout, &batch) == floatBytes);
+            REQUIRE(pcm == expected && floats == expectedFloats && batch == 0xA5A5A5A5u);
+        }
+    }
+    opus_multistream_decoder_destroy(reference);
+    opus_multistream_decoder_destroy(floatReference);
+    REQUIRE(sceOpusMultistreamDecDestroy(state.data()) == 0 && sceOpusMultistreamDecDestroy(floatState.data()) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -86,6 +122,8 @@ int main() {
 
     REQUIRE(ThrowsRuntimeError([&] { sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 6, 1, 4, 2); }));
     REQUIRE(ThrowsRuntimeError([&] { sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 2, 0, 2, 0); }));
+
+    CheckTimeouts(&context);
 
     REQUIRE(sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 2, 0, 1, 1) == 0);
 
@@ -107,17 +145,6 @@ int main() {
     const int bytesHugeCap = sceOpusMultistreamDecDecode(
         state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), 1024 * 1024 * 1024);
     REQUIRE(bytesHugeCap == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
-
-    std::uint32_t batch = 0xA5A5A5A5u;
-    for (const std::uint32_t timeout : {0u, 1000u, 0xFFFFFFFFu}) {
-        const auto& packet = stereoPackets.back();
-        const auto packetBytes = static_cast<std::uint32_t>(packet.size());
-        REQUIRE(sceOpusMultistreamDecDecodeWithPriorityAndTimeout(state.data(), packet.data(), packetBytes, pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, timeout, &batch) ==
-                static_cast<int>(pcm16.size() * sizeof(std::int16_t)));
-        REQUIRE(sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(state.data(), packet.data(), packetBytes, pcmFloat.data(), static_cast<std::int32_t>(pcmFloat.size() * sizeof(float)), 40, timeout, &batch) ==
-                static_cast<int>(pcmFloat.size() * sizeof(float)));
-        REQUIRE(batch == 0xA5A5A5A5u && ChannelRms(pcmFloat, 2, 0, 320) > 0.25 && ChannelRms(pcmFloat, 2, 1, 320) < 0.05);
-    }
 
     std::int32_t finalRange = 0;
     REQUIRE(sceOpusMultistreamDecCtl(state.data(), OPUS_GET_FINAL_RANGE_REQUEST, &finalRange) == 0 && finalRange != 0);
