@@ -174,8 +174,8 @@ void Run(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Program& 
 
 int Test(const std::shared_ptr<AgcDriver::VulkanDevice>& device) {
     const auto context = device->graphicsContext();
-    if (context.recorder == nullptr || context.hostImportAlignment == 0) {
-        std::puts("skipped, host imports are unavailable: vertices behind a pending GPU writer are read in place from one");
+    if (context.recorder == nullptr || context.hostImportAlignment == 0 || !context.hostPointerImport) {
+        std::puts("skipped, host-pointer imports are unavailable: vertices behind a pending GPU writer are read in place from one");
         return VulkanTestSkipped;
     }
     void* block = AllocateWatched(BlockBytes, BlockBytes);
