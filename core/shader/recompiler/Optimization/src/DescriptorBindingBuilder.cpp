@@ -129,6 +129,17 @@ bool NormalizedImageFormat(IrBufferFormat format) {
     }
 }
 
+std::uint32_t UnsetFormatImageOnes(const ImageResource& image, const DescriptorValue& descriptor) {
+    const auto format = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    const auto type = (descriptor.dwords[3] >> 28u) & 0xfu;
+    if (image.depthCompare || (format != 0u && format != 0x1ffu) || type < 8u || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return 0u;
+    std::uint32_t components = 0u;
+    for (std::uint32_t component = 0u; component < 4u; ++component) {
+        if (((descriptor.dwords[3] >> (component * 3u)) & 7u) == 1u) components |= static_cast<std::uint32_t>(PipelineSpecialization::ImageComponentConstant::IntegerOne) << (component * PipelineSpecialization::ImageComponentBits);
+    }
+    return components;
+}
+
 std::uint32_t SampledImageFlags(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::size_t index, const ImageResource& mode) {
     if (mode.resourceClass != ImageResourceClass::Sampled || mode.packed || mode.r128 || mode.depthCompare || mode.depthBits || mode.depthUnorm16 || mode.srgbDecode || (mode.emulatedCompare & EmulatedCompare::Enabled) != 0u || mode.byElements != 0u || mode.byComponents != 0u || mode.conversionFormat != IrBufferFormat::Invalid || mode.packedFormat != IrBufferFormat::Invalid) return 0u;
     if (mode.numericClass != IrTextureNumericClass::Float && mode.numericClass != IrTextureNumericClass::Uint && mode.numericClass != IrTextureNumericClass::Sint) return 0u;
@@ -335,7 +346,7 @@ struct UnnormalizedProof {
     std::vector<std::uint32_t> halfBorderAxes;
 };
 
-UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::span<const std::uint32_t> imageModes) {
+UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint32_t> imageModes) {
     UnnormalizedProof proof{std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.images.size()), std::vector<bool>(info.samplers.size()), std::vector<bool>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size()), std::vector<std::uint32_t>(info.samplers.size())};
     const auto modeOf = [&](std::uint32_t image) { return info.images.at(image).table == NoTable ? imageModes[image] : ResourceMaterializer::RuntimeImageMode(info.images.at(image), snapshot.images.at(image), info.runtimeImageModes.at(image)); };
     for (std::uint32_t r = 0; r < info.samplers.size(); r++) {
@@ -426,7 +437,7 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
         const auto mirrors = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 5u || clamp == 7u; };
         const auto halfBorder = [](std::uint32_t clamp) { return clamp == 4u || clamp == 5u; };
         proof.mirroredAxes[r] = (mirrors(clampX) ? 1u : 0u) | (mirrors(clampY) ? 2u : 0u);
-        proof.scaledSamplers[r] = proof.mirroredAxes[r] == 0u && SamplesScaledIfUnnormalized(sampler) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
+        proof.scaledSamplers[r] = proof.mirroredAxes[r] == 0u && SamplesScaledIfUnnormalized(sampler, stage == IrShaderStage::Compute) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
         proof.halfBorderAxes[r] = (halfBorder(clampX) ? 1u : 0u) | (halfBorder(clampY) ? 2u : 0u);
     }
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
@@ -709,7 +720,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     for (std::size_t index = 0; index < info.images.size(); ++index) {
         if (info.images[index].table == NoTable) imageModes[index] = DirectImageMode(info.images[index], snapshot.images.at(index), info.runtimeImageModes.at(index), nullImageModes);
     }
-    const auto unnormalized = ProveUnnormalized(info, snapshot, imageModes);
+    const auto unnormalized = ProveUnnormalized(info, stage, snapshot, imageModes);
     std::vector<std::uint32_t> pointStates(info.samplers.size(), 0u);
     for (std::uint32_t index = 0; index < info.samplers.size(); ++index) {
         if (PointRoundSampled(info.samplers[index])) {
@@ -722,7 +733,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         }
         if (FoldsTexelOffsets(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::FoldOffsetBase + index, unnormalized.samplers[index] || unnormalized.anisotropicSamplers[index] ? 1u : 0u});
         if (SamplesBaseLevelIfUnnormalized(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::UnnormalizedBaseLevelBase + index, unnormalized.samplers[index] ? 1u : 0u});
-        if (SamplesScaledIfUnnormalized(info.samplers[index])) {
+        if (SamplesScaledIfUnnormalized(info.samplers[index], stage == IrShaderStage::Compute)) {
             const auto& words = snapshot.samplers[index].dwords;
             const auto mode = unnormalized.scaledSamplers[index] ? (((words[2] >> 20u) & 3u) == 0u ? 2u : 1u) : 0u;
             plan.specialization.push_back({PipelineSpecialization::UnnormalizedScaledBase + index, mode == 0u ? 0u : mode | ((words[1] & 0xfffu) << 2u) | (((words[1] >> 12u) & 0xfffu) << 14u)});
@@ -752,7 +763,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             if (beyondThreshold && pair.sampler == index && info.images.at(pair.image).cube) fail("a guest sampler LOD bias beyond the sampler limit on a cube image is not implemented");
         }
         if (AppliesLodBiasInShader(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::SamplerLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
-        if ((info.samplers[index].uses & SamplerUseGatherLod) != 0u && info.samplers[index].table == NoTable) {
+        if ((info.samplers[index].uses & (SamplerUseGatherLod | SamplerUseOffset)) != 0u && info.samplers[index].table == NoTable) {
             const auto& words = snapshot.samplers.at(index).dwords;
             const auto mipNone = ((words[2] >> 26u) & 3u) == 0u;
             const auto state = SamplerMinLod(words[1]) | (SamplerMaxLod(words[1]) << 12u) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
@@ -904,7 +915,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     for (std::uint32_t index = 0; index < info.images.size(); ++index) {
         if (info.images[index].table == NoTable) {
             const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
-            const auto flags = SampledImageFlags(info, snapshot, index, mode);
+            const auto unset = UnsetFormatImageOnes(info.images[index], snapshot.images.at(index));
+            const auto flags = unset != 0u ? unset : SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
             if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (index >= plan.sampledImageState.size()) {

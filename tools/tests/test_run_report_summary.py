@@ -103,6 +103,21 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_summary_lists_graphics_warnings(self):
+        report = self.report("stop-none.json")
+        summary = render(report)
+        self.assertIn("Graphics warnings: 2 kinds", summary)
+        self.assertIn("  - image-results-dropped (214 times, first after 31.2 seconds)", summary)
+        self.assertIn("  - snapshot-changed (1 time, first after 44.75 seconds)", summary)
+        report["graphics"]["warnings"] = []
+        self.assertIn("Graphics warnings: none", render(report))
+        del report["graphics"]
+        self.assertNotIn("Graphics warnings", render(report))
+        for malformed in ([], {}, {"warnings": 3}, {"warnings": ["image-results-dropped"]}):
+            report["graphics"] = malformed
+            with self.assertRaises(ValueError):
+                render(report)
+
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
         report["coverage"]["milestones"] = False
@@ -176,6 +191,22 @@ class RunReportSummaryTests(unittest.TestCase):
                 del report["run"][flag]
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
+
+    def test_rejects_contradictory_clean_exit_and_stop_kind(self):
+        for fixture, exit_kind, stop_kind in (("stop-none.json", "crash", "none"),
+                                              ("stop-crash.json", "clean", "crash"),
+                                              ("zero-present.json", "abort", "none")):
+            with self.subTest(fixture=fixture, exit=exit_kind, stop=stop_kind):
+                report = self.report(fixture)
+                report["run"]["exit"] = exit_kind
+                report["stop"]["kind"] = stop_kind
+                with self.assertRaisesRegex(ValueError, "contradictory run outcome"):
+                    run_report_summary.triage_record(report)
+
+    def test_clean_exit_with_no_stop_is_still_accepted(self):
+        report = self.report("stop-none.json")
+        self.assertEqual(report["run"]["exit"], "clean")
+        self.assertEqual(run_report_summary.triage_record(report)[2][0][0], "clean")
 
     def test_rejects_another_report_format_or_version(self):
         for change in ({"format": "other"}, {"version": 2}, {"version": True}):

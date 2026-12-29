@@ -96,6 +96,16 @@ class CaptureEnvironment(unittest.TestCase):
                 self.assertTrue(child.keys().isdisjoint(removed))
                 self.assertEqual(child["APS5_PAD_REPLAY"], "scene.pad")
 
+    def test_bda_write_statistics_switch_is_removed_even_when_zero(self):
+        base = {"APS5_BDA_WRITE_STATS": "0", "APS5_BDA_EXECUTION_TRACE": "1"}
+        recipe = {"aps5_bda_write_stats": "1"}
+        environment, removed = performance_capture.clean_environment(base, recipe, ".", "seconds", (30, 10))
+        self.assertEqual(set(removed), {"APS5_BDA_WRITE_STATS", "aps5_bda_write_stats"})
+        self.assertNotIn("APS5_BDA_WRITE_STATS", environment)
+        self.assertNotIn("aps5_bda_write_stats", environment)
+        self.assertEqual(environment["APS5_BDA_EXECUTION_TRACE"], "1")
+        self.assertTrue(performance_capture.instrumentation_name("aps5_bda_write_stats"))
+
     def test_logging_overrides_are_removed_from_inherited_and_recipe_settings(self):
         base = {"APS5_LOG_SYNC": "0", "APS5_SAVEDATA_TRACE": "1"}
         recipe = {"aps5_log_timestamps": "1", "aps5_log_sync": "1"}
@@ -313,6 +323,20 @@ class InvalidTraces(CaptureFixture):
                 self.write_trace({"traceEvents": events})
                 self.assertEqual(self.capture_fixture(metadata_only=True)["state"], "ready")
                 self.assertEqual(self.capture_fixture()["state"], expected)
+
+    def test_contradictory_thread_names_are_rejected_before_loss_evidence(self):
+        self.write_summary()
+        def name(value):
+            return {"name": "thread_name", "ph": "M", "ts": 0.0, "pid": 42, "tid": 1, "args": {"name": value}}
+        for extra, expected in ((name("presenter"), "complete"), (name("gpu"), "invalid")):
+            with self.subTest(name=extra["args"]["name"]):
+                events = copy.deepcopy(self.trace["traceEvents"])
+                events.append(dict(extra))
+                self.write_trace({"traceEvents": events})
+                result = self.capture_fixture()
+                self.assertEqual(result["state"], expected, result.get("reason"))
+                if expected == "invalid":
+                    self.assertIn("named both 'presenter' and 'gpu'", result["reason"])
 
     def test_native_frame_times_match_summary(self):
         events = self.trace["traceEvents"]
@@ -549,6 +573,24 @@ class LossEvidence(CaptureFixture):
                 self.summary["trace_dropped_threads"] = {name: {"events_lost": count, "totals_full": False}}
                 self.write_summary(self.summary)
                 self.assertEqual(self.capture_fixture()["state"], expected)
+
+
+class AbScheduleWarnings(unittest.TestCase):
+    def test_active_ab_schedule_from_recipe_or_host_is_warned_and_kept(self):
+        base = {"APS5_AB": "5:APS5_NO_TARGET_MEMO"}
+        environment, removed = performance_capture.clean_environment(base, {}, ".", "seconds", (30, 10))
+        self.assertEqual(environment["APS5_AB"], "5:APS5_NO_TARGET_MEMO")
+        self.assertNotIn("APS5_AB", removed)
+        warnings = performance_capture.ab_schedule_warnings(environment)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("APS5_AB=5:APS5_NO_TARGET_MEMO", warnings[0])
+        recipe_set, _ = performance_capture.clean_environment({}, {"APS5_AB": "2:X"}, ".", "seconds", (30, 10))
+        self.assertEqual(len(performance_capture.ab_schedule_warnings(recipe_set)), 1)
+
+    def test_clean_profile_without_ab_or_with_disabled_ab_has_no_warning(self):
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_TRACE_SECONDS": "30:10"}), [])
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_AB": "0"}), [])
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_AB": " "}), [])
 
 
 if __name__ == "__main__":

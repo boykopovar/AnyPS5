@@ -264,6 +264,12 @@ def render(report, recipe=None):
     else:
         lines.append("Unsupported shader instructions: not collected")
 
+    if "graphics" in report:
+        warnings = diagnostic_entries(report, "graphics", "warnings")
+        lines.append(f"Graphics warnings: {count_text(len(warnings), 'kind') if warnings else 'none'}")
+        for item in warnings:
+            lines.append(f"  - {text(item.get('id'))} ({count_text(item.get('count', 0), 'time')}, first after {number_text(item.get('firstSeconds'))} seconds)")
+
     if recipe is not None:
         lines.extend(render_recipe(recipe, run.get("id")))
     if run.get("recovered"):
@@ -283,6 +289,9 @@ def validate_report(report):
     for key in ("game", "system", "run", "coverage", "missing", "shaders", "truncated", "stop"):
         if not isinstance(report.get(key), dict):
             raise ValueError(f"report field {key!r} must be an object")
+    graphics = report.get("graphics", {"warnings": []})
+    if not isinstance(graphics, dict) or "warnings" not in graphics:
+        raise ValueError("report field 'graphics' must be an object with 'warnings'")
     for key in ("milestones", "missing", "shaders", "unsupported"):
         if type(report["coverage"].get(key)) is not bool:
             raise ValueError(f"report field 'coverage.{key}' must be a boolean")
@@ -340,6 +349,8 @@ def triage_record(report, *, validate_red_zone=True):
                       ("none", "missing-function", "unsupported-shader", "unsupported-format", "crash", "assert", "other")),
         triage_choice(stop, "stop.reason", ("guest-exit", "quit-requested", "runtime-stop", "crash", "unclean-unknown", "other")),
     )
+    if (outcome[0] == "clean") != (outcome[2] == "none"):
+        raise ValueError("contradictory run outcome: a clean exit must have stop.kind 'none', and only a clean exit may")
     if not report["coverage"]["milestones"] and outcome[1] != "unknown":
         raise ValueError("report contains a recorded stage with coverage.milestones off")
     if "functions" not in report["missing"]:

@@ -96,6 +96,7 @@
 #include "prx/libSceJsc/include/WtfStringSearchExports.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -104,6 +105,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -111,6 +113,7 @@ namespace {
 using Jsc::WtfAbi::ASCIILiteral;
 using Jsc::WtfAbi::CodeUnitMatchFunction;
 using Jsc::WtfAbi::String;
+using Jsc::WtfAbi::StringDestroyFunction;
 using Jsc::WtfAbi::StringImpl;
 using Jsc::WtfAbi::StringVector;
 
@@ -120,6 +123,9 @@ constexpr std::size_t TailOffset = 20;
 constexpr unsigned OwnershipInternal = 0;
 constexpr unsigned OwnershipOwned = 1;
 constexpr unsigned OwnershipSubstring = 2;
+constexpr unsigned OwnershipExternal = 3;
+
+std::atomic<StringDestroyFunction> registeredStringDestroy{nullptr};
 
 struct AllocationHeader {
     void* raw;
@@ -201,10 +207,24 @@ String Empty() {
 
 void Deref(StringImpl* impl);
 
+unsigned Ownership(const StringImpl& impl) {
+    return impl.hashAndFlags & Jsc::WtfAbi::StringImplMaskBufferOwnership;
+}
+
+StringDestroyFunction RequiredDestroy(const StringImpl& impl) {
+    if (impl.hashAndFlags & Jsc::WtfAbi::StringImplFlagAtom) throw std::logic_error("WTF::StringImpl::destroy: atom strings are not modeled");
+    if (!(impl.hashAndFlags & Jsc::WtfAbi::StringImplFlagSymbol) && Ownership(impl) != OwnershipExternal) return nullptr;
+    const StringDestroyFunction destroy = registeredStringDestroy.load(std::memory_order_acquire);
+    if (!destroy) throw std::logic_error("WTF::StringImpl::destroy: symbol and external-buffer strings require libSceNKWebKit");
+    return destroy;
+}
+
 void Destroy(StringImpl* impl) {
-    if (impl->hashAndFlags & (Jsc::WtfAbi::StringImplFlagAtom | Jsc::WtfAbi::StringImplFlagSymbol))
-        throw std::logic_error("WTF::StringImpl::destroy: atom and symbol strings are not modeled");
-    switch (impl->hashAndFlags & Jsc::WtfAbi::StringImplMaskBufferOwnership) {
+    if (const StringDestroyFunction destroy = RequiredDestroy(*impl)) {
+        destroy(impl);
+        return;
+    }
+    switch (Ownership(*impl)) {
     case OwnershipInternal:
         break;
     case OwnershipOwned:
@@ -213,8 +233,6 @@ void Destroy(StringImpl* impl) {
     case OwnershipSubstring:
         Deref(*reinterpret_cast<StringImpl**>(reinterpret_cast<unsigned char*>(impl) + sizeof(StringImpl)));
         break;
-    default:
-        throw std::logic_error("WTF::StringImpl::destroy: external buffers are not modeled");
     }
     Deallocate(impl);
 }
@@ -366,8 +384,8 @@ String ReplaceCharacter(StringImpl& impl, char16_t pattern, Text replacement) {
 }
 
 void Assign(String& target, String&& value) {
-    Deref(target.impl);
-    target.impl = value.Release();
+    if (target.impl->refCount == 2) RequiredDestroy(*target.impl);
+    Deref(std::exchange(target.impl, value.Release()));
 }
 
 void ConstructFromLChars(String* self, const unsigned char* string) {
@@ -835,6 +853,10 @@ const String& APS5_VABI _ZN3WTF10nullStringEv() {
 const String& APS5_VABI _ZN3WTF11emptyStringEv() {
     static String* const value = new String(Ref(EmptyImpl()));
     return *value;
+}
+
+void RegisterStringDestroy_nid_no_patch(StringDestroyFunction destroy) {
+    registeredStringDestroy.store(destroy, std::memory_order_release);
 }
 
 }

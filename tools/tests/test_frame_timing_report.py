@@ -129,6 +129,15 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(report['frames'], 3)
         self.assertEqual(report['outliers'], [])
 
+    def test_outlier_cutoff_keeps_decimal_precision(self):
+        lines = [frame(1000, [], number=1, interval='16.0000000000000001'),
+                 frame(1016, [], number=2, interval='16.0000000000000002'),
+                 frame(1032, [], number=3, interval='16.0000000000000002')]
+        outliers = frame_timing_report.summarize(lines, outlier_limit=1)['outliers']
+        self.assertEqual([row['frame'] for row in outliers], [2])
+        self.assertEqual(outliers[0]['interval_ms'], 16.0)
+
+
     def test_outliers_reject_invalid_logged_intervals_with_line_number(self):
         for interval in ('', '1..2', '-1', 'NaN', 'sNaN', 'Infinity', '1e1000'):
             with self.subTest(interval=interval):
