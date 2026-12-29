@@ -268,6 +268,10 @@ int main() {
         Require(algorithm.final(digest, context) == 1 && algorithm.final(copyDigest, copy) == 1, "final of a copied context");
         Require(Hex(digest, algorithm.digestSize) == algorithm.expected[1] && !std::memcmp(digest, copyDigest, sizeof(digest)), "copied context digest");
         if (!wide) Require(num(context) == 0, "final clears the buffered count");
+        Require(algorithm.init(context) == 1, "overlap init");
+        Require(algorithm.update(context, "abc", 3) == 1, "overlap update");
+        Require(algorithm.final(context, context) == 1, "overlap final");
+        Require(Hex(context, algorithm.digestSize) == algorithm.expected[1], "overlap final preserves digest");
         RequireThrows([&] { algorithm.init(nullptr); }, "null context");
         RequireThrows([&] { algorithm.update(context, nullptr, 1); }, "null data");
         if (!wide) RequireThrows([&] { algorithm.final(nullptr, context); }, "null digest");
