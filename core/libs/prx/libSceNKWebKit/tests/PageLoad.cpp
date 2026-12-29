@@ -1663,6 +1663,60 @@ void TestDocumentsAProgramCanFind() {
         }
     }
 
+    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading;
+    int moments = 0;
+    const auto load = [&](Scene& scene, const char* text) {
+        const auto before = AllDocuments();
+        LoadBytes(scene, text, "text/plain", nullptr);
+        auto after = AllDocuments();
+        std::erase_if(after, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
+        Require(after.size() == 1);
+        loading = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(after.front());
+        scene.Turn();
+    };
+    const Scene::Hook isGivenUp = [&](Scene&) {
+        Require(typeOf(loading) == "text/html");
+        ++moments;
+    };
+    for (const Event event : {Policy, Start}) {
+        Scene scene("the content type of a document while its load ends with the process");
+        scene.ListenToNavigation(event == Policy);
+        scene.hooks[event] = [&](Scene& at) {
+            Require(typeOf(loading) == "text/plain");
+            WKPageTerminate(at.page);
+            isGivenUp(at);
+        };
+        load(scene, "ended");
+    }
+    Require(moments == 2);
+    {
+        Scene scene("the content type of a document while its load fails");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKPageStopLoading(at.page);
+        };
+        scene.hooks[Fail] = isGivenUp;
+        load(scene, "stopped");
+        Require(moments == 3);
+    }
+    {
+        Scene scene("the content type of a document while the program decides about the next one");
+        scene.ListenToNavigation(true);
+        load(scene, "waits for an answer");
+        Require(typeOf(loading) == "text/plain");
+        const auto waiting = loading;
+        scene.hooks[Policy] = [&](Scene& at) {
+            Require(typeOf(waiting) == "text/html");
+            ++moments;
+            WKFramePolicyListenerUse(at.listener);
+        };
+        load(scene, "the next one");
+        Require(moments == 4 && typeOf(loading) == "text/plain");
+    }
+    loading = {};
+    RunUntilIdle();
+
     const auto encodingOf = [&](const char* defaultEncoding) {
         Scene scene("the encoding that a document gets by default");
         WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(defaultEncoding).Get());
