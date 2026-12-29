@@ -277,13 +277,6 @@ struct ImageDecode {
     std::string detail;
 };
 
-ImageDecode rejectImage(PoisonReason reason, std::string detail) {
-    ImageDecode result;
-    result.reason = reason;
-    result.detail = std::move(detail);
-    return result;
-}
-
 PoisonReason invalidImageReason(const DescriptorValue& descriptor) {
     const auto type = rawImageType(descriptor);
     if (type < ImageType::Color1D) {
@@ -323,7 +316,13 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
-ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound = false) {
+ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool gcn, bool asBound, bool describeFailure) {
+    const auto rejectImage = [describeFailure](PoisonReason reason, const auto& detail) {
+        ImageDecode rejected;
+        rejected.reason = reason;
+        if (describeFailure) rejected.detail = detail;
+        return rejected;
+    };
     ImageDecode result;
     auto& decoded = result.decoded;
     decoded.remappedDepth1D = base.remappedDepth1D;
@@ -376,10 +375,12 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const auto format = rawImageFormat(descriptor);
     if (!gcn && decoded.dimension == RdnaImageDimension::Dim2DMsaa && rawImageType(descriptor) == ImageType::Color2DMsaa && multisamplePlaneRead(base) && !IsFmaskTextureFormat(format) && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3])) decoded.dimension = RdnaImageDimension::Dim2D;
     if (base.atomic64 && format != IrBufferFormat::Format32_32UInt && format != IrBufferFormat::Format32_32SInt && format != IrBufferFormat::Format32_32Float) {
+        if (!describeFailure) return rejectImage(PoisonReason::InvalidFormat, "");
         return rejectImage(PoisonReason::InvalidFormat, "64-bit atomic image descriptor uses an unsupported format " + std::to_string(static_cast<std::uint32_t>(format)));
     }
     const bool narrowAtomic = base.atomic && !base.atomic64 && base.narrowAtomicCompatible && (format == IrBufferFormat::Format8UInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt);
     if (base.atomic && !base.atomic64 && !narrowAtomic && format != IrBufferFormat::Format32UInt && format != IrBufferFormat::Format32SInt && format != IrBufferFormat::Format32Float) {
+        if (!describeFailure) return rejectImage(PoisonReason::InvalidFormat, "");
         return rejectImage(PoisonReason::InvalidFormat, "atomic image descriptor uses an unsupported format " + std::to_string(static_cast<std::uint32_t>(format)));
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
@@ -496,6 +497,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         }
         if (narrowAtomic) decoded.conversionFormat = format;
     } else if (decoded.numericClass == IrTextureNumericClass::Unsupported || (base.depthCompare && decoded.numericClass != IrTextureNumericClass::Float)) {
+        if (!describeFailure) return rejectImage(PoisonReason::NumericClass, "");
         char words[96];
         std::snprintf(words, sizeof(words), " (T# %08x %08x %08x %08x %08x %08x %08x %08x)", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
         return rejectImage(PoisonReason::NumericClass, std::string("sampled image descriptor uses an unsupported format") + words);
@@ -2616,7 +2618,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
         }
         const auto decoded = decodeBufferDescriptor(snapshot.buffers.at(i));
         if (decoded.Type() == 3u && (((snapshot.buffers.at(i).dwords[1] >> 31u) & 1u) != 0u || decoded.OutOfBounds() < 2u)) throw std::runtime_error("indexed shader buffer addressing is not implemented for this descriptor");
-        if (decoded.Type() != 0u && decoded.Type() != 3u) {
+        if (decoded.Type() == 1u || (decoded.Type() == 2u && (GcnGuestShaders() || buffer.written || buffer.atomic || !buffer.read || buffer.scalar))) {
             const auto& words = snapshot.buffers.at(i).dwords;
             char detail[96];
             std::snprintf(detail, sizeof(detail), " (buffer %u V# %08x %08x %08x %08x) first used at pc 0x%x", i, words[0], words[1], words[2], words[3], buffer.firstUsePc);
@@ -2642,7 +2644,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
         if (image.maxArrayLayers == 0u && plan.maxImageArrayLayers != 0u && layerRowsCandidate(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             auto rows = image;
             rows.maxArrayLayers = plan.maxImageArrayLayers;
-            if (inspectImageDescriptor(descriptor, rows, image.srgbDecodeFormats, GcnGuestShaders()).decoded.layerRows) throw LayerRowSamplesRequired("samples a 1D array past maxImageArrayLayers through a shader prepared without layer-row modes");
+            if (inspectImageDescriptor(descriptor, rows, image.srgbDecodeFormats, GcnGuestShaders(), false, false).decoded.layerRows) throw LayerRowSamplesRequired("samples a 1D array past maxImageArrayLayers through a shader prepared without layer-row modes");
         }
         static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, plan.info.runtimeImageModes.at(i)));
     }
@@ -2826,7 +2828,7 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     return chosen;
 }
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound = false);
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound, bool describeFailure);
 
 std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
     if (interfaceId != 0u && words.dwordCount == 8u) {
@@ -2848,7 +2850,7 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
             }
         }
         ++decodes;
-        const auto match = tryRuntimeImageMode(image, words, modes, gcn);
+        const auto match = tryRuntimeImageMode(image, words, modes, gcn, false, false);
         const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
         std::lock_guard lock(mutex);
         try {
@@ -2860,7 +2862,7 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
         return value;
     }
     ++decodes;
-    const auto match = tryRuntimeImageMode(image, words, modes, gcn);
+    const auto match = tryRuntimeImageMode(image, words, modes, gcn, false, false);
     return match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
 }
 
@@ -3907,7 +3909,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
         }
-        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray) && storage && image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
+        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || image.dimension == RdnaImageDimension::Dim3D) && storage && image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
             auto line = mode;
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
@@ -4128,6 +4130,30 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
     return runtimeImageModes(image, GcnGuestShaders());
 }
 
+std::string ResourceMaterializer::RuntimeImageModeName(const ImageResource& mode) {
+    const auto numeric = [](IrTextureNumericClass value) -> const char* {
+        switch (value) {
+            case IrTextureNumericClass::Unsupported: return "unsupported";
+            case IrTextureNumericClass::Float: return "float";
+            case IrTextureNumericClass::Uint: return "uint";
+            case IrTextureNumericClass::Sint: return "sint";
+        }
+        throw std::invalid_argument("unsupported image numeric class for string conversion");
+    };
+    std::string name = std::string(numeric(mode.numericClass)) + " " + RdnaImageDimensionToString(mode.dimension);
+    if (mode.conversionFormat != IrBufferFormat::Invalid) name += " conversion=" + std::to_string(static_cast<std::uint32_t>(mode.conversionFormat));
+    if (mode.packedFormat != IrBufferFormat::Invalid) name += " packed=" + std::to_string(static_cast<std::uint32_t>(mode.packedFormat));
+    if (mode.cube) name += " cube";
+    if (mode.depthBits) name += " depth-bits";
+    if (mode.depthUnorm16) name += " d16";
+    if (mode.srgbDecode) name += " srgb";
+    if (mode.layerRows) name += " layer-rows";
+    if ((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) name += " emulated-compare";
+    if (mode.constantSwizzle) name += " constant-swizzle";
+    if (mode.byTexelBytes != 0u) name += " texel-bytes=" + std::to_string(mode.byTexelBytes);
+    return name;
+}
+
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
     return nullImageDescriptor(image, descriptor);
 }
@@ -4149,16 +4175,16 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
 }
 
 RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound) {
-    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders(), asBound);
+    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders(), asBound, true);
 }
 
 namespace {
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound) {
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool asBound, bool describeFailure) {
     RuntimeImageModeMatch result;
-    const auto reject = [&](PoisonReason reason, std::string detail) {
+    const auto reject = [&](PoisonReason reason, const auto& detail) {
         result.reason = reason;
-        result.detail = std::move(detail);
+        if (describeFailure) result.detail = detail;
         return result;
     };
     if (descriptor.dwordCount != 8u) throw std::runtime_error("runtime image descriptor must contain eight dwords");
@@ -4167,7 +4193,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         result.mode = 0u;
         return result;
     }
-    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound);
+    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn, asBound, describeFailure);
     const auto query = std::ranges::find_if(modes, ResourceMaterializer::DescriptorOnlyQuery);
     const bool answerable = query != modes.end() && queryableImageDescriptor(descriptor, image.r128);
     const auto answerFromDescriptor = [&] {
@@ -4216,13 +4242,6 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
     if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
-    const auto describe = [](IrTextureNumericClass numeric, RdnaImageDimension dimension, IrBufferFormat conversion, IrBufferFormat packed, bool cube, bool depthBits, bool depthUnorm16, bool remappedDepth1D, bool srgb) {
-        return "{class " + std::to_string(static_cast<int>(numeric)) + ", dim " + std::to_string(static_cast<int>(dimension)) + ", conversion " + std::to_string(static_cast<int>(conversion)) + ", packed " + std::to_string(static_cast<int>(packed)) + ", cube " + std::to_string(cube) + ", depthBits " + std::to_string(depthBits) + ", unorm16 " + std::to_string(depthUnorm16) + ", remappedDepth1D " + std::to_string(remappedDepth1D) + ", srgb " + std::to_string(srgb) + "}";
-    };
-    std::string message = "image descriptor is incompatible with the static runtime image interface: descriptor format " + std::to_string(static_cast<int>(format)) + " decodes to " + describe(decoded.numericClass, decoded.dimension, decoded.conversionFormat, decoded.packedFormat, decoded.cube, decoded.depthBits, decoded.depthUnorm16, decoded.remappedDepth1D, decoded.srgbDecode) + (emulated ? " (emulated compare)" : "") + "; modes:";
-    for (const auto& mode : modes) message += " " + describe(mode.numericClass, mode.dimension, mode.conversionFormat, mode.packedFormat, mode.cube, mode.depthBits, mode.depthUnorm16, mode.remappedDepth1D, mode.srgbDecode);
-    char words[96];
-    std::snprintf(words, sizeof(words), "; T# %08x %08x %08x %08x %08x %08x %08x %08x", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
     const auto reason = emulated ? PoisonReason::ColorCompare
         : decoded.fmask ? PoisonReason::Fmask
         : decoded.depthBits ? PoisonReason::DepthBits16
@@ -4231,6 +4250,14 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         : decoded.dimension == RdnaImageDimension::Dim2DMsaa || decoded.dimension == RdnaImageDimension::Dim2DMsaaArray ? PoisonReason::Multisampled
         : std::none_of(modes.begin(), modes.end(), [&](const ImageResource& mode) { return mode.dimension == decoded.dimension && mode.cube == decoded.cube; }) ? PoisonReason::Dimension
         : PoisonReason::NumericClass;
+    if (!describeFailure) return reject(reason, "");
+    const auto describe = [](IrTextureNumericClass numeric, RdnaImageDimension dimension, IrBufferFormat conversion, IrBufferFormat packed, bool cube, bool depthBits, bool depthUnorm16, bool remappedDepth1D, bool srgb) {
+        return "{class " + std::to_string(static_cast<int>(numeric)) + ", dim " + std::to_string(static_cast<int>(dimension)) + ", conversion " + std::to_string(static_cast<int>(conversion)) + ", packed " + std::to_string(static_cast<int>(packed)) + ", cube " + std::to_string(cube) + ", depthBits " + std::to_string(depthBits) + ", unorm16 " + std::to_string(depthUnorm16) + ", remappedDepth1D " + std::to_string(remappedDepth1D) + ", srgb " + std::to_string(srgb) + "}";
+    };
+    std::string message = "image descriptor is incompatible with the static runtime image interface: descriptor format " + std::to_string(static_cast<int>(format)) + " decodes to " + describe(decoded.numericClass, decoded.dimension, decoded.conversionFormat, decoded.packedFormat, decoded.cube, decoded.depthBits, decoded.depthUnorm16, decoded.remappedDepth1D, decoded.srgbDecode) + (emulated ? " (emulated compare)" : "") + "; modes:";
+    for (const auto& mode : modes) message += " " + describe(mode.numericClass, mode.dimension, mode.conversionFormat, mode.packedFormat, mode.cube, mode.depthBits, mode.depthUnorm16, mode.remappedDepth1D, mode.srgbDecode);
+    char words[96];
+    std::snprintf(words, sizeof(words), "; T# %08x %08x %08x %08x %08x %08x %08x %08x", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
     return reject(reason, message + words);
 }
 
@@ -4277,6 +4304,10 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D gather has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
         if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D gather with unnormalized coordinates is not implemented");
+        if (rawImageType(descriptor) == ImageType::Color1D) {
+            samplerState = 0u;
+            continue;
+        }
         const auto clampX = words[0] & 0x7u;
         const auto clampY = (words[0] >> 3u) & 0x7u;
         const auto clampZ = (words[0] >> 6u) & 0x7u;
