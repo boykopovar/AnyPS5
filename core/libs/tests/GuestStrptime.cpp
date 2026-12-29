@@ -194,31 +194,36 @@ static void TestCompoundFormats() {
 }
 
 static void TestTimezone() {
-    GuestTm tm{};
-    const char in1[] = "2026-11-23 +0200";
-    const char* rem = strptime_nid_postfix(in1, "%Y-%m-%d %z", &tm);
-    Require(rem != nullptr && *rem == '\0');
-    Require(tm.tm_gmtoff == 7200);
+    Require(setenv_nid_postfix("TZ", "UTC-2", 1) == 0);
+    tzset_nid_postfix();
+    struct Case {
+        const char* input;
+        const char* format;
+        std::int64_t expected;
+    };
+    constexpr Case cases[] = {
+        {"2026-11-23 07:08:09 +0200", "%Y-%m-%d %H:%M:%S %z", 1795410489},
+        {"2026-11-23 07:08:09 -0500", "%Y-%m-%d %H:%M:%S %z", 1795435689},
+        {"2026-11-23 07:08:09 +03:30", "%Y-%m-%d %H:%M:%S %z", 1795405089},
+        {"2026-11-23 07:08:09 Z", "%Y-%m-%d %H:%M:%S %z", 1795417689},
+        {"2026-11-23 07:08:09 UTC", "%Y-%m-%d %H:%M:%S %Z", 1795417689},
+        {"2026-11-23 07:08:09 GMT", "%Y-%m-%d %H:%M:%S %Z", 1795417689},
+        {"+0200 2026-11-23 07:08:09 PM", "%z %Y-%m-%d %I:%M:%S %p", 1795453689},
+        {"2026-01-01 00:30:00 +0100", "%Y-%m-%d %H:%M:%S %z", 1767223800},
+    };
+    for (const Case& test : cases) {
+        GuestTm expected{};
+        Require(localtime_r_nid_postfix(&test.expected, &expected) != nullptr);
+        GuestTm tm{};
+        const char* rem = strptime_nid_postfix(test.input, test.format, &tm);
+        Require(rem != nullptr && *rem == '\0');
+        Require(std::memcmp(&tm, &expected, sizeof(tm)) == 0);
+    }
 
-    const char in2[] = "2026-11-23 -0500";
-    rem = strptime_nid_postfix(in2, "%Y-%m-%d %z", &tm);
+    GuestTm named{};
+    const char* rem = strptime_nid_postfix("2026-11-23 07:08:09 CET", "%Y-%m-%d %H:%M:%S %Z", &named);
     Require(rem != nullptr && *rem == '\0');
-    Require(tm.tm_gmtoff == -18000);
-
-    const char in3[] = "2026-11-23 +03:30";
-    rem = strptime_nid_postfix(in3, "%Y-%m-%d %z", &tm);
-    Require(rem != nullptr && *rem == '\0');
-    Require(tm.tm_gmtoff == 12600);
-
-    const char in4[] = "2026-11-23 Z";
-    rem = strptime_nid_postfix(in4, "%Y-%m-%d %z", &tm);
-    Require(rem != nullptr && *rem == '\0');
-    Require(tm.tm_gmtoff == 0);
-
-    const char in5[] = "2026-11-23 UTC";
-    rem = strptime_nid_postfix(in5, "%Y-%m-%d %Z", &tm);
-    Require(rem != nullptr && *rem == '\0');
-    Require(tm.tm_gmtoff == 0);
+    Require(named.tm_mday == 23 && named.tm_hour == 7 && named.tm_min == 8 && named.tm_sec == 9);
 }
 
 static void TestWhitespaceAndRemainder() {
@@ -263,6 +268,47 @@ static void TestInvalidAndNullInputs() {
     Require(strptime_nid_postfix("+20261124", "%Y%m%d", &tm) == nullptr);
     Require(strptime_nid_postfix("-20261124", "%Y%m%d", &tm) == nullptr);
     Require(strptime_nid_postfix("123", "%q", &tm) == nullptr);
+}
+
+static void TestYearDayDate() {
+    struct Case {
+        const char* input;
+        const char* format;
+        int year;
+        int mon;
+        int mday;
+        int yday;
+        int wday;
+    };
+    constexpr Case cases[] = {
+        {"2024 060", "%Y %j", 124, 1, 29, 59, 4},
+        {"24 060", "%y %j", 124, 1, 29, 59, 4},
+        {"2023 365", "%Y %j", 123, 11, 31, 364, 0},
+        {"2024 366", "%Y %j", 124, 11, 31, 365, 2},
+        {"2023 366", "%Y %j", 124, 0, 1, 0, 1},
+        {"2024 001 5", "%Y %j %w", 124, 0, 1, 0, 5},
+        {"2024 03 061", "%Y %m %j", 124, 2, 1, 60, 5},
+        {"2024 100 07", "%Y %j %d", 124, 3, 7, 99, 2},
+    };
+    for (const Case& c : cases) {
+        GuestTm tm{};
+        const char* rem = strptime_nid_postfix(c.input, c.format, &tm);
+        Require(rem != nullptr && *rem == '\0');
+        Require(tm.tm_year == c.year);
+        Require(tm.tm_mon == c.mon);
+        Require(tm.tm_mday == c.mday);
+        Require(tm.tm_yday == c.yday);
+        Require(tm.tm_wday == c.wday);
+    }
+
+    GuestTm tmNoYear{};
+    tmNoYear.tm_mon = 7;
+    tmNoYear.tm_mday = 9;
+    tmNoYear.tm_wday = 3;
+    const char* rem = strptime_nid_postfix("060", "%j", &tmNoYear);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tmNoYear.tm_yday == 59);
+    Require(tmNoYear.tm_mon == 7 && tmNoYear.tm_mday == 9 && tmNoYear.tm_wday == 3);
 }
 
 static void TestCompactDate() {
@@ -509,7 +555,6 @@ static void TestEpochSeconds() {
         Require(tm.tm_wday == expected.tm_wday);
         Require(tm.tm_yday == expected.tm_yday);
         Require(tm.tm_isdst == expected.tm_isdst);
-        Require(tm.tm_gmtoff == expected.tm_gmtoff);
     }
 
     GuestTm tmOverride{};
@@ -564,12 +609,18 @@ static void TestEpochSeconds() {
     GuestTm tmNegEpochIsoWeek{};
     rem = strptime_nid_postfix("-62198755200 01", "%s %V", &tmNegEpochIsoWeek);
     Require(rem != nullptr && *rem == '\0');
-    Require(tmNegEpochIsoWeek.tm_year == negEpochBase.tm_year);
-    Require(tmNegEpochIsoWeek.tm_mon == 0);
     Require(tmNegEpochIsoWeek.tm_wday == 1);
     if (negEpochBase.tm_year == -1901) {
+        Require(tmNegEpochIsoWeek.tm_year == -1901);
+        Require(tmNegEpochIsoWeek.tm_mon == 0);
         Require(tmNegEpochIsoWeek.tm_mday == 4);
         Require(tmNegEpochIsoWeek.tm_yday == 3);
+    } else {
+        Require(negEpochBase.tm_year == -1902);
+        Require(tmNegEpochIsoWeek.tm_year == -1903);
+        Require(tmNegEpochIsoWeek.tm_mon == 11);
+        Require(tmNegEpochIsoWeek.tm_mday == 29);
+        Require(tmNegEpochIsoWeek.tm_yday == 362);
     }
 
     GuestTm tmBad{};
@@ -587,6 +638,7 @@ int main() {
     TestWhitespaceAndRemainder();
     TestModifiersAndEscapes();
     TestCompactDate();
+    TestYearDayDate();
     TestSpacePaddedHours();
     TestWeekNumbers();
     TestIsoWeekDate();

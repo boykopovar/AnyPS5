@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -18,6 +17,7 @@ import vulkan_validation_gate as processes
 
 
 ARMS = ("baseline", "candidate")
+STAGING_RESERVE_BYTES = 128 * 1024 * 1024
 FORCED = {"ANYPS5_REQUIRE_VULKAN": "1", "ANYPS5_HOST_REPORT": "1"}
 LIMITS = {"trials": (1, 20, 3), "warmups": (0, 5, 1), "timeout": (0.1, 3600, 120),
           "log_mib": (1, evidence.MAX_LOG_BYTES // (1024 * 1024), 16), "repeat": (1, 100, 1)}
@@ -60,7 +60,9 @@ def _environment(value, shared=False):
             raise ValueError(f"invalid environment value: {key}")
         if key in FORCED or key == "ANYPS5_SHADER_CACHE_DIR" or key.startswith("APS5_FRAME_CAPTURE"):
             raise ValueError(f"environment key is controlled by the runner: {key}")
-        if not shared and (key.startswith("VK_") or key == "ANYPS5_GPU"):
+        if key in ("ANYPS5_PROFILES", "ANYPS5_PROFILE_USER"):
+            raise ValueError(f"profile files are read outside the pinned inputs: {key}")
+        if not shared and (key.startswith("VK_") or key in ("ANYPS5_GPU", "ANYPS5_GPU_INDEX")):
             raise ValueError(f"device selection must be shared by both arms: {key}")
     return value
 
@@ -138,7 +140,7 @@ def _read_json(path, strip_bom=False):
 
 
 def _copy_tree(source, target, manifest):
-    if shutil.disk_usage(target.parent).free < sum(entry["bytes"] for entry in manifest) + 128 * 1024 * 1024:
+    if shutil.disk_usage(target.parent).free < sum(entry["bytes"] for entry in manifest) + STAGING_RESERVE_BYTES:
         raise ValueError("insufficient disk space to stage input or cache while retaining evidence")
     target.mkdir()
     for entry in manifest:
@@ -236,8 +238,7 @@ def execute_replay_trial(command, directory, environment, timeout, log_bytes):
                         with contextlib.suppress(OSError):
                             process.kill()
                     else:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
+                        processes.kill_group(process)
                     process.wait(timeout=10)
             except (OSError, subprocess.SubprocessError, processes.GateError) as error:
                 errors.append(f"process cleanup failed: {error}")
@@ -309,11 +310,12 @@ def _comparison_checks(report):
     for run in report["runs"]:
         if run["phase"] != "trial" or run["assessment"]["issues"]:
             continue
-        host = run["assessment"]["host"]
+        context = evidence.comparison_host_context(run["assessment"].get("host"))
+        if context is None:
+            report["issues"].append("observed invocation host context is unavailable")
+        else:
+            contexts.append(context)
         native = run["assessment"]["native"]
-        contexts.append({section: {key: host[section].get(key) for key in keys} for section, keys in (
-            ("system", ("os", "cpu", "cpu_threads")),
-            ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))})
         work.append({key: native[key] for key in ("frames", "submits", "threads", "frames_compared")})
     if contexts and any(context != contexts[0] for context in contexts[1:]):
         report["issues"].append("observed host/GPU/driver context differs between trials")
@@ -378,6 +380,25 @@ def _comparison_input_paths(recipe):
     return {"capture": Path(recipe["capture"]), **{arm: Path(recipe["arms"][arm]["runtime"]) for arm in ARMS}}
 
 
+def _check_required_input_files(recipe, name, manifest):
+    sizes = {os.path.normcase(entry["path"]): entry["bytes"] for entry in manifest}
+    required = ("capture.json", "calls.bin", "memory.bin") if name == "capture" else (
+        Path(recipe["arms"][name][tool]).as_posix() for tool in ("replay", "inspect"))
+    for filename in required:
+        if not sizes.get(os.path.normcase(filename)):
+            raise ValueError(f"{name}: missing or empty {filename}")
+    return sizes
+
+
+def _check_capture_metadata(path):
+    capture_report = {"issues": []}
+    try:
+        _capture_metadata(path, capture_report)
+    except (ValueError, OSError) as error:
+        details = ", ".join(capture_report["issues"])
+        raise ValueError(f"capture: {details or error}") from error
+
+
 def preflight_replay_inputs(recipe):
     summaries = {}
     for name, path in _comparison_input_paths(recipe).items():
@@ -385,31 +406,36 @@ def preflight_replay_inputs(recipe):
             manifest = evidence.replay_tree_manifest(path)
         except (ValueError, OSError) as error:
             raise ValueError(f"{name}: {error}") from error
-        sizes = {os.path.normcase(entry["path"]): entry["bytes"] for entry in manifest}
-        required = ("capture.json", "calls.bin", "memory.bin") if name == "capture" else (
-            Path(recipe["arms"][name][tool]).as_posix() for tool in ("replay", "inspect"))
-        for filename in required:
-            if not sizes.get(os.path.normcase(filename)):
-                raise ValueError(f"{name}: missing or empty {filename}")
+        sizes = _check_required_input_files(recipe, name, manifest)
         if name == "capture":
-            capture_report = {"issues": []}
-            try:
-                _capture_metadata(path, capture_report)
-            except (ValueError, OSError) as error:
-                details = ", ".join(capture_report["issues"])
-                raise ValueError(f"capture: {details or error}") from error
+            _check_capture_metadata(path)
         summaries[name] = (len(manifest), sum(sizes.values()))
     return summaries
+
+
+def _check_input_disk_space(output, manifests):
+    directory = next((parent for parent in output.parents if parent.is_dir()), None)
+    if directory is None:
+        raise OSError(f"cannot find an existing parent directory for {output}")
+    required = sum(entry["bytes"] for manifest in manifests.values() for entry in manifest) + STAGING_RESERVE_BYTES
+    available = shutil.disk_usage(directory).free
+    if available < required:
+        raise ValueError(f"insufficient disk space for the capture and both runtimes in {output}: "
+                         f"need {required} bytes, have {available} bytes")
 
 
 def run_replay_comparison(recipe, output):
     paths = _comparison_input_paths(recipe)
     output = output.absolute()
+    resolved_output = output.resolve()
     for path in paths.values():
-        left, right = path.resolve(), output.resolve()
-        if left == right or left in right.parents or right in left.parents:
+        resolved_input = path.resolve()
+        if resolved_input == resolved_output or resolved_input in resolved_output.parents or resolved_output in resolved_input.parents:
             raise ValueError("output must not overlap any capture or runtime input")
     manifests = {name: evidence.replay_tree_manifest(path) for name, path in paths.items()}
+    for name in paths:
+        _check_required_input_files(recipe, name, manifests[name])
+    _check_input_disk_space(resolved_output, manifests)
     output.mkdir(parents=True, exist_ok=False)
     report = {"format": "aps5-frame-replay-comparison/1", "recipe": recipe, "input_paths": {name: str(path) for name, path in paths.items()},
               "inputs": manifests, "runs": [], "issues": [], "unknowns": _trial_notes(recipe["repeat"]), "complete": False}

@@ -13,4 +13,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_bgft PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceBgft>")
     endif()
+    add_test_executable(guest_bgft_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestBgftBounds.cpp)
+    target_include_directories(guest_bgft_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_bgft_bounds_tests PRIVATE libSceBgft libc)
+    configure_windows_unwind(guest_bgft_bounds_tests)
+    add_test(NAME guest_bgft_bounds COMMAND guest_bgft_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_bgft_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceBgft>")
+    endif()
 endif()

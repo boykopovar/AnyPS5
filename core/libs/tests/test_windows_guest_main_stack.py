@@ -77,8 +77,18 @@ def main():
         report_path.unlink()
         run = subprocess.run([str(output), '--aps5-report=off'], env=env, capture_output=True, encoding='utf-8', timeout=20)
         assert run.returncode == 42 and not report_path.exists(), (run.returncode, run.stdout, run.stderr)
+
+        home = work / 'José'
+        for changed in (
+                {'LOCALAPPDATA': str(home / 'AppData/Local')},
+                {'USERNAME': 'José', 'USERPROFILE': str(home)},
+                {'COMPUTERNAME': 'JOSÉ-PC'}):
+            run = subprocess.run([str(output)], env={**env, **changed}, capture_output=True, encoding='utf-8', timeout=20)
+            assert run.returncode == 42 and report_path.exists(), (f'no report with {", ".join(changed)} outside ASCII', run.returncode, run.stdout, run.stderr)
+            report_path.unlink()
     print('Windows guest entry uses a nonzero stack region and retains its argument block')
     print('Windows guest exit before rendering reports only the two startup milestones')
+    print('Windows guest exit writes its report with a user, profile or computer name outside ASCII')
 
 
 if __name__ == '__main__':

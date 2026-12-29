@@ -639,7 +639,6 @@ void FreeAttribute(void* element) {
 void FreeSignerInfo(void* element) {
     auto* info = static_cast<LibreSsl3Pkcs7SignerInfo*>(element);
     if (!info) return;
-    if (info->pkey) NotImplemented_nid_no_patch("PKCS7_free: signer private key");
     FreeString(info->version);
     FreeIssuerAndSerial(info->issuerAndSerial);
     FreeAlgor_nid_no_patch(info->digestAlg);
@@ -647,6 +646,7 @@ void FreeSignerInfo(void* element) {
     FreeAlgor_nid_no_patch(info->digestEncAlg);
     FreeString(info->encDigest);
     FreeStack(info->unauthAttr, FreeAttribute);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(info->pkey));
     free_nid_postfix(info);
 }
 
@@ -722,10 +722,8 @@ void FreePkcs7(LibreSsl3Pkcs7* pkcs7) {
             FreeEncrypted(static_cast<LibreSsl3Pkcs7Encrypt*>(pkcs7->d));
         } else if (type == DigestType) {
             FreeDigest(static_cast<LibreSsl3Pkcs7Digest*>(pkcs7->d));
-        } else if (type == 0) {
-            FreeType(pkcs7->d);
         } else {
-            NotImplemented_nid_no_patch("PKCS7_free: unsupported content");
+            FreeType(pkcs7->d);
         }
     }
     FreeObject(pkcs7->type);

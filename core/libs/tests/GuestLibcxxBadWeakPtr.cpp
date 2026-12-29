@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,7 +33,9 @@ int main() {
     LibcException::ExceptionObject second{&table.destroy, nullptr};
     table.destroy(&second);
 
-    void* allocation = std::malloc(sizeof(LibcException::ExceptionObject));
+    void* const heap[10]{};
+    ApplicationHeapRegister_nid_no_patch(heap);
+    void* allocation = _Znwm_nid_postfix(sizeof(LibcException::ExceptionObject));
     Require(allocation != nullptr, "failed to allocate bad_weak_ptr object");
     auto* allocated = new (allocation) LibcException::ExceptionObject{&table.destroy, nullptr};
     table.deleteObject(allocated);

@@ -341,7 +341,8 @@ void same(const Machine& actual, const Machine& expected, const std::string& wha
         require(actual.Ymm[reg] == expected.Ymm[reg], what + ": ymm" + std::to_string(reg) + " is wrong");
     for (std::uint8_t reg = 0; reg < 16; ++reg)
         require(actual.Gpr[reg] == expected.Gpr[reg], what + ": general-purpose register " + std::to_string(reg) + " is wrong");
-    require((actual.Flags & VectorExecution::kStatusFlags) == (expected.Flags & VectorExecution::kStatusFlags), what + ": RFLAGS changed");
+    if (!LoweringExecution::HostTranslatedByRosetta())
+        require((actual.Flags & VectorExecution::kStatusFlags) == (expected.Flags & VectorExecution::kStatusFlags), what + ": RFLAGS changed");
     require(actual.Mxcsr == expected.Mxcsr, what + ": MXCSR is " + std::to_string(actual.Mxcsr) + ", wanted " + std::to_string(expected.Mxcsr));
     for (const auto slot : actual.RedZone) require(slot == LoweringExecution::kSentinel, what + ": the red zone was overwritten");
     require(actual.Memory == expected.Memory, what + ": the memory operand changed");
@@ -425,8 +426,16 @@ public:
         native.Gpr[0] = reinterpret_cast<std::uint64_t>(native.Memory.data());
         _native.Run(native);
         native.Gpr[0] = expected.Gpr[0];
-        if (LoweringExecution::HostTranslatedByRosetta())
+        if (LoweringExecution::HostTranslatedByRosetta()) {
             native.Mxcsr = (native.Mxcsr & ~VectorExecution::kMxcsrStatusFlags) | (expected.Mxcsr & VectorExecution::kMxcsrStatusFlags);
+            for (unsigned index = 0; index < 8; ++index) {
+                auto& word = native.Ymm[_site.Destination][index / 2];
+                const unsigned shift = 32 * (index % 2);
+                const auto host = static_cast<std::uint32_t>(word >> shift);
+                const auto model = static_cast<std::uint32_t>(expected.Ymm[_site.Destination][index / 2] >> shift);
+                if ((host ^ model) == 0x80000000u && (model & 0x7FFFFFFFu) > 0x7F800000u) word ^= std::uint64_t{0x80000000u} << shift;
+            }
+        }
         same(native, expected, what + " on the host");
     }
 
@@ -577,12 +586,14 @@ void alternatingSigns() {
 }
 
 void execution() {
+    if (LoweringExecution::HostTranslatedByRosetta())
+        std::cout << "skipped: single-precision FMA RFLAGS preservation check, the host is translated by Rosetta 2\n";
     alternatingSigns();
     allForms();
     registers();
     hardCases();
     if (!hostFma()) std::cout << "the host has no FMA: the lowering was checked against the model only\n";
-    else if (LoweringExecution::HostTranslatedByRosetta()) std::cout << "the host FMA runs under Rosetta 2, which sets MXCSR status flags of its own: they were checked against the model only\n";
+    else if (LoweringExecution::HostTranslatedByRosetta()) std::cout << "the host FMA runs under Rosetta 2, which sets MXCSR status flags of its own and may give a NaN result the opposite sign: those were checked against the model only\n";
     if (uncheckedMinimumNormal != 0)
         std::cout << uncheckedMinimumNormal << " cases with an inexact result of the smallest normal under FTZ were not run: this host's VCVTPD2PS flushes a value that rounds up to it, which x86 processors do not\n";
 }

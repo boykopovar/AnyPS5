@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -43,6 +44,15 @@ static void Expect(FcPattern* pattern, const char* format, const char* expected)
 int main() {
     const std::array<void*, 10> heap{};
     ApplicationHeapRegister_nid_no_patch(heap.data());
+    auto* sizes = FcPatternCreate();
+    CHECK(sizes);
+    std::string expectedSizes;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(FcPatternAddDouble(sizes, "size", 123));
+        expectedSizes += i ? ",123" : "-123";
+    }
+    Expect(sizes, "before%{=unparse}after", ("before" + expectedSizes + "after").c_str());
+    FcPatternDestroy_nid_postfix(sizes);
     auto* pattern = FcPatternCreate();
     CHECK(pattern);
     CHECK(FcPatternAddString(pattern, "family", Text("DejaVu Sans")));
@@ -199,6 +209,15 @@ int main() {
     expectRejected([&] { FcPatternFormat(pattern, reinterpret_cast<const FcChar8*>(std::uintptr_t{0x10})); }, __LINE__);
     expectRejected([&] { FcPatternFormat(pattern, reinterpret_cast<const FcChar8*>(noAccessPage)); }, __LINE__);
     expectRejected([&] { FcPatternFormat(pattern, reinterpret_cast<const FcChar8*>(unterminated)); }, __LINE__);
+    for (FcPattern* target : {pattern, static_cast<FcPattern*>(nullptr)}) {
+        bool faulted = false;
+        try {
+            FcPatternFormat(target, nullptr);
+        } catch (const std::runtime_error& error) {
+            faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        CHECK(faulted);
+    }
 #ifdef _WIN32
     VirtualFree(guardedPages, 0, MEM_RELEASE);
 #else

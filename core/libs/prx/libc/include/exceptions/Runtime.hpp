@@ -46,6 +46,12 @@ inline Allocation* AllocationOf(Header* header) {
 }
 inline bool Native(std::uint64_t value) { return (value & ~std::uint64_t(1)) == PrimaryClass; }
 inline bool Gnu(std::uint64_t value) { return (value & ~std::uint64_t(1)) == GnuClass; }
+inline void* ForeignObject(_Unwind_Exception* e) {
+#if defined(__linux__)
+    if (Gnu(e->exception_class)) return reinterpret_cast<void**>(e)[-1];
+#endif
+    return e + 1;
+}
 inline Header* Primary(Header* header) {
     return header->unwind.exception_class == DependentClass ? FromObject(reinterpret_cast<void*>(header->type)) : header;
 }
@@ -68,10 +74,14 @@ void Release(void*);
 extern "C" {
 void* APS5_VABI __cxa_allocate_exception_nid_postfix(std::size_t);
 void APS5_VABI __cxa_free_exception_nid_postfix(void*);
+void APS5_VABI __cxa_free_exception_nid_no_patch(void*);
 [[noreturn]] void APS5_VABI __cxa_throw_nid_postfix(void*, std::type_info*, void (*)(void*));
 [[noreturn]] void APS5_VABI __cxa_rethrow_nid_postfix();
+[[noreturn]] void APS5_VABI __cxa_rethrow_nid_no_patch();
 void* APS5_VABI __cxa_begin_catch_nid_postfix(void*);
+void* APS5_VABI __cxa_begin_catch_nid_no_patch(void*);
 void APS5_VABI __cxa_end_catch_nid_postfix();
+void APS5_VABI __cxa_end_catch_nid_no_patch();
 }
 
 #endif

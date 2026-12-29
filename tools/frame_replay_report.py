@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import copy
 import hashlib
 import json
@@ -33,6 +34,7 @@ HOST_KEYS = {
     "gpu": {"device", "type", "vendor_id", "device_id", "vulkan_api", "driver",
             "driver_info", "driver_version", "driver_version_raw", "subgroup_size",
             "device_local_mib", "candidates", "present_modes", "present_mode_requested"},
+    "memory": {"host_visible_device_local_mib", "host_import_alignment", "placed_maps"},
     "shader_cache": {"state", "size_mib"},
 }
 HOST_SOURCES = {"redactions", "os", "cpu", "cpu_threads", "memory", "cpu_gate",
@@ -150,6 +152,8 @@ def parse_replay_host_report(stderr, expected_commit=None):
                 key, value = line.split(": ", 1)
                 if section == "environment" and not key.startswith(HOST_ENVIRONMENT_PREFIXES):
                     break
+                if section == "memory" and key not in HOST_KEYS[section]:
+                    break
                 if section in HOST_KEYS and key not in HOST_KEYS[section]:
                     raise ValueError(f"unknown host report {section} field: {key}")
                 if not re.fullmatch(r"[A-Za-z0-9_]+", key) or (not value and section != "environment") or len(value) > 16384:
@@ -169,6 +173,10 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if report["gpu"]["device"] != "none selected":
             if set(report["gpu"]) != HOST_KEYS["gpu"] or "vulkan" not in report:
                 raise ValueError("selected GPU host report is incomplete")
+        elif "memory" in report:
+            raise ValueError("host report lists memory facts without a GPU")
+        if "memory" in report and set(report["memory"]) != HOST_KEYS["memory"]:
+            raise ValueError("host report memory is incomplete")
         if not report["environment"]:
             raise ValueError("host report environment is incomplete")
         if report["environment"] == {"none": ""}:
@@ -269,7 +277,10 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             for key in ("replay_s", "p50"):
                 if type(entry.get(key)) not in (int, float) or not 0 <= entry[key] <= MAX_REPLAY_MEASUREMENT:
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
-        if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
+        measured = passes[1:] if len(passes) > 1 else passes
+        frames = sum(entry["frames"] for entry in measured)
+        intervals = sum(max(0, entry["frames"] - 1) for entry in measured)
+        if frames != native["frames"] or intervals != len(each):
             raise ValueError("native replay pass/frame counts disagree")
         _record_skipped_memory(native, result["issues"])
         result["native"] = native
@@ -363,6 +374,20 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
     if ".." in supplied.parts:
         raise ValueError("tree root may not contain parent traversal")
     root = Path(os.path.abspath(supplied))
+    share = root.drive.replace("\\", "/").casefold()
+    wsl_share = os.name == "nt" and share.startswith((
+        "//wsl.localhost/", "//wsl$/", "//?/unc/wsl.localhost/", "//?/unc/wsl$/",
+    ))
+
+    def file_signature(info):
+        if os.name == "nt":
+            mode = info.st_mode & ~0o111
+            changed = None if wsl_share else getattr(info, "st_birthtime_ns", None)
+        else:
+            mode = info.st_mode
+            changed = info.st_ctime_ns
+        return info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns, changed
+
     ancestors = {}
     for path in (root, *root.parents):
         info = path.lstat()
@@ -384,7 +409,8 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"tree contains an aliased directory: {directory}")
             relative = directory.relative_to(root).as_posix()
-            current[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            directory_changed = None if wsl_share else info.st_ctime_ns
+            current[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, directory_changed)
             identity = (info.st_dev, info.st_ino)
             if identity in identities:
                 raise ValueError("tree contains duplicate directory identities")
@@ -419,20 +445,20 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
                 total += info.st_size
                 if files > max_files or total > max_bytes:
                     raise ValueError("tree exceeds its file or byte limit")
-                mode = info.st_mode & ~0o111 if os.name == "nt" else info.st_mode
-                created = getattr(info, "st_birthtime_ns", None) if os.name == "nt" else info.st_ctime_ns
-                signature = (info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns, created)
+                signature = file_signature(info)
                 current[relative] = signature
-                if phase == 0:
-                    digest = hashlib.sha256()
+                if phase == 0 or wsl_share:
                     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                     descriptor = os.open(path, flags)
                     with os.fdopen(descriptor, "rb") as stream:
                         before = os.fstat(stream.fileno())
-                        before_mode = before.st_mode & ~0o111 if os.name == "nt" else before.st_mode
-                        before_created = getattr(before, "st_birthtime_ns", None) if os.name == "nt" else before.st_ctime_ns
-                        if (before.st_dev, before.st_ino, before_mode, before.st_size, before.st_mtime_ns, before_created) != signature:
+                        if file_signature(before) != signature:
                             raise ValueError(f"tree file changed before hashing: {relative}")
+                        if wsl_share:
+                            current[relative] += (before.st_ctime_ns,)
+                        if phase != 0:
+                            continue
+                        digest = hashlib.sha256()
                         size = 0
                         while block := stream.read(1024 * 1024):
                             size += len(block)
@@ -440,9 +466,7 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
                                 raise ValueError(f"tree file grew during hashing: {relative}")
                             digest.update(block)
                         after = os.fstat(stream.fileno())
-                    after_mode = after.st_mode & ~0o111 if os.name == "nt" else after.st_mode
-                    after_created = getattr(after, "st_birthtime_ns", None) if os.name == "nt" else after.st_ctime_ns
-                    if size != info.st_size or after.st_ctime_ns != before.st_ctime_ns or (after.st_dev, after.st_ino, after_mode, after.st_size, after.st_mtime_ns, after_created) != signature:
+                    if size != info.st_size or after.st_ctime_ns != before.st_ctime_ns or file_signature(after) != signature:
                         raise ValueError(f"tree file changed during hashing: {relative}")
                     manifest.append({"path": relative, "bytes": size, "sha256": digest.hexdigest()})
         if phase == 0:
@@ -494,6 +518,14 @@ def comparison_metric(native, key):
     return value if type(value) in (int, float) and 0 <= value <= MAX_REPLAY_MEASUREMENT else None
 
 
+def comparison_host_context(host):
+    if not isinstance(host, dict) or not all(isinstance(host.get(key), dict) for key in ("system", "gpu")):
+        return None
+    return {section: {key: host[section].get(key) for key in keys} for section, keys in (
+        ("system", ("os", "cpu", "cpu_threads", "memory_mib")),
+        ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))}
+
+
 def replay_comparison_report(report, markdown=False):
     if not isinstance(report, dict) or report.get("format") != "aps5-frame-replay-comparison/1" or not isinstance(report.get("runs"), list):
         raise ValueError("expected aps5-frame-replay-comparison/1 with runs")
@@ -540,9 +572,13 @@ def replay_comparison_report(report, markdown=False):
     recipe = result.get("recipe", {})
     arms = recipe.get("arms", {}) if isinstance(recipe, dict) else {}
     settings = [arms.get(arm) for arm in ("baseline", "candidate")] if isinstance(arms, dict) else [None, None]
-    same_settings = all(isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
+    shared = recipe.get("environment", {}) if isinstance(recipe, dict) else None
+    same_settings = isinstance(shared, dict) and all(
+        isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
     if same_settings:
-        same_settings = all(settings[0].get(key) == settings[1].get(key) for key in ("environment", "replay", "library_dirs", "commit"))
+        baseline, candidate = ({**shared, **arm["environment"]} for arm in settings)
+        same_settings = baseline == candidate and all(
+            settings[0].get(key) == settings[1].get(key) for key in ("replay", "library_dirs", "commit"))
     self_baseline = bool(inputs.get("baseline")) and inputs.get("baseline") == inputs.get("candidate") and same_settings
     result["observations"] = observations
     result["self_baseline"] = self_baseline
@@ -562,13 +598,11 @@ def replay_comparison_report(report, markdown=False):
         if len(members) == 2:
             contexts = []
             for member in members.values():
-                host = member["assessment"].get("host")
-                if not isinstance(host, dict) or not all(isinstance(host.get(key), dict) for key in ("system", "gpu")):
+                context = comparison_host_context(member["assessment"].get("host"))
+                if context is None:
                     pair["issues"].append("observed invocation host context is unavailable")
                     continue
-                contexts.append({section: {key: host[section].get(key) for key in keys} for section, keys in (
-                    ("system", ("os", "cpu", "cpu_threads", "memory_mib")),
-                    ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))})
+                contexts.append(context)
             if len(contexts) == 2 and contexts[0] != contexts[1]:
                 pair["issues"].append("observed invocation host contexts differ")
             for key in METRICS:
@@ -635,12 +669,19 @@ def replay_comparison_report(report, markdown=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Summarize the passes after the first of one agc_frame_replay result.")
-    parser.add_argument("result", type=Path, help="file holding the replay's standard output")
+    parser.add_argument("result", type=Path, help="saved replay stdout (UTF-8 or BOM-marked UTF-16)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         with args.result.open("rb") as stream:
-            native = load_native_result(stream.read(MAX_JSON_BYTES + 1))
+            saved = stream.read(MAX_JSON_BYTES + 1)
+        if len(saved) > MAX_JSON_BYTES:
+            raise ValueError("native replay stdout exceeds its byte limit")
+        if saved.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            stdout = saved.decode("utf-16")
+        else:
+            stdout = saved.removeprefix(codecs.BOM_UTF8)
+        native = load_native_result(stdout)
         if not isinstance(native, dict):
             raise ValueError("native replay result must be one JSON object")
         print(json.dumps(warm_pass_summary(native)) if args.json else warm_pass_summary_line(native))

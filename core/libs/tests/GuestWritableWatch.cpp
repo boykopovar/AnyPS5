@@ -1,3 +1,4 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -22,6 +23,9 @@ constexpr std::uint32_t ReadWrite = 0x04;
 constexpr std::uint8_t Stored = 0xab;
 
 std::atomic<unsigned> resolved{0};
+std::uintptr_t basenameWriteAddress = 0;
+std::size_t basenameWriteBytes = 0;
+unsigned basenameWriteCalls = 0;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -121,6 +125,25 @@ void CheckWatchedPages() {
     Require(std::memcmp(region.Data(12), &value, sizeof(value)) == 0 && region.Collect(), "a write after the probe was lost");
 }
 
+void CheckBasenameWatchedOutput() {
+    const Region region(true);
+    region.Arm();
+    constexpr char expected[] = "leaf";
+    char* const output = reinterpret_cast<char*>(region.Data(Page - 2));
+    basenameWriteAddress = reinterpret_cast<std::uintptr_t>(output);
+    basenameWriteBytes = 0;
+    basenameWriteCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        ++basenameWriteCalls;
+        if (address == basenameWriteAddress) basenameWriteBytes = bytes;
+    });
+    const char* result = basename_r_nid_postfix("parent/leaf", output);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(result == output && std::strcmp(output, expected) == 0, "basename could not write across watched pages");
+    Require(basenameWriteCalls == 1 && basenameWriteBytes == sizeof(expected), "basename did not prepare the output once");
+    Require(region.Collect(), "the watch missed the basename output");
+}
+
 void CheckReadOnlyPages() {
     for (const bool shared : {false, true}) {
         const Region region(shared);
@@ -179,6 +202,7 @@ int main() {
         if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return Skipped;
 #endif
         CheckWatchedPages();
+        CheckBasenameWatchedOutput();
         CheckWatchedReadOnlyPages();
         Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
         CheckTrappedPages();

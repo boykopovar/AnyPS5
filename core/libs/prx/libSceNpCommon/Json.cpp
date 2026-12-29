@@ -5,6 +5,7 @@
 #include <strings.h>
 #include <type_traits>
 #include "prx/libSceNpCommon/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 
 namespace {
@@ -438,7 +439,7 @@ private:
             const std::size_t want = c->pendingNeed < remaining ? static_cast<std::size_t>(c->pendingNeed) : remaining;
             const bool utf8 = utf8LeadLength(c->pending.bytes[0]) != 0;
             std::size_t fed = 0;
-            while (fed < want && (!utf8 || isUtf8Continuation(data[fed]))) ++fed;
+            while (fed < want && (utf8 ? isUtf8Continuation(data[fed]) : (c->pendingLength + fed < 2 || data[fed] != '"'))) ++fed;
             std::memcpy(c->pending.bytes + c->pendingLength, data, fed);
             c->pendingLength += fed;
             c->pendingNeed -= fed;
@@ -789,8 +790,8 @@ private:
                     const int result = deliver(false, true);
                     if (result < 0) return result;
                     state = STATE_NEXT;
-                    consume(1);
-                    ++position;
+                    consume(decoded.consumed);
+                    position += decoded.consumed;
                     break;
                 }
                 if (c->length + decoded.length >= textSize()) {
@@ -859,8 +860,8 @@ private:
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (decoded.IsQuote()) {
                     state = STATE_SKIP;
-                    consume(1);
-                    ++position;
+                    consume(decoded.consumed);
+                    position += decoded.consumed;
                     break;
                 }
                 consume(decoded.consumed);
@@ -1047,8 +1048,11 @@ namespace {
 int InitServerError(NpJsonParseContext* context, NpServerErrorJsonResult* result, const NpJsonRuleSet* rules,
     NpJsonCallback callback) {
     if (result == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    result->found = 0;
-    result->code = NP_SERVER_ERROR_NO_CODE;
+    NpServerErrorJsonResult local{};
+    if (!GuestCopyIn_nid_no_patch(&local, result, sizeof(local))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    local.found = 0;
+    local.code = NP_SERVER_ERROR_NO_CODE;
+    if (!GuestCopyOut_nid_no_patch(result, &local, sizeof(local))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return sceNpJsonParseInit(context, rules, callback, result);
 }
 

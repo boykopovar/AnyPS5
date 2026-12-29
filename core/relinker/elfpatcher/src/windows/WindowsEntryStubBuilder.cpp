@@ -75,7 +75,7 @@ std::u16string toUtf16(const std::string& text) {
 
 }
 
-WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules) const {
+WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules, const WindowsTlsLayout& tlsLayout, const std::vector<PeRelroRange>& relroRanges) const {
     if (!imports.empty() && libraries.empty())
         throw Domain::RelinkerException("ELF imports have no DT_NEEDED libraries");
     const auto path = normalizeRunPath(runPath);
@@ -223,8 +223,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             }
             if (library == "libSceLibcInternal.prx") {
                 for (std::size_t index = 0; index < guestModules.size(); ++index) {
-                    const auto& names = guestModules[index].Names;
-                    if (std::find(names.begin(), names.end(), "libc.prx") != names.end() && !guestModules[index].ZeroReturnExports.contains(import.Name))
+                    if (Domain::GuestLibcFallback(guestModules[index], import.Name))
                         order.push_back(CheckedRva(index));
                 }
             }
@@ -321,6 +320,8 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     std::vector<std::uint32_t> errorRvas;
     for (const auto& error : errors)
         errorRvas.push_back(addString(error));
+    const auto relroError = errorRvas.size();
+    errorRvas.push_back(addString("FAIL: cannot protect RELRO pages\n"));
     if (data.size() <= diagnosticsOffset)
         throw Domain::RelinkerException("Empty startup diagnostics");
 
@@ -742,6 +743,18 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         code.Rip({0x4c, 0x8d, 0x05}, traceLibraries.at(import.Library));
         code.Rip({0xff, 0x15}, traceFunction);
     };
+    const auto writeImport = [&](const PeImport& import) {
+        guestStartup.WriteImport(code, import, handles);
+        if (!import.TlsOffset) return;
+        if (tlsLayout.TemplateRva == 0 || tlsLayout.IndexRva == 0)
+            throw Domain::RelinkerException("Runtime-bound executable TLS template import has no TLS block: " + import.Name);
+        code.Rip({0x48, 0x89, 0x05}, CheckedRva(static_cast<std::uint64_t>(tlsLayout.TemplateRva) + *import.TlsOffset));
+        code.Rip({0x8b, 0x0d}, tlsLayout.IndexRva);
+        code.Emit({0x65, 0x48, 0x8b, 0x14, 0x25, 0x58, 0, 0, 0});
+        code.Emit({0x48, 0x8b, 0x14, 0xca});
+        code.Emit({0x48, 0x89, 0x82});
+        code.U32(*import.TlsOffset);
+    };
 
     std::vector<std::size_t> unresolvedBranches;
     bool anyUnresolvable = false;
@@ -751,7 +764,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         if (!guestModules.empty() && platformTlsResolvers[index] && imports[index].Name == "vNe1w4diLCs") {
             if (imports[index].Addend != 0) throw Domain::RelinkerException("TLS resolver import has an addend");
             tlsResolverAddresses.push_back(code.Branch({0x48, 0x8d, 0x05}));
-            guestStartup.WriteImport(code, imports[index], handles);
+            writeImport(imports[index]);
             continue;
         }
         code.Rip({0x48, 0x8d, 0x1d}, handles);
@@ -788,7 +801,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
                 code.U64(imports[index].Addend);
                 code.Emit({0x48, 0x01, 0xd0});
             }
-            guestStartup.WriteImport(code, imports[index], handles);
+            writeImport(imports[index]);
             const auto weakDone = code.Branch({0xe9});
             patchResolved();
             if (traceImports && imports[index].Function && imports[index].Addend == 0) {
@@ -801,7 +814,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             code.PatchBranch(weakDone, code.GetRva());
             continue;
         }
-        if (lazyBinding && imports[index].Lazy) {
+        if (lazyBinding && imports[index].Lazy && !imports[index].TlsOffset) {
             lazyUnresolvedImports.push_back(index);
             const auto skipGotWrite = code.Branch({0xe9});
             patchResolved();
@@ -810,7 +823,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
                 code.U64(imports[index].Addend);
                 code.Emit({0x48, 0x01, 0xd0});
             }
-            guestStartup.WriteImport(code, imports[index], handles);
+            writeImport(imports[index]);
             code.PatchBranch(skipGotWrite, code.GetRva());
             continue;
         }
@@ -827,7 +840,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             code.Emit({0x48, 0x01, 0xd0});
         }
         trace(imports[index], symbolNames[index]);
-        guestStartup.WriteImport(code, imports[index], handles);
+        writeImport(imports[index]);
         code.PatchBranch(nextImport, code.GetRva());
         anyUnresolvable = true;
     }
@@ -836,6 +849,19 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         code.Rip({0x8b, 0x05}, unresolvedCount);
         code.Emit({0x85, 0xc0});
         unresolvedBranches.push_back(code.Branch({0x0f, 0x85}));
+    }
+    if (!lazyBinding) {
+        for (const auto& relro : relroRanges) {
+            if (relro.Size == 0) continue;
+            code.Rip({0x48, 0x8d, 0x0d}, relro.Rva);
+            code.Emit({0xba});
+            code.U32(relro.Size);
+            code.Emit({0x41, 0xb8, 2, 0, 0, 0});
+            code.Emit({0x4c, 0x8d, 0x4c, 0x24, 0x38});
+            call("VirtualProtect");
+            code.Emit({0x89, 0xc0});
+            requireNonzero(relroError, 0xc0000005u);
+        }
     }
     code.Rip({0x48, 0x8d, 0x0d}, reportLibrary);
     call("GetModuleHandleW");

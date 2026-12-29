@@ -13,6 +13,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #ifdef _WIN32
 #include <windows.h>
@@ -185,6 +186,9 @@ void SignatureSet() {
     Require(signature->r == r2 && signature->s == s2);
     Require(allocations.size() == 1 + 2 + 2);
 
+    Require(ECDSA_SIG_set0_nid_postfix(nullptr, nullptr, s2) == 0);
+    Require(ECDSA_SIG_set0_nid_postfix(nullptr, r2, nullptr) == 0);
+    Require(ECDSA_SIG_set0_nid_postfix(reinterpret_cast<LibreSsl3EcdsaSig*>(0x10), nullptr, nullptr) == 0);
     bool threw = false;
     try {
         ECDSA_SIG_set0_nid_postfix(nullptr, r2, s2);
@@ -310,6 +314,15 @@ void TypeFree() {
     Require(allocations.empty());
 
     ASN1_TYPE_free_nid_postfix(nullptr);
+
+    bool faulted = false;
+    try {
+        ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    Require(allocations.empty());
 }
 
 void Pkcs7ObjectFree() {

@@ -122,7 +122,7 @@ std::FILE* GuestStandardOutputForWriting_nid_no_patch() {
     return _Stdout_nid_postfix.SwitchToWriting() ? native : nullptr;
 }
 
-int APS5_VABI __cxa_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dsoHandle) {
+int APS5_VABI __cxa_atexit_nid_no_patch(void (APS5_VABI *func)(void*), void* arg, void* dsoHandle) {
     std::lock_guard lock(g_exitMutex);
     g_exitDestructors.push_back({func, arg, dsoHandle});
     if (!g_exitRunnerRegistered) {
@@ -130,6 +130,10 @@ int APS5_VABI __cxa_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg,
         std::atexit([] { CxaFinalize_nid_no_patch(nullptr); });
     }
     return 0;
+}
+
+int APS5_VABI __cxa_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dsoHandle) {
+    return __cxa_atexit_nid_no_patch(func, arg, dsoHandle);
 }
 
 void CxaFinalize_nid_no_patch(void* dsoHandle) {
@@ -160,33 +164,49 @@ void APS5_VABI _Vacopy_nid_postfix(unsigned char* destination, const unsigned ch
     constexpr std::size_t VaListBytes = 24;
     unsigned char buffer[VaListBytes];
     if (!CopyInBytes(buffer, source, VaListBytes)) {
-        throw std::invalid_argument("_Vacopy: unreadable source");
+        GuestFault_nid_no_patch(__func__);
     }
     CheckedWrite writeGuard;
     if (!writeGuard.Open(destination, VaListBytes) || !writeGuard.Write(buffer)) {
-        throw std::invalid_argument("_Vacopy: unwritable destination");
+        GuestFault_nid_no_patch(__func__);
     }
 }
 
-unsigned int APS5_VABI _Atomic_fetch_add_4_nid_postfix(volatile unsigned int* target, unsigned int value, int memoryOrder) {
+unsigned int APS5_VABI _Atomic_fetch_add_4_nid_no_patch(volatile unsigned int* target, unsigned int value, int memoryOrder) {
     (void)memoryOrder;
     return GccAtomicFetchAdd(target, value);
 }
 
-unsigned int APS5_VABI _Atomic_fetch_sub_4_nid_postfix(volatile unsigned int* target, unsigned int value, int memoryOrder) {
+unsigned int APS5_VABI _Atomic_fetch_add_4_nid_postfix(volatile unsigned int* target, unsigned int value, int memoryOrder) {
+    return _Atomic_fetch_add_4_nid_no_patch(target, value, memoryOrder);
+}
+
+unsigned int APS5_VABI _Atomic_fetch_sub_4_nid_no_patch(volatile unsigned int* target, unsigned int value, int memoryOrder) {
     (void)memoryOrder;
     return GccAtomicFetchSub(target, value);
 }
 
-int APS5_VABI _Atomic_compare_exchange_weak_4_nid_postfix(volatile unsigned int* target, unsigned int* expected, unsigned int desired, int successOrder, int failureOrder) {
+unsigned int APS5_VABI _Atomic_fetch_sub_4_nid_postfix(volatile unsigned int* target, unsigned int value, int memoryOrder) {
+    return _Atomic_fetch_sub_4_nid_no_patch(target, value, memoryOrder);
+}
+
+int APS5_VABI _Atomic_compare_exchange_weak_4_nid_no_patch(volatile unsigned int* target, unsigned int* expected, unsigned int desired, int successOrder, int failureOrder) {
     (void)successOrder;
     (void)failureOrder;
     return GccAtomicCompareExchangeWeak(target, expected, desired) ? 1 : 0;
 }
 
-unsigned int APS5_VABI _Atomic_load_4_nid_postfix(volatile unsigned int* target, int memoryOrder) {
+int APS5_VABI _Atomic_compare_exchange_weak_4_nid_postfix(volatile unsigned int* target, unsigned int* expected, unsigned int desired, int successOrder, int failureOrder) {
+    return _Atomic_compare_exchange_weak_4_nid_no_patch(target, expected, desired, successOrder, failureOrder);
+}
+
+unsigned int APS5_VABI _Atomic_load_4_nid_no_patch(volatile unsigned int* target, int memoryOrder) {
     (void)memoryOrder;
     return GccAtomicLoad(target);
+}
+
+unsigned int APS5_VABI _Atomic_load_4_nid_postfix(volatile unsigned int* target, int memoryOrder) {
+    return _Atomic_load_4_nid_no_patch(target, memoryOrder);
 }
 
 std::intmax_t APS5_VABI strtoimax_nid_postfix(const char* str, char** endptr, int base) {
@@ -197,14 +217,22 @@ std::uintmax_t APS5_VABI strtoumax_nid_postfix(const char* str, char** endptr, i
     return ParseInteger<std::uintmax_t>(str, endptr, base, std::strtoumax, false);
 }
 
-unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
+unsigned int APS5_VABI _ZSt14_Random_devicev_nid_no_patch() {
     unsigned int value = 0;
     HostEntropy_nid_no_patch(&value, sizeof(value));
     return value;
 }
 
+unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
+    return _ZSt14_Random_devicev_nid_no_patch();
+}
+
 unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix() {
     return _ZSt14_Random_devicev_nid_postfix();
+}
+
+double APS5_VABI _ZSt22_Random_device_entropyv_nid_postfix() {
+    return 0.0;
 }
 
 static constexpr int ThrdNomem = 1;
@@ -220,7 +248,7 @@ static constexpr int CppResourceUnavailableTryAgain = 6;
 
 [[noreturn]] void ThrowCppError_nid_no_patch(int code);
 
-void APS5_VABI _ZSt14_Throw_C_errori_nid_postfix(int code) {
+void APS5_VABI _ZSt14_Throw_C_errori_nid_no_patch(int code) {
     switch (code) {
     case ThrdNomem:
     case ThrdTimedout:
@@ -234,6 +262,10 @@ void APS5_VABI _ZSt14_Throw_C_errori_nid_postfix(int code) {
     default:
         return;
     }
+}
+
+void APS5_VABI _ZSt14_Throw_C_errori_nid_postfix(int code) {
+    _ZSt14_Throw_C_errori_nid_no_patch(code);
 }
 
 namespace {
@@ -322,7 +354,7 @@ int CloseNativeReleasingExplicitLocks_nid_no_patch(std::FILE* native) {
     return std::fclose(native);
 }
 
-void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream) {
+void APS5_VABI _Lockfilelock_nid_no_patch(FileStream* stream) {
     if (stream == nullptr) throw std::invalid_argument("_Lockfilelock: null stream");
     auto gate = PinFileStreamIfValid_nid_no_patch(stream);
     if (!gate) { errno = 9; throw std::runtime_error("_Lockfilelock: closed stream"); }
@@ -339,7 +371,11 @@ void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream) {
     }
 }
 
-void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream) {
+void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream) {
+    _Lockfilelock_nid_no_patch(stream);
+}
+
+void APS5_VABI _Unlockfilelock_nid_no_patch(FileStream* stream) {
     if (stream == nullptr) throw std::invalid_argument("_Unlockfilelock: null stream");
     auto gate = stream->GatePtr_nid_no_patch();
     if (!gate) throw std::runtime_error("_Unlockfilelock: stream has no gate");
@@ -347,6 +383,10 @@ void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream) {
     if (native && ForgetExplicitNativeLock_nid_no_patch(native)) UnlockNative_nid_no_patch(native);
     gate->unlock();
     UnpinFileStream_nid_no_patch(stream);
+}
+
+void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream) {
+    _Unlockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI flockfile_nid_postfix(FileStream* stream) {
@@ -399,32 +439,56 @@ int APS5_VABI ftrylockfile_nid_postfix(FileStream* stream) {
     return 0;
 }
 
-std::uint64_t APS5_VABI _Stoul_nid_postfix(const char* str, char** endptr, int base) {
+std::uint64_t APS5_VABI _Stoul_nid_no_patch(const char* str, char** endptr, int base) {
     return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull, false);
 }
 
-void APS5_VABI _Locksyslock_nid_postfix() {
+std::uint64_t APS5_VABI _Stoul_nid_postfix(const char* str, char** endptr, int base) {
+    return _Stoul_nid_no_patch(str, endptr, base);
+}
+
+void APS5_VABI _Locksyslock_nid_no_patch() {
     g_sysLock.lock();
 }
 
-void APS5_VABI _Unlocksyslock_nid_postfix() {
+void APS5_VABI _Locksyslock_nid_postfix() {
+    _Locksyslock_nid_no_patch();
+}
+
+void APS5_VABI _Unlocksyslock_nid_no_patch() {
     g_sysLock.unlock();
 }
 
-__int128 APS5_VABI __divti3_nid_postfix(__int128 dividend, __int128 divisor) {
+void APS5_VABI _Unlocksyslock_nid_postfix() {
+    _Unlocksyslock_nid_no_patch();
+}
+
+__int128 APS5_VABI __divti3_nid_no_patch(__int128 dividend, __int128 divisor) {
     return SonyDivti3(dividend, divisor);
 }
 
-unsigned __int128 APS5_VABI __udivti3_nid_postfix(unsigned __int128 dividend, unsigned __int128 divisor) {
+__int128 APS5_VABI __divti3_nid_postfix(__int128 dividend, __int128 divisor) {
+    return __divti3_nid_no_patch(dividend, divisor);
+}
+
+unsigned __int128 APS5_VABI __udivti3_nid_no_patch(unsigned __int128 dividend, unsigned __int128 divisor) {
     return SonyUdivti3(dividend, divisor);
+}
+
+unsigned __int128 APS5_VABI __udivti3_nid_postfix(unsigned __int128 dividend, unsigned __int128 divisor) {
+    return __udivti3_nid_no_patch(dividend, divisor);
 }
 
 unsigned __int128 APS5_VABI __umodti3_nid_postfix(unsigned __int128 dividend, unsigned __int128 divisor) {
     return SonyUmodti3(dividend, divisor);
 }
 
-__int128 APS5_VABI __modti3_nid_postfix(__int128 dividend, __int128 divisor) {
+__int128 APS5_VABI __modti3_nid_no_patch(__int128 dividend, __int128 divisor) {
     return SonyModti3(dividend, divisor);
+}
+
+__int128 APS5_VABI __modti3_nid_postfix(__int128 dividend, __int128 divisor) {
+    return __modti3_nid_no_patch(dividend, divisor);
 }
 
 namespace {
@@ -460,24 +524,24 @@ int CrtNewSetup_nid_no_patch(const void* table) {
     if (table == nullptr) return 0;
     std::uint64_t size = 0;
     if (!CopyInOffset(&size, table, offsetof(CrtSetupTable, size), sizeof(size))) {
-        throw std::invalid_argument("_new_setup: unreadable table");
+        GuestFault_nid_no_patch(__func__);
     }
     if (size < primaryTableBytes) return 1;
     std::uintptr_t primary[8]{};
     if (!CopyInOffset(primary, table, offsetof(CrtSetupTable, primary), sizeof(primary))) {
-        throw std::invalid_argument("_new_setup: unreadable primary slots");
+        GuestFault_nid_no_patch(__func__);
     }
     if (!SlotGroupIsUniform(primary, 8)) return 1;
     const bool primaryPresent = primary[0] != 0;
     const bool hasExtended = size >= extendedTableBytes;
     std::uintptr_t extended[4]{};
     if (hasExtended && primaryPresent && !CopyInOffset(extended, table, offsetof(CrtSetupTable, extended), sizeof(extended))) {
-        throw std::invalid_argument("_new_setup: unreadable extended slots");
+        GuestFault_nid_no_patch(__func__);
     }
     const bool hasTrailing = size >= trailingTableBytes;
     std::uintptr_t trailing[10]{};
     if (hasTrailing && !CopyInOffset(trailing, table, offsetof(CrtSetupTable, trailing), sizeof(trailing))) {
-        throw std::invalid_argument("_new_setup: unreadable trailing slots");
+        GuestFault_nid_no_patch(__func__);
     }
     if (primaryPresent) CopySlots(primary, g_crtPrimarySlots, 8);
     if (!hasExtended) return 0;

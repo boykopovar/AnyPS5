@@ -1,17 +1,28 @@
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
+#include "prx/libSceVideoOut/include/HostInputIgnored.hpp"
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 
 #include "SDL_mouse.h"
 #include "SDL_video.h"
 #include <cmath>
 #include <cstdio>
 
+namespace {
+
+bool DialogCapturesInput() {
+    return ModalDialogCapturesInput_nid_postfix() || ImeCapturesHostText_nid_postfix();
+}
+
+}
+
 void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
+    if (event.type != SDL_WINDOWEVENT && HostInputIgnored()) return;
     MouseInputEvent input{};
     switch (event.type) {
         case SDL_MOUSEMOTION:
-            if (event.motion.windowID != windowId || !focused || padOwnsMouse || ModalDialogCapturesInput_nid_postfix()) return;
+            if (event.motion.windowID != windowId || !focused || padOwnsMouse || DialogCapturesInput()) return;
             input.x = scaled(event.motion.xrel, scaleX, remainderX);
             input.y = scaled(event.motion.yrel, scaleY, remainderY);
             input.countsX = event.motion.xrel;
@@ -21,7 +32,7 @@ void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_MOUSEBUTTONUP:
             if (event.button.windowID != windowId || !focused) return;
             if (padOwnsMouse && event.type == SDL_MOUSEBUTTONDOWN) return;
-            if (ModalDialogCapturesInput_nid_postfix()) {
+            if (DialogCapturesInput()) {
                 if (suspended) return;
                 suspended = true;
                 input.resetButtons = true;
@@ -37,7 +48,7 @@ void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
             input.pressed = event.type == SDL_MOUSEBUTTONDOWN;
             break;
         case SDL_MOUSEWHEEL:
-            if (event.wheel.windowID != windowId || !focused || padOwnsMouse || ModalDialogCapturesInput_nid_postfix()) return;
+            if (event.wheel.windowID != windowId || !focused || padOwnsMouse || DialogCapturesInput()) return;
             input.wheel = event.wheel.y;
             input.tilt = event.wheel.x;
             if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
@@ -97,16 +108,16 @@ void MouseInput::SetPadOwnsMouse(bool owns) {
     MousePublishInput_nid_no_patch(release);
 }
 
-bool MouseInput::CaptureWanted(bool allowed) const {
-    return allowed && focused && MouseIsOpen_nid_no_patch();
+bool MouseInput::CaptureWanted(bool allowed, bool windowFocused) const {
+    return allowed && windowFocused && focused && !HostInputIgnored() && MouseIsOpen_nid_no_patch();
 }
 
-void MouseInput::UpdateCapture(bool allowed) {
+void MouseInput::UpdateCapture(bool allowed, bool windowFocused) {
     if (!allowed) {
         captured = false;
         return;
     }
-    const bool wanted = CaptureWanted(allowed);
+    const bool wanted = CaptureWanted(allowed, windowFocused);
     if (wanted == captured && (SDL_GetRelativeMouseMode() == SDL_TRUE) == wanted) return;
     if (SDL_SetRelativeMouseMode(wanted ? SDL_TRUE : SDL_FALSE) != 0) {
         static bool warned = false;

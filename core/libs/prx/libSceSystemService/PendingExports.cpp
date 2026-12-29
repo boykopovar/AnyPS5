@@ -271,11 +271,6 @@ int APS5_VABI sceLncUtilGetGpuCrashFullDumpAppStatus(LncGpuCrashAppStatus* statu
     return 0;
 }
 
-int APS5_VABI sceLncUtilGetLocalProcessStatusList(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilGetParentSocket() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1697,11 +1692,6 @@ int APS5_VABI sceSystemServiceGetEventForDaemon(SystemServiceDaemonEvent* event)
     return 0;
 }
 
-int APS5_VABI sceSystemServiceGetLocalProcessStatusList(SystemServiceLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceSystemServiceGetPSButtonEvent(const SystemServiceEvent* event, SystemServicePSButtonEvent* buttonEvent) {
     if (event == nullptr || buttonEvent == nullptr) return SystemServiceInvalidArgument;
     std::uint8_t bytes[20]{};
@@ -1756,7 +1746,7 @@ int APS5_VABI sceSystemServiceGetPlatformPrivacySetting(std::uint32_t* setting) 
         sceKernelCloseEventFlag(flag);
         value = polled == 0 ? 1 : 0;
     }
-    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     return SYSTEM_SERVICE_OK;
 }
 

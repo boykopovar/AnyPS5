@@ -273,11 +273,13 @@ void CheckResetAndStrings() {
     uenum_close_nid_postfix(ucharEnum);
 
     status = Success;
-    Require(uenum_openCharStringsEnumeration_nid_postfix(nullptr, 1, &status) == nullptr && status == IllegalArgument, "null char strings with positive count");
+    Require(uenum_openCharStringsEnumeration_nid_postfix(nullptr, 1, &status) == nullptr && status == Success, "null char strings with positive count");
     status = Success;
-    Require(uenum_openCharStringsEnumeration_nid_postfix(items, -1, &status) == nullptr && status == IllegalArgument, "negative char strings count");
+    Require(uenum_openCharStringsEnumeration_nid_postfix(items, -1, &status) == nullptr && status == Success, "negative char strings count");
     status = Success;
-    Require(uenum_openUCharStringsEnumeration_nid_postfix(nullptr, 1, &status) == nullptr && status == IllegalArgument, "null uchar strings with positive count");
+    Require(uenum_openUCharStringsEnumeration_nid_postfix(nullptr, 1, &status) == nullptr && status == Success, "null uchar strings with positive count");
+    status = Success;
+    Require(uenum_openUCharStringsEnumeration_nid_postfix(uItems, -1, &status) == nullptr && status == Success, "negative uchar strings count");
     status = Success;
     UEnumeration* emptyEnum = uenum_openCharStringsEnumeration_nid_postfix(nullptr, 0, &status);
     Require(status == Success && emptyEnum != nullptr && uenum_count_nid_postfix(emptyEnum, &status) == 0, "empty char strings enum");

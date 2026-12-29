@@ -32,7 +32,7 @@ static void* APS5_VABI ReportWhilePinned(void* arg) {
 
 int main() {
     const KernelCpumask available = sceKernelGetAvailableCpumask();
-    Require(sceKernelGetMainSocId() == 0 && sceKernelGetCpumode() == 0);
+    Require(sceKernelGetMainSocId() == 0 && sceKernelGetCpumode() == 5);
     Require(sceKernelGetCpuFrequency() > 0 && static_cast<std::uint64_t>(sceKernelGetCpuFrequency()) == sceKernelGetTscFrequency());
     Require(sceKernelGetTscFrequency() >= 100000000u && sceKernelGetTscFrequency() <= 10000000000u);
 

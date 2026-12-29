@@ -22,7 +22,7 @@ namespace AgcDriver::DriverDetail {
 struct DriverTestAccess {
     static void ExecuteAfterDeferredWait(std::span<const std::uint32_t> wait,
                                          std::span<const std::uint32_t> command) {
-        Driver::notePendingWait(wait, ComputeQueue, 0);
+        Driver::notePendingWait(wait, 0);
         Execute(command);
     }
 

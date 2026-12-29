@@ -5,7 +5,6 @@
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstdint>
-#include <stdexcept>
 #include <system_error>
 
 #ifdef _WIN32
@@ -61,7 +60,7 @@ CpuTicks CpuTimeTicks(bool children) {
 }
 
 std::int32_t APS5_VABI times_nid_postfix(PosixForWebKitTms* output) {
-    if (output == nullptr) throw std::invalid_argument("times: null output");
+    if (output == nullptr) GuestFault_nid_no_patch(__func__);
     const int savedErrno = errno;
     const auto self = CpuTimeTicks(false);
     const auto children = CpuTimeTicks(true);
@@ -69,6 +68,6 @@ std::int32_t APS5_VABI times_nid_postfix(PosixForWebKitTms* output) {
     const PosixForWebKitTms result{self.user, self.system, children.user, children.system};
     const bool written = GuestCopyOut_nid_no_patch(output, &result, sizeof(result));
     errno = savedErrno;
-    if (!written) throw std::invalid_argument("times: unwritable output");
+    if (!written) GuestFault_nid_no_patch(__func__);
     return static_cast<std::int32_t>(nowNanos / (1000000000 / PosixForWebKitClockTicksPerSecond));
 }

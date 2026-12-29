@@ -2,17 +2,10 @@
 
 #include "prx/libwebrtc/include/GuestString.hpp"
 #include "prx/libwebrtc/include/IpAddress.hpp"
+#include "prx/libwebrtc/include/Sigslot.hpp"
 
 #include <cstddef>
 #include <cstdint>
-
-struct WebRtcSigslotSignal {
-    void* slotDisconnect;
-    void* slotDuplicate;
-    void* connectedSlots[3];
-    void* currentIterator;
-    bool eraseCurrentIterator;
-};
 
 struct WebRtcInterfaceAddress {
     const void* vtable;
@@ -37,6 +30,20 @@ struct WebRtcNetwork {
     WebRtcInterfaceAddress* ipsBegin;
     WebRtcInterfaceAddress* ipsEnd;
     WebRtcInterfaceAddress* ipsCapacity;
+    std::int32_t scopeId;
+    bool ignored;
+    std::int32_t type;
+    std::int32_t underlyingTypeForVpn;
+    std::int32_t preference;
+    bool active;
+    std::uint16_t id;
+    std::int32_t networkPreference;
+};
+
+struct WebRtcNetworkPointerVector {
+    const WebRtcNetwork** begin;
+    const WebRtcNetwork** end;
+    const WebRtcNetwork** capacity;
 };
 
 struct WebRtcNetworkManagerBase {
@@ -67,6 +74,14 @@ static_assert(offsetof(WebRtcNetwork, prefix) == 208);
 static_assert(offsetof(WebRtcNetwork, prefixLength) == 240);
 static_assert(offsetof(WebRtcNetwork, key) == 248);
 static_assert(offsetof(WebRtcNetwork, ipsBegin) == 288);
+static_assert(offsetof(WebRtcNetwork, scopeId) == 312);
+static_assert(offsetof(WebRtcNetwork, type) == 320);
+static_assert(offsetof(WebRtcNetwork, underlyingTypeForVpn) == 324);
+static_assert(offsetof(WebRtcNetwork, active) == 332);
+static_assert(offsetof(WebRtcNetwork, id) == 334);
+static_assert(offsetof(WebRtcNetwork, networkPreference) == 336);
+static_assert(sizeof(WebRtcNetwork) == 344);
+static_assert(sizeof(WebRtcNetworkPointerVector) == 24);
 static_assert(sizeof(WebRtcNetworkManagerBase) == 272);
 static_assert(offsetof(WebRtcNetworkManagerBase, signalNetworksChanged) == 16);
 static_assert(offsetof(WebRtcNetworkManagerBase, signalError) == 72);

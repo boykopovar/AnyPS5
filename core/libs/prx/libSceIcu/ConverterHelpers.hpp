@@ -6,6 +6,8 @@ struct UConverter;
 
 extern "C" {
 void APS5_VABI u_flushDefaultConverter_nid_postfix();
+void APS5_VABI ucnv_enableCleanup_nid_postfix();
+std::int32_t APS5_VABI ucnv_flushCache_nid_postfix();
 UConverter* APS5_VABI u_getDefaultConverter_nid_postfix(std::int32_t*);
 void APS5_VABI u_releaseDefaultConverter_nid_postfix(UConverter*);
 const char* APS5_VABI ucnv_getDefaultName_nid_postfix();

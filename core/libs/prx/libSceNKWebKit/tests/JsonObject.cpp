@@ -94,6 +94,30 @@ static bool GetString(const ObjectBase& object, const String& key, String& out) 
     return _ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(&object, key, out);
 }
 
+static std::string Serialize(const Value* value) {
+    NKWebKit::JsonAbi::StringBuilder output{String()};
+    try {
+        value->vptr->writeJSON(value, output);
+    } catch (...) {
+        NKWebKit::WtfAbi::Clear(output);
+        throw;
+    }
+    String text = NKWebKit::WtfAbi::ToString(output);
+    NKWebKit::WtfAbi::Clear(output);
+    Require(text.impl != nullptr);
+    Require(text.impl->hashAndFlags & 4U);
+    return std::string(static_cast<const char*>(text.impl->data), text.impl->length);
+}
+
+static bool SerializeThrows(const Value* value) {
+    try {
+        Serialize(value);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
 static StringImpl* BucketKey(const ObjectBase& object, const String& key) {
     StringValuePair* table = object.map.table;
     for (unsigned i = 0U; i < TableSize(object); ++i) {
@@ -346,6 +370,115 @@ static void TestRelease() {
     Require(text.impl->refCount == textRefs);
 }
 
+static void TestWriteJSONOrder() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    Require(Serialize(object.Get()) == "{}");
+    std::vector<String> keys = CollidingKeys(7U, 3U);
+    std::vector<std::string> names;
+    for (const String& key : keys) names.emplace_back(static_cast<const char*>(key.impl->data), key.impl->length);
+    Set(*object, keys[2], _ZN3WTF8JSONImpl5Value6createEi(1));
+    Require(Serialize(object.Get()) == "{\"" + names[2] + "\":1}");
+    Set(*object, keys[0], _ZN3WTF8JSONImpl5Value6createEb(true));
+    Set(*object, keys[1], _ZN3WTF8JSONImpl5Value4nullEv());
+    Require(Serialize(object.Get()) == "{\"" + names[2] + "\":1,\"" + names[0] + "\":true,\"" + names[1] + "\":null}");
+    _ZN3WTF8JSONImpl10ObjectBase6removeERKNS_6StringE(object.Get(), keys[2]);
+    Require(Serialize(object.Get()) == "{\"" + names[0] + "\":true,\"" + names[1] + "\":null}");
+    Set(*object, keys[2], _ZN3WTF8JSONImpl5Value6createEd(1.5));
+    Require(Serialize(object.Get()) == "{\"" + names[0] + "\":true,\"" + names[1] + "\":null,\"" + names[2] + "\":1.5}");
+}
+
+static void TestWriteJSONNested() {
+    auto inner = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*inner, Make("z"), _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(Make("a\"<")));
+    auto array = _ZN3WTF8JSONImpl5Array6createEv();
+    _ZN3WTF8JSONImpl9ArrayBase11pushIntegerEi(array.Get(), 7);
+    _ZN3WTF8JSONImpl9ArrayBase11pushIntegerEi(array.Get(), 8);
+    array->elements.buffer[1] = Ref<Value>(inner);
+    auto outer = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*outer, Make("list"), Ref<Value>(array));
+    Set(*outer, Make("empty"), Ref<Value>(_ZN3WTF8JSONImpl6Object6createEv()));
+    Set(*outer, Make("inner"), Ref<Value>(inner));
+    Require(Serialize(outer.Get()) == "{\"list\":[7,{\"z\":\"a\\\"\\u003C\"}],\"empty\":{},\"inner\":{\"z\":\"a\\\"\\u003C\"}}");
+}
+
+static void TestWriteJSONEscapesKeys() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*object, Make("a\"\\\n<>\x01\x7f\xe9"), _ZN3WTF8JSONImpl5Value6createEi(1));
+    const char16_t wide[] = {u'k', 0x20AC, 0xD83D, 0xDE00};
+    Set(*object, _ZN3WTF10StringImpl6createEPKDsj(wide, 4U), _ZN3WTF8JSONImpl5Value6createEi(2));
+    Set(*object, Make(""), _ZN3WTF8JSONImpl5Value6createEi(3));
+    Require(Serialize(object.Get()) == "{\"a\\\"\\\\\\n\\u003C\\u003E\\u0001\\u007F\\u00E9\":1,\"k\\u20AC\\uD83D\\uDE00\":2,\"\":3}");
+}
+
+static void TestWriteJSONInvalidStorage() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    String key = Make("key");
+    String missing = Make("missing");
+    Set(*object, key, _ZN3WTF8JSONImpl5Value6createEi(1));
+    auto& order = object->order;
+
+    unsigned capacity = std::exchange(order.capacity, 0U);
+    Require(SerializeThrows(object.Get()));
+    order.capacity = capacity;
+
+    String* buffer = std::exchange(order.buffer, nullptr);
+    Require(SerializeThrows(object.Get()));
+    order.buffer = buffer;
+
+    StringImpl* name = std::exchange(order.buffer[0].impl, missing.impl);
+    Require(SerializeThrows(object.Get()));
+    order.buffer[0].impl = nullptr;
+    Require(SerializeThrows(object.Get()));
+    order.buffer[0].impl = name;
+
+    StringValuePair* table = std::exchange(object->map.table, nullptr);
+    Require(SerializeThrows(object.Get()));
+    object->map.table = table;
+
+    StringValuePair* entry = table;
+    while (entry->key.impl != key.impl) ++entry;
+    Value* value = std::exchange(entry->value.ptr, nullptr);
+    Require(SerializeThrows(object.Get()));
+    entry->value.ptr = value;
+
+    Require(Serialize(object.Get()) == "{\"key\":1}");
+
+    NKWebKit::JsonAbi::StringBuilder output{String()};
+    bool threw = false;
+    try {
+        object->vptr->writeJSON(nullptr, output);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
+static NKWebKit::JsonAbi::StringBuilder* NestedOutput;
+
+static void APS5_VABI RecordOutput(const Value*, NKWebKit::JsonAbi::StringBuilder& output) {
+    NestedOutput = &output;
+}
+
+static void TestNestedOutput() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    auto value = _ZN3WTF8JSONImpl5Value6createEi(1);
+    auto& vptr = value->vptr;
+    const auto* const original = vptr;
+    auto recording = *original;
+    recording.writeJSON = &RecordOutput;
+    vptr = &recording;
+    Set(*object, Make("key"), std::move(value));
+    NKWebKit::WtfAbi::LegacyStringBuilder builder{};
+    builder.shouldCrashOnOverflow = true;
+    builder.is8Bit = true;
+    auto& output = reinterpret_cast<NKWebKit::JsonAbi::StringBuilder&>(builder);
+    object->vptr->writeJSON(object.Get(), output);
+    vptr = original;
+    Require(NestedOutput == &output && builder.length == 8 && !builder.string.impl);
+    Require(std::string(static_cast<const char*>(builder.characters), 8) == "{\"key\":}");
+    NKWebKit::WtfAbi::Release(builder.buffer);
+}
+
 static void TestNullObject() {
     String key = Make("k");
     String out;
@@ -378,6 +511,11 @@ int main() {
     TestRemoveCollisions();
     TestRemoveShrinks();
     TestRelease();
+    TestWriteJSONOrder();
+    TestWriteJSONNested();
+    TestWriteJSONEscapesKeys();
+    TestWriteJSONInvalidStorage();
+    TestNestedOutput();
     TestNullObject();
     return 0;
 }

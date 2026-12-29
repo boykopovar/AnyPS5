@@ -1,8 +1,9 @@
 /* Adapted for AnyPS5 from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
  * src/regress/lib/libcrypto/bn/bn_convert.c
  * (https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/regress/lib/libcrypto/bn/bn_convert.c).
- * Altered: only the hex round-trip table (bn_convert_tests) is kept; the decimal and ASCII cases are
- * left out because libSceLibreSsl3 does not export BN_bn2dec, BN_dec2bn or BN_asc2bn.
+ * Altered: only the hex round-trip table (bn_convert_tests) and the BN_hex2bn checks (test_bn_hex2bn) are
+ * kept; the decimal and ASCII cases are left out because libSceLibreSsl3 does not export BN_bn2dec,
+ * BN_dec2bn or BN_asc2bn.
  */
 /*	$OpenBSD: bn_convert.c,v 1.6 2024/04/17 08:51:11 jsing Exp $ */
 /*
@@ -81,7 +82,7 @@ void InitializeHeap() {
 
 Bignum* FromHex(const char* hex) {
     Bignum* value = nullptr;
-    Require(BN_hex2bn_nid_postfix(&value, hex) > 0 && value);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&value, hex) > 0 && value);
     return value;
 }
 
@@ -154,27 +155,45 @@ void TestConvertCase(const LibreSslRegressBn::ConvertCase& tc) {
 int main() {
     InitializeHeap();
 
-    Require(BN_hex2bn_nid_postfix(nullptr, nullptr) == 0);
-    Require(BN_hex2bn_nid_postfix(nullptr, "") == 0);
-    Require(BN_hex2bn_nid_postfix(nullptr, "z") == 0);
-    Require(BN_hex2bn_nid_postfix(nullptr, "-") == 1);
-    Require(BN_hex2bn_nid_postfix(nullptr, "-z") == 1);
-    Require(BN_hex2bn_nid_postfix(nullptr, "-0") == 2);
-    Require(BN_hex2bn_nid_postfix(nullptr, "12G") == 2);
-    Require(BN_hex2bn_nid_postfix(nullptr, "-12G") == 3);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, nullptr) == 0);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "") == 0);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "z") == 0);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "-") == 1);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "-z") == 1);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "-0") == 2);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "12G") == 2);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "-12G") == 3);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(nullptr, "9abcdefz") == 7);
 
     Bignum* fresh = nullptr;
-    Require(BN_hex2bn_nid_postfix(&fresh, "") == 0 && fresh == nullptr);
-    Require(BN_hex2bn_nid_postfix(&fresh, nullptr) == 0 && fresh == nullptr);
-    Require(BN_hex2bn_nid_postfix(&fresh, "z") == 0 && fresh && fresh->top == 0 && fresh->neg == 0);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "") == 0 && fresh == nullptr);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, nullptr) == 0 && fresh == nullptr);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "z") == 0 && fresh && fresh->top == 0 && fresh->neg == 0);
     BN_free_nid_postfix(fresh);
     fresh = nullptr;
-    Require(BN_hex2bn_nid_postfix(&fresh, "-") == 1 && fresh && fresh->top == 0 && fresh->neg == 1);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "-") == 1 && fresh && fresh->top == 0 && fresh->neg == 0);
     BN_free_nid_postfix(fresh);
     fresh = nullptr;
-    Require(BN_hex2bn_nid_postfix(&fresh, "-z") == 1 && fresh && fresh->top == 0 && fresh->neg == 1);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "-z") == 1 && fresh && fresh->top == 0 && fresh->neg == 0);
     BN_free_nid_postfix(fresh);
     fresh = nullptr;
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "-0") == 2 && fresh && fresh->top == 0 && fresh->neg == 0);
+    Require(BN_is_negative_nid_postfix(fresh) == 0 && Printed(fresh) == "0");
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "9abcdefz") == 7 && Printed(fresh) == "9ABCDEF");
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "0x1") == 1 && fresh->top == 0 && fresh->neg == 0);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "-1f") == 3 && Printed(fresh) == "-1F");
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "") == 0 && fresh->top == 0 && fresh->neg == 0);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "-1f") == 3);
+    Require(BN_hex2bn_nid_disambig1_nid_postfix(&fresh, "-00") == 3 && fresh->top == 0 && fresh->neg == 0);
+    BN_free_nid_postfix(fresh);
+    fresh = nullptr;
+
+    Bignum* parent = nullptr;
+    Require(BN_hex2bn_nid_postfix(&parent, "-0") == 2 && parent && parent->top == 0 && parent->neg == 1);
+    Require(BN_hex2bn_nid_postfix(&parent, "-1f") == 3);
+    Require(BN_hex2bn_nid_postfix(&parent, "") == 0 && Printed(parent) == "-1F");
+    BN_free_nid_postfix(parent);
+    Require(ERR_get_error_nid_postfix() == 0);
 
     for (const auto& tc : LibreSslRegressBn::ConvertCases) {
         TestConvertCase(tc);

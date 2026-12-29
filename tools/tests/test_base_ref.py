@@ -1,15 +1,41 @@
+import contextlib
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import base_ref
 
 
+@contextlib.contextmanager
+def c_locale():
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
+
+
 class BaseRefTests(unittest.TestCase):
+    def test_silent_fatal_git_error_reports_the_exit_status(self):
+        failures = [subprocess.CompletedProcess([], 1, "", ""),
+                    subprocess.CompletedProcess([], 128, "", " \t\n"),
+                    subprocess.CompletedProcess([], 0, "local-main\n", "")]
+        with patch("base_ref.subprocess.run", side_effect=failures) as probe:
+            with self.assertRaises(ValueError) as caught:
+                base_ref.resolve(self.repo)
+        self.assertIn(str(self.repo.resolve()), str(caught.exception))
+        self.assertIn("exit status 128", str(caught.exception))
+        self.assertEqual(probe.call_count, 2)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -68,15 +94,27 @@ class BaseRefTests(unittest.TestCase):
         outside = self.repo / "outside"
         outside.mkdir()
         (outside / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+        with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
             base_ref.resolve(outside)
 
     def test_no_base_branch_names_every_candidate(self):
         self.commit("first")
         with self.assertRaises(ValueError) as caught:
             base_ref.resolve(self.repo)
+        self.assertIn(str(self.repo.resolve()), str(caught.exception))
         for candidate in base_ref.CANDIDATES:
             self.assertIn(candidate, str(caught.exception))
+
+    def test_no_base_branch_resolves_a_relative_repository_path(self):
+        self.commit("first")
+        previous = os.getcwd()
+        try:
+            os.chdir(self.repo.parent)
+            with self.assertRaises(ValueError) as caught:
+                base_ref.resolve(self.repo.name)
+        finally:
+            os.chdir(previous)
+        self.assertIn(str(self.repo.resolve()), str(caught.exception))
 
 
 class ResolveTests(unittest.TestCase):

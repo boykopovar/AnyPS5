@@ -18,7 +18,6 @@
 extern "C" {
 
 extern FileStream* __stderrp_nid_postfix;
-[[noreturn]] void abort_nid_postfix(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 }
 
 namespace {
@@ -216,7 +215,7 @@ int APS5_VABI wcrtomb_s_nid_postfix(std::size_t* result, char* destination, std:
     return length == failed ? guestEilseq : 0;
 }
 
-int APS5_VABI mbstowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char* source, std::size_t limit) {
+int APS5_VABI mbstowcs_s_nid_no_patch(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char* source, std::size_t limit) {
     const std::uint16_t terminator = 0;
     const auto fault = [&] {
         GuestCopyOut_nid_no_patch(result, &failed, sizeof(failed));
@@ -263,6 +262,10 @@ int APS5_VABI mbstowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destina
     const std::size_t index = converted.size();
     converted.push_back(terminator);
     return report(index) && store() ? 0 : fault();
+}
+
+int APS5_VABI mbstowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char* source, std::size_t limit) {
+    return mbstowcs_s_nid_no_patch(result, destination, capacity, source, limit);
 }
 
 int APS5_VABI mbsrtowcs_s_nid_postfix(std::size_t* result, std::uint16_t* destination, std::size_t capacity, const char** source, std::size_t limit, void* state) {
@@ -326,6 +329,7 @@ char* APS5_VABI gets_s_nid_postfix(char* buffer, std::size_t size) {
         violation("gets_s: bad argument", guestEinval);
         return nullptr;
     }
+    if (__stdinp_nid_postfix) static_cast<void>(GetNativeStream(__stdinp_nid_postfix));
     const char terminator = '\0';
     const auto unwritable = [&](int pending) {
         violation("gets_s: bad argument", guestEinval);

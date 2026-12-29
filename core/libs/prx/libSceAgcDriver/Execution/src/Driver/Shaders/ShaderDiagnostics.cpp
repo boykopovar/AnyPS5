@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -19,6 +20,29 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+class DrawPreparationClockPause {
+public:
+    explicit DrawPreparationClockPause(ShaderRecompiler::ShaderStage stage)
+        : paused(HostStall::guestBlocking && stage != ShaderRecompiler::ShaderStage::Compute && enabled()) {
+        if (paused) KernelPauseGuestClock_nid_no_patch();
+    }
+    ~DrawPreparationClockPause() {
+        if (paused) KernelResumeGuestClock_nid_no_patch();
+    }
+    DrawPreparationClockPause(const DrawPreparationClockPause&) = delete;
+    DrawPreparationClockPause& operator=(const DrawPreparationClockPause&) = delete;
+
+private:
+    static bool enabled() {
+        static const bool active = [] {
+            const char* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
+            return value != nullptr && std::string_view(value) == "1";
+        }();
+        return active;
+    }
+    const bool paused;
+};
 
 std::string captureSession() {
 #ifdef _WIN32
@@ -51,6 +75,7 @@ std::optional<std::set<std::uint64_t>> selectedPrograms() {
 }
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation) {
+    const HostStall::Scope stall;
     std::exception_ptr failure;
     std::string dump;
     static const bool dumpInputs = std::getenv("APS5_DUMP_PREPARE_INPUTS") != nullptr;
@@ -70,7 +95,11 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
         }
     }
     try {
-        auto handle = ShaderRecompiler::PrepareShader(request, preparation);
+        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+        {
+            const DrawPreparationClockPause pause(request.shader.stage);
+            handle = ShaderRecompiler::PrepareShader(request, preparation);
+        }
         if (!inputDump.empty()) std::fprintf(stderr, "[prepare-input] end %s\n", inputDump.c_str());
         return handle;
     } catch (...) {
@@ -86,7 +115,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
         where << "shader 0x" << std::hex << request.shader.codeAddress << " stage " << static_cast<unsigned>(request.shader.stage);
         if (!dump.empty()) where << " (" << dump << ")";
         where << ": ";
-        throw std::runtime_error(where.str() + error.what());
+        ShaderRecompiler::RethrowWithText(error, where.str() + error.what());
     }
 }
 

@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -41,6 +42,15 @@ void APS5_VABI ReleaseCertificate(void* pointer) {
         }
     }
 }
+
+struct ReleaseRegistration {
+    ReleaseRegistration() { LibreSslSetExtraCertificateRelease_nid_no_patch(ReleaseCertificate); }
+    ~ReleaseRegistration() { LibreSslSetExtraCertificateRelease_nid_no_patch(nullptr); }
+    ReleaseRegistration(const ReleaseRegistration&) = delete;
+    ReleaseRegistration& operator=(const ReleaseRegistration&) = delete;
+};
+
+const ReleaseRegistration releaseRegistration;
 
 }
 

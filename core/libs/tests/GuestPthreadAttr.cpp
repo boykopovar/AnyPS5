@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -37,6 +39,16 @@ static constexpr int DETACH_DETACHED = 1;
 static constexpr int DETACHED_THREADS = 32;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
 
 struct ReportedAttributes {
     int priority = 0;
@@ -553,14 +565,14 @@ static void CheckBadPointers() {
 
         PthreadAttr attr = nullptr;
         Require(pthread_attr_init_nid_postfix(&attr) == 0);
-        Require(pthread_attr_getdetachstate_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getguardsize_nid_postfix(&attr, sizes) == GUEST_EFAULT);
-        Require(pthread_attr_getinheritsched_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getschedparam_nid_postfix(&attr, params) == GUEST_EFAULT);
-        Require(pthread_attr_getschedpolicy_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getscope_nid_postfix(&attr, ints) == GUEST_EFAULT);
-        Require(pthread_attr_getstacksize_nid_postfix(&attr, sizes) == GUEST_EFAULT);
-        Require(pthread_attr_setschedparam_nid_postfix(&attr, params) == GUEST_EFAULT);
+        Require(Faults([&] { pthread_attr_getdetachstate_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getguardsize_nid_postfix(&attr, sizes); }));
+        Require(Faults([&] { pthread_attr_getinheritsched_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getschedparam_nid_postfix(&attr, params); }));
+        Require(Faults([&] { pthread_attr_getschedpolicy_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getscope_nid_postfix(&attr, ints); }));
+        Require(Faults([&] { pthread_attr_getstacksize_nid_postfix(&attr, sizes); }));
+        Require(Faults([&] { pthread_attr_setschedparam_nid_postfix(&attr, params); }));
         Require(pthread_attr_getstack_nid_postfix(&attr, static_cast<void**>(pointer), sizes) == GUEST_EFAULT);
         Require(pthread_attr_getstack_nid_postfix(&attr, &stackAddress, sizes) == GUEST_EFAULT);
         *__error_nid_postfix() = 42;

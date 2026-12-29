@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-from nid_names import compute_nid
+from nid_names import compute_nid, write_output
 from stubgen import parse_db
 
 
@@ -21,7 +21,7 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         parser.error(str(error))
     mismatches = sum(not item["matches"] for item in entries)
-    print(json.dumps({"entries": entries, "matching": len(entries) - mismatches, "mismatching": mismatches}, ensure_ascii=False, indent=2))
+    write_output(json.dumps({"entries": entries, "matching": len(entries) - mismatches, "mismatching": mismatches}, ensure_ascii=False, indent=2) + "\n")
     return int(mismatches != 0)
 
 
