@@ -1907,8 +1907,22 @@ const Value* APS5_VABI _ZNK3sce4Json5ValueixERKSbIcSt11char_traitsIcENS0_8StlAll
 APS5_EXPORT("F-bQmUqmTpI", _ZNK3sce4Json5ValueixERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc_nid_no_patch(const Value* self, const char* key) {
+    if (!key) GuestFault_nid_no_patch(__func__);
+    std::string localKey;
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(key) + offset;
+        const std::size_t step = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, key + offset, step)) GuestFault_nid_no_patch(__func__);
+        if (const void* end = std::memchr(chunk, 0, step)) {
+            localKey.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+            break;
+        }
+        localKey.append(chunk, step);
+        offset += step;
+    }
     LocalString text;
-    Append(text.text, key);
+    Append(text.text, localKey.c_str());
     return _ZNK3sce4Json5Value8getValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(self, &text.text);
 }
 APS5_EXPORT("HwDt5lD9Bfo", _ZNK3sce4Json5ValueixEPKc_nid_no_patch);
