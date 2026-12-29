@@ -648,10 +648,10 @@ bool WakeWaiter(NpMutexObject* mutex, NpCondObject* cond, bool targeted) {
 }
 
 template <typename Call>
-bool RefusedBeforeInit(Call call) {
+bool FaultsBeforeInit(Call call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
+    } catch (const GuestFaultError&) {
         return true;
     }
     return false;
@@ -661,8 +661,8 @@ void TestMutexAndCondObjects() {
     NpMutexObject mutex {};
     _ZN3sce2np5MutexC1Ev(&mutex);
     Require(mutex.vtable != nullptr && !mutex.isInit, "a constructed mutex is not initialized");
-    Require(RefusedBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&mutex); }) && RefusedBeforeInit([&] { _ZN3sce2np5Mutex7TryLockEv(&mutex); })
-        && RefusedBeforeInit([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }), "locking asserts that the mutex is initialized");
+    Require(FaultsBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&mutex); }) && FaultsBeforeInit([&] { _ZN3sce2np5Mutex7TryLockEv(&mutex); })
+        && FaultsBeforeInit([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }), "locking asserts that the mutex is initialized");
     Require(_ZN3sce2np5Mutex4InitEPKcj(&mutex, "NpMutexObject", 0) == 0 && mutex.isInit, "a mutex is initialized");
     Require(_ZN3sce2np5Mutex4InitEPKcj(&mutex, "NpMutexObject", 0) == NpObjectAlreadyInitialized, "a second Init is refused");
     Require(_ZN3sce2np5Mutex7TryLockEv(&mutex) && !_ZN3sce2np5Mutex7TryLockEv(&mutex), "a held plain mutex cannot be taken again");
@@ -677,6 +677,7 @@ void TestMutexAndCondObjects() {
     _ZN3sce2np5Mutex7DestroyEv(&recursive);
     _ZN3sce2np5Mutex7DestroyEv(&recursive);
     Require(!recursive.isInit, "Destroy leaves the mutex uninitialized and may be repeated");
+    Require(FaultsBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&recursive); }), "locking a destroyed mutex asserts that it is initialized");
 
     NpCondObject cond {};
     _ZN3sce2np4CondC1Ev(&cond);
