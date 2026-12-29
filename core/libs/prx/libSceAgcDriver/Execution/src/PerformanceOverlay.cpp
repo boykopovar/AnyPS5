@@ -1255,9 +1255,11 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     const auto created = context.Function<PFN_vkCreateFramebuffer>("vkCreateFramebuffer")(context.device, &framebufferInfo, nullptr, &framebuffer);
     slot.transient.emplace_back(view, framebuffer);
     Graphics::Check(created, "vkCreateFramebuffer performance overlay");
-    const auto right = std::min<std::int32_t>(layout.bounds.x + layout.bounds.width, static_cast<std::int32_t>(extent.width));
-    const auto bottom = std::min<std::int32_t>(layout.bounds.y + layout.bounds.height, static_cast<std::int32_t>(extent.height));
-    const VkRect2D area{{layout.bounds.x, layout.bounds.y}, {static_cast<std::uint32_t>(std::max(1, right - layout.bounds.x)), static_cast<std::uint32_t>(std::max(1, bottom - layout.bounds.y))}};
+    auto bounds = layout.bounds;
+    bounds.x += layout.offsetX;
+    const auto right = std::min<std::int32_t>(bounds.x + bounds.width, static_cast<std::int32_t>(extent.width));
+    const auto bottom = std::min<std::int32_t>(bounds.y + bounds.height, static_cast<std::int32_t>(extent.height));
+    const VkRect2D area{{bounds.x, bounds.y}, {static_cast<std::uint32_t>(std::max(1, right - bounds.x)), static_cast<std::uint32_t>(std::max(1, bottom - bounds.y))}};
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = pass;
     begin.framebuffer = framebuffer;
@@ -1276,7 +1278,7 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     context.Function<PFN_vkCmdBindVertexBuffers>("vkCmdBindVertexBuffers")(commands, 0, 1, &buffer, &offset);
     context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 4, static_cast<std::uint32_t>(layout.rects.size()), 0, 0);
     context.Function<PFN_vkCmdEndRenderPass>("vkCmdEndRenderPass")(commands);
-    return layout.bounds;
+    return bounds;
 }
 
 }

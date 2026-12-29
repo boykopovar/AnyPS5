@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
@@ -369,7 +370,7 @@ ImeKeyboardView sampleKeyboard() {
     return view;
 }
 
-std::vector<std::uint32_t> clearAndKeyboard(const Context& context, PerformanceOverlay* keyboard, PerformanceOverlay* overlay, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, const VkClearColorValue& clear, const ImeKeyboardView& view, OverlayRect* keyboardBounds, OverlayRect* overlayBounds) {
+std::vector<std::uint32_t> clearAndKeyboard(const Context& context, PerformanceOverlay* keyboard, PerformanceOverlay* overlay, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, const VkClearColorValue& clear, const ImeKeyboardView& view, OverlayRect* keyboardBounds, OverlayRect* overlayBounds, const AgcDriver::OverlayLayout* notice = nullptr) {
     Image destination(context, format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     Buffer readback(context, static_cast<std::size_t>(extent.width) * extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     {
@@ -378,7 +379,7 @@ std::vector<std::uint32_t> clearAndKeyboard(const Context& context, PerformanceO
         transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
-        if (keyboard != nullptr) *keyboardBounds = keyboard->RecordRects(commands, 0, destination.Handle(), format, colorSpace, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AgcDriver::LayOutKeyboard(view, extent));
+        if (keyboard != nullptr) *keyboardBounds = keyboard->RecordRects(commands, 0, destination.Handle(), format, colorSpace, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, notice ? *notice : AgcDriver::LayOutKeyboard(view, extent));
         if (overlay != nullptr) *overlayBounds = overlay->Record(commands, 0, destination.Handle(), format, colorSpace, extent, keyboard != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sixtyFps(), OverlayCorner::BottomLeft);
         if (keyboard == nullptr && overlay == nullptr) transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         readImage(context, commands, destination, readback);
@@ -857,6 +858,12 @@ void keyboardTest(const Context& context, PerformanceOverlay& keyboard) {
     const auto view = sampleKeyboard();
     OverlayRect bounds{};
     const auto reference = clearAndKeyboard(context, nullptr, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, view, nullptr, nullptr);
+    auto notice = AgcDriver::DrawTrophy({}, extent);
+    notice.offsetX = 40 - notice.bounds.x;
+    notice.opacity = 0.5f;
+    const auto moved = clearAndKeyboard(context, &keyboard, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, view, &bounds, nullptr, &notice);
+    Require(bounds.x == 40, "the trophy notice returned its original position");
+    onlyInside(reference, moved, extent, bounds, "translated trophy notice", false);
     const auto drawn = clearAndKeyboard(context, &keyboard, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, view, &bounds, nullptr);
     const auto layout = AgcDriver::LayOutKeyboard(view, extent);
     Require(bounds.x == layout.bounds.x && bounds.y == layout.bounds.y && bounds.width == layout.bounds.width && bounds.height == layout.bounds.height, "the keyboard drew another panel than its layout");
