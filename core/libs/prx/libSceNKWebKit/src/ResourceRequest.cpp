@@ -45,6 +45,7 @@
 #include <deque>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -119,6 +120,37 @@ void ValidateGuestStringImpl(const NKWebKit::WtfAbi::StringImpl* impl, const cha
     RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
 }
 
+class StringScopes {
+public:
+    explicit StringScopes(const char* name) : function(name) {}
+
+    void OpenBytes(void* pointer, std::size_t bytes, const char* nullMessage) { scopes.emplace_back(pointer, bytes, function, nullMessage); }
+
+    void OpenReference(NKWebKit::WtfAbi::StringImpl* impl) {
+        if (!impl) return;
+        ValidateGuestStringImpl(impl, function);
+        OpenBytes(impl, sizeof(*impl), "null WTF::StringImpl");
+    }
+
+    void OpenRelease(NKWebKit::WtfAbi::StringImpl* impl) {
+        while (impl) {
+            OpenBytes(impl, sizeof(*impl), "null WTF::StringImpl");
+            releases[impl] += 2;
+            if (impl->refCount != releases[impl] || (impl->hashAndFlags & 3) != 2) return;
+            NKWebKit::WtfAbi::StringImpl* owner = nullptr;
+            CopyInGuest(&owner, reinterpret_cast<const unsigned char*>(impl) + sizeof(*impl), sizeof(owner), function);
+            impl = owner;
+        }
+    }
+
+private:
+    const char* function;
+    std::deque<GuestWriteScope> scopes;
+    std::map<const NKWebKit::WtfAbi::StringImpl*, unsigned> releases;
+};
+
+static_assert(sizeof(NKWebKit::WtfAbi::StringImpl) == 24);
+
 GuestWriteRef<ResourceRequestBase> CheckedWrite(ResourceRequestBase* self, const char* function) {
     return GuestWriteRef<ResourceRequestBase>(self, function, "null WebCore::ResourceRequestBase");
 }
@@ -171,9 +203,8 @@ void Assign(String& target, const String& source, const char* function = "WebCor
     std::optional<GuestWriteScope> sourceWrite;
     if (source.impl)
         sourceWrite.emplace(source.impl, sizeof(*source.impl), function, "null WTF::StringImpl");
-    std::optional<GuestWriteScope> targetWrite;
-    if (target.impl && target.impl != source.impl)
-        targetWrite.emplace(target.impl, sizeof(*target.impl), function, "null WTF::StringImpl");
+    StringScopes targetWrite(function);
+    if (target.impl != source.impl) targetWrite.OpenRelease(target.impl);
     String copy(source);
     std::swap(target.impl, copy.impl);
 }
@@ -182,9 +213,8 @@ void Assign(URL& target, const URL& source, const char* function = "WebCore::Res
     std::optional<GuestWriteScope> sourceWrite;
     if (source.impl)
         sourceWrite.emplace(source.impl, sizeof(*source.impl), function, "null WTF::StringImpl");
-    std::optional<GuestWriteScope> targetWrite;
-    if (target.impl && target.impl != source.impl)
-        targetWrite.emplace(target.impl, sizeof(*target.impl), function, "null WTF::StringImpl");
+    StringScopes targetWrite(function);
+    if (target.impl != source.impl) targetWrite.OpenRelease(target.impl);
     String copy(source.impl);
     if (copy.impl) copy.impl->refCount += 2;
     std::swap(target.impl, copy.impl);
@@ -217,21 +247,6 @@ NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(ResourceRequestBase& request) {
 
 const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const ResourceRequestBase& request) {
     return *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-}
-
-String HeaderField(const ResourceRequestBase* self, HTTPHeaderName name, const char* function) {
-    const auto& request = CheckedRead(self, function);
-    UpdateResourceRequest(request);
-    return _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(&HeaderFields(request), name);
-}
-
-void SetHeaderField(ResourceRequestBase* self, HTTPHeaderName name, const String* value, bool add, const char* function) {
-    auto reqAccess = CheckedWrite(self, function);
-    auto& request = reqAccess.Ref();
-    const auto& text = CheckedRead(value, function);
-    UpdateResourceRequest(request);
-    NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HeaderFields(request), name, text, add);
-    request.platformRequestUpdated = false;
 }
 
 constexpr unsigned kMaxReferrerLength = 4096;
@@ -290,24 +305,23 @@ void ValidateVector(const TVector& vector, const char* function = "WebCore::Reso
     }
 }
 
-void OpenStringWrite(NKWebKit::WtfAbi::StringImpl* impl, std::deque<GuestWriteScope>& scopes, const char* function) {
-    if (!impl) return;
+void OpenStringRelease(NKWebKit::WtfAbi::StringImpl* impl, StringScopes& scopes, const char* function) {
     ValidateGuestStringImpl(impl, function);
-    scopes.emplace_back(impl, sizeof(*impl), function, "null WTF::StringImpl");
+    scopes.OpenRelease(impl);
 }
 
-void OpenHeaderMapRelease(const NKWebKit::HttpAbi::HTTPHeaderMap& map, std::deque<GuestWriteScope>& scopes, const char* function) {
+void OpenHeaderMapRelease(const NKWebKit::HttpAbi::HTTPHeaderMap& map, StringScopes& scopes, const char* function) {
     ValidateVector(map.common, function);
     ValidateVector(map.uncommon, function);
-    for (unsigned i = 0; i < map.common.size; ++i) OpenStringWrite(map.common.buffer[i].value.impl, scopes, function);
+    for (unsigned i = 0; i < map.common.size; ++i) OpenStringRelease(map.common.buffer[i].value.impl, scopes, function);
     for (unsigned i = 0; i < map.uncommon.size; ++i) {
-        OpenStringWrite(map.uncommon.buffer[i].key.impl, scopes, function);
-        OpenStringWrite(map.uncommon.buffer[i].value.impl, scopes, function);
+        OpenStringRelease(map.uncommon.buffer[i].key.impl, scopes, function);
+        OpenStringRelease(map.uncommon.buffer[i].value.impl, scopes, function);
     }
 }
 
 void ReleaseHeaderMap(NKWebKit::HttpAbi::HTTPHeaderMap& map, const char* function = "WebCore::ResourceRequestBase") {
-    std::deque<GuestWriteScope> scopes;
+    StringScopes scopes(function);
     OpenHeaderMapRelease(map, scopes, function);
     for (unsigned i = 0; i < map.common.size; ++i) NKWebKit::WtfAbi::Release(map.common.buffer[i].value.impl);
     for (unsigned i = 0; i < map.uncommon.size; ++i) {
@@ -328,7 +342,7 @@ void AssignIsolatedHeaderMap(NKWebKit::HttpAbi::HTTPHeaderMap& target, const NKW
         ValidateGuestStringImpl(source.uncommon.buffer[i].key.impl, function);
         ValidateGuestStringImpl(source.uncommon.buffer[i].value.impl, function);
     }
-    std::deque<GuestWriteScope> targetScopes;
+    StringScopes targetScopes(function);
     OpenHeaderMapRelease(target, targetScopes, function);
     NKWebKit::HttpAbi::HTTPHeaderMap copy{};
     copy.common.buffer = static_cast<NKWebKit::HttpAbi::CommonHeader*>(source.common.size ? _ZN3WTF10fastMallocEm(source.common.size * sizeof(NKWebKit::HttpAbi::CommonHeader)) : nullptr);
@@ -364,11 +378,11 @@ void SetFallbackArray(ResourceRequestBase& request, const String* first, const S
     auto& vector = *reinterpret_cast<NKWebKit::WtfAbi::Vector<String>*>(&request.responseContentDispositionEncodingFallbackArray);
     if (vector.size > vector.capacity || (vector.size && !vector.buffer)) throw std::invalid_argument("invalid fallback array storage");
     if (vector.size) RequireReadableGuestBytes(vector.buffer, static_cast<std::size_t>(vector.size) * sizeof(String), function);
-    std::deque<GuestWriteScope> scopes;
-    for (unsigned i = 0; i < vector.size; ++i) OpenStringWrite(vector.buffer[i].impl, scopes, function);
-    OpenStringWrite(firstValue.impl, scopes, function);
-    OpenStringWrite(secondValue.impl, scopes, function);
-    OpenStringWrite(thirdValue.impl, scopes, function);
+    StringScopes scopes(function);
+    for (unsigned i = 0; i < vector.size; ++i) OpenStringRelease(vector.buffer[i].impl, scopes, function);
+    scopes.OpenReference(firstValue.impl);
+    scopes.OpenReference(secondValue.impl);
+    scopes.OpenReference(thirdValue.impl);
     UpdateResourceRequest(request);
     vector.clear();
     const unsigned count = (firstValue.impl != nullptr) + (secondValue.impl != nullptr) + (thirdValue.impl != nullptr);
@@ -399,6 +413,105 @@ bool EqualIgnoringASCIICase(const NKWebKit::WtfAbi::StringImpl* left, const NKWe
             return false;
     }
     return true;
+}
+
+unsigned FindHeader(const NKWebKit::HttpAbi::HTTPHeaderMap& map, HTTPHeaderName name, const char* function) {
+    ValidateVector(map.common, function);
+    unsigned index = 0;
+    while (index < map.common.size && !(map.common.buffer[index].key == name)) ++index;
+    return index;
+}
+
+unsigned FindHeader(const NKWebKit::HttpAbi::HTTPHeaderMap& map, const String& name, const char* function) {
+    ValidateVector(map.uncommon, function);
+    for (unsigned index = 0; index < map.uncommon.size; ++index) {
+        const auto* key = map.uncommon.buffer[index].key.impl;
+        ValidateGuestStringImpl(key, function);
+        if (EqualIgnoringASCIICase(key, name.impl)) return index;
+    }
+    return map.uncommon.size;
+}
+
+template<class TVector>
+void OpenHeaderEntries(TVector& vector, unsigned first, unsigned count, StringScopes& scopes) {
+    if (!count) return;
+    auto* entries = vector.buffer ? vector.buffer + first : nullptr;
+    scopes.OpenBytes(entries, std::size_t{count} * sizeof(*entries), "null header vector storage");
+}
+
+template<class TVector>
+void OpenHeaderUpdate(TVector& vector, unsigned index, const String* key, const String& value, bool add, StringScopes& scopes, const char* function) {
+    if (index == vector.size) {
+        if (key) scopes.OpenReference(key->impl);
+        scopes.OpenReference(value.impl);
+        if (vector.size == vector.capacity) OpenHeaderEntries(vector, 0, vector.size, scopes);
+        else OpenHeaderEntries(vector, vector.size, 1, scopes);
+        return;
+    }
+    OpenHeaderEntries(vector, index, 1, scopes);
+    auto* previous = vector.buffer[index].value.impl;
+    if (add) ValidateGuestStringImpl(previous, function);
+    else scopes.OpenReference(value.impl);
+    if (add || previous != value.impl) scopes.OpenRelease(previous);
+}
+
+String GetHeader(const NKWebKit::HttpAbi::HTTPHeaderMap& map, HTTPHeaderName name, const char* function) {
+    const auto index = FindHeader(map, name, function);
+    if (index == map.common.size) return String();
+    StringScopes scopes(function);
+    scopes.OpenReference(map.common.buffer[index].value.impl);
+    return String(map.common.buffer[index].value);
+}
+
+String GetHeader(const NKWebKit::HttpAbi::HTTPHeaderMap& map, const String& name, const char* function) {
+    if (const auto known = NKWebKit::HttpAbi::FindHeaderName_nid_no_patch(name)) return GetHeader(map, *known, function);
+    const auto index = FindHeader(map, name, function);
+    if (index == map.uncommon.size) return String();
+    StringScopes scopes(function);
+    scopes.OpenReference(map.uncommon.buffer[index].value.impl);
+    return String(map.uncommon.buffer[index].value);
+}
+
+void UpdateHeader(NKWebKit::HttpAbi::HTTPHeaderMap& map, HTTPHeaderName name, const String& value, bool add, const char* function) {
+    StringScopes scopes(function);
+    OpenHeaderUpdate(map.common, FindHeader(map, name, function), nullptr, value, add, scopes, function);
+    NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(map, name, value, add);
+}
+
+void UpdateHeader(NKWebKit::HttpAbi::HTTPHeaderMap& map, const String& name, const String& value, bool add, const char* function) {
+    if (const auto known = NKWebKit::HttpAbi::FindHeaderName_nid_no_patch(name)) return UpdateHeader(map, *known, value, add, function);
+    StringScopes scopes(function);
+    OpenHeaderUpdate(map.uncommon, FindHeader(map, name, function), &name, value, add, scopes, function);
+    if (add) _ZN7WebCore13HTTPHeaderMap3addERKN3WTF6StringES4_(&map, name, value);
+    else _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&map, name, value);
+}
+
+bool RemoveHeaders(NKWebKit::HttpAbi::HTTPHeaderMap& map, std::initializer_list<HTTPHeaderName> names, const char* function) {
+    StringScopes scopes(function);
+    for (const auto name : names) {
+        const auto index = FindHeader(map, name, function);
+        if (index == map.common.size) continue;
+        OpenHeaderEntries(map.common, index, map.common.size - index, scopes);
+        scopes.OpenRelease(map.common.buffer[index].value.impl);
+    }
+    bool removed = false;
+    for (const auto name : names) removed |= _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&map, name);
+    return removed;
+}
+
+String HeaderField(const ResourceRequestBase* self, HTTPHeaderName name, const char* function) {
+    const auto& request = CheckedRead(self, function);
+    UpdateResourceRequest(request);
+    return GetHeader(HeaderFields(request), name, function);
+}
+
+void SetHeaderField(ResourceRequestBase* self, HTTPHeaderName name, const String* value, bool add, const char* function) {
+    auto reqAccess = CheckedWrite(self, function);
+    auto& request = reqAccess.Ref();
+    const auto& text = CheckedRead(value, function);
+    UpdateResourceRequest(request);
+    UpdateHeader(HeaderFields(request), name, text, add, function);
+    request.platformRequestUpdated = false;
 }
 
 bool EqualHeaderMaps(const NKWebKit::HttpAbi::HTTPHeaderMap& left, const NKWebKit::HttpAbi::HTTPHeaderMap& right, const char* function) {
@@ -448,9 +561,9 @@ constexpr std::uint8_t kFileElement = 1;
 constexpr std::uint8_t kBlobElement = 2;
 constexpr std::uint8_t kValuelessElement = 0xFF;
 
-void OpenReleasedBody(NKWebKit::WebCoreAbi::FormData* body, std::deque<GuestWriteScope>& scopes, const char* function) {
+void OpenReleasedBody(NKWebKit::WebCoreAbi::FormData* body, StringScopes& scopes, const char* function) {
     if (!body) return;
-    scopes.emplace_back(body, sizeof(*body), function, "null WebCore::FormData");
+    scopes.OpenBytes(body, sizeof(*body), "null WebCore::FormData");
     if (body->refCount != 1) return;
     ValidateVector(body->elements, function);
     for (unsigned i = 0; i < body->elements.size; ++i) {
@@ -458,16 +571,14 @@ void OpenReleasedBody(NKWebKit::WebCoreAbi::FormData* body, std::deque<GuestWrit
         const auto kind = static_cast<std::uint8_t>(element.index & 0xFF);
         auto* impl = kind == kFileElement ? element.storage.file.filename
             : kind == kBlobElement ? element.storage.blob.url.impl : nullptr;
-        if (!impl) continue;
-        ValidateGuestStringImpl(impl, function);
-        scopes.emplace_back(impl, sizeof(*impl), function, "null WTF::StringImpl");
+        OpenStringRelease(impl, scopes, function);
     }
 }
 
 void SetHTTPBody(ResourceRequestBase& request, NKWebKit::WebCoreAbi::FormData* adopted, const char* function) {
     UpdateResourceRequest(request);
     auto* previous = static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
-    std::deque<GuestWriteScope> releaseAccess;
+    StringScopes releaseAccess(function);
     OpenReleasedBody(previous, releaseAccess, function);
     request.httpBody = adopted;
     if (previous) previous->deref();
@@ -554,11 +665,11 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
     ValidateGuestStringImpl(to.httpMethod.impl, function);
     const bool replaceFirstParty = !_ZN3WTF5equalEPKNS_10StringImplES2_(to.firstPartyForCookies.impl, from.firstPartyForCookies.impl);
     const bool replaceMethod = !_ZN3WTF5equalEPKNS_10StringImplES2_(to.httpMethod.impl, from.httpMethod.impl);
-    std::deque<GuestWriteScope> targetScopes;
-    OpenStringWrite(to.url.impl, targetScopes, function);
-    if (replaceFirstParty) OpenStringWrite(to.firstPartyForCookies.impl, targetScopes, function);
-    if (replaceMethod) OpenStringWrite(to.httpMethod.impl, targetScopes, function);
-    OpenStringWrite(to.initiatorIdentifier.impl, targetScopes, function);
+    StringScopes targetScopes(function);
+    OpenStringRelease(to.url.impl, targetScopes, function);
+    if (replaceFirstParty) OpenStringRelease(to.firstPartyForCookies.impl, targetScopes, function);
+    if (replaceMethod) OpenStringRelease(to.httpMethod.impl, targetScopes, function);
+    OpenStringRelease(to.initiatorIdentifier.impl, targetScopes, function);
     OpenHeaderMapRelease(HeaderFields(to), targetScopes, function);
     AssignIsolatedURL(to.url, url, from.url);
     to.platformRequestUpdated = false;
@@ -616,7 +727,8 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
         auto* body = CheckedFormData(from.httpBody, function);
         ValidateFormDataForIsolatedCopy(*body, function);
         auto isolated = _ZNK7WebCore8FormData12isolatedCopyEv(body);
-        SetHTTPBody(to, std::exchange(isolated.m_ptr, nullptr), function);
+        SetHTTPBody(to, isolated.m_ptr, function);
+        isolated.m_ptr = nullptr;
     }
     if (to.allowCookies != from.allowCookies) {
         to.allowCookies = from.allowCookies;
@@ -707,7 +819,8 @@ String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHea
 }
 
 bool APS5_VABI _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(const ResourceRequestBase* self, HTTPHeaderName name) {
-    return _ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(&HeaderFields(CheckedRead(self, __func__)), name);
+    const auto& headers = HeaderFields(CheckedRead(self, __func__));
+    return FindHeader(headers, name, __func__) != headers.common.size;
 }
 
 String APS5_VABI _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(const ResourceRequestBase* self) {
@@ -736,7 +849,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6Stri
     const auto& key = CheckedRead(name, __func__);
     const auto& text = CheckedRead(value, __func__);
     UpdateResourceRequest(request);
-    _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&HeaderFields(request), key, text);
+    UpdateHeader(HeaderFields(request), key, text, false, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -750,7 +863,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6Stri
     const auto& key = CheckedRead(name, __func__);
     const auto& text = CheckedRead(value, __func__);
     UpdateResourceRequest(request);
-    _ZN7WebCore13HTTPHeaderMap3addERKN3WTF6StringES4_(&HeaderFields(request), key, text);
+    UpdateHeader(HeaderFields(request), key, text, true, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -759,8 +872,9 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentE
     auto& request = reqAccess.Ref();
     const auto& text = CheckedRead(value, __func__);
     UpdateResourceRequest(request);
-    if (_ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(&HeaderFields(request), name)) return;
-    NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HeaderFields(request), name, text, false);
+    auto& headers = HeaderFields(request);
+    if (FindHeader(headers, name, __func__) != headers.common.size) return;
+    UpdateHeader(headers, name, text, false, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -858,8 +972,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase20clearHTTPContentTypeEv(Resource
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
     UpdateResourceRequest(request);
-    auto* headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-    _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(headers, HTTPHeaderName::ContentType);
+    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::ContentType}, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -867,9 +980,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase22clearHTTPAuthorizationEv(Resour
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
     UpdateResourceRequest(request);
-    auto* headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-    if (!_ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(headers, HTTPHeaderName::Authorization))
-        return;
+    if (!RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Authorization}, __func__)) return;
     request.platformRequestUpdated = false;
 }
 
@@ -877,8 +988,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(ResourceReque
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
     UpdateResourceRequest(request);
-    auto* headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-    _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(headers, HTTPHeaderName::Origin);
+    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Origin}, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -886,16 +996,8 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(ResourceReq
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
     UpdateResourceRequest(request);
-    auto* headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-    const HTTPHeaderName conditionalHeaders[] = {
-        HTTPHeaderName::IfMatch,
-        HTTPHeaderName::IfModifiedSince,
-        HTTPHeaderName::IfNoneMatch,
-        HTTPHeaderName::IfRange,
-        HTTPHeaderName::IfUnmodifiedSince,
-    };
-    for (auto header : conditionalHeaders)
-        _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(headers, header);
+    RemoveHeaders(HeaderFields(request),
+        {HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince}, __func__);
 }
 
 void APS5_VABI WKURLRequestSetDefaultTimeoutInterval(double timeoutInterval) {
@@ -912,7 +1014,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8F
     CopyInGuest(&adopted, httpBody, sizeof(adopted), __func__);
     UpdateResourceRequest(request);
     auto* previous = static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
-    std::deque<GuestWriteScope> previousAccess;
+    StringScopes previousAccess(__func__);
     OpenReleasedBody(previous, previousAccess, __func__);
     NKWebKit::WebCoreAbi::FormData* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(httpBody, &cleared, sizeof(cleared)))
@@ -927,14 +1029,14 @@ String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6Stri
     const auto& request = CheckedRead(self, __func__);
     const auto& key = CheckedRead(name, __func__);
     UpdateResourceRequest(request);
-    return _ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields), key);
+    return GetHeader(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request.httpHeaderFields), key, __func__);
 }
 
 void APS5_VABI _ZN7WebCore19ResourceRequestBase12clearPurposeEv(ResourceRequestBase* self) {
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
     UpdateResourceRequest(request);
-    _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&HeaderFields(request), HTTPHeaderName::Purpose);
+    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Purpose}, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -953,7 +1055,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(ResourceReq
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
     UpdateResourceRequest(request);
-    _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&HeaderFields(request), HTTPHeaderName::Referer);
+    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Referer}, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -998,11 +1100,12 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHe
 void APS5_VABI _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(ResourceRequestBase* self) {
     auto reqAccess = CheckedWrite(self, __func__);
     auto& request = reqAccess.Ref();
-    if (!_ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(&HeaderFields(request), HTTPHeaderName::Referer)) return;
+    auto& headers = HeaderFields(request);
+    if (FindHeader(headers, HTTPHeaderName::Referer, __func__) == headers.common.size) return;
     UpdateResourceRequest(request);
-    const String referrer = _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(&HeaderFields(request), HTTPHeaderName::Referer);
+    const String referrer = GetHeader(headers, HTTPHeaderName::Referer, __func__);
     const String origin = NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(referrer);
-    NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HeaderFields(request), HTTPHeaderName::Referer, origin, false);
+    UpdateHeader(headers, HTTPHeaderName::Referer, origin, false, __func__);
     request.platformRequestUpdated = false;
 }
 
@@ -1233,11 +1336,10 @@ extern "C" LegacyResourceRequestBase APS5_VABI _ZNK7WebCore19ResourceRequestBase
     const auto& source = CheckedRead(self, __func__);
     if (!redirectResponse) throw std::invalid_argument("null WebCore::ResourceResponseBase");
     RequireReadableGuestBytes(redirectResponse, sizeof(ResourceResponseStatusLayout), __func__);
-    if (!source.resourceRequestUpdated) {
-        GuestWriteScope sourceWrite(const_cast<LegacyResourceRequestBase*>(self), sizeof(*self), __func__, "null WebCore::ResourceRequestBase");
-        source.resourceRequestUpdated = true;
-    }
-    int statusCode = 0;
+    std::optional<GuestWriteScope> sourceWrite;
+    if (!source.resourceRequestUpdated)
+        sourceWrite.emplace(const_cast<LegacyResourceRequestBase*>(self), sizeof(*self), __func__, "null WebCore::ResourceRequestBase");
+    decltype(ResourceResponseStatusLayout::httpStatusCode) statusCode{};
     CopyInGuest(&statusCode,
         reinterpret_cast<const unsigned char*>(redirectResponse) + offsetof(ResourceResponseStatusLayout, httpStatusCode),
         sizeof(statusCode), __func__);
@@ -1256,7 +1358,7 @@ extern "C" LegacyResourceRequestBase APS5_VABI _ZNK7WebCore19ResourceRequestBase
     if (ShouldUseGet(source.httpMethod, statusCode)) {
         request.httpMethod = DefaultHTTPMethod();
         if (auto* body = static_cast<NKWebKit::WebCoreAbi::FormData*>(std::exchange(request.httpBody, nullptr))) {
-            std::deque<GuestWriteScope> releaseBodyScopes;
+            StringScopes releaseBodyScopes(__func__);
             OpenReleasedBody(body, releaseBodyScopes, __func__);
             body->deref();
         }
@@ -1274,5 +1376,6 @@ extern "C" LegacyResourceRequestBase APS5_VABI _ZNK7WebCore19ResourceRequestBase
         _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&headers, HTTPHeaderName::Origin);
     _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&headers, HTTPHeaderName::Authorization);
     _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&headers, HTTPHeaderName::ProxyAuthorization);
+    if (sourceWrite) source.resourceRequestUpdated = true;
     return request;
 }

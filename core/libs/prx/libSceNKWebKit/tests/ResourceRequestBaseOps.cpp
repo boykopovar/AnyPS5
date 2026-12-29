@@ -1577,6 +1577,164 @@ static void TestGuestPointers() {
     Clear(legacy);
 }
 
+static void TestHeaderStorage() {
+    GuardedPages pages;
+    auto* guardCommon = reinterpret_cast<NKWebKit::HttpAbi::CommonHeader*>(pages.Guard());
+    auto* guardUncommon = reinterpret_cast<NKWebKit::HttpAbi::UncommonHeader*>(pages.Guard());
+    auto* readOnlyCommon = reinterpret_cast<NKWebKit::HttpAbi::CommonHeader*>(pages.ReadOnly());
+    auto* readOnlyUncommon = reinterpret_cast<NKWebKit::HttpAbi::UncommonHeader*>(pages.ReadOnly());
+    auto* guardImpl = reinterpret_cast<StringImpl*>(pages.Guard());
+    auto* readOnlyImpl = reinterpret_cast<StringImpl*>(pages.ReadOnly());
+    auto value = Make("value");
+    String valueText(&value);
+    value.refCount += 2;
+    auto customName = Make("x-custom");
+    String customText(&customName);
+    customName.refCount += 2;
+    auto request = MakeRequest();
+    auto legacy = MakeLegacyRequest();
+    auto& headers = Headers(request);
+    auto& legacyHeaders = Headers(legacy);
+
+    const auto requireCommonReadsFail = [&](NKWebKit::HttpAbi::ProgramHeaderName name) {
+        Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, name); }));
+    };
+    const auto requireCommonWritesFail = [&](NKWebKit::HttpAbi::ProgramHeaderName name) {
+        request.platformRequestUpdated = true;
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, name, &valueText); }));
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, name, &valueText); }));
+        Require(request.platformRequestUpdated && value.refCount == 4);
+    };
+
+    headers.common = {guardCommon, 1, 1};
+    requireCommonReadsFail(HTTPHeaderName::Referer);
+    requireCommonWritesFail(HTTPHeaderName::Referer);
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Referer); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Referer, &valueText); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase20clearHTTPContentTypeEv(&request); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase22clearHTTPAuthorizationEv(&request); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(&request); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(&request); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase12clearPurposeEv(&request); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(&request); }));
+
+    const auto readOnlyKey = readOnlyCommon->key;
+    headers.common = {readOnlyCommon, 1, 1};
+    Require(!_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, readOnlyKey).impl);
+    requireCommonWritesFail(readOnlyKey);
+    requireCommonWritesFail(HTTPHeaderName::Referer);
+    headers.common = {readOnlyCommon, 2, 1};
+    requireCommonWritesFail(HTTPHeaderName::Referer);
+
+    NKWebKit::HttpAbi::CommonHeader entry{HTTPHeaderName::ContentType, String()};
+    headers.common = {&entry, 1, 1};
+    for (auto* impl : {guardImpl, readOnlyImpl}) {
+        entry.value.impl = impl;
+        requireCommonReadsFail(HTTPHeaderName::ContentType);
+        requireCommonWritesFail(HTTPHeaderName::ContentType);
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase20clearHTTPContentTypeEv(&request); }));
+        Require(headers.common.size == 1 && entry.value.impl == impl);
+        Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::ContentType));
+        Require(!_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Referer).impl);
+        _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(&request);
+    }
+    entry.value.impl = nullptr;
+
+    NKWebKit::HttpAbi::CommonHeader conditional[2]{{HTTPHeaderName::IfMatch, valueText}, {HTTPHeaderName::IfRange, String()}};
+    conditional[1].value.impl = readOnlyImpl;
+    headers.common = {conditional, 2, 2};
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(&request); }));
+    Require(headers.common.size == 2 && conditional[0].value.impl == &value && value.refCount == 6);
+    conditional[1].value.impl = nullptr;
+    headers.common = {};
+
+    const auto requireUncommonFail = [&] {
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&request, &customText, &valueText); }));
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(&request, &customText, &valueText); }));
+    };
+    headers.uncommon = {guardUncommon, 1, 1};
+    requireUncommonFail();
+    headers.uncommon = {readOnlyUncommon, 1, 1};
+    requireUncommonFail();
+    NKWebKit::HttpAbi::UncommonHeader custom{String(), String()};
+    custom.key.impl = guardImpl;
+    headers.uncommon = {&custom, 1, 1};
+    requireUncommonFail();
+    custom.key.impl = &customName;
+    custom.value.impl = readOnlyImpl;
+    requireUncommonFail();
+    headers.uncommon = {};
+
+    legacyHeaders.uncommon = {&custom, 1, 1};
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6StringE(&legacy, &customText); }));
+    legacyHeaders.uncommon = {guardUncommon, 1, 1};
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6StringE(&legacy, &customText); }));
+    legacyHeaders.uncommon = {};
+    custom.key.impl = nullptr;
+    custom.value.impl = nullptr;
+}
+
+static void TestReleasedSubstrings() {
+    struct Substring {
+        StringImpl impl;
+        StringImpl* owner;
+    };
+    static_assert(offsetof(Substring, owner) == 24);
+    GuardedPages pages;
+    auto legacy = MakeLegacyRequest();
+    const auto setBody = [&](FormData** body) {
+        _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(&legacy, body);
+    };
+    for (auto* owner : {pages.Guard(), pages.ReadOnly()}) {
+        Substring name{{2, 4, "name", 6}, reinterpret_cast<StringImpl*>(owner)};
+        auto* body = CreateEmptyForm();
+        for (int index = 0; index < 2; ++index) {
+            auto& file = Push(body);
+            std::memset(&file, 0, sizeof(file));
+            file.storage.file.filename = &name.impl;
+            file.index = 1;
+        }
+        body->elements.size = 1;
+        legacy.httpBody = body;
+        FormData* replacement = nullptr;
+        Require(ThrowsNotImplemented([&] { setBody(&replacement); }));
+        Require(legacy.httpBody == body && body->refCount == 1 && name.impl.refCount == 2);
+        body->elements.size = 2;
+        name.impl.refCount = 4;
+        Require(ThrowsNotImplemented([&] { setBody(&replacement); }));
+        Require(legacy.httpBody == body && body->refCount == 1 && name.impl.refCount == 4);
+        name.impl.refCount = 6;
+        setBody(&replacement);
+        Require(!legacy.httpBody && name.impl.refCount == 2);
+    }
+}
+
+static void TestRedirectStatusAndFlag() {
+    NKWebKit::WebCoreAbi::ResourceResponseStatusLayout response{};
+    response.httpStatusCode = 302;
+    std::memset(reinterpret_cast<unsigned char*>(&response) + offsetof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout, httpStatusCode) + sizeof(short), 0x7f, 2);
+    auto method = Make("POST");
+    String methodText(&method);
+    method.refCount += 2;
+    auto source = MakeLegacyRequest();
+    source.httpMethod = methodText;
+    source.resourceRequestUpdated = false;
+
+    NKWebKit::HttpAbi::CommonHeader entry{HTTPHeaderName::Accept, methodText};
+    Headers(source).common = {&entry, 0xFFFFFFFFu, 1};
+    Require(ThrowsNotImplemented([&] {
+        _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&source, &response.head, false);
+    }));
+    Require(!source.resourceRequestUpdated);
+    Headers(source).common = {};
+
+    auto redirected = _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&source, &response.head, false);
+    Require(source.resourceRequestUpdated && redirected.resourceRequestUpdated);
+    Require(Text(redirected.httpMethod) == "GET");
+    Clear(redirected);
+}
+
 int main() {
     void* api[10] = {reinterpret_cast<void*>(&Allocate_nid_no_patch), reinterpret_cast<void*>(&Free_nid_no_patch),
         reinterpret_cast<void*>(&Calloc_nid_no_patch), reinterpret_cast<void*>(&Reallocate_nid_no_patch),
@@ -1598,6 +1756,9 @@ int main() {
     TestIsolatedCopy();
     TestSetAsIsolatedCopy();
     TestGuestPointers();
+    TestHeaderStorage();
+    TestReleasedSubstrings();
+    TestRedirectStatusAndFlag();
     Require(guestAllocations.empty());
     return 0;
 }
