@@ -48,6 +48,7 @@ void AppendCharacter(StringBuilder& builder, unsigned char character);
 void AppendCString(StringBuilder& builder, const char* characters);
 void ReserveCapacity(StringBuilder& builder, unsigned newCapacity);
 void AppendAdapted(StringBuilder& builder, const char* characters, unsigned length);
+void AppendQuotedJSONString(StringBuilder& builder, const String& string);
 String ToString(StringBuilder& builder);
 void Clear(StringBuilder& builder);
 void DidOverflow(StringBuilder& builder);

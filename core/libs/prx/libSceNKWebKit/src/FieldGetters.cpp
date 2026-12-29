@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstdint>
 
@@ -432,6 +433,7 @@ std::uint32_t APS5_VABI _ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(const v
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore22DefaultFilterOperation15representedTypeEv(const void* self) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return *(static_cast<const std::uint8_t*>(self) + 0x0D);
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x10);
 }
 
