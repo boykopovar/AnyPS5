@@ -2036,19 +2036,54 @@ extern "C" {
 
 LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(
     LibreSsl3X509Crl** output, const unsigned char** input, std::int64_t length) {
-    if (!input || !*input || length < 0) {
+    const unsigned char* cursor = nullptr;
+    int savedErrno = errno;
+    const bool hasInput = input && GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor));
+    errno = savedErrno;
+    if (!hasInput || !cursor || length < 0) {
         PutError(BadObjectHeader);
         return nullptr;
     }
     if (output) {
-        X509_CRL_free_nid_postfix(*output);
-        *output = nullptr;
+        LibreSsl3X509Crl* existing = nullptr;
+        savedErrno = errno;
+        const bool readOutput = GuestCopyIn_nid_no_patch(&existing, output, sizeof(existing));
+        errno = savedErrno;
+        if (!readOutput) GuestFault_nid_no_patch(__func__);
+        X509_CRL_free_nid_postfix(existing);
+        LibreSsl3X509Crl* cleared = nullptr;
+        savedErrno = errno;
+        const bool clearedOutput = GuestCopyOut_nid_no_patch(output, &cleared, sizeof(cleared));
+        errno = savedErrno;
+        if (!clearedOutput) GuestFault_nid_no_patch(__func__);
     }
-    std::span<const unsigned char> remaining(*input, static_cast<std::size_t>(length));
+    std::vector<unsigned char> buffer(static_cast<std::size_t>(length));
+    if (length > 0) {
+        savedErrno = errno;
+        const bool readBytes = GuestCopyIn_nid_no_patch(buffer.data(), cursor, buffer.size());
+        errno = savedErrno;
+        if (!readBytes) {
+            PutError(BadObjectHeader);
+            return nullptr;
+        }
+    }
+    std::span<const unsigned char> remaining(buffer.data(), buffer.size());
     LibreSsl3X509Crl* crl = DecodeCrl(remaining);
     if (!crl) return nullptr;
-    if (output) *output = crl;
-    *input += static_cast<std::size_t>(length) - remaining.size();
+    if (output) {
+        savedErrno = errno;
+        const bool wroteOutput = GuestCopyOut_nid_no_patch(output, &crl, sizeof(crl));
+        errno = savedErrno;
+        if (!wroteOutput) {
+            X509_CRL_free_nid_postfix(crl);
+            GuestFault_nid_no_patch(__func__);
+        }
+    }
+    cursor += buffer.size() - remaining.size();
+    savedErrno = errno;
+    const bool wroteInput = GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor));
+    errno = savedErrno;
+    if (!wroteInput) GuestFault_nid_no_patch(__func__);
     return crl;
 }
 
@@ -2089,21 +2124,47 @@ void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
 
 int APS5_VABI X509_CRL_get0_by_cert_nid_postfix(LibreSsl3X509Crl* crl, LibreSsl3Revoked** revoked,
     const LibreSsl3Certificate* certificate) {
-    if (!certificate || !certificate->certInfo || !crl || !crl->crl) GuestFault_nid_no_patch(__func__);
-    const auto* serial = static_cast<const Asn1String*>(certificate->certInfo->serialNumber);
-    const auto* issuer = static_cast<const LibreSslX509Name*>(certificate->certInfo->issuer);
-    const LibreSsl3Stack* entries = crl->crl->revoked;
-    if (!entries) return 0;
-    if (entries->num < 0) throw std::invalid_argument(std::string(__func__) + ": negative revoked count");
-    if (!serial && entries->num > 0) GuestFault_nid_no_patch(__func__);
-    for (int index = 0; index < entries->num; ++index) {
-        if (!entries->data) throw std::invalid_argument(std::string(__func__) + ": null revoked array");
-        auto* entry = static_cast<LibreSsl3Revoked*>(static_cast<void*>(entries->data[index]));
+    const auto copyIn = [](auto& destination, const auto* source, const char* function) {
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(&destination, source, sizeof(destination));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+    };
+    if (!certificate || !crl) GuestFault_nid_no_patch(__func__);
+    const LibreSsl3CertificateInfo* certInfoPtr = nullptr;
+    copyIn(certInfoPtr, &certificate->certInfo, __func__);
+    LibreSsl3CrlInfo* crlInfoPtr = nullptr;
+    copyIn(crlInfoPtr, &crl->crl, __func__);
+    if (!certInfoPtr || !crlInfoPtr) GuestFault_nid_no_patch(__func__);
+    LibreSsl3CertificateInfo certInfo{};
+    copyIn(certInfo, certInfoPtr, __func__);
+    LibreSsl3CrlInfo crlInfo{};
+    copyIn(crlInfo, crlInfoPtr, __func__);
+    const auto* serial = static_cast<const Asn1String*>(certInfo.serialNumber);
+    const auto* issuer = static_cast<const LibreSslX509Name*>(certInfo.issuer);
+    const LibreSsl3Stack* entriesPtr = crlInfo.revoked;
+    if (!entriesPtr) return 0;
+    LibreSsl3Stack entries{};
+    copyIn(entries, entriesPtr, __func__);
+    if (entries.num < 0) throw std::invalid_argument(std::string(__func__) + ": negative revoked count");
+    if (!serial && entries.num > 0) GuestFault_nid_no_patch(__func__);
+    for (int index = 0; index < entries.num; ++index) {
+        if (!entries.data) throw std::invalid_argument(std::string(__func__) + ": null revoked array");
+        void* rawEntry = nullptr;
+        copyIn(rawEntry, entries.data + index, __func__);
+        auto* entry = static_cast<LibreSsl3Revoked*>(rawEntry);
         if (!entry) throw std::invalid_argument(std::string(__func__) + ": null revoked entry");
-        if (!SameString(entry->serialNumber, serial)) continue;
-        if (!IssuerMatches(crl->crl->issuer, issuer, entry)) continue;
-        if (revoked) *revoked = entry;
-        return entry->reason == CrlReasonRemoveFromCrl ? 2 : 1;
+        LibreSsl3Revoked localEntry{};
+        copyIn(localEntry, entry, __func__);
+        if (!SameString(localEntry.serialNumber, serial)) continue;
+        if (!IssuerMatches(crlInfo.issuer, issuer, &localEntry)) continue;
+        if (revoked) {
+            const int savedErrno = errno;
+            const bool wrote = GuestCopyOut_nid_no_patch(revoked, &entry, sizeof(entry));
+            errno = savedErrno;
+            if (!wrote) GuestFault_nid_no_patch(__func__);
+        }
+        return localEntry.reason == CrlReasonRemoveFromCrl ? 2 : 1;
     }
     return 0;
 }
