@@ -407,6 +407,7 @@ struct ImageKinds {
         DWORD64 size = 0;
         CodeKind kind = CodeKind::Unknown;
     };
+    std::atomic<std::uint64_t> moduleChanges{0};
     std::array<std::atomic<std::uint32_t>, Capacity> versions{};
     std::array<std::atomic<DWORD64>, Capacity> bases{};
     std::array<std::atomic<DWORD64>, Capacity> sizes{};
@@ -439,7 +440,7 @@ void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
     images.versions[slot].fetch_add(1, std::memory_order_acq_rel);
     images.kinds[slot].store(static_cast<std::uint8_t>(entry.kind), std::memory_order_release);
     images.sizes[slot].store(entry.size, std::memory_order_release);
-    images.bases[slot].store(entry.base, std::memory_order_release);
+    images.bases[slot].store(entry.base);
 }
 
 CodeKind CachedKind(DWORD64 base) {
@@ -483,19 +484,25 @@ DWORD64 LoadedImageSize(DWORD64 base) {
 }
 
 CodeKind ClassifyImage(DWORD64 base) {
-    if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
-    const auto kind = LoadedImageKind(base);
-    const auto size = LoadedImageSize(base);
     auto& images = Images();
-    for (std::size_t slot = 0; slot < ImageKinds::Capacity; ++slot) {
-        DWORD64 expected = 0;
-        if (!images.bases[slot].compare_exchange_strong(expected, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
+    for (;;) {
+        if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
+        const auto changes = images.moduleChanges.load();
+        const auto kind = LoadedImageKind(base);
+        const auto size = LoadedImageSize(base);
+        std::size_t slot = 0;
+        for (; slot < ImageKinds::Capacity; ++slot) {
+            DWORD64 expected = 0;
+            if (images.bases[slot].compare_exchange_strong(expected, ImageKinds::Reserved)) break;
+        }
+        if (slot == ImageKinds::Capacity) return kind;
         PublishImageSlot(slot, {base, size, kind});
-        auto count = images.count.load(std::memory_order_acquire);
-        while (count <= slot && !images.count.compare_exchange_weak(count, slot + 1, std::memory_order_acq_rel)) {}
-        break;
+        auto count = images.count.load();
+        while (count <= slot && !images.count.compare_exchange_weak(count, slot + 1)) {}
+        if (images.moduleChanges.load() == changes) return kind;
+        DWORD64 published = base;
+        if (images.bases[slot].compare_exchange_strong(published, ImageKinds::Reserved)) PublishImageSlot(slot, {});
     }
-    return kind;
 }
 
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
@@ -2024,7 +2031,7 @@ int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
 }
 
 #ifdef _WIN32
-extern "C" void RefreshRaiseImages_nid_no_patch() {
+static void RefreshImageSlots() {
     auto& images = Images();
     for (std::size_t slot = 0; slot < ImageKinds::Capacity;) {
         const auto version = images.versions[slot].load(std::memory_order_acquire);
@@ -2050,6 +2057,16 @@ extern "C" void RefreshRaiseImages_nid_no_patch() {
         }
         PublishImageSlot(slot, loaded ? ImageKinds::Entry{base, size, kind} : ImageKinds::Entry{});
         ++slot;
+    }
+}
+
+extern "C" void RefreshRaiseImages_nid_no_patch() {
+    auto& changes = Images().moduleChanges;
+    for (auto seen = changes.fetch_add(1) + 1;;) {
+        RefreshImageSlots();
+        const auto latest = changes.load();
+        if (latest == seen) return;
+        seen = latest;
     }
 }
 #endif
