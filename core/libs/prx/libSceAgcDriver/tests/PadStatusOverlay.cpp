@@ -325,16 +325,18 @@ void layoutTests() {
     unlock.icon = "\x89PNG\r\n";
     unlock.grade = -1;
     const auto trophy = AgcDriver::DrawTrophy(unlock, {1920, 1080});
+    require(trophy.bounds.x == 1384 && trophy.bounds.y == 36, "the trophy notice has the wrong inset");
     require(trophy.bounds.width == 500 && trophy.bounds.height == 112 && !trophy.rects.empty(), "the trophy notice lost its card");
     require(trophy.rects.front().color == 0xff0c0807u, "the trophy notice has the wrong background");
     for (const auto& rect : trophy.rects) {
-        require(rect.x >= 1360 && rect.y >= 60 && rect.x + rect.width <= 1860 && rect.y + rect.height <= 172, "a trophy notice drew outside the card");
+        require(rect.x >= 1384 && rect.y >= 36 && rect.x + rect.width <= 1884 && rect.y + rect.height <= 148, "a trophy notice drew outside the card");
     }
     for (const auto* label : {"Caf\xc3\xa9 e\xcc\x81", "\xe6\x97\xa5\xe6\x9c\xac\xe4\xb8\xad\xed\x95\x9c", "\xd0\x96 \xd8\xb9 \xd7\x90", ""}) {
         unlock.trophyName = label;
         unlock.gameTitle = label;
         for (const VkExtent2D extent : {VkExtent2D{1280, 720}, VkExtent2D{3440, 1440}, VkExtent2D{800, 1280}}) {
             const auto card = AgcDriver::DrawTrophy(unlock, extent);
+            require(card.bounds.y == static_cast<int>(extent.width) - card.bounds.x - card.bounds.width, "unequal trophy notice margins");
             require(!card.rects.empty(), "missing trophy card for a localized title");
             for (const auto& rect : card.rects) {
                 require(rect.x >= card.bounds.x && rect.y >= card.bounds.y && rect.x + rect.width <= card.bounds.x + card.bounds.width && rect.y + rect.height <= card.bounds.y + card.bounds.height, "localized trophy overflow");

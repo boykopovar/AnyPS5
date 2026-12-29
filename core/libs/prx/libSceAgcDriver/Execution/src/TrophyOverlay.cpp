@@ -23,8 +23,8 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
     if (extent.width < 32 || extent.height < 32) return layout;
     const auto scale = std::min(extent.width / 1920.0, extent.height / 1080.0);
     const auto px = [scale](int value) { return static_cast<int>(std::lround(value * scale)); };
-    const int left = static_cast<int>(extent.width) - px(560);
-    const int top = px(60);
+    const int top = px(36);
+    const int left = static_cast<int>(extent.width) - top - px(500);
     layout.bounds = {left, top, px(500), px(112)};
     const auto rect = [&](int x, int y, int w, int h, std::uint32_t color) {
         const int width = px(x + w) - px(x);
