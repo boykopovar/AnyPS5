@@ -1636,12 +1636,12 @@ bool specializedCacheEnabled() {
     return enabled;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SharedSpirv cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     if (!specializedCacheEnabled()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
-    std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
-    words = specializeWords(artifact, classes, constants, target);
+    SharedSpirv loaded;
+    if (ShaderDiskCache::LoadSpecialized(key, loaded)) return loaded;
+    auto words = specializeWords(artifact, classes, constants, target);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
 }
@@ -1762,7 +1762,8 @@ std::shared_ptr<const SpecializationTrace> tracedDescriptors(const Specializatio
 }
 
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
-    auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
+    auto specialized = cachedSpecializeWords(artifact, classes, constants, target);
+    const auto materialized = specialized.Words();
     auto module = std::make_shared<SpecializedModule>();
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
@@ -1786,11 +1787,13 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         cursor += count;
     }
     if (compute && traceSpecializationVariants()) module->trace = specializationTrace(artifact, info, constants);
-    auto spirv = InternSpirv(std::move(materialized));
+    auto spirv = InternSpirv(std::move(specialized));
     module->hash = spirv.ContentHash();
     module->words = spirv.size();
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
+    ShaderDiskCache::ReleaseRead(spirv);
+    ShaderDiskCache::ReleaseRead(artifact.spirv);
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
 }
@@ -1814,7 +1817,7 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
         bool pending = false;
         try {
             key = specializedCacheKey(artifact, classes, constants, target);
-            std::vector<std::uint32_t> words;
+            SharedSpirv words;
             if (ShaderDiskCache::LoadSpecialized(key, words, &pending, module.words)) loaded = InternSpirv(std::move(words));
         } catch (const std::bad_alloc&) {
             loaded = SharedSpirv{};
@@ -1827,6 +1830,8 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
             (pending ? counts.reloadedPending : counts.reloadedFile).fetch_add(1, std::memory_order_relaxed);
             counts.reloadedBytes.fetch_add(loaded.size() * sizeof(std::uint32_t), std::memory_order_relaxed);
             module.spirv = loaded.Weaken();
+            ShaderDiskCache::ReleaseRead(loaded);
+            ShaderDiskCache::ReleaseRead(artifact.spirv);
             keepSpecializedWords(loaded);
             return loaded;
         }
@@ -2448,8 +2453,7 @@ std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& ar
     return key;
 }
 
-SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
-    SharedSpirv spirv(std::move(words));
+SharedSpirv InternSpirv(SharedSpirv spirv) {
     const auto hash = spirv.ContentHash();
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, std::vector<SharedSpirv::Weak>> interned;

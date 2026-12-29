@@ -109,6 +109,7 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
+#include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GraphicsPipelineLibrary.hpp"
 #ifdef _WIN32
 #include <set>
@@ -8089,6 +8090,7 @@ ComputePipelineCapture VulkanDevice::DescribeComputePipeline(const ShaderRecompi
 
 std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, bool probe) {
     PerformanceTimer timing("Vulkan.ComputePipeline");
+    const ShaderRecompiler::ShaderDiskCache::ReadScope read(shader.spirv);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = std::chrono::steady_clock::now();
     auto objects = std::make_shared<ComputePipelineObjects>();
@@ -8189,6 +8191,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     std::vector<ShaderRecompiler::PipelineSpecializationConstant> replaced;
     for (std::uint32_t component = 0; component < ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords; ++component) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetBase + component, base[component]});
     if (storePages) replaced.push_back({ShaderRecompiler::PipelineSpecialization::StorePages, 1u});
+    const ShaderRecompiler::ShaderDiskCache::ReadScope read(shader.spirv);
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, replaced);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const bool reported = profile && shader.spirv.size() > 100000;

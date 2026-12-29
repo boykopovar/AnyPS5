@@ -39,6 +39,7 @@
 #include "prx/libc/include/General.hpp"
 #include "Optimization/include/Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
+#include "ShaderDiskCache.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
@@ -1514,6 +1515,9 @@ std::uint32_t CachedFragmentOutputs(const Context& context, std::span<const Comp
         for (const auto location : ValidateShaders(shaders, state, context.subgroup, context.fragmentShaderBarycentric, context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading, context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer, context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader, context.shaderResourceMinLod, context.fmaFloat16)) {
             Require(location < 32, "fragment output location exceeds the output mask");
             outputs |= 1u << location;
+        }
+        for (const auto& shader : shaders) {
+            if (shader.program != nullptr) ShaderRecompiler::ShaderDiskCache::ReleaseRead(shader.program->spirv);
         }
     } catch (const std::exception& error) {
         if (keyed) {

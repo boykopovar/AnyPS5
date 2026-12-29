@@ -388,6 +388,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::PipelineJournalName
             ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::ReadScope
+            ShaderDiskCache::ReleaseRead
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
             PipelineSpecialization::RuntimeDescriptorFields

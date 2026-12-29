@@ -1127,7 +1127,7 @@ private:
     std::shared_ptr<Holder> holder;
 };
 
-[[nodiscard]] SharedSpirv InternSpirv(std::vector<std::uint32_t> words);
+[[nodiscard]] SharedSpirv InternSpirv(SharedSpirv spirv);
 
 struct VertexInput {
     std::uint32_t location;

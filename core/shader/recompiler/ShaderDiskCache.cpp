@@ -2026,6 +2026,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_KEEP_SPECIALIZED_MIB",
     "APS5_NO_CODE_HASH_KEY",
     "APS5_NO_FAILURE_MEMO",
+    "APS5_NO_MAPPED_SPECIALIZED",
     "APS5_NO_SHADER_CACHE_ZSTD",
     "APS5_NO_PERF_FRONTEND_PAIR",
     "APS5_NO_PERF_DISK_PLANS",
@@ -2242,7 +2243,7 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
+    bool LoadSpecialized(std::span<const std::byte> key, SharedSpirv& words, bool* pending, std::size_t expectedWords) {
         if (pending != nullptr) *pending = false;
         std::shared_ptr<const std::vector<std::uint32_t>> queued;
         {
@@ -2255,14 +2256,20 @@ public:
             if (pending != nullptr) *pending = true;
             return true;
         }
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) {
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
             if (status != LoadStatus::Loaded) return status;
             if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
             if (expectedWords != 0 && payload.size() != expectedWords * sizeof(std::uint32_t)) return LoadStatus::Rejected;
-            words.resize(payload.size() / sizeof(std::uint32_t));
-            std::memcpy(words.data(), payload.data(), payload.size());
+            const auto count = payload.size() / sizeof(std::uint32_t);
+            if (owner != nullptr && MapsSpecialized() && reinterpret_cast<std::uintptr_t>(payload.data()) % alignof(std::uint32_t) == 0) {
+                words = SharedSpirv(std::move(owner), std::span(reinterpret_cast<const std::uint32_t*>(payload.data()), count));
+                return LoadStatus::Loaded;
+            }
+            std::vector<std::uint32_t> copied(count);
+            std::memcpy(copied.data(), payload.data(), payload.size());
+            words = std::move(copied);
             return LoadStatus::Loaded;
         }, specializedHits, specializedMisses, specializedLoadFailures, expectedWords != 0 ? PayloadOffset(key.size()) + expectedWords * sizeof(std::uint32_t) : 0);
     }
@@ -3141,7 +3148,7 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
+bool LoadSpecialized(std::span<const std::byte> key, SharedSpirv& words, bool* pending, std::size_t expectedWords) {
     auto& instance = store();
     if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return false;
@@ -3185,6 +3192,15 @@ void ReleaseMapped(const SharedSpirv& spirv) noexcept {
     const auto begin = first / page * page;
     madvise(reinterpret_cast<void*>(begin), first + bytes.size() - begin, MADV_DONTNEED);
 #endif
+}
+
+bool MapsSpecialized() noexcept {
+    static const bool maps = std::getenv("APS5_NO_MAPPED_SPECIALIZED") == nullptr;
+    return maps;
+}
+
+void ReleaseRead(const SharedSpirv& spirv) noexcept {
+    if (MapsSpecialized()) ReleaseMapped(spirv);
 }
 
 void Shutdown() {

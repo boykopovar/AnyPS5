@@ -33,6 +33,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -41,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
@@ -51,6 +53,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <io.h>
 #include <fcntl.h>
 #include "prx/libc/include/General.hpp"
@@ -1760,12 +1763,14 @@ void verifySpecializedStore() {
     other.back() = std::byte{0x02};
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
     const auto before = ShaderDiskCache::Totals();
-    std::vector<std::uint32_t> loaded;
+    SharedSpirv loaded;
     require(!ShaderDiskCache::LoadSpecialized(key, loaded), "a specialized module loads before it was stored");
     ShaderDiskCache::StoreSpecialized(key, words);
     ShaderDiskCache::Flush();
     require(ShaderDiskCache::Totals().specializedWrites == before.specializedWrites + 1, "the store did not write the specialized module");
     require(ShaderDiskCache::LoadSpecialized(key, loaded) && loaded == words, "a stored specialized module does not load back unchanged");
+    require(loaded.Mapped(), "a stored specialized module was copied instead of mapped from its entry");
+    const auto held = loaded;
     require(!ShaderDiskCache::LoadSpecialized(other, loaded), "another key loads the stored specialized module");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedHits == before.specializedHits + 1 && after.specializedMisses == before.specializedMisses + 2, "the specialized loads were not counted");
@@ -1786,6 +1791,7 @@ void verifySpecializedStore() {
     corrupt[corrupt.size() - 3] ^= std::byte{0x40};
     require(WriteFileAtomically(path, corrupt), "cannot damage the specialized entry");
     require(!ShaderDiskCache::LoadSpecialized(key, loaded), "a corrupt specialized entry loads");
+    require(held == words, "replacing the entry of a live specialized module changed its words");
     require(ShaderDiskCache::Totals().specializedLoadFailures == after.specializedLoadFailures + 2, "the rejected specialized entries were not counted");
 }
 
@@ -1794,7 +1800,7 @@ const std::vector<std::uint32_t> SwitchedSpecializedWords{0x07230203u, 0x0001060
 
 int runSwitchedSpecialized(const std::string& name) {
     const auto before = ShaderDiskCache::Totals();
-    std::vector<std::uint32_t> loaded;
+    SharedSpirv loaded;
     require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without " + name + " loads with it");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedMisses == before.specializedMisses + 1 && after.specializedLoadFailures == before.specializedLoadFailures, "the switched lookup was not a miss");
@@ -1814,7 +1820,7 @@ void verifySpecializedSwitch(const char* self) {
         const auto status = std::system(command.c_str());
         clearEnvironment(name.c_str());
         require(status == 0, "the process with " + name + "=1 failed");
-        std::vector<std::uint32_t> loaded;
+        SharedSpirv loaded;
         require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with " + name + "=1 replaced the default specialized module");
     }
 }
@@ -1882,6 +1888,36 @@ void verifyReleaseMapped() {
     require(!persisted->artifact.spirv.Materialized(), "comparing compressed SPIR-V retained its decompressed words");
 }
 
+void verifyReadScope() {
+    const std::vector<std::byte> key{std::byte{0x72}, std::byte{0x65}, std::byte{0x61}, std::byte{0x64}};
+    std::vector<std::uint32_t> words(std::size_t{1} << 16u);
+    std::iota(words.begin(), words.end(), 1u);
+    ShaderDiskCache::StoreSpecialized(key, words);
+    ShaderDiskCache::Flush();
+    SharedSpirv loaded;
+    require(ShaderDiskCache::LoadSpecialized(key, loaded) && loaded.Mapped(), "a stored specialized module does not load mapped");
+#ifdef _WIN32
+    const auto resident = [&] {
+        constexpr std::size_t pageWords = 4096u / sizeof(std::uint32_t);
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+        for (std::size_t word = 0; word < words.size(); word += pageWords) pages.push_back({const_cast<std::uint32_t*>(loaded.Words().data() + word), {}});
+        require(K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages.front()))) != 0, "cannot query the working set");
+        return static_cast<std::size_t>(std::ranges::count_if(pages, [](const auto& page) { return page.VirtualAttributes.Valid != 0; }));
+    };
+#endif
+    {
+        const ShaderDiskCache::ReadScope read(loaded);
+        require(std::ranges::equal(loaded.Words(), words), "a mapped specialized module has other words");
+#ifdef _WIN32
+        require(resident() != 0, "the words that were just read are not in the working set");
+#endif
+    }
+#ifdef _WIN32
+    require(resident() == 0, "the pages of a mapped module stayed in the working set after they were read");
+#endif
+    require(std::ranges::equal(loaded.Words(), words), "a mapped specialized module has other words after its pages were released");
+}
+
 void verifyMappedBytes() {
     SampleRequest sample;
     const auto key = sample.Key();
@@ -1942,7 +1978,7 @@ void verifyLongHostPaths() {
     files.push_back(entries / EntryName(specializedKey));
     ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
     ShaderDiskCache::Flush();
-    std::vector<std::uint32_t> specializedLoaded;
+    SharedSpirv specializedLoaded;
     bool pending = true;
     require(ShaderDiskCache::LoadSpecialized(specializedKey, specializedLoaded, &pending, specializedWords.size()) && !pending && specializedLoaded == specializedWords,
             "a long-path specialized entry of the size its module needs did not load from disk");
@@ -2007,11 +2043,13 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
     require(RunSelf(self, "--load") == 0, "the loading process failed");
 }
 
-void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
-    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
-    const auto status = RunSelf(self, "--load");
-    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
-    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
+void verifySpecializedSwitchesNeutral(const std::filesystem::path& self) {
+    for (const std::string name : {"APS5_KEEP_SPECIALIZED_MIB", "APS5_NO_MAPPED_SPECIALIZED"}) {
+        setEnvironment(name.c_str(), "64");
+        const auto status = RunSelf(self, "--load");
+        clearEnvironment(name.c_str());
+        require(status == 0, "changing " + name + " invalidated the disk cache");
+    }
 }
 
 struct ClockRequest {
@@ -4515,6 +4553,7 @@ int main(int argc, char** argv) {
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
         clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+        clearEnvironment("APS5_NO_MAPPED_SPECIALIZED");
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
@@ -4540,11 +4579,12 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyReadScope();
         verifyMappedBytes();
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
         require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
         verifyAcrossProcesses(ArgumentPath(argv, 0));
-        verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
+        verifySpecializedSwitchesNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();
