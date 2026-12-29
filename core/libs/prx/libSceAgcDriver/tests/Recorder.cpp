@@ -23705,6 +23705,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
             imageC->AdoptHandOver(std::move(toC));
         }
         if (on && watched) Require(StorageTexture::CreationHandOvers() == handOvers + 2, where + ": A's results were not handed over at both creations");
+        if (on && watched) Require(imageC->HasUnstoredResults(), where + ": C may leave the cache in the middle of a recorded pass although it has to store A's results then");
         recorder.Submit();
         device.WaitQueue();
         recorder.Sync();

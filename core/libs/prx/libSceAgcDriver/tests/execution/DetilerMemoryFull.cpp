@@ -177,8 +177,9 @@ int main() {
             Expect("releases after a refused first pool", Hooks::reclaims, 1);
             Expect("pools after a refused first pool", TextureDetilerTestAccess::DescriptorPoolCount(detiler), 1);
         }
-        for (const bool poolRefused : {true, false}) {
-            const std::string what = poolRefused ? "a refused pool with an older batch in flight" : "refused sets of a new pool with an older batch in flight";
+        enum class Refused { Pool, NewPoolSets, PartlyUsedPoolSet };
+        for (const auto refused : {Refused::Pool, Refused::NewPoolSets, Refused::PartlyUsedPoolSet}) {
+            const std::string what = refused == Refused::Pool ? "a refused pool with an older batch in flight" : refused == Refused::NewPoolSets ? "refused sets of a new pool with an older batch in flight" : "a refused set of a pool that only an older batch in flight uses";
             TextureDetiler detiler(context);
             Hooks::Reset(0);
             std::memset(recovered.Bytes().data(), 0, recovered.Bytes().size());
@@ -186,12 +187,13 @@ int main() {
             std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
             hold.Arm(*recorder);
             detiler.BeginBatch();
-            for (std::uint32_t set = 0; set < SetsPerPool; ++set) dispatch(detiler, linear);
+            for (std::uint32_t set = 0; set < (refused == Refused::PartlyUsedPoolSet ? 1u : SetsPerPool); ++set) dispatch(detiler, linear);
             recorder->Submit();
             const auto first = Hooks::lastPool;
             const auto completedBefore = recorder->CompletedThrough();
-            if (poolRefused) Hooks::failingPools = 1;
+            if (refused != Refused::NewPoolSets) Hooks::failingPools = 1;
             else Hooks::workingPool = first;
+            if (refused == Refused::PartlyUsedPoolSet) Hooks::failingSets = 1;
             std::thread releaser([&] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 static_cast<void>(hold.Release());
@@ -207,12 +209,12 @@ int main() {
             Require(error.empty(), "detiler memory full: " + what + ": " + error);
             Require(Hooks::lastPool == first, "detiler memory full: " + what + ": the set did not come from the older batch's pool");
             Require(recorder->CompletedThrough() > completedBefore, "detiler memory full: " + what + ": the older batch's pool was reused before the batch had ended");
-            Expect("pools in the ring", TextureDetilerTestAccess::DescriptorPoolCount(detiler), poolRefused ? 1 : 2);
+            Expect("pools in the ring", TextureDetilerTestAccess::DescriptorPoolCount(detiler), refused == Refused::NewPoolSets ? 2 : 1);
             recorder->Submit();
             gpuLock.unlock();
             device->WaitIdle();
             Require(std::memcmp(recovered.Bytes().data(), reference.Bytes().data(), reference.Bytes().size()) == 0, "detiler memory full: wrong texels from the dispatch after " + what);
-            Hooks::workingPool = VK_NULL_HANDLE;
+            Hooks::Reset(0);
             runRecovered(detiler, what);
         }
         for (const auto result : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_FRAGMENTED_POOL}) {
