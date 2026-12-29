@@ -271,6 +271,56 @@ void TestReleaseThatAddsText() {
     Require(!(free.added.impl->hashAndFlags & StringImplIsAtom));
 }
 
+struct CountedFree : NKWebKit::WtfAbi::ExternalStringFreeCallable {
+    int frees;
+    CountedFree* next;
+};
+
+String AtomWith(CountedFree& free, const char* text) {
+    NKWebKit::WtfAbi::ExternalStringFreeFunction function{&free};
+    String external = _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE(Bytes(text), static_cast<unsigned>(std::strlen(text)), &function);
+    Require(_ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(external.impl).impl == external.impl);
+    return external;
+}
+
+void APS5_VABI CountAndReleaseNextElsewhere(NKWebKit::WtfAbi::ExternalStringFreeCallable* self, NKWebKit::WtfAbi::ExternalStringImpl*, void*, unsigned) {
+    auto& free = *static_cast<CountedFree*>(self);
+    ++free.frees;
+    if (!free.next) return;
+    String next = AtomWith(*free.next, "made at the end");
+    std::thread([&] { next = String(); }).join();
+}
+
+constexpr NKWebKit::WtfAbi::ExternalStringFreeVtable CountedFreeVtable{DestroyAddingFree, DestroyAddingFree, CountAndReleaseNextElsewhere};
+
+void TestReleaseAtTheEndOfTheThread() {
+    CountedFree last{{&CountedFreeVtable}, 0, nullptr};
+    CountedFree first{{&CountedFreeVtable}, 0, &last};
+    std::thread([&] {
+        String atom = AtomWith(first, "made before the end");
+        std::thread([&] { atom = String(); }).join();
+        Require(!first.frees);
+    }).join();
+    Require(first.frees == 1 && last.frees == 1);
+}
+
+void TestTooLongTexts() {
+    static constexpr char16_t units[]{0x100};
+    const auto isTooLong = [](const auto& make) {
+        try {
+            make();
+        } catch (const std::length_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const std::size_t length : {std::size_t{1} << 32, (std::size_t{1} << 32) + 1}) {
+        Require(isTooLong([&] { NKWebKit::WtfAbi::MakeString({units, length}); }));
+        Require(isTooLong([&] { NKWebKit::WtfAbi::AtomFrom(std::u16string_view(units, length)); }));
+        Require(isTooLong([&] { NKWebKit::WtfAbi::AtomFrom(std::string_view("a", length)); }));
+    }
+}
+
 class PageEnd {
 public:
     PageEnd() {
@@ -455,6 +505,8 @@ int main() {
     TestReleasedAtomsEndWithTheirThread();
     TestFoundWhileAnotherThreadReleases();
     TestReleaseThatAddsText();
+    TestReleaseAtTheEndOfTheThread();
+    TestTooLongTexts();
     TestTextAtTheEndOfMemory("end of a page");
     TestTextAtTheEndOfMemory(std::string(300, 'x') + "end of a page");
     TestThreadExit();

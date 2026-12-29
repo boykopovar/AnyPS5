@@ -253,7 +253,7 @@ static void RequireWritableObject(Apr::CommandBufferObject* buffer, std::optiona
 }
 
 static int RequireRecordable(Apr::CommandBufferObject* buffer, std::optional<GuestArena::HostWrite>& guard, const char* function) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) GuestFault_nid_no_patch(function);
     Apr::CommandBufferObject local{};
     if (CopyGuestIn(local, buffer) && !local.base) return SCE_KERNEL_ERROR_EPERM;
     RequireWritableObject(buffer, guard, function);
@@ -306,7 +306,8 @@ static std::uint64_t MeasureMarker(const char* text) {
 }
 
 static int AppendMarker(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const char* text, const char* function) {
-    if (!buffer || !text) return SCE_KERNEL_ERROR_EINVAL;
+    if (!text) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) GuestFault_nid_no_patch(function);
     std::string staged;
     if (!CopyGuestCString(staged, text, MAX_EXPANDED_BUFFER_CAPACITY)) return SCE_KERNEL_ERROR_EFAULT;
     std::optional<GuestArena::HostWrite> objectGuard;
@@ -383,7 +384,7 @@ static int RecordPrt(Apr::CommandBufferObject* buffer, const void* command, std:
 }
 
 static int RecordMapBegin(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::int32_t type, std::int32_t protection, const char* function) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) GuestFault_nid_no_patch(function);
     Apr::CommandBufferObject local{};
     if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(function);
     if (!local.base) return SCE_KERNEL_ERROR_EPERM;

@@ -617,7 +617,7 @@ void TestCdataEndings() {
                 Require(ParseInPieces(test.input, pieceLength) == "quirks html(head body(svg svg(" + std::string(text) + ")))");
         }
     }
-    ProgramSdkVersion::Set(0x06000000u);
+    ProgramSdkVersion::Set(0);
 }
 
 int SiblingCount(const Dom::Node& parent) {
