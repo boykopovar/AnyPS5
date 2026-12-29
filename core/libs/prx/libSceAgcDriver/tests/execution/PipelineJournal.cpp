@@ -1523,6 +1523,29 @@ int CompileOnlyReplayTests() {
                 "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
     }
     SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    {
+        namespace Specialization = ShaderRecompiler::PipelineSpecialization;
+        using Outcome = AgcDriver::VulkanDevice::RetranslatedBuild::Outcome;
+        AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
+        Require(warm.BindPipelineJournal(), "the compile-only device could not bind the pipeline journal");
+        const auto code = ComputeCode(0);
+        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
+        const auto deferred = [&](std::uint32_t base, std::uint32_t count, const std::string& name) {
+            auto addressed = shader;
+            for (std::uint32_t word = 0; word < count; ++word) addressed.specialization.push_back({base + word, 0u});
+            const auto build = warm.BuildRetranslatedCompute(addressed, push);
+            Require(build.outcome == Outcome::Journaled && warm.ComputePipelinesCreated() == 0 && !warm.HasComputePipeline(addressed),
+                    "a re-translated pipeline with the " + name + " address was not left to the live device: '" + build.reason + "'");
+            AgcDriver::Graphics::FlushPipelineJournal();
+            const auto recorded = ReadJournalComputeIdentities(journalPath);
+            Require(std::ranges::find(recorded, AgcDriver::Graphics::DescribedPipelineIdentity(addressed)) != recorded.end(),
+                    "a re-translated pipeline with the " + name + " address was not journaled for the live device");
+        };
+        deferred(Specialization::AtomicLockTableBase, Specialization::AtomicLockTableWords, "atomic lock table");
+        deferred(Specialization::SampleCounterBase, Specialization::SampleCounterWords, "shader sample counter");
+    }
     return 0;
 }
 
