@@ -359,7 +359,7 @@ static void TestTheStoredHeaders() {
 }
 
 template<typename TBase>
-static void TestInvalidArguments() {
+static void TestArgumentsAndMark() {
     RequestOf<TBase> request("https://a.example/page");
     RequestOf<TBase> cached("https://a.example/page");
     Response response("Accept");
@@ -378,23 +378,16 @@ static void TestInvalidArguments() {
 
     Response none;
     Stored empty{};
-    request.base.resourceRequestUpdated = false;
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, none.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kIgnoreVary); }));
-    request.base.resourceRequestUpdated = true;
-    cached.base.resourceRequestUpdated = false;
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, none.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kIgnoreVary); }));
-    cached.base.resourceRequestUpdated = true;
-    Require(matchCached(&request.base, &cached.base, response.Base(), &kDefault));
+    for (auto* unmarked : {&request.base, &cached.base}) {
+        for (const auto& [answer, options] : {std::pair{&response, &kDefault}, std::pair{&none, &kDefault}, std::pair{&response, &kIgnoreVary}}) {
+            unmarked->resourceRequestUpdated = false;
+            Require(matchCached(&request.base, &cached.base, answer->Base(), options) && unmarked->resourceRequestUpdated);
+        }
+    }
     legacy.base.resourceRequestUpdated = false;
-    Require(Throws<std::logic_error>([&] { matchStored(&legacy.base, &url, false, &headers.map, &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchStored(&legacy.base, &url, false, &empty.map, &kIgnoreVary); }));
-    Require(Throws<std::logic_error>([&] { matchStored(&legacy.base, &url, true, &empty.map, &kDefault); }));
-    legacy.base.resourceRequestUpdated = true;
-    Require(matchStored(&legacy.base, &url, false, &empty.map, &kDefault));
+    Require(!matchStored(&legacy.base, &url, true, &empty.map, &kDefault) && legacy.base.resourceRequestUpdated);
+    legacy.base.resourceRequestUpdated = false;
+    Require(matchStored(&legacy.base, &url, false, &empty.map, &kDefault) && legacy.base.resourceRequestUpdated);
     Require(request.Untouched() && cached.Untouched() && legacy.Untouched());
     NKWebKit::WtfAbi::Release(url.impl);
 }
@@ -405,7 +398,7 @@ int main() {
         TestTheVaryHeader();
         TestIgnoredVary<TBase>();
         TestTheStoredHeaders();
-        TestInvalidArguments<TBase>();
+        TestArgumentsAndMark<TBase>();
     });
     std::puts("libSceNKWebKit DOM cache engine tests passed");
     return 0;

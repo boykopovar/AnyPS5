@@ -6,6 +6,7 @@
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 #include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -304,15 +305,13 @@ static void TestSetHTTPBody() {
     request.resourceRequestUpdated = false;
     secondForm->ref();
     body = secondForm;
-    Require(Throws([&] {
-        _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(&request, &body);
-    }));
+    _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(&request, &body);
+    Require(request.resourceRequestUpdated);
     Require(request.httpBody == secondForm);
-    Require(secondForm->refCount == 2);
-    Require(body == secondForm);
-    request.resourceRequestUpdated = true;
+    Require(secondForm->refCount == 1);
+    Require(body == nullptr);
 
-    body = nullptr;
+    secondForm->ref();
     _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(&request, &body);
     Require(request.httpBody == nullptr);
     Require(secondForm->refCount == 1);
@@ -361,11 +360,14 @@ static void TestClearPurposeAndReferrer() {
     _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Purpose, &purposeText);
     request.platformRequestUpdated = true;
     request.resourceRequestUpdated = false;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase12clearPurposeEv(&request); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(&request); }));
     Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Purpose));
-    Require(purpose.refCount == 6);
-    request.resourceRequestUpdated = true;
+    Require(purpose.refCount == 6 && !request.resourceRequestUpdated);
+    _ZN7WebCore19ResourceRequestBase12clearPurposeEv(&request);
+    Require(!_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Purpose));
+    Require(purpose.refCount == 4 && request.resourceRequestUpdated && !request.platformRequestUpdated);
+    request.resourceRequestUpdated = false;
+    _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(&request);
+    Require(request.resourceRequestUpdated);
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase12clearPurposeEv(nullptr); }));
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(nullptr); }));
 
@@ -478,10 +480,8 @@ static void TestSetHTTPHeaderFields() {
     Require(request.platformRequestUpdated);
 
     request.resourceRequestUpdated = false;
-    Require(Throws([&] {
-        _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&request, reinterpret_cast<NKWebKit::WebCoreAbi::HTTPHeaderMap*>(&source));
-    }));
-    request.resourceRequestUpdated = true;
+    _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&request, reinterpret_cast<NKWebKit::WebCoreAbi::HTTPHeaderMap*>(&source));
+    Require(request.resourceRequestUpdated && !request.platformRequestUpdated);
     Require(Throws([&] {
         _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(nullptr, reinterpret_cast<NKWebKit::WebCoreAbi::HTTPHeaderMap*>(&source));
     }));
@@ -521,10 +521,10 @@ static void TestFallbackArray() {
     Require(one.refCount == 4 && three.refCount == 4);
 
     request.resourceRequestUpdated = false;
-    Require(Throws([&] {
-        _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(&request, &oneText, &null, &null);
-    }));
-    request.resourceRequestUpdated = true;
+    _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(&request, &oneText, &null, &null);
+    Require(request.resourceRequestUpdated && vector.size == 1 && vector.buffer[0].impl == &one);
+    _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(&request, &null, &null, &null);
+    Require(vector.size == 0 && one.refCount == 4);
     Require(Throws([&] {
         _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(nullptr, &oneText, &null, &null);
     }));
@@ -712,12 +712,16 @@ static void TestEqual() {
         Require(guestAllocations.empty());
     }
 
-    left.resourceRequestUpdated = false;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(&left, &right); }));
-    left.resourceRequestUpdated = true;
-    left.resourceRequestBodyUpdated = false;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(&left, &right); }));
-    left.resourceRequestBodyUpdated = true;
+    for (auto* request : {&left, &right}) {
+        request->resourceRequestUpdated = false;
+        request->resourceRequestBodyUpdated = false;
+        request->timeoutInterval += 1;
+        Require(!_ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(&left, &right));
+        Require(request->resourceRequestUpdated && !request->resourceRequestBodyUpdated);
+        request->timeoutInterval -= 1;
+        Require(_ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(&left, &right));
+        Require(request->resourceRequestBodyUpdated);
+    }
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(nullptr, &right); }));
 
     ReleaseRequest(left);
@@ -765,8 +769,7 @@ static void TestHTTPHeaderFieldString() {
     Require(absentValue.impl == nullptr);
 
     request.resourceRequestUpdated = false;
-    Require(Throws([&] { String got = _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6StringE(&request, &knownText); }));
-    request.resourceRequestUpdated = true;
+    Require(Text(_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6StringE(&request, &knownText)) == "v" && request.resourceRequestUpdated);
     Require(Throws([&] { String got = _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6StringE(nullptr, &knownText); }));
     Require(Throws([&] { String got = _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6StringE(&request, nullptr); }));
 
@@ -780,8 +783,7 @@ static void TestHTTPHeaderFieldsGetter() {
     auto& fields = _ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(&request);
     Require(static_cast<const void*>(&fields) == static_cast<const void*>(&request.httpHeaderFields));
     request.resourceRequestUpdated = false;
-    Require(Throws([&] { auto& other = _ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(&request); }));
-    request.resourceRequestUpdated = true;
+    Require(&_ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(&request) == &fields && request.resourceRequestUpdated);
     Require(Throws([&] { auto& other = _ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(nullptr); }));
 }
 
@@ -813,14 +815,17 @@ static void TestHTTPBodyHasUpload() {
     Require(file.refCount == 6);
     Require(_ZNK7WebCore19ResourceRequestBase9hasUploadEv(&request));
 
-    request.resourceRequestBodyUpdated = false;
-    Require(Throws([&] { HTTPBody(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase9hasUploadEv(&request); }));
-    request.resourceRequestBodyUpdated = true;
-    request.resourceRequestUpdated = false;
-    Require(Throws([&] { HTTPBody(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase9hasUploadEv(&request); }));
-    request.resourceRequestUpdated = true;
+    for (const bool isRequestUpdated : {true, false}) {
+        request.resourceRequestUpdated = isRequestUpdated;
+        request.resourceRequestBodyUpdated = false;
+        Require(HTTPBody(&request) == form);
+        Require(request.resourceRequestUpdated && request.resourceRequestBodyUpdated);
+        if (returnsReference) form->deref();
+        request.resourceRequestUpdated = isRequestUpdated;
+        request.resourceRequestBodyUpdated = false;
+        Require(_ZNK7WebCore19ResourceRequestBase9hasUploadEv(&request));
+        Require(request.resourceRequestUpdated && request.resourceRequestBodyUpdated);
+    }
     Require(Throws([&] { HTTPBody(static_cast<const Request*>(nullptr)); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase9hasUploadEv(nullptr); }));
 
@@ -879,8 +884,8 @@ static void TestRemoveCredentials() {
     Require(credentialed.refCount == 4);
 
     request.resourceRequestUpdated = false;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request); }));
-    request.resourceRequestUpdated = true;
+    _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(&request);
+    Require(request.resourceRequestUpdated && TextOf(request.url.impl) == "https://a.test/path");
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(nullptr); }));
     ReleaseRequest(request);
     Require(plain.refCount == 4);
@@ -933,13 +938,13 @@ static void TestSetExistingHTTPReferrer() {
     request.platformRequestUpdated = true;
     request.resourceRequestUpdated = false;
     _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request);
-    Require(request.platformRequestUpdated);
-    request.resourceRequestUpdated = true;
+    Require(request.platformRequestUpdated && !request.resourceRequestUpdated);
     _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Referer, &referrerText);
     request.platformRequestUpdated = true;
     request.resourceRequestUpdated = false;
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request); }));
-    request.resourceRequestUpdated = true;
+    _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(&request);
+    Require(TextOf(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request).impl) == "https://x.test/");
+    Require(request.resourceRequestUpdated && !request.platformRequestUpdated);
     Require(Throws([&] { _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(nullptr); }));
 
     Clear(request);
@@ -1082,8 +1087,11 @@ static void TestIsolatedCopy() {
 
     auto gated = MakeRequest<Request>();
     gated.resourceRequestUpdated = false;
-    Require(Throws([&] { IsolatedCopy(&gated); }));
-    gated.resourceRequestUpdated = true;
+    gated.resourceRequestBodyUpdated = false;
+    auto gatedCopy = IsolatedCopy(&gated);
+    Require(gated.resourceRequestUpdated && !gated.resourceRequestBodyUpdated);
+    Require(gatedCopy.resourceRequestUpdated && gatedCopy.resourceRequestBodyUpdated);
+    ReleaseRequest(gatedCopy);
     Require(Throws([&] { IsolatedCopy(static_cast<const Request*>(nullptr)); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase12isolatedCopyEv(nullptr, &gated); }));
     Require(guestAllocations.empty());
@@ -1185,12 +1193,14 @@ static void TestSetAsIsolatedCopy() {
 
         Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(nullptr, &source); }));
         Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&destination, nullptr); }));
-        destination.resourceRequestUpdated = false;
-        Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&destination, &source); }));
-        destination.resourceRequestUpdated = true;
+        auto unmarkedDestination = MakeRequest<Request>();
+        unmarkedDestination.resourceRequestUpdated = false;
         source.resourceRequestUpdated = false;
-        Require(Throws([&] { _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&destination, &source); }));
-        source.resourceRequestUpdated = true;
+        source.resourceRequestBodyUpdated = false;
+        _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&unmarkedDestination, &source);
+        Require(unmarkedDestination.resourceRequestUpdated && source.resourceRequestUpdated && !source.resourceRequestBodyUpdated);
+        Require(_ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(&unmarkedDestination, &source) && source.resourceRequestBodyUpdated);
+        ReleaseRequest(unmarkedDestination);
 
         auto emptySource = MakeRequest<Request>();
         _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&destination, &emptySource);
@@ -1755,6 +1765,15 @@ static void TestRedirectStatusAndFlag() {
     Clear(redirected);
 }
 
+template<typename Request, bool isBodyUpdated = true>
+alignas(Request) static constexpr std::array<unsigned char, sizeof(Request)> kMarkedRequest = [] {
+    std::array<unsigned char, sizeof(Request)> bytes{};
+    constexpr unsigned marks = isBodyUpdated ? 0b0101 : 0b0001;
+    if constexpr (std::is_same_v<Request, ResourceRequestBase>) bytes[184] = marks;
+    else bytes[180] = marks << 1;
+    return bytes;
+}();
+
 template<typename Request>
 static void TestSizeOfRequest() {
     GuardedPages pages;
@@ -1763,8 +1782,19 @@ static void TestSizeOfRequest() {
     Require(ThrowsNotImplemented([&] { hasReferrer(pages.Guard() - sizeof(Request) + alignof(Request)); }));
 
     Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(pages.Guard()); }));
-    Request notUpdated{};
-    Require(ThrowsLogicError([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(&notUpdated); }));
+    Request unmarked{};
+    Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(&unmarked) && unmarked.resourceRequestUpdated);
+    Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(kMarkedRequest<Request>.data()));
+    Require(!HTTPBody(reinterpret_cast<const Request*>(kMarkedRequest<Request>.data())));
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(pages.ReadOnly()); }));
+    Require(ThrowsNotImplemented([&] { HTTPBody(reinterpret_cast<const Request*>(kMarkedRequest<Request, false>.data())); }));
+
+    const std::size_t formSize = IsWebKit610() ? 80 : 72;
+    unmarked.httpBody = pages.Guard() - formSize;
+    Require(!_ZNK7WebCore19ResourceRequestBase9hasUploadEv(&unmarked) && unmarked.resourceRequestBodyUpdated);
+    unmarked.httpBody = pages.Guard() - formSize + alignof(FormData);
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase9hasUploadEv(&unmarked); }));
+    unmarked.httpBody = nullptr;
 
     unsigned char* const last = pages.ReadOnly() - sizeof(Request);
     auto* request = new (last) Request(MakeRequest<Request>());

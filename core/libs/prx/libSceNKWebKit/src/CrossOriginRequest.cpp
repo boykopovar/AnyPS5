@@ -492,10 +492,9 @@ void SetRequestFlag(void* request, std::size_t offset, std::uint8_t mask, bool v
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
-void EnsureRequestUpdated(const void* request, const char* function) {
+void MarkRequestUpdated(void* request, const char* function) {
     const RequestPlaces& places = PlacesOfProgram();
-    if (!(RequestByte(request, places.updatedByte, function) & places.resourceRequestUpdated))
-        throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceRequest is not implemented");
+    SetRequestFlag(request, places.updatedByte, places.resourceRequestUpdated, true, function);
 }
 
 void ClearPlatformRequestUpdated(void* request, const char* function) {
@@ -504,7 +503,7 @@ void ClearPlatformRequestUpdated(void* request, const char* function) {
 }
 
 void RemoveRequestHeader(void* request, HTTPHeaderName name, const char* function) {
-    EnsureRequestUpdated(request, function);
+    MarkRequestUpdated(request, function);
     _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(
         reinterpret_cast<HTTPHeaderMap*>(static_cast<unsigned char*>(request) + PlacesOfProgram().headerFields),
         name);
@@ -557,7 +556,6 @@ void CleanHeadersImpl(void* request, std::uint8_t headersToKeep, const char* fun
     const RequestPlaces& places = PlacesOfProgram();
     RequireReadableGuestBytes(request, places.size, function);
     RequireWritableGuestBytes(request, places.size, function);
-    EnsureRequestUpdated(request, function);
     ValidateGuestHeaderMapModifiable(static_cast<const unsigned char*>(request) + places.headerFields, function);
     if (!(headersToKeep & NKWebKit::CorsAbi::KeepContentType)) {
         const String contentType = _ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(request);
@@ -584,7 +582,6 @@ void UpdateRequestImpl(void* request, SecurityOrigin* securityOrigin, std::uint8
     RequireReadableGuestBytes(request, places.size, function);
     RequireWritableGuestBytes(request, places.size, function);
     RequireReadableGuestBytes(securityOrigin, sizeof(SecurityOrigin), function);
-    EnsureRequestUpdated(request, function);
 
     StringImpl* urlImpl = nullptr;
     if (!GuestCopyIn_nid_no_patch(&urlImpl, request, sizeof(urlImpl)))

@@ -173,12 +173,51 @@ static void TestDefaultTimeout() {
     Require(_ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv() == 0);
 }
 
+template<typename Request>
+static void TestUpdateMark() {
+    Request request = Request();
+    auto text = Make("http://a/");
+    auto post = Make("POST");
+    const URL url = MakeURL(&text, 1);
+    NKWebKit::WtfAbi::String method(&post);
+    const auto marks = [&request](auto call) {
+        request.resourceRequestUpdated = false;
+        call();
+        return static_cast<bool>(request.resourceRequestUpdated);
+    };
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase6isNullEv(&request)); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase7isEmptyEv(&request)); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase6setURLERKN3WTF3URLE(&request, &url); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase3urlEv(&request).impl == &text); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase23setFirstPartyForCookiesERKN3WTF3URLE(&request, &url); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase20firstPartyForCookiesEv(&request).impl == &text); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase13setHTTPMethodERKN3WTF6StringE(&request, &method); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase10httpMethodEv(&request).impl == &post); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase15timeoutIntervalEv(&request) == 0); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase14setCachePolicyENS_26ResourceRequestCachePolicyE(&request, 3); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase11cachePolicyEv(&request) == 3); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase11setPriorityENS_20ResourceLoadPriorityE(&request, 2); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase8priorityEv(&request) == 2); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase13setIsSameSiteEb(&request, true); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase10isSameSiteEv(&request)); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase12setIsTopSiteEb(&request, true); }));
+    Require(marks([&] { Require(_ZNK7WebCore19ResourceRequestBase9isTopSiteEv(&request)); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase20clearHTTPContentTypeEv(&request); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase22clearHTTPAuthorizationEv(&request); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(&request); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(&request); }));
+    Require(text.refCount == 6 && post.refCount == 4);
+    method.impl = nullptr;
+    request.httpMethod.impl = nullptr;
+}
+
 int main() {
     ForEachRequestLayout([]<typename Request>() {
         TestURL<Request>();
         TestFirstParty<Request>();
         TestMethod<Request>();
         TestScalars<Request>();
+        TestUpdateMark<Request>();
     });
     TestDefaultTimeout();
     return 0;

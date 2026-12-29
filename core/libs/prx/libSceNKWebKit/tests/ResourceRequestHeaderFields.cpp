@@ -273,8 +273,9 @@ static void TestLongReferrer() {
 
     request.resourceRequestUpdated = false;
     _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &hostText);
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &tooLongText); }));
-    request.resourceRequestUpdated = true;
+    Require(!request.resourceRequestUpdated);
+    _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &tooLongText);
+    Require(request.resourceRequestUpdated && Text(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)) == "null");
     Require(tooLong.refCount == 4 && hostImpl.refCount == 4);
 
     String null;
@@ -283,6 +284,41 @@ static void TestLongReferrer() {
     Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Referer));
     Require(limit.refCount == 4);
     Clear(request);
+}
+
+template<typename Request>
+static void TestUpdateMark() {
+    auto request = MakeRequest<Request>();
+    auto valueImpl = Make("v");
+    auto nameImpl = Make("X-Name");
+    String value(&valueImpl);
+    String name(&nameImpl);
+    valueImpl.refCount += 2;
+    nameImpl.refCount += 2;
+    const auto marks = [&request](auto call) {
+        request.resourceRequestUpdated = false;
+        call();
+        return static_cast<bool>(request.resourceRequestUpdated);
+    };
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
+    Require(!marks([&] { Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept)); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept)) == "v"); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(&request, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18setHTTPContentTypeERKN3WTF6StringE(&request, &value); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)) == "v"); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase13httpUserAgentEv(&request)) == "v"); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(&request)) == "v"); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase10httpOriginEv(&request)) == "<null>"); }));
+    Require(Text(_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept)) == "v, v");
+    Require(Headers(request).common.size == 4 && Headers(request).uncommon.size == 1);
+
+    Clear(request);
+    Require(valueImpl.refCount == 4 && nameImpl.refCount == 4);
 }
 
 template<typename Request>
@@ -296,27 +332,7 @@ static void TestRefusals() {
     nameImpl.refCount += 2;
     _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value);
     request.platformRequestUpdated = true;
-    request.resourceRequestUpdated = false;
 
-    Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase13httpUserAgentEv(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase10httpOriginEv(&request); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Age, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(&request, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18setHTTPContentTypeERKN3WTF6StringE(&request, &value); }));
-    Require(request.platformRequestUpdated);
-    Require(Headers(request).common.size == 1 && Headers(request).uncommon.size == 0);
-    Require(valueImpl.refCount == 6);
-
-    request.resourceRequestUpdated = true;
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(nullptr, HTTPHeaderName::Accept); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(nullptr, HTTPHeaderName::Accept); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(nullptr); }));
@@ -342,6 +358,7 @@ int main() {
         TestAdd<Request>();
         TestStringNames<Request>();
         TestLongReferrer<Request>();
+        TestUpdateMark<Request>();
         TestRefusals<Request>();
     });
     return 0;

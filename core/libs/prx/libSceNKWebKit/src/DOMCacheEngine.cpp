@@ -79,7 +79,7 @@ struct OwnedURL {
 
 template<typename TRequest>
 void UpdateResourceRequest(const TRequest& request) {
-    if (!request.resourceRequestUpdated) throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceRequest is not implemented");
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
 }
 
 template<typename TRequest>

@@ -142,6 +142,7 @@ template<typename Request>
 void TestClean() {
     for (unsigned keep = 0; keep < 256; ++keep) {
         auto* request = FilledRequest<Request>(json);
+        request->resourceRequestUpdated = keep % 2;
         Clean(request, static_cast<std::uint8_t>(keep));
         for (const auto& expectation : Kept)
             Require(Header(*request, expectation.name) == ((keep & expectation.bit) || IsKeptByProgram(expectation.name) ? expectation.value : "<null>"));
@@ -153,7 +154,7 @@ void TestClean() {
         Require(Header(*request, HTTPHeaderName::Accept) == "text/html");
         const bool keepsAll = std::ranges::all_of(Kept, [&](const auto& expectation) { return (keep & expectation.bit) || IsKeptByProgram(expectation.name); });
         Require(request->platformRequestUpdated == (keepsAll && !HasFetchMetadata()));
-        Require(request->allowCookies && request->resourceRequestUpdated);
+        Require(request->allowCookies && request->resourceRequestUpdated == (keep % 2 || !keepsAll || HasFetchMetadata()));
     }
 }
 
@@ -195,21 +196,6 @@ void TestCleanWithoutFetchMetadata() {
     Require(!Headers(*request).common.size && Headers(*request).uncommon.size == 1);
 }
 
-template<typename Request>
-void TestCleanRejects() {
-    Require(Throws([] { Clean(nullptr, 0); }));
-    for (const std::uint8_t keep : {std::uint8_t(0), std::uint8_t(0x3F), std::uint8_t(0xFF)}) {
-        auto* request = FilledRequest<Request>(json);
-        request->resourceRequestUpdated = false;
-        Require(Throws([&] { Clean(request, keep); }));
-        request->resourceRequestUpdated = true;
-        for (const auto& expectation : Kept)
-            Require(Header(*request, expectation.name) == expectation.value);
-        if (HasFetchMetadata()) Require(Header(*request, HTTPHeaderName::SecFetchDest) == "empty");
-        Require(request->platformRequestUpdated);
-    }
-}
-
 Text https("https");
 Text host("b.example");
 Text address("https://b.example:8443");
@@ -228,12 +214,13 @@ void TestUpdate() {
         for (const bool allowed : {false, true}) {
             auto* request = FilledRequest<Request>(json);
             request->allowCookies = allowed;
+            request->resourceRequestUpdated = policy % 2;
             Update(request, TupleOrigin(), static_cast<std::uint8_t>(policy));
             Require(request->allowCookies == (policy == 1 && (allowed || !HasFetchMetadata())));
             Require(Header(*request, HTTPHeaderName::Origin) == "https://b.example");
             Require(Header(*request, HTTPHeaderName::Referer) == "https://a.example/page");
             Require(Header(*request, HTTPHeaderName::ContentType) == "application/json");
-            Require(!request->platformRequestUpdated);
+            Require(request->resourceRequestUpdated && !request->platformRequestUpdated);
         }
     }
 
@@ -261,9 +248,6 @@ void TestUpdateRejects() {
     auto* request = FilledRequest<Request>(json);
     Require(Throws([&] { Update(nullptr, TupleOrigin(), 1); }));
     Require(Throws([&] { Update(request, nullptr, 0); }));
-    request->resourceRequestUpdated = false;
-    Require(Throws([&] { Update(request, TupleOrigin(), 0); }));
-    request->resourceRequestUpdated = true;
     Require(request->allowCookies && request->platformRequestUpdated);
     Require(Header(*request, HTTPHeaderName::Origin) == "https://a.example");
 }
@@ -276,7 +260,7 @@ int main() {
         TestCleanContentType<Request>();
         TestCleanReleasesAtoms<Request>();
         TestCleanWithoutFetchMetadata<Request>();
-        TestCleanRejects<Request>();
+        Require(Throws([] { Clean(nullptr, 0); }));
         TestUpdate<Request>();
         TestUpdateWithCreatedOrigins<Request>();
         TestUpdateRejects<Request>();
