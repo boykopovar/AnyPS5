@@ -80,6 +80,8 @@ private:
     QueueSubmitter* submitter;
 };
 
+void SetQueueAccessHookForTest(void (*hook)(VkQueue));
+
 }
 
 #endif

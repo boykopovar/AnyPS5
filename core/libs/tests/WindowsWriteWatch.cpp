@@ -17,6 +17,7 @@ using Collection = Mappings::Collection;
 constexpr std::size_t Small = 4096;
 constexpr std::size_t Bytes = 65536;
 std::atomic<unsigned> faults{0};
+std::atomic<unsigned> readFaults{0};
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -24,6 +25,10 @@ void Require(bool condition, const char* message) {
 
 LONG CALLBACK HandleWrite(EXCEPTION_POINTERS* exception) {
     const auto* record = exception->ExceptionRecord;
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 && record->ExceptionInformation[0] == 0 && Mappings::Get().HandleRead(record->ExceptionInformation[1])) {
+        ++readFaults;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 || record->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
     if (!Mappings::Get().HandleWrite(record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_SEARCH;
     ++faults;
@@ -400,8 +405,9 @@ MEMORY_BASIC_INFORMATION RegionAt(const void* address) {
     return info;
 }
 
-void CheckZeroMapCarvesPlaceholders() {
+void CheckZeroMapCarvesPlaceholders(bool largeViews) {
     auto& mappings = Mappings::Get();
+    mappings.UseLargeZeroViews(largeViews);
     constexpr std::size_t Page = 16384;
     constexpr std::size_t Pages = 256;
     auto* holder = static_cast<unsigned char*>(mappings.Reserve(nullptr, (Pages + 4) * Page));
@@ -414,7 +420,8 @@ void CheckZeroMapCarvesPlaceholders() {
     for (std::size_t i = 0; i < Pages; ++i) {
         const auto* at = start + i * Page;
         const auto info = RegionAt(at);
-        Require(info.AllocationBase == at && info.RegionSize == Page && info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY && at[Page - 1] == 0, "a zero page is not independently mapped and read-only");
+        Require(info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY && at[Page - 1] == 0, "a zero page is not mapped read-only");
+        Require(largeViews || (info.AllocationBase == at && info.RegionSize == Page), "a zero page is not independently mapped without large zero views");
     }
     auto* middle = start + (Pages / 2) * Page;
     mappings.Reset(middle, Page);
@@ -426,6 +433,156 @@ void CheckZeroMapCarvesPlaceholders() {
     mappings.Reset(start, Pages * Page);
     Require(RegionAt(start).State == MEM_RESERVE, "resetting the zero range retained a view");
     Require(VirtualFree(start, 0, MEM_RELEASE) && VirtualFree(holder, 0, MEM_RELEASE) && VirtualFree(start + Pages * Page, 0, MEM_RELEASE), "cannot release zero map test placeholders");
+    mappings.UseLargeZeroViews(true);
+}
+
+struct ZeroRange {
+    static constexpr std::size_t Page = 0x4000;
+    static constexpr std::size_t View = 0x200000;
+    std::size_t bytes;
+    unsigned char* holder;
+    unsigned char* start;
+
+    ZeroRange(std::size_t lead, std::size_t length) : bytes(length), holder(static_cast<unsigned char*>(Mappings::Get().Reserve(nullptr, length + 2 * View))) {
+        Require(holder != nullptr, "cannot reserve zero range test memory");
+        const auto address = reinterpret_cast<std::uintptr_t>(holder);
+        start = holder + (View - address % View) + lead;
+        Mappings::Get().MapZero(start, bytes);
+    }
+    ~ZeroRange() {
+        Mappings::Get().Reset(start, bytes);
+        VirtualFree(start, 0, MEM_RELEASE);
+        VirtualFree(start + bytes, 0, MEM_RELEASE);
+        VirtualFree(holder, 0, MEM_RELEASE);
+    }
+    ZeroRange(const ZeroRange&) = delete;
+    ZeroRange& operator=(const ZeroRange&) = delete;
+
+    std::vector<std::size_t> Views() const {
+        std::vector<std::size_t> starts;
+        const void* allocation = nullptr;
+        for (std::size_t at = 0; at < bytes;) {
+            const auto info = RegionAt(start + at);
+            if (info.Type == MEM_MAPPED && info.AllocationBase != allocation) starts.push_back(static_cast<std::size_t>(static_cast<unsigned char*>(info.AllocationBase) - start));
+            allocation = info.AllocationBase;
+            at = static_cast<std::size_t>(static_cast<unsigned char*>(info.BaseAddress) - start) + info.RegionSize;
+        }
+        return starts;
+    }
+    bool Zero(std::size_t begin, std::size_t end) const {
+        for (auto at = begin; at < end; at += Page) {
+            if (RegionAt(start + at).Protect != PAGE_READONLY || !std::all_of(start + at, start + at + Page, [](unsigned char value) { return value == 0; })) return false;
+        }
+        return true;
+    }
+    void Back(std::size_t begin, std::size_t length, unsigned char value) const {
+        Mappings::Get().Reset(start + begin, length);
+        Mappings::Get().Commit(start + begin, length, PAGE_READWRITE, length, false);
+        std::memset(start + begin, value, length);
+    }
+    bool Holds(std::size_t begin, std::size_t length, unsigned char value) const {
+        return std::all_of(start + begin, start + begin + length, [&](unsigned char byte) { return byte == value; });
+    }
+};
+
+void CheckLargeZeroViewsSplit() {
+    using Views = std::vector<std::size_t>;
+    constexpr auto Page = ZeroRange::Page;
+    constexpr auto View = ZeroRange::View;
+    constexpr auto Lead = View - 3 * Page;
+    constexpr auto Length = 3 * Page + 3 * View + 5 * Page;
+    ZeroRange range(Lead, Length);
+    Require(range.Views() == Views{0, 3 * Page, 3 * Page + View, 3 * Page + 2 * View, 3 * Page + 3 * View}, "a zero range was not mapped in the largest aligned views");
+    Require(range.Zero(0, Length), "a large zero view is not read-only zeros");
+
+    const auto first = 3 * Page;
+    range.Back(first, Page, 1);
+    Require(range.Views() == Views{0, first + Page, first + View, first + 2 * View, first + 3 * View}, "backing the front of a zero view split another view");
+    range.Back(first + View - 2 * Page, 2 * Page, 2);
+    Require(range.Views() == Views{0, first + Page, first + View, first + 2 * View, first + 3 * View}, "backing the end of a zero view split another view");
+    range.Back(first + View + 8 * Page, 4 * Page, 3);
+    Require(range.Views() == Views{0, first + Page, first + View, first + View + 12 * Page, first + 2 * View, first + 3 * View}, "backing the middle of a zero view did not leave one view on each side");
+    Require(range.Holds(first, Page, 1) && range.Holds(first + View - 2 * Page, 2 * Page, 2) && range.Holds(first + View + 8 * Page, 4 * Page, 3), "splitting a zero view changed backed memory");
+    Require(range.Zero(0, first) && range.Zero(first + Page, first + View - 2 * Page) && range.Zero(first + View, first + View + 8 * Page) && range.Zero(first + View + 12 * Page, Length), "splitting a zero view changed the zero pages beside it");
+
+    const auto across = first + 2 * View - 6 * Page;
+    range.Back(across, 10 * Page, 4);
+    Require(range.Holds(across, 10 * Page, 4) && range.Zero(first + View + 12 * Page, across) && range.Zero(across + 10 * Page, Length), "backing the pages across two zero views changed their neighbors");
+
+    Mappings::Get().MapZero(range.start + first, 3 * View);
+    Require(range.Views() == Views{0, first, first + View, first + 2 * View, first + 3 * View}, "a zero mapping over split views did not return to large views");
+    Mappings::Get().Reset(range.start, Length);
+    const auto released = RegionAt(range.start);
+    Require(released.State == MEM_RESERVE && released.BaseAddress == range.start && released.RegionSize == Length, "resetting split zero views did not leave one placeholder");
+    Mappings::Get().MapZero(range.start, Length);
+    Require(range.Views().size() == 5 && range.Zero(0, Length), "a reset zero range was not mapped again");
+}
+
+void CheckLargeZeroViewSplitKeepsProtection() {
+    constexpr auto Page = ZeroRange::Page;
+    ZeroRange range(0, ZeroRange::View);
+    DWORD previous;
+    Require(VirtualProtect(range.start + 4 * Page, 8 * Page, PAGE_NOACCESS, &previous), "cannot protect part of a zero view");
+    range.Back(8 * Page, Page, 5);
+    for (std::size_t page = 0; page < 16; ++page) {
+        const auto expected = page == 8 ? PAGE_READWRITE : page >= 4 && page < 12 ? PAGE_NOACCESS : PAGE_READONLY;
+        Require(RegionAt(range.start + page * Page).Protect == static_cast<DWORD>(expected), "splitting a zero view changed the protection of its pages");
+    }
+}
+
+void CheckLargeZeroViewSharedMap() {
+    constexpr auto Page = ZeroRange::Page;
+    auto& mappings = Mappings::Get();
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, 4 * Page, nullptr);
+    Require(section != nullptr, "cannot create a section to map over zero views");
+    {
+        ZeroRange range(0, 2 * ZeroRange::View);
+        const auto base = reinterpret_cast<std::uintptr_t>(range.start);
+        mappings.Reset(range.start + 20 * Page, 4 * Page);
+        mappings.Map(range.start + 20 * Page, 4 * Page, section, 0, PAGE_READWRITE);
+        range.start[21 * Page] = 6;
+        std::array<void*, 64> pages{};
+        auto count = pages.size();
+        Require(mappings.Collect(base, range.bytes, pages.data(), &count, true), "a range of large zero views and shared pages was not collectable");
+        Require(std::find(pages.begin(), pages.begin() + count, range.start + 21 * Page) != pages.begin() + count, "a write beside large zero views was not collected");
+        Require(std::all_of(pages.begin(), pages.begin() + count, [&](const void* page) { return page >= range.start + 20 * Page && page < range.start + 24 * Page; }), "a large zero view was reported written");
+        Require(range.Zero(0, 20 * Page) && range.Zero(24 * Page, range.bytes), "mapping shared pages over a zero view changed its neighbors");
+        mappings.Reset(range.start + 20 * Page, 4 * Page);
+        count = pages.size();
+        Require(!mappings.Collect(base, range.bytes, pages.data(), &count, true), "a hole between zero views remained collectable");
+        mappings.MapZero(range.start + 20 * Page, 4 * Page);
+        Require(range.Zero(0, range.bytes), "a hole between zero views was not filled with zeros");
+    }
+    CloseHandle(section);
+}
+
+void CheckLargeZeroViewSplitKeepsRacingReads() {
+    constexpr auto Page = ZeroRange::Page;
+    constexpr auto View = ZeroRange::View;
+    constexpr std::size_t Rounds = 4096;
+    constexpr unsigned Races = 16;
+    ZeroRange range(0, Rounds * View);
+    std::atomic<std::size_t> round{0};
+    std::atomic<std::size_t> reading{Rounds};
+    std::atomic<bool> changed{false};
+    const auto before = readFaults.load();
+    std::jthread reader([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            const auto current = round.load(std::memory_order_acquire);
+            const auto* view = static_cast<const volatile unsigned char*>(range.start + current * View);
+            if (view[0] != 0 || view[View / 2 + Page] != 0 || view[View - 1] != 0) changed.store(true);
+            reading.store(current, std::memory_order_release);
+        }
+    });
+    for (std::size_t current = 0; current < Rounds && readFaults - before < Races; ++current) {
+        round.store(current, std::memory_order_release);
+        while (reading.load(std::memory_order_acquire) != current) std::this_thread::yield();
+        Mappings::Get().Reset(range.start + current * View + View / 2, Page);
+    }
+    reader.request_stop();
+    reader.join();
+    Require(!changed, "a read beside a split of its zero view did not return zero");
+    Require(readFaults != before, "no read raced the split of its zero view");
 }
 
 void CheckPrivateCommitCarvesPlaceholders() {
@@ -1943,7 +2100,12 @@ int main(int argc, char** argv) {
         CheckResidentOnlyComparedWhenShared();
         CheckComparedWhenSharedRemapped();
         CheckComparedPagesReportedOnce();
-        CheckZeroMapCarvesPlaceholders();
+        CheckZeroMapCarvesPlaceholders(false);
+        CheckZeroMapCarvesPlaceholders(true);
+        CheckLargeZeroViewsSplit();
+        CheckLargeZeroViewSplitKeepsProtection();
+        CheckLargeZeroViewSharedMap();
+        CheckLargeZeroViewSplitKeepsRacingReads();
         CheckPrivateCommitCarvesPlaceholders();
         CheckPrivateCommitEdgeLayouts();
         CheckPrivateCommitTails();

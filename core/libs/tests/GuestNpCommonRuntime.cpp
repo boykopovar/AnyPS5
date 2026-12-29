@@ -648,10 +648,10 @@ bool WakeWaiter(NpMutexObject* mutex, NpCondObject* cond, bool targeted) {
 }
 
 template <typename Call>
-bool RefusedBeforeInit(Call call) {
+bool FaultsBeforeInit(Call call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
+    } catch (const GuestFaultError&) {
         return true;
     }
     return false;
@@ -661,8 +661,8 @@ void TestMutexAndCondObjects() {
     NpMutexObject mutex {};
     _ZN3sce2np5MutexC1Ev(&mutex);
     Require(mutex.vtable != nullptr && !mutex.isInit, "a constructed mutex is not initialized");
-    Require(RefusedBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&mutex); }) && RefusedBeforeInit([&] { _ZN3sce2np5Mutex7TryLockEv(&mutex); })
-        && RefusedBeforeInit([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }), "locking asserts that the mutex is initialized");
+    Require(FaultsBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&mutex); }) && FaultsBeforeInit([&] { _ZN3sce2np5Mutex7TryLockEv(&mutex); })
+        && FaultsBeforeInit([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }), "locking asserts that the mutex is initialized");
     Require(_ZN3sce2np5Mutex4InitEPKcj(&mutex, "NpMutexObject", 0) == 0 && mutex.isInit, "a mutex is initialized");
     Require(_ZN3sce2np5Mutex4InitEPKcj(&mutex, "NpMutexObject", 0) == NpObjectAlreadyInitialized, "a second Init is refused");
     Require(_ZN3sce2np5Mutex7TryLockEv(&mutex) && !_ZN3sce2np5Mutex7TryLockEv(&mutex), "a held plain mutex cannot be taken again");
@@ -677,6 +677,7 @@ void TestMutexAndCondObjects() {
     _ZN3sce2np5Mutex7DestroyEv(&recursive);
     _ZN3sce2np5Mutex7DestroyEv(&recursive);
     Require(!recursive.isInit, "Destroy leaves the mutex uninitialized and may be repeated");
+    Require(FaultsBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&recursive); }), "locking a destroyed mutex asserts that it is initialized");
 
     NpCondObject cond {};
     _ZN3sce2np4CondC1Ev(&cond);
@@ -1194,6 +1195,15 @@ void TestTitleSecretObjects() {
         "the hex form parses back to the same secret");
     Require(_ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(&parsed, hex, 255) == NpInvalidArgument
         && _ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(&parsed, hex, 258) == NpBufferTooSmall, "parsing needs an even length of at most 256 digits");
+    NpTitleSecretObject partial {};
+    _ZN3sce2np13NpTitleSecretC1Ev(&partial);
+    std::memset(partial.secret.data, 0x5A, sizeof(partial.secret.data));
+    Require(_ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(&partial, "12AB", 4) == 0 && partial.secret.data[0] == 0x12 && partial.secret.data[1] == 0xAB
+        && partial.secret.data[2] == 0x5A && partial.secret.data[127] == 0x5A, "short hex keeps the untouched secret bytes");
+    auto* unmappedSecret = reinterpret_cast<NpTitleSecretObject*>(static_cast<std::uintptr_t>(0x1000));
+    Require(_ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(unmappedSecret, "12AB", 4) == NpInvalidArgument
+        && _ZN3sce2np13NpTitleSecret8BuildHexERKS1_Pcmb(unmappedSecret, hex, sizeof(hex), false) == NpInvalidArgument,
+        "an unmapped title secret returns NpInvalidArgument");
 
     AllocatorRecord record {};
     NpAllocator allocator {RecordAllocate, nullptr, RecordRelease, &record};
@@ -1313,6 +1323,22 @@ void APS5_VABI RecordUnexpected(void*) {
 }
 
 void TestCallouts() {
+    auto* badContext = reinterpret_cast<NpCalloutContext*>(static_cast<std::uintptr_t>(0x1000));
+    NpCallout badCallout {};
+    int badFaults = 0;
+    auto expectFault = [&](auto&& fn) {
+        try {
+            fn();
+        } catch (const GuestFaultError&) {
+            ++badFaults;
+        }
+    };
+    expectFault([&] { sceNpCalloutInitCtx(badContext, "np-callout", 0x4000, 0, 0); });
+    expectFault([&] { sceNpCalloutTermCtx(badContext); });
+    expectFault([&] { sceNpCalloutStartOnCtx64(badContext, &badCallout, 0, RecordFirst, nullptr); });
+    expectFault([&] { sceNpCalloutStopOnCtx(badContext, &badCallout, nullptr); });
+    Require(badFaults == 4, "callout functions fault on an unreadable context");
+
     NpCalloutContext context {};
     NpCallout callout {};
     Require(sceNpCalloutStartOnCtx(&context, &callout, 0, RecordFirst, nullptr) == NpNotInitialized, "a context must be initialised first");

@@ -70,8 +70,10 @@ void Check(const std::string& name, IrShaderStage stage, const std::vector<Acces
         if (access.kind == Kind::Store) instruction = &emit(IrOpcode::StoreBufferU32, IrType::Void, {&handle, &constant(0u), &user, &constant(0u), &constant(7u), &enabled});
         else if (access.kind == Kind::Atomic) instruction = &emit(IrOpcode::BufferAtomicIAdd32, IrType::U32, {&handle, &constant(0u), &user, &constant(0u), &constant(7u), &enabled});
         else if (access.kind == Kind::StorePair) instruction = &emit(IrOpcode::StoreBufferU32x2, IrType::Void, {&handle, &constant(0u), &user, &constant(0u), &emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {&constant(7u), &constant(8u)}), &enabled});
-        else if (access.kind == Kind::LoadPair) instruction = &emit(IrOpcode::LoadBufferU32x2, IrType::U32x2, {&handle, &constant(0u), &user, &constant(0u), &enabled});
-        else instruction = &emit(IrOpcode::LoadBufferU32, IrType::U32, {&handle, &constant(0u), &user, &constant(0u), &enabled});
+        else if (access.kind == Kind::LoadPair) {
+            auto& previous = emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {&constant(0u), &constant(0u)});
+            instruction = &emit(IrOpcode::LoadBufferU32x2, IrType::U32x2, {&handle, &constant(0u), &user, &constant(0u), &previous, &enabled});
+        } else instruction = &emit(IrOpcode::LoadBufferU32, IrType::U32, {&handle, &constant(0u), &user, &constant(0u), &constant(0u), &enabled});
         instruction->SetFlags(MemoryFlags{index, 0u});
         if (access.kind == Kind::LoadPair) emit(IrOpcode::ReferenceU32, IrType::Void, {&emit(IrOpcode::CompositeExtractU32x2, IrType::U32, {instruction, &constant(0u)})});
         else if (access.kind == Kind::Load || access.kind == Kind::Atomic) emit(IrOpcode::ReferenceU32, IrType::Void, {instruction});

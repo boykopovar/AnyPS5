@@ -5834,6 +5834,65 @@ struct GuestShaderMode {
     bool previous;
 };
 
+void verifyTableDecodeReasons() {
+    using namespace ShaderRecompiler;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.read = true;
+    image.table = 0u;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    info.images.push_back(image);
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    const auto& modes = info.runtimeImageModes[0];
+    std::size_t rejected = 0;
+    std::size_t described = 0;
+    std::uint64_t memoKey = 0x7265617330000000ull;
+    for (const auto format : {0u, TableFormat32UInt, TableFormat32SInt, TableFormat16SInt, TableFormat32_32UInt, TableFormat11_11_10UInt, TableFormat16Float, TableFormat8888UNorm, TableFormat16UNorm}) {
+        constexpr std::uint32_t typeInvalid = 1u;
+        constexpr std::uint32_t type1D = 8u;
+        constexpr std::uint32_t typeCube = 11u;
+        constexpr std::uint32_t type1DArray = 12u;
+        constexpr std::uint32_t type2DArray = 13u;
+        constexpr std::uint32_t type2DMsaa = 14u;
+        constexpr std::uint32_t type2DMsaaArray = 15u;
+        for (const auto type : {typeInvalid, TableType2D, TableType3D, type1D, typeCube, type1DArray, type2DArray, type2DMsaa, type2DMsaaArray}) {
+            const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), format, type), 8u, 0xffu};
+            const auto match = ResourceMaterializer::TryRuntimeImageMode(image, words, modes);
+            ImageTableColumnSnapshot column;
+            column.base = 0x200000u;
+            column.size = 32u;
+            column.records = 1u;
+            column.keys = 1u;
+            column.codes = SharedValues<std::uint32_t>({0u});
+            column.words = SharedValues<DescriptorValue>({words});
+            ResourceSnapshot snapshot;
+            snapshot.tables.tables.push_back(column);
+            ++memoKey;
+            for (const auto key : {std::uint64_t{0}, memoKey, memoKey}) {
+                const auto resolved = ResourceMaterializer::ResolveImageTables(info, snapshot, key);
+                std::vector<ImageTableAbi::PoisonReason> entry;
+                for (const auto& record : resolved.poison) {
+                    if (record.words == words.dwords) entry.push_back(record.reason);
+                }
+                if (match.mode.has_value()) {
+                    require(entry.empty(), "table decode reasons: a table entry the image mode check accepts was poisoned");
+                    continue;
+                }
+                require(entry.size() == 1u && entry[0] == match.reason, "table decode reasons: a table entry recorded another poison reason than the image mode check");
+            }
+            if (match.mode.has_value()) continue;
+            ++rejected;
+            require(!match.detail.empty(), "table decode reasons: the image mode check lost its failure description");
+            if (match.detail.starts_with("image descriptor is incompatible with the static runtime image interface")) ++described;
+        }
+    }
+    require(described != 0u && rejected > described, "table decode reasons: the descriptors did not reach both the descriptor and the image mode rejections");
+    std::cout << "table decode reasons passed (" << rejected << " rejected, " << described << " through the full description)\n";
+}
+
 void verifyTableDecodeMemoGuestMode() {
     using namespace ShaderRecompiler;
     const GuestShaderMode rdna(false);
@@ -8540,6 +8599,19 @@ void verifyPointerImageTable() {
     require(phiPlan->info.images.size() == 1u && phiPlan->info.images[0].table == 0u, "pointer image table: a pointer read through a phi was not planned as a table");
     const auto phiTable = CompileTable(phiRequest);
     require(phiTable.capture->snapshot.tables.tables.at(0).codes == snapshot.codes, "pointer image table: a pointer read through a phi captured different records");
+
+    for (const std::uint32_t mask : {0x3e0u, 0x5a0u, 0x1fe0u}) {
+        const std::vector<std::uint32_t> scanCode{0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0x7e240500u, 0xbeeb1312u, 0x8f12856bu, 0x8712ff12u, mask, 0xf40c0900u, 0x24000040u,
+            0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+        const auto selected = mask / 32u;
+        std::array<std::uint32_t, 8> kept{};
+        std::copy_n(root + (Palette + selected * 32u) / 4u, kept.size(), kept.begin());
+        entry(selected, TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D));
+        const auto scanTable = CompileTable(request(scanCode, 0x37000u + mask));
+        const auto& scanSnapshot = scanTable.capture->snapshot.tables.tables.at(0);
+        require(scanSnapshot.keys == selected + 1u && scanSnapshot.words.at(scanSnapshot.codes.at(selected)).dwords[0] == root[(Palette + selected * 32u) / 4u], "pointer image table: the record that a masked offset selects with the -1 of an empty s_ff1_i32_b32 is not in the snapshot");
+        entry(selected, kept);
+    }
 
     keys = {};
 #ifdef _WIN32
@@ -18703,7 +18775,13 @@ void verifyBaseFormattedReadExtent() {
             program.Resources().memoryInfo.push_back(info);
             if (op == IrOpcode::ReadConstBuffer) (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero}, MemoryFlags{index, 0u});
             else if (BufferAccessOf(op) == BufferAccess::Write || BufferAccessOf(op) == BufferAccess::Atomic) (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero, &zero, &zero, &zero, &active}, MemoryFlags{index, 0u});
-            else (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero, unknownOffset ? &unknown : &zero, soffset, &active}, MemoryFlags{index, 0u});
+            else {
+                IrValue* previous = &zero;
+                if (op == IrOpcode::LoadBufferU32x2) previous = &builder.Emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {&zero, &zero});
+                else if (op == IrOpcode::LoadBufferU32x3) previous = &builder.Emit(IrOpcode::CompositeConstructU32x3, IrType::U32x3, {&zero, &zero, &zero});
+                else if (op == IrOpcode::LoadBufferU32x4) previous = &builder.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, &zero, &zero, &zero});
+                (void)builder.Emit(op, IrOpcodeType(op), {&descriptor, &zero, unknownOffset ? &unknown : &zero, soffset, previous, &active}, MemoryFlags{index, 0u});
+            }
         };
         emit(memory, opcode);
         if (mixed) {
@@ -18746,6 +18824,7 @@ void verifyBaseFormattedReadExtent() {
     require(candidate(positive, 74u, DstSel(4u, 4u, 6u)) == 0u, "formatted read extent: incomplete source coverage was accepted");
     require(candidate(positive, 74u, DstSel(4u, 5u, 7u)) == 0u, "formatted read extent: repeated X hid a missing Z");
     require(candidate(positive, 74u, DstSel(7u, 5u, 6u)) == 12u, "formatted read extent: W did not cover stored X in RGB32");
+    require(candidate(positive, 74u, DstSel(2u, 5u, 2u)) == 12u && candidate(fourOutputs, 77u, DstSel(2u, 2u, 2u, 2u)) == 16u, "formatted read extent: DST_SEL 2 did not cover its own channel");
     expectFailure([&] { candidate(fourOutputs, 74u, DstSel(4u, 5u, 6u, 2u)); }, "reserved component selector", "formatted read extent: reserved selector was accepted");
     require(candidate(positive, 74u, DstSel(6u, 4u, 5u)) == 12u, "formatted read extent: complete component permutation was rejected");
     auto altered = memory;
@@ -18925,6 +19004,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
             verifyTableDecodeMemoGuestMode();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-decode-reasons") {
+            verifyTableDecodeReasons();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {

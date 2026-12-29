@@ -763,15 +763,18 @@ private:
     void writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess = false);
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
-    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, bool flush) const;
+    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage, bool flush) const;
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
+    void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped);
     bool changedByPartialStoreOnly(std::uint32_t layer) const;
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
-    bool stampedKeptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
-    bool blockKeptByCpu(std::uint32_t unit, std::uint64_t at) const;
+    bool storedOverByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pagesLeftToGpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    bool keptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    bool unitKeptByCpu(std::uint32_t unit) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     void forgetKeptAtUnwatch(std::uint32_t unit);
     bool keptAtUnwatchHolds(std::uint64_t from, std::uint32_t unit) const;
@@ -890,7 +893,7 @@ private:
     // layer generation (the whole-surface fast check), `dirty` whether any layer is pending.
     std::uint64_t layerBegin(std::uint32_t layer) const { return descriptor.baseAddress + static_cast<std::uint64_t>(layer) * trackedLayerBytes; }
     bool anyLayerPending() const;
-    bool refresh(std::uint32_t firstLayer, std::uint32_t lastLayer);
+    bool refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, bool borrows = true);
     void noteLayersBehind(std::uint32_t firstLayer, std::uint32_t lastLayer, const std::vector<bool>& outside);
     void refreshGeneration();
     std::uint64_t advanceUnchanged(std::uint32_t unit, std::uint64_t to);
@@ -910,12 +913,15 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> keep;
         std::vector<std::pair<std::uint64_t, std::uint32_t>> keptBlocks;
         std::vector<bool> skippedLayer;
+        std::vector<bool> splitLayer;
         bool skippedAny = false;
         bool resultsDropped = false;
         bool leftPending = false;
         std::size_t skipped = 0;
         std::uint64_t firstStored = 0;
         std::uint64_t lastStored = 0;
+        std::uint64_t walked = 0;
+        bool watched = false;
         DrawnArea drawn;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
         bool unsavedOutsideWatch = false;

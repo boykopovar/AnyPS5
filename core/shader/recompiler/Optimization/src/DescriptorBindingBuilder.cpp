@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
 namespace ShaderRecompiler {
 
@@ -77,7 +78,7 @@ std::uint32_t bufferReadExtent(const BufferResource& buffer, std::uint32_t word3
     std::uint32_t sources = 0u;
     for (std::uint32_t output = 0; output < 4u; ++output) {
         if ((buffer.formattedReadMask & (1u << output)) == 0u) continue;
-        const auto selector = (word3 >> (output * 3u)) & 7u;
+        const auto selector = FormattedSelector(info.format, output, (word3 >> (output * 3u)) & 7u);
         if (selector <= 1u) continue;
         if (selector < 4u) return 0u;
         sources |= 1u << ResolveFormattedSource(info, selector).component;
@@ -127,6 +128,17 @@ bool NormalizedImageFormat(IrBufferFormat format) {
         default:
             return false;
     }
+}
+
+std::uint32_t UnsetFormatImageOnes(const ImageResource& image, const DescriptorValue& descriptor) {
+    const auto format = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    const auto type = (descriptor.dwords[3] >> 28u) & 0xfu;
+    if (image.depthCompare || (format != 0u && format != 0x1ffu) || type < 8u || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return 0u;
+    std::uint32_t components = 0u;
+    for (std::uint32_t component = 0u; component < 4u; ++component) {
+        if (((descriptor.dwords[3] >> (component * 3u)) & 7u) == 1u) components |= static_cast<std::uint32_t>(PipelineSpecialization::ImageComponentConstant::IntegerOne) << (component * PipelineSpecialization::ImageComponentBits);
+    }
+    return components;
 }
 
 std::uint32_t SampledImageFlags(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::size_t index, const ImageResource& mode) {
@@ -485,6 +497,7 @@ bool StorageReadAtomicFormat(const DescriptorValue& descriptor) {
 }
 
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
+    if (!GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) == 2u) return nullptr;
     const auto format = (fields.word3 >> 12u) & 0x7fu;
     if (buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return "buffer specialization has an unsupported format";
     auto alignment = static_cast<std::uint32_t>(buffer.typedAlignment);
@@ -492,7 +505,7 @@ const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFiel
     if (alignment == 0u || fields.misalignment % alignment != 0u) return "is a formatted buffer access through a V# whose base is not aligned to its element";
     for (std::uint32_t component = 0; component < 4u; ++component) {
         if ((buffer.formattedReadMask & (1u << component)) == 0u) continue;
-        const auto selector = (fields.word3 >> (component * 3u)) & 7u;
+        const auto selector = FormattedSelector(static_cast<IrBufferFormat>(format), component, (fields.word3 >> (component * 3u)) & 7u);
         if (selector == 2u || selector == 3u) return "buffer specialization has a reserved component selector";
     }
     return nullptr;
@@ -607,6 +620,26 @@ bool PointRoundFixedLevel(const ShaderInfo& info, const ResourceSnapshot& snapsh
         if (levels > 1u) return false;
     }
     return used;
+}
+
+namespace {
+
+std::uint32_t LineSamplerWord(std::uint32_t word0) {
+    constexpr std::uint32_t ClampToEdge = 2u;
+    return (word0 & ~0x1f8u) | (ClampToEdge << 3u) | (ClampToEdge << 6u);
+}
+
+bool SamplesOnlyLines(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t sampler) {
+    bool paired = false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler != sampler) continue;
+        const auto& descriptor = snapshot.images.at(pair.image);
+        if (info.images.at(pair.image).table != NoTable || descriptor.dwordCount != 8u || (descriptor.dwords[3] >> 28u) != static_cast<std::uint32_t>(ImageType::Color1D)) return false;
+        paired = true;
+    }
+    return paired;
+}
+
 }
 
 std::uint32_t PointFilteredSamplerWord(std::uint32_t word0, std::uint32_t filter) {
@@ -904,7 +937,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     for (std::uint32_t index = 0; index < info.images.size(); ++index) {
         if (info.images[index].table == NoTable) {
             const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
-            const auto flags = SampledImageFlags(info, snapshot, index, mode);
+            const auto unset = UnsetFormatImageOnes(info.images[index], snapshot.images.at(index));
+            const auto flags = unset != 0u ? unset : SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
             if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (index >= plan.sampledImageState.size()) {
@@ -965,6 +999,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (physical.role == DescriptorRole::GuestBuffers) {
             for (const auto resource : compact.resources) {
                 const auto& buffer = info.buffers.at(resource);
+                const auto& descriptor = snapshot.buffers.at(resource);
+                if (buffer.lds && !GcnGuestShaders() && ((descriptor.dwords[3] >> 30u) & 3u) == 2u) fail("buffer descriptor uses an unsupported type for an LDS-target load");
                 physical.bufferAtomic.push_back(buffer.atomic);
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
@@ -1009,6 +1045,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 const auto mode = 1u << (originals[element] & 1u);
                 physical.samplerIntegerBorder.push_back(live && (samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
                 if (live && (info.samplers.at(resource).uses & SamplerUseGather) != 0u) entry.samplerGatherElements.push_back(element);
+                if (live && info.samplers.at(resource).table == NoTable && SamplesOnlyLines(info, snapshot, resource)) entry.samplerLineElements.push_back(element);
                 const auto& words = snapshot.samplers.at(resource).dwords;
                 const bool tablePointOnly = (directSamplerModes.at(resource) & 2u) == 0u;
                 if ((originals[element] & 1u) != 0u && !inactive[element] && !(tablePointOnly && ReducesBetweenTexels(words[0], words[2]))) entry.samplerFilterElements.push_back(element);
@@ -1125,6 +1162,10 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             physical.guestDescriptor = GuestSamplersDescriptor(entry.resources, snapshot);
             for (std::size_t element = 0; element < entry.inactive.size(); ++element) {
                 if (entry.inactive[element]) std::fill_n(physical.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element * 4u), 4u, 0u);
+            }
+            for (const auto element : entry.samplerLineElements) {
+                auto& addressing = physical.guestDescriptor.at(element * 4u);
+                addressing = LineSamplerWord(addressing);
             }
             for (const auto element : entry.samplerFilterElements) {
                 auto& filter = physical.guestDescriptor.at(element * 4u + 2u);
