@@ -5002,10 +5002,10 @@ int APS5_VABI _Mbtowcx_nid_no_patch(std::uint16_t* dst, const char* src, std::si
         consumed+=1;
     }
     if (result == static_cast<std::size_t>(-1)) throw std::runtime_error("_Mbtowcx: invalid multibyte character");
+    if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     if (result == static_cast<std::size_t>(-2)) throw std::runtime_error("_Mbtowcx: incomplete multibyte character");
     if (static_cast<std::uint32_t>(converted) > 0xffff) throw std::runtime_error("_Mbtowcx: conversion exceeds guest character limits");
     const auto wide = static_cast<std::uint16_t>(converted);
-    if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     if (!GuestCopyOut_nid_no_patch(dst, &wide, sizeof(wide))) GuestFault_nid_no_patch(__func__);
     return result == 0 ? 0 : static_cast<int>(consumed);
 }

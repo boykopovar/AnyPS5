@@ -3,6 +3,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include <array>
+#include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -472,6 +473,38 @@ static void CheckCharacterConversionFaults() {
     RequireGuestFault([&] { _Mbtowcx_nid_postfix(reinterpret_cast<std::uint16_t*>(readOnly.Start()), "]", 1, &state); });
     RequireGuestFault([&] { _Wctombx_nid_postfix(&byte, ']', readOnlyState); });
     RequireGuestFault([&] { _Wctombx_nid_postfix(readOnly.Start(), ']', &state); });
+}
+
+static void CheckMultibyteCharacterConversions() {
+    const char* const current = std::setlocale(LC_CTYPE, nullptr);
+    Require(current != nullptr);
+    const std::string previous = current;
+#ifdef _WIN32
+    const char* const utf8 = ".UTF-8";
+#else
+    const char* const utf8 = "C.UTF-8";
+#endif
+    if (std::setlocale(LC_CTYPE, utf8) == nullptr) {
+        std::cout << "Multibyte conversion checks skipped: no " << utf8 << " host locale\n";
+        return;
+    }
+    std::mbstate_t state{};
+    std::uint16_t wide = 0x1234;
+    Require(_Mbtowcx_nid_postfix(&wide, "\xc3\xa9", 2, &state) == 2 && wide == 0xe9 && std::mbsinit(&state) != 0);
+    wide = 0x1234;
+    RequireException([&] { _Mbtowcx_nid_postfix(&wide, "\xc3", 1, &state); });
+    Require(wide == 0x1234 && std::mbsinit(&state) == 0);
+    Require(_Mbtowcx_nid_postfix(&wide, "\xa9", 1, &state) == 1 && wide == 0xe9 && std::mbsinit(&state) != 0);
+    Require(_Mbtowcx_nid_postfix(&wide, "\xe2\x82\xac", 3, &state) == 3 && wide == 0x20ac);
+    wide = 0x1234;
+    std::mbstate_t wideState{};
+    RequireException([&] { _Mbtowcx_nid_postfix(&wide, "\xf0\x9f\x98\x80", 4, &wideState); });
+    Require(wide == 0x1234);
+    std::array<char, 3> bytes{'!', '!', '!'};
+    std::mbstate_t encodeState{};
+    Require(_Wctombx_nid_postfix(bytes.data(), 0xe9, &encodeState) == 2);
+    Require(bytes[0] == '\xc3' && bytes[1] == '\xa9' && bytes[2] == '!');
+    Require(std::setlocale(LC_CTYPE, previous.c_str()) != nullptr);
 }
 
 static void CheckStreamDestruction() {
@@ -1045,6 +1078,7 @@ int main() {
     CheckCharacterTables();
     CheckCharacterConversions();
     CheckCharacterConversionFaults();
+    CheckMultibyteCharacterConversions();
     CheckStreamDestruction();
     CheckStreamWidth();
     CheckStreamPrecision();
