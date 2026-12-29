@@ -39,6 +39,7 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SaveData.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include "prx/libSceSaveData.native/include/SaveDataHostSpace.hpp"
 #include "prx/libSceSaveData/SaveDataFile.hpp"
 #ifdef _WIN32
@@ -66,6 +67,13 @@ static std::atomic<std::int32_t> g_transaction_counter{1};
 static std::atomic<int> g_initializations{0};
 static std::atomic<float> g_convertProgress{0.0f};
 static std::atomic<float> g_backupProgress{0.0f};
+
+static constexpr std::string_view PlayerMarker = "_anyps5_savedata_user_";
+
+static std::string player_prefix(std::int32_t user) {
+    if (user <= USER_SERVICE_INITIAL_USER_ID || user >= USER_SERVICE_INITIAL_USER_ID + USER_SERVICE_MAX_USERS) return {};
+    return std::string(PlayerMarker) + std::to_string(user) + "_";
+}
 
 static std::string save_root() {
     return std::string(SAVE_DIR);
@@ -1416,6 +1424,7 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    dirName = player_prefix(localDel.user_id) + dirName;
     if (localDel.title_id != nullptr) {
         SceSaveDataTitleId localTitle{};
         if (!readGuest(localDel.title_id, localTitle)) {
@@ -1616,12 +1625,16 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
         SaveDataSearchInfo info;
     };
     const bool sortByParam = key == SAVE_DATA_SORT_KEY_USER_PARAM || key == SAVE_DATA_SORT_KEY_MTIME;
+    const auto prefix = player_prefix(localCond.user_id);
     std::vector<Match> matches;
     for_each_entry<std::filesystem::directory_iterator>(root, [&](const std::filesystem::directory_entry& entry) {
         if (!entry_is_directory(entry)) {
             return;
         }
-        const std::string name = entry.path().filename().string();
+        const std::string stored = entry.path().filename().string();
+        if (!stored.starts_with(prefix)) return;
+        const std::string name = stored.substr(prefix.size());
+        if (prefix.empty() && stored.size() >= sizeof(SceSaveDataDirName::data) && stored.starts_with(PlayerMarker)) return;
         if (!dir_name_match(name.c_str(), pattern)) {
             return;
         }
@@ -1939,6 +1952,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    dirName = player_prefix(localMount.user_id) + dirName;
     const std::string real_path = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
     const int recovery = recover_publication_if_needed();
@@ -2515,7 +2529,8 @@ static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted) 
     event.user_id = mounted.user_id;
     NameTitle(event);
     const std::string dirName = std::filesystem::path(mounted.real_path).filename().string();
-    std::memcpy(event.dir_name.data, dirName.data(), std::min(dirName.size(), sizeof(event.dir_name.data) - 1));
+    const auto name = dirName.substr(player_prefix(mounted.user_id).size());
+    std::memcpy(event.dir_name.data, name.data(), std::min(name.size(), sizeof(event.dir_name.data) - 1));
     try {
         backupSave(dirName);
     } catch (const std::exception&) {
@@ -2618,6 +2633,7 @@ static int convert(const SaveDataConvert* param, std::string* traceDir, int* tra
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    dirName = player_prefix(localConvert.user_id) + dirName;
     if (traceUser != nullptr) *traceUser = localConvert.user_id;
     {
         std::lock_guard lock(g_slots_mutex);
@@ -2741,6 +2757,7 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
     if (!parse_dir_name(&event.dir_name, &dirName)) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
+    dirName = player_prefix(request.user_id) + dirName;
     if (request.title_id != nullptr && !readGuest(request.title_id, event.title_id)) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
@@ -2814,6 +2831,7 @@ static int checkBackupData(const SaveDataCheckBackupData* check, std::string* tr
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    dirName = player_prefix(localCheck.user_id) + dirName;
     if (!running_title(localCheck.title_id)) {
         return SAVE_DATA_ERROR_NOT_FOUND;
     }
@@ -3206,6 +3224,7 @@ static int restoreBackupData(const SaveDataRestoreBackupData* restore, std::stri
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    dirName = player_prefix(localRestore.user_id) + dirName;
     if (!running_title(localRestore.title_id)) {
         return SAVE_DATA_ERROR_NOT_FOUND;
     }
