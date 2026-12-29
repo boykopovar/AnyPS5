@@ -31,6 +31,7 @@
 #include <string_view>
 #include <windows.h>
 #include <psapi.h>
+#include "prx/libc/include/HostThreadSlot.hpp"
 #else
 #include <cerrno>
 #include <csignal>
@@ -543,13 +544,11 @@ bool ReturnSite(DWORD64 at) {
     return code[-7] == 0xffu && callModrm(code[-6]);
 }
 
-void*** UnwindGuard() {
-    static thread_local void** guard = nullptr;
-    return &guard;
-}
+struct UnwindGuardTag;
+using UnwindGuard = HostThreadSlot<void**, UnwindGuardTag>;
 
 [[noreturn]] void UnwindRecovery() {
-    __builtin_longjmp(*UnwindGuard(), 1);
+    __builtin_longjmp(UnwindGuard::Get(), 1);
 }
 
 bool InGuestImage(DWORD64 address) {
@@ -608,12 +607,12 @@ bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
 bool GuestReturn(CONTEXT context, DWORD64& at, DWORD64& unknown) {
     void* buffer[5]{};
     if (__builtin_setjmp(buffer) != 0) {
-        *UnwindGuard() = nullptr;
+        UnwindGuard::Set(nullptr);
         return false;
     }
-    *UnwindGuard() = buffer;
+    UnwindGuard::Set(buffer);
     const bool found = UnwindToGuest(context, at, unknown);
-    *UnwindGuard() = nullptr;
+    UnwindGuard::Set(nullptr);
     return found;
 }
 
@@ -714,7 +713,7 @@ void ClearReturnBreak(CONTEXT& context) {
 LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     auto* context = info->ContextRecord;
-    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && *UnwindGuard() != nullptr) {
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && UnwindGuard::Get() != nullptr) {
         context->Rsp = (context->Rsp & ~static_cast<DWORD64>(15)) - 8;
         context->Rip = reinterpret_cast<DWORD64>(&UnwindRecovery);
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -822,7 +821,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
     if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread, GetThreadId(native)};
-    *UnwindGuard() = nullptr;
+    UnwindGuard::Set(nullptr);
     if (const DWORD64 image = UnclassifiedFaultImage().exchange(0, std::memory_order_acq_rel); image != 0) static_cast<void>(ClassifyImage(image));
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     for (;;) {
@@ -1032,6 +1031,7 @@ private:
 bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandler handler, int signum) {
     const auto native = static_cast<HANDLE>(thread->nativeHandle);
     std::optional<RestoringLimit> limit;
+    UnwindGuard::Set(nullptr);
     static_cast<void>(InstallReturnBreaks());
     static_cast<void>(RestoringContext(0));
     static_cast<void>(ClassifyImage(ExecutableBase()));
@@ -1073,7 +1073,32 @@ struct PendingFault {
     CONTEXT context;
 };
 
-thread_local PendingFault pendingFault;
+struct PendingFaultSlot {
+    std::atomic<DWORD> thread{0};
+    PendingFault fault;
+};
+
+constinit std::array<PendingFaultSlot, 64> pendingFaults{};
+
+PendingFaultSlot* OwnPendingFault() {
+    const DWORD self = GetCurrentThreadId();
+    for (auto& slot : pendingFaults)
+        if (slot.thread.load(std::memory_order_acquire) == self) return &slot;
+    return nullptr;
+}
+
+PendingFaultSlot* ClaimPendingFault() {
+    const DWORD self = GetCurrentThreadId();
+    for (auto& slot : pendingFaults) {
+        DWORD expected = 0;
+        if (slot.thread.compare_exchange_strong(expected, self, std::memory_order_acq_rel)) return &slot;
+    }
+    return nullptr;
+}
+
+void ReleasePendingFault(PendingFaultSlot& slot) {
+    slot.thread.store(0, std::memory_order_release);
+}
 
 std::int32_t SegvCode(ULONG_PTR address) {
     MEMORY_BASIC_INFORMATION info{};
@@ -1169,8 +1194,10 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     const auto handler = Handler(fault.signum);
     const bool siginfo = handler == nullptr && SiginfoFault(fault);
     if ((handler == nullptr && !siginfo) || !GuestCode(context.Rip)) return false;
-    auto& pending = pendingFault;
-    if (pending.handler != nullptr || pending.siginfo) return false;
+    if (OwnPendingFault() != nullptr) return false;
+    auto* slot = ClaimPendingFault();
+    for (; slot == nullptr; slot = ClaimPendingFault()) SwitchToThread();
+    auto& pending = slot->fault;
     pending.handler = handler;
     pending.raised = false;
     pending.siginfo = siginfo;
@@ -1192,19 +1219,27 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
         const auto kind = CachedKind(image);
         if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
         if (kind != CodeKind::Guest) break;
-        auto& pending = pendingFault;
-        if (pending.handler != nullptr || pending.siginfo) break;
+        if (OwnPendingFault() != nullptr) break;
+        auto* slot = ClaimPendingFault();
+        if (slot == nullptr) break;
+        auto& pending = slot->fault;
         auto* queued = ClaimOwnReturn(entry, self);
-        if (queued == nullptr) continue;
+        if (queued == nullptr) {
+            ReleasePendingFault(*slot);
+            continue;
+        }
         if (entry.at.load(std::memory_order_acquire) != FaultReturn) ClearReturnBreak(context);
         const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
         if (claimed) {
             pending.handler = queued->handler;
             pending.raised = true;
+            pending.siginfo = false;
             pending.signum = queued->signum;
             pending.code = 0;
             pending.trap = {};
             EnterPendingFault(pending, context);
+        } else {
+            ReleasePendingFault(*slot);
         }
         ReleaseQueued(queued);
         if (claimed) break;
@@ -1213,9 +1248,9 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
 }
 
 [[noreturn]] void FaultEntry(const void* vectors) {
-    const PendingFault pending = pendingFault;
-    pendingFault.handler = nullptr;
-    pendingFault.siginfo = false;
+    auto& slot = *OwnPendingFault();
+    const PendingFault pending = slot.fault;
+    ReleasePendingFault(slot);
     CONTEXT context = pending.context;
     if (pending.raised) DeliverRaise(pending.handler, pending.signum, context);
     else Deliver(pending.handler, pending.signum, context, pending.trap, pending.siginfo, pending.code);
