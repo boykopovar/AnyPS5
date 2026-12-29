@@ -377,6 +377,26 @@ void TestHeldDocumentOutlivesItsPage() {
     Require(DocumentsOfProgram().empty());
 }
 
+void TestChangeBeforeAClose() {
+    for (const bool isOnAnotherThread : {false, true}) {
+        const Scene scene;
+        scene.Load();
+        RunUntilIdle();
+        const Dom::Ref<Dom::Document> document(&scene.ShownDocument());
+        const auto leave = [&scene] {
+            scene.Load();
+            WKPreferencesSetJavaScriptEnabled(scene.preferences.Get(), false);
+            WKPageClose(scene.page);
+        };
+        if (isOnAnotherThread) std::thread(leave).join();
+        else leave();
+        Require(_ZNK7WebCore8Settings15isScriptEnabledEv(document->settings));
+        RunUntilIdle();
+        Require(!_ZNK7WebCore8Settings15isScriptEnabledEv(document->settings));
+    }
+    Require(DocumentsOfProgram().empty());
+}
+
 void TestLastReference() {
     Dom::Ref<Dom::Document> document;
     {
@@ -881,6 +901,7 @@ int main() {
         TestReplacedPreferences();
         TestLoadAfterARefusedOne();
         TestHeldDocumentOutlivesItsPage();
+        TestChangeBeforeAClose();
         TestLastReference();
         if (countsLibraryHeap) {
             TestPagesFreeTheirSettings();

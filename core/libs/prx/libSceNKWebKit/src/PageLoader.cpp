@@ -641,7 +641,7 @@ void PageLoader::Close() {
     page.focusedFrame = nullptr;
     const std::size_t shutdownPreventingScope = ProgramWebKitVersion() == WebKitVersion::V610 ? 0 : 1;
     process->shutdownPreventingScopes += shutdownPreventingScope;
-    DispatchOnMainRunLoop([closing = process, link = link, shutdownPreventingScope] {
+    dispatchInOrder([closing = process, link = link, shutdownPreventingScope] {
         if (link->page) link->page->loader->isWebPageClosed = true;
         DispatchOnMainRunLoop([link] {
             DispatchOnMainRunLoop([link] {
