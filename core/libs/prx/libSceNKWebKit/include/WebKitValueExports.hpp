@@ -520,6 +520,8 @@ const void* APS5_VABI WKPageCopyApplicationNameForUserAgent(const void* pageRef)
 void APS5_VABI WKPageSetApplicationNameForUserAgent(const void* pageRef, const void* applicationNameRef);
 const void* APS5_VABI WKPageCopyCustomUserAgent(const void* pageRef);
 void APS5_VABI WKPageSetCustomUserAgent(const void* pageRef, const void* userAgentRef);
+const void* APS5_VABI WKPageCopyUserAgent(const void* pageRef);
+const void* APS5_VABI WKPageCopyStandardUserAgentWithApplicationName(const void* applicationName);
 const void* APS5_VABI WKPageCopyCustomTextEncodingName(const void* pageRef);
 void APS5_VABI WKPageSetCustomTextEncodingName(const void* pageRef, const void* encodingNameRef);
 void APS5_VABI WKPageSetBackgroundExtendsBeyondPage(const void* pageRef, bool backgroundExtendsBeyondPage);

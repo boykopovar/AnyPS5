@@ -207,8 +207,6 @@ int APS5_VABI WKPageCenterSelectionInVisibleArea();
 int APS5_VABI WKPageClearSelection();
 int APS5_VABI WKPageComputePagesForPrinting();
 int APS5_VABI WKPageCopySessionState();
-int APS5_VABI WKPageCopyStandardUserAgentWithApplicationName();
-int APS5_VABI WKPageCopyUserAgent();
 int APS5_VABI WKPageCountStringMatches();
 int APS5_VABI WKPageEndPrinting();
 int APS5_VABI WKPageExecuteCommand();
