@@ -186,6 +186,24 @@ void TestDecimalScaleLimits() {
     _mm_setcsr(saved);
 }
 
+void TestScaledHexFloat() {
+    const auto saved = _mm_getcsr();
+    const char* text = "0xffp0!";
+    char* end = nullptr;
+    int error = 19;
+    *__error_nid_postfix() = 37;
+    _mm_setcsr(0x3f80);
+    const auto bits = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(text, &end, -1, &error));
+    Require(bits == 0x41cbffff && (_mm_getcsr() & 0x3f) == 0x20, "_Stofx applies a decimal scale to the hexadecimal coefficient");
+    Require(end == text + 6 && error == 0 && *__error_nid_postfix() == 37, "_Stofx scaled hexadecimal outputs");
+    const auto negative = _Stofx_nid_postfix("-0x1.0p34", nullptr, 99, &error);
+    Require(std::bit_cast<std::uint32_t>(negative) == 0xff800000 && error == 0 && *__error_nid_postfix() == 37, "_Stofx applies the sign after both scales");
+    _mm_setcsr(0x5f80);
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("0x1p0", nullptr, -90)) == 3, "_Stof retains the rounded subnormal");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"0x1p0", nullptr, -44)) == 16, "_WStof scales a hexadecimal coefficient");
+    _mm_setcsr(saved);
+}
+
 void TestHexRange() {
     std::fenv_t saved;
     Require(std::fegetenv(&saved) == 0 && std::fesetround(FE_TONEAREST) == 0, "save hexadecimal range test environment");
@@ -551,7 +569,7 @@ void TestScaledHexadecimal() {
     }
     CheckScaledHexadecimal(_Stofx_nid_postfix, "0xC000.p-455g", 36, 0.0f, 12, false);
     CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p455", -45, HUGE_VALF, 7, false);
-    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c2p-145f, 5, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c3p-145f, 5, false);
     CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p10", -320, 0x7e8p-1064, 6, false);
     CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p70", -4940, 0x663278e62p-16375L, 6, false);
     CheckStod("0x3", -1, 0x1.3333333333333p-2, 3, 0, "scaled hexadecimal through _Stod");
@@ -592,6 +610,38 @@ void TestScaledNan() {
     check.operator()<double>(_Stodx_nid_postfix, _Stod_nid_postfix);
     check.operator()<long double>(_Stoldx_nid_postfix, _Stold_nid_postfix);
     Require(std::fesetenv(&saved) == 0, "restore scaled NaN environment");
+}
+
+void TestRejectedSign() {
+    const auto signedBase = [](auto parse, const char* text) {
+        char* end = nullptr;
+        *__error_nid_postfix() = 19;
+        Require(parse(text, &end, 1) == 0 && end == text && *__error_nid_postfix() == 19, "signed conversion rejects the sign before the base");
+    };
+    const auto extended = [](auto parse, const char* text) {
+        for (const int base : {0, 10, 37}) {
+            char* end = nullptr;
+            int error = 77;
+            *__error_nid_postfix() = 19;
+            Require(parse(text, &end, base, &error) == 0 && end == text, "rejected sign leaves the end at the start");
+            Require(error == 77 && *__error_nid_postfix() == 19, "rejected sign preserves both errors");
+        }
+    };
+    for (const char* text : {"--7", "++7", " \t+-4", " -+3", "+ 1", "-\t9", "+\n1", "-\v2", "+\f3", "-\r4"}) {
+        signedBase(strtol_nid_postfix, text);
+        signedBase(strtoll_nid_postfix, text);
+        extended(_Stolx_nid_postfix, text);
+        extended(_Stollx_nid_postfix, text);
+    }
+    const char* lone = "-";
+    char* end = nullptr;
+    int error = 77;
+    *__error_nid_postfix() = 19;
+    Require(_Stollx_nid_postfix(lone, &end, 10, &error) == 0 && end == lone && error == 0, "a lone sign clears the error output");
+    Require(strtol_nid_postfix(lone, &end, -1) == 0 && end == lone && *__error_nid_postfix() == InvalidArgument, "a lone sign reaches the base check");
+    const char* repeated = "++1";
+    error = 77;
+    Require(_Stoulx_nid_postfix(repeated, &end, 10, &error) == 0 && end == repeated && error == 0, "unsigned parsing still clears the error");
 }
 
 void TestIntegerErrors() {
@@ -668,6 +718,9 @@ void TestIntegerOutputsUnmapped() {
     auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
     char* end = nullptr;
     int error = 7;
+    Require(!throws([&] { _Stolx_nid_postfix("-+1", &end, 10, unmappedError); }), "a second sign skips the error output");
+    Require(!throws([&] { _Stollx_nid_postfix("- 1", &end, 1, unmappedError); }), "space after the sign skips the error output");
+    Require(throws([&] { _Stollx_nid_postfix("- 1", unmappedEnd, 1, &error); }) && error == 7, "a rejected sign still writes the end");
     Require(throws([&] { _Stollx_nid_postfix("12", &end, 10, unmappedError); }), "_Stollx with an unwritable error output throws");
     Require(throws([&] { _Stoullx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoullx with an unwritable error output throws");
     Require(throws([&] { _Stoulx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoulx with an unwritable error output throws");
@@ -1115,6 +1168,7 @@ int main() {
     CheckNoConversion(_Stofx_nid_postfix);
     CheckNoConversion(_Stoldx_nid_postfix);
     TestDecimalScaleLimits();
+    TestScaledHexFloat();
     TestHexRange();
     TestUnscaledHexadecimal();
     TestLongDoubleHexadecimalPrecision();
@@ -1124,6 +1178,7 @@ int main() {
     TestFloatErrors();
     TestScaledHexadecimal();
     TestScaledNan();
+    TestRejectedSign();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
     TestArithmetic();

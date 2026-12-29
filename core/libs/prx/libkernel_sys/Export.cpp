@@ -822,13 +822,13 @@ int APS5_VABI linkat_nid_postfix(int fd1, const char* path1, int fd2, const char
     std::string copy1, copy2;
     if (const int error = CopyPath(path1, copy1)) return static_cast<int>(Fail(error));
     std::filesystem::path source, destination;
-    if (const int error = ResolveAtPath(fd1, path1, source)) return static_cast<int>(Fail(error));
+    if (const int error = ResolveAtPath(fd1, copy1.c_str(), source)) return static_cast<int>(Fail(error));
     if (const int error = SymbolicLinkLimitError(source, flag != 0, &source)) return static_cast<int>(Fail(error));
     const bool linkItself = flag == 0 && IsSymbolicLink(source);
     if (!linkItself)
         if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(path2, copy2)) return static_cast<int>(Fail(error));
-    if (const int error = ResolveAtPath(fd2, path2, destination)) return static_cast<int>(Fail(error));
+    if (const int error = ResolveAtPath(fd2, copy2.c_str(), destination)) return static_cast<int>(Fail(error));
     if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
     if (linkItself) return LinkSymbolicLinkItself(source, destination);
     return LinkNative(source, destination);
@@ -960,17 +960,17 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
     std::string targetCopy, createdCopy;
     if (const int error = CopyPath(target, targetCopy)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(created, createdCopy)) return static_cast<int>(Fail(error));
-    if (const std::filesystem::path guestTarget(target); guestTarget.has_root_name() || guestTarget.has_root_directory()) {
+    if (const std::filesystem::path guestTarget(targetCopy); guestTarget.has_root_name() || guestTarget.has_root_directory()) {
         NotImplemented_nid_no_patch("symlink: absolute targets");
         return -1;
     }
     const std::filesystem::path contents(GuestFileName::ToHost(targetCopy));
     std::filesystem::path native;
-    if (std::strlen(created) >= GuestPathMax || HasLongComponent(created)) return static_cast<int>(Fail(GuestEnametoolong));
-    if (dirfd == GuestAtFdcwd || *created == '/') {
-        if (const int error = ResolvePathError_nid_no_patch(created, native)) return static_cast<int>(Fail(error));
+    if (createdCopy.size() >= GuestPathMax || HasLongComponent(createdCopy.c_str())) return static_cast<int>(Fail(GuestEnametoolong));
+    if (dirfd == GuestAtFdcwd || createdCopy.c_str()[0] == '/') {
+        if (const int error = ResolvePathError_nid_no_patch(createdCopy.c_str(), native)) return static_cast<int>(Fail(error));
     } else {
-        if (const int error = ResolveDirectoryPath(dirfd, created, native)) return static_cast<int>(Fail(error));
+        if (const int error = ResolveDirectoryPath(dirfd, createdCopy.c_str(), native)) return static_cast<int>(Fail(error));
     }
     std::error_code error;
 #ifdef _WIN32
@@ -980,7 +980,7 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
 #endif
     if (!std::filesystem::is_directory(native.parent_path(), error)) return static_cast<int>(Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent));
     if (std::any_of(contents.begin(), contents.end(), [](const std::filesystem::path& part) { return part == ".."; }) &&
-        !HostFollowsGuestTarget(created, target, native)) {
+        !HostFollowsGuestTarget(createdCopy.c_str(), targetCopy.c_str(), native)) {
         NotImplemented_nid_no_patch("symlink: a parent-directory target the host would not follow to the guest path it names");
         return -1;
     }
