@@ -207,11 +207,15 @@ private:
         std::size_t messageHolds = 0;
         std::deque<std::function<void()>> heldMessages;
         std::size_t pendingDeliveries = 0;
+        std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
+        std::uint64_t lastPresentationTimer = 0;
 
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
         void ForgetDocuments();
         void DeliverHeldMessage();
+        void Present();
+        void EndPresentation();
     };
 
     class MessageHold {
@@ -234,8 +238,10 @@ private:
     DocumentSettings documentSettings() const;
     bool hasRunningProcess() const;
     void dispatchInOrder(std::function<void()> message);
+    void runInOrder(std::function<void()> task);
     std::function<void()> deliveryOf(Message message) const;
     void post(Message message);
+    void dispatchToWebPage(std::function<void()> message);
     void postToWebPage(Message message);
     void postToWebPageByWayOfNetworkProcess(Message message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
@@ -250,6 +256,7 @@ private:
     static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
     bool swapsProcess(const DocumentLoad& load) const;
+    void requireNoProcessSwap(const DocumentLoad& load) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
     void askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const;
@@ -267,7 +274,6 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
-    void didPresent();
     void endPresentation();
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(bool cancelled);
@@ -307,8 +313,6 @@ private:
     std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
-    std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
-    std::uint64_t lastPresentationTimer = 0;
     bool isHandlingFailedLoad = false;
     bool isLoadingAlternateHTMLForFailedLoad = false;
 

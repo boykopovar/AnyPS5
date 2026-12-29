@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/tests/HeldCall.hpp"
 #include "prx/libSceNKWebKit/tests/LibraryHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "tests/ProcessParametersFixture.hpp"
@@ -18,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <future>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -5011,17 +5011,6 @@ void TestOrderOfMessagesFromAnotherThread() {
 }
 
 void TestCallbackThatWaitsForTheMainRunLoop() {
-    struct Callback {
-        std::promise<void> begun;
-        std::promise<void> mayReturn;
-
-        static void APS5_VABI Wait(const void* clientInfo) {
-            if (_ZN3WTF13isMainRunLoopEv()) return;
-            auto& callback = *const_cast<Callback*>(static_cast<const Callback*>(clientInfo));
-            callback.begun.set_value();
-            callback.mayReturn.get_future().wait();
-        }
-    };
     const auto loadFirst = [](const Scene& scene) {
         WKPageSetPageStateClient(scene.page, nullptr);
         OnAnotherThread([&] { scene.Load("<p>1", "https://example.test/1"); });
@@ -5036,17 +5025,15 @@ void TestCallbackThatWaitsForTheMainRunLoop() {
 
         Scene scene("a second load that waits inside its callback");
         loadFirst(scene);
-        Callback callback;
+        HeldCall held;
         WKPageStateClientV0 client{};
-        client.base = {0, &callback};
-        client.didChangeActiveURL = &Callback::Wait;
+        client.base = {0, &held};
+        client.didChangeActiveURL = [](const void* clientInfo) APS5_VABI { const_cast<HeldCall*>(static_cast<const HeldCall*>(clientInfo))->Hold(); };
         WKPageSetPageStateClient(scene.page, &client.base);
-        std::thread other([&] { loadSecond(scene); });
-        callback.begun.get_future().wait();
-        scene.Turn();
-        RequireEvents(scene, "");
-        callback.mayReturn.set_value();
-        other.join();
+        Require(held.Run([&] { loadSecond(scene); }, [&scene] {
+            scene.Turn();
+            RequireEvents(scene, "");
+        }));
         scene.Turn();
         RequireEvents(scene, expected.TakeEvents());
     }
@@ -5177,7 +5164,7 @@ void TestBlobsAllowedByAnotherThread() {
     currentScene = "blob allowed by another thread";
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
         const ProgramOf program(sdkVersion);
-        for (const auto& [address, expected] : {std::pair{"blob:https://a.test/2", "no error"}, std::pair{"blob:https://b.test/2", kSwapStop}}) {
+        for (const bool swaps : {false, true}) {
             const SwappingContext context;
             const auto view = context.Open();
             const auto* page = WKViewGetPage(view.Get());
@@ -5186,14 +5173,165 @@ void TestBlobsAllowedByAnotherThread() {
             RunUntilIdle();
             kept.Use();
             RunUntilIdle();
-            WKPageLoadHTMLString(page, Text("<title>2</title>").Get(), Address(address).Get());
+            WKPageLoadHTMLString(page, Text("<title>2</title>").Get(), Address(swaps ? "blob:https://b.test/2" : "blob:https://a.test/2").Get());
             RunUntilIdle();
             std::string stop;
             OnAnotherThread([&] { stop = Stopped([&] { kept.Use(); }); });
-            Require(stop == expected);
+            Require(stop == "no error");
+            Require(Stopped(&RunUntilIdle) == (swaps ? kSwapStop : "no error"));
             RunUntilIdle();
-            Require(Quoted(Owned(WKPageCopyTitle(page))) == (stop == kSwapStop ? "'1'" : "'2'"));
+            Require(Quoted(Owned(WKPageCopyTitle(page))) == (swaps ? "'1'" : "'2'"));
         }
+    }
+}
+
+void TestQuestionsBehindAMoveInTheList() {
+    for (const auto sdkVersion : kSdkVersions) {
+        const ProgramOf program(sdkVersion);
+        for (const bool loadsOther : {true, false}) {
+            ItemScene scene(loadsOther ? "a question behind a move and another text" : "a question behind a move", {"https://example.test/x", "https://example.test/y"}, nullptr, false);
+            WKPageSetPageStateClient(scene.page, nullptr);
+            scene.Answer(&Wait);
+            WKPageGoBack(scene.page);
+            if (loadsOther) LoadAlternate(scene, "<p>z", "https://example.test/", "https://example.test/z");
+            WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &scene, &AddContents);
+            scene.TakeEvents();
+            scene.Turn();
+            const std::string asked = "\nv2 'H/x' original 'H/x' same frame", rest = "\ncommit\nparsed\nfinish";
+            if (!loadsOther) RequireEvents(scene, asked + "\ncontents ''");
+            else if (sdkVersion < 0x09000000) RequireEvents(scene, asked + "\nstart\ncontents '<p>z'" + rest);
+            else RequireEvents(scene, asked + "\ncontents ''\nstart" + rest);
+        }
+    }
+}
+
+void TestUnreachableAddressOfAnotherThread() {
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        Scene scene("an unreachable address of another thread");
+        scene.Load("<p>1");
+        scene.Turn();
+        ListenToAlternateNavigation(scene);
+        const auto shown = UnreachableText(scene.page);
+        OnAnotherThread([&scene] { LoadAlternate(scene, "<p>2", "https://example.test/", "https://example.test/lost"); });
+        Require(UnreachableText(scene.page) == shown);
+        scene.Turn();
+        Require(UnreachableText(scene.page) == "'H/lost'");
+    }
+}
+
+struct ThreadPresentation {
+    explicit ThreadPresentation(const Scene& scene) : page(scene.page) {}
+
+    void Ask() { WKPageCallAfterNextPresentationUpdate(page, this, &Presented); }
+
+    static void APS5_VABI Presented(const void* error, void* context) {
+        auto& presentation = *static_cast<ThreadPresentation*>(context);
+        presentation.answers += std::string(_ZN3WTF13isMainRunLoopEv() ? "main" : "other") + (error ? " error" : "");
+        if (const auto hook = std::exchange(presentation.onAnswer, nullptr)) hook();
+    }
+
+    const void* page;
+    std::string answers;
+    std::function<void()> onAnswer;
+};
+
+void TestPresentationOfAnotherThread() {
+    void (*const ends[])(Scene& scene) = {
+        [](Scene& scene) { WKPageClose(scene.page); },
+        [](Scene& scene) { WKPageTerminate(scene.page); },
+        [](Scene& scene) { WKRelease(std::exchange(scene.view, nullptr)); },
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const bool answersAtTheEnd = sdkVersion >= 0x09000000;
+        Scene scene("a presentation that another thread asks for");
+        ThreadPresentation early(scene), first(scene), inside(scene);
+        OnAnotherThread([&early] { early.Ask(); });
+        Require(early.answers == (answersAtTheEnd ? "other" : "other error"));
+        scene.Load("<p>1");
+        scene.Turn();
+        first.onAnswer = [&] { OnAnotherThread([&inside] { inside.Ask(); }); };
+        OnAnotherThread([&first] { first.Ask(); });
+        Require(first.answers.empty());
+        scene.Turn();
+        Require(first.answers == "main" && inside.answers == "main");
+
+        for (const auto end : ends) {
+            for (const auto& [asksOnMain, endsOnMain] : {std::pair{true, false}, std::pair{false, true}, std::pair{false, false}}) {
+                Scene ended("a presentation of a page that ends");
+                ended.Load("<p>1");
+                ended.Turn();
+                ThreadPresentation asked(ended);
+                if (asksOnMain) asked.Ask();
+                else OnAnotherThread([&asked] { asked.Ask(); });
+                if (endsOnMain) end(ended);
+                else OnAnotherThread([&] { end(ended); });
+                Require(asked.answers.empty());
+                ended.Turn();
+                Require(asked.answers == (answersAtTheEnd ? "main" : ""));
+            }
+        }
+
+        for (const bool asksOnMain : {true, false}) {
+            Scene restarted("a presentation of a process that ends before the next load");
+            restarted.Load("<p>1");
+            restarted.Turn();
+            ThreadPresentation asked(restarted), later(restarted);
+            const auto restart = [&] {
+                WKPageTerminate(restarted.page);
+                restarted.Load("<p>2");
+                later.Ask();
+            };
+            if (asksOnMain) asked.Ask();
+            else OnAnotherThread([&asked] { asked.Ask(); });
+            if (asksOnMain) OnAnotherThread(restart);
+            else restart();
+            Require(asked.answers.empty() && later.answers.empty());
+            restarted.Turn();
+            Require(asked.answers == (answersAtTheEnd ? "main" : "") && later.answers == "main");
+        }
+    }
+}
+
+void TestListClearedByAnotherThread() {
+    struct Cleared {
+        const Scene& scene;
+        HeldCall call{};
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        Scene scene("a list that another thread clears");
+        ListenToAlternateNavigation(scene);
+        for (const char* address : {"https://example.test/x", "https://example.test/y"}) {
+            LoadAlternate(scene, "<p>1", "https://example.test/", address);
+            scene.Turn();
+        }
+        scene.ListenToNavigation();
+        Cleared cleared{scene};
+        WKPageStateClientV0 client{};
+        client.base = {0, &cleared};
+        client.didChangeCanGoBack = [](const void* clientInfo) APS5_VABI {
+            if (_ZN3WTF13isMainRunLoopEv()) return;
+            auto& told = *const_cast<Cleared*>(static_cast<const Cleared*>(clientInfo));
+            told.scene.Load("<p>2");
+            told.call.Hold();
+        };
+        WKPageSetPageStateClient(scene.page, &client.base);
+        ThreadPresentation presentation(scene);
+        scene.TakeEvents();
+        const auto clear = [&scene] { WKBackForwardListClear(WKPageGetBackForwardList(scene.page)); };
+        Require(cleared.call.Run(clear, [&] {
+            scene.Turn();
+            presentation.Ask();
+            scene.Turn();
+            RequireEvents(scene, "");
+            Require(presentation.answers.empty());
+        }));
+        scene.Turn();
+        RequireEvents(scene, "\nstart\ncommit\nparsed\nfinish");
+        Require(presentation.answers == "main");
+        WKPageSetPageStateClient(scene.page, nullptr);
     }
 }
 
@@ -5665,6 +5803,10 @@ int main() {
     TestCallsInsideAnswers();
     TestPolicyAnswersOfAnotherThread();
     TestBlobsAllowedByAnotherThread();
+    TestQuestionsBehindAMoveInTheList();
+    TestUnreachableAddressOfAnotherThread();
+    TestPresentationOfAnotherThread();
+    TestListClearedByAnotherThread();
     TestStopsOfAnotherThread();
     TestContentsThatStopForAnotherThread();
     TestContentsDuringLoads();
