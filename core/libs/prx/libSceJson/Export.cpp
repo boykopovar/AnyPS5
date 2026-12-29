@@ -1914,17 +1914,39 @@ const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc_nid_no_patch(const Value* self,
 APS5_EXPORT("HwDt5lD9Bfo", _ZNK3sce4Json5ValueixEPKc_nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch(InputStream* stream) {
-    return ParseQuadHex(*stream);
+    InputStream localStream{};
+    if (!stream || !GuestCopyIn_nid_no_patch(&localStream, stream, sizeof(localStream))) GuestFault_nid_no_patch(__func__);
+    const int result = ParseQuadHex(localStream);
+    if (!GuestCopyOut_nid_no_patch(stream, &localStream, sizeof(localStream))) GuestFault_nid_no_patch(__func__);
+    return result;
 }
 APS5_EXPORT("hjDFaEWCV20", _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser14parseCodePointERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch(String* out, InputStream* stream) {
-    return ParseCodePoint(*out, *stream);
+    String localOut{};
+    InputStream localStream{};
+    if (!out || !stream || !GuestCopyIn_nid_no_patch(&localOut, out, sizeof(localOut)) || !GuestCopyIn_nid_no_patch(&localStream, stream, sizeof(localStream))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const bool result = ParseCodePoint(localOut, localStream);
+    if (!GuestCopyOut_nid_no_patch(out, &localOut, sizeof(localOut)) || !GuestCopyOut_nid_no_patch(stream, &localStream, sizeof(localStream))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return result;
 }
 APS5_EXPORT("6mTvUfQJa1I", _ZN3sce4Json6Parser14parseCodePointERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser11parseStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch(String* out, InputStream* stream) {
-    return ParseString(*out, *stream);
+    String localOut{};
+    InputStream localStream{};
+    if (!out || !stream || !GuestCopyIn_nid_no_patch(&localOut, out, sizeof(localOut)) || !GuestCopyIn_nid_no_patch(&localStream, stream, sizeof(localStream))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const bool result = ParseString(localOut, localStream);
+    if (!GuestCopyOut_nid_no_patch(out, &localOut, sizeof(localOut)) || !GuestCopyOut_nid_no_patch(stream, &localStream, sizeof(localStream))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return result;
 }
 APS5_EXPORT("QXUHGgXn4JA", _ZN3sce4Json6Parser11parseStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch);
 
