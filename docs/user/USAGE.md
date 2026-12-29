@@ -651,7 +651,9 @@ Set `ANYPS5_MUTE_ON_FOCUS_LOSS=1` to mute the audio while the display window has
 
 The keys work while the display window has focus. Not measured on a real audio device or on a console.
 
-Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the app with an error naming the variable.
+Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. `sceAudioInGetSilentState` reports the mute meanwhile. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the app with an error naming the variable.
+
+The mute button of a DualSense mutes the controller's microphone and turns on its orange light; a second press undoes both. While the controller of player 1 is muted, the title also gets silent microphone samples, whichever host microphone it records from, and `sceAudioInGetSilentState` reports the mute. A controller starts unmuted each time it connects. If a muted controller disconnects, the microphone stays silent until a controller connects again. The sound the title plays is not affected. An `SDLButton:misc1` line in [the input mapping](INPUT_MAPPING.md) replaces this: `SDLButton:misc1 = None` turns the mute button off.
 
 ### GPU selection
 
@@ -682,7 +684,7 @@ The report has fixed sections in a fixed order, so two runs on one machine print
 
 The report holds no user names, host names, serial numbers or MAC addresses. Any word that looks like a path (starting with `/` or `~`, containing a backslash or starting with a drive letter) prints as `<path>`, URLs print as `<url>`, MAC addresses as `<redacted>`, and the account name, host name and home directory name are replaced wherever they appear as a whole word. Check the text before posting it anyway, since the values of the variables it lists are printed as set.
 
-When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
+When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
 
 ### Profiles
 

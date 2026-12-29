@@ -343,7 +343,7 @@ static bool isFreshHandle(int handle) {
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    return !cfg->buffersEverRegistered;
+    return cfg->buffersEverRegistered.none();
 }
 
 int APS5_VABI sceVideoOutSetFlipMaster(std::int32_t handle, std::int32_t masterHandle) try {
