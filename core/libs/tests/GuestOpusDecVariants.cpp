@@ -167,7 +167,7 @@ void RequireTimeoutVariants() {
     std::array<std::int16_t, 1920> reference{}, pcm{};
     std::array<float, 1920> expected{}, floats{};
     for (const std::uint32_t timeout : {0u, 1u, 1000u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
-        for (const int bytes : {static_cast<int>(sizeof(CELT_PACKET)), 0}) {
+        for (const int bytes : {static_cast<int>(sizeof(CELT_PACKET)), 0, static_cast<int>(sizeof(CELT_PACKET))}) {
             const auto* data = bytes != 0 ? CELT_PACKET : nullptr;
             pcm.fill(12345);
             floats.fill(2.0f);
