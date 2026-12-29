@@ -258,4 +258,5 @@ int main() {
         TestKeysOfOtherVersions(program);
         TestValuesBehindConstantPairs(program);
     }
+    Start(For610);
 }
