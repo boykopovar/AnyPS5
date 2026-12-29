@@ -502,7 +502,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL BorrowDeviceProc(VkDevice device, const
     return borrowDeviceProc(device, name);
 }
 
-void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
+void CheckLayerBorrow(AgcDriver::VulkanDevice& device, bool uploadSibling) {
     auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     borrowDeviceProc = context.deviceProc;
     borrowCopyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
@@ -560,6 +560,17 @@ void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
         }
     }
     source->MarkDirty();
+    if (uploadSibling) {
+        const auto sibling = geometry.GuestLayerOffset(layer + 1u);
+        for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
+            const auto offset = sibling + geometry.mips[level].tiledOffset;
+            const std::uint32_t value = 0x42670000u + level;
+            std::memcpy(block.Surface() + offset, &value, sizeof(value));
+            std::memcpy(expected.data() + 65536u + offset, &value, sizeof(value));
+        }
+        AgcDriver::GuestMemory::CollectWrites(descriptor.baseAddress + sibling, static_cast<std::size_t>(geometry.layerBytes));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
     struct Capture {
         Capture() { captureBorrow = true; }
         ~Capture() { captureBorrow = false; }
@@ -577,6 +588,7 @@ void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
         }), "extra-mip layer borrow omitted a backing image or copied another array layer");
     }
     array->MarkDirty();
+    Require(!source->Dirty(), "the array did not take ownership of the borrowed mip results");
     array->WriteBack();
     if (auto* recorder = Recorder::Active()) recorder->Sync();
     const auto mismatch = std::mismatch(expected.begin(), expected.end(), block.registered);
@@ -732,14 +744,14 @@ void CheckReadback(AgcDriver::VulkanDevice& device) {
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || mode == "--layer-borrow", "unknown extra-mip fixture mode");
+        Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || mode == "--layer-borrow" || mode == "--layer-borrow-upload", "unknown extra-mip fixture mode");
         if (mode == "--recorded" || mode == "--immediate") {
             SetProcessEnvVar("APS5_PROFILE_DRAW", "1");
             SetProcessEnvVar("APS5_SYNC_DRAWS", mode == "--immediate" ? "1" : "");
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (mode == "--layer-borrow") { CheckLayerBorrow(*device); return 0; }
+        if (mode == "--layer-borrow" || mode == "--layer-borrow-upload") { CheckLayerBorrow(*device, mode == "--layer-borrow-upload"); return 0; }
         if (mode == "--readback") { CheckReadback(*device); return 0; }
         if (mode == "--clearmip") { CheckPartialMipClears(*device); return 0; }
         if (mode == "--mirror") { CheckMirrorPublication(*device); return 0; }

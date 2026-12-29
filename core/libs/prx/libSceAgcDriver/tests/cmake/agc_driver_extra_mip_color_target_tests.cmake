@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    foreach(extraMipDrawMode IN ITEMS recorded immediate readback clearmip mirror layer-borrow)
+    foreach(extraMipDrawMode IN ITEMS recorded immediate readback clearmip mirror layer-borrow layer-borrow-upload)
         string(REPLACE "-" "_" extraMipTestMode "${extraMipDrawMode}")
         add_test(NAME agc_driver_extra_mip_${extraMipTestMode} COMMAND agc_driver_extra_mip_color_target_tests --${extraMipDrawMode})
         set_tests_properties(agc_driver_extra_mip_${extraMipTestMode} PROPERTIES
