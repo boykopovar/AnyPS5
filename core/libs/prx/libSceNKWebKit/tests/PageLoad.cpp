@@ -4234,6 +4234,7 @@ void TestSourceOfAFrameWhosePageWaits() {
     };
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
         const ProgramOf program(sdkVersion);
+        const char* const source = sdkVersion == 0x09000000u ? "old" : "new";
         for (const bool usesFirst : {true, false}) {
             for (const bool asksFirst : {true, false}) {
                 for (const bool asksThere : {true, false}) {
@@ -4248,8 +4249,8 @@ void TestSourceOfAFrameWhosePageWaits() {
                     if (!asksThere) pair.Ask(asksFirst);
                     RunUntilIdle();
                     for (const int page : {0, 1}) {
-                        RequireSame(expected.sources[page], "new", __LINE__);
-                        RequireSame(pair.sources[page], "new", __LINE__);
+                        RequireSame(expected.sources[page], source, __LINE__);
+                        RequireSame(pair.sources[page], source, __LINE__);
                         RequireSame(pair.contents[page], expected.contents[page].text, __LINE__);
                     }
                 }
