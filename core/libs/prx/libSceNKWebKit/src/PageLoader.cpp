@@ -552,7 +552,7 @@ void PageLoader::Link::Present() {
 
 void PageLoader::Link::EndPresentation() {
     if (ProgramWebKitVersion() == WebKitVersion::V616) Present();
-    presentationCallback.reset();
+    else presentationCallback.reset();
 }
 
 PageLoader::MessageHold::MessageHold(std::vector<std::shared_ptr<Link>> links) : links(std::move(links)) {

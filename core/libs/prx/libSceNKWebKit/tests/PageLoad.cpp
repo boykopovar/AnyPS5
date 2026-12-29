@@ -5470,6 +5470,26 @@ void TestPresentationOfAnotherThread() {
         }));
         next.Turn();
         Require(ofEnded.answers == (answersAtTheEnd ? "main" : "") && ofNext.answers == "main");
+
+        for (const bool restartsInside : {true, false}) {
+            Scene again("a presentation asked for inside the last answer of a process");
+            again.Load("<p>1");
+            again.Turn();
+            ThreadPresentation last(again), inside(again);
+            last.onAnswer = [&] {
+                if (restartsInside) again.Load("<p>2");
+                inside.Ask();
+            };
+            last.Ask();
+            if (restartsInside) WKPageTerminate(again.page);
+            else OnAnotherThread([&again] {
+                WKPageTerminate(again.page);
+                again.Load("<p>2");
+            });
+            again.Turn();
+            again.Turn();
+            Require(last.answers == (answersAtTheEnd ? "main" : "") && inside.answers == last.answers);
+        }
     }
 }
 
