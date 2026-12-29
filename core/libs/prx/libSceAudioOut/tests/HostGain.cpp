@@ -1,3 +1,4 @@
+#include "prx/libSceAudioOut/include/TrophyChime.hpp"
 #include "prx/libSceAudioOut/include/HostGain.hpp"
 
 #include <cstdint>
@@ -366,6 +367,19 @@ int main() try {
     f32DoesNotClamp();
     mixedFormatsFollowReversalsAndZeroFrameBoundaries();
     splitGainReversalsPreserveBoundaryBehavior();
+    TrophyChime chime;
+    std::vector<float> stereo(96000);
+    chime.Play();
+    chime.Mix(&stereo, stereo.data(), 48000, 48000, 2);
+    require(*std::max_element(stereo.begin(), stereo.end()) > 0.08f, "the bell is audible");
+    auto other = constantS16(16000, 1, 0);
+    chime.Mix(&other, other.data(), 16000, 16000, 1);
+    require(*std::max_element(other.begin(), other.end()) == 0, "only one stream plays the bell");
+    chime.Mix(&stereo, stereo.data(), 48000, 48000, 2);
+    require(!chime.Active(), "the bell stops");
+    chime.Play();
+    chime.Mix(&other, other.data(), 16000, 16000, 1);
+    require(*std::max_element(other.begin(), other.end()) > 2000, "a later notice plays on integer output");
     filterPassesTheTitleBufferAtUnity();
     filterLeavesTheTitleBufferUntouched();
     filterWorksInPlaceOnTheScratchBuffer();

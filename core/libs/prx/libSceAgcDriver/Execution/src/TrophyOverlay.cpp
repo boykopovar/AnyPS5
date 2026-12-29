@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
+#include "prx/libSceAudioOut/include/TrophyChime.hpp"
 #include "Decoder/Png.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceIme/include/ImeHostText.hpp"
@@ -16,6 +17,26 @@ bool TrophyNoticesEnabled(const char* value) {
     if (mode.empty() || mode == "0") return false;
     if (mode == "1") return true;
     throw std::runtime_error("ANYPS5_TROPHY_NOTICES must be 0 or 1");
+}
+
+static unsigned TrophyCup(double x, double y, unsigned grade) {
+    constexpr std::array metal{0xffffffu, 0xffe97cu, 0x44ceffu, 0xebdfd5u, 0x659ceeu};
+    constexpr std::array shade{0xb8aaa2u, 0xda8738u, 0x1674e4u, 0xab8874u, 0x3641abu};
+    const auto square = [](double v) { return v * v; };
+    const auto u = std::abs(x);
+    if (y >= 2 && y < 7 && square(std::max(0.0, u - 9)) + square(y - 4.5) < 6.25)
+        return y < 3.4 ? 0xffffff : y > 5.6 ? shade[grade] : metal[grade];
+    if (y >= 6 && square(x / 10.6) + square((y - 6) / 16) < 1) {
+        if (std::sqrt(u) + std::sqrt(std::abs(y - 13)) < 2.25) return 0xffffff;
+        if (square((x + 7) / 1.15) + square((y - 10) / 2.7) < 1) return 0xffffff;
+        return square((x + 2) / 10.5) + square((y - 6) / 13.5) < 1 ? metal[grade] : shade[grade];
+    }
+    if (y >= 28 && y < 33 && square(std::max(0.0, u - 6)) + square(y - 30.5) < 6.25)
+        return y < 30.5 ? metal[grade] : shade[grade];
+    if (y >= 20 && y < 29 && u < 2.3 + 0.16 * square(y - 24)) return x < 0 ? metal[grade] : shade[grade];
+    const auto handle = square((u - 10) / 7.5) + square((y - 12) / 6.5);
+    if (u >= 8 && handle < 1 && handle > 0.29) return y < 11 ? metal[grade] : shade[grade];
+    return 0x0c0807;
 }
 
 OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
@@ -80,13 +101,24 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
             x += size * KeyboardMetrics::Advance;
         }
     };
-    constexpr std::array colors{0xffffffffu, 0xffe0cb9fu, 0xff4ab0ddu, 0xffcdbeb4u, 0xff5e8ac9u};
     const auto grade = unlock.grade >= 1 && unlock.grade <= NpTrophy2::GradeBronze ? unlock.grade : 0;
     const auto fallback = "Trophy " + std::to_string(unlock.trophyId);
-    constexpr std::array cup{0x401, 0x5fd, 0x7ff, 0x3fe, 0x0f8, 0x070, 0x020, 0x020, 0x0f8};
-    for (int y = 0; y < 9; ++y) {
-        for (int x = 0; x < 11; ++x) {
-            if (cup[y] & (1 << x)) rect(start + x * 3, 15 + y * 3, 3, 3, colors[grade]);
+    const int side = std::clamp(px(36), 1, 144);
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            unsigned r = 0, g = 0, b = 0;
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 4; ++i) {
+                    const auto color = TrophyCup((x + (i + 0.5) / 4) * 36 / side - 18, (y + (j + 0.5) / 4) * 36 / side, grade);
+                    r += color & 255;
+                    g += (color >> 8) & 255;
+                    b += (color >> 16) & 255;
+                }
+            }
+            const auto color = 0xff000000u | (b / 16 << 16) | (g / 16 << 8) | (r / 16);
+            if (color == 0xff0c0807) continue;
+            const auto edge = [&](int n) { return n * px(36) / side; };
+            layout.rects.push_back({left + px(start) + edge(x), top + px(11) + edge(y), edge(x + 1) - edge(x), edge(y + 1) - edge(y), color});
         }
     }
     text(unlock.trophyName.empty() ? std::string_view(fallback) : unlock.trophyName, start + 44, 15, 3, 0xfff5efeb);
@@ -159,7 +191,10 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, 
         } catch (const std::exception&) {
             return nullptr;
         }
-        if (expires == std::chrono::steady_clock::time_point{}) expires = std::chrono::steady_clock::now() + 4600ms;
+        if (expires == std::chrono::steady_clock::time_point{}) {
+            expires = std::chrono::steady_clock::now() + 4600ms;
+            if (!shown.rects.empty()) PlayTrophyChime_nid_no_patch();
+        }
         return nullptr;
     }
     if (resized || waiting.load()) {
