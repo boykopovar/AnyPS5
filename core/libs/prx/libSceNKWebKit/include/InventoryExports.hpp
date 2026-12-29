@@ -5,7 +5,6 @@
 extern "C" {
 
 void APS5_VABI WKURLRequestSetDefaultTimeoutInterval(double timeoutInterval);
-int APS5_VABI WKSecurityOriginCreateFromString();
 int APS5_VABI JSContextCreateBacktrace();
 int APS5_VABI JSRemoteInspectorServerStart();
 int APS5_VABI JSRemoteInspectorSetLogToSystemConsole();
