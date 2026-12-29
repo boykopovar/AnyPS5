@@ -136,9 +136,10 @@ bool PopulatePubkey(LibreSsl3EvpPkey* key, LibreSsl3X509Pubkey* stored) {
 extern "C" int APS5_VABI X509_set_pubkey_nid_postfix(LibreSsl3X509* certificate, LibreSsl3EvpPkey* key) {
     if (!certificate) return 0;
     decltype(certificate->certInfo) certInfo = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo)) || !certInfo) return 0;
+    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo))) GuestFault_nid_no_patch(__func__);
+    if (!certInfo) return 0;
     const decltype(certInfo->encModified) modified = 1;
-    if (!GuestCopyOut_nid_no_patch(&certInfo->encModified, &modified, sizeof(modified))) return 0;
+    if (!GuestCopyOut_nid_no_patch(&certInfo->encModified, &modified, sizeof(modified))) GuestFault_nid_no_patch(__func__);
     if (!key) return 0;
     auto* stored = static_cast<LibreSsl3X509Pubkey*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Pubkey)));
     if (!stored) return 0;
@@ -152,8 +153,7 @@ extern "C" int APS5_VABI X509_set_pubkey_nid_postfix(LibreSsl3X509* certificate,
     LibreSsl3X509Pubkey* previous = nullptr;
     if (!GuestCopyIn_nid_no_patch(&previous, &info->key, sizeof(previous)) ||
         !GuestCopyOut_nid_no_patch(&info->key, &stored, sizeof(stored))) {
-        X509_PUBKEY_free_nid_no_patch(stored);
-        return 0;
+        GuestFault_nid_no_patch(__func__);
     }
     X509_PUBKEY_free_nid_no_patch(previous);
     return 1;
