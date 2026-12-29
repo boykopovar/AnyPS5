@@ -100,10 +100,10 @@ std::filesystem::path ShaderCacheDirectory() {
 namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(CompiledShaderArtifact) == 336, "CompiledShaderArtifact changed: update the artifact encoder");
+static_assert(sizeof(CompiledShaderArtifact) == 344, "CompiledShaderArtifact changed: update the artifact encoder");
 static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 672, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 680, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -570,7 +570,7 @@ constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMs
 constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
 constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
 constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
-constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::ViewportIndex; }
+constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::StereoX; }
 constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
 constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
@@ -926,8 +926,10 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool w
             out.Value(parameter.perVertex);
         });
     }
+    writer.Value(result.meshLayerLocation);
     writer.Values(std::span<const std::uint32_t>(result.stencilReferences));
     writer.Value(result.stencilReplaySafe);
+    writer.Value(result.stencilAttachmentExport);
     writer.Value(result.bdaWrites);
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
@@ -1006,8 +1008,10 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result, bool words =
         });
         result.meshBarycentrics = std::move(layout);
     }
+    reader.Value(result.meshLayerLocation);
     reader.Values(result.stencilReferences);
     reader.Value(result.stencilReplaySafe);
+    reader.Value(result.stencilAttachmentExport);
     reader.Value(result.bdaWrites);
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);

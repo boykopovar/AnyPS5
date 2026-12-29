@@ -923,7 +923,8 @@ def markdown_intervals(result):
               "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
-        worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
+        worker = (f"{table_cell(row['busiest_worker']['thread'])} {row['busiest_worker']['pct']:.0f} %"
+                  if row["busiest_worker"] else "-")
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
         process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
@@ -1275,11 +1276,15 @@ def main(arguments=None):
     if options.summary and summary is None:
         parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
+        end = trace.summary_end(summary)
+        if end is not None and trace.window_end is not None and abs(end - trace.window_end) > 0.5 + 0.001:
+            source = options.summary or Path(options.trace).with_name("aps5-summary.jsonl")
+            parser.exit(2, f"FAIL: {source}: the summary record for {Path(options.trace).name} ends its window at "
+                           f"{end / 1000:.3f} ms but the trace ends it at {trace.window_end / 1000:.3f} ms\n")
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:

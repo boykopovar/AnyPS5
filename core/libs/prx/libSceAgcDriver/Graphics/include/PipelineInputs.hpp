@@ -86,6 +86,7 @@ enum class PipelineInputGenerator : std::uint32_t {
     BarycentricGeometry = 2,
     BarycentricTessellation = 3,
     TessellationCaptureGeometry = 4,
+    StereoGeometry = 5,
 };
 
 enum class PipelineInputGeneratorParameter : std::uint32_t {
@@ -96,7 +97,8 @@ enum class PipelineInputGeneratorParameter : std::uint32_t {
     MaxGeometryTotalOutputComponents = 4,
     MaxFragmentInputComponents = 5,
     ProvokingVertexLast = 6,
-    Count = 7,
+    StereoViewport = 7,
+    Count = 8,
 };
 
 struct PipelineInputImageView {

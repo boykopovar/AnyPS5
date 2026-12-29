@@ -56,7 +56,7 @@ static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindi
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
 static_assert(sizeof(State) == 1088, "State changed: update CanonicalPipelineState and the recipe codec");
-static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
+static_assert(sizeof(ShaderStages) == 176, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
 #endif
@@ -80,7 +80,7 @@ constexpr std::size_t fieldCount() {
     }
 }
 
-static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 43, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 45, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::ShaderInvocation>() == 15, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 32, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 

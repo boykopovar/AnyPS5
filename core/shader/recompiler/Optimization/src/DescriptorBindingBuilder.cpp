@@ -77,7 +77,7 @@ std::uint32_t bufferReadExtent(const BufferResource& buffer, std::uint32_t word3
     std::uint32_t sources = 0u;
     for (std::uint32_t output = 0; output < 4u; ++output) {
         if ((buffer.formattedReadMask & (1u << output)) == 0u) continue;
-        const auto selector = (word3 >> (output * 3u)) & 7u;
+        const auto selector = FormattedSelector(info.format, output, (word3 >> (output * 3u)) & 7u);
         if (selector <= 1u) continue;
         if (selector < 4u) return 0u;
         sources |= 1u << ResolveFormattedSource(info, selector).component;
@@ -127,6 +127,17 @@ bool NormalizedImageFormat(IrBufferFormat format) {
         default:
             return false;
     }
+}
+
+std::uint32_t UnsetFormatImageOnes(const ImageResource& image, const DescriptorValue& descriptor) {
+    const auto format = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    const auto type = (descriptor.dwords[3] >> 28u) & 0xfu;
+    if (image.depthCompare || (format != 0u && format != 0x1ffu) || type < 8u || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return 0u;
+    std::uint32_t components = 0u;
+    for (std::uint32_t component = 0u; component < 4u; ++component) {
+        if (((descriptor.dwords[3] >> (component * 3u)) & 7u) == 1u) components |= static_cast<std::uint32_t>(PipelineSpecialization::ImageComponentConstant::IntegerOne) << (component * PipelineSpecialization::ImageComponentBits);
+    }
+    return components;
 }
 
 std::uint32_t SampledImageFlags(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::size_t index, const ImageResource& mode) {
@@ -492,7 +503,7 @@ const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFiel
     if (alignment == 0u || fields.misalignment % alignment != 0u) return "is a formatted buffer access through a V# whose base is not aligned to its element";
     for (std::uint32_t component = 0; component < 4u; ++component) {
         if ((buffer.formattedReadMask & (1u << component)) == 0u) continue;
-        const auto selector = (fields.word3 >> (component * 3u)) & 7u;
+        const auto selector = FormattedSelector(static_cast<IrBufferFormat>(format), component, (fields.word3 >> (component * 3u)) & 7u);
         if (selector == 2u || selector == 3u) return "buffer specialization has a reserved component selector";
     }
     return nullptr;
@@ -752,7 +763,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             if (beyondThreshold && pair.sampler == index && info.images.at(pair.image).cube) fail("a guest sampler LOD bias beyond the sampler limit on a cube image is not implemented");
         }
         if (AppliesLodBiasInShader(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::SamplerLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
-        if ((info.samplers[index].uses & SamplerUseGatherLod) != 0u && info.samplers[index].table == NoTable) {
+        if ((info.samplers[index].uses & (SamplerUseGatherLod | SamplerUseOffset)) != 0u && info.samplers[index].table == NoTable) {
             const auto& words = snapshot.samplers.at(index).dwords;
             const auto mipNone = ((words[2] >> 26u) & 3u) == 0u;
             const auto state = SamplerMinLod(words[1]) | (SamplerMaxLod(words[1]) << 12u) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
@@ -904,7 +915,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     for (std::uint32_t index = 0; index < info.images.size(); ++index) {
         if (info.images[index].table == NoTable) {
             const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
-            const auto flags = SampledImageFlags(info, snapshot, index, mode);
+            const auto unset = UnsetFormatImageOnes(info.images[index], snapshot.images.at(index));
+            const auto flags = unset != 0u ? unset : SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
             if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (index >= plan.sampledImageState.size()) {
