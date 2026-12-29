@@ -87,8 +87,11 @@ enum class StageOutputKind {
     ClipDistance,
     CullDistance,
     Layer,
-    ViewportIndex
+    ViewportIndex,
+    StereoX
 };
+
+inline constexpr std::uint32_t MaxStereoXLocation = 27u;
 
 struct PositionExportComponent {
     std::uint32_t clipDistance = std::numeric_limits<std::uint32_t>::max();
@@ -96,6 +99,7 @@ struct PositionExportComponent {
     bool pointSize = false;
     bool layer = false;
     bool viewport = false;
+    bool stereoX = false;
 };
 
 struct StageInput {

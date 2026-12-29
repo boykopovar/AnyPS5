@@ -48,9 +48,21 @@ constexpr std::size_t Capacity = 1;
 constexpr std::size_t Position = 2;
 constexpr std::size_t Packets = 3;
 
-std::array<std::uintptr_t, 4>& State(Jxr::Stream* stream, const char* function) {
+std::array<std::uintptr_t, 4> LoadState(const Jxr::Stream* stream, const char* function) {
     if (!stream) throw std::invalid_argument(std::string(function) + " requires a stream");
-    return stream->state;
+    std::array<std::uintptr_t, 4> state{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(state.data(), reinterpret_cast<const std::uint8_t*>(stream) + offsetof(Jxr::Stream, state), sizeof(state));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + " requires a readable stream");
+    return state;
+}
+
+void StoreState(Jxr::Stream* stream, const std::array<std::uintptr_t, 4>& state, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(reinterpret_cast<std::uint8_t*>(stream) + offsetof(Jxr::Stream, state), state.data(), sizeof(state));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + " requires a writable stream");
 }
 
 std::uint8_t* PacketAt(std::uintptr_t buffer, const char* function) {
@@ -70,7 +82,7 @@ std::uint8_t* Next(const std::uint8_t* link) {
 extern "C" {
 
 std::int64_t APS5_VABI WriteWS_List_nid_postfix(Jxr::Stream* stream, const void* data, std::size_t size) {
-    auto& state = State(stream, __func__);
+    auto state = LoadState(stream, __func__);
     if (state[Position] + size < state[Position]) return BufferOverflow;
     if (state[Capacity] < state[Position] + size) return BufferOverflow;
     if (state[Position] > PacketLength) throw std::invalid_argument("WriteWS_List: position beyond the packet");
@@ -84,18 +96,22 @@ std::int64_t APS5_VABI WriteWS_List_nid_postfix(Jxr::Stream* stream, const void*
         size -= chunk;
         if (state[Position] != PacketLength) continue;
         auto* link = static_cast<std::uint8_t*>(calloc_nid_postfix(1, PacketLength + sizeof(void*)));
-        if (!link) return OutOfMemory;
+        if (!link) {
+            StoreState(stream, state, __func__);
+            return OutOfMemory;
+        }
         std::memcpy(PacketAt(state[Buffer], __func__) - sizeof(void*), &link, sizeof(link));
         state[Buffer] = reinterpret_cast<std::uintptr_t>(link + sizeof(void*));
         state[Capacity] += PacketLength;
         state[Position] = 0;
         ++state[Packets];
     }
+    StoreState(stream, state, __func__);
     return Success;
 }
 
 std::int64_t APS5_VABI ReadWS_List_nid_postfix(Jxr::Stream* stream, void* data, std::size_t size) {
-    auto& state = State(stream, __func__);
+    auto state = LoadState(stream, __func__);
     if (state[Position] + size < state[Position]) return BufferOverflow;
     if (state[Position] > PacketLength) throw std::invalid_argument("ReadWS_List: position beyond the packet");
     if (state[Packets] > state[Capacity] / PacketLength) {
@@ -122,11 +138,12 @@ std::int64_t APS5_VABI ReadWS_List_nid_postfix(Jxr::Stream* stream, void* data, 
         state[Position] = 0;
         ++state[Packets];
     }
+    StoreState(stream, state, __func__);
     return Success;
 }
 
 std::int64_t APS5_VABI SetPosWS_List_nid_postfix(Jxr::Stream* stream, std::size_t position) {
-    auto& state = State(stream, __func__);
+    auto state = LoadState(stream, __func__);
     auto* link = reinterpret_cast<std::uint8_t*>(stream + 1);
     state[Position] = 0;
     state[Packets] = 0;
@@ -135,14 +152,18 @@ std::int64_t APS5_VABI SetPosWS_List_nid_postfix(Jxr::Stream* stream, std::size_
         position -= PacketLength;
         ++state[Packets];
     }
-    if (!link) return Success;
+    if (!link) {
+        StoreState(stream, state, __func__);
+        return Success;
+    }
     state[Position] = position;
     state[Buffer] = reinterpret_cast<std::uintptr_t>(link + sizeof(void*));
+    StoreState(stream, state, __func__);
     return Success;
 }
 
 std::int64_t APS5_VABI GetPosWS_List_nid_postfix(Jxr::Stream* stream, std::size_t* position) {
-    auto& state = State(stream, __func__);
+    const auto state = LoadState(stream, __func__);
     const std::size_t value = state[Position] + PacketLength * state[Packets];
     if (!position || !GuestCopyOut_nid_no_patch(position, &value, sizeof(value))) throw std::invalid_argument("GetPosWS_List requires an output");
     return Success;

@@ -82,6 +82,10 @@ public:
     GuardedBuffer(const GuardedBuffer&) = delete;
     GuardedBuffer& operator=(const GuardedBuffer&) = delete;
     template<class T = unsigned char>
+    T* Front() {
+        return reinterpret_cast<T*>(allocation + page);
+    }
+    template<class T = unsigned char>
     T* At(std::size_t count) {
         Require(count <= (page - 32) / sizeof(T));
         return reinterpret_cast<T*>(allocation + page * 2 - (std::max)(count, std::size_t{1}) * sizeof(T));

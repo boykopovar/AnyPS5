@@ -149,6 +149,12 @@ static int NamedLoopbackReverseLookup(const void* address, std::size_t addressLe
     return 0;
 }
 
+static int BlockedReverseLookup(const void* address, std::size_t addressLength, char* name, std::size_t capacity) {
+    blockedResolverLookup = 1;
+    while (blockedResolverLookup == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return NamedLoopbackReverseLookup(address, addressLength, name, capacity);
+}
+
 class ScopedResolverReverseLookupOverride {
 public:
     explicit ScopedResolverReverseLookupOverride(GuestSceNetTest::ResolverReverseLookup lookup) {
@@ -1383,6 +1389,7 @@ static void CheckResolverEpoll() {
     });
     while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(sceNetResolverAbort(resolver, 0) == 0);
+    Require(aborted.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     blockedResolverLookup = 0;
     Require(aborted.get() == 0);
     Require(sceNetResolverGetError(resolver, &status) == 0 && status == static_cast<int>(0x80410104u));
@@ -1411,6 +1418,33 @@ static void CheckResolverEpoll() {
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1 && ready.events == (in | descid));
     Require(sceNetResolverDestroy(replacement) == 0);
     Require(sceNetEpollDestroy(epoll) == 0);
+
+    const auto abortAndDestroy = [](auto lookup) {
+        const int blocked = sceNetResolverCreate("blocked-resolver", 0, 0);
+        Require(blocked >= 0);
+        auto running = std::async(std::launch::async, [&lookup, blocked] {
+            const int result = lookup(blocked);
+            return std::make_pair(result, *sceNetErrnoLoc());
+        });
+        while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(sceNetResolverAbort(blocked, 0) == 0);
+        Require(sceNetResolverDestroy(blocked) == 0);
+        Require(running.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        blockedResolverLookup = 0;
+        Require(running.get() == std::make_pair(static_cast<int>(0x80410104u), 4));
+    };
+    address = 0xA5A5A5A5u;
+    abortAndDestroy([&address](int blocked) {
+        return sceNetResolverStartNtoa(blocked, "guest-sce-net.resolver-blocked", &address, 0, 0, 0);
+    });
+    Require(address == 0xA5A5A5A5u);
+    ScopedResolverReverseLookupOverride reverseOverride(BlockedReverseLookup);
+    std::array<char, 16> name{'Z'};
+    abortAndDestroy([&name](int blocked) {
+        const std::array<std::uint8_t, 4> loopback{127, 0, 0, 1};
+        return sceNetResolverStartAton(blocked, loopback.data(), name.data(), static_cast<int>(name.size()), 0, 0, 0);
+    });
+    Require(name[0] == 'Z');
 }
 
 static void CheckRejectedArguments() {
@@ -3051,7 +3085,7 @@ static void CheckEpollUnconnectedStream(int family, bool kernel) {
         registration.ident = static_cast<std::uint64_t>(listener);
         Require(sceNetEpollControl(epoll, 1, listener, &registration) == 0);
         Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
-        Require(shutdown_nid_postfix(listener, 2) == 0);
+        Require(shutdown_nid_postfix(listener, 2) == -1 && *__error_nid_postfix() == 57);
         Require(sceNetEpollWait(epoll, &ready, 1, 1000000) == 1 && ready.ident == static_cast<std::uint64_t>(listener));
         Require(close_nid_postfix(listener) == 0);
     }
