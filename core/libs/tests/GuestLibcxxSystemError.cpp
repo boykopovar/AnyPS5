@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -391,13 +392,12 @@ static void CheckFailureThrow(const LibcException::CategoryObject* iostream) {
     REQUIRE(caught);
 }
 
-static void CheckCodes(const LibcException::CategoryObject* generic, const LibcException::CategoryObject* system) {
-    REQUIRE(_ZNSt3__115system_categoryEv_nid_postfix() == system && system != generic);
-    const auto message = [](const LibcException::LibcxxErrorCode& code) {
+static void CheckMessages(void* (APS5_VABI *function)(void*, const LibcException::LibcxxErrorCode*), const LibcException::CategoryObject* generic, const LibcException::CategoryObject* system) {
+    const auto message = [function](const LibcException::LibcxxErrorCode& code) {
         LibcxxString result;
         std::memset(&result, 0xcd, sizeof(result));
         *__error_nid_postfix() = 61;
-        REQUIRE(_ZNKSt3__110error_code7messageEv_nid_postfix(&result, &code) == &result && *__error_nid_postfix() == 61);
+        REQUIRE(function(&result, &code) == &result && *__error_nid_postfix() == 61);
         const std::string text = Text(result);
         if ((result.bytes[0] & 1) != 0) {
             std::uint64_t data = 0;
@@ -414,9 +414,15 @@ static void CheckCodes(const LibcException::CategoryObject* generic, const LibcE
     bool rejected = false;
     const LibcException::LibcxxErrorCode empty {1, 0, nullptr};
     LibcxxString unused {};
-    try { _ZNKSt3__110error_code7messageEv_nid_postfix(&unused, &empty); }
+    try { function(&unused, &empty); }
     catch (const std::invalid_argument&) { rejected = true; }
     REQUIRE(rejected);
+}
+
+static void CheckCodes(const LibcException::CategoryObject* generic, const LibcException::CategoryObject* system) {
+    REQUIRE(_ZNSt3__115system_categoryEv_nid_postfix() == system && system != generic);
+    CheckMessages(_ZNKSt3__110error_code7messageEv_nid_postfix, generic, system);
+    CheckMessages(_ZNKSt3__115error_condition7messageEv_nid_postfix, generic, system);
 
     const auto check = [](const LibcException::LibcxxSystemErrorObject& object, const LibcException::LibcxxErrorCode& code, const char* expected) {
         const auto what = std::bit_cast<What>(static_cast<const void* const*>(object.base.vtable)[2]);
@@ -439,7 +445,18 @@ static void CheckCodes(const LibcException::CategoryObject* generic, const LibcE
     _ZNSt3__112system_errorD2Ev_nid_postfix(&object);
 }
 
+static void CheckBadAlloc() {
+    bool caught = false;
+    try { _ZSt17__throw_bad_allocv_nid_postfix(); }
+    catch (const std::bad_alloc& error) {
+        caught = true;
+        REQUIRE(std::strcmp(TypeOf(*reinterpret_cast<const void* const*>(&error))->name, "St9bad_alloc") == 0);
+    }
+    REQUIRE(caught);
+}
+
 int main() {
+    CheckBadAlloc();
     const std::array<void*, 10> api {};
     ApplicationHeapRegister_nid_no_patch(api.data());
     const LibcException::CategoryObject* generic = _ZNSt3__116generic_categoryEv_nid_postfix();

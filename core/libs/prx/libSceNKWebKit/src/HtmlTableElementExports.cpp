@@ -134,6 +134,7 @@
 
 #include "prx/libSceNKWebKit/include/HtmlTableElementExports.hpp"
 
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -156,6 +157,10 @@ using WtfAbi::AtomString;
 using WtfAbi::StringImpl;
 
 constexpr std::array<std::string_view, 4> ScopeNames{"row", "col", "rowgroup", "colgroup"};
+
+struct Scopes {
+    std::array<AtomString, 4> values{AtomString{WtfAbi::AtomFrom(ScopeNames[0])}, AtomString{WtfAbi::AtomFrom(ScopeNames[1])}, AtomString{WtfAbi::AtomFrom(ScopeNames[2])}, AtomString{WtfAbi::AtomFrom(ScopeNames[3])}};
+};
 constexpr std::uint32_t MaximumColumnSpan = 1000;
 constexpr std::uint32_t MaximumRowSpan = 65534;
 
@@ -226,10 +231,9 @@ private:
 extern "C" {
 
 const AtomString* APS5_VABI _ZNK7WebCore20HTMLTableCellElement5scopeEv(const Element* self) {
-    static const std::array<AtomString, 4> scopes{AtomString{WtfAbi::AtomFrom(ScopeNames[0])}, AtomString{WtfAbi::AtomFrom(ScopeNames[1])}, AtomString{WtfAbi::AtomFrom(ScopeNames[2])}, AtomString{WtfAbi::AtomFrom(ScopeNames[3])}};
     const StringImpl* value = ValueOf(Checked(self, __func__), NodeName::scopeAttr);
     const auto found = std::ranges::find_if(ScopeNames, [&](std::string_view name) { return WtfAbi::EqualsLettersIgnoringAsciiCase(value, name); });
-    return found == ScopeNames.end() ? &Dom::EmptyAtom() : &scopes[found - ScopeNames.begin()];
+    return found == ScopeNames.end() ? &Dom::EmptyAtom() : &HostThreadLocal<Scopes, Scopes>().values[found - ScopeNames.begin()];
 }
 
 unsigned APS5_VABI _ZNK7WebCore20HTMLTableCellElement7colSpanEv(const Element* self) {
