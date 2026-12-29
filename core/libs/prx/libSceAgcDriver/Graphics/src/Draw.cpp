@@ -22,6 +22,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
@@ -84,18 +85,17 @@ bool DrawFaultTokens() {
 void noteDrawFaultToken(const Context& context, Recorder& recorder, VkCommandBuffer commands, std::span<const CompiledShader> shaders, const Pm4::DrawParameters& draw, std::uint32_t stage, const Pm4::DrawParameters::IndirectDraw* args) {
     try {
         if (!DrawFaultTokens()) return;
-        const auto queue = GuestMemory::GpuLockThreadTag();
+        const auto queue = GuestMemory::CurrentPacket().queue;
         if (queue != 0) return;
         const auto faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken == 0) return;
         AgcDriver::FaultTokenEntry entry;
         entry.submitSerial = recorder.OpenSerial();
-        entry.programAddress = 0;
-        std::uint64_t variant = 0;
         for (const auto& shader : shaders) {
-            if (shader.program != nullptr && (variant == 0 || shader.stage == ShaderRecompiler::ShaderStage::Fragment)) variant = shader.program->variantId;
+            if (shader.program == nullptr || (entry.variantId != 0 && shader.stage != ShaderRecompiler::ShaderStage::Fragment)) continue;
+            entry.variantId = shader.program->variantId;
+            entry.programAddress = shader.codeAddress;
         }
-        entry.variantId = variant;
         entry.stage = stage;
         entry.queue = queue;
         entry.recorderId = recorder.Id();
@@ -625,24 +625,24 @@ std::optional<std::vector<std::byte>> cmaskAfterPendingFills(const Recorder& rec
     auto writes = recorder.PendingWritesOver(address, bytes);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::uint32_t> words(bytes / 4u);
-    std::vector<bool> landed(words.size(), false);
+    std::vector<const Recorder::PendingWrite*> landed(words.size(), nullptr);
     for (const auto& write : writes) {
         const auto from = std::max(write.begin, address) & ~std::uint64_t{3};
         const auto to = std::min(write.end, address + bytes);
         for (auto at = from; at < to; at += 4u) {
             const auto index = static_cast<std::size_t>((at - address) / 4u);
-            if (landed[index]) continue;
+            if (landed[index] != nullptr) continue;
             if (write.word < 0 || at < write.begin || at + 4u > write.end) return std::nullopt;
             words[index] = static_cast<std::uint32_t>(write.word);
-            landed[index] = true;
+            landed[index] = &write;
         }
     }
-    if (std::find(landed.begin(), landed.end(), false) != landed.end()) {
+    if (std::ranges::any_of(landed, [](const auto* write) { return write == nullptr || write->finished; })) {
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return std::nullopt;
         GuestMemory::GuardRead(address, bytes);
         const auto* guest = reinterpret_cast<const volatile std::uint32_t*>(address);
         for (std::size_t index = 0; index < words.size(); ++index) {
-            if (!landed[index]) words[index] = guest[index];
+            if (landed[index] == nullptr || landed[index]->finished) words[index] = guest[index];
         }
     }
     std::vector<std::byte> mask(bytes);
@@ -732,7 +732,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     recorder.FlushKeyStoresOverlapping(address, bytes);
     recorder.FlushStoresOverlapping(address, bytes);
     const auto commands = recorder.Commands(PassBreak::Metadata);
-    if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
+    if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->HeldBytes()));
     recorder.Keep(resident);
     context.detiler->DispatchCmaskClear(commands, import.buffer, HostImportOffset(import, address), bytes, view, color.extent.width, color.extent.height, color.elementBytes, color.clearWords, color.dccAddress == 0, color.cmaskSlice);
     recorder.NotePendingWrite(address, bytes);
@@ -1408,6 +1408,7 @@ bool ValidationKey(const Context& context, std::span<const CompiledShader> shade
         add(context.viewportIndexLayer);
         add(context.shaderTerminateInvocation);
         add(state.paClVsOutCntl);
+        add(state.stereoViewport);
         add(state.vertexPoints);
         add(state.stages.mesh.has_value());
         if (state.stages.mesh) {
@@ -1623,6 +1624,8 @@ void CheckBufferAliases(const ShaderResources& resources, std::span<const Compil
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+                size = ShaderResources::SwizzledBytesUpTo(descriptor, size, targetAddress);
+                if (written) size = ShaderResources::SwizzledBytesUpTo(descriptor, size, indexAddress);
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
                 Require(!overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the render target");
                 Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
@@ -3672,7 +3675,7 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     recorder.ReserveRetention(4 + inputs.vertexBuffers.size() + residents.size() + (scratchOwner != nullptr ? 1u : 0u));
     resources->KeepStorageImageBytes(recorder);
     for (const auto& target : residents) {
-        if (target != nullptr && !target->Cached()) recorder.KeepBytes(target.get(), static_cast<std::size_t>(target->BudgetBytes()));
+        if (target != nullptr && !target->Cached()) recorder.KeepBytes(target.get(), static_cast<std::size_t>(target->HeldBytes()));
     }
     recorder.Retain(resources);
     recorder.Retain(pipeline);
@@ -3759,6 +3762,7 @@ struct BorrowedDraw {
     std::vector<std::shared_ptr<StorageTexture>> proxies;
     std::vector<VkImage> multisampleImages;
     std::vector<StagedWrite> staged;
+    std::vector<std::shared_ptr<SampleZeroColor>> sampleZeroColors;
     const IndirectRecord* indirect = nullptr;
     std::span<const ShaderResources::MovedBuffer> moved;
     bool listed = false;
@@ -4141,7 +4145,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
     const auto drawUse = resources.BeginDrawUse(*recorder, false);
-    const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr);
+    const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr, drawUse.get());
     static const bool addressReadPasses = std::getenv("APS5_NO_ADDRESS_READ_PASSES") == nullptr;
     const bool readOnlyBda = addressReadPasses && resources.BdaReadOnly();
     outcome.addressDraw = addressBased;
@@ -4244,6 +4248,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             proxy->RecordAttachmentProxyLoad(cb, VK_IMAGE_LAYOUT_GENERAL);
             countBarrier(2);
         }
+        for (const auto& color : record.sampleZeroColors) color->RecordLoad(cb);
         if (start.barrier) {
             const VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
             const auto destinationStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | (context.meshShader ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT : VkPipelineStageFlags{0});
@@ -4398,8 +4403,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
     std::function<void(CommandState&)> storeProxies;
     const bool collapses = record.anchor != nullptr && record.anchor->collapse;
-    if (!continued && (!record.proxies.empty() || !record.reordered.empty() || record.depthLocations || collapses || record.maskedDepth)) {
-        storeProxies = [proxies = record.proxies, reordered = record.reordered, reorderPass = record.reorderPass, depthLocations = record.depthLocations, collapse = collapses ? std::optional<DepthAnchorExpand>(*record.anchor) : std::nullopt, maskedDepth = record.maskedDepth, savedDepth, context, recorder](CommandState& passRecording) {
+    if (!continued && (!record.proxies.empty() || !record.sampleZeroColors.empty() || !record.reordered.empty() || record.depthLocations || collapses || record.maskedDepth)) {
+        storeProxies = [proxies = record.proxies, sampleZeroColors = record.sampleZeroColors, reordered = record.reordered, reorderPass = record.reorderPass, depthLocations = record.depthLocations, collapse = collapses ? std::optional<DepthAnchorExpand>(*record.anchor) : std::nullopt, maskedDepth = record.maskedDepth, savedDepth, context, recorder](CommandState& passRecording) {
             const auto passCommands = passRecording.Commands();
             if (collapse) {
                 std::vector<std::shared_ptr<void>> kept;
@@ -4411,6 +4416,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
                 RecordMaskedDepthRestore(context, passRecording, maskedDepth->target, maskedDepth->extent, maskedDepth->quadPixelMask, savedDepth, kept);
                 for (auto& object : kept) recorder->Keep(std::move(object));
             }
+            for (const auto& color : sampleZeroColors) color->RecordStore(passCommands);
             for (const auto& proxy : proxies) {
                 proxy->RecordAttachmentProxyStore(passCommands, VK_IMAGE_LAYOUT_GENERAL);
                 Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
@@ -4449,6 +4455,72 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         timer.phase(PhaseSync);
     }
 }
+
+struct StencilAttachment {
+    ColorTarget color{};
+    RenderTarget target;
+    DeviceBuffer transfer;
+    DepthSampleLocations depth;
+
+    static ColorTarget Color(const State& state) {
+        ColorTarget result{};
+        result.extent = state.depth->extent;
+        result.format = VK_FORMAT_R8_UINT;
+        result.bytes = static_cast<std::size_t>(result.extent.width) * result.extent.height;
+        result.elementBytes = 1u;
+        result.exportIndex = 7u;
+        result.uintExport = true;
+        return result;
+    }
+
+    StencilAttachment(const Context& context, const State& state)
+        : color(Color(state)), target(context, color, false), transfer(context, color.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT), depth(DepthSurfaceSampleLocations(context, *state.depth)) {}
+
+    void Load(const Context& context, VkCommandBuffer commands) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+        copy.imageExtent = {color.extent.width, color.extent.height, 1};
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Resolved(&DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, depth.image, VK_IMAGE_LAYOUT_GENERAL, transfer.Handle(), 1, &copy);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        imageBarrier(context, commands, target.Image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        context.Resolved(&DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage")(commands, transfer.Handle(), target.Image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        imageBarrier(context, commands, target.Image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    }
+
+    void Store(const Context& context, VkCommandBuffer commands) {
+        imageBarrier(context, commands, target.Image(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {color.extent.width, color.extent.height, 1};
+        context.Resolved(&DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, target.Image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, transfer.Handle(), 1, &copy);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        context.Resolved(&DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage")(commands, transfer.Handle(), depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    }
+};
+
+}
+
+void ValidateStencilAttachment(const Context& context, const State& state) {
+    Require(context.independentBlend, "stencil attachment export requires enabled independentBlend");
+    Require(LogicOpFromRop(state.colorRop) == VK_LOGIC_OP_COPY, "stencil attachment export refuses a color logic operation");
+    Require(state.samples == 1u && state.depth && state.depth->samples == 1u && state.depth->stencilAddress != 0 && HasStencil(state.depth->format), "stencil attachment export requires a single-sample depth/stencil target");
+    Require(state.stencilTest && !state.pixelEarlyZ, "stencil attachment export requires a late stencil test");
+    Require(state.renderLayers == 1u && state.layerExports == 0u && !state.rectList && !state.stages.mesh && !state.stages.tessellation, "stencil attachment export requires a single-layer vertex draw");
+    Require(!state.depthBiasPerFace && !state.dualSourceBlend && state.reversedBlend == 0u, "stencil attachment export refuses face or channel splits");
+    Require(context.limits.maxColorAttachments >= 8u && state.blends.size() <= 8u && std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.exportIndex == 7u; }), "stencil attachment export requires unused color location 7");
+    Require(state.blends.size() < 8u || state.blends[7].colorWriteMask == 0u, "stencil attachment export refuses a write mask at color location 7");
+    Require(state.renderExtent.width <= state.depth->extent.width && state.renderExtent.height <= state.depth->extent.height, "stencil attachment export render area exceeds the depth target");
+    const auto supportedFace = [](const VkStencilOpState& face) { return face.compareOp == VK_COMPARE_OP_ALWAYS && face.failOp == VK_STENCIL_OP_KEEP && face.depthFailOp == VK_STENCIL_OP_KEEP && face.passOp == VK_STENCIL_OP_REPLACE && face.writeMask == 0xffu; };
+    Require(supportedFace(state.stencilFront) && supportedFace(state.stencilBack), "stencil attachment export requires ALWAYS, full-byte pass replacement and KEEP on failure on both faces");
+}
+
+namespace {
 
 // The state with the outputs the pixel shader lacks masked: Vulkan leaves attachments a pixel
 // shader has no output for undefined, so their writes are masked (shaders that only store to
@@ -4525,6 +4597,7 @@ struct TargetBinding {
     bool multisampled = false;
     VkImage multisampleImage = VK_NULL_HANDLE;
     std::shared_ptr<void> multisampleOwner;
+    std::shared_ptr<SampleZeroColor> sampleZeroColor;
     std::shared_ptr<StagedTemporary> stagedTemporary;
     VkImageView stagedTarget = VK_NULL_HANDLE;
     std::unique_ptr<Buffer> dump;
@@ -4532,6 +4605,7 @@ struct TargetBinding {
 
 struct DrawWork {
     explicit DrawWork(bool profile) : timer(profile) {}
+    std::unique_ptr<StencilAttachment> stencilTarget;
     DrawWork(const DrawWork&) = delete;
     DrawWork& operator=(const DrawWork&) = delete;
     std::shared_ptr<const DrawRecipe>* recipeOut = nullptr;
@@ -5202,6 +5276,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (recipeOut != nullptr) prepared.recipeRefusal = why;
         recipeOut = nullptr;
     };
+    const bool stencilAttachment = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->stencilAttachmentExport; });
+    if (stencilAttachment) {
+        Require(std::ranges::count_if(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->stencilAttachmentExport; }) == 1 && shaders.back().stage == ShaderRecompiler::ShaderStage::Fragment && shaders.back().program->stencilAttachmentExport, "stencil attachment export requires exactly one fragment stage");
+        ValidateStencilAttachment(context, state);
+        prepared.passAttachments = false;
+        recipeOut = nullptr;
+    }
     auto& stencilReferences = prepared.stencilReferences;
     for (const auto& shader : shaders) {
         if (shader.program != nullptr && !shader.program->stencilReferences.empty()) {
@@ -5494,10 +5575,15 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
     }
     if (verifyAttachments) checkAttachments(state, prepared);
+    auto& stencilTarget = prepared.stencilTarget;
+    if (stencilAttachment) {
+        stencilTarget = std::make_unique<StencilAttachment>(context, state);
+        targetViews.insert(std::prev(targetViews.end()), stencilTarget->target.View());
+    }
     timer.phase(PhasePrepare);
     const bool recordDraws = RecordDraws();
     auto* recorder = prepared.recorder = Recorder::Active();
-    bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
+    bool recordable = !stencilAttachment && recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
     std::vector<std::shared_ptr<void>> attachmentOwners;
     for (const auto& binding : targets) {
@@ -5650,6 +5736,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
         else if (!state.rasterizerDiscard && prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
+        KeepDrawnDepthPlanesStale(state.depthWrite, writesStencilTarget(state));
     }
     const auto skipDraw = [&] {
         if (unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
@@ -5729,11 +5816,23 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     auto& masked = prepared.masked;
     masked = maskedState(state, inputs.fragmentOutputs);
     if (std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.stagedTemporary != nullptr || binding.dump != nullptr; })) refuseRecipe(DrawRecipeSkip::ProxiedTarget);
+    const bool sampleZeroColor = DrawsSampleZeroColor(context, state);
+    if (sampleZeroColor) refuseRecipe(DrawRecipeSkip::ProxiedTarget);
     for (std::size_t index = 0; index < targets.size(); ++index) {
         if (!targets[index].proxied) continue;
         if (!masked.has_value()) masked = state;
         masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
         masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
+    }
+    if (stencilAttachment) {
+        if (!masked) masked = state;
+        masked->colors.push_back(stencilTarget->color);
+        masked->hasColorTarget = true;
+        masked->blends.resize(8u);
+        masked->blends[7] = {};
+        masked->blends[7].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+        masked->stencilFront.passOp = masked->stencilBack.passOp = VK_STENCIL_OP_KEEP;
+        masked->stencilFront.writeMask = masked->stencilBack.writeMask = 0u;
     }
     const auto& renderOverride = plan.renderOverride;
     const State& baseState = masked.has_value() ? *masked : state;
@@ -5767,7 +5866,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!stencilReplay.empty()) {
         pipeline = stencilReplay.front().second;
     } else {
-        const bool memoized = stencilReferences.empty() && std::none_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.multisampled; });
+        const bool memoized = !stencilAttachment && stencilReferences.empty() && std::none_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.multisampled; });
         const auto layouts = resources->SetLayouts();
         std::uint64_t storeHash = 0;
         if (memoized) pipeline = shapePipeline(context, prepared.shape, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
@@ -5787,6 +5886,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         RecordGraphicsPipelineInputs(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, pipeline);
         if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
     }
+    if (stencilAttachment) Require(!pipeline->SplitsFaces() && !pipeline->SplitsSecondChannel(), "stencil attachment export refuses pipeline face or channel splits");
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
     // reused with the pipeline; a per-draw RenderTarget gets a framebuffer of its own.
     auto& owners = prepared.owners;
@@ -5798,7 +5898,19 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         framebufferOwners.push_back(binding.multisampled ? binding.multisampleOwner : binding.resident);
     }
     Require(!pipeline->ReordersSamples() || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.staged; }), "a partial write of a multisampled packed color target on a device that puts the guest's samples in order is not implemented");
+    if (sampleZeroColor) {
+        if (pipeline->ReordersSamples()) RefuseSampleZeroColor("the copy is not implemented for a draw that puts the guest's samples in order");
+        for (std::size_t index = 0; index < targets.size(); ++index) {
+            auto& binding = targets[index];
+            const auto& color = binding.color;
+            if (!lean || binding.resident == nullptr || binding.proxied || color.volume || color.layers != 1u) RefuseSampleZeroColor("the copy needs one layer of a resident 2D image and a recorded draw");
+            binding.sampleZeroColor = binding.resident->SampleZeroAttachment(color.format, color.mip, color.arraySlice, state.samples);
+            targetViews[index] = binding.sampleZeroColor->View();
+            framebufferOwners[index] = binding.sampleZeroColor;
+        }
+    }
     auto& framebuffer = prepared.framebuffer;
+    if (stencilAttachment) framebufferOwners.push_back(nullptr);
     framebuffer = pipeline->AcquireFramebuffer(targetViews, framebufferOwners, state.renderExtent, state.renderLayers);
     auto& reordered = prepared.reordered;
     auto& reorderPass = prepared.reorderPass;
@@ -5843,6 +5955,9 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     const auto report = [&](const char* suffix) { reportDrawEnd(state, timer, built, outcome, waitedBefore, ownWaitedMs, suffix); };
     auto* recipeOut = prepared.recipeOut;
     const auto& stencilReferences = prepared.stencilReferences;
+    const auto& stencilTarget = prepared.stencilTarget;
+    const bool stencilAttachment = stencilTarget != nullptr;
+    const State& pipelineState = prepared.masked ? *prepared.masked : state;
     auto& inputs = prepared.inputs;
     const auto* args = prepared.args;
     const int dumpLimit = prepared.dumpLimit;
@@ -5879,6 +5994,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         record.targetSlices = slices.Span();
         for (const auto& binding : targets) {
             if (binding.proxied) record.proxies.push_back(binding.resident);
+            if (binding.sampleZeroColor != nullptr) {
+                record.multisampleImages.push_back(binding.sampleZeroColor->Image());
+                record.sampleZeroColors.push_back(binding.sampleZeroColor);
+            }
             if (binding.multisampled) {
                 record.multisampleImages.push_back(binding.multisampleImage);
                 record.multisampleTargets.push_back(binding.multisampleOwner);
@@ -6097,9 +6216,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     std::vector<std::shared_ptr<void>> reorderKept;
     if (prepared.anchor) RecordDepthAnchorExpand(context, recording, *prepared.anchor, reorderKept);
     RecordSampleOrder(context, recording, reorderPass, reordered, true, reorderKept);
+    if (stencilTarget) stencilTarget->Load(context, commands);
     const auto savedDepth = prepared.maskedDepth ? RecordMaskedDepthSave(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent) : nullptr;
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-    pipeline->Begin(recording, *framebuffer, state.renderExtent, state, masked.has_value() ? &*masked : nullptr);
+    pipeline->Begin(recording, *framebuffer, state.renderExtent, stencilAttachment ? pipelineState : state, masked.has_value() ? &*masked : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
     const auto drawUse = recorded ? resources->BeginDrawUse(*recorder, true) : nullptr;
     resources->BindDrawUse(commands, pipeline->Layout(), drawUse.get());
@@ -6151,6 +6271,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         for (auto& object : reorderKept) recorder->Keep(std::move(object));
     }
     APS5_LOG_CHARS_OUT_DEBUG("Render pass ended");
+    if (stencilTarget) stencilTarget->Store(context, commands);
     for (auto& binding : targets) {
         if (binding.proxied) {
             binding.resident->RecordAttachmentProxyStore(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -6227,7 +6348,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         // The recorder sync SubmitAndWait makes is the draw's own wait, not a nested hook wait.
         const auto ownBefore = profile ? Recorder::ThreadWaitedMs() : 0.0;
         batch->SubmitAndWait();
-        if (!stencilReferences.empty()) resources->CheckFaults();
+        if (!stencilReferences.empty() || stencilAttachment) resources->CheckFaults();
         if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
     }
     if (checkRecords) checkRecords();
@@ -6512,7 +6633,7 @@ bool RequestDrawPipeline(const Context& context, const State& state, std::span<c
 std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
     if (context.descriptorCache == nullptr || shaders.empty() || state.stages.tessellationGeometry || DefersPipelineBuild(shaders)) return {};
     if (state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers) return {};
-    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr || !shader.program->stencilReferences.empty(); })) return {};
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr || !shader.program->stencilReferences.empty() || shader.program->stencilAttachmentExport; })) return {};
     if (state.pixelEarlyZ && PartialSampleMask(state) && DepthStencilTests(state) && SampleMaskAfterEarlyTests(context, state, shaders)) return {};
     if (std::ranges::any_of(state.colors, [&](const ColorTarget& color) { return AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED; })) return {};
     static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
@@ -6684,6 +6805,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     if (recipe.hasDepth && writesDepthTarget(state)) {
         const auto unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+        KeepDrawnDepthPlanesStale(state.depthWrite, writesStencilTarget(state));
     }
     auto framebuffer = recipe.framebuffer.lock();
     if (framebuffer == nullptr || (recipe.hasDepth && framebuffer->DepthReleases() != DepthSurfacesReleased())) {

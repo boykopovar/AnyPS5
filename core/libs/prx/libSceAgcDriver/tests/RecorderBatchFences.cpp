@@ -1576,6 +1576,27 @@ void QueryBatchesNeedNoFenceOffMoltenVk() {
     ExpectNoLeaks(mode);
 }
 
+void LongPictureKeepsItsCompletionRecords() {
+    const auto mode = Mode::Fenceless;
+    constexpr int batches = 2000;
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        for (int index = 0; index < batches; ++index) {
+            Batch(*recorder, index % 256);
+            CompleteAll();
+            recorder->Reap();
+        }
+        recorder->Sync();
+        std::size_t missing = 0;
+        const auto records = recorder->CompletedBatches(0, batches, missing);
+        Expect(mode, missing == 0 && records.size() == batches, Count(missing) + " of " + Count(batches) + " finished batches between two presents have no completion record");
+        Expect(mode, !records.empty() && records.front().serial == 1 && records.back().serial == batches, "the completion records between two presents are not in the order of their submits");
+    }
+    ExpectNoLeaks(mode);
+}
+
 }
 
 #ifdef _WIN32
@@ -2249,6 +2270,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         TimestampPoolsOutliveIdleAfterFailedWait(false);
         TimestampPoolsOutliveIdleAfterFailedWait(true);
         QueryBatchesNeedNoFenceOffMoltenVk();
+        LongPictureKeepsItsCompletionRecords();
         ThreadExitWhileArmed();
         Recorder::RequestBatchStamps();
         for (const auto mode : Modes) {

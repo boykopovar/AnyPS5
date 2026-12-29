@@ -165,6 +165,7 @@ namespace {
     std::int32_t triggerState(std::uint8_t effect, std::uint8_t status) {
         switch (effect) {
             case 1:
+            case 4:
                 return status == 0 ? 1 : status == 1 ? 2 : 0;
             case 2:
                 return status == 0 ? 3 : status == 1 ? 4 : status == 2 ? 5 : 0;
@@ -388,6 +389,7 @@ void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
 Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = false) {
     static Pad::InputCommandFile::Input lastInjected;
     auto injected = InjectedCommands().Poll(now);
+    if (!titleRead || slots[0].state.intercepted) InjectedCommands().Capture(now);
     if (auto* script = Script()) {
         if (titleRead) script->Start(now);
         Pad::InputScript::Report report;
@@ -435,15 +437,19 @@ std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
     return path ? std::filesystem::path(path) : std::filesystem::path{};
 }
 
-void ApplyRecording(PadData& data, std::uint64_t now) {
-    static std::optional<std::uint64_t> recordedAt;
+auto& PadReplay() {
     static std::optional<std::pair<Pad::RecordingPlayer, std::filesystem::path>> replay;
     if (!replay) {
         auto path = EnvironmentPath(L"APS5_PAD_REPLAY", "APS5_PAD_REPLAY");
         if (!path.empty()) path = std::filesystem::absolute(path);
         replay.emplace(Pad::RecordingPlayer(path), std::move(path));
     }
-    auto& [player, replayPath] = *replay;
+    return *replay;
+}
+
+void ApplyRecording(PadData& data, std::uint64_t now) {
+    static std::optional<std::uint64_t> recordedAt;
+    auto& [player, replayPath] = PadReplay();
     static std::optional<Pad::RecordingWriter> writer;
     if (!writer) {
         auto path = EnvironmentPath(L"APS5_PAD_RECORD", "APS5_PAD_RECORD");
@@ -597,12 +603,17 @@ int Pad::Read(PadData* data, int num, int port) {
     if (slot.queue.empty()) {
         if (hasCommands) {
             const auto changes = InjectedCommands().TakeTransitions(now);
-            const std::size_t limit = static_cast<std::size_t>(num) - 1;
+            const bool currentIsLastChange = num > 1 && !changes.empty() && changes.back().second == InjectedCommands().Reported() && !PadReplay().first.Active();
+            const std::size_t limit = static_cast<std::size_t>(num) - (currentIsLastChange ? 0 : 1);
             const std::size_t first = changes.size() > limit ? changes.size() - limit : 0;
             int count = 0;
             for (std::size_t index = first; index < changes.size(); ++index) {
                 FillBufferedSample(data[count], slot, slot.state, changes[index].first, changes[index].second, port);
                 ApplyRecording(data[count++], changes[index].first);
+            }
+            if (count == num) {
+                FuseMotion(slot, slot.state, now);
+                return count;
             }
             FillData(data[count], slot, slot.state, now, now, injected, port);
             ApplyRecording(data[count], now);
@@ -748,13 +759,13 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
             req.fallback = scaleStrength(maxOf(p, 10));
             break;
         case 5: {
-            std::uint8_t strengths[10] = {};
             if (p[0] <= 8 && p[1] > p[0] && p[1] <= 9 && p[2] >= 1 && p[2] <= 8 && p[3] >= 1 && p[3] <= 8) {
-                const int dist = p[1] - p[0];
-                for (int i = p[0]; i < 10; ++i)
-                    strengths[i] = i <= p[1] ? static_cast<std::uint8_t>(std::lround(p[2] + (p[3] - p[2]) * (i - p[0]) / static_cast<double>(dist))) : p[3];
+                const std::uint16_t zones = static_cast<std::uint16_t>((1u << p[0]) | (1u << p[1]));
+                req.effect[0] = 0x22;
+                req.effect[1] = static_cast<std::uint8_t>(zones & 0xFF);
+                req.effect[2] = static_cast<std::uint8_t>(zones >> 8);
+                req.effect[3] = static_cast<std::uint8_t>((p[2] - 1) | ((p[3] - 1) << 3));
             }
-            encodeZones(req.effect, 0x21, strengths, 10, 0);
             req.fallback = scaleStrength(std::max(p[2], p[3]));
             break;
         }

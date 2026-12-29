@@ -8,14 +8,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 const char* defaultName = "Headset microphone";
+const char* listedName = "Headset microphone";
+const char* secondListedName = nullptr;
+const char* renumberedName = nullptr;
+bool expectUnnamedOpen = false;
 std::string openedName;
 SDL_AudioDeviceID device = 0;
 bool unplugged = false;
@@ -25,8 +32,11 @@ bool queuedWhileMuted = false;
 bool pendingWhileMuted = false;
 bool clearedDuringPendingCapture = false;
 bool changeMuteDuringOpen = false;
+bool allowUnnamedOpen = false;
 std::uint64_t muteState = 0;
 std::atomic<int> openAttempts = 0;
+int defaultInfoQueries = 0;
+std::function<void()> onDefaultQuery;
 int opened = 0;
 int closed = 0;
 bool stallNextOpen = false;
@@ -53,13 +63,15 @@ void Require(bool value, const char* message) {
 
 extern "C" std::uint64_t HostAudioInMuteState_nid_no_patch() { return muteState; }
 extern "C" int SDLCALL SDL_InitSubSystem(Uint32) { return 0; }
-extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 1; }
-extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) {
-    if (!explicitDeviceMode) return "Headset microphone";
+extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return secondListedName ? 2 : 1; }
+extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int index, int) {
+    if (!explicitDeviceMode) return index == 1 ? secondListedName : listedName;
     ++explicitNameLookups;
     return explicitNameLookups == 1 ? "Mic A" : "Mic B";
 }
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
+    ++defaultInfoQueries;
+    if (auto query = std::exchange(onDefaultQuery, {})) query();
     Require(capture == 1 && spec != nullptr, "the default input was not queried as a capture device");
     if (!defaultName) return -1;
     const auto bytes = std::strlen(defaultName) + 1;
@@ -82,7 +94,8 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
         *obtained = *desired;
         return device;
     }
-    Require(capture == 1 && (defaultName == nullptr ? name == nullptr : name != nullptr && std::string_view(name) == defaultName), "the port was not opened on the default input by name");
+    const char* expectedName = expectUnnamedOpen ? nullptr : renumberedName ? renumberedName : defaultName;
+    Require(capture == 1 && (expectedName == nullptr ? name == nullptr : name != nullptr && std::string_view(name) == expectedName), "the port was not opened on the default input by name");
     ++openAttempts;
     if (stallNextOpen) {
         stallNextOpen = false;
@@ -96,11 +109,11 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
         releaseFirstOpen.wait();
         return 0;
     }
-    if (failNextOpen || defaultName == nullptr) {
+    if (failNextOpen || (defaultName == nullptr && !allowUnnamedOpen)) {
         failNextOpen = false;
         return 0;
     }
-    openedName = name;
+    openedName = name ? name : "";
     ++opened;
     device = static_cast<SDL_AudioDeviceID>(20 + opened);
     unplugged = false;
@@ -171,6 +184,46 @@ void SetConfiguredDevice(const char* name) {
 #endif
 }
 
+void CheckUnnamedDefaultDisconnect() {
+    SetConfiguredDevice("");
+    defaultName = nullptr;
+    allowUnnamedOpen = true;
+    haveSamples = true;
+    openAttempts = opened = closed = 0;
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(port > 0 && openAttempts == 1 && opened == 1 && openedName.empty(),
+            "an unnamed default input did not open successfully");
+    unplugged = true;
+    defaultName = "Restored microphone";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    std::array<std::int16_t, 256 * 2> block{};
+    Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 2 && opened == 2
+            && openedName == "Restored microphone" && sceAudioInGetSilentState(port) == 0,
+            "the original port did not reconnect to the discovered default microphone");
+    Require(std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the reconnected default microphone did not deliver fresh samples");
+    Require(sceAudioInClose(port) == 0 && closed == 2, "the unnamed default port did not close both devices");
+    allowUnnamedOpen = false;
+    haveSamples = false;
+}
+
+void CheckNamedDeviceDoesNotPollDefault() {
+    SetConfiguredDevice("Headset microphone");
+    defaultName = "Headset microphone";
+    const int queriesBefore = defaultInfoQueries;
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(port > 0 && defaultInfoQueries == queriesBefore,
+            "an explicitly named input queried the system default");
+    unplugged = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    std::array<std::int16_t, 256 * 2> block{};
+    Require(sceAudioInInput(port, block.data()) == 256 && defaultInfoQueries == queriesBefore,
+            "an explicitly named input began polling the system default after disconnect");
+    Require(sceAudioInClose(port) == 0, "the explicitly named control input did not close");
+    SetConfiguredDevice("");
+    unplugged = false;
+}
+
 void CheckExplicitDeviceIdentity() {
     explicitDeviceMode = true;
     explicitMicAAvailable = true;
@@ -214,6 +267,9 @@ void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     Require(port > 0 && openAttempts == 1 && (returnedAt - openedAt >= std::chrono::seconds(3)) == firstOpenTimesOut,
         "the port did not open without a microphone");
     Require(sceAudioInGetSilentState(port) == 1 && IsSilent(port), "a port without a microphone did not report silence");
+    muteState = 1;
+    Require(sceAudioInGetSilentState(port) == 5, "a muted port without a microphone did not report both states");
+    muteState = 0;
     Require(openAttempts == 1 || std::chrono::steady_clock::now() - returnedAt >= std::chrono::seconds(1),
         "the failed first open was retried within a second");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
@@ -253,14 +309,54 @@ void CheckMuteTransitionDuringDequeue(bool partialRead) {
     Require(sceAudioInClose(port) == 0, "the dequeue mute test port did not close");
     haveSamples = false;
 }
+
+void CheckReconnectedDefaultIsRenumbered() {
+    defaultName = "Headset microphone";
+    haveSamples = true;
+    muteState = 0;
+    const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
+    Require(port > 0 && openedName == "Headset microphone", "the port did not open before the reconnect");
+    listedName = "Headset microphone (2)";
+    renumberedName = listedName;
+    unplugged = true;
+    std::array<std::uint16_t, 512> block{};
+    Require(sceAudioInInput(port, block.data()) == 256 && openedName == "Headset microphone (2)" &&
+            sceAudioInGetSilentState(port) == 0 && std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the port did not record from the reconnected microphone under its new SDL name");
+    listedName = "Headset microphone (Front)";
+    renumberedName = nullptr;
+    unplugged = true;
+    Require(sceAudioInInput(port, block.data()) == 256 && openedName == "Headset microphone",
+            "another microphone was taken for the reconnected one");
+    listedName = "Headset microphone (3)";
+    secondListedName = "Headset microphone (2)";
+    expectUnnamedOpen = true;
+    unplugged = true;
+    Require(sceAudioInInput(port, block.data()) == 256 && openedName.empty() && sceAudioInGetSilentState(port) == 0,
+            "one of several numbered microphones was guessed instead of the host's default device");
+    secondListedName = "Headset microphone";
+    expectUnnamedOpen = false;
+    unplugged = true;
+    Require(sceAudioInInput(port, block.data()) == 256 && openedName == "Headset microphone",
+            "the exact name was not preferred to a numbered one");
+    secondListedName = nullptr;
+    Require(sceAudioInClose(port) == 0, "the reconnected port did not close");
+    listedName = "Headset microphone";
+    haveSamples = false;
+}
 }
 
 int main() {
     try {
         CheckExplicitDeviceIdentity();
+        CheckUnnamedDefaultDisconnect();
+        CheckNamedDeviceDoesNotPollDefault();
         CheckMicrophoneThatAppearsLater(false);
         CheckMicrophoneThatAppearsLater(true);
         defaultName = "Headset microphone";
+        failNextOpen = true;
+        const int silentPort = sceAudioInOpen(2, 0, 0, 256, 48000, 2);
+        Require(silentPort > 0 && sceAudioInGetSilentState(silentPort) == 1, "open a second port without a device");
         openAttempts = opened = closed = 0;
         std::array<std::int16_t, 256 * 2> block{};
         const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
@@ -269,8 +365,23 @@ int main() {
         sceAudioInInput(port, block.data());
         Require(opened == 1, "the default input was checked again within a second");
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-        sceAudioInInput(port, block.data());
-        Require(opened == 2 && closed == 1 && openedName == "Webcam microphone", "the port did not follow the new default input");
+        std::future<int> silentState;
+        bool completedDuringQuery = false;
+        onDefaultQuery = [&] {
+            std::promise<void> starting;
+            auto started = starting.get_future();
+            silentState = std::async(std::launch::async, [silentPort, ready = std::move(starting)]() mutable {
+                ready.set_value();
+                return sceAudioInGetSilentState(silentPort);
+            });
+            started.wait();
+            completedDuringQuery = silentState.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        };
+        const int samples = sceAudioInInput(port, block.data());
+        Require(silentState.valid() && silentState.get() == 1, "the second port did not remain silent");
+        Require(sceAudioInClose(silentPort) == 0, "close the silent port");
+        Require(completedDuringQuery, "default input lookup blocked the silent state query on another port");
+        Require(samples == 256 && opened == 2 && closed == 1 && openedName == "Webcam microphone", "the port did not follow the new default input");
         unplugged = true;
         sceAudioInInput(port, block.data());
         Require(opened == 3 && closed == 2, "the port did not reopen a stopped input");
@@ -334,13 +445,16 @@ int main() {
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 10 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
             "the recovered port did not stay silent while unfocused");
+        Require(sceAudioInGetSilentState(deferredPort) == 4, "a muted port did not report the mute");
         ++muteState;
+        Require(sceAudioInGetSilentState(deferredPort) == 0, "an unmuted port still reported the mute");
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 11 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
             "the recovered port did not start a fresh stream on the next focus return");
         Require(sceAudioInClose(deferredPort) == 0 && closed == 8, "the deferred port did not close its acquired microphone");
         CheckMuteTransitionDuringDequeue(false);
         CheckMuteTransitionDuringDequeue(true);
+        CheckReconnectedDefaultIsRenumbered();
         std::puts("AudioIn default input tests passed");
         return 0;
     } catch (const std::exception& error) {

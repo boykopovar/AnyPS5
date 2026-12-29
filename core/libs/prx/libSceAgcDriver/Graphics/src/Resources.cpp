@@ -51,9 +51,14 @@ VkDeviceSize ClassAllocationBytes(const VkMemoryRequirements& requirements, std:
     return std::max<VkDeviceSize>(requirements.size, (static_cast<VkDeviceSize>(capacity) + alignment - 1) / alignment * alignment);
 }
 
+VkDeviceSize CreatedBytes(std::size_t size, VkBufferUsageFlags usage) {
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0) return size;
+    return (static_cast<VkDeviceSize>(size) + 3) & ~VkDeviceSize{3};
+}
+
 VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize availableBytes) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = size;
+    info.size = CreatedBytes(size, usage);
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -156,7 +161,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
     }
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = size;
+        info.size = CreatedBytes(size, this->usage);
         info.usage = this->usage;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         Check(context.Resolved(&DeviceFunctions::createBuffer, "vkCreateBuffer")(context.device, &info, nullptr, &buffer), "vkCreateBuffer");

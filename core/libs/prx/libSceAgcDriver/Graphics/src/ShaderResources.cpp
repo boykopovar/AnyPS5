@@ -862,10 +862,6 @@ void refreshForView(StorageTexture& source, const GuestTextureResource& resource
 
 std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip, std::uint64_t guestBytes = 0, bool written = false, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers = std::nullopt);
 
-std::uint64_t heldBytes(const StorageTexture& image) {
-    return image.BudgetBytes();
-}
-
 // Whether a sampled texture over `resource` can be a view of the surface's cached storage image
 // instead of a CPU snapshot (see cachedTexture): the format has a storage form and is not block
 // compressed, and the surface lives in host-imported memory, where the image uploads and refreshes
@@ -1762,7 +1758,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             entry.texture = createTexture(source, resource, components);
         }
         entry.accounted = entry.texture->AllocationBytes();
-        if (!source->Cached()) entry.accounted += heldBytes(*source);
+        if (!source->Cached()) entry.accounted += source->HeldBytes();
         counters.fromStorage.fetch_add(1, std::memory_order_relaxed);
     } else if (clear) {
         entry.texture = createTexture(*context.detiler, resource, components, std::span<const std::byte>{}, false, layerRows, &*clear, std::nullopt, std::span<const HostImportCopy>{}, unormView);
@@ -2422,7 +2418,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             }
             static const bool keepNew = std::getenv("APS5_NO_KEEP_NEW_STORAGE") == nullptr;
             if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
-            entry.accounted = heldBytes(*entry.texture);
+            entry.accounted = entry.texture->HeldBytes();
             const auto present = Recorder::Presents();
             const auto configuredCap = storageEntries();
             const auto allocations = storageAllocationLimit(context);
@@ -2438,7 +2434,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 return live - std::min(live, releasing);
             };
             const auto relievesHeap = [&](const CachedStorageTexture& cached) {
-                return !budgetHeap || (cached.key.device == context.device && cached.texture->MemoryHeap() == budgetHeap);
+                return !budgetHeap || (cached.key.device == context.device && cached.texture->HeldBytesOn(*budgetHeap) != 0u);
             };
             std::uint64_t cachedLimit = 0;
             auto budget = storageBudget(context, heapRequired(), nullptr, false, &cachedLimit);
@@ -2492,7 +2488,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                         const auto unused = std::remove_if(evictedResources.begin() + first, evictedResources.end(), [](const auto& resource) { return resource.use_count() == 1; });
                         evictedResources.erase(unused, evictedResources.end());
                     }
-                    if (eviction.image.use_count() == 1 && relieved) releasing += heldBytes(*eviction.image);
+                    if (eviction.image.use_count() == 1 && relieved) releasing += budgetHeap ? eviction.image->HeldBytesOn(*budgetHeap) : eviction.image->HeldBytes();
                     if (!overBudget) ++capped;
                 }
             }
@@ -2520,7 +2516,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         const auto& image = eviction.image;
         if (!eviction.resourcesRemoved) SharedResourceCache().RemoveImage(image.get(), &evictedResources);
         if (recorder != nullptr && image.use_count() > 1) {
-            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            const auto bytes = static_cast<std::size_t>(image->HeldBytes());
             if (recording) recorder->KeepBytes(image.get(), bytes);
             if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
         }
@@ -2631,6 +2627,20 @@ TextureCacheUse TextureCacheUsage() {
     }
     use.storageBytes = storageCacheBytes();
     return use;
+}
+
+void RechargeCachedStorageImage(const StorageTexture& image) {
+    auto& cache = StorageTextures();
+    std::lock_guard lock(cache.mutex);
+    const CacheHold held(storageCacheHeld);
+    const auto found = cache.byImage.find(&image);
+    if (found == cache.byImage.end()) return;
+    auto& entry = *found->second;
+    const auto bytes = image.HeldBytes();
+    std::lock_guard deviceLock(cache.deviceBytesMutex);
+    cache.deviceBytes.try_emplace(entry.key.device, 0).first->second += bytes - entry.accounted;
+    cache.bytes += bytes - entry.accounted;
+    entry.accounted = bytes;
 }
 
 std::uint64_t SampledTextureCacheBudget(const Context& context) {
@@ -2778,7 +2788,7 @@ void ClearCachedTextures(VkDevice device) {
         SharedResourceCache().RemoveImage(image.get(), &resources);
         auto* recorder = Recorder::Active();
         if (recorder != nullptr && image.use_count() > 1) {
-            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            const auto bytes = static_cast<std::size_t>(image->HeldBytes());
             if (recorder->Recording()) recorder->KeepBytes(image.get(), bytes);
             if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
         }
@@ -2822,7 +2832,7 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
         const CacheHold held(storageCacheHeld);
         for (auto it = cache.entries.rbegin(); it != cache.entries.rend(); ++it) {
             const auto& image = it->texture;
-            if (it->key.device != context.device || (!overLimit && heap && image->MemoryHeap() != heap) || (image->Dirty() && !image->CanReclaimCompleted(recorder))) continue;
+            if (it->key.device != context.device || (!overLimit && heap && image->HeldBytesOn(*heap) == 0u) || (image->Dirty() && !image->CanReclaimCompleted(recorder))) continue;
             if (image.use_count() == 1) {
                 evicted = evictStorage(cache, std::prev(it.base()));
                 break;
@@ -2994,7 +3004,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                         }
                         resources.clear();
                         if (recorder != nullptr && image.use_count() > 1) {
-                            recorder->CountRetainedBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+                            recorder->CountRetainedBytes(image.get(), static_cast<std::size_t>(image->HeldBytes()));
                         }
                         ++storageEntries;
                         image.reset();
@@ -3172,7 +3182,7 @@ void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
         if (image == nullptr) return;
         recorder.Retain(image);
-        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
+        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->HeldBytes()));
     };
     for (const auto& image : storageTextures) keep(image);
     for (const auto& texture : textures) {
@@ -3749,6 +3759,7 @@ void ValidatePushedImageData(const CompiledShader& shader) {
 
 void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes) {
     registeredImageViews.clear();
+    imageTableRanges.clear();
     for (const auto& shader : shaders) if (shader.registeredImageViews != nullptr) registeredImageViews.insert(registeredImageViews.end(), shader.registeredImageViews->begin(), shader.registeredImageViews->end());
     Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed after resource capture");
     PerformanceTimer frameTiming("Resources.Prepare");
@@ -3763,11 +3774,16 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         if (shaders.size() == 1u) refreshResourceKey = ContentKey(shaders.front(), false, true);
         std::size_t plannedBindings = 0;
         std::size_t plannedAllocations = 0;
+        std::vector<const ShaderRecompiler::RecompileResult*> imageRangePrograms;
         for (const auto& shader : shaders) {
             if (shader.program == nullptr) continue;
             plannedBindings += shader.program->bindings.size();
             for (const auto& binding : shader.program->bindings) {
                 if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages && binding.role != ShaderRecompiler::DescriptorRole::GuestSamplers) plannedAllocations += binding.count;
+            }
+            if (!shader.program->imageTableRanges.empty() && std::ranges::find(imageRangePrograms, shader.program) == imageRangePrograms.end()) {
+                imageRangePrograms.push_back(shader.program);
+                imageTableRanges.insert(imageTableRanges.end(), shader.program->imageTableRanges.begin(), shader.program->imageTableRanges.end());
             }
         }
         bindings.reserve(plannedBindings);
@@ -3885,9 +3901,10 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 } else if (binding.role == ShaderRecompiler::DescriptorRole::Gds) {
                     Require(binding.count == 1 && binding.guestDescriptor.empty(), "invalid GDS descriptor contract");
                     const auto gds = Pm4::GdsAddress();
-                    guestMemory.AddWritable(gds, Pm4::GdsBytes, true);
+                    guestMemory.AddWritable(gds, Pm4::GdsBindingBytes, true);
+                    guestMemory.AddFillTarget(gds + Pm4::GdsOrderedTurnOffset, sizeof(std::uint32_t));
                     item.allocations.push_back(allocations.size());
-                    allocations.push_back({gds, Pm4::GdsBytes, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, true});
+                    allocations.push_back({gds, Pm4::GdsBindingBytes, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, true});
                 } else {
                     Require(binding.count == 1, "shader data and flattened SRT descriptors must not be arrays");
                     Require(!binding.guestDescriptor.empty(), "empty shader data descriptor");
@@ -4715,7 +4732,8 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
                 const bool empty = words[2] == 0 || (words[0] == 0 && (words[1] & 0xffffu) == 0);
-                if (written || empty) { for (std::uint32_t index = 0; index < 4u; ++index) visit(words[index]); }
+                if (empty) { for (const auto word : {0xffffffffu, 0u, 0u, 0u}) visit(word); }
+                else if (written) { for (std::uint32_t index = 0; index < 4u; ++index) visit(words[index]); }
                 else { for (const auto word : {0u, words[1] & 0xffff0000u, 0u, words[3]}) visit(word); }
             }
         } else if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap && binding.guestDescriptor.size() > CompactTableKeyWords) {
@@ -6075,6 +6093,11 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     if (!replaced.empty() && (!drawBuild || usesBda)) {
         lookupLog().clear();
         return false;
+    }
+    if (!replaced.empty()) {
+        ++descriptorGeneration;
+        baseDrawBindings.reset();
+        baseBindingsGeneration = 0;
     }
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
@@ -7694,7 +7717,7 @@ std::uint64_t ShaderResources::GuestBufferBytes(const ShaderRecompiler::Descript
     Require(element < binding.count && binding.guestDescriptor.size() / 4u > element, "guest buffer element has no descriptor");
     const auto* words = binding.guestDescriptor.data() + element * 4u;
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
-    const auto bytes = descriptor.GetSize();
+    const auto bytes = descriptor.BoundBytes();
     if (bytes == 0u || descriptor.Base48() == 0u || descriptor.Type() != 0u || descriptor.Stride() != 0u || descriptor.OutOfBounds() != 2u || (words[1] & 0x80000000u) != 0u) return bytes;
     const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
     const bool atomic = element < binding.bufferAtomic.size() && binding.bufferAtomic[element];
@@ -7709,6 +7732,9 @@ std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::Descript
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto address = descriptor.Base48();
     auto byteSize = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element);
+    if (descriptor.BoundBytes() > descriptor.GetSize() && descriptor.GetSize() <= context.limits.maxStorageBufferRange && byteSize == descriptor.BoundBytes()) {
+        byteSize = std::min(byteSize, static_cast<std::uint64_t>(context.limits.maxStorageBufferRange));
+    }
     std::uint64_t runEnd = 0;
     if (ShaderRecompiler::GcnGuestShaders() && byteSize >= context.limits.maxStorageBufferRange) {
         runEnd = RegisteredReadableRunEnd(address, context.limits.maxStorageBufferRange);
@@ -7717,6 +7743,9 @@ std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::Descript
         const auto mappedEnd = RegisteredReadableEnd(address);
         if (mappedEnd <= address) byteSize = 0;
         else if (mappedEnd - address < context.limits.maxStorageBufferRange) byteSize = mappedEnd - address;
+    } else if (descriptor.BoundBytes() > descriptor.GetSize() && byteSize > descriptor.GetSize()) {
+        runEnd = RegisteredReadableRunEnd(address, byteSize);
+        if (runEnd > address && runEnd - address < byteSize) byteSize = std::max(descriptor.GetSize(), runEnd - address);
     }
     if (byteSize == 0 || address == 0) return 0;
     if (const std::uint64_t stride = descriptor.Type() == 3u ? 0u : descriptor.Stride(); stride != 0 && byteSize <= context.limits.maxStorageBufferRange) {
@@ -7729,6 +7758,12 @@ std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::Descript
         }
     }
     return byteSize;
+}
+
+std::uint64_t ShaderResources::SwizzledBytesUpTo(const ShaderRecompiler::ShaderBufferResource& descriptor, std::uint64_t bytes, std::uint64_t other) {
+    const auto address = descriptor.Base48();
+    if (descriptor.Type() != 0u || !descriptor.SwizzleEnabled() || other < address + descriptor.GetSize() || other >= address + bytes) return bytes;
+    return other - address;
 }
 
 std::uint64_t ShaderResources::BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target) {
@@ -7753,7 +7788,9 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     Require(descriptor.Type() == 0u || descriptor.Type() == 3u, "buffer descriptor uses an unsupported type");
     Require(descriptor.Type() != 3u || (!descriptor.SwizzleEnabled() && descriptor.OutOfBounds() >= 2u), "indexed shader buffer addressing is not implemented for this descriptor");
     const auto address = descriptor.Base48();
-    const auto declaredBytes = guestBufferBytes(binding, element);
+    auto declaredBytes = guestBufferBytes(binding, element);
+    if (target != nullptr) declaredBytes = SwizzledBytesUpTo(descriptor, declaredBytes, target->MemoryAddress());
+    if (written) declaredBytes = SwizzledBytesUpTo(descriptor, declaredBytes, indexAddress);
     const auto byteSize = ReadBoundBytes(binding, element, declaredBytes, written);
     if (byteSize == 0 || address == 0) {
         allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});
@@ -9547,10 +9584,9 @@ ImageTableReuseCounts ImageTableReuses() {
 
 void ShaderResources::finishImageTables() {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
-    if (tableStages.empty()) return;
+    if (tableStages.empty() && imageTableRanges.empty()) return;
     const auto overlaps = [](std::uint64_t base, std::uint64_t size, std::uint64_t address, std::uint64_t bytes) { return size != 0 && bytes != 0 && (base <= address ? address - base < size : base - address < bytes); };
     std::vector<BdaResources::ImageTableFaults> faults;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (auto& table : tableStages) {
         auto& map = table.map;
         for (const auto& [entry, code] : table.samplerRejections) map[map[Abi::HeaderSamplerFaults] + entry] = code;
@@ -9601,10 +9637,9 @@ void ShaderResources::finishImageTables() {
         Require(allocation.buffer != nullptr && allocation.size == map.size() * sizeof(std::uint32_t), "image table map buffer disagrees with the map");
         std::memcpy(allocation.buffer->Bytes().data(), map.data(), allocation.size);
         faults.push_back({IrStage(table.stage), table.program->imageTableShader, table.poison, table.messages});
-        ranges.insert(ranges.end(), table.program->imageTableRanges.begin(), table.program->imageTableRanges.end());
     }
     if (bda == nullptr) return;
-    bda->SetImageTables(std::move(faults), std::move(ranges));
+    bda->SetImageTables(std::move(faults), std::move(imageTableRanges));
 }
 
 std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
@@ -9787,7 +9822,9 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
                 const auto address = descriptor.Base48();
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, guestBufferBytes(binding, element), descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
+                auto declaredBytes = guestBufferBytes(binding, element);
+                if (target != nullptr) declaredBytes = SwizzledBytesUpTo(descriptor, declaredBytes, target->MemoryAddress());
+                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, declaredBytes, descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
                 const auto index = kept->allocations[element];
                 const auto& item = allocations[index];
                 const bool empty = size == 0 || address == 0;
@@ -9978,7 +10015,17 @@ std::size_t ShaderResources::DrawUploadLimit() {
     return limit;
 }
 
-std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved, bool movedOnly, const BdaResources* faultRecord) const {
+namespace {
+
+bool SameDrawSnapshots(std::span<const ShaderResources::DrawBindings::Snapshot> now, const ShaderResources::DrawBindings& cached) {
+    return std::equal(now.begin(), now.end(), cached.held.begin(), cached.held.end(), [](const auto& a, const auto& b) {
+        return a.handle == VK_NULL_HANDLE && b.handle == VK_NULL_HANDLE && a.buffer != nullptr && a.allocation == b.allocation && a.address == b.address && a.offset == b.offset && a.bytes == b.bytes && a.buffer == b.buffer.lock();
+    });
+}
+
+}
+
+std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved, bool movedOnly, const BdaResources* faultRecord, DrawUse* use) const {
     requireGuestBuffers(moved);
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return {};
     prepareFaultSlot();
@@ -10102,15 +10149,43 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 }
             }
             if (GuestMemory::TrackerGeneration() != stamp[0]) stamped = false;
-            else if (!owned && (!uploaded || stamp[1] != 0)) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
+            else if (!owned && stamp[1] != 0) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
         }
         keep({index, begin, std::move(buffer), offset, bytes});
         totalSnapshotBytes += bytes;
         CaptureTrace::Log("draw-snapshot batch=%llu address=%llx bytes=%zu", static_cast<unsigned long long>(recorder.Submissions() + 1), static_cast<unsigned long long>(begin), bytes);
     }
     if (result == nullptr && !rebound && faultRecord == nullptr) return {};
+    const auto slot = use != nullptr ? use->slot.get() : nullptr;
+    const bool slotUse = slot != nullptr && faultRecord != nullptr && slot->record.get() == faultRecord;
+    const bool baseUse = use != nullptr && faultRecord == nullptr && use->ownRecord != nullptr;
+    auto* target = slotUse ? &slot->bindings : baseUse ? &baseDrawBindings : static_cast<std::shared_ptr<DrawBindings>*>(nullptr);
+    const bool cacheValid = target != nullptr && *target != nullptr && (*target)->faultRecord == faultRecord && (slotUse ? slot->generation == descriptorGeneration : baseBindingsGeneration == descriptorGeneration);
     if (result == nullptr) result = std::make_shared<DrawBindings>();
-    writeDrawSets(*result, faultRecord);
+    if (cacheValid && SameDrawSnapshots(result->snapshots, **target)) {
+        result->sets = *target;
+        result->allocation.set = result->sets->allocation.set;
+        result->fragmentAllocation.set = result->sets->fragmentAllocation.set;
+    } else {
+        writeDrawSets(*result, faultRecord);
+        if (target != nullptr) {
+            auto sets = std::make_shared<DrawBindings>();
+            sets->held.reserve(result->snapshots.size());
+            for (const auto& item : result->snapshots) sets->held.push_back({item.allocation, item.address, item.buffer, item.offset, item.bytes, item.handle});
+            sets->cache = std::exchange(result->cache, nullptr);
+            sets->layout = result->layout;
+            sets->fragmentLayout = result->fragmentLayout;
+            sets->faultRecord = faultRecord;
+            sets->allocation = std::move(result->allocation);
+            sets->fragmentAllocation = std::move(result->fragmentAllocation);
+            result->allocation.set = sets->allocation.set;
+            result->fragmentAllocation.set = sets->fragmentAllocation.set;
+            result->sets = sets;
+            *target = std::move(sets);
+            if (slotUse) slot->generation = descriptorGeneration;
+            else baseBindingsGeneration = descriptorGeneration;
+        }
+    }
     recorder.Keep(result);
     for (const auto& snapshot : result->snapshots) {
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
@@ -10140,6 +10215,7 @@ std::uint64_t ShaderResources::DrawSetWrites() {
 
 void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const {
     drawSetWrites.fetch_add(1, std::memory_order_relaxed);
+    result.faultRecord = faultRecord;
     Require(context.descriptorCache != nullptr, "draw snapshots require a descriptor cache");
     std::array<bool, 2> described{};
     for (const auto& binding : bindings) described[setOf(binding)] = true;
@@ -10211,8 +10287,27 @@ void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* fa
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
+void ShaderResources::DrawUse::Release(bool completed) noexcept {
+    if (const auto own = std::exchange(ownRecord, nullptr); own != nullptr) own->store(false, std::memory_order_release);
+    auto pool = std::exchange(slotPool, nullptr);
+    auto held = std::exchange(slot, nullptr);
+    if (pool != nullptr && held != nullptr) {
+        std::shared_ptr<BdaResources> droppedRecord;
+        std::shared_ptr<DrawBindings> droppedBindings;
+        {
+            std::lock_guard lock(pool->mutex);
+            if (!completed) {
+                droppedRecord = std::exchange(held->record, nullptr);
+                droppedBindings = std::exchange(held->bindings, nullptr);
+                held->generation = 0;
+            }
+            held->busy = false;
+        }
+    }
+}
+
 ShaderResources::DrawUse::~DrawUse() {
-    if (ownRecord != nullptr) ownRecord->store(false, std::memory_order_release);
+    Release(false);
 }
 
 std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder& recorder, bool separateBindings) const {
@@ -10222,28 +10317,72 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
         use->ownRecord = ownRecordBusy;
         return use;
     }
-    use->record = std::make_shared<BdaResources>(context, faultReportOnly);
-    use->record->KeepBytes(recorder);
-    use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
-    if (separateBindings) {
-        use->bindings = std::make_shared<DrawBindings>();
-        writeDrawSets(*use->bindings, use->record.get());
-        recorder.Keep(use->bindings);
+    std::shared_ptr<DrawSlot> selected;
+    {
+        std::lock_guard lock(drawSlotPool->mutex);
+        for (auto& slot : drawSlotPool->slots) {
+            if (slot->busy) continue;
+            slot->busy = true;
+            selected = slot;
+            break;
+        }
+        if (selected == nullptr && drawSlotPool->slots.size() < 8u) {
+            selected = std::make_shared<DrawSlot>();
+            selected->busy = true;
+            drawSlotPool->slots.push_back(selected);
+        }
+    }
+    const auto serial = recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max();
+    if (selected == nullptr) {
+        use->record = std::make_shared<BdaResources>(context, faultReportOnly);
+        use->record->KeepBytes(recorder);
+        use->record->NoteUse(serial);
+        if (separateBindings) {
+            use->bindings = std::make_shared<DrawBindings>();
+            writeDrawSets(*use->bindings, use->record.get());
+            recorder.Keep(use->bindings);
+        }
+        return use;
+    }
+    use->slotPool = drawSlotPool;
+    use->slot = selected;
+    try {
+        if (selected->bindings != nullptr && selected->generation != descriptorGeneration) selected->bindings.reset();
+        if (selected->record == nullptr) selected->record = std::make_shared<BdaResources>(context, faultReportOnly);
+        if (!selected->record->HoldsFaultSlot()) {
+            selected->record->TakeFaultSlot(context);
+            selected->bindings.reset();
+            selected->generation = 0;
+        }
+        Require(selected->record->HoldsFaultSlot(), "draw slot has no BDA fault slot");
+        use->record = selected->record;
+        use->record->KeepBytes(recorder);
+        use->record->NoteUse(serial);
+        if (separateBindings) {
+            if (selected->bindings == nullptr || selected->bindings->faultRecord != selected->record.get()) {
+                auto bindings = std::make_shared<DrawBindings>();
+                writeDrawSets(*bindings, selected->record.get());
+                selected->bindings = std::move(bindings);
+                selected->generation = descriptorGeneration;
+            }
+            use->bindings = selected->bindings;
+            recorder.Keep(use->bindings);
+        }
+    } catch (...) {
+        use->Release(false);
+        throw;
     }
     return use;
 }
 
 void ShaderResources::CompleteDrawUse(DrawUse& use) const {
-    const auto release = [&] {
-        if (const auto own = std::exchange(use.ownRecord, nullptr); own != nullptr) own->store(false, std::memory_order_release);
-    };
     try {
         if (bda != nullptr) bda->CheckUse(use.record.get());
     } catch (...) {
-        release();
+        use.Release(false);
         throw;
     }
-    release();
+    use.Release(true);
 }
 
 void ShaderResources::BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
@@ -10279,7 +10418,11 @@ void ShaderResources::prepareFaultSlot() const {
         write.pBufferInfo = &descriptorBuffers[fault.buffer];
         writes.push_back(write);
     }
-    if (!writes.empty()) context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    if (!writes.empty()) {
+        baseDrawBindings.reset();
+        baseBindingsGeneration = 0;
+        context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
 }
 
 void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) const {
@@ -10529,6 +10672,9 @@ bool ShaderResources::RebaseSpace() {
         throw;
     }
     for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
+    ++descriptorGeneration;
+    baseDrawBindings.reset();
+    baseBindingsGeneration = 0;
     rebound = true;
     return true;
 }

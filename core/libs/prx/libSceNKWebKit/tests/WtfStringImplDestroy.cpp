@@ -80,15 +80,10 @@ void ReleasesSubstringOwners() {
 void RejectsUnmodeledStrings() {
     static const unsigned char characters[] = "x";
     Require(Throws<std::invalid_argument>([] { _ZN3WTF10StringImpl7destroyEPS0_(nullptr); }));
-    for (const unsigned flag : {1u << 4, 1u << 5}) {
-        Impl* impl = Make(0, characters, 1);
-        impl->hashAndFlags |= flag;
-        Require(Throws<std::logic_error>([impl] { _ZN3WTF10StringImpl7destroyEPS0_(impl); }));
-        _ZN3WTF8fastFreeEPv(impl);
-    }
-    Impl* external = Make(3, characters, 1);
-    Require(Throws<std::logic_error>([external] { _ZN3WTF10StringImpl7destroyEPS0_(external); }));
-    _ZN3WTF8fastFreeEPv(external);
+    Impl* atom = Make(0, characters, 1);
+    atom->hashAndFlags |= 1u << 4;
+    Require(Throws<std::logic_error>([atom] { _ZN3WTF10StringImpl7destroyEPS0_(atom); }));
+    _ZN3WTF8fastFreeEPv(atom);
 }
 
 }

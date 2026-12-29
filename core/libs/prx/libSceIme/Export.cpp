@@ -1124,6 +1124,10 @@ int APS5_VABI sceImeGetPanelSize(const Param* param, uint32_t* width, uint32_t* 
     uint32_t localWidth = 0;
     uint32_t localHeight = 0;
     PanelSize(localParam, &localWidth, &localHeight);
+    if (!GuestWritable_nid_no_patch(width, sizeof(localWidth)) ||
+        !GuestWritable_nid_no_patch(height, sizeof(localHeight))) {
+        return ErrorInvalidAddress;
+    }
     if (!GuestCopyOut_nid_no_patch(width, &localWidth, sizeof(localWidth))) return ErrorInvalidAddress;
     if (!GuestCopyOut_nid_no_patch(height, &localHeight, sizeof(localHeight))) return ErrorInvalidAddress;
     return 0;

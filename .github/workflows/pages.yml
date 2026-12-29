@@ -49,6 +49,8 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+      - run: git commit-graph write --reachable
+        continue-on-error: true
       - name: Download matching release converter and libraries
         env:
           GITHUB_TOKEN: ${{ github.token }}

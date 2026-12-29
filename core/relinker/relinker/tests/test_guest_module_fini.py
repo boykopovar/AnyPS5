@@ -48,18 +48,27 @@ def main():
     host = Path(sys.argv[2]).resolve()
     native = sys.platform == 'linux' and os.uname().machine == 'x86_64'
     with tempfile.TemporaryDirectory(prefix='anyps5-guest-fini-') as directory:
-        for with_init in (False, True):
-            work = Path(directory) / str(with_init)
+        control_fini = None
+        for with_init, empty_load in ((False, False), (True, False), (False, True)):
+            work = Path(directory) / f'{with_init}-{empty_load}'
             modules = work / 'sce_module'
             modules.mkdir(parents=True)
-            (modules / 'fini.prx').write_bytes(fini_module(with_init))
+            image = fini_module(with_init)
+            if empty_load:
+                struct.pack_into('<IIQQQQQQ', image, 176, 1, 6, 0, 0x90000000, 0x90000000, 0, 0, 4096)
+            (modules / 'fini.prx').write_bytes(image)
             source = work / 'input.elf'
             source.write_bytes(executable('fini.prx'))
             result = subprocess.run([str(relinker), '--skip-syscall-check', str(source), str(work / 'output.elf')],
                                     capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, (result.stdout, result.stderr)
             converted = work / 'app0' / 'sce_module' / 'fini.prx.guest.prx'
-            assert dynamic_tags(converted.read_bytes()).get(13, 0) != 0
+            fini = dynamic_tags(converted.read_bytes()).get(13, 0)
+            assert fini != 0
+            if empty_load:
+                assert fini == control_fini, (fini, control_fini)
+            elif not with_init:
+                control_fini = fini
             if not native:
                 continue
             libraries = work / 'libs'
