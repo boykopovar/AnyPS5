@@ -479,10 +479,10 @@ void HmacContextInit(HmacContext& context) {
     context.md = nullptr;
 }
 
-void HmacContextCleanup(HmacContext& context, const char* function) {
-    CleanupContext(context.innerContext, function);
-    CleanupContext(context.outerContext, function);
-    CleanupContext(context.mdContext, function);
+void HmacContextCleanup(HmacContext& context, const char* function, HmacContext* guestContext = nullptr) {
+    CleanupContext(context.innerContext, function, guestContext ? &guestContext->innerContext : nullptr);
+    CleanupContext(context.outerContext, function, guestContext ? &guestContext->outerContext : nullptr);
+    CleanupContext(context.mdContext, function, guestContext ? &guestContext->mdContext : nullptr);
     std::memset(&context, 0, sizeof(context));
 }
 
@@ -521,7 +521,10 @@ void CleanupLocalHmac(HmacContext& context, const char* function) {
     if (failure) std::rethrow_exception(failure);
 }
 
-int HmacInit(HmacContext& context, const void* key, int length, const EvpMd* md, void* engine, const char* function, bool* cleanupAttempted = nullptr) {
+int HmacInit(HmacContext& context, const void* key, int length, const EvpMd* md, void* engine, const char* function, bool* cleanupAttempted = nullptr, HmacContext* guestContext = nullptr) {
+    EvpMdContext* const guestMd = guestContext ? &guestContext->mdContext : nullptr;
+    EvpMdContext* const guestInner = guestContext ? &guestContext->innerContext : nullptr;
+    EvpMdContext* const guestOuter = guestContext ? &guestContext->outerContext : nullptr;
     if (md && md != context.md && (!key || length < 0)) return 0;
     bool reset = false;
     if (md) {
@@ -537,9 +540,9 @@ int HmacInit(HmacContext& context, const void* key, int length, const EvpMd* md,
         const int block = md->blockSize;
         if (static_cast<std::size_t>(block) > sizeof(context.key)) return Fail(BadBlockLength);
         if (block < length) {
-            if (!DigestInit(context.mdContext, md, engine, function)) return 0;
-            if (!DigestUpdate(context.mdContext, key, static_cast<std::size_t>(length), function)) return 0;
-            if (!DigestFinal(context.mdContext, context.key, &context.keyLength, function, cleanupAttempted)) return 0;
+            if (!DigestInit(context.mdContext, md, engine, function, guestMd)) return 0;
+            if (!DigestUpdate(context.mdContext, key, static_cast<std::size_t>(length), function, guestMd)) return 0;
+            if (!DigestFinal(context.mdContext, context.key, &context.keyLength, function, cleanupAttempted, guestMd)) return 0;
         } else {
             if (length < 0 || static_cast<std::size_t>(length) > sizeof(context.key)) return Fail(BadKeyLength);
             std::memcpy(context.key, key, static_cast<std::size_t>(length));
@@ -551,30 +554,31 @@ int HmacInit(HmacContext& context, const void* key, int length, const EvpMd* md,
         unsigned char pad[HmacMaxBlock];
         const auto block = static_cast<std::size_t>(md->blockSize);
         for (std::size_t i = 0; i < HmacMaxBlock; ++i) pad[i] = 0x36 ^ context.key[i];
-        if (!DigestInit(context.innerContext, md, engine, function)) return 0;
-        if (!DigestUpdate(context.innerContext, pad, block, function)) return 0;
+        if (!DigestInit(context.innerContext, md, engine, function, guestInner)) return 0;
+        if (!DigestUpdate(context.innerContext, pad, block, function, guestInner)) return 0;
         for (std::size_t i = 0; i < HmacMaxBlock; ++i) pad[i] = 0x5c ^ context.key[i];
-        if (!DigestInit(context.outerContext, md, engine, function)) return 0;
-        if (!DigestUpdate(context.outerContext, pad, block, function)) return 0;
+        if (!DigestInit(context.outerContext, md, engine, function, guestOuter)) return 0;
+        if (!DigestUpdate(context.outerContext, pad, block, function, guestOuter)) return 0;
     }
     if (cleanupAttempted) *cleanupAttempted = false;
     return CopyContext(context.mdContext, context.innerContext, function) ? 1 : 0;
 }
 
-int HmacUpdate(HmacContext& context, const unsigned char* data, std::size_t length, const char* function) {
+int HmacUpdate(HmacContext& context, const unsigned char* data, std::size_t length, const char* function, HmacContext* guestContext = nullptr) {
     if (!context.md) return 0;
-    return DigestUpdate(context.mdContext, data, length, function);
+    return DigestUpdate(context.mdContext, data, length, function, guestContext ? &guestContext->mdContext : nullptr);
 }
 
-int HmacFinal(HmacContext& context, unsigned char* digest, std::uint32_t* length, const char* function, bool* cleanupAttempted = nullptr) {
+int HmacFinal(HmacContext& context, unsigned char* digest, std::uint32_t* length, const char* function, bool* cleanupAttempted = nullptr, HmacContext* guestContext = nullptr) {
     if (!context.md) return 0;
+    EvpMdContext* const guestMd = guestContext ? &guestContext->mdContext : nullptr;
     unsigned char inner[MaxDigestSize];
     std::uint32_t innerLength = 0;
-    if (!DigestFinal(context.mdContext, inner, &innerLength, function, cleanupAttempted)) return 0;
+    if (!DigestFinal(context.mdContext, inner, &innerLength, function, cleanupAttempted, guestMd)) return 0;
     if (cleanupAttempted) *cleanupAttempted = false;
     if (!CopyContext(context.mdContext, context.outerContext, function)) return 0;
-    if (!DigestUpdate(context.mdContext, inner, innerLength, function)) return 0;
-    if (!DigestFinal(context.mdContext, digest, length, function, cleanupAttempted)) return 0;
+    if (!DigestUpdate(context.mdContext, inner, innerLength, function, guestMd)) return 0;
+    if (!DigestFinal(context.mdContext, digest, length, function, cleanupAttempted, guestMd)) return 0;
     return 1;
 }
 }
@@ -588,13 +592,23 @@ auto WithGuestContext(TContext* context, const char* caller, TBody body) {
     const auto writeBack = [&] {
         CopyGuestOutFaulting(context, local, caller);
     };
-    try {
-        auto result = body(local, caller);
+    if constexpr (std::is_void_v<std::invoke_result_t<TBody, TContext&, const char*>>) {
+        try {
+            body(local, caller);
+        } catch (...) {
+            writeBack();
+            throw;
+        }
         writeBack();
-        return result;
-    } catch (...) {
-        writeBack();
-        throw;
+    } else {
+        try {
+            auto result = body(local, caller);
+            writeBack();
+            return result;
+        } catch (...) {
+            writeBack();
+            throw;
+        }
     }
 }
 
@@ -691,29 +705,44 @@ int APS5_VABI EVP_Digest_nid_postfix(const void* data, std::size_t length, unsig
 }
 
 void APS5_VABI HMAC_CTX_init_nid_postfix(HmacContext* context) {
-    HmacContextInit(RequireContext(context, __func__));
+    if (!context) GuestFault_nid_no_patch(__func__);
+    const EvpMdContext clearedContext {};
+    const EvpMd* const clearedMd = nullptr;
+    CopyGuestOutFaulting(&context->md, clearedMd, __func__);
+    CopyGuestOutFaulting(&context->mdContext, clearedContext, __func__);
+    CopyGuestOutFaulting(&context->innerContext, clearedContext, __func__);
+    CopyGuestOutFaulting(&context->outerContext, clearedContext, __func__);
 }
 
 void APS5_VABI HMAC_CTX_cleanup_nid_postfix(HmacContext* context) {
-    HmacContextCleanup(RequireContext(context, __func__), __func__);
+    WithGuestContext(context, __func__, [context](HmacContext& local, const char* function) {
+        HmacContextCleanup(local, function, context);
+    });
 }
 
 int APS5_VABI HMAC_Init_ex_nid_postfix(HmacContext* context, const void* key, int length, const EvpMd* md, void* engine) {
-    return HmacInit(RequireContext(context, __func__), key, length, md, engine, __func__);
+    return WithGuestContext(context, __func__, [&](HmacContext& local, const char* function) {
+        return HmacInit(local, key, length, md, engine, function, nullptr, context);
+    });
 }
 
 int APS5_VABI HMAC_Init_nid_postfix(HmacContext* context, const void* key, int length, const EvpMd* md) {
-    auto& c = RequireContext(context, __func__);
-    if (key && md) HmacContextInit(c);
-    return HmacInit(c, key, length, md, nullptr, __func__);
+    return WithGuestContext(context, __func__, [&](HmacContext& local, const char* function) {
+        if (key && md) HmacContextInit(local);
+        return HmacInit(local, key, length, md, nullptr, function, nullptr, context);
+    });
 }
 
 int APS5_VABI HMAC_Update_nid_postfix(HmacContext* context, const unsigned char* data, std::size_t length) {
-    return HmacUpdate(RequireContext(context, __func__), data, length, __func__);
+    return WithGuestContext(context, __func__, [&](HmacContext& local, const char* function) {
+        return HmacUpdate(local, data, length, function, context);
+    });
 }
 
 int APS5_VABI HMAC_Final_nid_postfix(HmacContext* context, unsigned char* digest, std::uint32_t* length) {
-    return HmacFinal(RequireContext(context, __func__), digest, length, __func__);
+    return WithGuestContext(context, __func__, [&](HmacContext& local, const char* function) {
+        return HmacFinal(local, digest, length, function, nullptr, context);
+    });
 }
 
 unsigned char* APS5_VABI HMAC_nid_postfix(const EvpMd* md, const void* key, int keyLength, const unsigned char* data, std::size_t length, unsigned char* digest, std::uint32_t* digestLength) {

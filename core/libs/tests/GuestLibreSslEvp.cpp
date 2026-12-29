@@ -790,5 +790,10 @@ int main() {
     unsigned int identityDigestSize = 0;
     Require(EVP_DigestFinal_ex_nid_postfix(&identityContext, identityDigest, &identityDigestSize) == 1 && identityDigestSize == 4);
     Require(EVP_MD_CTX_cleanup_nid_postfix(&identityContext) == 1);
+    HmacContext preservedKey{};
+    std::memset(&preservedKey, 0x5a, sizeof(preservedKey));
+    HMAC_CTX_init_nid_postfix(&preservedKey);
+    Require(Field<std::uint32_t>(&preservedKey, 152) == 0x5a5a5a5a);
+    Require(reinterpret_cast<const unsigned char*>(&preservedKey)[156] == 0x5a);
     return 0;
 }
