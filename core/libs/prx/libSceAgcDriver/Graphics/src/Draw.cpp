@@ -472,9 +472,9 @@ bool writesDepthTarget(const State& state) {
     return state.depthWrite || writesStencilTarget(state);
 }
 
-bool samplesAttachedDepth(const Context& context, const State& state, const ShaderResources& resources) {
+bool samplesAttachedDepth(const Context& context, const State& state, const ShaderResources& resources, const RenderOverride& renderOverride) {
     if (!state.depth || !SamplesNativeDepthTarget_nid_no_patch(context, *state.depth, resources.SampledTextures())) return false;
-    Require(!writesDepthTarget(state), "sampling a native multisampled depth target the draw attaches is not implemented while the draw writes it");
+    Require(!writesDepthTarget(state) && !renderOverride.forceDepthWrite, "sampling a native multisampled depth target the draw attaches is not implemented while the draw writes it");
     Require(context.graphicsPipelineLibrary, "sampling a native multisampled depth target the draw attaches requires dynamic rendering");
     return true;
 }
@@ -5739,7 +5739,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots);
         resolved.moved.clear();
     }
-    prepared.samplesDepth = samplesAttachedDepth(context, state, *resources);
+    prepared.samplesDepth = samplesAttachedDepth(context, state, *resources, plan.renderOverride);
     APS5_LOG_CHARS_OUT_DEBUG("Creating Pipeline");
     // The state is copied only when a mask must change.
     auto& masked = prepared.masked;
@@ -5816,6 +5816,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         framebufferOwners.push_back(binding.multisampled ? binding.multisampleOwner : binding.resident);
     }
     Require(!pipeline->ReordersSamples() || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.staged; }), "a partial write of a multisampled packed color target on a device that puts the guest's samples in order is not implemented");
+    Require(!pipeline->ReordersSamples() || !prepared.samplesDepth, "sampling a native multisampled depth target the draw attaches on a device that puts the guest's samples in order is not implemented");
     if (sampleZeroColor) {
         if (pipeline->ReordersSamples()) RefuseSampleZeroColor("the copy is not implemented for a draw that puts the guest's samples in order");
         for (std::size_t index = 0; index < targets.size(); ++index) {
@@ -6700,7 +6701,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         for (const auto& color : state.colors) {
             if (std::ranges::find(sources, color.surfaceAddress) != sources.end()) return miss(DrawRecipeMiss::Proof);
         }
-        samplesDepth = samplesAttachedDepth(context, state, *resources);
+        samplesDepth = samplesAttachedDepth(context, state, *resources, plan.renderOverride);
     }
     CheckBufferAliases(*resources, shaders, state.color, draw.indexAddress, inputs.indexBytes);
     SharedResourceCache().Touch(recipe.key);

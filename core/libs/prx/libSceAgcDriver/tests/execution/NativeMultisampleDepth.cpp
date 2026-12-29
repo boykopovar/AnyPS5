@@ -11,6 +11,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -40,6 +42,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -773,7 +777,7 @@ std::vector<std::uint32_t> DepthFragmentShader() {
     return module.Finalize();
 }
 
-std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bool sampling, float constantDepth = 0.0f) {
+std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bool sampling, float constantDepth = 0.0f, std::uint32_t width = 0u) {
     ShaderRecompiler::SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
     module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
@@ -802,28 +806,44 @@ std::vector<std::uint32_t> DepthFeedbackFragmentShader(std::uint32_t binding, bo
     }
     const auto depth = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassOutput, f32), spv::StorageClassOutput);
     module.AddAnnotation(spv::OpDecorate, depth, spv::DecorationBuiltIn, spv::BuiltInFragDepth);
+    std::vector<std::uint32_t> interfaces{depth};
+    std::uint32_t position = 0u;
+    if (sampling) {
+        position = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassInput, v4), spv::StorageClassInput);
+        module.AddAnnotation(spv::OpDecorate, position, spv::DecorationBuiltIn, spv::BuiltInFragCoord);
+        interfaces.push_back(position);
+    }
     const auto zero = module.Constant(spv::OpConstant, i32, 0u);
-    const auto coordinate = module.Constant(spv::OpConstantComposite, v2, zero, zero);
     const auto main = module.AllocateId();
     module.AddFunction(spv::OpFunction, voidType, main, spv::FunctionControlMaskNone, module.Type(spv::OpTypeFunction, voidType));
     module.AddFunction(spv::OpLabel, module.AllocateId());
     auto value = module.Constant(spv::OpConstant, f32, std::bit_cast<std::uint32_t>(constantDepth));
     if (sampling) {
+        const auto pixel = module.AllocateId(), x = module.AllocateId(), y = module.AllocateId();
+        const auto column = module.AllocateId(), row = module.AllocateId(), coordinate = module.AllocateId();
+        module.AddFunction(spv::OpLoad, v4, pixel, position);
+        module.AddFunction(spv::OpCompositeExtract, f32, x, pixel, 0u);
+        module.AddFunction(spv::OpCompositeExtract, f32, y, pixel, 1u);
+        module.AddFunction(spv::OpConvertFToS, i32, column, x);
+        module.AddFunction(spv::OpConvertFToS, i32, row, y);
+        module.AddFunction(spv::OpCompositeConstruct, v2, coordinate, column, row);
         const auto element = module.AllocateId(), object = module.AllocateId(), fetched = module.AllocateId();
         value = module.AllocateId();
         module.AddFunction(spv::OpAccessChain, module.Type(spv::OpTypePointer, spv::StorageClassUniformConstant, imageType), element, image, zero);
         module.AddFunction(spv::OpLoad, imageType, object, element);
         module.AddFunction(spv::OpImageFetch, v4, fetched, object, coordinate, spv::ImageOperandsSampleMask, zero);
         module.AddFunction(spv::OpCompositeExtract, f32, value, fetched, 0u);
-        const auto pointer = module.AllocateId(), bits = module.AllocateId();
+        const auto rowStart = module.AllocateId(), index = module.AllocateId(), pointer = module.AllocateId(), bits = module.AllocateId();
+        module.AddFunction(spv::OpIMul, i32, rowStart, row, module.Constant(spv::OpConstant, i32, width));
+        module.AddFunction(spv::OpIAdd, i32, index, rowStart, column);
         module.AddFunction(spv::OpBitcast, u32, bits, value);
-        module.AddFunction(spv::OpAccessChain, module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, u32), pointer, output, zero, zero, zero);
+        module.AddFunction(spv::OpAccessChain, module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, u32), pointer, output, zero, zero, index);
         module.AddFunction(spv::OpStore, pointer, bits);
     }
     module.AddFunction(spv::OpStore, depth, value);
     module.AddFunction(spv::OpReturn);
     module.AddFunction(spv::OpFunctionEnd);
-    module.EmitEntryPoint(spv::ExecutionModelFragment, main, "main", {depth});
+    module.EmitEntryPoint(spv::ExecutionModelFragment, main, "main", interfaces);
     module.AddExecutionMode(main, spv::ExecutionModeOriginUpperLeft);
     module.AddExecutionMode(main, spv::ExecutionModeDepthReplacing);
     return module.Finalize();
@@ -1681,10 +1701,48 @@ bool DepthSupported(const Context& context, VkFormat format, std::uint32_t fragm
     return result == VK_SUCCESS && (properties.sampleCounts & fragments) != 0u && (context.limits.framebufferDepthSampleCounts & fragments) != 0u;
 }
 
+void LoadRenderOverride(AgcDriver::VulkanDevice& device, const char* settings) {
+    static std::uint32_t loads = 0u;
+    const auto root = std::filesystem::temp_directory_path() / ("anyps5-native-depth-override-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "hotreload");
+    const auto file = root / "hotreload" / "render_state.txt";
+    {
+        std::ofstream out(file, std::ios::trunc);
+        Require(static_cast<bool>(out), "cannot write the render override file " + file.string());
+        out << settings;
+    }
+    std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() + std::chrono::seconds(++loads));
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    const bool loaded = PollRenderOverride();
+    std::filesystem::current_path(previous);
+    std::filesystem::remove_all(root);
+    Require(loaded, std::string("the render override was not loaded: ") + settings);
+    const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    device.DropGraphicsPipelines();
+}
+
+void CheckReorderedFeedback(const Context& context, State state, const AgcDriver::Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
+    constexpr std::array<std::uint8_t, 4> kept{0xaeu, 0xe6u, 0x2au, 0x62u}, swapped{0xe6u, 0xaeu, 0x62u, 0x2au};
+    state.customSampleLocations = state.sampleLocationGrid = true;
+    for (std::size_t pixel = 0u; pixel < 4u; ++pixel) std::ranges::copy(pixel == 0u || pixel == 3u ? kept : swapped, state.sampleLocations.begin() + pixel * 8u);
+    auto ungridded = context;
+    ungridded.sampleLocationGridSampleCounts &= ~state.samples;
+    const bool located = (context.sampleLocationSampleCounts & state.samples) != 0u && SampleLocationsCompatibleDepth(context, state.depth->format, state.samples);
+    const auto refusal = located ? SampleOrderRefusal(ungridded, state) : std::string("the device has no custom sample locations for the depth target");
+    if (!refusal.empty()) {
+        std::printf("Native depth sampled by draws that reorder its samples not checked: %s\n", refusal.c_str());
+        return;
+    }
+    Require(ReordersSamples(HostSampleLocationsFor(ungridded, state).order), "sample locations that vary between pixels did not reorder the samples");
+    TargetRefuses([&] { AgcDriver::Graphics::Draw(ungridded, state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches on a device that puts the guest's samples in order is not implemented");
+}
+
 void CheckDrawFeedback() {
     const auto device = OpenVulkanTestDevice();
     Require(device != nullptr, "native depth draw feedback requires Vulkan");
     constexpr VkExtent2D extent{5u, 3u};
+    constexpr std::size_t pixels = std::size_t{extent.width} * extent.height;
     constexpr std::uint32_t samples = 4u;
     const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
     TargetMemory memory(depthBytes), metadata(65536u);
@@ -1723,7 +1781,7 @@ void CheckDrawFeedback() {
     device->WaitIdle();
     std::array<std::byte, 1> probe{};
     Require(DepthSurfaceAt(depth.address), "a draw left no resident native depth surface");
-    reader.spirv = DepthFeedbackFragmentShader(binding, true);
+    reader.spirv = DepthFeedbackFragmentShader(binding, true, 0.0f, extent.width);
     reader.variantId = 3u;
     const auto words = DepthSampleWords(depth);
     ShaderRecompiler::DescriptorBinding image{};
@@ -1742,22 +1800,34 @@ void CheckDrawFeedback() {
     stored.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
     stored.descriptorSet = ShaderRecompiler::RuntimeAbi::DescriptorSet;
     stored.count = 1u;
-    stored.guestDescriptor = {static_cast<std::uint32_t>(output.Address()), static_cast<std::uint32_t>((output.Address() >> 32u) & 0xffffu), 16u, 0x31016facu};
+    stored.guestDescriptor = {static_cast<std::uint32_t>(output.Address()), static_cast<std::uint32_t>((output.Address() >> 32u) & 0xffffu), static_cast<std::uint32_t>(pixels * sizeof(float)), 0x31016facu};
     stored.bufferWritten = {true};
     reader.bindings.push_back(std::move(stored));
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &reader, pixelOffset}}};
     const auto requireSampled = [&](float expected, const char* what) {
-        std::memset(output.Data(), 0xa5, 16u);
+        std::array<float, pixels> values{};
+        std::memset(output.Data(), 0xa5, sizeof(values));
         state.depthWrite = false;
+        if (!device->GraphicsPipelineLibraries()) {
+            TargetRefuses([&] { device->Draw(state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches requires dynamic rendering");
+            state.depthWrite = true;
+            return;
+        }
         for (std::uint32_t repeat = 0u; repeat < 2u; ++repeat) device->Draw(state, draw, shaders);
         state.depthWrite = true;
         device->WaitIdle();
-        float value = 0.0f;
-        std::memcpy(&value, output.Data(), sizeof(value));
-        Require(value == expected, std::string("a draw that samples the depth target it attaches read ") + std::to_string(value) + " instead of " + std::to_string(expected) + " after " + what);
+        std::memcpy(values.data(), output.Data(), sizeof(values));
+        for (std::size_t pixel = 0u; pixel < pixels; ++pixel) Require(values[pixel] == expected, std::string("a draw that samples the depth target it attaches read ") + std::to_string(values[pixel]) + " instead of " + std::to_string(expected) + " at pixel " + std::to_string(pixel) + " after " + what);
     };
-    TargetRefuses([&] { device->Draw(state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches is not implemented while the draw writes it");
+    const auto refuseWritten = [&] { TargetRefuses([&] { device->Draw(state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches is not implemented while the draw writes it"); };
+    refuseWritten();
     requireSampled(drawn, "the first draw");
+    state.depthWrite = false;
+    LoadRenderOverride(*device, "force_depth_write=1\n");
+    refuseWritten();
+    LoadRenderOverride(*device, "force_depth_write=0\n");
+    if (device->GraphicsPipelineLibraries()) CheckReorderedFeedback(device->graphicsContext(), state, draw, shaders);
+    state.depthWrite = true;
     ShaderRecompiler::RecompileResult second;
     second.spirv = DepthFeedbackFragmentShader(binding, false, redrawn);
     second.variantId = 4u;
@@ -1790,7 +1860,7 @@ void CheckDrawFeedback() {
     AgcDriver::GuestMemory::Read(tested.address + depthBytes - 1u, probe);
     Require(probe[0] == guestByte(depthBytes - 1u), "a guest read after a depth-test-only draw did not return its guest bytes");
     Require(!DepthSurfaceAt(tested.address), "a guest read left a native depth surface only depth-tested resident");
-    std::puts("Native depth sampled by draws that attach it read-only and kept; refused while the draw writes it; a depth-tested surface retired on guest read");
+    std::puts(device->GraphicsPipelineLibraries() ? "Native depth sampled by draws that attach it read-only and kept; refused while the draw writes it; a depth-tested surface retired on guest read" : "Native depth sampled by draws that attach it refused without graphics pipeline libraries; a depth-tested surface retired on guest read");
 }
 
 void CheckWrittenPublication(std::uint32_t samples, VkExtent2D extent, bool depthOnly, std::uint32_t pipeBankXor) {
@@ -7366,6 +7436,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--fill-over-pending-import") return CheckFillOverPendingImports();
         if (argc == 2 && std::string_view(argv[1]) == "--driver-queued-fill") return CheckDriverPath(true);
         if (argc == 2 && std::string_view(argv[1]) == "--d32-clear-publication") return CheckD32ClearPublication();
+#ifdef _WIN32
+        _putenv_s("APS5_HOT_RELOAD", "1");
+#else
+        setenv("APS5_HOT_RELOAD", "1", 1);
+#endif
         std::unique_ptr<Device> device;
         try { device = std::make_unique<Device>(false, argc == 2 && std::string_view(argv[1]) == "--colour-over-owner"); }
         catch (const std::exception& error) {
@@ -7536,6 +7611,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         CheckDrawFeedback();
+        if (argc == 2 && std::string_view(argv[1]) == "--draw-feedback") return 0;
         if (argc == 1) CheckDepthAttachmentAlias();
         if (argc == 1) CheckStorageAliasRetirement();
         std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex());
