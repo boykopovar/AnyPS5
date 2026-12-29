@@ -923,7 +923,8 @@ def markdown_intervals(result):
               "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
-        worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
+        worker = (f"{table_cell(row['busiest_worker']['thread'])} {row['busiest_worker']['pct']:.0f} %"
+                  if row["busiest_worker"] else "-")
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
         process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
