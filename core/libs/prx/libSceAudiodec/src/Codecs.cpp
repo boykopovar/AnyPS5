@@ -412,7 +412,7 @@ public:
     void Reset() override {
         if (layoutUncertain && hasOpenContext()) return FfmpegDecoder::Reset();
         const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
-        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
+        if (adts && layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
         layouts = createdLayouts;
         sbr = createdSbr;
         tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
