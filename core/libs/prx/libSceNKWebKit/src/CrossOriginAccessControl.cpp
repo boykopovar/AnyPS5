@@ -262,7 +262,7 @@ ExpectedVoidString APS5_VABI _ZN7WebCore25validatePreflightResponseERKNS_15Resou
     if (!accessControlCheckResult.hasValue) return accessControlCheckResult;
     auto result = NKWebKit::PreflightCache::Create(storedCredentialsPolicy, *response);
     if (!result.item) return ExpectedVoidString(std::move(result.error));
-    request->resourceRequestUpdated = true;
+    if (!request->resourceRequestUpdated) request->resourceRequestUpdated = true;
     auto errorDescription = NKWebKit::PreflightCache::ValidateMethodAndHeaders(
         *result.item, request->httpMethod, reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin);
@@ -278,7 +278,7 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     if (!referrer) throw std::invalid_argument("null WTF::String");
     const bool isLongReferrer = referrer->impl && referrer->impl->length > NKWebKit::kMaxReferrerLength;
     const std::optional<String> referrerHeader = isLongReferrer ? NKWebKit::OriginOfLongReferrer_nid_no_patch(*referrer) : *referrer;
-    request->resourceRequestUpdated = true;
+    if (!request->resourceRequestUpdated) request->resourceRequestUpdated = true;
     const String unsafeHeaders =
         NKWebKit::PreflightCache::UnsafeRequestHeaderNames(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin);

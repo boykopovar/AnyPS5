@@ -42,6 +42,7 @@ using ResourceRequestPrograms::ForEachRequestLayout;
 using ResourceRequestPrograms::HTTPBody;
 using ResourceRequestPrograms::IsolatedCopy;
 using ResourceRequestPrograms::IsWebKit610;
+using ResourceRequestPrograms::MarkedRequest;
 using ResourceRequestPrograms::NodeIdentifier;
 using ResourceRequestPrograms::SetModificationTime;
 using ResourceRequestPrograms::SetNodeIdentifier;
@@ -1758,15 +1759,6 @@ static void TestRedirectStatusAndFlag() {
     Clear(redirected);
 }
 
-template<typename Request, bool isBodyUpdated = true>
-alignas(Request) static constexpr std::array<unsigned char, sizeof(Request)> kMarkedRequest = [] {
-    std::array<unsigned char, sizeof(Request)> bytes{};
-    constexpr unsigned marks = isBodyUpdated ? 0b0101 : 0b0001;
-    if constexpr (std::is_same_v<Request, ResourceRequestBase>) bytes[184] = marks;
-    else bytes[180] = marks << 1;
-    return bytes;
-}();
-
 template<typename Request>
 static void TestSizeOfRequest() {
     GuardedPages pages;
@@ -1777,10 +1769,10 @@ static void TestSizeOfRequest() {
     Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(pages.Guard()); }));
     Request unmarked{};
     Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(&unmarked) && unmarked.resourceRequestUpdated);
-    Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(kMarkedRequest<Request>.data()));
-    Require(!HTTPBody(reinterpret_cast<const Request*>(kMarkedRequest<Request>.data())));
+    Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(MarkedRequest<Request>()));
+    Require(!HTTPBody(MarkedRequest<Request>()));
     Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(pages.ReadOnly()); }));
-    Require(ThrowsNotImplemented([&] { HTTPBody(reinterpret_cast<const Request*>(kMarkedRequest<Request, false>.data())); }));
+    Require(ThrowsNotImplemented([&] { HTTPBody(MarkedRequest<Request, false>()); }));
 
     const std::size_t formSize = IsWebKit610() ? 80 : 72;
     unmarked.httpBody = pages.Guard() - formSize;

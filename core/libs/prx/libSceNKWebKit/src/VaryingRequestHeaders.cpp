@@ -181,7 +181,7 @@ bool IsSafeMethod(const String& method) {
 }
 
 LegacySameSiteInfo SameSiteInfoOf(const auto& request) {
-    request.resourceRequestUpdated = true;
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
     return {request.sameSiteDisposition == kSameSiteDispositionSameSite, request.isTopSite, IsSafeMethod(request.httpMethod)};
 }
 
@@ -210,7 +210,7 @@ String CookieRequestHeaderFieldValue(const LegacyCookieJar* cookieJar, const aut
 }
 
 String RequestHeaderField(const auto& request, const String& name) {
-    request.resourceRequestUpdated = true;
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
     return _ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(reinterpret_cast<const HTTPHeaderMap*>(&request.httpHeaderFields), name);
 }
 

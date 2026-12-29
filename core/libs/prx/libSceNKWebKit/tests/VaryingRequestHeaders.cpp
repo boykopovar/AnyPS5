@@ -441,6 +441,13 @@ static void TestVerify() {
     Require(!Verify(&jar, request, {{"Cookie", ""}}) && jarCalls == 6);
     Require(answer.impl->refCount == 2);
 
+    struct {
+        const Layout& base = *ResourceRequestPrograms::MarkedRequest<Layout>();
+    } marked;
+    Require(Collect("Accept", marked) == "[Accept=<null>]" && Collect("Cookie", marked, &jar) == "[Cookie=<null>]");
+    Require(Verify(&jar, marked, {{"Accept", std::nullopt}, {"Cookie", std::nullopt}}));
+    Require(!_ZN7WebCore12SameSiteInfo6createERKNS_15ResourceRequestE(&marked.base).isSafeHTTPMethod);
+
     Vector<LegacyVaryingRequestHeader> headers(1);
     headers.append(LegacyVaryingRequestHeader{Text("Accept"), Text("text/html")});
     constexpr auto verify = &_ZN7WebCore27verifyVaryingRequestHeadersEPKNS_9CookieJarERKN3WTF6VectorISt4pairINS3_6StringES6_ELm0ENS3_15CrashOnOverflowELm16ENS3_10FastMallocEEERKNS_15ResourceRequestE;

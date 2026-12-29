@@ -127,8 +127,10 @@ static ProgramOrigin Origin() {
 struct Preflight {
     LegacyResourceRequestBase base;
 
-    Preflight(const Request& request, const String& referrer)
-        : base(_ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, Origin().Get(), &referrer)) {
+    Preflight(const LegacyResourceRequestBase* request, const String& referrer)
+        : base(_ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(request, Origin().Get(), &referrer)) {
+    }
+    Preflight(const Request& request, const String& referrer) : Preflight(&request.base, referrer) {
     }
     explicit Preflight(const Request& request) : Preflight(request, String()) {
     }
@@ -221,7 +223,10 @@ static void TestFields() {
     Request nullMethod;
     nullMethod.base.httpMethod = String();
     Preflight preflight(nullMethod);
-    Require(preflight.Headers() == "Origin: https://example.com\nAccess-Control-Request-Method: <null>\n");
+    const std::string withoutMethod = "Origin: https://example.com\nAccess-Control-Request-Method: <null>\n";
+    Require(preflight.Headers() == withoutMethod);
+    Preflight marked(ResourceRequestPrograms::MarkedRequest<LegacyResourceRequestBase>(), String());
+    Require(marked.Headers() == withoutMethod);
 }
 
 static void TestCredentials() {

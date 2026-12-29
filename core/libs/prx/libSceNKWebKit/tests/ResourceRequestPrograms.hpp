@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -79,6 +80,20 @@ FormData* HTTPBody(const Request* request) {
     FormData* body = nullptr;
     if (_ZNK7WebCore19ResourceRequestBase8httpBodyEv(&body, request) != &body) throw std::runtime_error("httpBody returned another address");
     return body;
+}
+
+template<typename Request, bool isBodyUpdated = true>
+alignas(Request) inline constexpr std::array<unsigned char, sizeof(Request)> kMarkedRequest = [] {
+    std::array<unsigned char, sizeof(Request)> bytes{};
+    constexpr unsigned marks = isBodyUpdated ? 0b0101 : 0b0001;
+    if constexpr (std::is_same_v<Request, ResourceRequestBase>) bytes[184] = marks;
+    else bytes[180] = marks << 1;
+    return bytes;
+}();
+
+template<typename Request, bool isBodyUpdated = true>
+const Request* MarkedRequest() {
+    return reinterpret_cast<const Request*>(kMarkedRequest<Request, isBodyUpdated>.data());
 }
 
 }  // namespace ResourceRequestPrograms
