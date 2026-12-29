@@ -30,6 +30,8 @@ private:
         std::uint64_t offset = 0;
         std::uint64_t size = 0;
     };
+    void Prepare(VkExtent2D extent);
+
     std::mutex mutex;
     std::deque<Notice> pending;
     std::atomic<bool> waiting{false};
@@ -37,6 +39,7 @@ private:
     Notice active;
     VkExtent2D preparedExtent{};
     OverlayLayout shown;
+    VkExtent2D shownExtent{};
     std::chrono::steady_clock::time_point expires{};
     std::optional<std::chrono::steady_clock::time_point> paused;
     std::uint64_t listener;

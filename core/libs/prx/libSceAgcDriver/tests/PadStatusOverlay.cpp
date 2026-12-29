@@ -371,8 +371,28 @@ void trophyTimingTests() {
     require(overlay.Current(extent, true, false, now) == nullptr, "a trophy notice covered another panel later");
     card = overlay.Current(extent, false, false, now);
     require(card && card->opacity == 1.0f, "the panel used up the trophy notice's time");
+    const auto resize = [&](VkExtent2D size, int width, int margin) {
+        for (int attempt = 0; attempt < 5000; ++attempt) {
+            card = overlay.Current(size, false, false, now);
+            require(card && card->opacity == 1.0f, "a trophy notice blinked during a resize");
+            const int right = static_cast<int>(size.width) - card->bounds.x - card->bounds.width - card->offsetX;
+            if (card->bounds.width == width && right == margin) return;
+            require(right >= 0 && right <= 36, "a trophy notice left the window's corner during a resize");
+            std::this_thread::sleep_for(1ms);
+        }
+        throw std::runtime_error("a resized window did not redraw the trophy notice");
+    };
+    resize({1500, 844}, 391, 28);
+    resize(resized, 500, 36);
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        card = overlay.Current({320, 180}, false, false, now);
+        if (card && card->bounds.width == 83) break;
+        require(!card || card->bounds.x + card->offsetX >= 0, "a trophy notice was drawn outside a smaller window");
+        std::this_thread::sleep_for(1ms);
+    }
+    require(card && card->bounds.width == 83, "a smaller window did not redraw the trophy notice");
     card = next(resized);
-    require(card->bounds.width == 500 && card->opacity == 1.0f, "a resized window did not redraw the trophy notice");
+    resize(resized, 500, 36);
     now += 3500ms;
     card = overlay.Current(resized, false, false, now);
     require(card && card->opacity > 0.0f && card->opacity < 1.0f, "a trophy notice did not fade out at its original time after a resize");

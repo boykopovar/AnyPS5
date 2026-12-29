@@ -170,32 +170,66 @@ TrophyOverlay::~TrophyOverlay() {
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 }
 
+void TrophyOverlay::Prepare(VkExtent2D extent) {
+    try {
+        preparedExtent = extent;
+        preparing = std::async(std::launch::async, [item = active, extent]() mutable {
+            std::string icon;
+            if (!item.package.empty()) {
+                static const auto app = GetAppTitle_nid_postfix();
+                item.unlock.gameTitle = std::string_view(app.value, std::find(std::begin(app.value), std::end(app.value), '\0'));
+                if (item.size && item.size <= 16 * 1024 * 1024) {
+                    std::ifstream file(item.package, std::ios::binary);
+                    file.seekg(static_cast<std::streamoff>(item.offset));
+                    icon.resize(item.size);
+                    if (file.read(icon.data(), static_cast<std::streamsize>(item.size))) item.unlock.icon = icon;
+                }
+            }
+            return DrawTrophy(item.unlock, extent);
+        });
+    } catch (const std::exception&) {
+        return;
+    }
+}
+
 const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, bool performanceVisible, std::chrono::steady_clock::time_point now) {
     using namespace std::chrono_literals;
     if (obstructed) {
         if (!shown.rects.empty() && !paused) paused = now;
         return nullptr;
     }
-    bool resized = false;
     if (!shown.rects.empty()) {
-        resized = preparedExtent.width != extent.width || preparedExtent.height != extent.height;
         if (paused) {
             expires += now - *paused;
             paused.reset();
         }
         const auto remaining = expires - now;
-        if (remaining <= 0s) resized = false;
-        if (!resized && remaining > 0s) {
+        if (remaining > 0s) {
+            if (preparing.valid() && preparing.wait_for(0s) == std::future_status::ready) {
+                try {
+                    shown = preparing.get();
+                    shownExtent = preparedExtent;
+                } catch (const std::exception&) {
+                    shown = {};
+                    return nullptr;
+                }
+                if (shown.rects.empty()) return nullptr;
+            }
+            if (!preparing.valid() && (preparedExtent.width != extent.width || preparedExtent.height != extent.height)) Prepare(extent);
             const auto elapsed = 4600ms - remaining;
             const float fade = std::min(1.0f, std::chrono::duration<float>(std::min(elapsed, remaining)).count() / 0.3f);
             shown.opacity = fade * fade * (3 - 2 * fade);
             const float slide = std::max(0.0f, 1 - std::chrono::duration<float>(elapsed).count() / 0.4f);
             shown.offsetX = static_cast<int>(std::lround(28 * shown.bounds.width / 500.0 * slide * slide));
             if (performanceVisible && PerformanceOverlay::Corner() == OverlayCorner::TopRight) {
-                const int margin = static_cast<int>(extent.width) - shown.bounds.x - shown.bounds.width;
+                const int margin = static_cast<int>(shownExtent.width) - shown.bounds.x - shown.bounds.width;
                 shown.offsetX = margin - shown.bounds.x - shown.offsetX;
+            } else {
+                shown.offsetX += static_cast<int>(extent.width) - static_cast<int>(shownExtent.width);
             }
-            return &shown;
+            const int left = shown.bounds.x + shown.offsetX;
+            const bool fits = left >= 0 && left + shown.bounds.width <= static_cast<int>(extent.width) && shown.bounds.y + shown.bounds.height <= static_cast<int>(extent.height);
+            return fits ? &shown : nullptr;
         }
         shown = {};
     }
@@ -203,6 +237,7 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, 
         if (preparing.wait_for(0s) != std::future_status::ready) return nullptr;
         try {
             shown = preparing.get();
+            shownExtent = preparedExtent;
         } catch (const std::exception&) {
             return nullptr;
         }
@@ -212,33 +247,15 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, 
         }
         return nullptr;
     }
-    if (resized || waiting.load()) {
-        if (!resized) {
-            expires = {};
+    if (waiting.load()) {
+        expires = {};
+        {
             std::lock_guard lock(mutex);
             active = std::move(pending.front());
             pending.pop_front();
             waiting.store(!pending.empty());
         }
-        try {
-            preparedExtent = extent;
-            preparing = std::async(std::launch::async, [item = active, extent]() mutable {
-                std::string icon;
-                if (!item.package.empty()) {
-                    static const auto app = GetAppTitle_nid_postfix();
-                    item.unlock.gameTitle = std::string_view(app.value, std::find(std::begin(app.value), std::end(app.value), '\0'));
-                    if (item.size && item.size <= 16 * 1024 * 1024) {
-                        std::ifstream file(item.package, std::ios::binary);
-                        file.seekg(static_cast<std::streamoff>(item.offset));
-                        icon.resize(item.size);
-                        if (file.read(icon.data(), static_cast<std::streamsize>(item.size))) item.unlock.icon = icon;
-                    }
-                }
-                return DrawTrophy(item.unlock, extent);
-            });
-        } catch (const std::exception&) {
-            return nullptr;
-        }
+        Prepare(extent);
     }
     return nullptr;
 }
