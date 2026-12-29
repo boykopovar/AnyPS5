@@ -3007,8 +3007,7 @@ int main(int argc, char** argv) {
     Require(fopen_nid_postfix(nullptr, "r") == nullptr && errno == 777);
     ExpectFault([] { fopen_nid_postfix("file", nullptr); }, "fopen_nid_postfix");
     ExpectFault([] { fopen_nid_postfix(nullptr, nullptr); }, "fopen_nid_postfix");
-    errno = 777;
-    Require(fopen_nid_postfix("file", reinterpret_cast<const char*>(std::uintptr_t{0x10})) == nullptr && errno == 14);
+    ExpectFault([] { fopen_nid_postfix("file", reinterpret_cast<const char*>(std::uintptr_t{0x10})); }, "fopen_nid_postfix");
     FileStream closed(TemporaryFile::Open());
     closed.Close();
     Require(fflush_nid_postfix(&closed) == -1 && errno == 9);

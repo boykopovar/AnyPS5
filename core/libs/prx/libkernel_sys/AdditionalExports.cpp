@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel_sys/include/AdditionalExports.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -42,7 +43,7 @@ int APS5_VABI __freeze_nid_postfix() {
 }
 
 std::uint64_t APS5_VABI __sceKernelGetGPI_nid_postfix() {
-    return sceKernelGetGPI();
+    return sceKernelGetGPI_nid_no_patch();
 }
 
 int APS5_VABI __sys_debug_init_nid_postfix() {
@@ -107,11 +108,11 @@ int APS5_VABI __sys_kqueueex_nid_postfix() {
 
 int APS5_VABI __sys_nanosleep_nid_postfix(const KernelTimespec* rqtp, KernelTimespec* rmtp) {
     int oldCancelState = 0;
-    scePthreadSetcancelstate(1, &oldCancelState);
-    const int result = sceKernelNanosleep(rqtp, rmtp);
-    scePthreadSetcancelstate(oldCancelState, nullptr);
+    scePthreadSetcancelstate_nid_no_patch(1, &oldCancelState);
+    const int result = sceKernelNanosleep_nid_no_patch(rqtp, rmtp);
+    scePthreadSetcancelstate_nid_no_patch(oldCancelState, nullptr);
     if (result == 0) return 0;
-    *__error_nid_postfix() = result & 0xFFFF;
+    *__error_nid_no_patch() = result & 0xFFFF;
     return -1;
 }
 
@@ -174,14 +175,14 @@ int GuestRandomizedPath_nid_no_patch(const char* set, char* get, std::size_t* le
     constexpr int GuestEfault = 14;
     std::size_t capacity = 0;
     if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
 
-    const char* const path = sceKernelGetFsSandboxRandomWord();
+    const char* const path = sceKernelGetFsSandboxRandomWord_nid_no_patch();
     const std::size_t pathLength = std::strlen(path);
     if (!GuestCopyOut_nid_no_patch(length, &pathLength, sizeof(pathLength))) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
     if (capacity == 0 || pathLength == 0) return 0;
@@ -192,7 +193,7 @@ int GuestRandomizedPath_nid_no_patch(const char* set, char* get, std::size_t* le
     const GuestArena::HostWrite guard(get, output.size());
     if (!guard.Open() || !GuestWritable_nid_no_patch(get, output.size()) ||
         !GuestCopyOut_nid_no_patch(get, output.data(), output.size())) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
     return 0;
@@ -203,10 +204,10 @@ int APS5_VABI __sys_randomized_path_nid_postfix(const char* set, char* get, std:
 }
 
 int GuestRdup_nid_no_patch(int pid, int fd) {
-    if (pid != 0 && pid != getpid_nid_postfix()) {
+    if (pid != 0 && pid != getpid_nid_no_patch()) {
         NotImplemented_nid_no_patch("sys_rdup: a pid other than the caller's and 0");
     }
-    return dup_nid_postfix(fd);
+    return dup_nid_no_patch(fd);
 }
 
 int APS5_VABI __sys_rdup_nid_postfix(int pid, int fd) {
@@ -230,7 +231,7 @@ int APS5_VABI __sys_set_uevt_nid_postfix() {
 }
 
 int GuestSocketClose_nid_no_patch(int s) {
-    return close_nid_postfix(s);
+    return close_nid_no_patch(s);
 }
 
 int APS5_VABI __sys_socketclose_nid_postfix(int s) {
@@ -258,7 +259,7 @@ void APS5_VABI __ubsan_handle_cfi_check_fail_nid_postfix(Ubsan::CfiCheckFailData
 }
 
 int GuestDup2_nid_no_patch(int from, int to) {
-    return dup2_nid_postfix(from, to);
+    return dup2_nid_no_patch(from, to);
 }
 
 int APS5_VABI _dup2_nid_postfix(int from, int to) {
@@ -276,7 +277,7 @@ int GuestExecve_nid_no_patch(const char* path, char* const* argv, char* const* e
     constexpr std::size_t GuestPathMax = 1024;
     constexpr std::size_t GuestArgMax = 262144;
     const auto fail = [](int error) {
-        *__error_nid_postfix() = error;
+        *__error_nid_no_patch() = error;
         return -1;
     };
     const auto gather = [](const char* guest, std::size_t maxLength, std::string& copy) -> int {
@@ -373,7 +374,7 @@ int GuestExecve_nid_no_patch(const char* path, char* const* argv, char* const* e
         std::vector<char*> environmentPointers;
         for (auto& variable : environment) environmentPointers.push_back(variable.data());
         environmentPointers.push_back(nullptr);
-        return execve_nid_postfix(fname.c_str(), argumentPointers.data(), environmentPointers.data());
+        return execve_nid_no_patch(fname.c_str(), argumentPointers.data(), environmentPointers.data());
     }
     return fail(GuestEnoexec);
 }
@@ -397,7 +398,7 @@ int GuestExecvpe_nid_no_patch(const char* name, char* const* argv, char* const* 
     const std::string_view DefaultSearchPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
     const std::string_view ShellPath = "/bin/sh";
     const auto fail = [](int error) {
-        *__error_nid_postfix() = error;
+        *__error_nid_no_patch() = error;
         return -1;
     };
     std::string searchPath;
@@ -425,7 +426,7 @@ int GuestExecvpe_nid_no_patch(const char* name, char* const* argv, char* const* 
     bool accessFailure = false;
     const auto ladder = [&](const std::string& candidate) {
         GuestExecve_nid_no_patch(candidate.c_str(), argv, envp);
-        const int refusal = *__error_nid_postfix();
+        const int refusal = *__error_nid_no_patch();
         switch (refusal) {
         case GuestE2big:
         case GuestEnomem:
@@ -515,17 +516,17 @@ int APS5_VABI adjtime_nid_postfix(const KernelTimeval* delta, KernelTimeval* old
     constexpr int GuestEfault = 14;
     KernelTimeval adjustment{};
     if (delta != nullptr && !GuestCopyIn_nid_no_patch(&adjustment, delta, sizeof(adjustment))) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
     if (delta != nullptr) {
-        *__error_nid_postfix() = GuestEperm;
+        *__error_nid_no_patch() = GuestEperm;
         return -1;
     }
     if (oldDelta != nullptr) {
         const KernelTimeval pending{};
         if (!GuestCopyOut_nid_no_patch(oldDelta, &pending, sizeof(pending))) {
-            *__error_nid_postfix() = GuestEfault;
+            *__error_nid_no_patch() = GuestEfault;
             return -1;
         }
     }
@@ -595,7 +596,7 @@ APS5_EXPORT("2wKjID0iGVM", libkernel_sysUnknown_2wKjID0iGVM_nid_no_patch);
 int APS5_VABI libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(KernelModule handle, const void* address) {
     ModuleInfo info{};
     info.st_size = sizeof(info);
-    if (sceKernelGetModuleInfo(handle, &info) != 0) return 0;
+    if (sceKernelGetModuleInfo_nid_no_patch(handle, &info) != 0) return 0;
     const auto value = reinterpret_cast<std::uintptr_t>(address);
     const ModuleSegmentInfo* code = nullptr;
     for (std::uint32_t index = 0; index < info.segment_count; ++index) {
@@ -1739,7 +1740,7 @@ int APS5_VABI sceKernelGetCpuCoreClock() {
 }
 
 int APS5_VABI sceKernelGetGenuineProsperoSystemSwVersion(SceKernelProsperoSystemSwVersion* version) {
-    return sceKernelGetProsperoSystemSwVersion_nid_postfix(version);
+    return sceKernelGetProsperoSystemSwVersion_nid_no_patch(version);
 }
 
 int APS5_VABI sceKernelGetNandInfo() {
@@ -1751,7 +1752,7 @@ int APS5_VABI sceKernelGetPackageInfo() {
 }
 
 int APS5_VABI sceKernelGetProsperoCompiledSdkVersionByPid(int pid, std::int32_t* version) {
-    if (pid != getpid_nid_postfix() && pid != -1 && pid != 0) return SCE_KERNEL_ERROR_ESRCH;
+    if (pid != getpid_nid_no_patch() && pid != -1 && pid != 0) return SCE_KERNEL_ERROR_ESRCH;
     return sceKernelGetProsperoCompiledSdkVersion(version);
 }
 
@@ -1766,7 +1767,7 @@ int APS5_VABI sceKernelGetPs4CompiledSdkVersion(std::int32_t* version) {
 }
 
 int APS5_VABI sceKernelGetPs4CompiledSdkVersionByPid(int pid, std::int32_t* version) {
-    if (pid != getpid_nid_postfix() && pid != -1 && pid != 0) return SCE_KERNEL_ERROR_ESRCH;
+    if (pid != getpid_nid_no_patch() && pid != -1 && pid != 0) return SCE_KERNEL_ERROR_ESRCH;
     return sceKernelGetPs4CompiledSdkVersion(version);
 }
 
