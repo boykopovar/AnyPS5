@@ -59,6 +59,11 @@ public:
         const auto run = std::prev(next);
         return address < run->second.end && run->second.hasNoAccess;
     }
+
+    void UseLargeZeroViews(bool use) {
+        std::lock_guard lock(mutex);
+        largeZeroViews = use;
+    }
 #endif
 
     void* Reserve(void* address, std::size_t bytes) {
@@ -137,14 +142,17 @@ public:
 
     void MapZero(void* address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
+        if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(zeroViewBytes), nullptr)) == nullptr) fail("create the read-only zero guest pages");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         const auto end = start + bytes;
         reset(start, bytes);
-        for (auto cursor = start; cursor < end; cursor += pageBytes) {
-            if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
-            if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
-            remember(zeroViews, cursor, cursor + pageBytes);
+        const auto largest = largeZeroViews ? zeroViewBytes : pageBytes;
+        for (auto cursor = start; cursor < end;) {
+            const auto size = std::min(end - cursor, largest - cursor % largest);
+            if (size != end - cursor && !VirtualFree(reinterpret_cast<void*>(cursor), size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest view");
+            mapZeroView(cursor, size);
+            remember(zeroViews, cursor, cursor + size);
+            cursor += size;
         }
     }
 
@@ -404,7 +412,7 @@ public:
     bool HandleRead(std::uintptr_t address) {
         if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
-        if (!views.contains(address & ~(pageBytes - 1))) return false;
+        if (!views.contains(address & ~(pageBytes - 1)) && rangeEnd(zeroViews, address) == 0) return false;
         return readable(query(address));
     }
 
@@ -1776,6 +1784,7 @@ private:
         return bits;
     }
 
+    static constexpr std::size_t zeroViewBytes = 0x200000;
     struct SharedPage {
         std::array<std::uint64_t, subpages> generation = [] {
             std::array<std::uint64_t, subpages> initial{};
@@ -1989,6 +1998,50 @@ private:
         if (!map(section, GetCurrentProcess(), reinterpret_cast<void*>(base), offset, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0)) fail("map a run of shared guest pages");
     }
 
+    void mapZeroView(std::uintptr_t base, std::size_t bytes) {
+        if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(base), 0, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map a read-only zero guest view");
+    }
+
+    struct ViewPart {
+        std::uintptr_t base;
+        std::uintptr_t end;
+        DWORD protection;
+        bool committed;
+    };
+
+    static std::vector<ViewPart> viewParts(std::uintptr_t start) {
+        std::vector<ViewPart> parts;
+        for (auto cursor = start;;) {
+            const auto part = query(cursor);
+            if (reinterpret_cast<std::uintptr_t>(part.AllocationBase) != start) return parts;
+            const auto end = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
+            parts.push_back({cursor, end, part.Protect, part.State == MEM_COMMIT});
+            cursor = end;
+        }
+    }
+
+    static void protectSplitView(const std::vector<ViewPart>& parts, std::uintptr_t at) {
+        for (const auto& part : parts) {
+            if (!part.committed) continue;
+            for (const auto [from, to] : {std::pair{part.base, std::min(part.end, at)}, std::pair{std::max(part.base, at), part.end}}) {
+                DWORD previous;
+                if (from < to && !VirtualProtect(reinterpret_cast<void*>(from), to - from, part.protection, &previous)) fail("protect a split run of shared guest pages");
+            }
+        }
+    }
+
+    void breakZeroView(std::uintptr_t at) {
+        if (rangeEnd(zeroViews, at) == 0) return;
+        const auto start = reinterpret_cast<std::uintptr_t>(query(at).AllocationBase);
+        if (start == at) return;
+        const auto parts = viewParts(start);
+        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(start), MEM_PRESERVE_PLACEHOLDER)) fail("unmap a read-only zero guest view to split it");
+        if (!VirtualFree(reinterpret_cast<void*>(start), at - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder of a read-only zero guest view");
+        mapZeroView(start, at - start);
+        mapZeroView(at, parts.back().end - at);
+        protectSplitView(parts, at);
+    }
+
     void breakView(std::uintptr_t at) {
         const auto memory = query(at);
         if (memory.State == MEM_FREE || memory.Type != MEM_MAPPED) return;
@@ -1996,21 +2049,8 @@ private:
         if (start == at) return;
         const auto first = views.find(start);
         if (first == views.end()) return;
-        struct Part {
-            std::uintptr_t base;
-            std::uintptr_t end;
-            DWORD protection;
-            bool committed;
-        };
-        std::vector<Part> parts;
-        auto stop = start;
-        for (;;) {
-            const auto part = query(stop);
-            if (part.AllocationBase != memory.AllocationBase) break;
-            const auto partEnd = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
-            parts.push_back({stop, partEnd, part.Protect, part.State == MEM_COMMIT});
-            stop = partEnd;
-        }
+        const auto parts = viewParts(start);
+        const auto stop = parts.back().end;
         const auto section = first->second.section;
         const auto offset = first->second.offset;
         std::vector<unsigned char> saved;
@@ -2024,13 +2064,7 @@ private:
         split(start, at - start);
         mapRun(start, at - start, section->handle, offset);
         mapRun(at, stop - at, section->handle, offset + (at - start));
-        for (const auto& part : parts) {
-            if (!part.committed) continue;
-            for (const auto [from, to] : {std::pair{part.base, std::min(part.end, at)}, std::pair{std::max(part.base, at), part.end}}) {
-                DWORD previous;
-                if (from < to && !VirtualProtect(reinterpret_cast<void*>(from), to - from, part.protection, &previous)) fail("protect a split run of shared guest pages");
-            }
-        }
+        protectSplitView(parts, at);
         const auto* before = saved.data();
         for (auto it = views.lower_bound(start); it != views.end() && it->first < stop; ++it) {
             std::uint8_t written = 0;
@@ -2343,6 +2377,8 @@ private:
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        breakZeroView(address);
+        breakZeroView(end);
         forget(zeroViews, address, end);
         forgetClean(address, end);
         forgetArmed(address, end);
@@ -2484,6 +2520,7 @@ private:
     std::map<std::uintptr_t, std::size_t> splitAliases;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
+    bool largeZeroViews = std::getenv("APS5_NO_LARGE_ZERO_VIEWS") == nullptr;
     std::atomic<std::uint64_t> aliasSerial{1};
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};

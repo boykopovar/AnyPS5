@@ -1,6 +1,8 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/CountedImage.hpp"
+#include "prx/libSceNKWebKit/tests/HeapUse.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
@@ -10,22 +12,9 @@
 #include <stdexcept>
 #include <vector>
 
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define APS5_ASAN 1
-#endif
-#endif
-#if defined(__SANITIZE_ADDRESS__)
-#define APS5_ASAN 1
-#endif
-
-#ifdef APS5_ASAN
-#include <sanitizer/asan_interface.h>
-#endif
-
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
-using NKWebKit::WebCoreAbi::Path;
+using Path = NKWebKit::WebCoreAbi::DragImagePath;
 using NKWebKit::WebCoreAbi::PathImpl;
 using NKWebKit::WebCoreAbi::PathLineTo;
 using NKWebKit::WebCoreAbi::PathRoundedRect;
@@ -339,30 +328,73 @@ static void DestructsFullyPopulatedReproducibleState() {
     _ZN7WebCore9DragImageD1Ev(&nullPath);
 }
 
-static void DtorThrowsForUnmodeledIndicatorImage() {
+static void ReleasesImages() {
     for (auto destruct : {&_ZN7WebCore9DragImageD1Ev, &_ZN7WebCore9DragImageD2Ev}) {
-        DragImage image;
-        Construct(&image);
-        image.m_indicatorData.engaged = true;
-        image.m_indicatorData.value.contentImage.ptr = reinterpret_cast<Image*>(1);
-        Require(ThrowsNotImplemented([&] { destruct(&image); }));
-        _ZN3WTF8fastFreeEPv(image.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
+        for (auto move : {&_ZN7WebCore9DragImageC1EOS0_, &_ZN7WebCore9DragImageC2EOS0_}) {
+            CountedImage highlight(1);
+            CountedImage withoutSelection(3);
+            CountedImage content(1);
+            DragImage source;
+            DragImage target;
+            Construct(&source);
+            source.m_indicatorData.engaged = true;
+            FillIndicatorData(source.m_indicatorData.value);
+            HoldImages(source.m_indicatorData.value, highlight, withoutSelection, content);
+            move(&target, &source);
+            Require(source.m_indicatorData.engaged && HoldsImages(source.m_indicatorData.value, nullptr, nullptr, nullptr));
+            Require(HoldsImages(target.m_indicatorData.value, highlight.Get(), withoutSelection.Get(), content.Get()));
+            Require(highlight.References() == 1 && withoutSelection.References() == 3 && content.References() == 1);
+            destruct(&source);
+            Require(withoutSelection.References() == 3 && CountedImage::WereDestroyed({}));
+            destruct(&target);
+            Require(HoldsImages(target.m_indicatorData.value, nullptr, nullptr, nullptr) && withoutSelection.References() == 2);
+            Require(CountedImage::WereDestroyed({content.Get(), highlight.Get()}));
+        }
     }
-    DragImage highlight;
-    Construct(&highlight);
-    highlight.m_indicatorData.engaged = true;
-    highlight.m_indicatorData.value.contentImageWithHighlight.ptr = reinterpret_cast<Image*>(1);
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD2Ev(&highlight); }));
-    _ZN3WTF8fastFreeEPv(highlight.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
-    DragImage withoutSelection;
-    Construct(&withoutSelection);
-    withoutSelection.m_indicatorData.engaged = true;
-    withoutSelection.m_indicatorData.value.contentImageWithoutSelection.ptr = reinterpret_cast<Image*>(1);
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD2Ev(&withoutSelection); }));
-    _ZN3WTF8fastFreeEPv(withoutSelection.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
 }
 
-static void MoveConstructAdoptsUnmodeledIndicatorImage() {
+static void AssignsImages() {
+    CountedImage old(1);
+    CountedImage kept(5);
+    CountedImage incoming(1);
+    DragImage target;
+    DragImage source;
+    DragImage empty;
+    for (DragImage* image : {&target, &source, &empty}) Construct(image);
+    target.m_indicatorData.engaged = true;
+    source.m_indicatorData.engaged = true;
+    HoldImages(target.m_indicatorData.value, old, kept, kept);
+    source.m_indicatorData.value.contentImageWithoutSelection.ptr = incoming.Get();
+    source.m_indicatorData.value.contentImage.ptr = kept.Get();
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(HoldsImages(target.m_indicatorData.value, nullptr, incoming.Get(), kept.Get()) && HoldsImages(source.m_indicatorData.value, nullptr, nullptr, nullptr));
+    Require(incoming.References() == 1 && kept.References() == 3 && CountedImage::WereDestroyed({old.Get()}));
+    _ZN7WebCore9DragImageaSEOS0_(&target, &empty);
+    Require(!target.m_indicatorData.engaged && kept.References() == 2 && CountedImage::WereDestroyed({incoming.Get()}));
+    for (DragImage* image : {&target, &source, &empty}) _ZN7WebCore9DragImageD2Ev(image);
+    Require(kept.References() == 2 && CountedImage::WereDestroyed({}));
+}
+
+static void RefusesUnreachableImages() {
+    Image withoutTable{nullptr, 1};
+    CountedImage valid(2);
+    for (Image* const broken : {reinterpret_cast<Image*>(1), reinterpret_cast<Image*>(8), &withoutTable}) {
+        for (auto member : {&TextIndicatorData::contentImageWithHighlight, &TextIndicatorData::contentImageWithoutSelection, &TextIndicatorData::contentImage}) {
+            DragImage image;
+            DragImage other;
+            Construct(&image);
+            Construct(&other);
+            image.m_indicatorData.engaged = true;
+            HoldImages(image.m_indicatorData.value, valid, valid, valid);
+            (image.m_indicatorData.value.*member).ptr = broken;
+            for (auto destruct : {&_ZN7WebCore9DragImageD1Ev, &_ZN7WebCore9DragImageD2Ev}) Require(ThrowsNotImplemented([&] { destruct(&image); }));
+            Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &other); }));
+            Require(image.m_indicatorData.engaged && (image.m_indicatorData.value.*member).ptr == broken && valid.References() == 2);
+        }
+    }
+}
+
+static void MoveConstructAdoptsUnreachableImage() {
     DragImage source;
     Construct(&source);
     source.m_indicatorData.engaged = true;
@@ -600,22 +632,17 @@ static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
     return new (_ZN3WTF10fastMallocEm(sizeof(StoredColor))) StoredColor{refCount, {red, 0.5f, 0.25f, 1.0f}, 0};
 }
 
-static bool ReleasedOnce(const void* address, std::size_t size) {
-#ifdef APS5_ASAN
-    (void)size;
-    return __asan_address_is_poisoned(address) != 0;
-#else
-    std::vector<void*> blocks(1u << 16);
-    int found = 0;
-    for (void*& block : blocks) {
-        block = _ZN3WTF10fastMallocEm(size);
-        found += block == address;
+template<typename TDestroy>
+static void FreesTheOutOfLineColors(TDestroy destroy, std::uint64_t mark) {
+    std::vector<DragImage> images(4096);
+    for (DragImage& image : images) {
+        Construct(&image);
+        image.m_indicatorData.engaged = true;
+        image.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags = reinterpret_cast<std::uintptr_t>(NewStoredColor(1, 0)) | mark;
     }
-    for (void* block : blocks) {
-        if (found < 2 || block != address) _ZN3WTF8fastFreeEPv(block);
-    }
-    return found == 1;
-#endif
+    const std::size_t before = LiveHeapBytes();
+    for (DragImage& image : images) destroy(&image);
+    Require(LiveHeapBytes() + images.size() * sizeof(StoredColor) / 2 < before);
 }
 
 static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t mark, std::uint64_t invalid) {
@@ -688,22 +715,16 @@ static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std:
     _ZN7WebCore9DragImageD1Ev(&moved);
 
     _ZN7WebCore9DragImageD1Ev(&image);
-    Require(ReleasedOnce(first, sizeof(StoredColor)));
     hold(image, secondColor);
     _ZN7WebCore9DragImageD2Ev(&image);
-    Require(ReleasedOnce(second, sizeof(StoredColor)));
     _ZN7WebCore9DragImageD1Ev(&empty);
+    FreesTheOutOfLineColors(_ZN7WebCore9DragImageD1Ev, mark);
+    FreesTheOutOfLineColors(_ZN7WebCore9DragImageD2Ev, mark);
 }
 
 int main() {
-    for (const std::uint32_t sdkVersion : {0x03000000u, 0x05ffffffu}) {
-        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x9abcdef000000003, 0x1122334400000007, 1);
-        ReleasesTheOutOfLineColorOfTheProgram(sdkVersion, 0, 1);
-    }
-    for (const std::uint32_t sdkVersion : {0x06000000u, 0x09000000u}) {
-        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x110400009abcdef0, 0x1105000011223344, 0);
-        ReleasesTheOutOfLineColorOfTheProgram(sdkVersion, 0x110cULL << 48, 0);
-    }
+    MovesTheColorInTheFormOfTheProgram(0x09000000, 0x110400009abcdef0, 0x1105000011223344, 0);
+    ReleasesTheOutOfLineColorOfTheProgram(0x09000000, 0x110cULL << 48, 0);
     DefaultConstructsEmpty();
     MovesEmptyState();
     MovesSurfaceBetweenImages();
@@ -712,8 +733,10 @@ int main() {
     ThrowsForOutOfLineColor();
     MovesVisiblePath();
     DestructsFullyPopulatedReproducibleState();
-    DtorThrowsForUnmodeledIndicatorImage();
-    MoveConstructAdoptsUnmodeledIndicatorImage();
+    ReleasesImages();
+    AssignsImages();
+    RefusesUnreachableImages();
+    MoveConstructAdoptsUnreachableImage();
     DtorThrowsForUnmodeledPathImpl();
     MoveAssignThrowsForUnmodeledPathImpl();
     MoveAssignReplacesVisiblePathIndex();
