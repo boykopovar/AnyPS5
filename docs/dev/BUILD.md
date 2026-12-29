@@ -139,6 +139,8 @@ Use [`tools/ctest_bundle.py`](../../tools/ctest_bundle.py) to collect a CTest in
 
 The release workflow runs `python tools/package_release.py --docs docs/user --output dist --revision <commit>`. It publishes the English `README.md`, `USAGE.md`, `INPUT_MAPPING.md` and `run-report.md` as separate files. The archives `README.translations.zip`, `USAGE.translations.zip` and `INPUT_MAPPING.translations.zip` group translations by language, for example `pt-BR/README.md`. Translated run reports accompany their usage guides. Links point to the release commit.
 
+With `BUILD_TESTING=ON` and Python available, the daily-tag workflow tests require Node.js. The self-hosted Linux Build job installs Node.js 24, matching `actions/github-script`; a missing Node executable fails these tests instead of silently skipping their JavaScript checks.
+
 ## Web converter releases
 
 The Release workflow builds the web converter and the Linux and Windows libraries from the same commit. It tests the converter and publishes its frontend and WASM files as `web-<tag>.zip`, with the tag and commit recorded in `web-release.json`.
