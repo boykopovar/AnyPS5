@@ -74,6 +74,7 @@ struct SpirvTargetOptions {
     bool inlineNanRepairs = false;
     bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
+    bool laneFromInvocationIndex = false;
 };
 
 struct SpirvEmitInfo {
