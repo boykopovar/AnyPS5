@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/include/FloatSizeExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -305,6 +306,7 @@ static void NullPointers() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     FloatSizeFromIntSize();
     NullPointers();
     Grammar();
