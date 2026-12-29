@@ -139,10 +139,10 @@ const Expectation Kept[] = {
 };
 
 template<typename Request>
-void TestClean() {
+void TestClean(bool updated) {
     for (unsigned keep = 0; keep < 256; ++keep) {
         auto* request = FilledRequest<Request>(json);
-        request->resourceRequestUpdated = keep % 2;
+        request->resourceRequestUpdated = updated;
         Clean(request, static_cast<std::uint8_t>(keep));
         for (const auto& expectation : Kept)
             Require(Header(*request, expectation.name) == ((keep & expectation.bit) || IsKeptByProgram(expectation.name) ? expectation.value : "<null>"));
@@ -154,7 +154,7 @@ void TestClean() {
         Require(Header(*request, HTTPHeaderName::Accept) == "text/html");
         const bool keepsAll = std::ranges::all_of(Kept, [&](const auto& expectation) { return (keep & expectation.bit) || IsKeptByProgram(expectation.name); });
         Require(request->platformRequestUpdated == (keepsAll && !HasFetchMetadata()));
-        Require(request->allowCookies && request->resourceRequestUpdated == (keep % 2 || !keepsAll || HasFetchMetadata()));
+        Require(request->allowCookies && request->resourceRequestUpdated == (updated || !keepsAll || HasFetchMetadata()));
     }
 }
 
@@ -256,7 +256,8 @@ void TestUpdateRejects() {
 
 int main() {
     ResourceRequestPrograms::ForEachRequestLayout([]<typename Request>() {
-        TestClean<Request>();
+        TestClean<Request>(false);
+        TestClean<Request>(true);
         TestCleanContentType<Request>();
         TestCleanReleasesAtoms<Request>();
         TestCleanWithoutFetchMetadata<Request>();

@@ -1204,7 +1204,9 @@ static void TestSetAsIsolatedCopy() {
         ReleaseRequest(unmarkedDestination);
 
         auto emptySource = MakeRequest<Request>();
+        destination.resourceRequestUpdated = false;
         _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&destination, &emptySource);
+        Require(destination.resourceRequestUpdated);
         auto& keptArray = *reinterpret_cast<Vector<String>*>(&destination.responseContentDispositionEncodingFallbackArray);
         Require(keptArray.size == 2 && keptArray.capacity == 2);
         Require(keptArray.buffer[0].impl != &first && TextOf(keptArray.buffer[0].impl) == "utf-8");
