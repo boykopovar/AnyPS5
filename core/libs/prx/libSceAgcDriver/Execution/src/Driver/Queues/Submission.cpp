@@ -924,6 +924,7 @@ void Driver::reserveOutputs(Submission& submission, const std::map<std::uint32_t
             if (flip != eopFlips.end()) {
                 require(submission.queue == 0, "EOP flips on async queues are not implemented");
                 require(eopTokens.insert(token).second, "EOP flip token repeated in a submission");
+                flip->second.request->Submitted();
                 submission.flips.emplace(cursor, flip->second.request);
                 submission.flipHandles.emplace(cursor, flip->second.info.handle);
             }
