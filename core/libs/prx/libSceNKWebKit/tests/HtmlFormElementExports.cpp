@@ -2,6 +2,8 @@
 
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 
+#include <thread>
+
 namespace {
 
 using namespace NKWebKit;
@@ -92,6 +94,13 @@ void TestFormAutofill() {
     Require(_ZNK7WebCore15HTMLFormElement12autocompleteEv(ById(*document, "space")) == on && _ZNK7WebCore15HTMLFormElement12autocompleteEv(ById(*document, "near")) == on);
     Require(_ZNK7WebCore15HTMLFormElement12autocompleteEv(CreateWith(*document, ElementName::HTML_form, NodeName::autocompleteAttr, String()).Get()) == on);
     Require(_ZNK7WebCore15HTMLFormElement12autocompleteEv(CreateWith(*document, ElementName::HTML_form, NodeName::autocompleteAttr, WtfAbi::MakeString(u"off")).Get()) == off);
+    std::thread([&] {
+        const auto own = Parse(u"<form id=none></form><form id=off autocomplete=Off></form>");
+        const AtomString* ownOn = _ZNK7WebCore15HTMLFormElement12autocompleteEv(ById(*own, "none"));
+        const AtomString* ownOff = _ZNK7WebCore15HTMLFormElement12autocompleteEv(ById(*own, "off"));
+        Require(ownOn != on && ownOn->string.impl == WtfAbi::AtomFrom("on").impl && ownOff != off && ownOff->string.impl == WtfAbi::AtomFrom("off").impl);
+    }).join();
+    Require(_ZNK7WebCore15HTMLFormElement12autocompleteEv(ById(*document, "none")) == on && on->string.impl == WtfAbi::AtomFrom("on").impl);
 }
 
 void TestControlAutofill() {
