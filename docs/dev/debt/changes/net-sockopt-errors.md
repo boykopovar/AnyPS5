@@ -10,7 +10,7 @@
 
 ## change [sceNetSetsockopt socket-level options]
 
-- [sceNetSetsockopt and sceNetGetsockopt options the console has](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a PS5 (firmware 13.59, payload process) accepts socket-level options this library does not model, and they still fail with `EOPNOTSUPP` here: `0x1`, `0x40`, `0x400`, `0x800`, `0x2000`, `0x20000` (`SO_USECRYPTO`, set in PPSA02225, on sockets other than P2P), `0x1003`, `0x1004`, `0x1017`, `0x1108`, `0x1201` (`SO_POLICY`, set in PPSA01494, PPSA21564, PPSA30839, PPSA31162) and `0x1203` both ways, `0x1011` to `0x1013` and `0x1107` on get, `0x4000`, `0x8000` and `0x1202` on set. `SO_NBIO` reads back `1` and `0x10000` the stored value, not the console's flag bits `0x100` and `0x10000`. Unmeasured: `0x40000` (`SO_USESIGNATURE`), let through so peer sockets reach it, levels on raw sockets, `IPPROTO_UDP` on IPv6 datagram sockets, and option numbers outside the scanned ranges, which get `ENOPROTOOPT`.
+- [sceNetSetsockopt and sceNetGetsockopt options the console has](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - reading `0x20000` (on sockets other than P2P), `0x1017`, `0x1108`, `0x1201`, `0x1203`, `0x1011` to `0x1013` and `0x1107` fails with `EOPNOTSUPP`, where a PS5 succeeds; on a new socket they all read 0 (firmware 11.60, through libkernel). `0x1`, `0x40`, `0x400`, `0x800`, `0x2000`, `SO_SNDLOWAT` (`0x1003`) and `SO_RCVLOWAT` (`0x1004`), and `0x4000` and `0x8000` on set, run libkernel's option code with the gaps its entries list, and are only stored: `SO_TIMESTAMP` (`0x400`) and `SO_BINTIME` (`0x2000`) add no control message to `sceNetRecvmsg`; the values the console reads back for them are measured only through libkernel. Unmeasured: setting `0x40000` (`SO_USESIGNATURE`), let through so peer sockets reach it, levels on raw sockets, `IPPROTO_UDP` on IPv6 datagram sockets, and option numbers outside the scanned ranges, which get `ENOPROTOOPT`.
 
 ## change [SO_REUSEADDR, SO_REUSEPORT and SO_BROADCAST readback]
 
@@ -23,3 +23,7 @@
 ## change [SO_TYPE and SO_ACCEPTCONN]
 
 - [SO_TYPE and SO_ACCEPTCONN](../../../core/libs/prx/libSceNet/Export.cpp) read the guest socket type and listening flag, with bit-valued listening results and truncated output following FreeBSD 11.4's [sogetopt](https://github.com/freebsd/freebsd-src/blob/releng/11.4/sys/kern/uipc_socket.c#L2667-L2693), without PS5 verification.
+
+## add Silent stubs
+
+- [sceNetSetsockopt options accepted without effect](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - the value is dropped, what the options do on a PS5 is unknown, and no data is encrypted for `0x20000` (`SO_USECRYPTO`, set in PPSA02225). `SO_POLICY` (`0x1201`) is set in PPSA01494, PPSA21564, PPSA30839 and PPSA31162. The results follow payload processes on a PS5: `sceNetSetsockopt` on firmware 13.59 ([#18108](https://github.com/boykopovar/AnyPS5/pull/18108)) and, only for what that run left out (value 2, most values on UDP, all but 1 for `0x1017`), libkernel's `setsockopt` on 11.60 ([#33224](https://github.com/boykopovar/AnyPS5/pull/33224)). IPv4 TCP and UDP sockets were tried with -1, 0, 1, 2, 4 and 0x100. `0x20000`, `0x1108` and `0x1202` take any integer, because all six succeeded. Any other value of `0x1201`, `0x1203` and `0x1017`, and any other socket, was not measured and still fails with `EOPNOTSUPP`.

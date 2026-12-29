@@ -236,6 +236,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     std::array<std::uint32_t, 8> local{};
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
+    const auto gcnArrayDepth = gcn ? ShaderRecompiler::GcnImageArrayDepth(local[6]) : 0u;
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
     ClearIgnoredTextureFields(local);
@@ -421,6 +422,9 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         result.gcnPitch = ShaderRecompiler::GcnImagePitch(gcnTiling);
         result.gcnPow2Pad = ShaderRecompiler::GcnImagePow2Pad(gcnTiling);
         result.gcnLinearGeneral = ShaderRecompiler::GcnImageTilingIndex(gcnTiling) == 31u;
+        if (dimension == TextureDimension::k1DArray || dimension == TextureDimension::k2DArray) result.gcnAllocatedSlices = std::max(gcnArrayDepth, depth + 1u);
+        if (dimension == TextureDimension::kCube) result.gcnAllocatedSlices = std::max(gcnArrayDepth * 6u, depth + 1u);
+        if (result.gcnAllocatedSlices == 1u) result.gcnAllocatedSlices = 0u;
         requireDescribed(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width");
     }
     result.linearPitch = linearPitch;
@@ -497,7 +501,8 @@ std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& r
     const bool array = resource.dimension == TextureDimension::k2DArray;
     Require(((resource.dimension == TextureDimension::k2D || array) && resource.samples == 1u) || (multisampled && resource.samples >= 2u && resource.samples <= 16u && std::has_single_bit(resource.samples)), "only 2D, 2D array and multisampled 2D surfaces have a texture descriptor encoding");
     Require(resource.mipCount >= 1u && resource.mipCount <= 16u && (resource.allocatedMipCount == 0u || resource.allocatedMipCount == resource.mipCount) && resource.baseLevel <= resource.lastLevel && resource.lastLevel < resource.mipCount && (array ? resource.baseArray <= resource.depthOrLastArray && resource.depthOrLastArray <= 0x1fffu : resource.depthOrLastArray == 0u && resource.baseArray == 0u), "the surface's mip levels or array slices have no texture descriptor encoding");
-    Require((!multisampled || resource.mipCount == 1u) && resource.dccAddress == 0u && resource.minLod == 0u && !resource.iterate256 && resource.bcSwizzle == 0u && resource.linearPitch == 0u, "only single-level multisampled surfaces and surfaces without metadata have a texture descriptor encoding");
+    Require((!multisampled || (resource.mipCount == 1u && resource.dccAddress == 0u)) && resource.minLod == 0u && !resource.iterate256 && resource.bcSwizzle == 0u && resource.linearPitch == 0u, "only single-level multisampled surfaces without metadata and single-sample surfaces without metadata other than DCC keys have a texture descriptor encoding");
+    Require((resource.dccAddress & 0xffu) == 0u && (resource.dccAddress >> 8u) <= 0xffffffffffull, "the surface's DCC key address has no texture descriptor encoding");
     Require(resource.width >= 1u && resource.width <= 0x4000u && resource.height >= 1u && resource.height <= 0x4000u && resource.format < 0x200u, "the surface's extent or format has no texture descriptor encoding");
     const auto xorMask = resource.tileMode == TextureTileMode::kS4KBX || resource.tileMode == TextureTileMode::kD4KBX ? 0xfffull : 0xffffull;
     Require(XorSwizzleMode(resource.tileMode) != 0 ? (resource.baseAddress & xorMask) == 0 && (resource.pipeBankXor & ~xorMask) == 0 : resource.pipeBankXor == 0, "the surface's pipe and bank XOR has no texture descriptor encoding");
@@ -530,6 +535,11 @@ std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& r
     words[3] = resource.dstSelX | (resource.dstSelY << 3u) | (resource.dstSelZ << 6u) | (resource.dstSelW << 9u) | (resource.baseLevel << 12u) | (lastLevel << 16u) | (tileMode << 20u) | ((multisampled ? 14u : array ? 13u : 9u) << 28u);
     words[4] = resource.depthOrLastArray | (resource.baseArray << 16u);
     words[5] = (multisampled ? sampleLevel : resource.mipCount - 1u) << 4u;
+    if (resource.dccAddress != 0u) {
+        const auto keys = resource.dccAddress >> 8u;
+        words[6] = (resource.dccPipeAligned ? 1u << 19u : 0u) | (1u << 21u) | (resource.dccAlphaOnMsb ? 1u << 22u : 0u) | (static_cast<std::uint32_t>(keys & 0xffu) << 24u);
+        words[7] = static_cast<std::uint32_t>(keys >> 8u);
+    }
     return words;
 }
 

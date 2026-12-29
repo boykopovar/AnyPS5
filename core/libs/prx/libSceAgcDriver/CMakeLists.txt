@@ -3,13 +3,15 @@ if(BUILD_TESTING)
             tests/PreparationInputs.cpp
             Execution/src/Driver/Shaders/ShaderDiagnostics.cpp
             ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestSerializer.cpp)
+    include(${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/RequestFields.cmake)
+    add_request_fields(agc_preparation_inputs_tests ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestFields)
     target_include_directories(agc_preparation_inputs_tests PRIVATE
             ${LIBS_INCLUDE_DIR}
             $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(agc_preparation_inputs_tests PRIVATE libc libkernel)
     configure_windows_unwind(agc_preparation_inputs_tests)
-    foreach(mode enabled disabled selected failure failure-only concurrent write-failure capture-write-failure)
+    foreach(mode enabled disabled selected failure failure-only concurrent write-failure capture-write-failure clock-on clock-off clock-capture)
         add_test(NAME agc_preparation_inputs_${mode} COMMAND agc_preparation_inputs_tests ${mode})
         set_tests_properties(agc_preparation_inputs_${mode} PROPERTIES TIMEOUT 20)
         if(WIN32)
@@ -17,6 +19,9 @@ if(BUILD_TESTING)
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endforeach()
+    set_tests_properties(agc_preparation_inputs_clock-on PROPERTIES ENVIRONMENT "APS5_PAUSE_CLOCK_FOR_PIPELINES=1;APS5_FRAME_CAPTURE=")
+    set_tests_properties(agc_preparation_inputs_clock-off PROPERTIES ENVIRONMENT "APS5_PAUSE_CLOCK_FOR_PIPELINES=0;APS5_FRAME_CAPTURE=")
+    set_tests_properties(agc_preparation_inputs_clock-capture PROPERTIES ENVIRONMENT "APS5_PAUSE_CLOCK_FOR_PIPELINES=0;APS5_FRAME_CAPTURE=1")
 endif()
 
 function(ensure_agc_glslang)
@@ -360,6 +365,23 @@ foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-
     )
     list(APPEND agcSampleOrderShaderHeaders ${agcSampleOrderShaderHeader})
 endforeach()
+foreach(agcSampleZeroColorVariant IN ITEMS "R8;r8ui" "R16;r16ui" "R32;r32ui" "RG32;rg32ui" "RGBA32;rgba32ui")
+    list(GET agcSampleZeroColorVariant 0 agcSampleZeroColorName)
+    list(GET agcSampleZeroColorVariant 1 agcSampleZeroColorFormat)
+    set(agcSampleZeroColorShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/SampleZeroColor.comp)
+    set(agcSampleZeroColorShaderSpv ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}.spv)
+    set(agcSampleZeroColorShaderHeader ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcSampleZeroColorShaderHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DTEXEL_FORMAT=${agcSampleZeroColorFormat} -o "${agcSampleZeroColorShaderSpv}" "${agcSampleZeroColorShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcSampleZeroColorShaderSpv} -DOUTPUT=${agcSampleZeroColorShaderHeader}
+            -DSYMBOL=SAMPLE_ZERO_COLOR_${agcSampleZeroColorName}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcSampleZeroColorShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcSampleZeroColorShaderHeaders ${agcSampleZeroColorShaderHeader})
+endforeach()
 foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" "Linear;frag;1;0" "SmoothFragCoord;frag;0;1" "LinearFragCoord;frag;1;1")
     list(GET agcBarycentricProbeVariant 0 agcBarycentricProbeName)
     list(GET agcBarycentricProbeVariant 1 agcBarycentricProbeExtension)
@@ -380,7 +402,7 @@ foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" 
     )
     list(APPEND agcBarycentricProbeShaderHeaders ${agcBarycentricProbeShaderHeader})
 endforeach()
-foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed)
+foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed Nibble NibbleTruncated)
     string(TOUPPER "${agcFirstSampleClass}" agcFirstSampleSymbol)
     set(agcFirstSampleShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/FirstSample.frag)
     set(agcFirstSampleShaderSpv ${agcTextureDetileGeneratedDir}/FirstSample${agcFirstSampleClass}.spv)
@@ -438,6 +460,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePipelineCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayBuffer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayFormat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HmdOutput.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostHdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/DeviceAccess.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Diagnostics.cpp
@@ -488,6 +511,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Queues/StallPrompt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Queues/SubmissionRing.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Queues/WorkerAffinity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/OffsetLift.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/OffsetTwins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/ShaderDiagnostics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/ShaderRegistry.cpp
@@ -501,6 +525,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/WorkerSampler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostAllocator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceTrace.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ProfileOutput.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceTraceThread.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
@@ -512,18 +537,27 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportSources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostMemorySplit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportVulkan.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Profiles.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ProfilesApply.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderDeviceProfile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Pm4.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/NanSpeculationCounters.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ResultWarnings.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubmissionCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameRecorder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PipelineVariantTraceFile.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OpenXr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16FmaProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/LaneOperationProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/StartupProbeCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -558,6 +592,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryBudget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PlaceholderImages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Recorder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/LabelDemand.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/QueueSubmitter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ParallelCompare.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderInputState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderResources.cpp
@@ -587,11 +623,13 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PassHazards.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RecordingPool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleOrder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleZeroColor.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/StagedMerge.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarrierBatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
         ${agcSampleOrderShaderHeaders}
+        ${agcSampleZeroColorShaderHeaders}
         ${agcBarycentricProbeShaderHeaders}
         ${agcTextureDetileShaderHeader}
         ${agcReadbackHeaders}
@@ -626,6 +664,44 @@ set(agcDriverSources
 )
 
 find_package(Git QUIET)
+set(agcEnvironmentReference ${CMAKE_SOURCE_DIR}/docs/dev/ENVIRONMENT.md)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${agcEnvironmentReference})
+file(READ ${agcEnvironmentReference} agcEnvironmentText)
+string(REGEX MATCHALL "(^|\n)\\|[ \t]*`(APS5|ANYPS5)_[A-Za-z0-9_]+`[ \t]*\\|[^|\n]*\\|" agcFeatureRows "${agcEnvironmentText}")
+set(agcFeatureNames)
+foreach(agcFeatureRow IN LISTS agcFeatureRows)
+    string(REGEX REPLACE "^.*`((APS5|ANYPS5)_[A-Za-z0-9_]+)`.*$" "\\1" agcFeatureName "${agcFeatureRow}")
+    string(REGEX REPLACE "^.*`[ \t]*\\|([^|]*)\\|$" "\\1" agcFeatureKind "${agcFeatureRow}")
+    string(STRIP "${agcFeatureKind}" agcFeatureKind)
+    string(REPLACE "\\" "\\\\" agcFeatureKind "${agcFeatureKind}")
+    string(REPLACE "\"" "\\\"" agcFeatureKind "${agcFeatureKind}")
+    if(NOT DEFINED agcFeatureKind_${agcFeatureName})
+        list(APPEND agcFeatureNames ${agcFeatureName})
+        set(agcFeatureKind_${agcFeatureName} "${agcFeatureKind}")
+    elseif(agcFeatureKind MATCHES "(^|[ ,])(path|identifier)([ ,]|$)")
+        set(agcFeatureKind_${agcFeatureName} "${agcFeatureKind}")
+    endif()
+endforeach()
+list(SORT agcFeatureNames)
+list(LENGTH agcFeatureNames agcFeatureSwitchCount)
+set(agcFeatureSwitchList "")
+foreach(agcFeatureName IN LISTS agcFeatureNames)
+    string(APPEND agcFeatureSwitchList "    {\"${agcFeatureName}\", \"${agcFeatureKind_${agcFeatureName}}\"},\n")
+endforeach()
+file(CONFIGURE OUTPUT ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/BootFeatureSwitches.hpp CONTENT [=[
+#pragma once
+
+#include <array>
+
+#include "prx/libSceAgcDriver/Execution/include/HostReport.hpp"
+
+namespace AgcDriver {
+
+inline constexpr std::array<BootFeatureSwitch, @agcFeatureSwitchCount@> BootFeatureSwitches{{
+@agcFeatureSwitchList@}};
+
+}
+]=] @ONLY)
 set(agcTraceRevisionHeader ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/TraceRevision.hpp)
 add_custom_target(agc_trace_revision
         COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader} -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
@@ -638,8 +714,49 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.
 )
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
 
+set(agcStartupProbeVersionInputs
+        Execution/include/Float16ConversionProbe.hpp
+        Execution/src/Float16ConversionProbe.cpp
+        Execution/include/Float16FmaProbe.hpp
+        Execution/src/Float16FmaProbe.cpp
+        Execution/include/Float16NanProbe.hpp
+        Execution/src/Float16NanProbe.cpp
+        Execution/include/Float32FlushControl.hpp
+        Execution/include/FloatFlushProbe.hpp
+        Execution/src/FloatFlushProbe.cpp
+        Execution/include/FloatProbeTolerance.hpp
+        Execution/src/FloatProbeTolerance.cpp
+        Execution/include/FragmentBarycentricProbe.hpp
+        Execution/src/FragmentBarycentricProbe.cpp
+        Execution/include/ImageViewMinLodProbe.hpp
+        Execution/src/ImageViewMinLodProbe.cpp
+        Execution/include/LaneOperationProbe.hpp
+        Execution/src/LaneOperationProbe.cpp
+        Execution/include/StartupProbeCache.hpp
+        Execution/src/StartupProbeCache.cpp
+        Graphics/shaders/BarycentricProbe.vert
+        Graphics/shaders/BarycentricProbe.frag
+)
+set(agcStartupProbeVersionDeps)
+foreach(agcProbeInput IN LISTS agcStartupProbeVersionInputs)
+    list(APPEND agcStartupProbeVersionDeps "${CMAKE_CURRENT_SOURCE_DIR}/${agcProbeInput}")
+endforeach()
+string(JOIN " " agcStartupProbeVersionInputArg ${agcStartupProbeVersionInputs})
+set(agcStartupProbeVersionSource "${CMAKE_CURRENT_BINARY_DIR}/generated/StartupProbeSourceVersion.cpp")
+add_custom_command(
+        OUTPUT "${agcStartupProbeVersionSource}"
+        COMMAND ${CMAKE_COMMAND}
+                "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DOUTPUT=${agcStartupProbeVersionSource}"
+                "-DINPUTS=${agcStartupProbeVersionInputArg}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/StartupProbeVersion.cmake"
+        DEPENDS ${agcStartupProbeVersionDeps} "${CMAKE_CURRENT_SOURCE_DIR}/StartupProbeVersion.cmake"
+        VERBATIM
+)
+
 add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${agcDriverSources}
+        "${agcStartupProbeVersionSource}"
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
 
@@ -648,6 +765,7 @@ target_include_directories(libSceAgcDriver PRIVATE
         ${agcTextureDetileGeneratedRoot}
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
         ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_OPENXR_INCLUDE_DIR}
         ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
 )
 
@@ -842,6 +960,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
+            OR agcExecutionTestName STREQUAL "LabelDemandIdle"
+            OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
             OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
@@ -980,6 +1100,20 @@ endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
 
 if(BUILD_TESTING)
+    if(MINGW)
+        target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
+        target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
+    endif()
+    add_library(agc_guest_memory_test_objects OBJECT
+            Execution/src/GuestMemory.cpp
+            Execution/src/ProfileOutput.cpp
+            Graphics/src/RuntimeSwitches.cpp
+            Execution/src/PerformanceTraceThread.cpp
+    )
+    target_include_directories(agc_guest_memory_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_guest_memory_test_objects PRIVATE shader_recompiler_agc_driver libc)
+    set_target_properties(agc_guest_memory_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
     foreach(agcTestFragment IN LISTS agcTestFragments)
@@ -1047,7 +1181,8 @@ if(BUILD_TESTING)
 
     add_test(NAME agc_driver_split_table_call_driver_gpu_rounds COMMAND agc_driver_split_table_call_driver_tests)
     add_test(NAME agc_driver_split_table_call_driver_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --cpu-rounds)
-    set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_split_table_call_driver_async COMMAND agc_driver_split_table_call_driver_tests --async)
+    set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds agc_driver_split_table_call_driver_async PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 60 SKIP_RETURN_CODE 77)
     set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds PROPERTIES PASS_REGULAR_EXPRESSION "a batch of [0-9]+ rounds ran [1-9][0-9]*.*split table call driver test passed")
     set_tests_properties(agc_driver_split_table_call_driver_cpu_rounds PROPERTIES FAIL_REGULAR_EXPRESSION "rounds selected on the GPU")
     add_test(NAME agc_driver_split_table_call_driver_wide_table COMMAND agc_driver_split_table_call_driver_tests --wide-table)
@@ -1059,17 +1194,16 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_split_table_call_driver_long_callees COMMAND agc_driver_split_table_call_driver_tests --long-callees)
     add_test(NAME agc_driver_split_table_call_driver_table_sequence COMMAND agc_driver_split_table_call_driver_tests --table-sequence)
     add_test(NAME agc_driver_split_table_call_driver_table_sequence_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --table-sequence --cpu-rounds)
-    add_test(NAME agc_driver_split_table_call_driver_targets_at COMMAND agc_driver_split_table_call_driver_tests --targets-at)
-    add_test(NAME agc_driver_split_table_call_driver_targets_over COMMAND agc_driver_split_table_call_driver_tests --targets-over)
+    add_test(NAME agc_driver_split_table_call_driver_many_targets COMMAND agc_driver_split_table_call_driver_tests --many-targets)
     add_test(NAME agc_driver_split_table_call_driver_written_before_skipped COMMAND agc_driver_split_table_call_driver_tests --written-before)
     add_test(NAME agc_driver_split_table_call_driver_two_sites COMMAND agc_driver_split_table_call_driver_tests --two-sites)
     add_test(NAME agc_driver_split_table_call_driver_two_sites_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --two-sites --cpu-rounds)
     add_test(NAME agc_driver_split_table_call_driver_two_sites_far COMMAND agc_driver_split_table_call_driver_tests --two-sites-far)
     add_test(NAME agc_driver_split_table_call_driver_two_sites_scc COMMAND agc_driver_split_table_call_driver_tests --two-sites-scc)
-    set(splitTableCallDriverModes agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_over agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_misaligned_callee agc_driver_split_table_call_driver_straight_over_skipped agc_driver_split_table_call_driver_long_callees agc_driver_split_table_call_driver_table_sequence agc_driver_split_table_call_driver_table_sequence_cpu_rounds agc_driver_split_table_call_driver_targets_at agc_driver_split_table_call_driver_targets_over agc_driver_split_table_call_driver_written_before_skipped agc_driver_split_table_call_driver_two_sites agc_driver_split_table_call_driver_two_sites_cpu_rounds agc_driver_split_table_call_driver_two_sites_far agc_driver_split_table_call_driver_two_sites_scc)
+    set(splitTableCallDriverModes agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_over agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_misaligned_callee agc_driver_split_table_call_driver_straight_over_skipped agc_driver_split_table_call_driver_long_callees agc_driver_split_table_call_driver_table_sequence agc_driver_split_table_call_driver_table_sequence_cpu_rounds agc_driver_split_table_call_driver_many_targets agc_driver_split_table_call_driver_written_before_skipped agc_driver_split_table_call_driver_two_sites agc_driver_split_table_call_driver_two_sites_cpu_rounds agc_driver_split_table_call_driver_two_sites_far agc_driver_split_table_call_driver_two_sites_scc)
     set_tests_properties(${splitTableCallDriverModes} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 120 SKIP_RETURN_CODE 77)
     set_tests_properties(agc_driver_split_table_call_driver_straight_over_skipped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SKIP_REFUSED_DISPATCHES=1" PASS_REGULAR_EXPRESSION "APS5_SKIP_REFUSED_DISPATCHES: skipping the dispatches that use shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ calls a target loaded from a table at program counter 0x4c, but its call table holds 65 distinct targets, more than the 64 that are linked")
-    set_tests_properties(agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_targets_at PROPERTIES PASS_REGULAR_EXPRESSION "split table call driver test passed")
+    set_tests_properties(agc_driver_split_table_call_driver_wide_table agc_driver_split_table_call_driver_wide_table_cpu_rounds agc_driver_split_table_call_driver_straight_at agc_driver_split_table_call_driver_many_targets PROPERTIES PASS_REGULAR_EXPRESSION "split table call driver test passed")
     set_tests_properties(agc_driver_split_table_call_driver_written_before_skipped PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_SKIP_REFUSED_DISPATCHES=1;APS5_GROUP_CAPTURE_ALL_QUEUES=1" PASS_REGULAR_EXPRESSION "split table call driver test passed" FAIL_REGULAR_EXPRESSION "APS5_SKIP_REFUSED_DISPATCHES: skipping")
     set_tests_properties(agc_driver_split_table_call_driver_two_sites_scc PROPERTIES PASS_REGULAR_EXPRESSION "split table call driver test passed" FAIL_REGULAR_EXPRESSION "merged into one")
     set_tests_properties(agc_driver_split_table_call_driver_two_sites_far PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: the table callees of the call at program counter 0x00000044 lands out of the 16-bit branch range" FAIL_REGULAR_EXPRESSION "merged into one|continuation branch")
@@ -1079,9 +1213,9 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_split_table_call_driver_straight_over PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ calls a target loaded from a table at program counter 0x4c, but its call table holds 65 distinct targets, more than the 64 that are linked, and the call neither splits")
     set_tests_properties(agc_driver_split_table_call_driver_misaligned_callee PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ splits the call to a target loaded from a table at program counter 0x4c, but its callee address 0x[0-9a-f]+ is not dword aligned")
     set_tests_properties(agc_driver_split_table_call_driver_long_callees PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ splits the call to a target loaded from a table at program counter 0x4c, but its call table's 68 distinct targets hold more than 67108864 bytes of callee code. at most 67108864 are split")
-    set_tests_properties(agc_driver_split_table_call_driver_targets_over PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ splits the call to a target loaded from a table at program counter 0x4c, but its call table holds 2049 distinct targets. at most 2048 are split")
+    set_tests_properties(agc_driver_split_table_call_driver_async PROPERTIES PASS_REGULAR_EXPRESSION "table 1: [1-9][0-9]* dispatches skipped while the part pipelines built.*table 2: [1-9][0-9]* dispatches skipped while the part pipelines built.*table 3: 0 dispatches skipped while the part pipelines built.*split table call driver test passed")
     if(WIN32)
-        set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds ${splitTableCallDriverModes} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds agc_driver_split_table_call_driver_async ${splitTableCallDriverModes} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
     add_test(NAME agc_driver_lookahead_recompile_refusal_skipped COMMAND agc_driver_lookahead_recompile_refusal_tests)
@@ -1155,6 +1289,7 @@ if(AGC_BUILD_VISUAL_TEST)
             ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include
             ${CMAKE_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+            ${ANYPS5_OPENXR_INCLUDE_DIR}
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
     )
 
@@ -1221,6 +1356,9 @@ configure_windows_unwind(agc_shader_replay)
 
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
+        tools/PassRecorder.cpp
+        tools/PassStream.cpp
+        tools/WordCloseness.cpp
         Execution/src/FrameCapture.cpp
 )
 target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
@@ -1385,8 +1523,20 @@ endif()
 
 if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
-    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
+    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths|_private_graphics|_deleted_file)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
+    get_directory_property(agcStartupProbeTests TESTS)
+    set(agcExcludedStartupProbeTests)
+    foreach(agcTest IN LISTS agcStartupProbeTests)
+        if(agcTest MATCHES "^(agc_driver_float16_conversion_probe(_spirv)?|agc_driver_float16_fma_probe(_spirv)?|agc_driver_float16_nan_probe(_spirv)?|agc_driver_gcn_device_startup_probes|agc_driver_lane_operations(_startup)?|agc_startup_probe_cache)$")
+            list(APPEND agcExcludedStartupProbeTests "${agcTest}")
+        endif()
+    endforeach()
+    list(REMOVE_ITEM agcStartupProbeTests ${agcExcludedStartupProbeTests})
+    set_property(TEST ${agcStartupProbeTests} APPEND PROPERTY ENVIRONMENT "APS5_STARTUP_PROBE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/startup-probe-cache")
+    if(agcExcludedStartupProbeTests)
+        set_property(TEST ${agcExcludedStartupProbeTests} APPEND PROPERTY ENVIRONMENT "APS5_STARTUP_PROBE_CACHE=")
+    endif()
 endif()
 
 add_test_executable(agc_run_report_shader_failure_tests EXCLUDE_FROM_ALL tests/RunReportShaderFailure.cpp)

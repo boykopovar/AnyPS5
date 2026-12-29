@@ -1,8 +1,11 @@
 import contextlib
 import io
+import json
 import os
+import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -63,6 +66,8 @@ class ImportEvidenceTests(unittest.TestCase):
                     self.checks.append(check | {"id": len(self.checks) + 1, "app": {"slug": "github-actions"}})
             elif path == "actions/workflows/build.yml":
                 return {"id": 7}
+            elif path == "actions/workflows/build-manual.yml":
+                return {"id": 11}
             elif path == f"actions/runs/14/attempts/{self.run['run_attempt']}/jobs?per_page=100":
                 return {"jobs": self.jobs, "total_count": len(self.jobs)}
             elif path == "pulls/4":
@@ -90,7 +95,7 @@ class ImportEvidenceTests(unittest.TestCase):
                 self.fail(path)
 
         with patch.dict(os.environ, GITHUB_REPOSITORY="example/project"), patch.object(evidence, "api", api), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as self.output:
             self.writes = writes
             evidence.report_imports(self.run, publish)
         self.assertTrue(all(write["status"] == "completed" for write in writes))
@@ -234,9 +239,10 @@ class ImportEvidenceTests(unittest.TestCase):
         self.assert_verdict("failure", "Failed on Linux")
 
     def dispatch(self):
-        self.run.update(event="workflow_dispatch", head_sha=BASE, head_branch="main", head_repository=self.repo)
+        self.run.update(event="workflow_dispatch", head_sha=BASE, head_branch="main", head_repository=self.repo,
+                        name="Manual build", path=".github/workflows/build-manual.yml", workflow_id=11)
         for job in self.jobs:
-            job["head_sha"] = BASE
+            job.update(head_sha=BASE, name="build / " + job["name"])
         self.gate.append(f"PR #8 at {OTHER} merged into main at {BASE}")
         for i in (2, 3):
             self.logs[i][2:4] = ["PR_NUMBER: 4 8", f"PR_HEAD: {HEAD} {OTHER}"]
@@ -250,6 +256,18 @@ class ImportEvidenceTests(unittest.TestCase):
         self.assertIn("checkout mismatch", self.render()[0]["summary"])
         self.gate.append(self.gate[0])
         self.assertEqual(self.render(), [])
+
+    def test_a_manual_run_counts_only_from_the_manual_workflow(self):
+        self.dispatch()
+        for update in (dict(name="Build"), dict(path=".github/workflows/build.yml"), dict(workflow_id=7),
+                       dict(event="pull_request")):
+            with patch.dict(self.run, update):
+                self.assertEqual(self.render(), [])
+        with patch.dict(self.jobs[3], name="linux"):
+            self.assertEqual(self.render(), [])
+            self.assertEqual(self.output.getvalue(), "No check: the job name 'linux' does not start with 'build / '.\n")
+        self.assertEqual(len(self.render()), 1)
+        self.assertNotIn("No check", self.output.getvalue())
 
     def test_batch_wiring_on_a_non_target(self):
         self.dispatch()
@@ -384,6 +402,49 @@ class ImportEvidenceTests(unittest.TestCase):
                 evidence.preview("14")
             self.assertEqual(command.call_args.args[0], ["gh", "api", f"repos/{repository}/actions/runs/14"])
             report.assert_called_once_with({"id": 14}, False)
+
+    def test_workflow_run_event_requests_utf8_explicitly(self):
+        event = {"workflow_run": {"id": 14, "run_attempt": 1}}
+        build = subprocess.CompletedProcess([], 0, stdout=b'{"id": 14, "run_attempt": 2}')
+        with tempfile.TemporaryDirectory() as directory:
+            event_path = Path(directory) / "event.json"
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH=str(event_path),
+                            GITHUB_REPOSITORY="example/project"), \
+                    patch.object(sys, "argv", [evidence.__file__]), \
+                    patch.object(Path, "read_text", autospec=True, return_value=json.dumps(event)) as read_text, \
+                    patch.object(subprocess, "run", return_value=build) as command:
+                runpy.run_path(evidence.__file__, run_name="__main__")
+        read_text.assert_called_once_with(event_path, encoding="utf-8")
+        command.assert_called_once()
+
+    def test_workflow_run_event_decodes_non_ascii_branch_without_utf8_mode(self):
+        env = {**os.environ, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+        probe = subprocess.run([sys.executable, "-I", "-X", "utf8=0", "-c",
+                                "import locale; print(locale.getpreferredencoding(False))"],
+                               env=env, capture_output=True, timeout=10)
+        if probe.stdout.decode("ascii", "replace").strip().lower().replace("-", "") == "utf8":
+            self.skipTest("needs a non-UTF-8 host locale")
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            event.write_bytes(json.dumps({"action": "completed", "workflow_run": {
+                "id": 14, "run_attempt": 1, "head_branch": "fix/修-🐍😀"}}, ensure_ascii=False).encode("utf-8"))
+            driver = "\n".join([
+                "import runpy, subprocess, sys",
+                "original_run = subprocess.run",
+                "def fake_run(command, **options):",
+                "    if command[0] != 'gh':",
+                "        return original_run(command, **options)",
+                "    print('API ' + command[2], flush=True)",
+                "    return subprocess.CompletedProcess(command, 0, stdout=b'{\"id\": 14, \"run_attempt\": 2}', stderr=b'')",
+                "subprocess.run = fake_run",
+                "runpy.run_path(sys.argv[1], run_name='__main__')",
+            ])
+            result = subprocess.run([sys.executable, "-I", "-X", "utf8=0", "-c", driver, evidence.__file__, str(event)],
+                                    env=env | {"GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event),
+                                               "GITHUB_REPOSITORY": "example/project"},
+                                    capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stdout.decode("utf-8").strip(), "API repos/example/project/actions/runs/14")
 
     def test_preview_reports_errors_without_a_traceback(self):
         for error, message in ((subprocess.CalledProcessError(1, "gh", stderr=b"gh: Not Found (HTTP 404)\n"),

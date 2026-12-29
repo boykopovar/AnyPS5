@@ -3,6 +3,7 @@
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include "ExecutionHelpers.hpp"
+#include "ImplicitSampleFixture.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -18,6 +19,7 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Slots = 16;
+constexpr std::uint32_t SampleSlot = 13;
 alignas(256) std::array<std::uint32_t, 64 * Slots> Output{};
 
 alignas(256) constexpr std::array<std::uint32_t, 84> Wave32Code{
@@ -83,11 +85,15 @@ std::array<std::uint32_t, 13> Expected(std::uint32_t lane, std::uint32_t waveSiz
     };
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code, bool sampled = false) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(output.begin(), output.end(), userData.begin() + 4);
+    if (sampled) {
+        AddImplicitSampleUserData(userData);
+        code = WithImplicitSample(code, SampleSlot * 4u);
+    }
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -102,16 +108,18 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span
     device.WaitIdle();
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code) {
-    Dispatch(device, waveSize, code);
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code, bool sampled = false) {
+    Dispatch(device, waveSize, code, sampled);
+    const std::string name = "narrow subgroup exchange wave" + std::to_string(waveSize) + (sampled ? " with an implicit sample" : "");
     for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
         const auto expected = Expected(lane, waveSize);
         for (std::size_t slot = 0; slot < expected.size(); ++slot) {
             const auto actual = Output[lane * Slots + slot];
-            Require(actual == expected[slot], "narrow subgroup exchange wave" + std::to_string(waveSize) + " lane " + std::to_string(lane) + " " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
+            Require(actual == expected[slot], name + " lane " + std::to_string(lane) + " " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
         }
+        if (sampled) Require(Output[lane * Slots + SampleSlot] == ExpectedImplicitSample(device.Target()), name + " lane " + std::to_string(lane) + " image_sample is " + Hex(Output[lane * Slots + SampleSlot]) + ", expected " + Hex(ExpectedImplicitSample(device.Target())));
     }
-    std::printf("narrow subgroup exchange wave%u: one wave on %u-lane host subgroups passed\n", waveSize, device.Target().subgroupSize);
+    std::printf("%s: one wave on %u-lane host subgroups passed\n", name.c_str(), device.Target().subgroupSize);
 }
 
 void RunFallback(AgcDriver::VulkanDevice& device, std::uint32_t waveSize) {
@@ -135,6 +143,8 @@ int main() {
         }
         Run(*device, 32u, Wave32Code);
         Run(*device, 64u, Wave64Code);
+        Run(*device, 32u, Wave32Code, true);
+        Run(*device, 64u, Wave64Code, true);
         RunFallback(*device, 32u);
         RunFallback(*device, 64u);
         return 0;

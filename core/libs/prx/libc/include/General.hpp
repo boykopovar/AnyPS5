@@ -28,11 +28,13 @@ extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
 extern "C" void CxaFinalize_nid_no_patch(void* dsoHandle);
+extern "C" bool StopAtRejectedSign_nid_no_patch(const char* str, char** endptr);
 extern "C" bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base);
 extern "C" const char* NanSubjectEnd_nid_no_patch(const char* text);
 extern "C" bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bool setError);
 double SonyStrtodHost_nid_no_patch(const char* str, char** end);
 float SonyStrtofHost_nid_no_patch(const char* str, char** end);
+float SonyWideStofHost_nid_no_patch(const char* text, char** end, std::int64_t pten);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);
@@ -59,6 +61,7 @@ extern "C" int CopyGuestPath_nid_no_patch(const char* source, std::string& desti
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path);
 extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved);
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept;
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
@@ -161,8 +164,10 @@ struct PthreadSyncForwards_nid_no_patch {
     int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
     void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
     void (APS5_VABI* cleanupPop)(int);
+    bool (*reapRaised)();
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
+extern "C" void ReapRaisedDeliveries_nid_no_patch();
 
 #define APS5_INVALID_ARG_EX throw std::invalid_argument(std::string(__func__) + ": invalid argument")
 

@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -178,22 +179,22 @@ static void* OriginalBufferBase(const Apr::CommandBufferObject* buffer, void* ba
     return base;
 }
 
-static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes) {
+static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes, std::uint16_t clearFlags = 0) {
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     const int capacity = EnsureCommandCapacity(buffer, bytes);
     if (capacity != 0) return capacity;
     std::memcpy(buffer->base + buffer->offset, command, bytes);
     buffer->offset += bytes;
     ++buffer->numCommands;
-    buffer->recording |= Apr::HostEncoded;
+    buffer->recording = static_cast<std::uint16_t>((buffer->recording | Apr::HostEncoded) & ~clearFlags);
     return 0;
 }
 
 template<class TCommand>
-static int AppendCommand(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, TCommand command) {
+static int AppendCommand(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, TCommand command, std::uint16_t clearFlags = 0) {
     if (!buffer) return static_cast<int>(0x80020016);
     command.header = {opcode, sizeof(command)};
-    return Append(buffer, &command, sizeof(command));
+    return Append(buffer, &command, sizeof(command), clearFlags);
 }
 
 static bool ValidCounter(std::uint32_t counter) {
@@ -236,15 +237,6 @@ static std::uint32_t ReadFileBytes(std::uint64_t offset) {
     return offset < 0x100000000ull ? 20u : 24u;
 }
 
-static int AppendRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint32_t fileId, const void* destination, std::uint64_t size, std::uint64_t offset) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (opcode != Apr::Opcode::ReadFile && (buffer->recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
-    Apr::ReadFileCommand command{{opcode, sizeof(command)}, fileId, 0, reinterpret_cast<std::uint64_t>(destination), size, offset};
-    const int result = Append(buffer, &command, sizeof(command));
-    if (result == 0) buffer->recording |= Apr::ScatterGatherValid;
-    return result;
-}
-
 static std::uint64_t NopBytes(std::uint32_t dwords) {
     return std::uint64_t{dwords} * 4u;
 }
@@ -258,6 +250,26 @@ static void RequireWritableObject(Apr::CommandBufferObject* buffer, std::optiona
     if (UsableObject(buffer)) return;
     guard.emplace(buffer, sizeof(Apr::CommandBufferObject));
     if (!guard->Open() || !UsableObject(buffer)) GuestFault_nid_no_patch(function);
+}
+
+static int RequireRecordable(Apr::CommandBufferObject* buffer, std::optional<GuestArena::HostWrite>& guard, const char* function) {
+    if (!buffer) GuestFault_nid_no_patch(function);
+    Apr::CommandBufferObject local{};
+    if (CopyGuestIn(local, buffer) && !local.base) return SCE_KERNEL_ERROR_EPERM;
+    RequireWritableObject(buffer, guard, function);
+    return 0;
+}
+
+static int AppendScatterRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const void* destination, std::uint64_t size, std::uint64_t offset, std::uint32_t bytes, const char* function) {
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
+    if ((buffer->recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
+    const auto address = reinterpret_cast<std::uint64_t>(destination);
+    const Apr::CompactReadFileScatterCommand command{
+        static_cast<std::uint32_t>(opcode) | static_cast<std::uint32_t>(address >> 32u) << 8u | (bytes == sizeof(command) ? Apr::CompactWideOffset : 0u),
+        static_cast<std::uint32_t>(size - 1u), static_cast<std::uint32_t>(address),
+        static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(offset >> 32u)};
+    return Append(buffer, &command, bytes);
 }
 
 static void LoadConstructibleCommandBuffer(Apr::CommandBufferObject* buffer, Apr::CommandBufferObject& local, const char* function) {
@@ -293,10 +305,13 @@ static std::uint64_t MeasureMarker(const char* text) {
     return MarkerBytesFromLength(staged.size());
 }
 
-static int AppendMarker(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const char* text) {
-    if (!buffer || !text) return SCE_KERNEL_ERROR_EINVAL;
+static int AppendMarker(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const char* text, const char* function) {
+    if (!text) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) GuestFault_nid_no_patch(function);
     std::string staged;
     if (!CopyGuestCString(staged, text, MAX_EXPANDED_BUFFER_CAPACITY)) return SCE_KERNEL_ERROR_EFAULT;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
     const std::uint64_t bytes = MarkerBytesFromLength(staged.size());
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (bytes > std::numeric_limits<std::uint32_t>::max()) return SCE_KERNEL_ERROR_EBUSY;
@@ -311,6 +326,12 @@ static int AppendMarker(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, co
     ++buffer->numCommands;
     buffer->recording |= Apr::HostEncoded;
     return 0;
+}
+
+static int AppendPopMarker(Apr::CommandBufferObject* buffer, const char* function) {
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
+    return AppendCommand(buffer, Apr::Opcode::PopMarker, Apr::MarkerCommand{});
 }
 
 static bool InMap(const Apr::CommandBufferObject* buffer) {
@@ -362,34 +383,48 @@ static int RecordPrt(Apr::CommandBufferObject* buffer, const void* command, std:
     return Append(buffer, command, bytes);
 }
 
-static int RecordMapBegin(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::int32_t type, std::int32_t protection) {
+static int RecordMapBegin(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::int32_t type, std::int32_t protection, const char* function) {
+    if (!buffer) GuestFault_nid_no_patch(function);
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(function);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (!ValidMap(address, directOffset, size, protection)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, function);
     if (InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     const int result = AppendCommand(buffer, opcode, Apr::AmmMapCommand{{}, address, directOffset, size, type, protection});
     if (result == 0) buffer->recording |= Apr::MapActive;
     return result;
 }
 
-static int RecordWriteKernelEventQueue(Apr::CommandBufferObject* buffer, std::uint64_t equeue, std::int32_t ident, std::uint64_t data, bool completion) {
+static int RecordWriteKernelEventQueue(Apr::CommandBufferObject* buffer, std::uint64_t equeue, std::int32_t ident, std::uint64_t data, bool completion, const char* function) {
     if (!equeue) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
     if (completion && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteKernelEventQueue, Apr::WriteKernelEventQueueCommand{{}, equeue, static_cast<std::uint64_t>(ident), data, 0});
 }
 
-static int RecordWriteAddressFromTimeCounter(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, bool completion) {
+static int RecordWriteAddressFromTimeCounter(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, bool completion, const char* function) {
     if (!ValidWriteAddress(address)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
     if (completion && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteAddressFromTimeCounter, Apr::WriteAddressFromCounterCommand{{}, reinterpret_cast<std::uint64_t>(address), 0, 0});
 }
 
-static int RecordWriteAddressFromCounter(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter, bool completion) {
+static int RecordWriteAddressFromCounter(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter, bool completion, const char* function) {
     if (!ValidWriteAddress(address) || !ValidCounter(counter)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
     if (completion && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteAddressFromCounter, Apr::WriteAddressFromCounterCommand{{}, reinterpret_cast<std::uint64_t>(address), counter, 0});
 }
 
-static int RecordWriteAddressFromCounterPair(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter, bool completion) {
+static int RecordWriteAddressFromCounterPair(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter, bool completion, const char* function) {
     if (!ValidWriteAddress(address) || (counter & 0x81u) != 0u) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
     if (completion && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteAddressFromCounterPair, Apr::WriteAddressFromCounterCommand{{}, reinterpret_cast<std::uint64_t>(address), counter, counter + 1u});
 }
@@ -402,40 +437,48 @@ extern "C" {
 
 int APS5_VABI sceAmprCommandBufferWriteAddressOnCompletion(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint64_t value) {
     if (!ValidWriteAddress(address)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     if (InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteAddress, Apr::WriteAddressCommand{{}, reinterpret_cast<std::uint64_t>(address), value, 0, 0});
 }
 
 int APS5_VABI sceAmprCommandBufferWriteCounterOnCompletion(Apr::CommandBufferObject* buffer, std::uint8_t counter, std::uint32_t value) {
     if (!ValidCounter(counter)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     if (InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteCounter, Apr::WriteCounterCommand{{}, counter, Apr::CounterAccess::Size4, Apr::CounterOperation::Store, 0, value});
 }
 
 int APS5_VABI sceAmprCommandBufferWaitOnAddress(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint64_t reference, std::uint8_t compare, std::uint8_t flush) {
     if ((reinterpret_cast<std::uintptr_t>(address) & 7u) != 0u || !ValidWait(compare, flush)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     return AppendCommand(buffer, Apr::Opcode::WaitOnAddress, Apr::WaitCommand{{}, reinterpret_cast<std::uint64_t>(address), reference, ~0ull, 0, compare});
 }
 
 int APS5_VABI sceAmprCommandBufferWaitOnCounter(Apr::CommandBufferObject* buffer, std::uint8_t counter, std::uint32_t reference, std::uint8_t compare, std::uint8_t flush) {
     if (!ValidCounter(counter) || !ValidWait(compare, flush)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     return AppendCommand(buffer, Apr::Opcode::WaitOnCounter, Apr::WaitCommand{{}, 0, reference, ~0ull, counter, compare, Apr::CounterAccess::Size4, 0});
 }
 
 int APS5_VABI sceAmprCommandBufferWriteKernelEventQueueOnCompletion(Apr::CommandBufferObject* buffer, std::uint64_t equeue, std::int32_t ident, std::uint64_t data) {
-    return RecordWriteKernelEventQueue(buffer, equeue, ident, data, true);
+    return RecordWriteKernelEventQueue(buffer, equeue, ident, data, true, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferWriteAddressFromTimeCounterOnCompletion(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address) {
-    return RecordWriteAddressFromTimeCounter(buffer, address, true);
+    return RecordWriteAddressFromTimeCounter(buffer, address, true, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferWriteAddressFromCounterOnCompletion(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter) {
-    return RecordWriteAddressFromCounter(buffer, address, counter, true);
+    return RecordWriteAddressFromCounter(buffer, address, counter, true, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferWriteAddressFromCounterPairOnCompletion(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter) {
-    return RecordWriteAddressFromCounterPair(buffer, address, counter, true);
+    return RecordWriteAddressFromCounterPair(buffer, address, counter, true, __func__);
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeWriteAddressOnCompletion() { return sizeof(Apr::WriteAddressCommand); }
@@ -480,19 +523,21 @@ int APS5_VABI sceAmprAprCommandBufferDestructor(Apr::CommandBufferObject* buffer
 }
 
 int APS5_VABI sceAmprAprCommandBufferMapBegin(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t size, std::int32_t type, std::int32_t protection) {
-    return RecordMapBegin(buffer, Apr::Opcode::AmmMap, address, 0, size, type, protection);
+    return RecordMapBegin(buffer, Apr::Opcode::AmmMap, address, 0, size, type, protection, __func__);
 }
 
 int APS5_VABI sceAmprAprCommandBufferMapDirectBegin(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::int32_t type, std::int32_t protection) {
-    return RecordMapBegin(buffer, Apr::Opcode::AmmMapDirect, address, directOffset, size, type, protection);
+    return RecordMapBegin(buffer, Apr::Opcode::AmmMapDirect, address, directOffset, size, type, protection, __func__);
 }
 
 int APS5_VABI sceAmprAprCommandBufferMapEnd(Apr::CommandBufferObject* buffer) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
-    const int result = AppendCommand(buffer, Apr::Opcode::MapEnd, Apr::MapEndCommand{});
-    if (result == 0) buffer->recording &= static_cast<std::uint16_t>(~Apr::MapActive);
-    return result;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if ((local.recording & Apr::MapActive) == 0u) return SCE_KERNEL_ERROR_EPERM;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return AppendCommand(buffer, Apr::Opcode::MapEnd, Apr::MapEndCommand{}, Apr::MapActive);
 }
 
 int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, uint64_t* gatherState, uint64_t* scatterState, uint32_t fileId, void* destination, uint64_t size, uint64_t offset) {
@@ -557,31 +602,43 @@ int APS5_VABI sceAmprAprCommandBufferReadFileGather(Apr::CommandBufferObject* bu
     (void)mapState;
     (void)scatterGatherState;
     if (!ValidReadLength(size) || !ValidReadOffset(offset)) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer || (buffer->recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if ((local.recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    const std::uint32_t bytes = Apr::ReadFileGatherBytes(offset);
+    const std::uint32_t offsetField = bytes == sizeof(Apr::CompactReadFileGatherCommand)
+        ? static_cast<std::uint32_t>(offset >> 32u) << 8u
+        : Apr::CompactInlineOffset | static_cast<std::uint32_t>(offset) << 8u;
     const Apr::CompactReadFileGatherCommand command{
-        static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | static_cast<std::uint32_t>(offset >> 32u) << 8u,
+        static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | offsetField,
         static_cast<std::uint32_t>(size - 1u), static_cast<std::uint32_t>(offset)};
-    return Append(buffer, &command, sizeof(command));
+    return Append(buffer, &command, bytes);
 }
 
 int APS5_VABI sceAmprAprCommandBufferReadFileGatherScatter(Apr::CommandBufferObject* buffer, std::uint64_t* mapState, std::uint64_t* scatterGatherState, void* destination, std::uint64_t size, std::uint64_t offset) {
     (void)mapState;
     (void)scatterGatherState;
     if (!ValidRead(destination, size, offset)) return SCE_KERNEL_ERROR_EINVAL;
-    return AppendRead(buffer, Apr::Opcode::ReadFileGatherScatter, 0, destination, size, offset);
+    return AppendScatterRead(buffer, Apr::Opcode::CompactReadFileGatherScatter, destination, size, offset, Apr::ReadFileGatherScatterBytes(offset), __func__);
 }
 
 int APS5_VABI sceAmprAprCommandBufferReadFileScatter(Apr::CommandBufferObject* buffer, std::uint64_t* mapState, std::uint64_t* scatterGatherState, void* destination, std::uint64_t size) {
     (void)mapState;
     (void)scatterGatherState;
     if (!ValidRead(destination, size, 0)) return SCE_KERNEL_ERROR_EINVAL;
-    return AppendRead(buffer, Apr::Opcode::ReadFileScatter, 0, destination, size, 0);
+    return AppendScatterRead(buffer, Apr::Opcode::CompactReadFileScatter, destination, size, 0, Apr::ReadFileScatterBytes, __func__);
 }
 
 int APS5_VABI sceAmprAprCommandBufferResetGatherScatterState(Apr::CommandBufferObject* buffer) {
-    const int result = AppendCommand(buffer, Apr::Opcode::ResetGatherScatterState, Apr::ResetGatherScatterStateCommand{});
-    if (result == 0) buffer->recording &= static_cast<std::uint16_t>(~Apr::ScatterGatherValid);
-    return result;
+    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return AppendCommand(buffer, Apr::Opcode::ResetGatherScatterState, Apr::ResetGatherScatterStateCommand{}, Apr::ScatterGatherValid);
 }
 
 void* APS5_VABI sceAmprCommandBufferClearBuffer(Apr::CommandBufferObject* buffer) {
@@ -604,20 +661,20 @@ void* APS5_VABI sceAmprCommandBufferClearBuffer(Apr::CommandBufferObject* buffer
 
 int APS5_VABI sceAmprCommandBufferConstructMarker(Apr::CommandBufferObject* buffer, std::uint32_t type, const char* text, const std::uint32_t* color) {
     switch (type) {
-        case 1: return AppendMarker(buffer, Apr::Opcode::SetMarker, text);
-        case 2: return AppendMarker(buffer, Apr::Opcode::PushMarker, text);
-        case 3: return AppendCommand(buffer, Apr::Opcode::PopMarker, Apr::MarkerCommand{});
+        case 1: return AppendMarker(buffer, Apr::Opcode::SetMarker, text, __func__);
+        case 2: return AppendMarker(buffer, Apr::Opcode::PushMarker, text, __func__);
+        case 3: return AppendPopMarker(buffer, __func__);
         case 5: {
             if (!color) return SCE_KERNEL_ERROR_EINVAL;
             std::uint32_t stagedColor = 0;
             if (!CopyGuestIn(stagedColor, color)) return SCE_KERNEL_ERROR_EFAULT;
-            return AppendMarker(buffer, Apr::Opcode::SetMarker, text);
+            return AppendMarker(buffer, Apr::Opcode::SetMarker, text, __func__);
         }
         case 6: {
             if (!color) return SCE_KERNEL_ERROR_EINVAL;
             std::uint32_t stagedColor = 0;
             if (!CopyGuestIn(stagedColor, color)) return SCE_KERNEL_ERROR_EFAULT;
-            return AppendMarker(buffer, Apr::Opcode::PushMarker, text);
+            return AppendMarker(buffer, Apr::Opcode::PushMarker, text, __func__);
         }
         default: return SCE_KERNEL_ERROR_EINVAL;
     }
@@ -707,16 +764,16 @@ int APS5_VABI sceAmprCommandBufferNopWithData(Apr::CommandBufferObject* buffer, 
 }
 
 int APS5_VABI sceAmprCommandBufferPopMarker(Apr::CommandBufferObject* buffer) {
-    return AppendCommand(buffer, Apr::Opcode::PopMarker, Apr::MarkerCommand{});
+    return AppendPopMarker(buffer, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferPushMarker(Apr::CommandBufferObject* buffer, const char* text) {
-    return AppendMarker(buffer, Apr::Opcode::PushMarker, text);
+    return AppendMarker(buffer, Apr::Opcode::PushMarker, text, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferPushMarkerWithColor(Apr::CommandBufferObject* buffer, const char* text, std::uint32_t color) {
     (void)color;
-    return AppendMarker(buffer, Apr::Opcode::PushMarker, text);
+    return AppendMarker(buffer, Apr::Opcode::PushMarker, text, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferReset(Apr::CommandBufferObject* buffer) {
@@ -747,58 +804,64 @@ int APS5_VABI sceAmprCommandBufferSetBuffer(Apr::CommandBufferObject* buffer, vo
 }
 
 int APS5_VABI sceAmprCommandBufferSetMarker(Apr::CommandBufferObject* buffer, const char* text) {
-    return AppendMarker(buffer, Apr::Opcode::SetMarker, text);
+    return AppendMarker(buffer, Apr::Opcode::SetMarker, text, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferSetMarkerWithColor(Apr::CommandBufferObject* buffer, const char* text, const std::uint32_t* color) {
     if (!color) return SCE_KERNEL_ERROR_EINVAL;
     std::uint32_t stagedColor = 0;
     if (!CopyGuestIn(stagedColor, color)) return SCE_KERNEL_ERROR_EFAULT;
-    return AppendMarker(buffer, Apr::Opcode::SetMarker, text);
+    return AppendMarker(buffer, Apr::Opcode::SetMarker, text, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferWaitOnAddress_04_00(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint64_t reference, std::uint8_t compare, std::uint8_t flush) {
     if (!ValidWriteAddress(address) || compare > 6u || flush > 1u) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     return AppendCommand(buffer, Apr::Opcode::WaitOnAddress, Apr::WaitCommand{{}, reinterpret_cast<std::uint64_t>(address), reference, ~0ull, 0, compare});
 }
 
 int APS5_VABI sceAmprCommandBufferWaitOnCounter_04_00(Apr::CommandBufferObject* buffer, std::uint8_t counter, std::uint8_t access, std::uint64_t reference, std::uint8_t compare, std::uint8_t maskOperation, std::uint64_t mask, std::uint8_t flush) {
     if (!ValidWaitOnCounter_04_00(access, compare, maskOperation, flush)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     const std::uint64_t applied = maskOperation ? mask : ~0ull;
     return AppendCommand(buffer, Apr::Opcode::WaitOnCounter, Apr::WaitCommand{{}, 0, reference, applied, counter, compare, static_cast<Apr::CounterAccess>(access), 0});
 }
 
 int APS5_VABI sceAmprCommandBufferWriteAddressFromCounterPair_04_00(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter, std::uint64_t atStart) {
-    return RecordWriteAddressFromCounterPair(buffer, address, counter, atStart == 0u);
+    return RecordWriteAddressFromCounterPair(buffer, address, counter, atStart == 0u, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferWriteAddressFromCounter_04_00(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint8_t counter, std::uint64_t atStart) {
-    return RecordWriteAddressFromCounter(buffer, address, counter, atStart == 0u);
+    return RecordWriteAddressFromCounter(buffer, address, counter, atStart == 0u, __func__);
 }
 
 int APS5_VABI sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(Apr::CommandBufferObject* buffer, volatile std::uint64_t* address, std::uint64_t atStart) {
-    return RecordWriteAddressFromTimeCounter(buffer, address, atStart == 0u);
+    return RecordWriteAddressFromTimeCounter(buffer, address, atStart == 0u, __func__);
 }
 
-int APS5_VABI sceAmprCommandBufferWriteAddress_04_00(Apr::CommandBufferObject* buffer, uint64_t* address, uint64_t value, uint32_t flags) {
+int APS5_VABI sceAmprCommandBufferWriteAddress_04_00(Apr::CommandBufferObject* buffer, uint64_t* address, uint64_t value, uint32_t atStart) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
     if ((reinterpret_cast<std::uintptr_t>(address) & 7u) != 0u) return SCE_KERNEL_ERROR_EINVAL;
+    if (atStart == 0u && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     Apr::WriteAddressCommand command{};
     command.header = {Apr::Opcode::WriteAddress, sizeof(command)};
     command.address = reinterpret_cast<uint64_t>(address);
     command.value = value;
-    command.flags = flags;
     return Append(buffer, &command, sizeof(command));
 }
 
 int APS5_VABI sceAmprCommandBufferWriteCounter_04_00(Apr::CommandBufferObject* buffer, std::uint8_t counter, std::uint8_t access, std::uint64_t value, std::uint8_t operation, std::uint8_t atStart) {
     if (!ValidWriteCounter_04_00(counter, access, operation)) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    if (const int refused = RequireRecordable(buffer, objectGuard, __func__); refused != 0) return refused;
     if (atStart == 0u && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     return AppendCommand(buffer, Apr::Opcode::WriteCounter, Apr::WriteCounterCommand{{}, counter, static_cast<Apr::CounterAccess>(access), static_cast<Apr::CounterOperation>(operation), 0, value});
 }
 
 int APS5_VABI sceAmprCommandBufferWriteKernelEventQueue_04_00(Apr::CommandBufferObject* buffer, std::uint64_t equeue, std::int32_t ident, std::uint64_t data, std::uint64_t atStart) {
-    return RecordWriteKernelEventQueue(buffer, equeue, ident, data, atStart == 0u);
+    return RecordWriteKernelEventQueue(buffer, equeue, ident, data, atStart == 0u, __func__);
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeMapBegin(std::uint64_t address, std::uint64_t size, std::uint32_t type, std::uint32_t protection) {
@@ -847,18 +910,18 @@ uint32_t APS5_VABI sceAmprMeasureCommandSizeReadFile(std::uint32_t fileId, const
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeReadFileGather(std::uint64_t size, std::uint64_t offset) {
-    if (!ValidReadLength(size) || !ValidReadOffset(offset)) return MeasureInvalid;
-    return sizeof(Apr::CompactReadFileGatherCommand);
+    if (size == 0u || size > 0xFFFFFFFFull || !ValidReadOffset(offset)) return MeasureInvalid;
+    return Apr::ReadFileGatherBytes(offset);
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeReadFileGatherScatter(void* destination, std::uint64_t size, std::uint64_t offset) {
     if (!ValidRead(destination, size, offset)) return MeasureInvalid;
-    return sizeof(Apr::ReadFileCommand);
+    return Apr::ReadFileGatherScatterBytes(offset);
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeReadFileScatter(void* destination, std::uint64_t size) {
     if (!ValidRead(destination, size, 0)) return MeasureInvalid;
-    return sizeof(Apr::ReadFileCommand);
+    return Apr::ReadFileScatterBytes;
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeResetGatherScatterState() {
@@ -947,9 +1010,12 @@ int APS5_VABI sceAmprAmmCommandBufferMapDirectWithGpuMaskId(Apr::CommandBufferOb
 
 int APS5_VABI sceAmprAmmCommandBufferUnmap(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t size) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const auto command = Apr::EncodeAmmUnmap(address, size);
     if (!command) return SCE_KERNEL_ERROR_EINVAL;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     return AppendAmm(buffer, &*command, sizeof(*command));
 }
 
@@ -1067,16 +1133,22 @@ int APS5_VABI sceAmprAmmCommandBufferAllocatePaForPrt(Apr::CommandBufferObject* 
 
 int APS5_VABI sceAmprAmmCommandBufferRemapIntoPrt(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t source, std::uint64_t size, std::int32_t protection, std::uint32_t opcode) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (!ValidRemap(address, source, size, protection)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     const Apr::AmmRemapCommand command{{Apr::Opcode::AmmRemapIntoPrt, sizeof(command)}, address, source, size, protection, static_cast<std::int32_t>(opcode ? opcode : 1011u)};
     return AppendAmm(buffer, &command, sizeof(command));
 }
 
 int APS5_VABI sceAmprAmmCommandBufferUnmapToPrt(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t size) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (!ValidMapRange(address, size)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     const Apr::AmmUnmapCommand command{{Apr::Opcode::AmmUnmapToPrt, sizeof(command)}, address, size};
     return AppendAmm(buffer, &command, sizeof(command));
 }
@@ -1108,8 +1180,7 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 }
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(threshold);
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {

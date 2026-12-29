@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -6,6 +7,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -52,6 +55,8 @@ constexpr std::uint32_t Side = 128;
 constexpr std::uint32_t Layers = 4;
 constexpr std::size_t LayerBytes = 65536;
 constexpr std::size_t SurfaceBytes = LayerBytes * Layers;
+constexpr std::uint32_t LongArrayLayers = 32;
+constexpr std::size_t LongArrayBytes = LayerBytes * LongArrayLayers;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
@@ -74,6 +79,8 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
 }};
 
 alignas(256) std::array<std::array<std::uint32_t, 9>, Layers> LoadCodes{};
+alignas(256) std::array<std::array<std::uint32_t, 7>, Layers> StoreCodes{};
+alignas(256) std::array<std::array<std::array<std::uint32_t, 10>, Layers>, 2> ThickVolumeCodes{};
 alignas(256) constexpr std::array<std::uint32_t, 13> Sample2DCode{
     0x7e020d00, 0x060202f0, 0x100202ff, 0x3c000000, 0x7e0402ff, 0x3b800000, 0xf09c0108, 0x00610301,
     0x34080082, 0xbf8c3f70, 0xe0701000, 0x80000304, 0xbf810000,
@@ -97,35 +104,35 @@ std::string Hex(std::uint32_t value) {
 
 class GuestBlock {
 public:
-    explicit GuestBlock(std::size_t registeredBytes = SurfaceBytes, std::size_t registeredOffset = 0, bool commitAll = true) : registeredOffset(registeredOffset) {
+    explicit GuestBlock(std::size_t registeredBytes = SurfaceBytes, std::size_t registeredOffset = 0, bool commitAll = true, std::size_t surfaceBytes = SurfaceBytes) : surfaceBytes(surfaceBytes), registeredOffset(registeredOffset) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(SurfaceBytes, LayerBytes));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? SurfaceBytes : registeredBytes, PAGE_READWRITE, commitAll ? SurfaceBytes : registeredBytes);
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(surfaceBytes, LayerBytes));
+        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? surfaceBytes : registeredBytes, PAGE_READWRITE, commitAll ? surfaceBytes : registeredBytes);
 #else
-        void* mapped = mmap(nullptr, SurfaceBytes + LayerBytes, commitAll ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, surfaceBytes + LayerBytes, commitAll ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + LayerBytes - 1) & ~(static_cast<std::uintptr_t>(LayerBytes) - 1);
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned + SurfaceBytes != begin + SurfaceBytes + LayerBytes) munmap(reinterpret_cast<void*>(aligned + SurfaceBytes), begin + LayerBytes - aligned);
+            if (aligned + surfaceBytes != begin + surfaceBytes + LayerBytes) munmap(reinterpret_cast<void*>(aligned + surfaceBytes), begin + LayerBytes - aligned);
             block = reinterpret_cast<std::uint8_t*>(aligned);
             if (!commitAll) Require(mprotect(block + registeredOffset, registeredBytes, PROT_READ | PROT_WRITE) == 0, "cannot commit the active array slice");
-            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? SurfaceBytes : registeredBytes);
+            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block + (commitAll ? 0 : registeredOffset), commitAll ? surfaceBytes : registeredBytes);
         }
 #endif
         Require(block != nullptr, "array layer target: cannot allocate the guest block");
-        if (!commitAll) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), SurfaceBytes);
+        if (!commitAll) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), surfaceBytes);
         GuestAllocations::Mutation().Add(block + registeredOffset, registeredBytes, true, true, true);
     }
 
     ~GuestBlock() {
         if (registered) GuestAllocations::Mutation().Remove(block + registeredOffset);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, SurfaceBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(block, SurfaceBytes);
+        GuestArena::GuestArenaReset_nid_postfix(block, surfaceBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, surfaceBytes);
 #else
-        munmap(block, SurfaceBytes);
-        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, SurfaceBytes);
+        munmap(block, surfaceBytes);
+        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, surfaceBytes);
 #endif
     }
 
@@ -140,6 +147,7 @@ public:
 
 private:
     std::uint8_t* block = nullptr;
+    std::size_t surfaceBytes = SurfaceBytes;
     std::size_t registeredOffset = 0;
     bool registered = true;
 };
@@ -585,6 +593,113 @@ void LayerBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uin
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+bool LayerBorrowBesideUpload(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t slice) {
+    constexpr auto swizzleMode = static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::Linear);
+    const auto surface = AddressOf(texels);
+    const auto target = surface + slice * LayerBytes;
+    const auto written = slice + 1u;
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    auto* sliceTexels = reinterpret_cast<std::uint32_t*>(texels + slice * LayerBytes);
+    const auto inGuest = [&](float value) { return std::count(sliceTexels, sliceTexels + LayerBytes / sizeof(std::uint32_t), bits(value)); };
+    const auto name = "layer borrow beside an upload, slice " + std::to_string(slice);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), LongArrayBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, LongArrayBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    DrawSlice(device, surface, slice, swizzleMode, true, LongArrayLayers - 1u);
+    StorageTexture::FlushPending(surface, LongArrayBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::CollectWrites(surface, LongArrayBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) {
+        LoadLayer(device, surface, layer, swizzleMode, LongArrayLayers - 1u);
+        RequireOutput(layer == slice ? bits(Drawn) : Initial, Initial, name + ": slice " + std::to_string(layer) + " after the stored draw");
+    }
+    DrawSlice(device, surface, slice, swizzleMode, true, LongArrayLayers - 1u, ScissorWidth, 0.5f, false);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels + written * LayerBytes), LayerBytes / sizeof(std::uint32_t), bits(0.125f));
+    AgcDriver::GuestMemory::CollectWrites(surface + written * LayerBytes, LayerBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (!AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, LongArrayBytes) || !AgcDriver::GuestMemory::Watched(surface, LongArrayBytes)) {
+        StorageTexture::FlushPending(surface, LongArrayBytes, nullptr, "test");
+        device.WaitIdle();
+        return false;
+    }
+    const auto own = StorageTexture::FindPending(target, LayerBytes);
+    Require(own != nullptr && own->Descriptor().dimension == TextureDimension::k2D && inGuest(0.5f) == 0, name + ": the draw into the slice is not pending in the slice's own image");
+    auto& code = StoreCodes[slice];
+    code = {0x7e020280, 0x7e040280u | slice, 0x7e0602ff, bits(0.75f), 0xf0201128, 0x00010300, 0xbf810000};
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto descriptor = SurfaceDescriptor(surface, swizzleMode, Type2DArray, LongArrayLayers - 1u);
+    std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
+    Dispatch(device, code, userData, false);
+    StorageTexture::FlushPending(target, LayerBytes, nullptr, "test");
+    device.WaitIdle();
+    Require(inGuest(0.75f) == Threads && inGuest(0.5f) == ScissorWidth * (Side - 1u), name + ": " + std::to_string(inGuest(0.75f)) + " texels of the store through the array and " + std::to_string(inGuest(0.5f)) + " of the draw before it are in guest memory, expected " + std::to_string(Threads) + " and " + std::to_string(ScissorWidth * (Side - 1u)));
+    LoadLayer(device, surface, slice, swizzleMode, LongArrayLayers - 1u);
+    RequireOutput(bits(0.75f), bits(0.75f), name + " read through the array after the store");
+    LoadLayer(device, surface, written, swizzleMode, LongArrayLayers - 1u);
+    RequireOutput(bits(0.125f), bits(0.125f), name + ": the slice the CPU wrote");
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    return true;
+}
+
+void LayerViewBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzleMode) {
+    const auto surface = AddressOf(texels);
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const auto value = [](std::uint32_t layer) { return 0.25f + 0.125f * static_cast<float>(layer); };
+    const auto* words = reinterpret_cast<const std::uint32_t*>(texels);
+    const auto inGuest = [&](float texel) { return std::count(words, words + SurfaceBytes / sizeof(std::uint32_t), bits(texel)); };
+    const auto store = [&](std::uint32_t layer, float texel) {
+        auto& code = StoreCodes[layer];
+        code = {0x7e020280, 0x7e040280, 0x7e0602ff, bits(texel), 0xf0201128, 0x00010300, 0xbf810000};
+        std::vector<std::uint32_t> userData(16, 0u);
+        auto descriptor = SurfaceDescriptor(surface, swizzleMode, Type2DArray, Layers - 1u);
+        descriptor[4] |= layer << 16u;
+        std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
+        Dispatch(device, code, userData, false);
+    };
+    const auto requireLayers = [&](std::uint32_t written, const std::string& when) {
+        for (std::uint32_t layer = 0; layer < Layers; ++layer) {
+            LoadLayer(device, surface, layer, swizzleMode);
+            const auto expected = layer < written ? bits(value(layer)) : Initial;
+            RequireOutput(expected, expected, "layer " + std::to_string(layer) + " " + when);
+        }
+    };
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) store(layer, 0.0625f);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    store(0u, value(0u));
+    const auto first = StorageTexture::FindPending(surface, SurfaceBytes);
+    const bool imported = AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, SurfaceBytes);
+    const bool watched = AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    Require(first != nullptr || !imported || !watched, "layer view borrow: the store into layer 0 is not pending");
+    const bool borrows = first != nullptr && std::getenv("APS5_NO_ALIAS_BORROW") == nullptr && imported && watched;
+    AgcDriver::PerformanceTrace::SetOverlayTotals(true);
+    const auto storedBytes = [] { return AgcDriver::PerformanceTrace::TransferredBytes()[static_cast<std::size_t>(AgcDriver::TransferReason::StorageImageWriteBack)]; };
+    const auto before = storedBytes();
+    store(1u, value(1u));
+    const auto stored = storedBytes() - before;
+    AgcDriver::PerformanceTrace::SetOverlayTotals(false);
+    device.WaitIdle();
+    std::printf("layer view borrow: %llu bytes stored by a write through the view based at layer 1\n", static_cast<unsigned long long>(stored));
+    if (borrows) Require(stored == 0, "layer view borrow: the view based at layer 1 stored layer 0's results instead of taking them on the device");
+    requireLayers(2u, "after stores through the views based at layers 0 and 1");
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) store(layer, value(layer));
+    device.WaitIdle();
+    requireLayers(Layers, "after stores through every view");
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) Require(inGuest(value(layer)) == Threads, "layer view borrow: layer " + std::to_string(layer) + "'s results did not reach guest memory");
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
 // The array takes a pending image on the device only where that image is whole layers of the
 // array's own texels. Any other image over the array is stored by the array's refresh, which then
 // reads the stored bytes.
@@ -851,6 +966,61 @@ void VolumeFromLayers(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     device.WaitIdle();
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
+
+std::uint32_t BlockOffset(const AgcDriver::Graphics::TextureSwizzleEquation& equation, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    const auto coordinates = x | (y << 12u) | (z << 24u);
+    std::uint32_t offset = 0;
+    for (std::uint32_t bit = 0; bit < equation.bits.size(); ++bit) offset |= (static_cast<std::uint32_t>(std::popcount(coordinates & equation.bits[bit])) & 1u) << bit;
+    return offset;
+}
+
+void ThickVolumeFromLayers(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    constexpr std::uint32_t slice = 1;
+    constexpr std::uint32_t volumeSide = Side / 2u;
+    constexpr auto swizzleMode = static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::D64KBX);
+    const auto surface = AddressOf(texels);
+    auto words = SurfaceDescriptor(surface, swizzleMode, Type3D, Layers - 1u, volumeSide);
+    words[1] = (words[1] & ~(3u << 30u)) | (((volumeSide - 1u) & 3u) << 30u);
+    words[2] = ((volumeSide - 1u) >> 2u) | ((volumeSide - 1u) << 14u);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(words);
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(resource);
+    Require(geometry.thick && geometry.imageDepth == Layers && geometry.guestBytes == SurfaceBytes, "the D64KBX descriptor did not decode as a thick 64x64x4 volume over the whole array");
+    const auto* thin = AgcDriver::Graphics::FindTextureSwizzleEquation(swizzleMode, 4u);
+    const auto* thick = AgcDriver::Graphics::FindTextureSwizzleEquation(0x100u | swizzleMode, 4u);
+    Require(thin != nullptr && thick != nullptr, "the D64KBX swizzle equations are missing");
+    std::vector<std::uint32_t> stored(SurfaceBytes / 4u, Initial);
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < ScissorWidth; ++x) stored[(slice * LayerBytes + BlockOffset(*thin, x, y, slice)) / 4u] = std::bit_cast<std::uint32_t>(Drawn);
+    }
+    const auto block = AgcDriver::Graphics::ThickBlockExtent(resource.tileMode, 4u);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    DrawSlice(device, surface, slice, swizzleMode, false);
+    const auto pending = StorageTexture::FindPending(surface, SurfaceBytes);
+    Require(pending != nullptr && pending->Descriptor().dimension == TextureDimension::k2DArray && pending->ImageLayers() == Layers, "the draw into slice 1 did not render into the image of its D64KBX array");
+    std::uint32_t drawnTexels = 0;
+    for (std::uint32_t half = 0; half < 2u; ++half) {
+        for (std::uint32_t depth = 0; depth < Layers; ++depth) {
+            auto& code = ThickVolumeCodes[half][depth];
+            code = {0x7e020280, 0x7e040280u | depth, 0x34080082, 0x38000080u | (half * Threads), 0xf0001110, 0x00010300, 0xbf8c3f70, 0xe0701000, 0x80000304, 0xbf810000};
+            Load(device, code, words);
+            for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+                const auto x = half * Threads + lane;
+                const auto offset = geometry.GuestLayerOffset(depth) + x / block[0] * LayerBytes + BlockOffset(*thick, x, 0u, depth);
+                const auto expected = stored[offset / 4u];
+                Require(Output[lane] == expected, "thick volume slice " + std::to_string(depth) + " after the draw into array layer 1: texel (" + std::to_string(x) + ", 0) reads " + Hex(Output[lane]) + ", expected " + Hex(expected));
+                drawnTexels += expected == std::bit_cast<std::uint32_t>(Drawn) ? 1u : 0u;
+            }
+        }
+    }
+    Require(drawnTexels != 0u, "no loaded texel of the thick volume lies in the drawn part of array layer 1");
+    Require(!AgcDriver::Graphics::Texture::CanBlockCopyFrom(*pending, resource), "a thick volume took the layers of a thin array image as its depth slices");
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
 }
 
 int main(int argc, char** argv) {
@@ -869,6 +1039,7 @@ int main(int argc, char** argv) {
         }
         if (argc > 1 && std::strcmp(argv[1], "--volume-from-layers") == 0) {
             VolumeFromLayers(*device, block.Data());
+            ThickVolumeFromLayers(*device, block.Data());
             std::puts("volume from array layers tests passed");
             return 0;
         }
@@ -881,7 +1052,20 @@ int main(int argc, char** argv) {
             LayerBorrowFallback(*device, block.Data(), "an image of another extent", 2u * LayerBytes, Side / 2u, Color32FloatInfo, VK_FORMAT_R32_SFLOAT, 0.5f, bits(0.5f), 2u);
             // 51 of 255 in each of the four channels.
             LayerBorrowFallback(*device, block.Data(), "an image of another format", LayerBytes, Side, Color8888UnormInfo, VK_FORMAT_R8G8B8A8_UNORM, 0.2f, 0x33333333u, 1u);
+            LayerViewBorrow(*device, block.Data(), TileR64KBX);
             std::puts("array layer borrow tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--borrow-beside-upload") == 0) {
+            const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if (context.driverId == VK_DRIVER_ID_MESA_LLVMPIPE) AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+            GuestBlock longArray(LongArrayBytes, 0, true, LongArrayBytes);
+            for (std::uint32_t slice = 0; slice + 1u < Layers; ++slice) {
+                if (LayerBorrowBesideUpload(*device, longArray.Data(), slice)) continue;
+                std::puts("array layer borrow beside an upload: skipped, imported memory does not stay write watched here");
+                return VulkanTestSkipped;
+            }
+            std::puts("array layer borrow beside an upload tests passed");
             return 0;
         }
         Run(*device, block.Data(), TileR64KBX);

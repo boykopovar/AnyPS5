@@ -31,13 +31,23 @@ export const sdlControllerButtons = [
 export const controllerDestinations = [...chordButtons, 'None'];
 
 export const sdlControllerAxes = ['leftx', 'lefty', 'rightx', 'righty', 'lefttrigger', 'righttrigger'];
+export const controllerSlots = ['P1', 'P2', 'P3', 'P4'];
 const stickAxes = ['LeftStickX', 'LeftStickY', 'RightStickX', 'RightStickY'];
 const stickDestinations = [...stickAxes, ...stickAxes.map(axis => `-${axis}`), 'None'];
 export const axisDestinations = axis => axis.endsWith('trigger') ? controllerDestinations : stickDestinations;
 
+function scopedRemapSource(name, sources) {
+    const separator = name.indexOf(':');
+    if (separator < 0) return canonicalValue(name, sources);
+    const player = canonicalValue(asciiTrim(name.slice(0, separator)), controllerSlots);
+    if (!player) throw new Error('Controller slot must be P1, P2, P3 or P4.');
+    const source = canonicalValue(asciiTrim(name.slice(separator + 1)), sources);
+    return source && `${player}:${source}`;
+}
+
 function parseControllerRemap(button, value, used) {
     const name = typeof button === 'string' ? asciiTrim(button) : '';
-    const source = canonicalValue(name, sdlControllerButtons);
+    const source = scopedRemapSource(name, sdlControllerButtons);
     if (!source) throw new Error(`Unknown SDL controller button '${name}'.`);
     if (used.has(source)) throw new Error(`SDLButton:${source} is set more than once.`);
     const destination = canonicalValue(value, controllerDestinations);
@@ -48,7 +58,7 @@ function parseControllerRemap(button, value, used) {
 
 function parseAxisRemap(axis, value, used) {
     const name = typeof axis === 'string' ? asciiTrim(axis) : '';
-    const source = canonicalValue(name, sdlControllerAxes);
+    const source = scopedRemapSource(name, sdlControllerAxes);
     if (!source) throw new Error(`Unknown SDL controller axis '${name}'.`);
     if (used.has(source)) throw new Error(`SDLAxis:${source} is set more than once.`);
     const destinations = axisDestinations(source);
@@ -130,6 +140,28 @@ export function splitMode(source) {
     return {mode: 'TURBO', rest: asciiTrim(text.slice(space + 1))};
 }
 
+function padChordConflicts(sources) {
+    const chords = new Map();
+    for (const [source, owners] of sources) {
+        if (!source.startsWith('PAD:')) continue;
+        let mask = 0;
+        for (const button of source.slice(4).split('+')) mask |= 1 << chordButtons.indexOf(button);
+        chords.set(mask, {source, owners});
+    }
+    if (chords.size < 2) return;
+    for (const [mask, {source, owners}] of chords) {
+        const actions = new Map(owners.map(owner => [owner.action, owner]));
+        for (let subset = (mask - 1) & mask; subset; subset = (subset - 1) & mask) {
+            const shorter = chords.get(subset);
+            if (!shorter) continue;
+            for (const owner of shorter.owners) {
+                if (!actions.has(owner.action)) actions.set(owner.action, owner);
+            }
+        }
+        sources.set(source, [...actions.values()]);
+    }
+}
+
 export function validate(entries) {
     const errors = [];
     const warnings = [];
@@ -173,6 +205,7 @@ export function validate(entries) {
         owners.push(binding);
         sources.set(binding.source, owners);
     }
+    padChordConflicts(sources);
     for (const [source, owners] of sources) {
         if (owners.length > 1 && owners.some(owner => !owner.builtin)) {
             warnings.push({message: `${source} controls ${owners.map(owner => `${owner.action}${owner.builtin ? ' (built-in)' : ''}`).join(' and ')}.`});

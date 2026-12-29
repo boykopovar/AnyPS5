@@ -108,6 +108,7 @@ struct FallbackFace {
 };
 
 struct FontState {
+    std::uint64_t generation = 0;
     std::shared_ptr<const std::vector<unsigned char>> faceData;
     FT_Face face = nullptr;
     std::vector<FallbackFace> fallbacks;
@@ -133,6 +134,7 @@ struct GeneratedGlyph {
     FontGlyphMetricsHorizontalAdvance metricsHorizontalAdvance{};
     std::uint32_t codepoint = 0;
     FontHandle owner = nullptr;
+    std::uint64_t ownerGeneration = 0;
     FontGlyphOutline outline{};
     std::vector<FontGlyphOutlinePoint> outlinePoints;
     std::vector<std::uint8_t> outlineTags;
@@ -172,7 +174,8 @@ FontObj* FindSubFont(FontObj* head, std::uint32_t subFontIndex);
 void* FontContext(const FontLibNative* library, const FontHandleNative* font);
 int ReleaseFontObjectsForHandle(FontHandleNative* font);
 
-FontState* TryGetState(FontHandle handle);
+FontState* TryGetState(FontHandle handle, std::uint64_t* generation = nullptr);
+FontState* TryGetGlyphOwner(const GeneratedGlyph& glyph);
 FontState& ResetState(FontHandle handle);
 void RemoveState(FontHandle handle);
 void LoadStateFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
@@ -209,9 +212,9 @@ int StyleStateGetSlantRatio(const StyleStateBlock* style, float* slantRatio);
 int StyleStateSetWeightScale(StyleStateBlock* style, float weightXScale, float weightYScale);
 int StyleStateGetWeightScale(const StyleStateBlock* style, float* weightXScale, float* weightYScale, std::uint32_t* mode);
 bool ValidStyleFrame(const FontStyleFrame* frame);
-const FontStyleFrame* SurfaceStyleFrame(const FontRenderSurface* surface);
-const StyleStateBlock* ApplyStyleFrame(const StyleStateBlock* base, const FontStyleFrame* frame, StyleStateBlock& temporary);
-int RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const StyleStateBlock* style, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result);
+bool ReadStyleFramePrefix(const FontStyleFrame* frame, FontStyleFrame& out);
+void ApplyStyleFrameCopy(const StyleStateBlock* base, const FontStyleFrame& frame, StyleStateBlock& temporary);
+int RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const StyleStateBlock* style, const FontRenderSurface& surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result);
 
 std::uint8_t CachedStyleCacheFlags(const CachedStyle& style);
 void CachedStyleSetCacheFlags(CachedStyle& style, std::uint8_t flags);

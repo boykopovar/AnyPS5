@@ -1,10 +1,12 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedOptional.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -14,7 +16,10 @@
 namespace {
 
 using namespace NKWebKit::WtfAbi;
-using WebCore::LegacyOptionalVPCodecConfigurationRecord;
+using NKWebKit::WebKitVersion;
+using WebCore::VPCodecConfigurationRecord;
+
+WebKitVersion currentVersion;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -23,35 +28,37 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
-LegacyOptionalVPCodecConfigurationRecord Parse(std::string_view text, bool bytes) {
-    if (bytes)
-        return _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE({text.data(), static_cast<unsigned>(text.size()), true});
+std::optional<VPCodecConfigurationRecord> Parse(StringView view) {
+    return ReturnedOptional::Read<VPCodecConfigurationRecord>(currentVersion, _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE, view);
+}
+
+std::optional<VPCodecConfigurationRecord> Parse(std::string_view text, bool bytes) {
+    if (bytes) return Parse(StringView{text.data(), static_cast<unsigned>(text.size()), true});
     std::u16string wide(text.begin(), text.end());
-    return _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE({wide.data(), static_cast<unsigned>(wide.size()), false});
+    return Parse(StringView{wide.data(), static_cast<unsigned>(wide.size()), false});
 }
 
-LegacyOptionalVPCodecConfigurationRecord ParseWide(const std::u16string& wide) {
-    return _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE({wide.data(), static_cast<unsigned>(wide.size()), false});
+std::optional<VPCodecConfigurationRecord> ParseWide(const std::u16string& wide) {
+    return Parse(StringView{wide.data(), static_cast<unsigned>(wide.size()), false});
 }
 
-void CheckRecord(const LegacyOptionalVPCodecConfigurationRecord& result, std::string_view name, const std::vector<unsigned>& fields) {
-    Require(result.engaged);
-    const auto* impl = result.value.codecName.impl;
+void CheckRecord(const std::optional<VPCodecConfigurationRecord>& result, std::string_view name, const std::vector<unsigned>& fields) {
+    Require(result.has_value());
+    const auto* impl = result->codecName.impl;
     Require(impl && impl->length == name.size() && impl->refCount == 2);
     for (unsigned i = 0; i < name.size(); ++i)
         Require((impl->hashAndFlags & 4 ? static_cast<const unsigned char*>(impl->data)[i] : static_cast<const char16_t*>(impl->data)[i]) == name[i]);
-    unsigned char storage[24];
-    std::memcpy(storage, static_cast<const void*>(&result), sizeof(result));
-    Require(storage[0] == 1);
+    unsigned char storage[16];
+    std::memcpy(storage, static_cast<const void*>(&*result), sizeof(storage));
     const StringImpl* stored = nullptr;
-    std::memcpy(&stored, storage + 8, sizeof(stored));
+    std::memcpy(&stored, storage, sizeof(stored));
     Require(stored == impl);
     const unsigned order[8] = {0, 1, 2, 3, 7, 4, 5, 6};
     for (unsigned i = 0; i < 8; ++i)
-        Require(storage[16 + i] == fields[order[i]]);
+        Require(storage[8 + i] == fields[order[i]]);
     {
         auto copy = result;
-        Require(copy.value.codecName.impl == impl && impl->refCount == 4);
+        Require(copy->codecName.impl == impl && impl->refCount == 4);
     }
     Require(impl->refCount == 2);
 }
@@ -61,21 +68,7 @@ void Check(std::string_view text, bool bytes, std::string_view name, const std::
 }
 
 bool Rejected(std::string_view text, bool bytes) {
-    const auto result = Parse(text, bytes);
-    unsigned char storage[24];
-    std::memcpy(storage, static_cast<const void*>(&result), sizeof(result));
-    return !result.engaged && storage[0] == 0 && !result.value.codecName.impl;
-}
-
-bool Unknown(std::string_view text, bool bytes) {
-    try {
-        Parse(text, bytes);
-    } catch (const std::logic_error&) {
-        return true;
-    } catch (...) {
-        return false;
-    }
-    return false;
+    return !Parse(text, bytes);
 }
 
 bool In(unsigned value, std::initializer_list<unsigned> values) {
@@ -90,7 +83,17 @@ void TestNames(bool bytes) {
         Check(std::string(name) + ".02.31.10", bytes, name, {2, 31, 10, 1, 1, 1, 1, 0});
         Check(std::string(name) + ".03.62.12.03.22.18.00.01", bytes, name, {3, 62, 12, 3, 22, 18, 0, 1});
     }
-    for (auto text : {"vp8", "vp9", "vp8.0", "vp9.0", "vp8...", "vp9.0.", "vp8.02.31.10", "vp9.02.31.10", "VP09.0.10.8", "vp10.0.10.8", "vp0.0.10.8", "vp090.0.10.8"})
+    const std::vector<unsigned> defaults{0, 10, 8, 1, 1, 1, 1, 0};
+    for (auto text : {"vp8", "vp9", "vp8...", "..vp9"}) {
+        const std::string_view name = std::string_view(text).find('8') == std::string_view::npos ? "vp9" : "vp8";
+        if (currentVersion == WebKitVersion::V610) Require(Rejected(text, bytes));
+        else Check(text, bytes, name, defaults);
+    }
+    for (std::string_view text : {"vp8.0", "vp9.0"}) {
+        if (currentVersion == WebKitVersion::V616) Check(text, bytes, text.substr(0, 3), defaults);
+        else Require(Rejected(text, bytes));
+    }
+    for (auto text : {"vp8.1", "vp9.00", "vp9.0.", ".vp9.0", "vp8..0", "VP8", "vp8a", "vp8.02.31.10", "vp9.02.31.10", "VP09.0.10.8", "vp10.0.10.8", "vp0.0.10.8", "vp090.0.10.8"})
         Require(Rejected(text, bytes));
 }
 
@@ -117,23 +120,21 @@ void TestFields(bool bytes) {
             std::string text = "vp09";
             for (auto number : fields)
                 text += "." + std::to_string(number);
-            if (valid && value == 2 && field >= 4 && field <= 6)
-                Require(Unknown(text, bytes));
-            else if (valid)
+            if (valid)
                 Check(text, bytes, "vp09", fields);
             else
                 Require(Rejected(text, bytes));
         }
     }
     for (unsigned chroma = 0; chroma < 4; ++chroma)
-        Require(Parse("vp09.0.10.8." + std::to_string(chroma) + ".1.1.0.0", bytes).engaged == (chroma == 3));
+        Require(Parse("vp09.0.10.8." + std::to_string(chroma) + ".1.1.0.0", bytes).has_value() == (chroma == 3));
 }
 
 void TestUnspecified(bool bytes) {
-    Require(Unknown("vp09.00.10.08.00.02.02.02.00", bytes));
-    Require(Unknown("vp09.0.10.8.1.2.1.1.0", bytes));
-    Require(Unknown("vp09.0.10.8.1.1.2.1.0", bytes));
-    Require(Unknown("vp09.0.10.8.1.1.1.2.0", bytes));
+    Check("vp09.00.10.08.00.02.02.02.00", bytes, "vp09", {0, 10, 8, 0, 2, 2, 2, 0});
+    Check("vp09.0.10.8.1.2.1.1.0", bytes, "vp09", {0, 10, 8, 1, 2, 1, 1, 0});
+    Check("vp09.0.10.8.1.1.2.1.0", bytes, "vp09", {0, 10, 8, 1, 1, 2, 1, 0});
+    Check("vp09.0.10.8.1.1.1.2.0", bytes, "vp09", {0, 10, 8, 1, 1, 1, 2, 0});
     Require(Rejected("vp09.0.10.8.1.2.1.1.7", bytes));
     Require(Rejected("vp09.0.10.8.1.2.3.1.0", bytes));
     Require(Rejected("vp09.0.10.8.1.2.1.1", bytes));
@@ -150,13 +151,14 @@ void TestWhitespace() {
         text += u"1";
         text += space;
         text += u".10.8";
-        CheckRecord(ParseWide(text), "vp09", {1, 10, 8, 1, 1, 1, 1, 0});
+        if (currentVersion == WebKitVersion::V610) CheckRecord(ParseWide(text), "vp09", {1, 10, 8, 1, 1, 1, 1, 0});
+        else Require(!ParseWide(text));
     }
     for (const char16_t other : {char16_t(0x0085), char16_t(0x00A0), char16_t(0x1FFF), char16_t(0x200B), char16_t(0x2029), char16_t(0x202F), char16_t(0x2060), char16_t(0xFEFF), char16_t(0x0100)}) {
         std::u16string text = u"vp09.";
         text += other;
         text += u"1.10.8";
-        Require(!ParseWide(text).engaged);
+        Require(!ParseWide(text));
     }
     const std::string latin1 = std::string("vp09.") + char(0xA0) + "1.10.8";
     Require(Rejected(latin1, true));
@@ -165,31 +167,36 @@ void TestWhitespace() {
 }
 
 void TestNullStorage() {
-    const auto empty = _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE({nullptr, 0, true});
-    Require(!empty.engaged);
-    for (bool bytes : {true, false}) {
-        bool threw = false;
+    Require(!Parse(StringView{nullptr, 0, true}));
+    const auto isRefused = [](void* result, StringView view) {
         try {
-            _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE({nullptr, 1, bytes});
+            _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE(result, view);
         } catch (const std::invalid_argument&) {
-            threw = true;
+            return true;
         }
-        Require(threw);
-    }
+        return false;
+    };
+    unsigned char result[24];
+    for (bool bytes : {true, false})
+        Require(isRefused(result, {nullptr, 1, bytes}));
+    Require(isRefused(nullptr, {"vp09.0.10.8", 11, true}));
 }
 
 }  // namespace
 
 int main() {
     try {
-        for (bool bytes : {true, false}) {
-            TestNames(bytes);
-            TestShape(bytes);
-            TestFields(bytes);
-            TestUnspecified(bytes);
-        }
-        TestWhitespace();
-        TestNullStorage();
+        ReturnedOptional::ForEachProgram([](WebKitVersion version) {
+            currentVersion = version;
+            for (bool bytes : {true, false}) {
+                TestNames(bytes);
+                TestShape(bytes);
+                TestFields(bytes);
+                TestUnspecified(bytes);
+            }
+            TestWhitespace();
+            TestNullStorage();
+        });
     } catch (const std::exception& error) {
         std::fprintf(stderr, "VP codec exception: %s\n", error.what());
         return 1;

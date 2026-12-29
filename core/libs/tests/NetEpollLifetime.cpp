@@ -162,6 +162,12 @@ static void CheckFairness() {
         NetEpollEvent event{};
         Require(sceNetEpollWait(epoll, &event, 1, 1000000) == 1);
     }
+    std::array<NetEpollEvent, 4> arrived{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (sceNetEpollWait(epoll, arrived.data(), 4, 1000000) != 4) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     std::sort(receivers.begin(), receivers.end());
     for (const int capacity : {1, 2, 3, 4}) {
         std::vector<int> reported;
@@ -241,6 +247,36 @@ static void CheckWait(const std::string& operation) {
     Require(sceNetSocketClose(receiver) == 0 && sceNetSocketClose(sender) == 0);
 }
 
+static void CheckShortTimeout() {
+    const int receiver = Socket();
+    const int sender = Socket();
+    const auto address = Bind(receiver);
+    const int epoll = sceNetEpollCreate("short timeout", 0);
+    Require(epoll >= 0);
+    Register(epoll, receiver, 1, OldData);
+    NetEpollEvent event{};
+    const auto waitPastDeadline = [&] {
+        std::promise<void> calling;
+        std::unique_lock held(g_mutex);
+        auto waiter = std::async(std::launch::async, [&] {
+            calling.set_value();
+            return sceNetEpollWait(epoll, &event, 1, 1000);
+        });
+        calling.get_future().wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        held.unlock();
+        Require(waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        return waiter.get();
+    };
+    Require(waitPastDeadline() == 0);
+    Send(sender, address);
+    Require(sceNetEpollWait(epoll, &event, 1, 1000000) == 1);
+    event = {};
+    Require(waitPastDeadline() == 1);
+    CheckEvent(event, receiver, OldData);
+    Require(sceNetEpollDestroy(epoll) == 0 && sceNetSocketClose(receiver) == 0 && sceNetSocketClose(sender) == 0);
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     Require(sceNetInit_nid_postfix() == 0);
@@ -248,6 +284,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[1]) == "reuse") CheckReuse();
         else if (std::string(argv[1]) == "control") CheckControl();
         else if (std::string(argv[1]) == "fairness") CheckFairness();
+        else if (std::string(argv[1]) == "short-timeout") CheckShortTimeout();
         else CheckWait(argv[1]);
     }
     std::printf("epoll lifetime %s: 3 rounds passed\n", argv[1]);

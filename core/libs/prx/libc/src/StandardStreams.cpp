@@ -8,6 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include "prx/libc/include/HostStandardStreams.hpp"
+#include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <string>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -124,7 +128,7 @@ static int GetCharacter(FileStream* stream) {
     stream->Orientation(-1);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
     const int result = std::fgetc(native);
     const int nativeError = errno;
     stream->SyncStatus();
@@ -133,7 +137,11 @@ static int GetCharacter(FileStream* stream) {
     stream->KeepDirectoryReadError(result == -1);
     return result;
 }
-int APS5_VABI fgetc_nid_postfix(FileStream* stream) { return GetCharacter(stream); }
+int APS5_VABI fgetc_nid_no_patch(FileStream* stream) { return GetCharacter(stream); }
+
+int APS5_VABI fgetc_nid_postfix(FileStream* stream) {
+    return fgetc_nid_no_patch(stream);
+}
 std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
     if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
@@ -232,7 +240,7 @@ int APS5_VABI getc_unlocked_nid_postfix(FileStream* stream) {
     stream->Orientation(-1);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReadingUnlocked()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
+    if (!stream->ReadyToReadUnlocked()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
 #ifdef _WIN32
     const int result = _fgetc_nolock(native);
 #else
@@ -358,7 +366,7 @@ std::int64_t APS5_VABI getline_nid_postfix(char** lineptr, std::size_t* n, FileS
 std::int32_t APS5_VABI getwc_nid_postfix(FileStream* stream) { return fgetwc_nid_postfix(stream); }
 std::int32_t APS5_VABI getwchar_nid_postfix() { return fgetwc_nid_postfix(__stdinp_nid_postfix); }
 int APS5_VABI getchar_unlocked_nid_postfix() { return getc_unlocked_nid_postfix(__stdinp_nid_postfix); }
-int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
+int APS5_VABI fputc_nid_no_patch(int value, FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetStreamHandle(stream);
@@ -373,6 +381,10 @@ int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
     stream->SyncStatus();
     errno = nativeError != 0 && writable ? GuestErrnoFromHost_nid_no_patch(nativeError) : previousError;
     return result;
+}
+
+int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
+    return fputc_nid_no_patch(value, stream);
 }
 int APS5_VABI putc_nid_postfix(int value, FileStream* stream) { return fputc_nid_postfix(value, stream); }
 int APS5_VABI putc_unlocked_nid_postfix(int value, FileStream* stream) {
@@ -395,9 +407,13 @@ int APS5_VABI putc_unlocked_nid_postfix(int value, FileStream* stream) {
     return result;
 }
 int APS5_VABI __swbuf_nid_postfix(int value, FileStream* stream) { return fputc_nid_postfix(value, stream); }
-int APS5_VABI putchar_nid_postfix(int value) { return fputc_nid_postfix(value, __stdoutp_nid_postfix); }
+int APS5_VABI putchar_nid_no_patch(int value) { return fputc_nid_postfix(value, __stdoutp_nid_postfix); }
+
+int APS5_VABI putchar_nid_postfix(int value) {
+    return putchar_nid_no_patch(value);
+}
 int APS5_VABI putchar_unlocked_nid_postfix(int value) { return putc_unlocked_nid_postfix(value, __stdoutp_nid_postfix); }
-int APS5_VABI ungetc_nid_postfix(int value, FileStream* stream) {
+int APS5_VABI ungetc_nid_no_patch(int value, FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (value != EOF && stream && !stream->OpenForReading()) return -1;
@@ -414,7 +430,11 @@ int APS5_VABI ungetc_nid_postfix(int value, FileStream* stream) {
     if (result != EOF && stream->IsRegularFile()) stream->NotePushedBackByte(static_cast<char>(result));
     return result;
 }
-char* APS5_VABI fgets_nid_postfix(char* buffer, int size, FileStream* stream) {
+
+int APS5_VABI ungetc_nid_postfix(int value, FileStream* stream) {
+    return ungetc_nid_no_patch(value, stream);
+}
+char* APS5_VABI fgets_nid_no_patch(char* buffer, int size, FileStream* stream) {
     if (size < 2) return nullptr;
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return nullptr; }
@@ -422,7 +442,7 @@ char* APS5_VABI fgets_nid_postfix(char* buffer, int size, FileStream* stream) {
     auto* native = GetNativeStream(stream);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return nullptr; }
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return nullptr; }
     auto* result = std::fgets(buffer, size, native);
     const int nativeError = errno;
     stream->SyncStatus();
@@ -431,17 +451,29 @@ char* APS5_VABI fgets_nid_postfix(char* buffer, int size, FileStream* stream) {
     stream->KeepDirectoryReadError(result == nullptr);
     return result;
 }
-int APS5_VABI feof_nid_postfix(FileStream* stream) {
+
+char* APS5_VABI fgets_nid_postfix(char* buffer, int size, FileStream* stream) {
+    return fgets_nid_no_patch(buffer, size, stream);
+}
+int APS5_VABI feof_nid_no_patch(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
-    operation.Require(__func__);
+    operation.Require("feof_nid_postfix");
     stream->RefreshStatus();
     return (stream->GuestState().flags & 0x20) != 0;
 }
-int APS5_VABI ferror_nid_postfix(FileStream* stream) {
+
+int APS5_VABI feof_nid_postfix(FileStream* stream) {
+    return feof_nid_no_patch(stream);
+}
+int APS5_VABI ferror_nid_no_patch(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
-    operation.Require(__func__);
+    operation.Require("ferror_nid_postfix");
     stream->RefreshStatus();
     return (stream->GuestState().flags & 0x40) != 0;
+}
+
+int APS5_VABI ferror_nid_postfix(FileStream* stream) {
+    return ferror_nid_no_patch(stream);
 }
 
 int APS5_VABI feof_unlocked_nid_postfix(FileStream* stream) {
@@ -483,7 +515,7 @@ int APS5_VABI fileno_unlocked_nid_postfix(FileStream* stream) {
 [[noreturn]] char* APS5_VABI fgetln_nid_postfix(FileStream*, std::size_t*) {
     GuestFault_nid_no_patch(__func__);
 }
-int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, std::size_t size) {
+int APS5_VABI setvbuf_nid_no_patch(FileStream* stream, char* buffer, int mode, std::size_t size) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (mode < 0 || mode > 2) return -1;
@@ -501,6 +533,7 @@ int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, st
     if (native != _IONBF) {
         if (size > 0x7FFFFFFFu) throw std::length_error("setvbuf: buffer size above the host C library's limit");
         if (size < 2) size = 2;
+        if (stream->OpenForReading()) size = stream->LargestRead(size);
     }
     ::_lock_file(handle);
     const int result = std::setvbuf(handle, buffer, native, size);
@@ -520,8 +553,136 @@ int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, st
     stream->DiscardPushback();
     return result;
 }
+
+int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, std::size_t size) {
+    return setvbuf_nid_no_patch(stream, buffer, mode, size);
+}
 void APS5_VABI setbuf_nid_postfix(FileStream* stream, char* buffer) {
     setvbuf_nid_postfix(stream, buffer, buffer ? 0 : 2, buffer ? 1024 : 0);
 
 }
+}
+
+struct LibcxxStandardOstream {
+    const GuestLocale::StreamDestructors* vtable;
+    GuestLocale::LibcxxIosBase ios;
+    void* tie;
+    int fill;
+};
+
+static_assert(offsetof(LibcxxStandardOstream, ios) == 0x08);
+static_assert(offsetof(LibcxxStandardOstream, tie) == 0x90);
+static_assert(offsetof(LibcxxStandardOstream, fill) == 0x98);
+static_assert(sizeof(LibcxxStandardOstream) == 0xa0);
+
+extern "C" const LibcException::TypeRecord libcxxStandardOutputBufferType_nid_no_patch;
+
+namespace {
+
+struct OutputBuffer {
+    LibcxxStreambuf base;
+    FileStream* file;
+};
+
+struct OutputBufferVtable {
+    std::ptrdiff_t offsetToTop;
+    const LibcException::TypeRecord* type;
+    LibcxxStreambufVtable methods;
+};
+
+static_assert(offsetof(OutputBuffer, base) == 0);
+static_assert(offsetof(OutputBufferVtable, methods) == 0x10);
+static_assert(sizeof(OutputBufferVtable) == 0x80);
+
+FileStream* OutputFile(void* self) {
+    return reinterpret_cast<OutputBuffer*>(self)->file;
+}
+
+void APS5_VABI DeleteOutputBuffer(LibcxxStreambuf* self) {
+    _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+void APS5_VABI ImbueOutputBuffer(void*, const void* locale) {
+    const auto codecvt = [](const GuestLocale::LibcxxLocale* source) {
+        return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(source, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix);
+    };
+    if (codecvt(static_cast<const GuestLocale::LibcxxLocale*>(locale)) != codecvt(_ZNSt3__16locale7classicEv_nid_postfix()))
+        NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI SyncOutputBuffer(void* self) {
+    return fflush_nid_postfix(OutputFile(self));
+}
+
+std::int64_t APS5_VABI WriteOutputBuffer(LibcxxStreambuf* self, const char* source, std::int64_t size) {
+    if (size <= 0) return 0;
+    return static_cast<std::int64_t>(fwrite_nid_postfix(source, 1, static_cast<std::size_t>(size), OutputFile(self)));
+}
+
+int APS5_VABI OverflowOutputBuffer(void* self, int value) {
+    if (value == EOF) return 0;
+    return fputc_nid_postfix(static_cast<unsigned char>(value), OutputFile(self));
+}
+
+constinit const OutputBufferVtable outputVtable {
+    0,
+    &libcxxStandardOutputBufferType_nid_no_patch,
+    {
+        .destroy = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix,
+        .deleteObject = DeleteOutputBuffer,
+        .imbue = ImbueOutputBuffer,
+        .setbuf = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix,
+        .seekoff = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj_nid_postfix,
+        .seekpos = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix,
+        .sync = SyncOutputBuffer,
+        .showmanyc = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix,
+        .xsgetn = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix,
+        .underflow = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix,
+        .uflow = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix,
+        .pbackfail = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix,
+        .xsputn = WriteOutputBuffer,
+        .overflow = OverflowOutputBuffer,
+    },
+};
+
+constinit OutputBuffer coutBuffer {{&outputVtable.methods, {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}, &_Stdout_nid_postfix};
+constinit OutputBuffer cerrBuffer {{&outputVtable.methods, {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}, &_Stderr_nid_postfix};
+
+constexpr const auto& ostreamVtable = _ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix;
+
+}
+
+extern "C" {
+
+constinit LibcxxStandardOstream _ZNSt3__14coutE_nid_postfix {
+    &ostreamVtable.primary.destructors, {.vtable = &ostreamVtable.secondary.destructors}, nullptr, -1,
+};
+
+constinit LibcxxStandardOstream _ZNSt3__14cerrE_nid_postfix {
+    &ostreamVtable.primary.destructors, {.vtable = &ostreamVtable.secondary.destructors}, &_ZNSt3__14coutE_nid_postfix, -1,
+};
+
+}
+
+namespace {
+
+const bool standardOutputInitialized = [] {
+    _ZNSt3__16localeC1Ev_nid_postfix(&coutBuffer.base.locale);
+    _ZNSt3__16localeC1Ev_nid_postfix(&cerrBuffer.base.locale);
+    constexpr std::uint32_t SkipWhitespace = 0x1000;
+    constexpr std::uint32_t Decimal = 0x2;
+    constexpr std::uint32_t Unitbuf = 0x2000;
+    auto& out = _ZNSt3__14coutE_nid_postfix.ios;
+    auto& err = _ZNSt3__14cerrE_nid_postfix.ios;
+    out.flags = SkipWhitespace | Decimal;
+    err.flags = out.flags | Unitbuf;
+    out.precision = err.precision = 6;
+    out.buffer = &coutBuffer.base;
+    err.buffer = &cerrBuffer.base;
+    _ZNSt3__16localeC1Ev_nid_postfix(&out.locale);
+    _ZNSt3__16localeC1Ev_nid_postfix(&err.locale);
+    return true;
+}();
+
 }

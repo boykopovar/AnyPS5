@@ -484,9 +484,14 @@ int WriteWaitRecords(const std::vector<UltWaitRecord>& records, UltWaitingThread
     return ULT_OK;
 }
 
-bool UltWaitingPoolExists(void* pool) {
-    std::lock_guard<std::mutex> lock(gMutex);
-    return gResourcePools.contains(pool);
+int UltWithReaderWriterLockCreateLocks(void* waitingPool, int (*callback)(void* context), void* context) {
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
+    std::unique_lock<std::mutex> poolLock(gMutex, std::defer_lock);
+    if (waitingPool != nullptr) {
+        poolLock.lock();
+        if (gResourcePools.find(waitingPool) == gResourcePools.end()) return ULT_ERROR_INVALID;
+    }
+    return callback(context);
 }
 
 extern "C" {
@@ -559,7 +564,7 @@ int APS5_VABI sceUltFinalize() {
             for (auto& entry : shard.entries) {
                 auto& state = *entry.second;
                 std::lock_guard stateLock(state._pool->_mutex);
-                ReleaseQueue(state);
+                state._alive = false;
                 state._dataAvailable.notify_all();
                 state._pool->_spaceAvailable.notify_all();
             }
@@ -926,7 +931,7 @@ int APS5_VABI sceUltWaitingQueueResourcePoolDestroy(void* pool) {
         for (const auto& entry : shard.entries) {
             if (entry.second->_waitingPool == pool) {
                 std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
-                if (entry.second->_waiters != 0) {
+                if (entry.second->_waiters != 0 || entry.second->_conditionWaiters != 0) {
                     return ULT_ERROR_STATE;
                 }
             }
@@ -991,8 +996,14 @@ int APS5_VABI sceUltQueueDataResourcePoolCreate(void* pool, const char* name, st
     state->_waitingPool = waitingQueueResourcePool;
     state->_workArea = workArea;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    state->_data.resize(numData * dataSize);
-    state->_next.resize(numData);
+    try {
+        state->_data.resize(numData * dataSize);
+        state->_next.resize(numData);
+    } catch (const std::length_error&) {
+        return ULT_ERROR_RANGE;
+    } catch (const std::bad_alloc&) {
+        return ULT_ERROR_RANGE;
+    }
     for (std::uint32_t slot = 0; slot < numData; ++slot) {
         state->_next[slot] = slot + 1u < numData ? slot + 1u : UINT32_MAX;
     }

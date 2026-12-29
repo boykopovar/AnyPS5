@@ -106,7 +106,9 @@ async function setup(t, name, storage) {
         replaceDialog.returnValue = dialogDecision;
         queueMicrotask(() => replaceDialog.dispatchEvent(new Event('close')));
     };
-    get('capture-dialog').close = () => {};
+    const captureDialog = get('capture-dialog');
+    captureDialog.showModal = () => { captureDialog.open = true; };
+    captureDialog.close = () => { captureDialog.open = false; };
     get('picker-dialog').close = () => {};
     const draftDialog = get('draft-dialog');
     draftDialog.showModal = () => { draftDialog.open = true; };
@@ -233,6 +235,62 @@ for (const outcome of ['valid', 'invalid', 'failed']) {
         assert.equal(app.get('status').textContent, status);
         assert.equal(app.get('import-report').children[0].textContent, 'Import read successfully');
         assert.equal(app.dialogOpens(), 0);
+    });
+}
+
+for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
+    test('capture during a delayed import: ' + outcome, async t => {
+        const storage = draftStorage();
+        const app = await setup(t, 'capture-import-' + outcome, storage);
+        await app.importFile('first.ini', 'Cross = KEY:J\n');
+        const read = Promise.withResolvers();
+        const replacement = outcome === 'invalid' ? 'Square = invalid\n' : 'Square = KEY:Z\n';
+        await app.importFile('second.ini', replacement, read.promise);
+
+        const cross = app.get('mappings').querySelector('[data-action="Cross"]');
+        const confirmation = app.get('replace-dialog');
+        const dirty = outcome === 'cancel' || outcome === 'discard';
+        if (dirty) {
+            changeValue(cross.querySelectorAll('select')[1], 'F');
+            confirmation.showModal = () => { confirmation.open = true; };
+        }
+        const draft = storage.getItem(draftKey);
+        const capture = cross.querySelectorAll('button').find(button => button.textContent === 'Capture');
+        capture.click();
+        assert.equal(app.get('capture-dialog').open, true);
+        read.resolve();
+        await setImmediate();
+
+        const key = Object.assign(new Event('keydown', {cancelable: true}), {code: dirty ? 'Enter' : 'KeyV'});
+        if (outcome === 'invalid') {
+            assert.equal(app.get('preview').value, 'Cross = KEY:J\n');
+            assert.equal(app.get('capture-dialog').open, true);
+            assert.equal(window.dispatchEvent(key), false);
+            assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
+            return;
+        }
+
+        assert.equal(app.get('capture-dialog').open, false);
+        assert.equal(window.dispatchEvent(key), true);
+        if (dirty) {
+            assert.equal(confirmation.open, true);
+            assert.ok(draft);
+            assert.equal(storage.getItem(draftKey), draft);
+            confirmation.open = false;
+            confirmation.returnValue = outcome;
+            if (outcome === 'discard') capture.click();
+            confirmation.dispatchEvent(new Event('close'));
+            await setImmediate();
+        }
+        if (outcome === 'cancel') {
+            assert.equal(app.get('preview').value, 'Cross = KEY:F\n');
+            assert.equal(storage.getItem(draftKey), draft);
+        } else {
+            assert.equal(app.get('capture-dialog').open, false);
+            assert.equal(app.get('preview').value, replacement);
+            assert.equal(app.get('status').textContent, 'Imported second.ini.');
+            assert.equal(storage.getItem(draftKey), null);
+        }
     });
 }
 
@@ -535,6 +593,110 @@ for (const result of ['success', 'failure']) {
     });
 }
 
+test('clipboard failure reports an unchanged valid empty configuration', async t => {
+    const app = await setup(t, 'copy-empty-failure');
+    viewLink('configuration').dispatchEvent(viewClick());
+    const preview = app.get('preview');
+    const writes = [];
+    preview.select = () => {};
+    navigator.clipboard.writeText = async text => {
+        writes.push(text);
+        throw new Error('Clipboard unavailable');
+    };
+    assert.equal(app.get('copy').disabled, false);
+    app.get('copy').click();
+    await setImmediate();
+
+    assert.deepEqual(writes, ['']);
+    assert.equal(app.get('status').textContent, translate('en', 'clipboardFailed'));
+});
+
+for (const result of ['success', 'failure']) {
+    test(`a late clipboard ${result} ignores an invalidated empty configuration`, async t => {
+        const app = await setup(t, `copy-empty-invalid-${result}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        const clipboard = Promise.withResolvers();
+        const writes = [];
+        navigator.clipboard.writeText = text => {
+            writes.push(text);
+            return clipboard.promise;
+        };
+        const preview = app.get('preview');
+        const selections = [];
+        preview.select = () => selections.push(preview.value);
+        app.get('copy').click();
+        assert.deepEqual(writes, ['']);
+        inputSetting(app, 'LeftStickDeadzone').focus();
+        editInputSetting(app, 'LeftStickDeadzone', '91');
+        assert.equal(app.get('copy').disabled, true);
+        assert.equal(preview.value, '');
+        const status = app.get('status').textContent;
+        const focus = document.activeElement;
+        if (result === 'success') clipboard.resolve();
+        else clipboard.reject(new Error('Clipboard unavailable'));
+        await setImmediate();
+
+        assert.deepEqual(selections, []);
+        assert.equal(document.activeElement, focus);
+        assert.equal(app.get('status').textContent, status);
+    });
+}
+
+for (const scenario of ['edited', 'invalid', 'hidden', 'unchanged']) {
+    test(`clipboard failure when the preview is ${scenario}`, async t => {
+        const app = await setup(t, `copy-preview-${scenario}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        editInputSetting(app, 'LeftStickDeadzone', '20');
+        const clipboard = Promise.withResolvers();
+        const writes = [];
+        navigator.clipboard.writeText = text => {
+            writes.push(text);
+            return clipboard.promise;
+        };
+        const preview = app.get('preview');
+        const selections = [];
+        preview.select = () => selections.push(preview.value);
+        app.get('copy').click();
+        assert.deepEqual(writes, ['LeftStickDeadzone = 20\n']);
+
+        if (scenario === 'edited' || scenario === 'invalid') {
+            inputSetting(app, 'LeftStickDeadzone').focus();
+            editInputSetting(app, 'LeftStickDeadzone', scenario === 'edited' ? '40' : '91');
+        } else if (scenario === 'hidden') {
+            viewLink('controls').dispatchEvent(viewClick());
+        }
+        const focus = document.activeElement;
+        const status = app.get('status').textContent;
+        clipboard.reject(new Error('Clipboard unavailable'));
+        await setImmediate();
+
+        const fallback = scenario === 'unchanged';
+        assert.deepEqual(selections, fallback ? writes : []);
+        assert.equal(document.activeElement, fallback ? preview : focus);
+        assert.equal(app.get('status').textContent, fallback ? translate('en', 'clipboardFailed') : status);
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    });
+}
+
+test('a delayed clipboard success saves only the setting value sent to the clipboard', async t => {
+    const app = await setup(t, 'copy-preview-success');
+    viewLink('configuration').dispatchEvent(viewClick());
+    editInputSetting(app, 'LeftStickDeadzone', '20');
+    const clipboard = Promise.withResolvers();
+    navigator.clipboard.writeText = () => clipboard.promise;
+    app.get('copy').click();
+    editInputSetting(app, 'LeftStickDeadzone', '40');
+    const status = app.get('status').textContent;
+    clipboard.resolve();
+    await setImmediate();
+
+    assert.equal(app.get('status').textContent, status);
+    assert.equal(app.get('preview').value, 'LeftStickDeadzone = 40\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    editInputSetting(app, 'LeftStickDeadzone', '20');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
 test('a late clipboard failure leaves focus on a newer import report', async t => {
     const app = await setup(t, 'late-copy-report');
     const clipboard = Promise.withResolvers();
@@ -559,6 +721,22 @@ for (const [failure, detail, size, read] of [
     ['read', 'The file could not be read.', 1, () => { throw new Error('The file could not be read.'); }],
     ['encoding', 'The file must be valid UTF-8 text.', 1, () => Uint8Array.of(0xff).buffer]
 ]) {
+    test(`an import ${failure} error follows the selected language`, async t => {
+        const app = await setup(t, `import-language-${failure}`);
+        const input = app.get('file');
+        input.files = [{name: 'broken.ini', size, arrayBuffer: read}];
+        input.dispatchEvent(new Event('change'));
+        await setImmediate();
+
+        const select = app.get('language-control').querySelector('select');
+        changeValue(select, 'fr');
+        const key = {size: 'fileTooLarge', encoding: 'invalidUtf8'}[failure];
+        const message = key ? translate('fr', key) : detail;
+        assert.equal(app.get('status').textContent, translate('fr', 'importFailed', {message}));
+        changeValue(select, 'en');
+        assert.equal(app.get('status').textContent, `Import failed: ${detail}`);
+    });
+
     for (const result of ['success', 'failure']) {
         test(`a late clipboard ${result} preserves an import ${failure} error`, async t => {
             const app = await setup(t, `late-copy-import-${failure}-${result}`);
@@ -699,6 +877,84 @@ test('stick and trigger overrides can be imported, edited and inherited', async 
     await setImmediate();
     assert.equal(control('leftx').value, '');
     assert.equal(app.get('preview').value, '');
+});
+
+test('controller slot scopes display independent remaps and preserve them when editing', async t => {
+    const app = await setup(t, 'controller-slot-remaps');
+    await app.importFile('game.ini', 'SDLButton:a = Cross\nSDLButton:P2:a = Circle\nSDLAxis:P2:righty = -RightStickY\n');
+    const scope = app.get('controller-remap-scope');
+    const control = (rows, name) => app.get(rows).children.find(item => item.querySelector('span').textContent === name).querySelector('select');
+    assert.equal(control('controller-remaps', 'SDLButton:a').value, 'Cross');
+    scope.value = 'P2';
+    scope.dispatchEvent(new Event('change'));
+    assert.equal(control('controller-remaps', 'SDLButton:P2:a').value, 'Circle');
+    const axis = control('axis-remaps', 'SDLAxis:P2:righty');
+    assert.equal(axis.value, '-RightStickY');
+    axis.value = 'None';
+    axis.dispatchEvent(new Event('change'));
+    assert.equal(app.get('preview').value, 'SDLButton:a = Cross\nSDLButton:P2:a = Circle\nSDLAxis:P2:righty = None\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    scope.value = 'P4';
+    scope.dispatchEvent(new Event('change'));
+    assert.equal(control('controller-remaps', 'SDLButton:P4:a').value, '');
+    assert.equal(control('axis-remaps', 'SDLAxis:P4:righty').value, '');
+});
+
+test('player remaps show all-controller assignments without creating overrides', async t => {
+    const app = await setup(t, 'player-remap-hints');
+    const ini = 'SDLButton:a = Circle\nSDLAxis:righty = -RightStickY\nSDLAxis:lefttrigger = None\n';
+    await app.importFile('anyps5-input.ini', ini);
+    const scope = app.get('controller-remap-scope');
+    const buttons = app.get('controller-remaps');
+    const axes = app.get('axis-remaps');
+    assert.equal(buttons.querySelector('.hint'), null);
+    assert.equal(axes.querySelector('.hint'), null);
+
+    changeValue(scope, 'P2');
+    const row = (rows, name) => rows.children.find(item => item.querySelector('span').textContent === name);
+    for (const [rows, name, destination] of [
+        [buttons, 'SDLButton:P2:a', 'Circle'],
+        [axes, 'SDLAxis:P2:righty', '-RightStickY'],
+        [axes, 'SDLAxis:P2:lefttrigger', 'None']
+    ]) {
+        const remap = row(rows, name);
+        const select = remap.querySelector('select');
+        const hint = remap.querySelector('.hint');
+        assert.equal(hint?.textContent, `All controllers: \u2066${destination}\u2069`);
+        assert.equal(select.getAttribute('aria-labelledby'), remap.querySelector('span').id);
+        assert.equal(select.getAttribute('aria-describedby'), hint.id);
+        assert.equal(select.value, '');
+    }
+    assert.equal(row(buttons, 'SDLButton:P2:b').querySelector('.hint'), null);
+    assert.equal(app.get('preview').value, ini);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+
+    const button = row(buttons, 'SDLButton:P2:a').querySelector('select');
+    changeValue(button, 'None');
+    assert.match(app.get('preview').value, /SDLButton:P2:a = None\n/u);
+    changeValue(button, '');
+    assert.equal(app.get('preview').value, ini);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('player hints follow changes to the all-controller mapping and interface language', async t => {
+    const app = await setup(t, 'player-remap-hint-updates');
+    const scope = app.get('controller-remap-scope');
+    const buttons = app.get('controller-remaps');
+    await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:P4:a = Cross\n');
+    changeValue(buttons.querySelector('select'), 'Cross');
+    changeValue(scope, 'P4');
+    changeValue(app.get('language-control').querySelector('select'), 'de');
+    assert.equal(buttons.querySelector('.hint')?.textContent, 'Alle Controller: \u2066Cross\u2069');
+    assert.equal(buttons.querySelector('select').value, 'Cross');
+    assert.equal(app.get('preview').value, 'SDLButton:a = Cross\nSDLButton:P4:a = Cross\n');
+
+    changeValue(scope, '');
+    changeValue(buttons.querySelector('select'), '');
+    changeValue(scope, 'P4');
+    assert.equal(buttons.querySelector('.hint'), null);
+    assert.equal(buttons.querySelector('select').value, 'Cross');
+    assert.equal(app.get('preview').value, 'SDLButton:P4:a = Cross\n');
 });
 
 test('restoring an imported controller override clears the discard prompt', async t => {
@@ -969,13 +1225,14 @@ function storedConfiguration(titleId = 'PPSA01234') {
     return JSON.stringify({
         version: 1, titleId, entries: [{action: 'Cross', type: 'KEY', value: 'V'}],
         settings: [{name: 'MouseSensitivity', value: '2'}],
-        controllerRemaps: [{button: 'a', destination: 'Circle'}], mappingDirty: true, titleDirty: true
+        controllerRemaps: [{button: 'a', destination: 'Circle'}],
+        axisRemaps: [{axis: 'lefty', destination: '-LeftStickY'}], mappingDirty: true, titleDirty: true
     });
 }
 
 test('reloading restores the draft without changing its bindings, settings, remaps or title ID', async t => {
     const storage = draftStorage();
-    await t.test('edit all four parts', async sub => {
+    await t.test('edit all five parts', async sub => {
         const app = await setup(sub, 'draft-edit', storage);
         await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:J\n');
         assert.equal(storage.getItem(draftKey), null);
@@ -983,6 +1240,7 @@ test('reloading restores the draft without changing its bindings, settings, rema
         changeValue(binding, 'V');
         changeValue(mouseSensitivity(app), '2', 'input');
         changeValue(app.get('controller-remaps').querySelectorAll('select')[0], 'Circle');
+        changeValue(app.get('axis-remaps').querySelectorAll('select')[1], '-LeftStickY');
         changeValue(app.get('profile-title-id'), 'PPSA01234', 'input');
         assert.deepEqual(JSON.parse(storage.getItem(draftKey)), JSON.parse(storedConfiguration()));
     });
@@ -997,7 +1255,7 @@ test('reloading restores the draft without changing its bindings, settings, rema
         assert.equal(app.get('draft-dialog').open, false);
         assert.equal(app.get('profile-title-id').value, 'PPSA01234');
         assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA01234.ini');
-        assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\n');
+        assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\nSDLAxis:lefty = -LeftStickY\n');
         assert.equal(document.activeElement, app.get('content'));
         assert.equal(app.get('status').textContent, 'Unsaved draft restored.');
         assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
@@ -1011,9 +1269,9 @@ test('reloading restores the draft without changing its bindings, settings, rema
     });
 });
 
-test('restoring a title-only draft retains a TURBO binding', async t => {
+test('restoring a title-only draft retains a TURBO binding and an axis remap', async t => {
     const storage = draftStorage();
-    const ini = 'Cross = TURBO KEY:J\nCircle = KEY:K\n';
+    const ini = 'Cross = TURBO KEY:J\nCircle = KEY:K\nSDLAxis:righty = -RightStickY\n';
     await t.test('import and change only the title ID', async sub => {
         const app = await setup(sub, 'draft-turbo-edit', storage);
         await app.importFile('anyps5-input.PPSA00001.ini', ini);
@@ -1032,6 +1290,15 @@ test('restoring a title-only draft retains a TURBO binding', async t => {
     });
 });
 
+test('a draft stored without axis remaps is still offered and restored', async t => {
+    const data = JSON.parse(storedConfiguration());
+    delete data.axisRemaps;
+    const app = await setup(t, 'draft-without-axis-remaps', draftStorage(JSON.stringify(data)));
+    assert.equal(app.get('draft-dialog').open, true);
+    app.get('restore-draft').click();
+    assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\n');
+});
+
 test('discarding the startup draft removes it and keeps a clean editor', async t => {
     const storage = draftStorage(storedConfiguration());
     const app = await setup(t, 'draft-discard', storage);
@@ -1042,6 +1309,48 @@ test('discarding the startup draft removes it and keeps a clean editor', async t
     assert.equal(app.get('profile-title-id').value, '');
     assert.equal(storage.getItem(draftKey), null);
     assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('reloading restores shared and player-specific remaps of the same button', async t => {
+    const storage = draftStorage();
+    await t.test('edit a player override and a setting', async sub => {
+        const app = await setup(sub, 'draft-player-edit', storage);
+        await app.importFile('anyps5-input.ini', 'SDLButton:a = Cross\nSDLButton:P4:a = None\n');
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        changeValue(app.get('controller-remaps').querySelectorAll('select')[0], 'Circle');
+        changeValue(mouseSensitivity(app), '2', 'input');
+    });
+    await t.test('restore all three scopes and the setting', async sub => {
+        const app = await setup(sub, 'draft-player-restore', storage);
+        assert.equal(app.get('draft-dialog').open, true);
+        app.get('restore-draft').click();
+        assert.equal(app.get('preview').value, 'MouseSensitivity = 2\nSDLButton:a = Cross\nSDLButton:P4:a = None\nSDLButton:P2:a = Circle\n');
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        assert.equal(app.get('controller-remaps').querySelectorAll('select')[0].value, 'Circle');
+    });
+});
+
+test('reloading restores player stick and trigger overrides alongside shared axes', async t => {
+    const storage = draftStorage();
+    const ini = 'Cross = KEY:V\nSDLAxis:righty = RightStickY\nSDLAxis:P4:righty = None\n';
+    await t.test('edit only player axes', async sub => {
+        const app = await setup(sub, 'draft-player-axes-edit', storage);
+        await app.importFile('anyps5-input.ini', ini);
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        const axes = app.get('axis-remaps').querySelectorAll('select');
+        changeValue(axes[3], '-RightStickY');
+        changeValue(axes[4], 'R2');
+    });
+    await t.test('restore the preview and player controls', async sub => {
+        const app = await setup(sub, 'draft-player-axes-restore', storage);
+        assert.equal(app.get('draft-dialog').open, true);
+        app.get('restore-draft').click();
+        assert.equal(app.get('preview').value, `${ini}SDLAxis:P2:righty = -RightStickY\nSDLAxis:P2:lefttrigger = R2\n`);
+        changeValue(app.get('controller-remap-scope'), 'P2');
+        const axes = app.get('axis-remaps').querySelectorAll('select');
+        assert.equal(axes[3].value, '-RightStickY');
+        assert.equal(axes[4].value, 'R2');
+    });
 });
 
 test('restoring unfinished edits retains invalid fields and does not enable export', async t => {
@@ -1101,7 +1410,17 @@ for (const [name, raw] of [
     ['non-JSON', '{'],
     ['unknown version', storedConfiguration().replace('"version":1', '"version":99')],
     ['unknown controller binding', storedConfiguration().replace('"destination":"Circle"', '"destination":"Invalid"')],
+    ['trigger destination on a stick axis', storedConfiguration().replace('"destination":"-LeftStickY"', '"destination":"R2"')],
     ['duplicate setting', storedConfiguration().replace('[{"name":"MouseSensitivity","value":"2"}]', '[{"name":"MouseSensitivity","value":"2"},{"name":"MouseSensitivity","value":"3"}]')],
+    ['unknown controller slot', storedConfiguration().replace('"button":"a"', '"button":"P5:a"')],
+    ['unknown player button', storedConfiguration().replace('"button":"a"', '"button":"P2:unknown"')],
+    ['duplicate player button', storedConfiguration().replace('{"button":"a","destination":"Circle"}',
+        '{"button":"P2:a","destination":"Cross"},{"button":"P2:a","destination":"Circle"}')],
+    ['unknown axis slot', storedConfiguration().replace('"axis":"lefty"', '"axis":"P5:lefty"')],
+    ['unknown player axis', storedConfiguration().replace('"axis":"lefty"', '"axis":"P2:unknown"')],
+    ['stick destination on a player trigger', storedConfiguration().replace('"axis":"lefty"', '"axis":"P2:lefttrigger"')],
+    ['duplicate player axis', storedConfiguration().replace('{"axis":"lefty","destination":"-LeftStickY"}',
+        '{"axis":"P2:lefty","destination":"None"},{"axis":"P2:lefty","destination":"-LeftStickY"}')],
     ['oversized', 'x'.repeat(4 * 1024 * 1024 + 1)]
 ]) {
     test(`ignores the ${name} draft without breaking editing`, async t => {
