@@ -520,9 +520,6 @@ public:
     Retained<URL> lastUnreachableURL;
     Object* page = nullptr;
     Retained<CertificateInfo> certificateInfo;
-    Retained<Data> mainResourceData;
-    Retained<Data> webArchive;
-    bool hasWebPage = false;
     InstanceCounter<Frame> counter;
 };
 
