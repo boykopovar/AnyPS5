@@ -2514,6 +2514,7 @@ void* APS5_VABI _ZNSt3__19to_stringEd_nid_postfix(void* result, double value);
 void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error);
 void* APS5_VABI _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error);
+void APS5_VABI _ZNSt3__14__fs10filesystem13__permissionsERKNS1_4pathENS1_5permsENS1_12perm_optionsEPNS_10error_codeE_nid_postfix(const void* path, std::uint32_t permissions, std::uint8_t options, void* error);
 std::uint64_t APS5_VABI _ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
 void* APS5_VABI _ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE_nid_postfix(void* result, void* error);
 void APS5_VABI _ZNSt3__14__fs10filesystem14__current_pathERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
@@ -2697,6 +2698,9 @@ extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
+void* APS5_VABI _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix(
+    const GuestLocale::LibcxxFacet* self, void* output, void* stream, char fill, const GuestTm* time,
+    const char* first, const char* last);
 extern GuestLocale::LibcxxLocaleId _ZNSt3__15ctypeIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__17collateIwE2idE_nid_postfix;
 void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(GuestLocale::LibcxxLocale* self);

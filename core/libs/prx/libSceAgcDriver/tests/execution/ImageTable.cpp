@@ -2256,6 +2256,7 @@ void RunSelectedStoreTests(AgcDriver::VulkanDevice& device) {
 }
 
 void RunPointerTests(AgcDriver::VulkanDevice& device) {
+    Fill();
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
     const auto uintImage = Image(UintTexels.data(), Format32UInt);
     const auto sintImage = Image(SintTexels.data(), Format32SInt);

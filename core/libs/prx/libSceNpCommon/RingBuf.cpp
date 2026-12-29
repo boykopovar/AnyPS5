@@ -30,6 +30,10 @@ void Require(bool condition, const char* failure) {
     if (!condition) throw std::invalid_argument(failure);
 }
 
+void RequireAsserted(bool condition, const char* function) {
+    if (!condition) GuestFault_nid_no_patch(function);
+}
+
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* function) {
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
@@ -96,8 +100,9 @@ std::uint8_t* WriteBlock(NpRingBuf& ringBuf, std::size_t& blockSize) {
 }
 
 void CommitWrite(NpRingBuf& ringBuf, std::size_t size) {
-    Require(size <= static_cast<std::size_t>(End(ringBuf) - ringBuf.writePointer),
-        "sce::np::RingBuf::CheckinForWrite: the write passes the end of the buffer");
+    const auto address = reinterpret_cast<std::uintptr_t>(ringBuf.writePointer);
+    Require(size <= UINTPTR_MAX - address, "sce::np::RingBuf::CheckinForWrite: the write wraps the address space");
+    RequireAsserted(address + size <= reinterpret_cast<std::uintptr_t>(End(ringBuf)), "sce::np::RingBuf::CheckinForWrite");
     ringBuf.writePointer += size;
     if (ringBuf.writePointer == End(ringBuf)) ringBuf.writePointer = ringBuf.buf;
     ringBuf.size += size;
@@ -107,7 +112,7 @@ std::uint8_t* ReadBlock(NpRingBuf& ringBuf, std::size_t& blockSize) {
     if (ringBuf.size == 0) return nullptr;
     if (ringBuf.readPointer < ringBuf.writePointer) {
         blockSize = static_cast<std::size_t>(ringBuf.writePointer - ringBuf.readPointer);
-        Require(blockSize == ringBuf.size, "sce::np::RingBuf::CheckoutForRead: the data size does not match the pointers");
+        RequireAsserted(blockSize == ringBuf.size, "sce::np::RingBuf::CheckoutForRead");
     } else {
         blockSize = static_cast<std::size_t>(End(ringBuf) - ringBuf.readPointer);
     }
@@ -171,9 +176,9 @@ void APS5_VABI _ZN3sce2np7RingBuf4dtorEv(NpRingBuf*) {}
 int APS5_VABI _ZN3sce2np7RingBuf4InitEPvm(NpRingBuf* self, void* buf, std::size_t bufSize) {
     constexpr const char* Function = "sce::np::RingBuf::Init";
     NpRingBuf ring = Load(self, Function);
-    Require(ring.buf == nullptr, "sce::np::RingBuf::Init: the ring buffer already has a buffer");
-    Require(buf != nullptr, "sce::np::RingBuf::Init: null buffer");
-    Require(bufSize != 0, "sce::np::RingBuf::Init: empty buffer");
+    RequireAsserted(ring.buf == nullptr, Function);
+    RequireAsserted(buf != nullptr, Function);
+    RequireAsserted(bufSize != 0, Function);
     Require(reinterpret_cast<std::uintptr_t>(buf) <= UINTPTR_MAX - bufSize, "sce::np::RingBuf::Init: the buffer wraps the address space");
     Attach(ring, static_cast<std::uint8_t*>(buf), bufSize);
     Store(self, ring, Function);
@@ -212,7 +217,7 @@ std::size_t APS5_VABI _ZNK3sce2np7RingBuf11GetFreeSizeEv(const NpRingBuf* self) 
 
 void* APS5_VABI _ZN3sce2np7RingBuf16CheckoutForWriteEPm(NpRingBuf* self, std::size_t* blockSize) {
     constexpr const char* Function = "sce::np::RingBuf::CheckoutForWrite";
-    Require(blockSize != nullptr, "sce::np::RingBuf::CheckoutForWrite: null block size");
+    RequireAsserted(blockSize != nullptr, Function);
     NpRingBuf ring = Load(self, Function);
     std::size_t size = 0;
     std::uint8_t* const block = WriteBlock(ring, size);
@@ -236,7 +241,7 @@ int APS5_VABI _ZN3sce2np7RingBuf5WriteEPKvm(NpRingBuf* self, const void* data, s
     CopyIn(bytes.data(), data, size, Function);
     std::size_t blockSize = 0;
     std::uint8_t* block = WriteBlock(ring, blockSize);
-    Require(block != nullptr, "sce::np::RingBuf::Write: the ring buffer is full");
+    RequireAsserted(block != nullptr, Function);
     const std::size_t first = size <= blockSize ? size : blockSize;
     CopyOut(block, bytes.data(), first, Function);
     CommitWrite(ring, first);
@@ -292,8 +297,8 @@ int APS5_VABI _ZN3sce2np7RingBuf4ReadEPvm(NpRingBuf* self, void* data, std::size
 
 int APS5_VABI _ZN3sce2np7RingBuf4PeekEmPvm(NpRingBuf* self, std::size_t offset, void* data, std::size_t size) {
     constexpr const char* Function = "sce::np::RingBuf::Peek";
-    Require(data != nullptr, "sce::np::RingBuf::Peek: null buffer");
-    Require(size != 0, "sce::np::RingBuf::Peek: empty read");
+    RequireAsserted(data != nullptr, Function);
+    RequireAsserted(size != 0, Function);
     const NpRingBuf ring = Load(self, Function);
     if (offset >= ring.size || size > ring.size - offset) return NP_RING_BUF_ERROR_NO_SPACE;
     std::vector<std::uint8_t> bytes(size);
