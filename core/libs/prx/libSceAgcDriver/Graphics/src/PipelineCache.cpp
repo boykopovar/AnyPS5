@@ -218,6 +218,8 @@ PipelineCache::File PipelineCache::readFile(const std::filesystem::path& from) c
     return file;
 }
 
+static constexpr const char* StoppedGrowing = "it reached 4 GiB, where this driver stops adding pipelines";
+
 void PipelineCache::check(File& file) const {
     file.state = FileState::Invalid;
     if (file.contents.size() < sizeof(FileHeader)) {
@@ -234,7 +236,7 @@ void PipelineCache::check(File& file) const {
         return;
     }
     if (StopsGrowing(properties.vendorID, file.header.dataBytes)) {
-        file.invalidReason = "it reached 4 GiB, where this driver stops adding pipelines";
+        file.invalidReason = StoppedGrowing;
         return;
     }
     const auto data = file.Payload();
@@ -571,8 +573,9 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return false;
     };
     const bool readsFile = !fileUnchanged || !pendingSeed.empty();
-    if (readsFile && onDisk.has_value() && !affordable(onDisk->dataBytes, onDisk->dataBytes)) return;
-    auto disk = readsFile ? readFile() : File{};
+    const bool dropped = readsFile && onDisk.has_value() && StopsGrowing(properties.vendorID, onDisk->dataBytes);
+    if (readsFile && !dropped && onDisk.has_value() && !affordable(onDisk->dataBytes, onDisk->dataBytes)) return;
+    auto disk = dropped ? File{FileState::Invalid, StoppedGrowing} : readsFile ? readFile() : File{};
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return;
