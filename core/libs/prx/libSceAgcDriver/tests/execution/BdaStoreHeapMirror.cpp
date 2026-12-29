@@ -882,7 +882,7 @@ private:
     std::uintptr_t page = 0;
 };
 
-void TrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool existing, const std::string& what) {
+void TrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool existing, bool resident, const std::string& what) {
     constexpr std::uint64_t Trapped = 6 * Block - Page;
     const GuestHeap heap(true, runs);
     const OutputBlock output;
@@ -900,10 +900,11 @@ void TrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<
     }
     Require(trapResolves.load(std::memory_order_acquire) == resolved, "BDA store heap mirror: the read-trapped page of " + what + " was resolved instead of read through the bypass");
     Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: " + what + " with a read-trapped page was not heap mirrored");
+    Require(Resident(heap) == resident, "BDA store heap mirror: " + what + " is " + (resident ? "copy-backed" : "resident"));
     Require(output.Data()[0] == 0x404u, "BDA store heap mirror: " + what + " holds " + Hex(output.Data()[0]) + " of its read-trapped page, expected 0x404");
 }
 
-void StoreIntoTrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, const std::string& what) {
+void StoreIntoTrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool resident, const std::string& what) {
     constexpr std::uint64_t Trapped = 6 * Block - Page;
     const GuestHeap heap(true, runs);
     const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
@@ -921,6 +922,7 @@ void StoreIntoTrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const s
     Require(log.find("not writable") == std::string::npos, "BDA store heap mirror: the write-back of " + what + " refused a read-trapped page:\n" + log);
     RequireAccepted(log, "a store into a page of " + what + " that was read-trapped before the write-back");
     RequireStored(heap, Trapped, "a store into a page of " + what + " that was read-trapped before the write-back");
+    Require(Resident(heap) == resident, "BDA store heap mirror: " + what + " is " + (resident ? "copy-backed" : "resident"));
 }
 
 bool TrappedPageTests(AgcDriver::VulkanDevice& device) {
@@ -939,14 +941,18 @@ bool TrappedPageTests(AgcDriver::VulkanDevice& device) {
             failures += '\n';
         }
     };
+    const auto& context = device.graphicsContext();
+    const bool residentMirrors = context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased;
+    if (!residentMirrors) std::puts("resident mirrors skipped, the device cannot alias sparse buffer memory");
     for (const bool copyBacked : {false, true}) {
+        if (!copyBacked && !residentMirrors) continue;
         const AddressSpaceLimit limit(copyBacked ? 1 : 0);
         for (const bool sparse : {false, true}) {
             const auto runs = sparse ? std::span(SparseRuns) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{};
             const auto mirror = std::string(copyBacked ? "copy-backed " : "") + "mirror of a " + (sparse ? "sparse" : "whole") + " heap";
-            collect([&] { TrappedPageTest(device, runs, false, "a new " + mirror); });
-            collect([&] { TrappedPageTest(device, runs, true, "an existing " + mirror); });
-            collect([&] { StoreIntoTrappedPageTest(device, runs, "a " + mirror); });
+            collect([&] { TrappedPageTest(device, runs, false, !copyBacked, "a new " + mirror); });
+            collect([&] { TrappedPageTest(device, runs, true, !copyBacked, "an existing " + mirror); });
+            collect([&] { StoreIntoTrappedPageTest(device, runs, !copyBacked, "a " + mirror); });
         }
     }
     Require(failures.empty(), failures);

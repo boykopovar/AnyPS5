@@ -1147,7 +1147,7 @@ ClosedRun closedRun(std::uintptr_t cursor, std::uintptr_t& next, std::uint64_t c
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
 template <class Emit>
-bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
+bool describePages(std::uintptr_t address, std::size_t bytes, [[maybe_unused]] Protection asked, Emit&& emit) {
     auto& pages = Pages();
     pages.initialize();
     const auto publication = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
@@ -1200,7 +1200,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool writable = readable && writableProtection(protection);
         auto next = std::min(end, regionEnd);
         const bool closed = memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS;
-        const auto run = closed ? closedRun(cursor, next, changes) : ClosedRun::Closed;
+        const auto run = closed && asked == Protection::Logical ? closedRun(cursor, next, changes) : ClosedRun::Closed;
         if (run == ClosedRun::Changed && ++changedQueries <= ChangedQueries) continue;
         if ((memory.Protect & PAGE_GUARD) == 0 && !closed) {
             pages.record(base, regionEnd, readable, writable, generation, access, publication);
@@ -1368,7 +1368,7 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
     if (!writable && readableWithoutQuery(address, bytes)) return true;
 #endif
     bool accessible = true;
-    const bool queried = describePages(address, bytes, [&](const PageRun& run) {
+    const bool queried = describePages(address, bytes, protection, [&](const PageRun& run) {
         if (run.trapped && protection == Protection::Logical) return true;
         if (!run.readable) {
             accessible = false;
@@ -1457,7 +1457,7 @@ Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writ
     require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "address range overflow");
     const TimedAccess timed(CounterVerify, bytes);
     Commitment result;
-    const bool queried = describePages(static_cast<std::uintptr_t>(address), bytes, [&](const PageRun& run) {
+    const bool queried = describePages(static_cast<std::uintptr_t>(address), bytes, protection, [&](const PageRun& run) {
         if ((run.trapped && protection == Protection::Logical) || (run.readable && (!writable || run.writable))) {
             if (!result.ranges.empty() && result.ranges.back().second == run.begin) result.ranges.back().second = run.end;
             else result.ranges.emplace_back(run.begin, run.end);
@@ -5682,7 +5682,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
 #endif
     auto outcome = Compare::Equal;
     // Each run's page state is consulted right before its bytes are compared.
-    const bool queried = describePages(static_cast<std::uintptr_t>(address), bytes.size(), [&](const PageRun& run) {
+    const bool queried = describePages(static_cast<std::uintptr_t>(address), bytes.size(), Protection::Host, [&](const PageRun& run) {
         if (!run.readable) outcome = Compare::Unmapped;
         else {
             if (compareMappedHookArmed()) compareMappedHook(run.begin, static_cast<std::size_t>(run.end - run.begin));
@@ -5703,7 +5703,7 @@ Compare CopyMapped(std::uint64_t address, std::span<std::byte> out) {
     return copied ? Compare::Equal : Compare::Unmapped;
 #else
     auto outcome = Compare::Equal;
-    const bool queried = describePages(static_cast<std::uintptr_t>(address), out.size(), [&](const PageRun& run) {
+    const bool queried = describePages(static_cast<std::uintptr_t>(address), out.size(), Protection::Host, [&](const PageRun& run) {
         if (!run.readable) outcome = Compare::Unmapped;
         else std::memcpy(out.data() + (run.begin - address), reinterpret_cast<const void*>(run.begin), static_cast<std::size_t>(run.end - run.begin));
         return outcome == Compare::Equal;

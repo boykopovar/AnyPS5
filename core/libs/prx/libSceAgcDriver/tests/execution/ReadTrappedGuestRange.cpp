@@ -131,6 +131,19 @@ void TrapChangesDuringAQueryAreSeen(std::uintptr_t begin, std::size_t page) {
     Require(LogicalRunsDuring(&ReleaseRacedPage, begin, Bytes) == whole, "a page whose trap was released after the page query counts as inaccessible");
     Require(Memory::Accessible(reinterpret_cast<const void*>(racedPage), page, true), "a page whose trap was released after the page query stays inaccessible");
 
+#if defined(_WIN32)
+    trap(racedPage);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(begin, Bytes);
+    hookCalls = 0;
+    Memory::SetClosedRunHookForTest(+[] { ++hookCalls; });
+    const auto hostRuns = Memory::DescribeCommitted(begin, Bytes, true).ranges;
+    const bool hostAccess = Memory::Accessible(reinterpret_cast<const void*>(racedPage), page);
+    Memory::SetClosedRunHookForTest(nullptr);
+    Require(hostRuns == Runs{{begin, racedPage}, {racedPage + page, begin + Bytes}} && !hostAccess, "a trapped page counts as accessible to the host");
+    Require(hookCalls == 0, "a query for the host's access looked for read traps");
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(racedPage, page);
+#endif
+
     GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
     trap(racedPage);
     Require(LogicalRunsDuring(&ReadRacedPage, begin, Bytes) == whole, "a page that a bypassing thread opened after the page query counts as inaccessible");
