@@ -131,6 +131,11 @@ def sample_summary(path, title_id, commit):
     content_version = identity["content_version"]
     if not isinstance(content_version, str) or not content_version.strip():
         raise ValueError(f"{path}: measurement is missing a valid content version")
+    missing = title.get("missing_content", [])
+    if not isinstance(missing, list) or not all(isinstance(entry, str) and entry.strip() for entry in missing):
+        raise ValueError(f"{path}: title {title_id} missing_content must be a list of catalog entry names")
+    if missing:
+        raise ValueError(f"{path}: title {title_id} did not load its catalog content: {', '.join(missing)}")
     queued = run.get("pad_queued_s")
     if "pad_queued_s" not in run:
         identity["pad_timeline"] = "none"
@@ -410,7 +415,22 @@ def find_first_bad_commit(good_sha, baseline_fps, commits, threshold_pct, measur
     return first_bad, previous_good
 
 
+def classify_against_good(fps, good_fps, threshold_pct):
+    change = (Fraction(str(fps)) - Fraction(str(good_fps))) * 100 / Fraction(str(good_fps))
+    if change > 0:
+        verdict = "improvement"
+    elif change == 0:
+        verdict = "unchanged"
+    elif is_regression(fps, good_fps, threshold_pct):
+        verdict = "regression"
+    else:
+        verdict = "within_threshold"
+    return {"fps_change_pct_from_good": float(change), "verdict": verdict}
+
+
 def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measurements, recipe):
+    good_fps = measurements[good_sha]["median_fps"]
+    threshold_pct = recipe["regression_pct"]
     return {
         "method": "binary search over first-parent commits",
         "assumption": "the regression is monotonic between the supplied good and bad commits",
@@ -423,7 +443,8 @@ def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measuremen
         "bad": {"commit": bad_sha, **measurements[bad_sha]},
         "commits_between": len(commits),
         "tested_commits": len(measurements),
-        "measurements": [{"commit": commit, **measurements[commit]}
+        "measurements": [{"commit": commit, **measurements[commit],
+                          **classify_against_good(measurements[commit]["median_fps"], good_fps, threshold_pct)}
                          for commit in commits if commit in measurements],
     }
 

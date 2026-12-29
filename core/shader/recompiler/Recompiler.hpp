@@ -1170,6 +1170,7 @@ struct CompiledShaderArtifact {
     std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
+    bool orderedAppend = false;
     bool dispatchThreadLimit = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;

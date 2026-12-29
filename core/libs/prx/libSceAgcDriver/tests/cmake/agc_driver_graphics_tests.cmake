@@ -45,6 +45,10 @@ target_include_directories(agc_driver_graphics_tests PRIVATE
         ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
 )
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(agc_driver_graphics_tests PRIVATE $<$<CONFIG:Release>:-O1>)
+endif()
+
 target_link_libraries(agc_driver_graphics_tests PRIVATE
         libSceAgcDriver
         libc
@@ -391,6 +395,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME agc_driver_pm4_failure COMMAND agc_driver_pm4_tests failure)
     set_tests_properties(agc_driver_pm4_failure PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_driver_pm4_shared_gds_pages COMMAND agc_driver_pm4_tests shared-gds-pages)
+    set_tests_properties(agc_driver_pm4_shared_gds_pages PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     set(pm4RingCases "ring|APS5_PM4_RING=4" "ring-dump-record|APS5_PM4_RING=64" "ring-empty|APS5_PM4_RING=16" "ring-disabled|APS5_PM4_RING=0" "ring-invalid|APS5_PM4_RING=4x" "ring-report|APS5_PM4_RING=2" "stall-watchdog|APS5_STALL_WATCHDOG_SECS=1"
             "stall-watchdog-invalid|APS5_STALL_WATCHDOG_SECS=1x" "stall-watchdog-rewind|APS5_STALL_WATCHDOG_SECS=1" "stall-watchdog-order|APS5_STALL_WATCHDOG_SECS=1" "stall-clock|APS5_STALL_WATCHDOG_SECS=1" "stall-stale|APS5_STALL_WATCHDOG_SECS=1"
             "ring-words|APS5_PM4_RING=4,APS5_PM4_RING_WORDS=3" "ring-words-invalid|APS5_PM4_RING_WORDS=0" "ring-oversized|APS5_PM4_RING=4096,APS5_PM4_RING_WORDS=2048"

@@ -4,10 +4,14 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libc/include/General.hpp"
+#include "tests/ProcessParametersFixture.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -15,6 +19,17 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -27,6 +42,17 @@ void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 const char* currentScene = "";
+
+std::array<std::byte, 0x60> processParameters{};
+
+class ProgramOf {
+public:
+    explicit ProgramOf(std::uint32_t sdkVersion) { set(sdkVersion); }
+    ~ProgramOf() { set(0); }
+
+private:
+    static void set(std::uint32_t sdkVersion) { std::memcpy(processParameters.data() + 0x14, &sdkVersion, sizeof(sdkVersion)); }
+};
 
 void ExpectEvents(const std::string& actual, std::string_view expected, int line) {
     if (actual == expected) return;
@@ -107,21 +133,23 @@ std::string PageText(const void* page) {
 
 void RunUntilIdle() {
     static int turns;
+    static std::uintptr_t lastRun;
     turns = 100;
     struct Step {
         static void APS5_VABI Run(void* context) {
+            if (reinterpret_cast<std::uintptr_t>(context) != lastRun) return;
             if (--turns) WKRunLoopCallOnMainThread(&Run, context);
             else WKRunLoopStopMain();
         }
     };
-    WKRunLoopCallOnMainThread(&Step::Run, nullptr);
+    WKRunLoopCallOnMainThread(&Step::Run, reinterpret_cast<void*>(++lastRun));
     WKRunLoopRunMain();
 }
 
 constexpr const char* kStateNames[] = {"wLoad", "dLoad", "wTitle", "dTitle", "wAct", "dAct", "wSec", "dSec", "wProg", "dProg", "wBack", "dBack", "wFwd", "dFwd",
     "wNet", "dNet", "wCert", "dCert", "wResp", "dResp", "swap"};
 
-enum StateEvent { LoadingChanged = 1, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, ProcessesSwapped = 20 };
+enum StateEvent { LoadingChanged = 1, TitleChanging = 2, TitleChanged = 3, SecurityChanged = 7, ProgressChanged = 9, CertificateChanged = 17, ProcessesSwapped = 20 };
 
 enum Event { Start, Commit, Parsed, Finish, Fail, FrameStart, FrameCommit, FrameFinish, FrameFail, Policy, Terminated };
 constexpr const char* kEventNames[] = {"start", "commit", "parsed", "finish", "fail", "frame start", "frame commit", "frame finish", "frame fail", "policy", "terminated"};
@@ -203,7 +231,17 @@ void APS5_VABI TakeContents(const void* contents, const void* error, void* conte
 std::string ContentsOf(const void* page) {
     std::string contents;
     WKPageGetContentsAsString(page, &contents, &TakeContents);
+    Require(contents.empty());
+    RunUntilIdle();
     return contents;
+}
+
+void APS5_VABI TakeAnswer(const void* answer, const void* error, void* context) {
+    Require(!error);
+    auto& answers = *static_cast<std::string*>(context);
+    if (!answer) answers += " null";
+    else if (WKGetTypeID(answer) == WKDataGetTypeID()) answers += " data " + std::to_string(WKDataGetSize(answer));
+    else answers += " " + Quoted(Owned(WKRetain(answer)));
 }
 
 std::string ErrorText(const void* error) {
@@ -288,7 +326,7 @@ void Scene::ListenToFrames() {
 
 constexpr const char* kLoadCall = "\n. swap wLoad wAct wProg dProg dAct dLoad";
 constexpr const char* kNextLoadCall = "\n. wLoad wAct wProg dProg dAct dLoad";
-constexpr const char* kLoad = "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+constexpr const char* kLoad = "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
 
 void TestFirstPage() {
     Scene scene("first page", true);
@@ -308,7 +346,7 @@ returned active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | no frame)");
     RequireEvents(scene, R"(
 . wSec dSec
 start active 'H/a' prov 'H/a' comm - pend - title '' prog 0.10 | frame provisional url - prov 'H/a' title '' type ''
-. wNet dNet
+. wNet dNet wCert dCert
 commit active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | frame committed url 'H/a' prov - title '' type 'text/html'
 . wNet dNet
 parsed active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | frame committed url 'H/a' prov - title '' type 'text/html'
@@ -319,13 +357,13 @@ settled active 'H/a' prov - comm 'H/a' pend - title 'One two' prog 1.00 | frame 
 
     const auto* frame = WKPageGetMainFrame(scene.page);
     Require(WKPageGetFocusedFrame(scene.page) == frame && WKFrameGetPage(frame) == scene.page && WKFrameIsMainFrame(frame));
-    Require(WKFrameIsDisplayingMarkupDocument(frame) && !WKFrameGetCertificateInfo(frame));
+    Require(WKFrameIsDisplayingMarkupDocument(frame));
     Require(WKViewGetPageScaleFactor(scene.view) == 1.0);
     Require(WKPageGetProcessIdentifier(scene.page) != 0 && WKPageGetPageCount(scene.page) == 0);
 }
 
 void TestPlainPages() {
-    constexpr const char* blank = "\nstart\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish";
+    constexpr const char* blank = "\nstart\n. wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish";
     {
         Scene scene("no address");
         scene.Load("<title>x</title>", nullptr);
@@ -346,7 +384,7 @@ void TestPlainPages() {
         Scene scene("empty html");
         scene.Load("");
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     for (const auto* address : {"foo", "file:///app0/a"}) {
         Scene scene(address);
@@ -358,14 +396,14 @@ void TestPlainPages() {
         Scene scene("http address");
         scene.Load("<p>x", "http://example.test/a");
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     {
         Scene scene("address without slash");
         scene.Load("<p>x", "https://example.test");
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + "\n. wLoad wAct wProg dProg dAct dLoad wProg dProg wLoad wAct wSec dSec dAct dLoad"
-            "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+            "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
         Require(Quoted(Owned(WKPageCopyActiveURL(scene.page)), nullptr) == "'H/'");
     }
 }
@@ -378,7 +416,7 @@ void TestSeveralLoads() {
         RequireEvents(scene, std::string(kLoadCall) + " wAct dAct");
         scene.Turn();
         RequireEvents(scene, "\n. wLoad wAct wProg dProg dAct dLoad wProg dProg wLoad wAct wSec dSec dAct dLoad"
-            "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
+            "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
         Require(PageText(scene.page) == "active 'H/2' prov - comm 'H/2' pend - title '2' prog 1.00 | frame finished url 'H/2' prov - title '2' type 'text/html'");
     }
     {
@@ -391,7 +429,7 @@ void TestSeveralLoads() {
         RequireEvents(scene, R"(
 . wLoad wAct wProg dProg dAct dLoad
 start active 'H/2' prov 'H/2' comm 'H/1' pend - title '1' prog 0.10 | frame provisional url 'H/1' prov 'H/2' title '1' type 'text/html'
-. wNet dNet wTitle dTitle
+. wNet dNet wTitle wCert dCert dTitle
 commit active 'H/2' prov - comm 'H/2' pend - title '' prog 0.10 | frame committed url 'H/2' prov - title '' type 'text/html'
 . wNet dNet
 parsed active 'H/2' prov - comm 'H/2' pend - title '' prog 0.10 | frame committed url 'H/2' prov - title '' type 'text/html'
@@ -414,8 +452,8 @@ finish active 'H/2' prov - comm 'H/2' pend - title '' prog 1.00 | frame finished
         scene.hooks[Start] = [](Scene& at) { at.Load("<p>2", "https://example.test/2"); };
         scene.Load("<p>1", "https://example.test/1");
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wAct dAct wNet dNet\ncommit\n. wNet dNet\nparsed\nfinish"
-            "\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wAct dAct wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\nfinish"
+            "\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     {
         Scene scene("stop at start");
@@ -423,6 +461,53 @@ finish active 'H/2' prov - comm 'H/2' pend - title '' prog 1.00 | frame finished
         scene.Load("<title>x</title>");
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + kLoad);
+    }
+}
+
+void TestCertificateInfo() {
+    {
+        Scene scene("certificate information");
+        const void* information = nullptr;
+        scene.hooks[Start] = [](Scene& at) { Require(!WKFrameGetCertificateInfo(WKPageGetMainFrame(at.page))); };
+        scene.stateHooks[CertificateChanged] = [&information](Scene& at) { information = WKFrameGetCertificateInfo(WKPageGetMainFrame(at.page)); };
+        scene.Load("<title>1</title>", "https://example.test/1");
+        scene.Turn();
+        const Owned frame(WKRetain(WKPageGetMainFrame(scene.page)));
+        Require(information && WKFrameGetCertificateInfo(frame.Get()) == information);
+        Require(WKGetTypeID(information) == WKCertificateInfoGetTypeID() && WKCertificateInfoGetCertificateChainSize(information) == 0);
+
+        const Owned first(WKRetain(information));
+        WKPageLoadPlainTextString(scene.page, Text("2").Get());
+        scene.Turn();
+        information = WKFrameGetCertificateInfo(frame.Get());
+        Require(information && information != first.Get());
+
+        scene.TakeEvents();
+        WKPageTerminate(scene.page);
+        RequireEvents(scene, "\nterminated\n. wAct wProg dProg dAct");
+        Require(WKFrameGetCertificateInfo(frame.Get()) == information);
+        WKPageClose(scene.page);
+        Require(WKFrameGetCertificateInfo(frame.Get()) == information);
+    }
+    {
+        Scene scene("terminate when the certificate changes", true);
+        scene.stateHooks[CertificateChanged] = [](Scene& at) {
+            at.TakeEvents();
+            WKPageTerminate(at.page);
+        };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, R"(
+terminated active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | no frame
+commit active 'H/a' prov - comm 'H/a' pend - title '' prog 0.10 | no frame
+. wLoad wAct wSec wProg wNet dNet dProg dSec dAct dLoad)");
+    }
+    {
+        Scene scene("close when the certificate changes");
+        scene.stateHooks[CertificateChanged] = [](Scene& at) { WKPageClose(at.page); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert");
     }
 }
 
@@ -558,13 +643,13 @@ void TestData() {
         Scene scene("empty data");
         LoadBytes(scene, {}, "text/html", encoding);
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wNet dNet wCert dCert\ncommit\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     for (const auto bytes : {"\xef\xbb\xbf"sv, "\xff\xfe"sv}) {
         Scene scene("only a byte order mark");
         LoadBytes(scene, bytes, "text/html", nullptr);
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     {
         Scene scene("a surrogate and a byte at the end");
@@ -584,7 +669,7 @@ void TestData() {
         Scene scene("plain text in any encoding");
         LoadBytes(scene, bytes, "text/plain", encoding);
         scene.Turn();
-        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     Scene scene("data that stops");
     Require(Stopped([&] { LoadBytes(scene, "<title>\xe9</title>", "text/html", nullptr); }) == "WKPageLoadData: data without an encoding that is not plain ASCII not implemented");
@@ -743,6 +828,39 @@ void TestPolicy() {
         Require(Quoted(Owned(WKPageCopyPendingAPIRequestURL(scene.page)), nullptr) == "'H/a'");
     }
     {
+        Scene scene("stop the frame before the answer");
+        open(scene, wait);
+        scene.Turn();
+        scene.TakeEvents();
+        WKFrameStopLoading(WKPageGetMainFrame(scene.page));
+        scene.Turn();
+        WKFramePolicyListenerUse(scene.listener);
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
+        Scene scene("stop the frame after use");
+        const void* frame = nullptr;
+        open(scene, [&frame](Scene& at) {
+            frame = WKRetain(WKPageGetMainFrame(at.page));
+            WKFramePolicyListenerUse(at.listener);
+            WKFrameStopLoading(frame);
+        });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wSec dSec\nstart" + failed);
+        const Owned old(frame);
+        WKPageTerminate(scene.page);
+        scene.TakeEvents();
+        open(scene, [&old](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKFrameStopLoading(old.Get());
+        });
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with("\nfinish\n. wTitle dTitle"));
+        WKPageClose(scene.page);
+        WKFrameStopLoading(old.Get());
+    }
+    {
         Scene scene("stop after use");
         open(scene, [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); });
         scene.Turn();
@@ -758,7 +876,7 @@ void TestPolicy() {
         });
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wAct dAct wAct wSec dSec dAct\nstart" + failed
-            + "\npolicy\n. wProg dProg wLoad wAct wSec dSec dAct dLoad\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
+            + "\npolicy\n. wProg dProg wLoad wAct wSec dSec dAct dLoad\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle");
     }
     {
         Scene scene("policy answers that stop");
@@ -776,7 +894,7 @@ void TestLoaderClient() {
     scene.ListenToFrames();
     scene.Load("<title>x</title>");
     scene.Turn();
-    RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nframe start\n. wNet dNet\nframe commit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nframe finish\n. wTitle dTitle");
+    RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nframe start\n. wNet dNet wCert dCert\nframe commit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nframe finish\n. wTitle dTitle");
 
     scene.ListenToNavigation(true);
     scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
@@ -789,7 +907,7 @@ void TestLoaderClient() {
     scene.ListenToNavigation();
     scene.Load("<title>x</title>", "https://example.test/3");
     scene.Turn();
-    RequireEvents(scene, std::string(kNextLoadCall) + "\n. wNet dNet wTitle dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad wTitle dTitle");
+    RequireEvents(scene, std::string(kNextLoadCall) + "\n. wNet dNet wTitle wCert dCert dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad wTitle dTitle");
     WKPageTerminate(scene.page);
     RequireEvents(scene, "\n. wTitle wAct wSec wProg dProg dSec dAct dTitle");
 }
@@ -909,16 +1027,81 @@ void TestClose() {
     }
 }
 
+void TestStartOfAView() {
+    constexpr std::pair<std::uint32_t, bool> programs[] = {
+        {0, true},
+        {1, false},
+        {0x03200001, false},
+        {0x04990000, false},
+        {0x04ffffff, false},
+        {0x05000000, true},
+        {0x08000000, true},
+        {0x09000000, true},
+    };
+    const auto isMainFrameFocused = [](const Scene& scene) {
+        const auto* mainFrame = WKPageGetMainFrame(scene.page);
+        const auto* focusedFrame = WKPageGetFocusedFrame(scene.page);
+        Require(mainFrame && (!focusedFrame || focusedFrame == mainFrame));
+        return focusedFrame != nullptr;
+    };
+    for (const auto& [sdkVersion, startsInUse] : programs) {
+        const ProgramOf program(sdkVersion);
+        {
+            Scene scene("start of a view");
+            const auto& view = *static_cast<const NKWebKit::View*>(static_cast<const NKWebKit::Object*>(scene.view));
+            Require(view.isActive == startsInUse && view.isFocused == startsInUse && view.isVisible == startsInUse);
+            scene.Load("<title>x</title>");
+            scene.Turn();
+            Require(isMainFrameFocused(scene) == startsInUse);
+            WKViewSetActive(scene.view, true);
+            WKViewSetVisible(scene.view, true);
+            scene.Turn();
+            Require(isMainFrameFocused(scene) == startsInUse);
+            WKViewSetFocus(scene.view, true);
+            scene.Turn();
+            Require(isMainFrameFocused(scene));
+            WKViewSetFocus(scene.view, false);
+            scene.Turn();
+            Require(isMainFrameFocused(scene));
+        }
+        for (const bool isFocused : {false, true}) {
+            Scene scene("focus of a view at its first load");
+            WKViewSetFocus(scene.view, !isFocused);
+            WKViewSetFocus(scene.view, isFocused);
+            scene.Load("");
+            WKViewSetFocus(scene.view, false);
+            scene.Turn();
+            Require(isMainFrameFocused(scene) == isFocused);
+        }
+        {
+            Scene scene("focus of a view for a moment after its first load call");
+            WKViewSetFocus(scene.view, false);
+            scene.Load("");
+            WKViewSetFocus(scene.view, true);
+            WKViewSetFocus(scene.view, false);
+            scene.Turn();
+            Require(isMainFrameFocused(scene));
+        }
+        {
+            Scene first("focus of a view with a running process");
+            Scene second("focus of a view with a running process", false, first.page);
+            Scene third("focus of a view with a running process", false, first.page);
+            WKViewSetFocus(second.view, false);
+            WKViewSetFocus(third.view, true);
+            WKViewSetFocus(third.view, false);
+            third.Turn();
+            Require(isMainFrameFocused(first) == startsInUse && isMainFrameFocused(second) == startsInUse && isMainFrameFocused(third));
+        }
+    }
+}
+
 void TestRelatedPages() {
     Scene first("first of two pages");
     Scene second("second of two pages", false, first.page);
     RequireEvents(first, "\n. swap");
-    WKViewSetFocus(second.view, false);
     second.Turn();
-    Require(WKPageGetMainFrame(first.page) && WKPageGetFocusedFrame(first.page) && WKPageGetMainFrame(second.page) && !WKPageGetFocusedFrame(second.page));
-    WKViewSetFocus(second.view, true);
-    second.Turn();
-    Require(WKPageGetFocusedFrame(second.page) == WKPageGetMainFrame(second.page));
+    Require(WKPageGetMainFrame(first.page) && WKPageGetFocusedFrame(first.page) == WKPageGetMainFrame(first.page));
+    Require(WKPageGetMainFrame(second.page) && WKPageGetFocusedFrame(second.page) == WKPageGetMainFrame(second.page));
 
     const Owned related(WKPageCopyRelatedPages(first.page));
     Require(WKArrayGetSize(related.Get()) == 1 && WKArrayGetItemAtIndex(related.Get(), 0) == second.page);
@@ -928,7 +1111,10 @@ void TestRelatedPages() {
         return WKPageConfigurationGetRelatedPage(configuration.Get());
     };
     Require(relatedPage() == first.page);
-    Require(ContentsOf(Scene("not related").page) == "''");
+    {
+        Scene scene("not related");
+        Require(ContentsOf(scene.page) == "''");
+    }
     Require(Stopped([&] { ContentsOf(second.page); }) == "WKPageGetContentsAsString not implemented");
     Require(Stopped([&] { WKFrameGetMainResourceData(WKPageGetMainFrame(second.page)); }) == "WKFrameGetMainResourceData not implemented");
     Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(second.page)); }) == "WKFrameGetWebArchive not implemented");
@@ -944,6 +1130,149 @@ void TestRelatedPages() {
     WKPageClose(third.page);
     third.Turn();
     Require(!WKPageGetMainFrame(third.page));
+}
+
+void TestContentQueries() {
+    const auto ask = [](const Scene& scene, std::string& answers) {
+        WKPageGetSelectionAsWebArchiveData(scene.page, &answers, &TakeAnswer);
+        WKPageGetBytecodeProfile(scene.page, &answers, &TakeAnswer);
+        WKPageGetSamplingProfilerOutput(scene.page, &answers, &TakeAnswer);
+        WKPageGetContentsAsMHTMLData(scene.page, &answers, &TakeAnswer);
+        Require(answers.empty());
+    };
+    const auto answersOf = [&](Scene& scene) {
+        std::string answers;
+        ask(scene, answers);
+        scene.Turn();
+        return answers;
+    };
+    const auto stops = [](const Scene& scene) {
+        return Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented"
+            && Stopped([&] { WKPageRenderTreeExternalRepresentation(scene.page, nullptr, &TakeAnswer); }) == "WKPageRenderTreeExternalRepresentation not implemented";
+    };
+    {
+        Scene scene("content queries of a page whose process ends");
+        Require(answersOf(scene) == " null '' ''");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(answersOf(scene) == " data 0 '' ''" && stops(scene));
+        WKPageGetContentsAsString(scene.page, nullptr, nullptr);
+        std::string answers;
+        ask(scene, answers);
+        scene.hooks[Terminated] = [&answers](Scene&) { Require(answers == " null '' ''"); };
+        WKPageTerminate(scene.page);
+        Require(scene.hooks.at(Terminated) == nullptr);
+        scene.Turn();
+        Require(answers == " null '' ''" && answersOf(scene) == " null '' ''" && ContentsOf(scene.page) == "''");
+    }
+    {
+        Scene scene("a load and a close in the answer of a terminated process");
+        const auto terminateWith = [&scene](WKResultErrorFunction callback) {
+            std::string atEnd;
+            scene.Load("<title>x</title>");
+            scene.Turn();
+            scene.hooks[Terminated] = [&atEnd](Scene& at) { atEnd = PageText(at.page); };
+            WKPageGetSelectionAsWebArchiveData(scene.page, &scene, callback);
+            WKPageTerminate(scene.page);
+            scene.hooks.clear();
+            scene.TakeEvents();
+            scene.Turn();
+            Require(scene.TakeEvents().empty());
+            return atEnd + "\n" + PageText(scene.page);
+        };
+        Require(terminateWith([](const void*, const void*, void* context) APS5_VABI { static_cast<Scene*>(context)->Load("<title>y</title>", "https://example.test/2"); })
+            == "active 'H/2' prov - comm 'H/a' pend 'H/2' title 'x' prog 0.10 | no frame\nactive - prov - comm - pend - title '' prog 0.00 | no frame");
+        Require(terminateWith([](const void*, const void*, void* context) APS5_VABI { WKPageClose(static_cast<Scene*>(context)->page); })
+            == "\nactive 'H/a' prov - comm 'H/a' pend - title 'x' prog 1.00 | no frame");
+    }
+    {
+        Scene scene("content queries of a starting process that ends");
+        scene.Load("<title>x</title>");
+        std::string answers;
+        ask(scene, answers);
+        WKPageTerminate(scene.page);
+        scene.Turn();
+        Require(answers.empty());
+        scene.Load("<title>y</title>");
+        Require(answers == " null '' ''");
+        scene.Turn();
+        Require(answers == " null '' ''" && PageText(scene.page).find("title 'y'") != std::string::npos);
+    }
+    {
+        Scene scene("content queries of a closed page");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        std::string answers;
+        WKPageGetSelectionAsWebArchiveData(scene.page, &answers, &TakeAnswer);
+        WKPageClose(scene.page);
+        ask(scene, answers);
+        Require(ContentsOf(scene.page) == "''");
+        Require(answers == " null null '' ''" && answersOf(scene) == " null '' ''" && ContentsOf(scene.page) == "''");
+    }
+    {
+        Scene scene("content queries of a closed page whose process another page keeps");
+        Scene other("content queries of a closed page whose process another page keeps", false, scene.page);
+        WKPageClose(scene.page);
+        Require(stops(scene) && answersOf(scene) == " data 0 '' ''");
+        std::string answers;
+        ask(scene, answers);
+        WKPageGetContentsAsString(scene.page, &answers, &TakeAnswer);
+        WKPageRenderTreeExternalRepresentation(scene.page, &answers, &TakeAnswer);
+        scene.Turn();
+        Require(answers.empty() && answersOf(other) == " data 0 '' ''");
+        WKPageTerminate(other.page);
+        Require(answers == " null '' '' '' ''" && ContentsOf(scene.page) == "''");
+    }
+    {
+        Scene scene("a process that ends while a page of it closes");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Scene other("a process that ends while a page of it closes", false, scene.page);
+        other.Turn();
+        WKPageClose(scene.page);
+        other.TakeEvents();
+        WKPageTerminate(other.page);
+        Require(other.TakeEvents().starts_with("\nterminated"));
+    }
+}
+
+void TestReleaseWithOpenQuestions() {
+    struct Question {
+        const void* page;
+        std::string answers;
+    };
+    for (const std::uint32_t sdkVersion : {0x08000000, 0x09000000}) {
+        const ProgramOf program(sdkVersion);
+        {
+            Scene scene("release with an open question");
+            scene.Load("<title>x</title>");
+            scene.Turn();
+            std::string answers;
+            WKPageGetSamplingProfilerOutput(scene.page, &answers, &TakeAnswer);
+            WKRelease(std::exchange(scene.view, nullptr));
+            Require(answers.empty());
+            scene.Turn();
+            Require(answers == " ''");
+        }
+        {
+            Scene scene("release of a closed page whose process ended while it started");
+            scene.Load("<title>x</title>");
+            Question question{scene.page, {}};
+            WKPageGetSamplingProfilerOutput(scene.page, &question, [](const void* answer, const void* error, void* context) APS5_VABI {
+                auto& [page, answers] = *static_cast<Question*>(context);
+                TakeAnswer(answer, error, &answers);
+                WKRelease(WKRetain(page));
+                WKPageTerminate(page);
+                WKPageClose(page);
+            });
+            WKPageTerminate(scene.page);
+            WKPageClose(scene.page);
+            scene.Turn();
+            Require(question.answers.empty());
+            WKRelease(std::exchange(scene.view, nullptr));
+            Require(question.answers == " ''");
+        }
+    }
 }
 
 void TestTerminate() {
@@ -997,7 +1326,11 @@ returned active - prov - comm - pend - title '' prog 0.00 | no frame)");
         scene.Turn();
         WKPageTerminate(scene.page);
         WKPageSetPaginationMode(scene.page, 0);
-        Require(Stopped([&] { WKPageGetPageCount(scene.page); }) == "WKPageGetPageCount not implemented");
+        const auto stops = [&] { return Stopped([&] { WKPageGetPageCount(scene.page); }) == "WKPageGetPageCount not implemented"; };
+        Require(stops());
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with(kLoad) && stops());
     }
     {
         Scene scene("inspector made after terminating");
@@ -1173,20 +1506,33 @@ void TestCallsWhileAPageWaitsForAProcess() {
         second.Load("<title>x</title>");
         Require(first.stateHooks[ProcessesSwapped] == nullptr && !WKInspectorGetPage(inspector.Get()));
     }
-    for (const bool closes : {false, true}) {
-        EndedPages pages(closes ? "close the related page" : "terminate the related page");
+    {
+        EndedPages pages("terminate the related page");
         auto& [first, second, third] = pages;
-        first.stateHooks[ProcessesSwapped] = [closes](Scene& at) { closes ? WKPageClose(at.page) : WKPageTerminate(at.page); };
+        first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageTerminate(at.page); };
         second.Load("<title>x</title>");
         second.Turn();
-        RequireEvents(first, closes ? "\n. swap" : "\n. swap\nterminated");
+        RequireEvents(first, "\n. swap\nterminated");
         RequireEvents(second, kLoadCall);
         second.Load("<title>x</title>", "https://example.test/2");
         WKPageTerminate(second.page);
         second.Turn();
         RequireEvents(second, "\n. wAct dAct");
         Require(PageText(second.page) == "active 'H/2' prov - comm - pend 'H/2' title '' prog 0.10 | no frame");
-        Require(RelatedPages(second.page) == (closes ? 0u : 1u));
+        Require(RelatedPages(second.page) == 1);
+    }
+    {
+        EndedPages pages("close the related page");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageClose(at.page); };
+        second.Load("<title>x</title>");
+        Require(RelatedPages(second.page) == 0);
+        second.Turn();
+        RequireEvents(first, "\n. swap");
+        RequireEvents(second, std::string(kLoadCall) + kLoad);
+        Require(WKPageGetProcessIdentifier(second.page) != 0);
+        WKPageTerminate(second.page);
+        RequireEvents(second, "\nterminated\n. wTitle wAct wSec wProg dProg dSec dAct dTitle");
     }
     for (const bool closes : {false, true}) {
         const char* name = closes ? "close the related page of a new view" : "terminate the related page of a new view";
@@ -1197,7 +1543,7 @@ void TestCallsWhileAPageWaitsForAProcess() {
         second.Load("<title>x</title>");
         second.Turn();
         RequireEvents(first, closes ? "" : "\n. swap");
-        RequireEvents(second, std::string(kLoadCall) + kLoad);
+        RequireEvents(second, std::string(closes ? kNextLoadCall : kLoadCall) + kLoad);
     }
     {
         EndedPages pages("load the page that waits");
@@ -1289,7 +1635,14 @@ void TestProcesses() {
         RunUntilIdle();
         WKPageLoadPlainTextString(WKViewGetPage(third.Get()), Text("x").Get());
         RunUntilIdle();
-        Require(WKPageGetProcessIdentifier(WKViewGetPage(third.Get())) == last + 1);
+        const auto next = WKPageGetProcessIdentifier(WKViewGetPage(third.Get()));
+        Require(next == last + 1);
+
+        const Owned fourth(WKViewCreate(configuration.Get()));
+        WKPageClose(WKViewGetPage(third.Get()));
+        WKPageLoadPlainTextString(WKViewGetPage(fourth.Get()), Text("x").Get());
+        RunUntilIdle();
+        Require(WKPageGetProcessIdentifier(WKViewGetPage(fourth.Get())) == (single ? next : next + 1));
     }
     {
         currentScene = "pages without a process";
@@ -1305,7 +1658,7 @@ void TestProcesses() {
     }
 }
 
-constexpr const char* kLoadAfterPage = "\nstart\n. wNet dNet wTitle dTitle\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+constexpr const char* kLoadAfterPage = "\nstart\n. wNet dNet wTitle wCert dCert dTitle\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
 
 void TestStateCallbacks() {
     const auto change = [](Scene& scene, bool terminates) {
@@ -1379,6 +1732,18 @@ finish
 . wTitle dTitle
 inside active 'H/a' prov - comm 'H/a' pend - title 'x' prog 1.00 | frame finished url 'H/a' prov - title 'x' type 'text/html'
 . wLoad wAct wProg dProg dAct dLoad)" + std::string(kLoadAfterPage));
+    }
+    {
+        Scene scene("load when the title is about to change");
+        changeAt(scene, TitleChanging, false);
+        RequireEvents(scene, R"(
+. wNet dNet
+parsed
+. wProg dProg wLoad dLoad
+finish
+. wTitle
+inside active 'H/a' prov - comm 'H/a' pend - title '' prog 1.00 | frame finished url 'H/a' prov - title 'x' type 'text/html'
+. dTitle)" + std::string(kLoadAfterPage));
     }
     {
         Scene scene("terminate when the title changes");
@@ -1455,6 +1820,199 @@ void TestProcessSwapPreference() {
     }
 }
 
+constexpr std::uint32_t kSdkVersions[] = {0x05000000, 0x08000000, 0x09000000};
+constexpr const char* kSwapStop = "WKFramePolicyListenerUse: a process swap on navigation not implemented";
+
+struct SwappingContext {
+    explicit SwappingContext(bool single = false) {
+        WKPreferencesSetProcessSwapOnNavigationEnabled(preferences.Get(), true);
+        WKContextSetUsesSingleWebProcess(context.Get(), single);
+        WKPageConfigurationSetContext(configuration.Get(), context.Get());
+        WKPageConfigurationSetPreferences(configuration.Get(), preferences.Get());
+    }
+
+    Owned Open(const void* relatedPage = nullptr) const {
+        WKPageConfigurationSetRelatedPage(configuration.Get(), relatedPage);
+        return Owned(WKViewCreate(configuration.Get()));
+    }
+
+    Owned configuration{WKPageConfigurationCreate()};
+    Owned context{WKContextCreate()};
+    Owned preferences{WKPreferencesCreate()};
+};
+
+bool LoadSwapsProcess(const void* page, const char* address) {
+    static int count = 0;
+    const auto title = std::to_string(++count);
+    const auto process = WKPageGetProcessIdentifier(page);
+    WKPageLoadHTMLString(page, Text(("<title>" + title + "</title>").c_str()).Get(), Address(address).Get());
+    const auto stop = Stopped(&RunUntilIdle);
+    if (stop == kSwapStop) return true;
+    Require(stop == "no error" && Quoted(Owned(WKPageCopyTitle(page))) == "'" + title + "'");
+    Require(process == 0 || WKPageGetProcessIdentifier(page) == process);
+    return false;
+}
+
+void TestProcessSwapSites() {
+    enum Swap : unsigned { Never = 0, In610 = 1, In613 = 2, In616 = 4, Since613 = In613 | In616, Always = In610 | Since613 };
+    struct Case {
+        std::vector<const char*> addresses;
+        unsigned swaps;
+    };
+    const Case cases[] = {
+        {{"https://a.test/1", "https://a.test/2"}, Never},
+        {{"https://a.example.com/1", "https://b.example.com/2"}, Never},
+        {{"http://a.test/1", "https://A.TEST:8080/2"}, Never},
+        {{"https://a.test/1", "https://b.test/2"}, Always},
+        {{"https://xa.test/1", "https://a.test/2"}, Always},
+        {{"https://a.test./1", "https://a.test/2"}, Always},
+        {{"https://one.co.uk/1", "https://two.co.uk/2"}, Always},
+        {{"https://a.one.co.uk/1", "https://one.co.uk/2"}, Never},
+        {{"https://co.uk/1", "https://one.co.uk/2"}, Always},
+        {{"https://one.co.uk/1", "https://co.uk/2"}, Never},
+        {{"https://10.0.0.1/1", "https://10.0.0.1/2"}, Never},
+        {{"https://10.0.0.1/1", "https://10.0.0.2/2"}, Always},
+        {{"http://localhost/1", "http://a.localhost/2"}, Always},
+        {{"https://a.test/1", "about:blank"}, Never},
+        {{"about:blank", "https://a.test/2"}, Never},
+        {{"https://a.test/1", "data:text/html,x"}, Never},
+        {{"data:text/html,x", "https://a.test/2"}, Always},
+        {{"foo://x/1", "foo://y/2"}, In610},
+        {{"foo://x/1", "bar://x/2"}, Never},
+        {{"foo://x/1", "bar://y/2"}, Always},
+        {{"file:///a", "https://a.test/2"}, Always},
+        {{"https://a.test/1", "file:///a"}, Always},
+        {{"https://a.test/1", "https://"}, Never},
+        {{"https://", "https://a.test/2"}, Never},
+        {{"https://a.test/1", "about:blank", "https://b.test/3"}, In616},
+        {{"https://a.example.com/1", "about:blank", "https://b.example.com/3"}, Never},
+        {{"file:///a", "about:blank", "https://a.test/3"}, In616},
+        {{"about:blank", "https://a.test/2", "https://b.test/3"}, Always},
+        {{"foo://x/1", "about:blank", "foo://y/3"}, In616},
+        {{"file:///a", "about:blank", "https://a.test./3"}, Never},
+        {{"https://a.test/1", "about:blank", "file:///b"}, Never},
+        {{"https://a.test/1", "blob:https://a.test/2"}, Never},
+        {{"https://a.test/1", "blob:https://b.test/2"}, Always},
+        {{"https://a.test/1", "blob:https://a.test:81/2"}, Always},
+        {{"http://a.test/1", "blob:https://a.test/2"}, Always},
+        {{"blob:https://a.test/1", "https://a.test/2"}, Always},
+    };
+    for (std::size_t version = 0; version < std::size(kSdkVersions); ++version) {
+        const ProgramOf program(kSdkVersions[version]);
+        for (const auto& [addresses, swaps] : cases) {
+            const auto name = std::string("process swap ") + std::to_string(version) + " from " + addresses[addresses.size() - 2] + " to " + addresses.back();
+            currentScene = name.c_str();
+            const SwappingContext context;
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            for (std::size_t index = 0; index + 1 < addresses.size(); ++index) Require(!LoadSwapsProcess(page, addresses[index]));
+            Require(LoadSwapsProcess(page, addresses.back()) == ((swaps >> version & 1) != 0));
+        }
+    }
+}
+
+void TestProcessSwapAfterTwoSites() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "process swap of a process that showed two sites";
+        for (const char* address : {"https://a.test/4", "https://b.test/4"}) {
+            const SwappingContext context;
+            const Owned preferences(WKPreferencesCreate());
+            WKPreferencesSetProcessSwapOnNavigationEnabled(preferences.Get(), false);
+            WKPageConfigurationSetPreferences(context.configuration.Get(), preferences.Get());
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            for (const char* earlier : {"https://a.test/1", "https://b.test/2", "about:blank"}) Require(!LoadSwapsProcess(page, earlier));
+            WKPageConfigurationSetPreferences(context.configuration.Get(), context.preferences.Get());
+            const auto other = context.Open();
+            Require(LoadSwapsProcess(page, address) == (version == 0x09000000));
+        }
+    }
+}
+
+void TestProcessSwapOfRelatedPages() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "process swap of a related page";
+        const auto swaps = [](const char* first, const char* address, bool isClosed) {
+            const SwappingContext context;
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            if (first) Require(!LoadSwapsProcess(page, first));
+            const auto related = context.Open(page);
+            Require(WKPageGetProcessIdentifier(page) == WKPageGetProcessIdentifier(WKViewGetPage(related.Get())));
+            if (isClosed) WKPageClose(page);
+            return LoadSwapsProcess(WKViewGetPage(related.Get()), address);
+        };
+        Require(!swaps(nullptr, "https://b.test/2", false));
+        Require(!swaps("https://a.example.com/1", "https://b.example.com/2", false));
+        Require(swaps("https://a.test/1", "https://b.test/2", false));
+        Require(swaps("https://a.test/1", "https://b.test/2", true));
+
+        const SwappingContext context;
+        const auto view = context.Open();
+        const auto* page = WKViewGetPage(view.Get());
+        Require(!LoadSwapsProcess(page, "https://a.test/1"));
+        const auto related = context.Open(page);
+        Require(!LoadSwapsProcess(WKViewGetPage(related.Get()), "https://a.test/2") && !LoadSwapsProcess(page, "about:blank"));
+        Require(LoadSwapsProcess(WKViewGetPage(related.Get()), "https://b.test/4"));
+
+        const SwappingContext otherContext;
+        const auto closed = otherContext.Open();
+        Require(!LoadSwapsProcess(WKViewGetPage(closed.Get()), "https://a.test/1"));
+        WKPageClose(WKViewGetPage(closed.Get()));
+        RunUntilIdle();
+        const auto late = otherContext.Open(WKViewGetPage(closed.Get()));
+        Require(!LoadSwapsProcess(WKViewGetPage(late.Get()), "https://b.test/2"));
+    }
+}
+
+void TestRelatedPageOfAnotherContext() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "related page of another context";
+        const auto swaps = [](bool isFirst) {
+            const SwappingContext first;
+            const SwappingContext second;
+            WKPreferencesSetProcessSwapOnNavigationEnabled((isFirst ? second : first).preferences.Get(), false);
+            const auto view = first.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            Require(!LoadSwapsProcess(page, "https://a.test/1"));
+            const auto related = second.Open(page);
+            const auto* relatedPage = WKViewGetPage(related.Get());
+            Require(WKPageGetContext(relatedPage) == first.context.Get());
+            if (LoadSwapsProcess(relatedPage, "https://b.test/2")) return true;
+            WKPageClose(page);
+            WKPageTerminate(relatedPage);
+            WKPageLoadHTMLString(relatedPage, Text("<title>x</title>").Get(), Address("https://c.test/3").Get());
+            RunUntilIdle();
+            Require(Quoted(Owned(WKPageCopyTitle(relatedPage))) == "'x'" && WKPageGetContext(relatedPage) == first.context.Get());
+            return false;
+        };
+        Require(swaps(true) && !swaps(false));
+    }
+}
+
+void TestProcessSwapInASingleProcess() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        currentScene = "process swap in a context with a single process";
+        const SwappingContext context(true);
+        const auto view = context.Open();
+        const auto* page = WKViewGetPage(view.Get());
+        Require(!LoadSwapsProcess(page, "https://a.test/1") && !LoadSwapsProcess(page, "https://b.test/2"));
+
+        const auto useInNewProcess = [](const void*, const void*, const void* listener, const void*, const void*) APS5_VABI { WKFramePolicyListenerUseInNewProcess(listener); };
+        WKPageNavigationClientV0 client{};
+        client.decidePolicyForNavigationAction = useInNewProcess;
+        WKPageSetPageNavigationClient(page, &client.base);
+        Require(!LoadSwapsProcess(page, "https://c.test/3"));
+        WKContextSetUsesSingleWebProcess(context.context.Get(), false);
+        WKPageLoadHTMLString(page, Text("<p>x").Get(), Address("https://c.test/4").Get());
+        Require(Stopped(&RunUntilIdle) == "WKFramePolicyListenerUseInNewProcess: a page load not implemented");
+    }
+}
+
 bool ForcesCompositing(const void* preferencesRef) {
     return static_cast<const NKWebKit::Preferences*>(preferencesRef)->GetBool(u"ForceCompositingMode");
 }
@@ -1514,8 +2072,7 @@ void TestCallsThatStop() {
         Require(Stopped([&] { WKPageGetRenderTreeSize(scene.page); }) == "WKPageGetRenderTreeSize not implemented");
         Require(Stopped([&] { WKPageHasVerticalScrollbar(scene.page); }) == "WKPageHasVerticalScrollbar not implemented");
         Require(Stopped([&] { WKPageIsPinnedToTopSide(scene.page); }) == "WKPageIsPinnedToTopSide not implemented");
-        Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, nullptr); }) == "WKPageGetContentsAsString not implemented");
-        Require(Stopped([&] { WKPageGetSelectionAsWebArchiveData(scene.page, nullptr, nullptr); }) == "WKPageGetSelectionAsWebArchiveData not implemented");
+        Require(Stopped([&] { WKPageGetContentsAsString(scene.page, nullptr, &TakeAnswer); }) == "WKPageGetContentsAsString not implemented");
         Require(Stopped([&] { WKFrameGetWebArchive(WKPageGetMainFrame(scene.page)); }) == "WKFrameGetWebArchive not implemented");
         Require(Stopped([&] { WKPageSetCustomTextEncodingName(scene.page, Text("utf-8").Get()); }) == "WKPageSetCustomTextEncodingName not implemented");
         Require(WKPageGetPageCount(scene.page) == 0);
@@ -1568,15 +2125,598 @@ void TestCallsThatStop() {
     }
 }
 
+void TestNavigationClientBeforeAnUnreadablePage() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    Require(pages && VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous));
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    const auto pageSize = static_cast<std::size_t>(size);
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
+    Require(pages != MAP_FAILED && mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    for (const std::uint32_t sdkVersion : {0x05000000U, 0x08000000U, 0x09000000U}) {
+        const ProgramOf program(sdkVersion);
+        for (const std::size_t callbacksAfterVersion2 : {1, 4}) {
+            Scene scene("a navigation client before an unreadable page");
+            WKPageNavigationClientV3 client{};
+            client.base = {3, &scene};
+            client.didStartProvisionalNavigation = &Navigated<Start>;
+            const auto size = sizeof(WKPageNavigationClientV2) + callbacksAfterVersion2 * sizeof(WKPageUnusedCallback);
+            auto* placed = pages + pageSize - size;
+            std::memcpy(placed, &client, size);
+            const auto set = [&] { WKPageSetPageNavigationClient(scene.page, reinterpret_cast<const WKPageClientBase*>(placed)); };
+            const bool complete = sdkVersion < 0x06000000 || callbacksAfterVersion2 == 4;
+            Require(Faults(set) != complete);
+            scene.Load("");
+            scene.Turn();
+            const auto events = scene.TakeEvents();
+            Require(events.find("start") != std::string::npos);
+            Require((events.find("commit") == std::string::npos) == complete);
+        }
+    }
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+#else
+    Require(munmap(pages, 2 * pageSize) == 0);
+#endif
+}
+
+void TestTypesThatAFrameCanShow() {
+    for (const std::uint32_t sdkVersion : {0x05000000U, 0x08000000U, 0x09000000U}) {
+        const ProgramOf program(sdkVersion);
+        const bool asksThePage = sdkVersion < 0x09000000;
+        Scene scene("types that a frame can show");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        const Owned frame(WKRetain(WKPageGetMainFrame(scene.page)));
+        Require(WKFrameCanShowMIMEType(frame.Get(), Text("text/html").Get()) == asksThePage);
+        Require(!WKFrameCanShowMIMEType(frame.Get(), Text("text/rtf").Get()));
+        if (!asksThePage) Require(!WKFrameCanShowMIMEType(nullptr, nullptr));
+        WKRelease(std::exchange(scene.view, nullptr));
+        Require(!WKFrameCanShowMIMEType(frame.Get(), Text("text/html").Get()));
+    }
+}
+
+void TestProgramOfWebKit616() {
+    const ProgramOf program(0x09000000);
+    const std::string load = "\n. wSec dSec\nstart\n. wNet dNet\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+    const auto open = [](Scene& scene, Scene::Hook hook) {
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = std::move(hook);
+        scene.Load("<title>x</title>");
+    };
+    const auto use = [](Scene& scene) { WKFramePolicyListenerUse(scene.listener); };
+    {
+        Scene scene("no certificate information");
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, kLoadCall + load);
+        Require(!WKFrameGetCertificateInfo(WKPageGetMainFrame(scene.page)));
+    }
+    {
+        Scene scene("stop overtakes use");
+        open(scene, [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy");
+        Require(PageText(scene.page) == "active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | frame finished url - prov - title '' type ''");
+        scene.hooks[Policy] = use;
+        scene.Load("<title>x</title>", "https://example.test/2");
+        scene.Turn();
+        RequireEvents(scene, "\n. wAct dAct\npolicy" + load);
+    }
+    {
+        Scene scene("stop a turn after use");
+        open(scene, [](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            struct Stop {
+                static void APS5_VABI Run(void* page) { WKPageStopLoading(page); }
+            };
+            WKRunLoopCallOnMainThread(&Stop::Run, const_cast<void*>(at.page));
+        });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wSec dSec\nstart\n. wNet dNet wNet dNet wLoad wAct wSec dSec dAct dLoad"
+            "\nfail 'WebKitErrorDomain' 302 'Load request cancelled' 'H/a'\n. wProg dProg");
+    }
+    {
+        Scene scene("load overtakes use");
+        open(scene, [&use](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            at.hooks[Policy] = use;
+            at.Load("<title>x</title>", "https://example.test/2");
+        });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wAct dAct\npolicy" + load);
+        Require(PageText(scene.page).starts_with("active 'H/2'"));
+    }
+    {
+        Scene scene("ignore does not wait");
+        open(scene, [](Scene& at) { WKFramePolicyListenerIgnore(at.listener); });
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy\n. wLoad wAct wProg dProg dAct dLoad");
+    }
+    {
+        Scene scene("stop the frame");
+        open(scene, [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKFrameStopLoading(WKPageGetMainFrame(at.page)); });
+        scene.hooks[Start] = [](Scene& at) { WKFrameStopLoading(WKPageGetMainFrame(at.page)); };
+        scene.Turn();
+        RequireEvents(scene, std::string(kLoadCall) + "\npolicy" + load);
+    }
+}
+
+struct Asked {
+    Scene& scene;
+    const char* name;
+    Scene::Hook hook = nullptr;
+
+    void Ask(void (APS5_VABI *question)(const void*, void*, WKResultErrorFunction)) { question(scene.page, this, &Answered); }
+
+    static void APS5_VABI Answered(const void* answer, const void* error, void* context) {
+        const auto& asked = *static_cast<const Asked*>(context);
+        std::string text;
+        if (!answer) text = " null";
+        else if (WKGetTypeID(answer) == WKDataGetTypeID()) text = " data " + std::to_string(WKDataGetSize(answer));
+        else text = " " + Quoted(Owned(WKRetain(answer)));
+        asked.scene.Add(asked.name + text + (error ? ErrorText(error) : ""));
+        if (asked.hook) asked.hook(asked.scene);
+    }
+};
+
+bool IsFrameOfEndedPage(const Scene& scene, const void* frame) {
+    return frame == scene.listener && !WKFrameGetPage(frame) && FrameText(frame) == "frame committed url 'H/2' prov - title '' type 'text/html'"
+        && PageText(scene.page) == "active - prov - comm - pend - title '' prog 0.00 | no frame";
+}
+
+void TestAnswersAtACommit() {
+    const ProgramOf program(0x03200000);
+    {
+        currentScene = "an answer at a commit ends the process and loads an address of another site";
+        const SwappingContext context;
+        const auto closed = context.Open();
+        const auto* closedPage = WKViewGetPage(closed.Get());
+        Require(!LoadSwapsProcess(closedPage, "https://a.test/1"));
+        const auto view = context.Open(closedPage);
+        const auto* page = WKViewGetPage(view.Get());
+        WKPageClose(closedPage);
+        Require(!LoadSwapsProcess(page, "https://a.test/2"));
+
+        WKPageNavigationClientV0 client{};
+        client.didStartProvisionalNavigation = [](const void* started, const void*, const void*, const void*) APS5_VABI {
+            WKPageSetPageNavigationClient(started, nullptr);
+            WKPageGetSamplingProfilerOutput(started, const_cast<void*>(started), [](const void*, const void* error, void* asked) APS5_VABI {
+                Require(error != nullptr);
+                WKPageTerminate(asked);
+                WKPageLoadHTMLString(asked, Text("<title>x</title>").Get(), Address("https://b.test/4").Get());
+            });
+        };
+        WKPageSetPageNavigationClient(page, &client.base);
+        const auto process = WKPageGetProcessIdentifier(page);
+        WKPageLoadHTMLString(page, Text("<title>y</title>").Get(), Address("https://a.test/3").Get());
+        Require(Stopped(&RunUntilIdle) == "no error" && Quoted(Owned(WKPageCopyTitle(page))) == "'x'");
+        Require(WKPageGetProcessIdentifier(page) != 0 && WKPageGetProcessIdentifier(page) != process);
+        Require(LoadSwapsProcess(page, "https://c.test/5"));
+    }
+    const std::string untilCommit = std::string(kNextLoadCall) + "\nstart\n. wNet dNet";
+    const std::string afterEnd = "\n. wTitle wLoad wAct wSec wProg wNet wCert dCert dNet dProg dSec dAct dLoad dTitle";
+    const auto terminate = [](Scene& at) { WKPageTerminate(at.page); };
+    {
+        Scene scene("the first of three answers at a commit ends the process");
+        Asked bytecode{scene, "bytecode", terminate};
+        Asked samples{scene, "samples"};
+        Asked selection{scene, "selection"};
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        WKViewSetPageScaleFactor(scene.view, 2.0);
+        scene.hooks[Start] = [&](Scene& at) {
+            at.listener = WKRetain(WKPageGetMainFrame(at.page));
+            bytecode.Ask(WKPageGetBytecodeProfile);
+            samples.Ask(WKPageGetSamplingProfilerOutput);
+            selection.Ask(WKPageGetSelectionAsWebArchiveData);
+        };
+        scene.hooks[Commit] = [](Scene& at) { Require(IsFrameOfEndedPage(at, at.listener)); };
+        scene.Load("<title>y</title>", "https://example.test/2");
+        scene.Turn();
+        RequireEvents(scene, untilCommit + "\nbytecode '' '' 0 '' ''\nsamples '' '' 0 '' ''\nselection null '' 0 '' ''\nterminated" + afterEnd + "\ncommit");
+        Require(!scene.hooks[Commit]);
+
+        scene.hooks[Start] = [](Scene& at) { Require(WKViewGetPageScaleFactor(at.view) == 2.0); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Require(!scene.hooks[Start] && WKViewGetPageScaleFactor(scene.view) == 1.0);
+    }
+    {
+        Scene scene("a loader client learns of a commit after an answer that ends the process");
+        Asked samples{scene, "samples", terminate};
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        scene.hooks[FrameStart] = [&](Scene& at) {
+            at.listener = WKRetain(WKPageGetMainFrame(at.page));
+            samples.Ask(WKPageGetSamplingProfilerOutput);
+        };
+        WKPageLoaderClientV0 client{};
+        client.base.clientInfo = &scene;
+        client.didStartProvisionalLoadForFrame = &FrameLoaded<FrameStart>;
+        client.didCommitLoadForFrame = [](const void* page, const void* frame, const void*, const void* clientInfo) APS5_VABI {
+            auto& at = SceneOf(clientInfo);
+            Require(IsFrameOfEndedPage(at, frame));
+            at.Happened(FrameCommit, page);
+        };
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+        scene.Load("<title>y</title>", "https://example.test/2");
+        scene.Turn();
+        RequireEvents(scene, std::string(kNextLoadCall) + "\nframe start\n. wNet dNet\nsamples '' '' 0 '' ''" + afterEnd + "\nframe commit");
+    }
+}
+
+template <typename TCall>
+std::string ErrorOf(TCall&& call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return error.what();
+    }
+    return "no error";
+}
+
+Scene::Hook Throwing(const char* error) {
+    return [error](Scene&) { throw std::runtime_error(error); };
+}
+
+void TestCallbacksThatThrow() {
+    const std::string endedPage = "active - prov - comm - pend - title '' prog 0.00 | no frame";
+    const auto open = [](Scene& scene) {
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+    };
+    const auto ask = [](Asked& first, Asked& second) {
+        first.Ask(WKPageGetSamplingProfilerOutput);
+        second.Ask(WKPageGetSamplingProfilerOutput);
+    };
+    for (const std::uint32_t sdkVersion : {0x05000000, 0x06000000, 0x09000000}) {
+        const ProgramOf program(sdkVersion);
+        const bool isOf610 = sdkVersion < 0x06000000;
+        const std::string noAnswer = isOf610 ? " '' '' 0 '' ''" : " ''";
+        const auto answers = "\none" + noAnswer + "\ntwo" + noAnswer;
+        {
+            Scene first("answers and a client throw while the process ends");
+            Scene second("another page while the process ends", false, first.page);
+            open(first);
+            open(second);
+            const Owned frame(WKRetain(WKPageGetMainFrame(second.page)));
+            Asked one{first, "one", Throwing("one")};
+            Asked two{first, "two"};
+            Asked three{second, "one", Throwing("three")};
+            Asked four{second, "two"};
+            ask(one, two);
+            ask(three, four);
+            first.hooks[Terminated] = Throwing("terminated");
+            first.stateHooks[TitleChanged] = Throwing("title");
+            Require(ErrorOf([&] { WKPageTerminate(first.page); }) == "one");
+            Require(first.TakeEvents().starts_with(answers + "\nterminated\n. wTitle") && second.TakeEvents().starts_with(answers));
+            Require(PageText(first.page) == endedPage && PageText(second.page) == endedPage && !WKFrameGetPage(frame.Get()));
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+            for (auto* scene : {&second, &first}) {
+                open(*scene);
+                Require(Quoted(Owned(WKPageCopyTitle(scene->page))) == "'x'");
+            }
+        }
+        {
+            Scene first("a state client throws while the process ends");
+            Scene second("another page that waits for a policy", false, first.page);
+            for (auto* scene : {&first, &second}) {
+                scene->ListenToNavigation(true);
+                open(*scene);
+            }
+            const Owned frame(WKRetain(WKPageGetMainFrame(second.page)));
+            first.stateHooks[LoadingChanged] = Throwing("state");
+            Require(ErrorOf([&] { WKPageTerminate(first.page); }) == "state");
+            Require(PageText(first.page) == endedPage && PageText(second.page) == endedPage && !WKFrameGetPage(frame.Get()));
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+        }
+        for (const bool isReleased : {false, true}) {
+            Scene kept("a page beside one that ends while an answer throws");
+            Scene closed("an answer throws while the page ends", false, kept.page);
+            open(kept);
+            open(closed);
+            Asked one{closed, "one", Throwing("one")};
+            Asked two{closed, "two"};
+            ask(one, two);
+            const auto end = [&] { isReleased ? WKRelease(std::exchange(closed.view, nullptr)) : WKPageClose(closed.page); };
+            const bool throwsAtOnce = isOf610 && !isReleased;
+            Require(ErrorOf(end) == (throwsAtOnce ? "one" : "no error"));
+            Require(RelatedPages(kept.page) == 0);
+            Require(throwsAtOnce || ErrorOf(&RunUntilIdle) == "one");
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+            RequireEvents(closed, answers);
+            Require(ErrorOf([&] { WKPageTerminate(kept.page); }) == "no error" && PageText(kept.page) == endedPage);
+        }
+        {
+            Scene scene("an answer throws at the release of the only page");
+            open(scene);
+            Asked one{scene, "one", Throwing("one")};
+            Asked two{scene, "two"};
+            ask(one, two);
+            Require(ErrorOf([&] { WKRelease(std::exchange(scene.view, nullptr)); }) == "no error");
+            Require(ErrorOf(&RunUntilIdle) == "one" && ErrorOf(&RunUntilIdle) == "no error");
+            RequireEvents(scene, answers);
+        }
+        for (const bool isReleased : {false, true}) {
+            if (isOf610) continue;
+            Scene scene("an answer throws after the process ended while it started");
+            scene.Load("<title>x</title>");
+            Asked one{scene, "one", Throwing("one")};
+            Asked two{scene, "two"};
+            ask(one, two);
+            WKPageTerminate(scene.page);
+            scene.TakeEvents();
+            if (isReleased) {
+                Require(ErrorOf([&] { WKRelease(std::exchange(scene.view, nullptr)); }) == "no error" && ErrorOf(&RunUntilIdle) == "one");
+                RequireEvents(scene, answers);
+                continue;
+            }
+            scene.Turn();
+            scene.stateHooks[ProcessesSwapped] = Throwing("swap");
+            Require(ErrorOf([&] { scene.Load("<title>y</title>"); }) == "one");
+            RequireEvents(scene, answers + "\n. " + kStateNames[ProcessesSwapped]);
+            open(scene);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+        }
+        if (isOf610) {
+            Scene scene("an answer throws at a commit");
+            open(scene);
+            Asked one{scene, "one", Throwing("one")};
+            Asked two{scene, "two"};
+            scene.hooks[Start] = [&](Scene&) { ask(one, two); };
+            scene.Load("<title>y</title>", "https://example.test/2");
+            Require(ErrorOf(&RunUntilIdle) == "one");
+            Require(scene.TakeEvents().ends_with(answers));
+            Require(FrameText(WKPageGetMainFrame(scene.page)) == "frame committed url 'H/2' prov - title '' type 'text/html'");
+            Require(ErrorOf(&RunUntilIdle) == "no error" && scene.TakeEvents().ends_with("\nfinish"));
+            Require(PageText(scene.page).starts_with("active 'H/2' prov - comm 'H/2' pend - title 'y' prog 1.00"));
+        }
+    }
+}
+
+void TestAnswersAtAProcessStart() {
+    const std::string answer = "\none ''";
+    const auto openWithAnswer = [&](Scene& scene, Scene::Hook hook) {
+        Asked one{scene, "one", std::move(hook)};
+        scene.Load("<title>1</title>", "https://example.test/1");
+        one.Ask(WKPageGetSamplingProfilerOutput);
+        WKPageTerminate(scene.page);
+        scene.TakeEvents();
+        scene.Load("<title>3</title>", "https://example.test/3");
+    };
+    for (const std::uint32_t sdkVersion : {0x06000000, 0x09000000}) {
+        const ProgramOf program(sdkVersion);
+        {
+            Scene scene("terminate inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) { WKPageTerminate(at.page); });
+            RequireEvents(scene, answer + kLoadCall);
+            scene.Turn();
+            scene.Load("<title>4</title>", "https://example.test/4");
+            WKPageTerminate(scene.page);
+            scene.Turn();
+            RequireEvents(scene, "\n. wAct dAct");
+            Require(PageText(scene.page) == "active 'H/4' prov - comm - pend 'H/4' title '' prog 0.10 | no frame");
+        }
+        {
+            Scene scene("load inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) { at.Load("<title>2</title>", "https://example.test/2"); });
+            RequireEvents(scene, answer + kLoadCall + " swap wAct dAct");
+            scene.Turn();
+            Require(PageText(scene.page) == "active 'H/3' prov - comm 'H/3' pend - title '3' prog 1.00 | frame finished url 'H/3' prov - title '3' type 'text/html'");
+        }
+        {
+            Scene scene("terminate and load inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) {
+                WKPageTerminate(at.page);
+                at.Load("<title>2</title>", "https://example.test/2");
+            });
+            RequireEvents(scene, answer + kLoadCall + " swap wAct dAct");
+            scene.Turn();
+            Require(PageText(scene.page) == "active 'H/3' prov - comm 'H/3' pend - title '3' prog 1.00 | frame finished url 'H/3' prov - title '3' type 'text/html'");
+        }
+        {
+            Scene scene("close inside an answer at a process start");
+            openWithAnswer(scene, [](Scene& at) { WKPageClose(at.page); });
+            RequireEvents(scene, answer + kNextLoadCall);
+            scene.Turn();
+            RequireEvents(scene, "");
+        }
+    }
+}
+
+void TestProgramOfWebKit610() {
+    const ProgramOf program(0x05000000);
+    struct Questions {
+        explicit Questions(Scene& scene) : text{scene, "text"}, tree{scene, "tree"}, bytecode{scene, "bytecode"}, samples{scene, "samples"}, selection{scene, "selection"} {}
+
+        void AskForTexts() {
+            text.Ask(WKPageGetContentsAsString);
+            tree.Ask(WKPageRenderTreeExternalRepresentation);
+        }
+
+        void AskForOthers() {
+            bytecode.Ask(WKPageGetBytecodeProfile);
+            samples.Ask(WKPageGetSamplingProfilerOutput);
+            selection.Ask(WKPageGetSelectionAsWebArchiveData);
+        }
+
+        Asked text, tree, bytecode, samples, selection;
+    };
+    const std::string noTexts = "\ntext '' '' 0 '' ''\ntree '' '' 0 '' ''";
+    const std::string noOthers = "\nbytecode '' '' 0 '' ''\nsamples '' '' 0 '' ''\nselection null '' 0 '' ''";
+    const std::string others = "\nbytecode ''\nsamples '' '' 0 '' ''\nselection data 0";
+    {
+        Scene scene("questions of a program of WebKit 610");
+        Questions questions(scene);
+        questions.AskForTexts();
+        questions.AskForOthers();
+        RequireEvents(scene, noTexts + noOthers);
+        scene.Load("<title>x</title>");
+        scene.hooks[Start] = [&](Scene&) { questions.AskForOthers(); };
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        const auto ended = events.find("\nbytecode '' '' 0 '' ''\nsamples '' '' 0 '' ''\n");
+        Require(ended != std::string::npos && ended < events.find("\ncommit") && events.find("\nselection data 0") != std::string::npos);
+        questions.AskForOthers();
+        RequireEvents(scene, "");
+        scene.Turn();
+        RequireEvents(scene, others);
+        Require(Stopped([&] { questions.text.Ask(WKPageGetContentsAsString); }) == "WKPageGetContentsAsString not implemented");
+        Require(Stopped([&] { questions.tree.Ask(WKPageRenderTreeExternalRepresentation); }) == "WKPageRenderTreeExternalRepresentation not implemented");
+
+        Scene other("two pages of a process in a program of WebKit 610", false, scene.page);
+        other.Turn();
+        other.TakeEvents();
+        Questions otherQuestions(other);
+        questions.AskForOthers();
+        otherQuestions.AskForOthers();
+        other.hooks[Terminated] = [&scene](Scene& at) {
+            Require(scene.events.ends_with("dTitle") && at.events.ends_with("\nterminated"));
+        };
+        WKPageTerminate(other.page);
+        Require(other.hooks[Terminated] == nullptr);
+        Require(scene.TakeEvents().starts_with(noOthers + "\nterminated\n. "));
+        Require(other.TakeEvents().starts_with(noOthers + "\nterminated"));
+        questions.AskForTexts();
+        RequireEvents(scene, noTexts);
+        scene.Turn();
+        RequireEvents(scene, "");
+
+        other.Load("<title>x</title>");
+        other.Turn();
+        other.TakeEvents();
+        scene.hooks[Terminated] = [&other](Scene&) { other.Load("<title>x</title>", "https://example.test/2"); };
+        other.hooks[Terminated] = [](Scene& at) { Require(PageText(at.page).starts_with("active 'H/2' prov - comm 'H/a' pend 'H/2'")); };
+        WKPageTerminate(scene.page);
+        other.Turn();
+        Require(other.hooks[Terminated] == nullptr && PageText(other.page) == "active - prov - comm - pend - title '' prog 0.00 | no frame");
+        RequireEvents(other, "\n. wLoad wAct wProg dProg dAct dLoad\nterminated\n. wTitle wLoad wAct wSec wProg dProg dSec dAct dLoad dTitle");
+    }
+    {
+        Scene scene("close with open questions in a program of WebKit 610");
+        Questions questions(scene);
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        Scene other("a page beside a closed one", false, scene.page);
+        scene.TakeEvents();
+        questions.AskForOthers();
+        WKPageClose(scene.page);
+        RequireEvents(scene, noOthers);
+        questions.AskForTexts();
+        questions.AskForOthers();
+        RequireEvents(scene, noTexts + noOthers);
+        scene.Turn();
+        RequireEvents(scene, "");
+        Require(WKPageGetProcessIdentifier(other.page) != 0);
+    }
+    struct Release {
+        const char* name;
+        Scene::Hook use;
+        std::string events;
+        std::string eventsOfOther;
+    };
+    const Release releases[]{
+        {"release with an open question", nullptr, "", ""},
+        {"terminate in the answer at the release", [](Scene& at) { WKPageTerminate(at.page); }, "\nterminated", "\nterminated"},
+        {"close in the answer at the release", [](Scene& at) { WKPageClose(at.page); }, "", ""},
+        {"retain and release in the answer at the release", [](Scene& at) { WKRelease(WKRetain(at.page)); }, "", ""},
+        {"load, ask and release a frame in the answer at the release", [](Scene& at) {
+            at.Load("<title>y</title>", "https://example.test/2");
+            Asked question{at, "question"};
+            question.Ask(WKPageGetSamplingProfilerOutput);
+            Require(!WKPageGetMainFrame(at.page) && !WKFrameGetPage(at.listener));
+            WKRelease(std::exchange(at.listener, nullptr));
+        }, "\nquestion '' '' 0 '' ''", ""},
+    };
+    for (const auto& release : releases) {
+        Scene other(release.name);
+        Scene scene(release.name, false, other.page);
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+        other.TakeEvents();
+        scene.listener = WKRetain(WKPageGetMainFrame(scene.page));
+        Asked samples{scene, "samples", release.use};
+        samples.Ask(WKPageGetSamplingProfilerOutput);
+        WKRelease(std::exchange(scene.view, nullptr));
+        RequireEvents(scene, "\nsamples '' '' 0 '' ''" + release.events);
+        RequireEvents(other, release.eventsOfOther);
+        scene.Turn();
+        RequireEvents(scene, "");
+    }
+    {
+        const std::string titleWhileParsing = "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wTitle dTitle wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish";
+        Scene scene("title and end of a load in a program of WebKit 610");
+        scene.hooks[Commit] = [](Scene& at) { Require(Quoted(Owned(WKPageCopyTitle(at.page))) == "''"); };
+        scene.hooks[Parsed] = [](Scene& at) { Require(Quoted(Owned(WKPageCopyTitle(at.page))) == "'x'"); };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        RequireEvents(scene, kLoadCall + titleWhileParsing);
+        scene.hooks[Finish] = [](Scene& at) {
+            at.Load("<title>y</title>", "https://example.test/2");
+            Require(at.events.ends_with("\nfinish"));
+            Require(PageText(at.page).starts_with("active 'H/a'"));
+        };
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        const auto events = scene.TakeEvents();
+        Require(events.find("\nfinish\n. wLoad wAct wProg dProg dAct dLoad\nstart") != std::string::npos);
+        Require(PageText(scene.page).starts_with("active 'H/2'"));
+    }
+    {
+        const auto longText = std::string(1024, 'z');
+        const std::pair<std::string, bool> documents[] = {
+            {"<title>x</title><p>y", true},
+            {"<title>x</title><p>" + longText, false},
+            {"<title>x</title><p>" + longText.substr(20), true},
+            {"<title>x</title><p>" + longText.substr(19), false},
+            {"<title>x</title><!--" + longText + "-->", true},
+            {"<title>x</title><meta charset=utf-8>", false},
+            {"<?xml encoding='utf-8'?><title>x</title>", true},
+            {"\xef\xbb\xbf<title>x</title>", false},
+        };
+        for (const auto& [document, isReadAtEnd] : documents) {
+            Scene scene("title of data without an encoding in a program of WebKit 610");
+            LoadBytes(scene, document, "text/html", nullptr);
+            scene.Turn();
+            const std::string order = isReadAtEnd ? "wNet dNet wTitle dTitle" : "wTitle dTitle wNet dNet";
+            RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. " + order + "\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        }
+    }
+    {
+        EndedPages pages("the process of the last page ends at once");
+        auto& [first, second, third] = pages;
+        first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageClose(at.page); };
+        second.Load("<title>x</title>");
+        second.Turn();
+        RequireEvents(first, "\n. swap");
+        RequireEvents(second, kLoadCall);
+        Require(PageText(second.page) == "active 'H/a' prov - comm - pend 'H/a' title '' prog 0.10 | no frame");
+    }
+}
+
 }  // namespace
 
 int main() {
+    Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
     Require(!_ZN3WTF13isMainRunLoopEv());
     WKRunLoopInitializeMain();
     Require(_ZN3WTF13isMainRunLoopEv());
     TestFirstPage();
     TestPlainPages();
     TestSeveralLoads();
+    TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
     TestData();
@@ -1585,14 +2725,29 @@ int main() {
     TestPolicy();
     TestLoaderClient();
     TestClientVersions();
+    TestNavigationClientBeforeAnUnreadablePage();
     TestClose();
+    TestStartOfAView();
     TestRelatedPages();
+    TestContentQueries();
+    TestReleaseWithOpenQuestions();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();
     TestStateCallbacks();
     TestProcesses();
     TestProcessSwapPreference();
+    TestProcessSwapSites();
+    TestProcessSwapAfterTwoSites();
+    TestProcessSwapOfRelatedPages();
+    TestProcessSwapInASingleProcess();
+    TestRelatedPageOfAnotherContext();
     TestConfiguration();
+    TestTypesThatAFrameCanShow();
+    TestProgramOfWebKit616();
+    TestProgramOfWebKit610();
+    TestAnswersAtACommit();
+    TestCallbacksThatThrow();
+    TestAnswersAtAProcessStart();
     TestCallsThatStop();
 }
