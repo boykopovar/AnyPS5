@@ -8,11 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 const char* defaultName = "Headset microphone";
@@ -29,6 +32,7 @@ bool allowUnnamedOpen = false;
 std::uint64_t muteState = 0;
 std::atomic<int> openAttempts = 0;
 int defaultInfoQueries = 0;
+std::function<void()> onDefaultQuery;
 int opened = 0;
 int closed = 0;
 bool stallNextOpen = false;
@@ -63,6 +67,7 @@ extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) {
 }
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
     ++defaultInfoQueries;
+    if (auto query = std::exchange(onDefaultQuery, {})) query();
     Require(capture == 1 && spec != nullptr, "the default input was not queried as a capture device");
     if (!defaultName) return -1;
     const auto bytes = std::strlen(defaultName) + 1;
@@ -306,6 +311,9 @@ int main() {
         CheckMicrophoneThatAppearsLater(false);
         CheckMicrophoneThatAppearsLater(true);
         defaultName = "Headset microphone";
+        failNextOpen = true;
+        const int silentPort = sceAudioInOpen(2, 0, 0, 256, 48000, 2);
+        Require(silentPort > 0 && sceAudioInGetSilentState(silentPort) == 1, "open a second port without a device");
         openAttempts = opened = closed = 0;
         std::array<std::int16_t, 256 * 2> block{};
         const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
@@ -314,8 +322,23 @@ int main() {
         sceAudioInInput(port, block.data());
         Require(opened == 1, "the default input was checked again within a second");
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-        sceAudioInInput(port, block.data());
-        Require(opened == 2 && closed == 1 && openedName == "Webcam microphone", "the port did not follow the new default input");
+        std::future<int> silentState;
+        bool completedDuringQuery = false;
+        onDefaultQuery = [&] {
+            std::promise<void> starting;
+            auto started = starting.get_future();
+            silentState = std::async(std::launch::async, [silentPort, ready = std::move(starting)]() mutable {
+                ready.set_value();
+                return sceAudioInGetSilentState(silentPort);
+            });
+            started.wait();
+            completedDuringQuery = silentState.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        };
+        const int samples = sceAudioInInput(port, block.data());
+        Require(silentState.valid() && silentState.get() == 1, "the second port did not remain silent");
+        Require(sceAudioInClose(silentPort) == 0, "close the silent port");
+        Require(completedDuringQuery, "default input lookup blocked the silent state query on another port");
+        Require(samples == 256 && opened == 2 && closed == 1 && openedName == "Webcam microphone", "the port did not follow the new default input");
         unplugged = true;
         sceAudioInInput(port, block.data());
         Require(opened == 3 && closed == 2, "the port did not reopen a stopped input");
