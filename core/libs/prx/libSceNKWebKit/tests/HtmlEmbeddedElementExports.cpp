@@ -56,11 +56,14 @@ void TestImageOutsideTheTree() {
     Dom::ParserAppendChild(*map, *CreateWith(*document, ElementName::HTML_img, NodeName::usemapAttr, WtfAbi::MakeString(u"#one")));
     Dom::ParserAppendChild(*map, *area);
     Require(_ZNK7WebCore15HTMLAreaElement12imageElementEv(area.Get()) == ById(*document, "inside"));
-    SetAttribute(*map, NodeName::nameAttr, WtfAbi::MakeString(u"two"));
-    Require(!_ZNK7WebCore15HTMLAreaElement12imageElementEv(area.Get()));
+
+    const auto unused = CreateWith(*document, ElementName::HTML_map, NodeName::nameAttr, WtfAbi::MakeString(u"two"));
+    const auto unusedArea = Create(*document, ElementName::HTML_area);
+    Dom::ParserAppendChild(*unused, *unusedArea);
+    Require(!_ZNK7WebCore15HTMLAreaElement12imageElementEv(unusedArea.Get()));
 
     const auto svgMap = CreateSvg(*document, "map");
-    SetAttribute(*svgMap, NodeName::nameAttr, WtfAbi::MakeString(u"one"));
+    SetFirstAttribute(*svgMap, NodeName::nameAttr, WtfAbi::MakeString(u"one"));
     const auto other = Create(*document, ElementName::HTML_area);
     Dom::ParserAppendChild(*ById(*document, "paragraph"), *svgMap);
     Dom::ParserAppendChild(*svgMap, *other);

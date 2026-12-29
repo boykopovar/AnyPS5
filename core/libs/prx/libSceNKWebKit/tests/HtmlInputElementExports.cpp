@@ -93,7 +93,7 @@ void TestAttributes() {
         Require(!_ZNK7WebCore16HTMLInputElement3altEv(withoutValue.Get()).impl && !_ZNK7WebCore16HTMLInputElement12defaultValueEv(withoutValue.Get()).impl);
         Require(_ZNK7WebCore16HTMLInputElement8multipleEv(withoutValue.Get()) == (attribute == NodeName::multipleAttr) && _ZNK7WebCore16HTMLInputElement4sizeEv(withoutValue.Get()) == 20);
     }
-    SetAttribute(*loose, NodeName::altAttr, WtfAbi::MakeString(u"text"));
+    SetFirstAttribute(*loose, NodeName::altAttr, WtfAbi::MakeString(u"text"));
     Require(Is(_ZNK7WebCore16HTMLInputElement3altEv(loose.Get()), "text") && !_ZNK7WebCore16HTMLInputElement8multipleEv(loose.Get()));
 }
 

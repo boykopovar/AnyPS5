@@ -56,7 +56,7 @@ void TestOptionTexts() {
     Dom::ParserAppendChild(*option, *style);
     AppendText(*document, *option, u" three");
     for (const NodeName attribute : {NodeName::nameAttr, NodeName::valueAttr, NodeName::labelAttr}) {
-        SetAttribute(*option, attribute, String());
+        SetFirstAttribute(*option, attribute, String());
         Require(Holds(_ZNK7WebCore17HTMLOptionElement4textEv(option.Get()), u"one two and three"));
         Require(Holds(_ZNK7WebCore17HTMLOptionElement5valueEv(option.Get()), u"one two and three"));
         Require(Holds(_ZNK7WebCore17HTMLOptionElement5labelEv(option.Get()), u"one two and three"));
