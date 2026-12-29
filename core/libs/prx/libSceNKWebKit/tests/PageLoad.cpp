@@ -35,6 +35,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <pthread.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -4020,6 +4021,7 @@ void TestOrderOfMessagesFromAnotherThread() {
             }
         }},
         {"load and stop", [&](Scene& scene) { load(scene, "1"); WKPageStopLoading(scene.page); }},
+        {"load, question and close", [&](Scene& scene) { load(scene, "1"); WKPageGetContentsAsString(scene.page, &scene, &AddContents); WKPageClose(scene.page); }},
     };
     const std::pair<const char*, Scene::Hook> callbacks[] = {
         {"nested loop", [](Scene&) { RunNested(); }},
@@ -4197,6 +4199,61 @@ void TestPolicyAnswersOfAnotherThread() {
             scene.Turn();
             RequireEvents(scene, expected.TakeEvents());
             Require(PageText(scene.page) == PageText(expected.page));
+        }
+    }
+}
+
+void TestSourceOfAFrameWhosePageWaits() {
+    struct Pair {
+        Pair() {
+            for (auto* scene : {&first, &second}) {
+                WKPageLoadPlainTextString(scene->page, Text("old").Get());
+                scene->Turn();
+                scene->ListenToNavigation(true);
+                WKPageLoadPlainTextString(scene->page, Text("new").Get());
+                scene->Turn();
+            }
+        }
+
+        void Use(bool startsWithFirst) const {
+            for (const bool isFirst : {startsWithFirst, !startsWithFirst}) WKFramePolicyListenerUse((isFirst ? first : second).listener);
+        }
+
+        void Ask(bool startsWithFirst) {
+            for (const bool isFirst : {startsWithFirst, !startsWithFirst}) {
+                const auto& [asked, shown] = isFirst ? std::tie(first, second) : std::tie(second, first);
+                WKPageGetSourceForFrame(asked.page, WKPageGetMainFrame(shown.page), &sources[isFirst], &TakeText);
+                WKPageGetContentsAsString(asked.page, &contents[isFirst], &TakeText);
+            }
+        }
+
+        Scene first{"first page of a waiting pair"};
+        Scene second{"second page of a waiting pair", false, first.page};
+        Text8 sources[2];
+        Text8 contents[2];
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const bool usesFirst : {true, false}) {
+            for (const bool asksFirst : {true, false}) {
+                for (const bool asksThere : {true, false}) {
+                    Pair expected, pair;
+                    expected.Use(usesFirst);
+                    expected.Ask(asksFirst);
+                    RunUntilIdle();
+                    OnAnotherThread([&] {
+                        pair.Use(usesFirst);
+                        if (asksThere) pair.Ask(asksFirst);
+                    });
+                    if (!asksThere) pair.Ask(asksFirst);
+                    RunUntilIdle();
+                    for (const int page : {0, 1}) {
+                        RequireSame(expected.sources[page], "new", __LINE__);
+                        RequireSame(pair.sources[page], "new", __LINE__);
+                        RequireSame(pair.contents[page], expected.contents[page].text, __LINE__);
+                    }
+                }
+            }
         }
     }
 }
@@ -4453,6 +4510,79 @@ void TestProcessesEndedByAnotherThread() {
     }
 }
 
+#ifdef _WIN32
+
+struct QuestionLocks {
+    static int Lock(pthread_mutex_t* mutex) {
+        if (std::this_thread::get_id() == asking.load() && !held++ && ++count == pausedAt) {
+            isPaused = true;
+            while (isPaused) std::this_thread::yield();
+        }
+        return lock(mutex);
+    }
+
+    static int Unlock(pthread_mutex_t* mutex) {
+        if (std::this_thread::get_id() == asking.load()) --held;
+        return unlock(mutex);
+    }
+
+    static inline std::atomic<std::thread::id> asking;
+    static inline std::atomic<bool> isPaused;
+    static inline int held;
+    static inline int count;
+    static inline int pausedAt;
+    static inline int (*lock)(pthread_mutex_t*);
+    static inline int (*unlock)(pthread_mutex_t*);
+};
+
+#endif
+
+void TestQuestionsWhileTheirPageEnds() {
+#ifdef _WIN32
+    using Locks = QuestionLocks;
+    Require(InspectorTest::ReplaceLibraryImport("pthread_mutex_lock", &Locks::Lock, Locks::lock) && InspectorTest::ReplaceLibraryImport("pthread_mutex_unlock", &Locks::Unlock, Locks::unlock));
+    const std::pair<const char*, Scene::Hook> endings[] = {
+        {"terminate", [](Scene& scene) { WKPageTerminate(scene.page); }},
+        {"terminate and load", [](Scene& scene) { WKPageTerminate(scene.page); WKPageLoadPlainTextString(scene.page, Text("2").Get()); scene.Turn(); }},
+        {"close", [](Scene& scene) { WKPageClose(scene.page); scene.Turn(); }},
+    };
+    constexpr decltype(&WKPageGetContentsAsString) questions[] = {&WKPageGetContentsAsString, &WKPageGetSelectionAsWebArchiveData};
+    static constexpr auto countAnswer = +[](const void*, const void*, void* context) APS5_VABI { ++*static_cast<int*>(context); };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto question : questions) {
+            for (const auto& [name, end] : endings) {
+                Locks::pausedAt = 0;
+                do {
+                    ++Locks::pausedAt;
+                    Locks::count = 0;
+                    Scene scene(name);
+                    WKPageLoadPlainTextString(scene.page, Text("1").Get());
+                    scene.Turn();
+                    int answers = 0;
+                    std::atomic<bool> hasAsked{false};
+                    std::thread other([&] {
+                        Locks::asking = std::this_thread::get_id();
+                        question(scene.page, &answers, countAnswer);
+                        Locks::asking = std::thread::id();
+                        hasAsked = true;
+                    });
+                    while (!Locks::isPaused && !hasAsked) std::this_thread::yield();
+                    if (Locks::isPaused) {
+                        end(scene);
+                        Locks::isPaused = false;
+                    }
+                    other.join();
+                    scene.Turn();
+                    Require(answers == 1);
+                } while (Locks::count >= Locks::pausedAt);
+                Require(Locks::pausedAt > 1 && !Locks::held);
+            }
+        }
+    }
+#endif
+}
+
 void TestContentsThatStopForAnotherThread() {
     constexpr const char* stop = "WKPageGetContentsAsString not implemented";
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
@@ -4704,6 +4834,7 @@ int main() {
     TestAnswersAndLoadsOfAnotherThread();
     TestCallsInsideAnswers();
     TestPolicyAnswersOfAnotherThread();
+    TestSourceOfAFrameWhosePageWaits();
     TestBlobsAllowedByAnotherThread();
     TestStopsOfAnotherThread();
     TestContentsThatStopForAnotherThread();
@@ -4711,6 +4842,7 @@ int main() {
     TestDocumentsLeftByAnotherThread();
     TestStateClientOfAnotherThread();
     TestProcessesEndedByAnotherThread();
+    TestQuestionsWhileTheirPageEnds();
     TestLoadsOfTwoThreads();
     TestManyLoadsOfAnotherThread();
 }

@@ -67,6 +67,7 @@
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -93,7 +94,7 @@ struct WebProcess {
     ~WebProcess();
 
     bool launched = false;
-    bool running = false;
+    std::atomic<bool> running = false;
     std::int32_t identifier = 0;
     Retained<Object> context;
     std::vector<Page*> pages;
@@ -102,7 +103,10 @@ struct WebProcess {
     bool hasCommittedLoadBesidesAbout = false;
     std::optional<std::string> site;
 
-    std::uint64_t Ask(Answer answer);
+    void Join(Page& page);
+    void Leave(Page& page);
+    bool IsReadable() const;
+    std::optional<std::uint64_t> Ask(Answer& answer);
     void AnswerQuestion(std::uint64_t question);
     void AnswerOpenQuestions();
     void End();
@@ -111,7 +115,7 @@ struct WebProcess {
     }
 
 private:
-    std::mutex questionsMutex;
+    mutable std::mutex questionsMutex;
     std::map<std::uint64_t, Answer> openQuestions;
     std::uint64_t lastQuestion = 0;
 };
@@ -175,17 +179,25 @@ public:
 private:
     using Load = std::shared_ptr<DocumentLoad>;
 
+    struct Message {
+        std::uint64_t number;
+        std::function<void()> deliver;
+    };
+
     struct Link {
         Page* page;
         Load document;
         DecodedDocument emptyDocument;
         std::size_t messageHolds = 0;
-        std::deque<std::function<void()>> heldMessages;
+        std::deque<Message> heldMessages;
         std::size_t pendingDeliveries = 0;
+        std::uint64_t deliveredMessage = 0;
 
         void Show(Load load);
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
+        static void DispatchDeliveries(const std::shared_ptr<Link>& link);
+        static void RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, std::function<void()> task);
         void ForgetDocuments();
         void DeliverHeldMessage();
     };
@@ -209,6 +221,9 @@ private:
 
     DocumentSettings documentSettings() const;
     bool hasRunningProcess() const;
+    std::weak_ptr<WebProcess> currentProcess() const;
+    std::shared_ptr<WebProcess> replaceProcess(std::shared_ptr<WebProcess> next);
+    bool isInProcessOf(const PageLoader& other) const;
     void dispatchInOrder(std::function<void()> message);
     void post(std::function<void(PageLoader&)> message);
     void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
@@ -254,13 +269,13 @@ private:
     std::optional<WKPageLoaderClientV6> loaderClient;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
-    bool isWebPageClosed = false;
+    std::atomic<bool> isWebPageClosed = false;
     bool lostDocument = false;
     bool lostPagedDocument = false;
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;
-    std::mutex questionsMutex;
+    mutable std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
 
