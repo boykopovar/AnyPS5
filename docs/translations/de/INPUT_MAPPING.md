@@ -269,7 +269,7 @@ So steuerst du den linken Analogstick mit Mausbewegung:
 MouseStickTarget = Left
 ```
 
-Zum Beispiel für eine App mit kleiner Deadzone, das schnelle Drehungen braucht:
+Zum Beispiel für eine App mit kleiner Deadzone, die schnelle Drehungen braucht:
 
 ```ini
 MouseSensitivity = 1.6
