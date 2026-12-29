@@ -156,6 +156,7 @@ struct ImageMirror {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     std::vector<std::uint64_t> generations;
+    std::vector<std::uint8_t> imagePublished;
     std::weak_ptr<const GuestAllocations::Range> range;
     std::shared_ptr<Buffer> buffer;
     std::shared_ptr<ResidentBuffer> resident;
@@ -4555,13 +4556,16 @@ bool compareBlock(const RefreshBlock& block) {
             return true;
         }
         const auto index = static_cast<std::size_t>(block.address / 65536 - block.mirror->base / 65536);
-        if (target != nullptr && block.fill == 0 && block.generation != 0 && std::memcmp(target, guest, block.length) == 0) {
+        if (target != nullptr && block.fill == 0 && block.generation != 0 && block.mirror->imagePublished[index] == 0 && std::memcmp(target, guest, block.length) == 0) {
             block.mirror->generations[index] = block.generation;
             block.unchanged = true;
             return false;
         }
         if (target != nullptr) std::memcpy(target, guest, block.length);
-        if (block.fill == 0) block.mirror->generations[index] = block.generation;
+        if (block.fill == 0) {
+            block.mirror->generations[index] = block.generation;
+            block.mirror->imagePublished[index] = 0;
+        }
         return target != nullptr;
     }
     if (block.fill != 0) {
@@ -5126,6 +5130,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         }
         constexpr std::uint64_t block = 65536;
         mirror->generations.assign(static_cast<std::size_t>(((mirror->base + mirror->bytes + block - 1) / block) - mirror->base / block), generation);
+        mirror->imagePublished.assign(mirror->generations.size(), 0);
         if (generation == 0) {
             std::shared_ptr<ImageMirror> stale;
             std::lock_guard lock(state.mutex);
@@ -11501,6 +11506,9 @@ void GuestBufferMemory::publishIntoMirrors() {
         const StorageTexture::MirrorTarget target{resident->Handle(), resident->Origin(), item.mirror->serial, resident->UploadSerial(item.begin, item.end), resident};
         if (item.image->MirrorPublishCurrent(target, item.begin, item.end)) continue;
         static_cast<void>(item.image->PublishIntoMirror(target, item.ranges, item.begin, item.end));
+        for (const auto& [from, to] : item.ranges) {
+            for (auto index = from / 65536 - item.mirror->base / 65536; index <= (to - 1) / 65536 - item.mirror->base / 65536; ++index) item.mirror->imagePublished[static_cast<std::size_t>(index)] = 1;
+        }
     }
 }
 
