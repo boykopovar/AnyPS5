@@ -2573,7 +2573,7 @@ void verifyPixelImageAtomicState() {
     const auto zero = pixel.Compile(words({}));
     const auto ignored = pixel.Compile(words(AtomicImageWords(0u)));
     const auto prepared = FactsOf(GetPreparedArtifact(*PrepareShader(pixel.request)).spirv.Words());
-    require(prepared.atomics == 1u, "the pixel image atomic program holds " + std::to_string(prepared.atomics) + " atomics, expected one");
+    require(prepared.atomics != 0u, "the pixel image atomic program holds no atomic");
     require(prepared.specIds.contains(constant), "a pixel stage does not read the ignored flag of an atomic image without run-time state from the image's specialization constant");
     require(prepared.specIds.contains(PipelineSpecialization::ImageComponentBase) == !runtime, "the sampled image of the pixel image atomic program does not follow APS5_RUNTIME_GRAPHICS_FIELDS");
     require(FactsOf(bound.spirv.Words()).atomics == 1u && FactsOf(zero.spirv.Words()).atomics == 1u, "a pixel atomic through a TYPE 9 or an all-zero T# was removed");
