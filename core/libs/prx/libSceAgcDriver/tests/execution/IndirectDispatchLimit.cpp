@@ -127,6 +127,59 @@ void RequireFold(AgcDriver::VulkanDevice& device, std::uint32_t* block) {
     std::printf("folded: %s groups\n", Text(folded).c_str());
 }
 
+ShaderRecompiler::RecompileResult CompileFor(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<std::uint32_t> output, bool readsGroups) {
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto descriptor = BufferDescriptor(output.data(), static_cast<std::uint32_t>(output.size()));
+    std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {readsGroups, readsGroups, false}, false, 1};
+    compute.groupFold = readsGroups;
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+void RequireOrderedCounts(AgcDriver::VulkanDevice& device, std::uint32_t* block) {
+    if (!Recorder::DispatchOverlapEnabled()) return;
+    constexpr std::array<std::uint32_t, 3> groups{2u, 3u, 1u};
+    alignas(256) static std::array<std::uint32_t, 64> arguments{};
+    std::copy(groups.begin(), groups.end(), arguments.begin());
+    const std::array<std::span<std::uint32_t>, 3> outputs{std::span(block + 1024, Threads), std::span(block + 2048, Threads), std::span(block + 3072, groups[0] * groups[1])};
+    for (const auto output : outputs) std::fill(output.begin(), output.end(), 0xdeadbeefu);
+    const auto first = CompileFor(device, StoreCode, outputs[0], false);
+    const auto plain = CompileFor(device, StoreCode, outputs[1], false);
+    const auto counted = CompileFor(device, GroupCode, outputs[2], true);
+    Require(counted.dispatchGroupCount && !plain.dispatchGroupCount, "indirect dispatch order: the shaders do not differ in reading the group counts");
+    const auto dispatch = [&](const ShaderRecompiler::RecompileResult& shader, const char* what) {
+        Recorder::SetDispatchOrder(1u, true);
+        const auto outcome = device.DispatchIndirect(shader, reinterpret_cast<std::uintptr_t>(arguments.data()));
+        Recorder::SetDispatchOrder(0u, false);
+        Require(outcome.cpuReason != 0, std::string("indirect dispatch order: the counts of ") + what + " outside guest memory were not read on the CPU");
+    };
+    Recorder::SetDispatchOrder(1u, false);
+    device.Dispatch(first, 1u, 1u, 1u);
+    const auto opened = Recorder::OverlapCounts();
+    dispatch(plain, "a shader that does not read them");
+    const auto afterPlain = Recorder::OverlapCounts();
+    dispatch(counted, "a shader that reads them");
+    const auto afterCounted = Recorder::OverlapCounts();
+    Recorder::SetDispatchOrder(0u, false);
+    device.WaitIdle();
+    Require(afterPlain.overlapped > opened.overlapped, "indirect dispatch order: a dispatch that does not read its group counts did not overlap the open run");
+    Require(afterCounted.overlapped == afterPlain.overlapped, "indirect dispatch order: a dispatch joined the open run without a barrier between the update of its group counts and its shader");
+    for (std::uint32_t group = 0; group < outputs[2].size(); ++group) {
+        const auto expected = ((group / groups[0]) << 16u) | (group % groups[0]);
+        Require(outputs[2][group] == expected, "indirect dispatch order: group " + std::to_string(group) + " stored " + std::to_string(outputs[2][group]) + ", expected " + std::to_string(expected));
+    }
+    for (const auto output : {outputs[0], outputs[1]}) Require(std::ranges::all_of(output, [](std::uint32_t value) { return value == 7u; }), "indirect dispatch order: a dispatch beside the counted one stored a wrong value");
+    std::puts("ordered: the group counts read on the CPU");
+}
+
 void RequireOutput(std::uint32_t value, const std::string& what) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(Output[tid] == value, "indirect dispatch limit: thread " + std::to_string(tid) + " stored " + std::to_string(Output[tid]) + " " + what + ", expected " + std::to_string(value));
 }
@@ -232,6 +285,7 @@ int main(int argc, char** argv) {
                 Require(afterThreadSlice.chunks - beforeThreadSlice.chunks == 1 && afterThreadSlice.slices - beforeThreadSlice.slices == 1, "indirect dispatch limit: a GPU thread-dimension indirect dispatch did not take one slice of one dispatch argument ring chunk");
                 RequireOutput(7u, "with one group and thread dimensions");
                 RequireFold(*device, block);
+                RequireOrderedCounts(*device, block);
             }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

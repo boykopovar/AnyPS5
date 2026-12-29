@@ -1683,6 +1683,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
     source.context.splitState = program->plan;
     source.context.linkedCallFallbacks = {};
     if (program->shared && source.context.compute.has_value()) source.context.compute->ldsSizeDwords = 0;
+    if (source.context.compute.has_value()) source.context.compute->groupFold = false;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
     {
         std::lock_guard lock(parts.mutex);

@@ -65,7 +65,9 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, Async };
+alignas(256) constinit std::array<std::uint32_t, 64> CpuGroupCounts{Groups, 1u, 1u};
+
+enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, Async, DirectAndIndirect };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -159,7 +161,7 @@ const std::vector<std::uint32_t>& Writer() {
     return code;
 }
 
-void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData) {
+void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData, std::uint64_t arguments = 0) {
     SetRegister(packet, 0x20c, static_cast<std::uint32_t>(code >> 8u));
     SetRegister(packet, 0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu);
     SetRegister(packet, 0x212, 13u);
@@ -168,7 +170,8 @@ void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, cons
     SetRegister(packet, 0x209, 1u);
     SetRegister(packet, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
     for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(packet, 0x240 + i, userData[i]);
-    packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), Groups, 1u, 1u, 0x41u});
+    if (arguments != 0u) packet.insert(packet.end(), {0xc0021102u, 1u, static_cast<std::uint32_t>(arguments), static_cast<std::uint32_t>(arguments >> 32u), 0xc0011600u, 0u, 0x41u});
+    else packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), Groups, 1u, 1u, 0x41u});
 }
 
 void AppendWrite(std::vector<std::uint32_t>& packet, std::uint64_t address, std::uint64_t value) {
@@ -248,6 +251,9 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
             stages.push_back(std::exchange(entries, {}));
             return stages;
         }
+        case Mode::DirectAndIndirect:
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
+            return {entries, entries, entries};
         case Mode::ManyTargets: {
             loopEntries(targets);
             auto* code = NewBlock();
@@ -424,7 +430,8 @@ int main(int argc, char** argv) {
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
             else if (argument == "--async") mode = Mode::Async;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
+            else if (argument == "--direct-and-indirect") mode = Mode::DirectAndIndirect;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async | --direct-and-indirect]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -522,7 +529,7 @@ int main(int argc, char** argv) {
             };
             std::uint32_t skipped = 0;
             for (std::uint32_t attempt = 0;; ++attempt) {
-                AppendDispatch(packet, Address(callerBlock), userData);
+                AppendDispatch(packet, Address(callerBlock), userData, mode == Mode::DirectAndIndirect && stage == 1u ? Address(CpuGroupCounts.data()) : 0u);
                 Submit(packet);
                 Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
                 AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
