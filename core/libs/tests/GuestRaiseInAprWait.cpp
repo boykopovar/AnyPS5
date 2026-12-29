@@ -27,7 +27,6 @@ static constexpr auto LifetimeLimit = std::chrono::seconds(20);
 static constexpr auto RepeatLimit = std::chrono::seconds(3);
 static constexpr auto Settle = std::chrono::milliseconds(100);
 static constexpr std::uint8_t CompareEqual = 0;
-static constexpr std::uint8_t CompareNotEqual = 3;
 static constexpr std::uint64_t Written = 7;
 
 static std::uint64_t label = 0;
@@ -246,20 +245,23 @@ static constexpr std::array<MapperSubmit, 4> MapperSubmits{{
     {&SubmitToAmmWithResult, "sceAmprAmmSubmitCommandBuffer2 ran its commands before it wrote the id"},
 }};
 
-static void SubmitAWaitForItsOwnId(const MapperSubmit& mapper) {
+static void SubmitAWaitForNoId(const MapperSubmit& mapper) {
     struct {
         Apr::WaitCommand wait = WaitOn(mapperSubmission);
         Apr::WriteAddressCommand write{};
     } commands;
     commands.wait.reference = 0;
-    commands.wait.compare = CompareNotEqual;
     commands.write.header = {Apr::Opcode::WriteAddress, sizeof(commands.write)};
     commands.write.address = reinterpret_cast<std::uint64_t>(&mapperLabel);
     commands.write.value = Written;
     std::atomic_ref<std::uint64_t>(mapperSubmission).store(0);
     std::atomic_ref<std::uint64_t>(mapperLabel).store(0);
     Check(mapper.submit(&commands, sizeof(commands)) == 0, "submit a command buffer to the mapper");
-    Check(std::atomic_ref<std::uint64_t>(mapperLabel).load() == Written, mapper.late);
+    Check(std::atomic_ref<std::uint64_t>(mapperLabel).load() == 0, mapper.late);
+    const auto id = static_cast<std::uint32_t>(std::atomic_ref<std::uint64_t>(mapperSubmission).exchange(0));
+    Check(id != 0, "a submission to the mapper returned without an id");
+    Check(sceAmprAmmWaitCommandBufferCompletion(id) == 0, "wait for a command buffer of the mapper");
+    Check(std::atomic_ref<std::uint64_t>(mapperLabel).load() == Written, "the commands of a mapper submission did not run");
 }
 
 static void ChangeTheLabelBackDuringASubmission() {
@@ -305,6 +307,6 @@ int main() {
     RaiseBeside(Repeater, WaitForTheFinished, "a handler that waits for a command buffer did not return");
     RaiseBeside(RepeatedSubmitter, SubmitSatisfied, "a handler that submits a command buffer did not return");
     RaiseWhileASubmissionCompletes();
-    for (const auto& submit : MapperSubmits) SubmitAWaitForItsOwnId(submit);
+    for (const auto& submit : MapperSubmits) SubmitAWaitForNoId(submit);
     return 0;
 }
