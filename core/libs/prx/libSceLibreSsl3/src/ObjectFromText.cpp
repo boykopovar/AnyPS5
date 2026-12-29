@@ -191,7 +191,7 @@ bool CopyGuestText(const char* source, std::string& out) {
 Asn1Object_nid_no_patch* ObjectFromText(const char* text, int noName) {
     if (text == nullptr) return nullptr;
     std::string localText;
-    if (!CopyGuestText(text, localText)) return nullptr;
+    if (!CopyGuestText(text, localText)) GuestFault_nid_no_patch(__func__);
     const char* copy = localText.c_str();
     if (noName == 0) {
         if (const int nid = OBJ_sn2nid_nid_disambig1_nid_postfix(copy)) return NamedObject(nid);
