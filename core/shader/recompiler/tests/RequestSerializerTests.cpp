@@ -278,6 +278,84 @@ std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
     return bytes;
 }
 
+void VerifyTexelOffsetLimits() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+        for (const bool heap : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.gcnGuestShaders = gcn;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = !heap;
+            request.target.texelOffsetLimits = {-8, 7, -16, 15};
+            request.target.sharedInt64Atomics = heap;
+            request.target.coupledF16F64Denorms = gcn.has_value();
+            if (heap && ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) request.target.descriptorLimits.emplace().stageResources = 7u;
+            const auto encoded = serializer.Serialize(request);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
+            Require(replay.request.gcnGuestShaders == gcn);
+            Require(replay.request.target.descriptorLimits.has_value() == request.target.descriptorLimits.has_value());
+            Require(replay.request.target.sharedInt64Atomics == heap && replay.request.target.coupledF16F64Denorms == gcn.has_value());
+            Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == !heap);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+    const std::vector<std::uint32_t> lifted{0x1e8cu, 0x1ea4u};
+    for (const std::vector<std::uint32_t>& state : {std::vector<std::uint32_t>{}, std::vector<std::uint32_t>{3u, 7u, 11u}, std::vector<std::uint32_t>{3u, 7u, 11u, 13u, 17u, 19u, 23u, 29u}}) {
+        for (const bool lift : {false, true}) {
+            for (const bool all : {false, true}) {
+                ShaderRecompiler::RecompileRequest request{};
+                request.target.texelOffsetLimits = {-8, 7, -16, 15, 4.0f};
+                request.context.splitState = state;
+                if (lift) request.context.liftedOffsets = lifted;
+                if (all) {
+                    request.gcnGuestShaders = true;
+                    request.target.bindlessImages = true;
+                    request.target.sharedInt64Atomics = true;
+                    request.target.coupledF16F64Denorms = true;
+                    if (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) request.target.descriptorLimits.emplace().stageResources = 7u;
+                    request.graphics.emplace().emulateBarycentrics = true;
+                }
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
+                Require(std::ranges::equal(replay.request.context.splitState, state));
+                Require(std::ranges::equal(replay.request.context.liftedOffsets, request.context.liftedOffsets));
+                Require(replay.request.gcnGuestShaders == request.gcnGuestShaders);
+                Require(replay.request.target.bindlessImages == all && replay.request.target.sharedInt64Atomics == all && replay.request.target.coupledF16F64Denorms == all);
+                Require(replay.request.target.descriptorLimits.has_value() == request.target.descriptorLimits.has_value());
+                Require((replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics) == all);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+    ShaderRecompiler::RecompileRequest fields{};
+    fields.target.texelOffsetLimits = {-8, 7, -16, 15, 4.0f};
+    const std::vector<std::uint32_t> wrappedState{3u, 7u, 11u};
+    fields.context.splitState = wrappedState;
+    fields.context.liftedOffsets = lifted;
+    fields.graphics.emplace().specializedImageSelectors = true;
+    const auto wrapped = serializer.Serialize(fields);
+    const auto unwrapped = serializer.Deserialize(wrapped);
+    Require(unwrapped.request.target.texelOffsetLimits == fields.target.texelOffsetLimits);
+    Require(std::ranges::equal(unwrapped.request.context.splitState, fields.context.splitState));
+    Require(std::ranges::equal(unwrapped.request.context.liftedOffsets, lifted));
+    Require(serializer.Serialize(unwrapped.request) == wrapped);
+    for (const auto& limits : {ShaderRecompiler::TexelOffsetLimits{7, -8, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, 7, -8}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 7, -1.0f},
+            ShaderRecompiler::TexelOffsetLimits{-33, 7, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 32, -8, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -33, 7}, ShaderRecompiler::TexelOffsetLimits{-8, 7, -8, 32}}) {
+        ShaderRecompiler::RecompileRequest request{};
+        request.target.texelOffsetLimits = limits;
+        const auto encoded = serializer.Serialize(request);
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(encoded));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+}
+
 void VerifySampleContexts() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const unsigned graphics : {0u, 1u, 2u}) {
@@ -1781,6 +1859,33 @@ void VerifyCoupledF16F64Denorms() {
     }
 }
 
+void VerifyInstanceStepRateField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const std::uint32_t rate : {1u, 2u, 7u, 0xffffffffu}) {
+        for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            for (const bool barycentrics : {false, true}) {
+                RecompileRequest request{};
+                request.context.vertex = ShaderVertexStageInfo{};
+                request.context.vertex->instanceStepRate = rate;
+                request.gcnGuestShaders = gcn;
+                if (barycentrics) {
+                    request.graphics.emplace();
+                    request.graphics->emulateBarycentrics = true;
+                }
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.context.vertex.has_value() && replay.request.context.vertex->instanceStepRate == rate);
+                Require(replay.vertex.has_value() && replay.vertex->instanceStepRate == rate);
+                Require(replay.request.gcnGuestShaders == gcn);
+                Require((replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics) == barycentrics);
+                Require(serializer.Serialize(replay.request) == encoded);
+                if (rate != 1u) Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+            }
+        }
+    }
+}
+
 void VerifySharedInt64AtomicsOption() {
     const ShaderRecompiler::RequestSerializer serializer;
     constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
@@ -2153,9 +2258,42 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyTargetOptionsField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool wave32 : {false, true}) {
+        for (const bool shuffle : {false, true}) {
+            for (const bool others : {false, true}) {
+                RecompileRequest request{};
+                request.target.pixelWave32Subgroups = wave32;
+                request.target.spannedShuffleThroughMemory = shuffle;
+                request.target.robustBufferAccess2 = others;
+                request.target.exactRobustLoads = others;
+                request.target.waveLdsMemoryBarriers = others;
+                request.target.deviceScopeLdsMemoryBarriers = others;
+                request.target.ldsLockFences = others;
+                request.target.deviceAtomicWorkgroupMemoryBarriers = others;
+                request.target.meshWindowBuffer = others;
+                request.target.float16HostNans = others;
+                request.target.meshInlineFunctions = others;
+                request.target.spannedAnySubgroup = others;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (wave32 || shuffle));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.pixelWave32Subgroups == wave32 && replay.request.target.spannedShuffleThroughMemory == shuffle);
+                Require(replay.request.target.robustBufferAccess2 == others && replay.request.target.exactRobustLoads == others && replay.request.target.waveLdsMemoryBarriers == others);
+                Require(replay.request.target.deviceScopeLdsMemoryBarriers == others && replay.request.target.ldsLockFences == others && replay.request.target.deviceAtomicWorkgroupMemoryBarriers == others);
+                Require(replay.request.target.meshWindowBuffer == others && replay.request.target.float16HostNans == others && replay.request.target.meshInlineFunctions == others && replay.request.target.spannedAnySubgroup == others);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
+    VerifyTargetOptionsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
@@ -2166,8 +2304,10 @@ int main(int argc, char** argv) {
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifySplitState();
+    VerifyTexelOffsetLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
+    VerifyInstanceStepRateField();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
     VerifySharedInt64AtomicsOption();

@@ -10,6 +10,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
@@ -394,7 +395,11 @@ int APS5_VABI sceKernelDlsym(KernelModule handle, const char* symbol, void** add
  void* module = handle == 0 ? dlopen_nid_postfix(nullptr, kRtldNow) : reinterpret_cast<void*>(static_cast<intptr_t>(handle));
  void* found = dlsym_nid_postfix(module, symbol);
  if (handle == 0 && module) dlclose_nid_postfix(module);
- if (!found) return SCE_KERNEL_ERROR_ESRCH;
+ if (!found) {
+  constexpr int guestNoSuchProcess = 3;
+  if (handle == 0 || handle == -1) *__error_nid_postfix() = guestNoSuchProcess;
+  return SCE_KERNEL_ERROR_ESRCH;
+ }
  if (!GuestCopyOut_nid_no_patch(addr, &found, sizeof(found))) return SCE_KERNEL_ERROR_EFAULT;
  return 0;
 }

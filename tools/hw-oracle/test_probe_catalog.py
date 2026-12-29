@@ -56,6 +56,15 @@ class CatalogLoadingTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "extra_words"):
                 probe_catalog.validate_probe({**original, "extra_words": invalid}, 1)
 
+    def test_zero_padded_decimal_words_match_integers_in_probe_catalogs(self):
+        original = self.catalog["probes"][0]
+        padded = probe_catalog.validate_probe({**original, "extra_words": ["008", "010", "0x0a"]}, 1)
+        integers = probe_catalog.validate_probe({**original, "extra_words": [8, 10, 10]}, 1)
+        self.assertEqual(padded["extra_words"], [8, 10, 10])
+        self.assertEqual(probe_catalog.probe_digest(padded), probe_catalog.probe_digest(integers))
+        with self.assertRaisesRegex(ValueError, "extra_words"):
+            probe_catalog.validate_probe({**original, "extra_words": ["04294967296"]}, 1)
+
     def test_catalog_reader_reports_invalid_json_and_missing_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "catalog"
@@ -165,7 +174,7 @@ class CatalogLoadingTests(unittest.TestCase):
     def test_probe_word_strings_accept_only_decimal_or_hexadecimal(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "catalog"
-            for value in ("0b101", "0o17", "+1", "-1", "08", ""):
+            for value in ("0b101", "0o17", "+1", "-1", "0x", ""):
                 with self.subTest(value=value):
                     malformed = copy.deepcopy(self.catalog)
                     malformed["probes"][0]["rows"][0]["input"][0] = value

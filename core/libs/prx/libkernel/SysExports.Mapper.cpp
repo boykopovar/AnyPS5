@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel/Apr/include/AmmExportCommands.hpp"
 #include "prx/libkernel/Apr/include/SubmissionDelivery.hpp"
 #include "prx/libc/include/General.hpp"
@@ -70,7 +71,7 @@ int APS5_VABI sceKernelMapperGetParam(std::uint64_t* param) {
 
 int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
     if (threshold < 0 || threshold > PageTablePoolThresholdLimit) {
-        *__error_nid_postfix() = EINVAL;
+        *__error_nid_no_patch() = EINVAL;
         return SCE_KERNEL_ERROR_EINVAL;
     }
     return 0;

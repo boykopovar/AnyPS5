@@ -305,6 +305,7 @@ private:
         append(key, std::bit_cast<std::uint32_t>(value.pointSize));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMin));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMax));
+        append(key, value.instanceStepRate);
         if (value.resourcesNum > value.resources.size()) throw std::runtime_error("Shader cache: invalid vertex resource count");
         append(key, value.resourcesNum);
         for (std::uint32_t i = 0; i < value.resourcesNum; ++i) {
@@ -388,6 +389,10 @@ private:
         append(key, value.mesh);
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
+        if (value.texelOffsetLimits != TexelOffsetLimits{}) {
+            for (const auto limit : {value.texelOffsetLimits.minSample, value.texelOffsetLimits.maxSample, value.texelOffsetLimits.minGather, value.texelOffsetLimits.maxGather}) append(key, static_cast<std::uint32_t>(limit));
+            append(key, std::bit_cast<std::uint32_t>(value.texelOffsetLimits.maxLodBias));
+        }
         append(key, value.srgbDecodeFormats);
         append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);

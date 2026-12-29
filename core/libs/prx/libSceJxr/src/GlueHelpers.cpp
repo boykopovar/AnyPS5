@@ -126,12 +126,17 @@ std::int64_t StoreIid(std::int64_t (*lookup)(const char*, std::uint32_t*), const
     const auto result = lookup(extension, &value);
     if (result < 0) return result;
     if (!iid) throw std::invalid_argument(std::string(function) + " requires an output for a known extension");
+    const std::uint32_t* target = nullptr;
     switch (value) {
-    case 101: *iid = &IID_PKImageWmpEncode_nid_no_patch; break;
-    case 201: *iid = &IID_PKImageWmpDecode_nid_no_patch; break;
-    case ImageUnsupported: *iid = &ImageUnsupported; break;
+    case 101: target = &IID_PKImageWmpEncode_nid_no_patch; break;
+    case 201: target = &IID_PKImageWmpDecode_nid_no_patch; break;
+    case ImageUnsupported: target = &ImageUnsupported; break;
     default: throw std::logic_error(std::string(function) + ": jxrlib returned an unknown IID " + std::to_string(value) + " for " + extension);
     }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(iid, &target, sizeof(target));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + " requires a writable output");
     return result;
 }
 
