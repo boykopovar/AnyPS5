@@ -725,6 +725,56 @@ void ConstructInitializer(Initializer* self) {
     if (!GuestCopyOut_nid_no_patch(self, &initialized, sizeof(initialized))) GuestFault_nid_no_patch(__func__);
 }
 
+template <typename TObject>
+TObject LoadGuestObject(const TObject* source) {
+    TObject local {};
+    const int saved = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, source, sizeof(local));
+    errno = saved;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    return local;
+}
+
+template <typename TObject>
+void StoreGuestObject(TObject* destination, const TObject& source) {
+    const int saved = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &source, sizeof(source));
+    errno = saved;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+}
+
+void RequireGuestWritable(void* destination, std::size_t bytes) {
+    const int saved = errno;
+    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
+    errno = saved;
+    if (!writable) GuestFault_nid_no_patch(__func__);
+}
+
+void* AllocateFromChecked(const InitParameter& parameter, std::size_t size) {
+    const MemAllocator allocator = LoadGuestObject(parameter.allocator);
+    std::array<void*, 4> vtable {};
+    const int saved = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(vtable.data(), allocator.vtable, sizeof(vtable));
+    errno = saved;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    const auto allocate = reinterpret_cast<AllocateFunction>(vtable[2]);
+    if (allocate == nullptr) GuestFault_nid_no_patch(__func__);
+    return allocate(parameter.allocator, size, parameter.userData);
+}
+
+template <typename TApply>
+void MutateGuestValue(Value* self, TApply&& apply) {
+    Value local = LoadGuestObject(self);
+    RequireGuestWritable(self, sizeof(local));
+    try {
+        apply(local);
+    } catch (...) {
+        StoreGuestObject(self, local);
+        throw;
+    }
+    StoreGuestObject(self, local);
+}
+
 void DestroyRootParam(RootParam& root) {
     if (root.nullValue == nullptr) return;
     DestroyValue(*root.nullValue);
@@ -1486,10 +1536,18 @@ void APS5_VABI _ZN3sce4Json11InitializerC2Ev_nid_no_patch(Initializer* self) {
 APS5_EXPORT("6qFqND4iwPA", _ZN3sce4Json11InitializerC2Ev_nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json11Initializer9terminateEv_nid_no_patch(Initializer* self) {
-    if (_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr || !self->initialized) return ErrorNotInitialized;
-    ReleaseShared();
-    self->initialized = false;
-    return 0;
+    try {
+        if (_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr) return ErrorNotInitialized;
+        Initializer local = LoadGuestObject(self);
+        if (!local.initialized) return ErrorNotInitialized;
+        RequireGuestWritable(self, sizeof(local));
+        ReleaseShared();
+        local.initialized = false;
+        StoreGuestObject(self, local);
+        return 0;
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("PR5k1penBLM", _ZN3sce4Json11Initializer9terminateEv_nid_no_patch);
 
@@ -1504,32 +1562,46 @@ void APS5_VABI _ZN3sce4Json11InitializerD2Ev_nid_no_patch(Initializer* self) {
 APS5_EXPORT("qQZGdYkEytk", _ZN3sce4Json11InitializerD2Ev_nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(Initializer* self, const InitParameter* parameter) {
-    if (_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr || self->initialized) return ErrorAlreadyInitialized;
-    auto* stored = static_cast<InitParameter*>(AllocateFrom(*parameter, sizeof(InitParameter)));
-    *Required(stored) = {};
-    _ZN3sce4Json11s_initparamE_nid_no_patch = stored;
-    *stored = *parameter;
-    void* pending = nullptr;
     try {
-        auto* text = static_cast<String*>(pending = AllocateFrom(*parameter, sizeof(String)));
-        ConstructString(*Required(text));
-        _ZN3sce4Json5Value12s_nullstringE_nid_no_patch = text;
-        pending = nullptr;
-        auto* array = static_cast<Array*>(pending = AllocateFrom(*parameter, sizeof(Array)));
-        ConstructArray(*Required(array));
-        _ZN3sce4Json5Value11s_nullarrayE_nid_no_patch = array;
-        pending = nullptr;
-        auto* object = static_cast<Object*>(pending = AllocateFrom(*parameter, sizeof(Object)));
-        ConstructObject(*Required(object));
-        _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch = object;
-        pending = nullptr;
+        if (_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr) return ErrorAlreadyInitialized;
+        Initializer localSelf = LoadGuestObject(self);
+        if (localSelf.initialized) return ErrorAlreadyInitialized;
+        RequireGuestWritable(self, sizeof(localSelf));
+        const InitParameter localParameter = LoadGuestObject(parameter);
+        auto* stored = static_cast<InitParameter*>(AllocateFromChecked(localParameter, sizeof(InitParameter)));
+        *Required(stored) = {};
+        _ZN3sce4Json11s_initparamE_nid_no_patch = stored;
+        *stored = localParameter;
+        void* pending = nullptr;
+        try {
+            auto* text = static_cast<String*>(pending = AllocateFromChecked(localParameter, sizeof(String)));
+            ConstructString(*Required(text));
+            _ZN3sce4Json5Value12s_nullstringE_nid_no_patch = text;
+            pending = nullptr;
+            auto* array = static_cast<Array*>(pending = AllocateFromChecked(localParameter, sizeof(Array)));
+            ConstructArray(*Required(array));
+            _ZN3sce4Json5Value11s_nullarrayE_nid_no_patch = array;
+            pending = nullptr;
+            auto* object = static_cast<Object*>(pending = AllocateFromChecked(localParameter, sizeof(Object)));
+            ConstructObject(*Required(object));
+            _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch = object;
+            pending = nullptr;
+        } catch (...) {
+            if (pending != nullptr) Release(pending);
+            ReleaseShared();
+            throw;
+        }
+        localSelf.initialized = true;
+        try {
+            StoreGuestObject(self, localSelf);
+        } catch (...) {
+            ReleaseShared();
+            throw;
+        }
+        return 0;
     } catch (...) {
-        if (pending != nullptr) Release(pending);
-        ReleaseShared();
         throw;
     }
-    self->initialized = true;
-    return 0;
 }
 APS5_EXPORT("Cxwy7wHq4J0", _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch);
 
@@ -1660,27 +1732,47 @@ void APS5_VABI _ZN3sce4Json5ValueC2ERKS1__nid_no_patch(Value* self, const Value*
 APS5_EXPORT("TZyuFeGuw9Y", _ZN3sce4Json5ValueC2ERKS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(Value* self, ValueType type) {
-    SetType(*self, type);
+    try {
+        MutateGuestValue(self, [&](Value& local) { SetType(local, type); });
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("IKQimvG9Wqs", _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEb_nid_no_patch(Value* self, bool value) {
-    SetBoolean(*self, value);
+    try {
+        MutateGuestValue(self, [&](Value& local) { SetBoolean(local, value); });
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("5yHuiWXo2gg", _ZN3sce4Json5Value3setEb_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEl_nid_no_patch(Value* self, std::int64_t value) {
-    SetInteger(*self, value);
+    try {
+        MutateGuestValue(self, [&](Value& local) { SetInteger(local, value); });
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("QxVVYhP-mvg", _ZN3sce4Json5Value3setEl_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEm_nid_no_patch(Value* self, std::uint64_t value) {
-    SetUInteger(*self, value);
+    try {
+        MutateGuestValue(self, [&](Value& local) { SetUInteger(local, value); });
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("SIe1ZmW7e7s", _ZN3sce4Json5Value3setEm_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEd_nid_no_patch(Value* self, double value) {
-    SetReal(*self, value);
+    try {
+        MutateGuestValue(self, [&](Value& local) { SetReal(local, value); });
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("BSmWDIkV4w4", _ZN3sce4Json5Value3setEd_nid_no_patch);
 
@@ -1741,7 +1833,11 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1__nid_no_patch(Value* self, Value* oth
 APS5_EXPORT("9PqrCLfKZZI", _ZN3sce4Json5Value4swapERS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv_nid_no_patch(Value* self) {
-    SetType(*self, TypeNull);
+    try {
+        MutateGuestValue(self, [&](Value& local) { SetType(local, TypeNull); });
+    } catch (...) {
+        throw;
+    }
 }
 APS5_EXPORT("FIjXN2TkuTs", _ZN3sce4Json5Value5clearEv_nid_no_patch);
 
