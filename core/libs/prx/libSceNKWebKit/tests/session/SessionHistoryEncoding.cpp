@@ -225,6 +225,15 @@ void TestDamagedHeader() {
     withDestination[8] = 1;
     Require(EncodeAgain(withDestination) == bytes);
 
+    const std::uint16_t numbers[] = {0, 1922, 2013, 2206, 2280, 2281, 65535};
+    for (const auto number : numbers) {
+        auto withNumber = bytes;
+        std::memcpy(&withNumber[2], &number, sizeof(number));
+        const bool isKnown = currentVersion == WebKitVersion::V616 ? number <= 2280 : number == (currentVersion == WebKitVersion::V610 ? 2013 : 2206);
+        if (currentVersion != WebKitVersion::V610) Require(Decode(withNumber).has_value() == isKnown);
+        if (isKnown) Require(EncodeAgain(withNumber) == bytes);
+    }
+
     const std::uint8_t otherMessage[] = {0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
     const auto history = Decode(otherMessage);
     Require(history.has_value() == (currentVersion == WebKitVersion::V610));

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <semaphore>
 #include <set>
@@ -151,7 +152,9 @@ struct Scene {
         WKPageSetPageStateClient(page, &client.base);
     }
 
-    ~Scene() { WKRelease(view); }
+    ~Scene() {
+        if (view) WKRelease(view);
+    }
 
     template<int name>
     static void APS5_VABI Changed(const void* clientInfo) {
@@ -288,6 +291,7 @@ struct Filter {
         const bool isItem = WKStringIsEqualToUTF8CString(type, "SessionBackForwardListItem");
         Require(isItem || WKStringIsEqualToUTF8CString(type, "SessionHistoryURL"));
         filter.questions += isItem ? "item " + ItemText(value) + "\n" : "url " + (value ? Utf8(Owned(WKURLCopyString(value))) : "null") + "\n";
+        if (filter.duringNextQuestion) std::exchange(filter.duringNextQuestion, nullptr)();
         const bool isKept = !filter.answers.empty() && filter.answers.front() == '1';
         filter.answers.erase(0, 1);
         return isKept;
@@ -303,6 +307,7 @@ struct Filter {
     const void* page = nullptr;
     std::string answers;
     std::string questions;
+    std::function<void()> duringNextQuestion;
 };
 
 void TestFilter() {
@@ -381,6 +386,91 @@ void TestStatesThatChangeNothing() {
     pastTheEnd.currentIndex = 9;
     scene.Restore(pastTheEnd);
     RequireText(scene.ListText(), kEmptyList);
+}
+
+void TestFilterThatChangesThePage() {
+    const std::string a = "'A' 'https://example.test/a' 'https://example.test/a' scale 0\n";
+    const std::string b = "wide 1 'https://example.test/b' 'https://example.test/b' scale 0\n";
+    const std::string end = " provisional null";
+    Filter filter;
+    {
+        const Scene scene;
+        scene.Restore(SavedThree());
+        filter.duringNextQuestion = [&] { WKPageClose(scene.page); };
+        RequireText(filter.Copy(scene, "111111"), a + "index 0" + end);
+        RequireText(scene.ListText(), kEmptyList);
+    }
+    {
+        const Scene scene;
+        scene.Restore(SavedThree());
+        auto shorter = SavedThree();
+        shorter.items.erase(shorter.items.begin());
+        shorter.items.pop_back();
+        shorter.currentIndex = 0;
+        filter.duringNextQuestion = [&] { scene.Restore(shorter); };
+        RequireText(filter.Copy(scene, "111111"), a + "index 0" + end);
+        RequireText(Describe(scene.Copy()), b + "index 0" + end);
+        filter.duringNextQuestion = [&] { scene.Restore(SavedThree()); };
+        RequireText(filter.Copy(scene, "011111"), b + "null 'https://example.test/c' null scale 0\nindex 0" + end);
+    }
+    Scene scene;
+    scene.Restore(SavedThree());
+    filter.duringNextQuestion = [&] { WKRelease(std::exchange(scene.view, nullptr)); };
+    RequireText(filter.Copy(scene, "111111"), a + b + "null 'https://example.test/c' null scale 0\nindex 1" + end);
+    RunUntilIdle();
+}
+
+struct RestoringClient {
+    template<bool isKept>
+    static bool APS5_VABI Ask(const void* page, const void*, const void* clientInfo) {
+        auto& client = *const_cast<RestoringClient*>(static_cast<const RestoringClient*>(clientInfo));
+        ++client.questions;
+        WKPageRestoreFromSessionStateWithoutNavigation(page, DataOf(client.restored).Get());
+        return isKept;
+    }
+
+    RestoringClient(const Scene& scene, SessionHistory history, bool keeps) : restored(std::move(history)) {
+        WKPageLoaderClientV6 client{};
+        client.base = {6, this};
+        client.shouldKeepCurrentBackForwardListItemInList = keeps ? &Ask<true> : &Ask<false>;
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+    }
+
+    SessionHistory restored;
+    int questions = 0;
+};
+
+void TestRestoreInsideTheQuestionAboutAnItem() {
+    SessionHistory nothing;
+    nothing.currentIndex = 0;
+    auto pastTheEnd = SavedThree();
+    pastTheEnd.currentIndex = 3;
+    for (const auto& restored : {nothing, pastTheEnd}) {
+        for (const bool keeps : {true, false}) {
+            const Scene loading;
+            loading.Restore(SavedThree());
+            const RestoringClient loadingClient(loading, restored, keeps);
+            Require(Faults([&] { loading.Show("<title>One</title>", "https://example.test/1"); }));
+            Require(loadingClient.questions == 1);
+            WKPageSetPageLoaderClient(loading.page, nullptr);
+            RunUntilIdle();
+        }
+        const Scene going;
+        going.Restore(SavedThree());
+        const RestoringClient goingClient(going, restored, false);
+        Require(Faults([&] { WKPageGoToBackForwardListItem(going.page, WKBackForwardListGetForwardItem(WKPageGetBackForwardList(going.page))); }));
+        Require(goingClient.questions == 1);
+        WKPageSetPageLoaderClient(going.page, nullptr);
+        RunUntilIdle();
+    }
+
+    const Scene scene;
+    scene.Restore(SavedThree());
+    const RestoringClient client(scene, SavedThree(), true);
+    scene.Show("<title>One</title>", "https://example.test/1");
+    RequireText(scene.ListText(), "2 1 can 1 1\nback '\xe3\x81\x82' https://example.test/b https://example.test/b\n"
+                                  "current 'One' https://example.test/1 https://example.test/1\nforward '' https://example.test/c null");
+    WKPageSetPageLoaderClient(scene.page, nullptr);
 }
 
 void RequireListThatEndsBeforeItsIndex(const Scene& scene, const char* expected, std::source_location location = std::source_location::current()) {
@@ -511,6 +601,8 @@ void TestProgram() {
     TestProvisionalAddresses();
     TestCopyOfShownPages();
     TestFilter();
+    TestFilterThatChangesThePage();
+    TestRestoreInsideTheQuestionAboutAnItem();
     TestRestore();
     TestStatesThatChangeNothing();
     TestIndexOfARestoredList();

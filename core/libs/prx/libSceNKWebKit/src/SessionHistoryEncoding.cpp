@@ -220,13 +220,18 @@ public:
     }
 
 private:
+    bool IsKnownMessage(std::uint16_t message) const {
+        constexpr std::uint16_t kLastMessageOfEveryBuild = 2280;
+        return version == WebKitVersion::V616 ? message <= kLastMessageOfEveryBuild : message == LegacySessionStateMessage(version);
+    }
+
     bool ReadHeader() {
         const bool goesOnAfterUnknownMessage = version == WebKitVersion::V610;
         std::uint8_t flags = 0;
         std::uint16_t message = 0;
         std::uint64_t destination = 0;
         if (!Read(flags) || !Read(message)) return false;
-        if (message != LegacySessionStateMessage(version)) return goesOnAfterUnknownMessage;
+        if (!IsKnownMessage(message)) return goesOnAfterUnknownMessage;
         return Read(destination);
     }
 

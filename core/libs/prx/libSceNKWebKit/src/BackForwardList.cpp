@@ -112,6 +112,7 @@ void BackForwardList::AddItem(Retained<BackForwardListItem> item) {
         const auto current = EntryAt(entries, *currentIndex);
         const bool shouldKeep = !page || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
         if (!attached) return;
+        EntryAt(entries, *currentIndex);
         if (shouldKeep) {
             entries.insert(entries.begin() + static_cast<std::ptrdiff_t>(++*currentIndex), item);
         } else {
@@ -139,7 +140,8 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
     const auto current = EntryAt(entries, *currentIndex);
     const bool shouldKeep = current.Get() == item.Get() || page->loader->ShouldKeepCurrentBackForwardListItem(*current);
     if (!attached) return;
-    if (!shouldKeep && currentIndex && *currentIndex < entries.size()) {
+    if (!shouldKeep) {
+        EntryAt(entries, *currentIndex);
         const auto left = entries.begin() + static_cast<std::ptrdiff_t>(*currentIndex);
         removed.push_back(std::move(*left));
         entries.erase(left);
