@@ -739,6 +739,9 @@ void APS5_VABI _ZNSt8ios_base7failureC1ERKS0__nid_postfix(LibcException::SystemE
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_postfix() {
     _ZSt11_Xbad_allocv_nid_no_patch();
 }
+[[noreturn]] void APS5_VABI _ZSt17__throw_bad_allocv_nid_postfix() {
+    _ZSt11_Xbad_allocv_nid_no_patch();
+}
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_no_patch(const char* message) { LibcException::ThrowMessage(_ZTVSt12out_of_range_nid_postfix, message); }
 
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_postfix(const char* message) {
@@ -770,8 +773,14 @@ static const LibcException::TypeRecord BadAnyCastType {LibcException::SingleType
 static const LibcException::ExceptionVtable BadAnyCastTable {0, &BadAnyCastType, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
 static const LibcException::TypeRecord BadNodeAccessType {LibcException::SingleTypeVtable + 2, "St16_Bad_node_access", &_ZTISt11logic_error_nid_postfix};
 static const LibcException::ExceptionVtable BadNodeAccessTable {0, &BadNodeAccessType, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
-[[noreturn]] void APS5_VABI _ZSt19_Throw_bad_any_castPKc_nid_postfix(const char* message) { LibcException::ThrowMessage(BadAnyCastTable, message); }
-[[noreturn]] void APS5_VABI _ZSt22_Throw_bad_node_accessPKc_nid_postfix(const char* message) { LibcException::ThrowMessage(BadNodeAccessTable, message); }
+[[noreturn]] void APS5_VABI _ZSt19_Throw_bad_any_castPKc_nid_postfix(const char* message) {
+    if (message == nullptr) GuestFault_nid_no_patch(__func__);
+    LibcException::ThrowMessage(BadAnyCastTable, message);
+}
+[[noreturn]] void APS5_VABI _ZSt22_Throw_bad_node_accessPKc_nid_postfix(const char* message) {
+    if (message == nullptr) GuestFault_nid_no_patch(__func__);
+    LibcException::ThrowMessage(BadNodeAccessTable, message);
+}
 [[noreturn]] void APS5_VABI _ZSt13_Xregex_errorNSt15regex_constants10error_typeE_nid_no_patch(std::regex_constants::error_type code) {
     struct RegexObject { LibcException::ExceptionObject base; std::regex_constants::error_type code; };
     auto* object = static_cast<RegexObject*>(__cxa_allocate_exception_nid_postfix(sizeof(RegexObject)));
@@ -929,9 +938,6 @@ const void* const FutureErrorCategoryVtable[] {
     reinterpret_cast<const void*>(FutureMessage_nid_no_patch)
 };
 const CategoryObject FutureErrorCategory {FutureErrorCategoryVtable + 2};
-const ExceptionVtable FutureErrorTable {
-    0, &_ZTINSt3__112future_errorE_nid_postfix, GuestDestroyMessage_nid_no_patch, GuestDeleteMessage_nid_no_patch, GuestMessageWhat_nid_no_patch,
-};
 const TypeRecord SharedCountType {ClassTypeVtable + 2, "NSt3__114__shared_countE", nullptr};
 }
 
@@ -948,6 +954,11 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__115system_categoryEv_nid_
 }
 void* APS5_VABI _ZNKSt3__110error_code7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
     if (!self || !self->category) throw std::invalid_argument("std::__1::error_code::message: null error category");
+    LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
+    return result;
+}
+void* APS5_VABI _ZNKSt3__115error_condition7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
+    if (!self || !self->category) throw std::invalid_argument("std::__1::error_condition::message: null error category");
     LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
     return result;
 }
@@ -1006,9 +1017,12 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__115future_categoryEv_nid_
 constinit const LibcException::TypeRecord _ZTINSt3__112future_errorE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112future_errorE", &_ZTISt11logic_error_nid_postfix,
 };
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112future_errorE_nid_postfix {
+    0, &_ZTINSt3__112future_errorE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
+};
 void APS5_VABI _ZNSt3__112future_errorC1ENS_10error_codeE_nid_postfix(LibcException::LibcxxFutureErrorObject* self, LibcException::LibcxxErrorCode code) {
     if (!code.category) throw std::invalid_argument("std::__1::future_error: null error category");
-    LibcException::Construct(&self->base, LibcException::Libcxx::FutureErrorTable, LibcException::Libcxx::CodeMessage(code).c_str());
+    LibcException::Construct(&self->base, _ZTVNSt3__112future_errorE_nid_postfix, LibcException::Libcxx::CodeMessage(code).c_str());
     self->code = code;
 }
 void APS5_VABI _ZNSt3__112future_errorD1Ev_nid_postfix(LibcException::LibcxxFutureErrorObject* self) noexcept {
