@@ -409,6 +409,7 @@ void TestIndexOfARestoredList() {
     auto history = SavedThree();
     history.currentIndex = 3;
     scene.Restore(history);
+    RequireText(scene.TakeEvents(), "wBack dBack ");
     constexpr const char* kThreeBeforeTheIndex = "3 4294967295 can 1 0\nback '' https://example.test/c null\nforward none\nbefore '' https://example.test/c null";
     RequireListThatEndsBeforeItsIndex(scene, kThreeBeforeTheIndex);
     Require(Faults([&] { WKBackForwardListClear(WKPageGetBackForwardList(scene.page)); }));
