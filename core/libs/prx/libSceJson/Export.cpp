@@ -1771,21 +1771,13 @@ const Value* APS5_VABI _ZNK3sce4Json5Value7getRootEv_nid_no_patch(const Value* s
 }
 APS5_EXPORT("47s0O9-6E-0", _ZNK3sce4Json5Value7getRootEv_nid_no_patch);
 
+void RequireValue(Value* value, const char* function) {
+    if (!value || !GuestReadable_nid_no_patch(value, sizeof(Value)) || !GuestWritable_nid_no_patch(value, sizeof(Value))) GuestFault_nid_no_patch(function);
+}
+
 void APS5_VABI _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(Value* self, const Value* parent) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    SetParent(local, parent);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    if (parent == nullptr && local.root != nullptr) {
-        RootParam root{};
-        if (GuestCopyIn_nid_no_patch(&root, local.root, sizeof(root)) && root.nullValue != nullptr) {
-            Value nullValue{};
-            if (GuestCopyIn_nid_no_patch(&nullValue, root.nullValue, sizeof(nullValue)) && nullValue.parent == &local) {
-                nullValue.parent = self;
-                if (!GuestCopyOut_nid_no_patch(root.nullValue, &nullValue, sizeof(nullValue))) GuestFault_nid_no_patch(__func__);
-            }
-        }
-    }
+    RequireValue(self, __func__);
+    SetParent(*self, parent);
 }
 APS5_EXPORT("M-tWavI4cgg", _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch);
 
