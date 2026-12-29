@@ -1273,6 +1273,18 @@ static bool ThrowsInvalidArgument(TFunction function) {
     return false;
 }
 
+template<class TFunction>
+static bool ThrowsLogicError(TFunction function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const std::logic_error&) {
+        return true;
+    }
+    return false;
+}
+
 static std::uintptr_t gBodyWriteWatchStart = 0;
 static std::uintptr_t gBodyWriteWatchEnd = 0;
 static unsigned gBodyWriteWatchHits = 0;
@@ -1749,6 +1761,10 @@ static void TestSizeOfRequest() {
     const auto hasReferrer = [](const void* request) { return _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(request, HTTPHeaderName::Referer); };
     Require(!hasReferrer(pages.Guard() - sizeof(Request)));
     Require(ThrowsNotImplemented([&] { hasReferrer(pages.Guard() - sizeof(Request) + alignof(Request)); }));
+
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(pages.Guard()); }));
+    Request notUpdated{};
+    Require(ThrowsLogicError([&] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(&notUpdated); }));
 
     unsigned char* const last = pages.ReadOnly() - sizeof(Request);
     auto* request = new (last) Request(MakeRequest<Request>());

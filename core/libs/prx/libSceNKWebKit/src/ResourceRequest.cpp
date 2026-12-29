@@ -43,6 +43,7 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -271,6 +272,10 @@ const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const auto& request) {
 }
 
 constexpr unsigned kMaxReferrerLength = 4096;
+
+constexpr std::initializer_list<NKWebKit::HttpAbi::HTTPHeaderName> ConditionalHeaders = {
+    HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince,
+};
 
 std::optional<String> OriginOfLongReferrer(const String& referrer) {
     const auto securityOrigin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&referrer);
@@ -1033,10 +1038,16 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(void* self) {
     });
 }
 
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase13isConditionalEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [function = __func__](const auto& request) {
+        const auto& headers = HeaderFields(request);
+        return std::ranges::any_of(ConditionalHeaders, [&](HTTPHeaderName name) { return FindHeader(headers, name, function) != headers.common.size; });
+    });
+}
+
 void APS5_VABI _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(void* self) {
     ChangeRequest(self, __func__, [function = __func__](auto& request) {
-        RemoveHeaders(HeaderFields(request),
-            {HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince}, function);
+        RemoveHeaders(HeaderFields(request), ConditionalHeaders, function);
     });
 }
 

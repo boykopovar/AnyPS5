@@ -65,6 +65,7 @@ void* APS5_VABI _ZNK7WebCore19ResourceRequestBase12isolatedCopyEv(void* result, 
 const NKWebKit::WebCoreAbi::HTTPHeaderMap& APS5_VABI _ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(const void* self);
 void* APS5_VABI _ZNK7WebCore19ResourceRequestBase8httpBodyEv(void* first, const void* second);
 bool APS5_VABI _ZNK7WebCore19ResourceRequestBase9hasUploadEv(const void* self);
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase13isConditionalEv(const void* self);
 void APS5_VABI _ZN7WebCore19ResourceRequestBase22clearHTTPAuthorizationEv(void* self);
 
 }
