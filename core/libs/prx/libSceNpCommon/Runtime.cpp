@@ -506,7 +506,7 @@ void* const NpCondVtable[] = {
 };
 
 void RequireMutexInit(const NpMutexObject* self, const char* function) {
-    if (!self->isInit) throw std::invalid_argument(std::string(function) + ": the mutex is not initialized");
+    if (!self->isInit) GuestFault_nid_no_patch(function);
 }
 
 void RequireMutexResult(int result, const char* function) {

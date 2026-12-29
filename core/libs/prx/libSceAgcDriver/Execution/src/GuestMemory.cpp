@@ -5800,16 +5800,20 @@ Compare CopyMapped(std::uint64_t address, std::span<std::byte> out) {
 #endif
 }
 
-void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
+void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, bool keepGuest) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
+    const auto store = [&](std::uint64_t to, std::span<const std::byte> bytes, std::span<const std::byte> before) {
+        if (keepGuest) WriteChangedKeepingGuest(to, bytes, before);
+        else WriteChanged(to, bytes, before);
+    };
     if (Accessible(reinterpret_cast<const void*>(address), current.size(), true)) {
-        WriteChanged(address, current, original);
+        store(address, current, original);
         return;
     }
     for (const auto& [begin, end] : CommittedRanges(address, current.size(), true)) {
         const auto offset = static_cast<std::size_t>(begin - address);
         const auto length = static_cast<std::size_t>(end - begin);
-        WriteChanged(begin, current.subspan(offset, length), original.subspan(offset, length));
+        store(begin, current.subspan(offset, length), original.subspan(offset, length));
     }
 }
 

@@ -33,6 +33,10 @@ struct WriteSubscription;
 class ProofBreakTrace;
 }
 
+namespace ShaderRecompiler {
+struct ShaderBufferResource;
+}
+
 namespace AgcDriver::Graphics {
 class ProofWorkTrace;
 
@@ -370,6 +374,17 @@ public:
         DescriptorCache::SetAllocation fragmentAllocation;
         DescriptorCache::SetAllocation allocation;
         std::vector<Snapshot> snapshots;
+        const BdaResources* faultRecord = nullptr;
+        struct Held {
+            std::size_t allocation;
+            std::uint64_t address;
+            std::weak_ptr<Buffer> buffer;
+            VkDeviceSize offset;
+            std::size_t bytes;
+            VkBuffer handle;
+        };
+        std::vector<Held> held;
+        std::shared_ptr<DrawBindings> sets;
         ~DrawBindings();
     };
     struct MovedBuffer {
@@ -381,25 +396,39 @@ public:
         VkDeviceSize inPlaceOffset = 0;
         std::uint32_t adjustment = 0;
     };
+    struct DrawSlot {
+        std::shared_ptr<BdaResources> record;
+        std::shared_ptr<DrawBindings> bindings;
+        std::uint64_t generation = 0;
+        bool busy = false;
+    };
+    struct DrawSlotPool {
+        std::mutex mutex;
+        std::vector<std::shared_ptr<DrawSlot>> slots;
+    };
     struct DrawUse {
         DrawUse() = default;
         DrawUse(const DrawUse&) = delete;
         DrawUse& operator=(const DrawUse&) = delete;
         ~DrawUse();
+        void Release(bool completed) noexcept;
         std::shared_ptr<BdaResources> record;
         std::shared_ptr<DrawBindings> bindings;
         std::shared_ptr<std::atomic<bool>> ownRecord;
+        std::shared_ptr<DrawSlotPool> slotPool;
+        std::shared_ptr<DrawSlot> slot;
     };
     std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
     void CompleteDrawUse(DrawUse& use) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     void PrepareDrawUse(const DrawUse* use) const;
     void RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
-    std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
+    std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr, DrawUse* use = nullptr) const;
     void RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
+    static std::uint64_t SwizzledBytesUpTo(const ShaderRecompiler::ShaderBufferResource& descriptor, std::uint64_t bytes, std::uint64_t other);
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -850,6 +879,7 @@ private:
     std::vector<ImagePosition> indexImagePositions;
     bool rebound = false;
     bool spaceRebased = false;
+    std::uint64_t descriptorGeneration = 0;
     // T1 (design_cpu_final M3): brings the overlapping surfaces' own objects up to date exactly as
     // the full walk's lookups would, in the walk's binding order, without the lookups: a storage
     // image's Refresh (which stores the foreign images over its surface first), a view's source's
@@ -919,6 +949,9 @@ private:
     void prepareFaultSlot() const;
     void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<DrawSlotPool> drawSlotPool = std::make_shared<DrawSlotPool>();
+    mutable std::shared_ptr<DrawBindings> baseDrawBindings;
+    mutable std::uint64_t baseBindingsGeneration = 0;
     mutable std::vector<VkDescriptorPoolSize> drawPoolSizes;
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).

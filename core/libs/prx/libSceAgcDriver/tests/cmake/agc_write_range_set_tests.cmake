@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_write_range_set_tests tests/WriteRangeSet.cpp)
+    configure_host_test_executable(agc_write_range_set_tests)
+    target_include_directories(agc_write_range_set_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    add_test(NAME agc_write_range_set COMMAND agc_write_range_set_tests)
+    set_tests_properties(agc_write_range_set PROPERTIES TIMEOUT 30)
+endif()
