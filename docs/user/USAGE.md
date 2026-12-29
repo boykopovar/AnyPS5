@@ -174,7 +174,7 @@ On Windows, the relinker writes regular, unencrypted outputs to a temporary file
 
 ## Options
 
-All switches are disabled by default. `unused-filter` defaults to `0`; `--rpath` defaults to `$ORIGIN/libs`.
+All switches except `--frame-red-zone` on Windows are disabled by default. `unused-filter` defaults to `0`; `--rpath` defaults to `$ORIGIN/libs`.
 
 | Option                        | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 |-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
