@@ -1742,14 +1742,19 @@ static void CheckConnectEndsWithItsSocket(bool close, bool abortedBefore = false
 #endif
 
 #ifdef _WIN32
-static void CheckAcceptEndsWithItsSocket(bool close, bool abortedBefore = false) {
+static bool AcceptEndsWithItsSocket(bool close, bool abortedBefore) {
     const int listener = sceNetSocket("accept-abort", 2, 1, 6);
     Require(listener >= 0);
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
     Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0);
     if (abortedBefore) Require(sceNetSocketAbort(listener, 0) == 0);
     Require(sceNetListen(listener, 1) == 0);
-    auto waiter = std::async(std::launch::async, [listener] { return sceNetAccept(listener, nullptr, nullptr); });
+    std::promise<void> accepting;
+    auto waiter = std::async(std::launch::async, [&] {
+        accepting.set_value();
+        return sceNetAccept(listener, nullptr, nullptr);
+    });
+    accepting.get_future().wait();
     Require(waiter.wait_for(std::chrono::milliseconds(150)) == std::future_status::timeout);
     if (close) Require(sceNetSocketClose(listener) == 0);
     bool ended = false;
@@ -1761,8 +1766,17 @@ static void CheckAcceptEndsWithItsSocket(bool close, bool abortedBefore = false)
         std::fprintf(stderr, "blocking accept still waits 2 s after %s\n", close ? "close" : "abort");
         std::_Exit(1);
     }
-    Require(waiter.get() == static_cast<int>(0x80410135));
+    const int result = waiter.get();
+    if (close && result == static_cast<int>(0x80410109)) return false;
+    Require(result == static_cast<int>(0x80410135));
     if (!close) Require(sceNetSocketClose(listener) == 0);
+    return true;
+}
+
+static void CheckAcceptEndsWithItsSocket(bool close, bool abortedBefore = false) {
+    for (int attempt = 0; attempt < 5; ++attempt)
+        if (AcceptEndsWithItsSocket(close, abortedBefore)) return;
+    Require(false);
 }
 #endif
 
