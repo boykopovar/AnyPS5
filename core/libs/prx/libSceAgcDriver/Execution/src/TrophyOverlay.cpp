@@ -122,12 +122,21 @@ TrophyOverlay::~TrophyOverlay() {
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 }
 
-const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent) {
+const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, bool performanceVisible) {
     using namespace std::chrono_literals;
+    if (obstructed) {
+        if (!shown.rects.empty() && !paused) paused = std::chrono::steady_clock::now();
+        return nullptr;
+    }
     bool resized = false;
     if (!shown.rects.empty()) {
         resized = preparedExtent.width != extent.width || preparedExtent.height != extent.height;
-        const auto remaining = expires - std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (paused) {
+            expires += now - *paused;
+            paused.reset();
+        }
+        const auto remaining = expires - now;
         if (remaining <= 0s) resized = false;
         if (!resized && remaining > 0s) {
             const auto elapsed = 4600ms - remaining;
@@ -135,6 +144,10 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent) {
             shown.opacity = fade * fade * (3 - 2 * fade);
             const float slide = std::max(0.0f, 1 - std::chrono::duration<float>(elapsed).count() / 0.4f);
             shown.offsetX = static_cast<int>(std::lround(28 * shown.bounds.width / 500.0 * slide * slide));
+            if (performanceVisible && PerformanceOverlay::Corner() == OverlayCorner::TopRight) {
+                const int margin = static_cast<int>(extent.width) - shown.bounds.x - shown.bounds.width;
+                shown.offsetX = margin - shown.bounds.x - shown.offsetX;
+            }
             return &shown;
         }
         shown = {};

@@ -3,8 +3,11 @@
 
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
+#include <atomic>
+#include <deque>
 #include <future>
 #include <mutex>
+#include <optional>
 
 namespace AgcDriver {
 
@@ -16,7 +19,7 @@ class TrophyOverlay {
 public:
     TrophyOverlay();
     ~TrophyOverlay();
-    const OverlayLayout* Current(VkExtent2D extent);
+    const OverlayLayout* Current(VkExtent2D extent, bool obstructed, bool performanceVisible);
 
 private:
     struct Notice {
@@ -33,7 +36,8 @@ private:
     Notice active;
     VkExtent2D preparedExtent{};
     OverlayLayout shown;
-    std::chrono::steady_clock::time_point expires;
+    std::chrono::steady_clock::time_point expires{};
+    std::optional<std::chrono::steady_clock::time_point> paused;
     std::uint64_t listener;
 };
 
