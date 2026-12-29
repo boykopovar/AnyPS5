@@ -612,14 +612,34 @@ bool InGuestImage(DWORD64 address) {
     return false;
 }
 
+bool InMappedGuestRange(DWORD64 address) {
+    return GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(address);
+}
+
+bool InRegion(const MEMORY_BASIC_INFORMATION& region, DWORD64 address) {
+    return address - reinterpret_cast<DWORD64>(region.BaseAddress) < region.RegionSize;
+}
+
+bool InMappedGuestCode(DWORD64 address, MEMORY_BASIC_INFORMATION& region) {
+    constexpr DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!InMappedGuestRange(address)) return false;
+    if (!InRegion(region, address) && VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) != sizeof(region)) {
+        region = {};
+        return false;
+    }
+    return region.State == MEM_COMMIT && region.Type != MEM_IMAGE && (region.Protect & executable) != 0;
+}
+
 bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
     constexpr DWORD64 ScanBytes = 4096;
     MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(reinterpret_cast<const void*>(stack), &info, sizeof(info)) != sizeof(info)) return false;
     const auto end = std::min(stack + ScanBytes, reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize);
+    MEMORY_BASIC_INFORMATION region{};
     for (; stack + sizeof(DWORD64) <= end; stack += sizeof(DWORD64)) {
         const auto value = *reinterpret_cast<const DWORD64*>(stack);
-        if (!InGuestImage(value) || !ReturnSite(value)) continue;
+        if (!InGuestImage(value) && (InRegion(info, value) || !InMappedGuestCode(value, region))) continue;
+        if (!ReturnSite(value)) continue;
         at = value;
         return true;
     }

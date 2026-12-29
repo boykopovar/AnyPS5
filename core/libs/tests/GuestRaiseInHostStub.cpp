@@ -52,8 +52,10 @@ struct Call {
     HANDLE event = nullptr;
     const void* closed = nullptr;
     std::atomic<std::uint64_t> entered{0};
+    const void* stub = nullptr;
+    std::uint64_t returned = 0;
 };
-static_assert(offsetof(Call, leave) == 0x08 && offsetof(Call, wait) == 0x10 && offsetof(Call, event) == 0x18 && offsetof(Call, closed) == 0x20 && offsetof(Call, entered) == 0x28);
+static_assert(offsetof(Call, leave) == 0x08 && offsetof(Call, wait) == 0x10 && offsetof(Call, event) == 0x18 && offsetof(Call, closed) == 0x20 && offsetof(Call, entered) == 0x28 && offsetof(Call, stub) == 0x30 && offsetof(Call, returned) == 0x38);
 
 using Entry = void(APS5_VABI*)(Call*);
 
@@ -66,6 +68,16 @@ struct Worker {
 static std::atomic<int> deliveries{0};
 static std::atomic<std::uintptr_t> faultingLoad{0};
 static std::atomic<int> faults{0};
+static std::atomic<std::uint64_t> deliveredAt{0};
+static constexpr std::size_t ContextRip = 0xe0;
+static constexpr std::array<unsigned char, 16> Caller{
+    0x53,
+    0x48, 0x89, 0xfb,
+    0xff, 0x53, 0x30,
+    0x48, 0xff, 0x43, 0x38,
+    0x5b,
+    0xc3};
+static constexpr std::size_t CallerReturn = 7;
 
 static void Require(bool value, const char* reason) {
     if (value) return;
@@ -73,7 +85,10 @@ static void Require(bool value, const char* reason) {
     std::abort();
 }
 
-static void APS5_VABI Handler(int, void*) {
+static void APS5_VABI Handler(int, void* context) {
+    std::uint64_t rip = 0;
+    std::memcpy(&rip, static_cast<const unsigned char*>(context) + ContextRip, sizeof(rip));
+    deliveredAt.store(rip);
     deliveries.fetch_add(1);
 }
 
@@ -142,6 +157,30 @@ static void KeepsHandlerOutOfHostStub(Entry stub, bool waits, const void* closed
     if (waits) CloseHandle(worker.first.event);
 }
 
+static void DeliversAtReturnToMappedGuestCode(const void* stub, void* wanted, int flags) {
+    void* code = wanted;
+    Require(sceKernelMapNamedFlexibleMemory(&code, MapBytes, ReadWriteExecute, flags, "guest caller") == 0, "sceKernelMapNamedFlexibleMemory failed");
+    std::memcpy(code, Caller.data(), Caller.size());
+    Require(FlushInstructionCache(GetCurrentProcess(), code, Caller.size()) != 0, "FlushInstructionCache failed");
+    Worker worker;
+    std::memcpy(&worker.entry, &code, sizeof(code));
+    worker.first.stub = stub;
+    worker.second.stub = stub;
+    worker.second.leave.store(true);
+    const int before = deliveries.load();
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, Run, &worker, "mapped code in a host stub") == 0, "scePthreadCreate failed");
+    WaitUntil([&] { return worker.first.spins.load() != 0; }, "the thread never entered the host stub from mapped guest code");
+    Require(sceKernelRaiseException(thread, SigUsr1) == 0, "sceKernelRaiseException failed");
+    std::this_thread::sleep_for(Window);
+    Require(deliveries.load() == before, "the handler ran while its thread was in host code called from mapped guest code");
+    worker.first.leave.store(true);
+    Require(scePthreadJoin(thread, nullptr) == 0, "scePthreadJoin failed");
+    WaitUntil([&] { return deliveries.load() == before + 1; }, "the handler never ran after the host stub returned to mapped guest code");
+    Require(deliveredAt.load() == reinterpret_cast<std::uintptr_t>(code) + CallerReturn, "the handler did not run at the return from the host stub into mapped guest code");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(code), MapBytes) == 0, "sceKernelMunmap failed");
+}
+
 static void DeliversInMappedGuestCode(void* wanted, int flags, bool inArena) {
     void* code = wanted;
     Require(sceKernelMapNamedFlexibleMemory(&code, MapBytes, ReadWriteExecute, flags, "guest code") == 0, "sceKernelMapNamedFlexibleMemory failed");
@@ -183,6 +222,8 @@ int main() {
         KeepsHandlerOutOfHostStub(stub, false, nullptr);
         KeepsHandlerOutOfHostStub(stub, true, nullptr);
         KeepsHandlerOutOfHostStub(stub, true, closed);
+        DeliversAtReturnToMappedGuestCode(code, nullptr, 0);
+        DeliversAtReturnToMappedGuestCode(code, reinterpret_cast<void*>(BeyondArena), MapFixed);
         DeliversInMappedGuestCode(nullptr, 0, true);
         DeliversInMappedGuestCode(reinterpret_cast<void*>(BeyondArena), MapFixed, false);
     }
