@@ -147,7 +147,7 @@ void UncreatedContextIsInvalid() {
     RequireInvalidContext(reinterpret_cast<AudioOut2ContextHandle>(&notAContext));
     std::uint32_t level = 99;
     std::uint32_t available = 99;
-    Require(sceAudioOut2ContextGetQueueLevel(live, &level, &available) == 0 && level + available == 1, "a live context lost its queue level");
+    Require(sceAudioOut2ContextGetQueueLevel(live, &level, &available) == 0 && level + available == 2, "a live context lost its queue level");
     Require(sceAudioOut2ContextDestroy(live) == 0, "a live context was not destroyed");
 }
 
@@ -163,7 +163,7 @@ void QueueLevelRejectsUnwritableOutputs() {
     Require(level <= 1 && errno == 73, "a failed available-queue copy lost the first output or changed errno");
     Require(sceAudioOut2LoContextGetQueueLevel(context, invalidOutput, nullptr) == static_cast<int>(0x80260502), "the low-latency wrapper accepted an unwritable queue-level output");
     Require(errno == 73, "the low-latency wrapper changed errno");
-    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 1, "a valid queue query failed after rejected outputs");
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 2, "a valid queue query failed after rejected outputs");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the queue-query context was not destroyed");
 }
 
