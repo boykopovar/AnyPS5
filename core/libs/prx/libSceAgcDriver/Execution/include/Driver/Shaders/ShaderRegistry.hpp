@@ -329,6 +329,8 @@ std::uint32_t PositionExportLayout(const ShaderSnapshot* snapshot, std::size_t c
 bool VertexWorkgroupRequired(const QueueState& queue, const ShaderRegistry& registry);
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation = nullptr);
+int RequestDumpLimit();
+std::string CapRequestDump(std::uint64_t shader, const std::string& what, int limit = RequestDumpLimit());
 
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);
