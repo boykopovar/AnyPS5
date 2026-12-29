@@ -139,6 +139,11 @@ bool isFormattedBufferLoad(RdnaOpcode opcode) {
     }
 }
 
+bool hasStatusResult(const RdnaInstruction& inst) {
+    if (inst.family == RdnaInstructionFamily::MIMG) return (inst.rawWords[0] & 0x00030000u) != 0u;
+    return (inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u;
+}
+
 bool isAttributePropagationAlu(RdnaOpcode opcode) {
     switch (opcode) {
     case RdnaOpcode::SBfeU32:
@@ -974,14 +979,11 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, EmbeddedFetchPlan& pl
             const bool instanceAdd = std::find(instanceAddPcs.begin(), instanceAddPcs.end(), inst.programCounter) != instanceAddPcs.end();
             const bool plannedLoad = loadByPc.find(inst.programCounter) != loadByPc.end();
             if (writesExec(inst) && !(state.entryLaneMaskOpen && setsEntryLaneMask(inst, waveSize))) {
-                if (state.entryLaneMaskOpen) {
-                    poisonProvenanceState(state);
-                } else {
-                    invalidateExecDependentState(state);
-                }
+                if (state.entryLaneMaskOpen) state.initialUserData.fill(false);
+                invalidateExecDependentState(state);
             }
             if (vertexAdd || instanceAdd || plannedLoad || instructionTouchesOrigin(state, inst)) state.entryLaneMaskOpen = false;
-            if ((inst.family == RdnaInstructionFamily::MIMG && (inst.rawWords[0] & 0x00030000u) != 0u) || ((inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u)) poisonProvenanceState(state);
+            if (hasStatusResult(inst)) poisonProvenanceState(state);
             std::uint32_t sadZero = 0u;
             const bool sadZeroConstant = inst.op != RdnaOpcode::VSadU32 || (tryConstantOperand(state.scalars, inst.source1, sadZero) && sadZero == 0u);
             EmbeddedIndexOrigin next;
@@ -1029,6 +1031,7 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, EmbeddedFetchPlan& pl
         if (instIt == instructionByPc.end()) continue;
         const auto& state = found->second;
         const auto& inst = program.instructions[instIt->second];
+        if (hasStatusResult(inst)) continue;
         bool matches = isVectorOperand(inst.source0) && inst.source0.reg < state.origins.size();
         if (matches) {
             const auto& origin = state.origins[inst.source0.reg];

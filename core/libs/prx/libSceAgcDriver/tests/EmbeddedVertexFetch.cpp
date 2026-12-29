@@ -338,6 +338,10 @@ int IndexProvenanceAdmission() {
         execBeforeSelect.erase(execBeforeSelect.begin(), execBeforeSelect.begin() + 2);
         execBeforeSelect.insert(execBeforeSelect.begin(), {0x02060b08u, 0xbefe0426u});
         accepted("EXEC write before select and load", execBeforeSelect, 8u, {24u}, -1, -1);
+        auto execBeforeRawSelect = baseline;
+        execBeforeRawSelect.erase(execBeforeRawSelect.begin(), execBeforeRawSelect.begin() + 2);
+        execBeforeRawSelect.insert(execBeforeRawSelect.begin(), 0xbefe0426u);
+        accepted("EXEC write before raw select and load", execBeforeRawSelect, 4u, {20u}, -1, -1);
         auto execAfterOffsetAdd = baseline;
         execAfterOffsetAdd.insert(execAfterOffsetAdd.begin() + 2u, 0xbefe0426u);
         rejected("offset add then EXEC write then select and load", execAfterOffsetAdd);
@@ -401,6 +405,9 @@ int BufferStatusIndexProvenance() {
             auto lateSnapshot = baseline;
             lateSnapshot.insert(lateSnapshot.end() - 1, {firstWord, 0x80800200u});
             check("saved-index status write after last fetch", lateSnapshot, true, 8u, 24u);
+            auto statusFetch = baseline;
+            statusFetch[7] |= 0x00800000u;
+            check("status bit on fetch", statusFetch, false);
         }
     }
     return failures;
