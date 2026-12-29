@@ -264,6 +264,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -384,6 +385,11 @@ void LeavePage(const DocumentLoad& load) {
     if (load.content.document) Dom::LeavePage(*load.content.document);
 }
 
+void Drop(std::shared_ptr<DocumentLoad>& load) {
+    if (load) LeavePage(*load);
+    load = nullptr;
+}
+
 std::shared_ptr<DocumentLoad> MakeLoad() {
     return {new DocumentLoad, [](DocumentLoad* load) {
         RunOnMainRunLoop([load] {
@@ -391,6 +397,12 @@ std::shared_ptr<DocumentLoad> MakeLoad() {
             delete load;
         });
     }};
+}
+
+template <typename TAccess>
+auto Locked(std::mutex& mutex, TAccess access) {
+    const std::lock_guard lock(mutex);
+    return access();
 }
 
 void Read(DocumentLoad& load, const std::string& address, const char* function) {
@@ -408,13 +420,14 @@ WebProcess::~WebProcess() {
 }
 
 std::uint64_t WebProcess::Ask(Answer answer) {
+    const std::lock_guard lock(questionsMutex);
     openQuestions.emplace(++lastQuestion, std::move(answer));
     return lastQuestion;
 }
 
 void WebProcess::AnswerQuestion(std::uint64_t question) {
     if (!running) return;
-    if (const auto asked = openQuestions.extract(question)) asked.mapped()(true);
+    if (const auto asked = Locked(questionsMutex, [&] { return openQuestions.extract(question); })) asked.mapped()(true);
 }
 
 void WebProcess::End() {
@@ -423,7 +436,7 @@ void WebProcess::End() {
 }
 
 void WebProcess::AnswerOpenQuestions() {
-    const auto questions = std::exchange(openQuestions, {});
+    const auto questions = Locked(questionsMutex, [this] { return std::exchange(openQuestions, {}); });
     FirstError error;
     for (const auto& question : questions) error.Keep([&question] { question.second(false); });
     error.Throw();
@@ -437,8 +450,20 @@ void PageLoader::Link::Show(Load load) {
 void PageLoader::Link::ForgetDocuments() {
     Show(nullptr);
     if (!page) return;
-    page->loader->policyLoad = nullptr;
-    page->loader->provisionalLoad = nullptr;
+    Drop(page->loader->policyLoad);
+    Drop(page->loader->provisionalLoad);
+}
+
+void PageLoader::Link::Deliver(std::function<void()> message) {
+    heldMessages.push_back(std::move(message));
+    DeliverHeldMessage();
+}
+
+void PageLoader::Link::DeliverHeldMessage() {
+    if (messageHolds || heldMessages.empty()) return;
+    const auto message = std::move(heldMessages.front());
+    heldMessages.pop_front();
+    message();
 }
 
 PageLoader::MessageHold::MessageHold(std::shared_ptr<Link> link) : link(std::move(link)) {
@@ -449,9 +474,7 @@ PageLoader::MessageHold::~MessageHold() noexcept(false) {
     if (_ZN3WTF13isMainRunLoopEv()) return;
     DispatchOnMainRunLoop([link = std::move(link)] {
         if (--link->messageHolds) return;
-        FirstError error;
-        for (const auto& message : std::exchange(link->heldMessages, {})) error.Keep(message);
-        error.Throw();
+        for (std::size_t index = 0; index < link->heldMessages.size(); ++index) DispatchOnMainRunLoop([link] { link->DeliverHeldMessage(); });
     });
 }
 
@@ -603,15 +626,18 @@ void PageLoader::RequireTextDocument(const DocumentLoad& document, bool hasUserS
 void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
     if (ProgramWebKitVersion() == WebKitVersion::V610) {
         if (!hasRunningProcess()) return answer(false);
-        openQuestions.push_back({++lastQuestion, std::move(answer), endsWithCommit});
-        return post([question = lastQuestion](PageLoader& loader) {
+        const auto question = Locked(questionsMutex, [&] {
+            openQuestions.push_back({++lastQuestion, std::move(answer), endsWithCommit});
+            return lastQuestion;
+        });
+        return post([question](PageLoader& loader) {
             loader.post([question](PageLoader& answering) { answering.answerQuestion(question, true); });
         });
     }
     if (!process->running) return DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
     const auto question = process->Ask(std::move(answer));
     if (isWebPageClosed) return;
-    DispatchOnMainRunLoop([asked = std::weak_ptr(process), question] {
+    dispatchInOrder([asked = std::weak_ptr(process), question] {
         DispatchOnMainRunLoop([asked, question] {
             if (const auto answering = asked.lock()) answering->AnswerQuestion(question);
         });
@@ -627,7 +653,7 @@ void PageLoader::AskForDocument(const PageLoader* shown, DocumentAnswer answer) 
 
 void PageLoader::AskForCommittedDocument(DocumentAnswer answer) {
     const auto committed = std::make_shared<Load>();
-    DispatchOnMainRunLoop([link = link, committed] { *committed = link->document; });
+    dispatchInOrder([link = link, committed] { *committed = link->document; });
     AskWebPage([committed, answer = std::move(answer)](bool isFromWebPage) { answer(isFromWebPage, isFromWebPage ? committed->get() : nullptr); }, false);
 }
 
@@ -685,16 +711,16 @@ bool PageLoader::HasReadableWebPage() const {
     return process->running && !process->pages.empty() && !isWebPageClosed;
 }
 
+void PageLoader::dispatchInOrder(std::function<void()> message) {
+    DispatchOnMainRunLoop([link = link, message = std::move(message)] { link->Deliver(message); });
+}
+
 void PageLoader::post(std::function<void(PageLoader&)> message) {
-    std::function<void()> deliver = [link = link, sender = std::weak_ptr(process), message = std::move(message)] {
+    dispatchInOrder([link = link, sender = std::weak_ptr(process), message = std::move(message)] {
         const auto sending = sender.lock();
         if (!link->page || link->page->isClosed || !sending || !sending->running) return;
         const auto protectedPage = Retained<Page>::Share(link->page);
         message(*protectedPage->loader);
-    };
-    DispatchOnMainRunLoop([link = link, deliver = std::move(deliver)] {
-        if (link->messageHolds) link->heldMessages.push_back(deliver);
-        else deliver();
     });
 }
 
@@ -704,25 +730,31 @@ void PageLoader::postByWayOfNetworkProcess(std::function<void(PageLoader&)> mess
 }
 
 void PageLoader::answerQuestion(std::uint64_t question, bool isFromWebPage) {
-    const auto asked = std::ranges::find(openQuestions, question, &Question::identifier);
-    if (asked == openQuestions.end()) return;
-    const auto answer = std::move(asked->answer);
-    openQuestions.erase(asked);
-    answer(isFromWebPage);
+    const auto answer = Locked(questionsMutex, [&]() -> WebProcess::Answer {
+        const auto asked = std::ranges::find(openQuestions, question, &Question::identifier);
+        if (asked == openQuestions.end()) return nullptr;
+        auto taken = std::move(asked->answer);
+        openQuestions.erase(asked);
+        return taken;
+    });
+    if (answer) answer(isFromWebPage);
 }
 
 void PageLoader::endQuestions() {
-    const auto ended = std::exchange(openQuestions, {});
+    const auto ended = Locked(questionsMutex, [this] { return std::exchange(openQuestions, {}); });
     FirstError error;
     for (const auto& question : ended) error.Keep([&question] { question.answer(false); });
     error.Throw();
 }
 
 void PageLoader::endQuestionsWithCommit() {
-    std::vector<std::uint64_t> ending;
-    for (const auto& question : openQuestions) {
-        if (question.endsWithCommit) ending.push_back(question.identifier);
-    }
+    const auto ending = Locked(questionsMutex, [this] {
+        std::vector<std::uint64_t> identifiers;
+        for (const auto& question : openQuestions) {
+            if (question.endsWithCommit) identifiers.push_back(question.identifier);
+        }
+        return identifiers;
+    });
     FirstError error;
     for (const auto question : ending) error.Keep([this, question] { answerQuestion(question, false); });
     error.Throw();
@@ -812,14 +844,14 @@ void PageLoader::dispatchProcessDidTerminate() {
     navigationClient.webProcessDidTerminate(&page, kTerminationRequestedByClient, navigationClient.base.clientInfo);
 }
 
-bool PageLoader::swapsProcess(const std::string& address) const {
+bool PageLoader::swapsProcess(const DocumentLoad& load) const {
     const auto& configuration = *PoolOf(page).configuration;
     const bool swapsOnNavigation = configuration.processSwapsOnNavigationFromClient.value_or(configuration.processSwapsOnNavigationFromExperimentalFeatures);
     if (!swapsOnNavigation || !process->hasCommittedLoad) return false;
 
-    const auto target = ParseURL(address);
+    const auto target = ParseURL(load.url);
     if (target.scheme == "about" || target.scheme == "data") return false;
-    if (link->document && IsBlobOf(target, ParseURL(link->document->url))) return false;
+    if (load.isBlobOfShownDocument) return false;
 
     auto sourceAddress = pageLoadState.CommittedURL();
     const auto* related = static_cast<const Page*>(page.configuration->relatedPage.Get());
@@ -857,7 +889,7 @@ void PageLoader::receivedPolicyDecision(const Load& load, const FramePolicyListe
         const auto* policies = static_cast<const WebsitePolicies*>(listener.policies.Get());
         if (policies && policies->websiteDataStore && policies->websiteDataStore.Get() != page.configuration->websiteDataStore.Get())
             NotImplemented_nid_no_patch("WKFramePolicyListenerUseWithPolicies: another website data store");
-        if (swapsProcess(load->url)) NotImplemented_nid_no_patch("WKFramePolicyListenerUse: a process swap on navigation");
+        if (swapsProcess(*load)) NotImplemented_nid_no_patch("WKFramePolicyListenerUse: a process swap on navigation");
     }
 
     const PageLoadState::Transaction transaction(pageLoadState);
@@ -1014,19 +1046,22 @@ void PageLoader::webPageLoadData(const Load& load) {
     const auto& shown = link->document;
     if (shown && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(shown->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
+    load->isBlobOfShownDocument = shown && IsBlobOf(ParseURL(load->url), ParseURL(shown->url));
+    Drop(policyLoad);
     policyLoad = load;
     webPageCancelProvisionalLoad();
     post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
 }
 
 void PageLoader::webPageStopLoading() {
-    policyLoad = nullptr;
+    Drop(policyLoad);
     webPageCancelProvisionalLoad();
 }
 
 void PageLoader::webPageCancelProvisionalLoad() {
-    const auto load = std::exchange(provisionalLoad, nullptr);
+    const auto load = provisionalLoad;
     if (!load) return;
+    Drop(provisionalLoad);
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFailProvisionalLoad(load); });
     post(&PageLoader::didFinishProgress);
@@ -1034,8 +1069,8 @@ void PageLoader::webPageCancelProvisionalLoad() {
 
 void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     if (policyLoad != load) return;
+    if (!use) return Drop(policyLoad);
     policyLoad = nullptr;
-    if (!use) return;
     provisionalLoad = load;
     post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
