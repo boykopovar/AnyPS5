@@ -13,6 +13,7 @@
 #include "prx/libSceIcu/TerminateBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/utf16.h"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -155,17 +156,34 @@ const UTextFuncs StringFunctions = {
 
 extern "C" {
 
+bool FailedStatus(const std::int32_t* status, const char* caller) {
+    Icu::RequireStatus(status);
+    std::int32_t incoming = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&incoming, status, sizeof(incoming));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+    return incoming > 0;
+}
+
+void StoreStatus(std::int32_t* status, std::int32_t value, const char* caller) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+}
+
 UText* APS5_VABI utext_openConstUnicodeString_nid_postfix(UText* text, const void* string, std::int32_t* status) {
-    if (!Icu::Failure(status)) {
+    if (!FailedStatus(status, __func__)) {
         if (string == nullptr) GuestFault_nid_no_patch(__func__);
         if (Flags(string) & IsBogus) {
             utext_openUChars_nid_postfix(text, nullptr, 0, status);
-            *status = Icu::IllegalArgument;
+            StoreStatus(status, Icu::IllegalArgument, __func__);
             return text;
         }
     }
     text = utext_setup_nid_postfix(text, 0, status);
-    if (!Icu::Failure(status)) {
+    if (!FailedStatus(status, __func__)) {
         text->pFuncs = &StringFunctions;
         text->context = string;
         text->providerProperties = ProviderStableChunks;
