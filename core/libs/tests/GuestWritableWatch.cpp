@@ -9,8 +9,11 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 namespace {
@@ -117,6 +120,9 @@ void CheckWatchedPages() {
     const Region region(true);
     region.Arm();
     Require(Writable(region.Data(8), 16), "a watched page was refused");
+#ifdef __linux__
+    Require(!region.Collect(), "the probe counted as a write");
+#endif
     region.Arm();
     Require(Writable(region.Data(Page - 8), 16), "a range over two watched pages was refused");
     region.Arm();
@@ -182,6 +188,41 @@ void CheckTrappedPages() {
 #endif
 }
 
+#ifdef __linux__
+void CheckPlainPages() {
+    constexpr std::size_t hostPage = 0x1000;
+    constexpr std::size_t pages = 20;
+    auto* const memory = static_cast<std::uint8_t*>(mmap(nullptr, pages * hostPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED, "cannot map plain pages");
+    std::memset(memory, 0x3c, 2 * hostPage);
+    Require(Writable(memory + hostPage - 8, 16) && GuestReadable_nid_no_patch(memory + hostPage - 8, 16), "two plain pages were refused");
+    Require(memory[0] == 0x3c && memory[hostPage - 1] == 0x3c && memory[hostPage] == 0x3c && memory[2 * hostPage] == 0, "the probe changed the contents");
+    Require(Writable(memory, pages * hostPage) && GuestReadable_nid_no_patch(memory, pages * hostPage), "many plain pages were refused");
+    Require(mprotect(memory + hostPage, hostPage, PROT_READ) == 0, "cannot protect a plain page");
+    Require(!Writable(memory + hostPage, 1) && !Writable(memory + hostPage - 8, 16) && !Writable(memory, pages * hostPage), "a read-only plain page was accepted");
+    Require(GuestReadable_nid_no_patch(memory + hostPage - 8, 16), "a read-only plain page is not readable");
+    Require(Writable(memory + hostPage - 1, 1) && Writable(memory + 2 * hostPage, 1), "a neighbour of a read-only page was refused");
+    Require(mprotect(memory + hostPage, hostPage, PROT_NONE) == 0, "cannot close a plain page");
+    Require(!Writable(memory + hostPage, 1) && !GuestReadable_nid_no_patch(memory + hostPage, 1) && !GuestReadable_nid_no_patch(memory + hostPage - 8, 16), "a closed plain page was accepted");
+    Require(munmap(memory, pages * hostPage) == 0 && !Writable(memory, 1) && !GuestReadable_nid_no_patch(memory, 1), "an unmapped page was accepted");
+}
+
+void CheckWritesWhileProbed() {
+    const Region region(false);
+    std::atomic<bool> stop{false};
+    std::thread probe([&] { while (!stop.load(std::memory_order_relaxed)) static_cast<void>(GuestWritable_nid_no_patch(region.Data(8), 16)); });
+    unsigned lost = 0;
+    for (unsigned round = 0; round < 20000; ++round) {
+        static_cast<void>(region.Collect());
+        region.Data()[round % Page] = static_cast<std::uint8_t>(round);
+        if (!region.Collect()) ++lost;
+    }
+    stop.store(true, std::memory_order_relaxed);
+    probe.join();
+    Require(lost == 0, "the watch lost a write while the page was probed");
+}
+#endif
+
 void CheckInvalidRanges() {
     const Region region(false);
     Require(!Writable(nullptr, 1), "a null range was accepted");
@@ -196,6 +237,9 @@ int main() {
         if (!GuestArena::GuestArenaAvailable_nid_postfix()) return Skipped;
         CheckInvalidRanges();
         CheckReadOnlyPages();
+#ifdef __linux__
+        CheckPlainPages();
+#endif
 #ifdef _WIN32
         if (!GuestArena::GuestArenaWriteWatched_nid_postfix()) return Skipped;
 #else
@@ -204,6 +248,9 @@ int main() {
         CheckWatchedPages();
         CheckBasenameWatchedOutput();
         CheckWatchedReadOnlyPages();
+#ifdef __linux__
+        CheckWritesWhileProbed();
+#endif
         Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
         CheckTrappedPages();
         std::puts("guest writability probes passed");
