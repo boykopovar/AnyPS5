@@ -140,6 +140,7 @@
 #include <string>
 #include <utility>
 
+#include "WtfAtomString.hpp"
 #include "WtfStringAbi.hpp"
 #include "WtfSymbolAbi.hpp"
 
@@ -341,8 +342,8 @@ void Release(StringImpl* impl) {
         impl->refCount -= 2;
         return;
     }
-    if (impl->hashAndFlags & StringImplIsAtom) std::terminate();
-    FreeStringImpl(impl);
+    if (impl->hashAndFlags & StringImplIsAtom) DestroyAtom(impl);
+    else FreeStringImpl(impl);
 }
 
 void Release(CStringBuffer* buffer) {
@@ -810,8 +811,8 @@ String SubstringSharingImpl(const String& string, unsigned start, unsigned lengt
 extern "C" {
 void APS5_VABI _ZN3WTF10StringImpl7destroyEPS0_(StringImpl* impl) {
     if (!impl) throw std::invalid_argument("WTF::StringImpl::destroy: null string");
-    if (impl->hashAndFlags & NKWebKit::WtfAbi::StringImplIsAtom) throw std::logic_error("WTF::StringImpl::destroy: atom strings are not modeled");
-    NKWebKit::WtfAbi::FreeStringImpl(impl);
+    if (impl->hashAndFlags & NKWebKit::WtfAbi::StringImplIsAtom) NKWebKit::WtfAbi::DestroyAtom(impl);
+    else NKWebKit::WtfAbi::FreeStringImpl(impl);
 }
 
 String APS5_VABI _ZN3WTF10StringImpl6createEPKDsj(const char16_t* data, unsigned length) {
