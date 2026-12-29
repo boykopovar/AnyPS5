@@ -774,6 +774,10 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode) {
     if (!mode) GuestFault_nid_no_patch("fopen_nid_postfix");
     [[maybe_unused]] const int callerErrno = errno;
+    char first = 0;
+    const bool readable = GuestCopyIn_nid_no_patch(&first, mode, sizeof(first));
+    errno = callerErrno;
+    if (!readable) GuestFault_nid_no_patch("fopen_nid_postfix");
     std::string modeText;
     if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
     const auto parsed = ParseFileMode(modeText);
