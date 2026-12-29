@@ -1057,6 +1057,29 @@ static void CheckVirtualQueryKeepsRangesApartAfterPoolCalls() {
     Require(sceKernelReleaseDirectMemory(phys, page * (pages + 2)) == 0);
 }
 
+static void CheckPoolCommitAcrossDirectPage() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 5;
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * pages, 0, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(reserved);
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    MapFixedPages(base, 2, 1, 3, phys);
+    Require(sceKernelSetVirtualRangeName(base, page * pages, "") == 0);
+    Require(sceKernelMemoryPoolCommit(base, page * pages, 0, 3, 0) == 0);
+    RequireRange(base, 0, 0, 2, 3);
+    RequireRange(base, 1, 0, 2, 3);
+    RequireRange(base, 2, 2, 3, 3);
+    RequireRange(base, 3, 3, 5, 3);
+    RequireRange(base, 4, 3, 5, 3);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(base + page * 2, 0, &info, sizeof(info)) == 0);
+    Require(info.is_direct == 1 && info.offset == static_cast<std::uint64_t>(phys));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+}
+
 static void CheckVirtualQueryReadsOneState() {
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t pages = 8;
@@ -7239,6 +7262,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryKeepsSeparateMapsApart();
     CheckVirtualQueryReportsOneRangePerPoolCommit();
     CheckVirtualQueryKeepsRangesApartAfterPoolCalls();
+    CheckPoolCommitAcrossDirectPage();
     CheckVirtualQueryReadsOneState();
     CheckVirtualQueryReadsItsNeighboursOnce();
     CheckVirtualQueryOfADirectMapAcrossAllocations();

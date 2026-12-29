@@ -47,7 +47,7 @@ static void TestImplicit() {
     Require(r.userScalable == -1.0f);
     Require(r.orientation == -1.0f);
     Require(r.shrinkToFit == -1.0f);
-    Require(r.viewportFit == WebCore::ViewportFit613::Auto);
+    Require(r.viewportFit == WebCore::ViewportFit::Auto);
 
     WebCore::ViewportArguments wide = Args(WebCore::ViewportArguments::Implicit);
     wide.width = 20000.0f;
@@ -352,7 +352,7 @@ static void TestPassThrough() {
     Require(r.userScalable == 0.0f);
     Require(r.orientation == 2.0f);
     Require(r.shrinkToFit == 3.0f);
-    Require(r.viewportFit == WebCore::ViewportFit613::Cover);
+    Require(r.viewportFit == WebCore::ViewportFit::Cover);
 }
 
 static void TestRestrictMinimumScale() {
@@ -619,9 +619,9 @@ static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t 
     GuardedBytes result;
     result.fill(GuardByte);
     Require(compute(result.data(), args, 980, 320, 480, 1.0f, {320, 480}) == result.data());
-    WebCore::ViewportFit613 viewportFit;
+    decltype(args.viewportFit) viewportFit;
     std::memcpy(&viewportFit, result.data() + offsetof(WebCore::ViewportAttributes, viewportFit), sizeof(viewportFit));
-    Require(viewportFit == static_cast<WebCore::ViewportFit613>(args.viewportFit));
+    Require(viewportFit == args.viewportFit);
     Require(std::all_of(result.begin() + sizeof(WebCore::ViewportAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
 }
 

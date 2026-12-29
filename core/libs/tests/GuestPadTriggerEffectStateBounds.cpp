@@ -62,7 +62,11 @@ void TestStandardHandleTriggerEffectStateBounds() {
     Require(scePadGetTriggerEffectState(handle0, &info) == PAD_OK);
     Require(info.state[0] == 0 && info.state[1] == 0);
 
-    for (std::uint8_t effect : {4u, 5u, 10u, 255u}) {
+    PadPublishTriggerStatus_nid_postfix(0, 4, 2, 4, 255);
+    Require(scePadGetTriggerEffectState(handle0, &info) == PAD_OK);
+    Require(info.state[0] == 0 && info.state[1] == 0);
+
+    for (std::uint8_t effect : {5u, 10u, 255u}) {
         PadPublishTriggerStatus_nid_postfix(0, effect, 0, effect, 1);
         Require(scePadGetTriggerEffectState(handle0, &info) == PAD_OK);
         Require(info.state[0] == 0 && info.state[1] == 0);
