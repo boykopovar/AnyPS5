@@ -158,25 +158,68 @@ static void CheckWaitForLaterCancellation() {
     SceFiosOp other = 0;
     int waited = SCE_FIOS_OK;
     int polled = SCE_FIOS_OK;
+    int completionsAfterPoll = -1;
     SceFiosOp last = 0;
+    Hook lastHook;
     Hook hook;
     hook.onComplete = [&] {
         waited = sceFiosOpWait(other);
         polled = sceFiosOpWaitUntil(last, 0);
+        completionsAfterPoll = lastHook.completions;
     };
     const SceFiosOpAttr attr = Attributes(hook);
+    const SceFiosOpAttr lastAttr = Attributes(lastHook);
     sceFiosSuspend();
     const SceFiosOp first = sceFiosFileGetSize(&attr, g_fixture.c_str());
     other = sceFiosFileGetSize(nullptr, g_fixture.c_str());
-    last = sceFiosFileGetSize(nullptr, g_fixture.c_str());
+    last = sceFiosFileGetSize(&lastAttr, g_fixture.c_str());
     sceFiosCancelAllOps();
     sceFiosResume();
     std::fprintf(stderr, "later cancellation: wait=0x%08x poll=0x%08x failure='%s'\n", static_cast<unsigned>(waited), static_cast<unsigned>(polled), hook.failure.c_str());
     REQUIRE(hook.failure.empty() && hook.thread == std::this_thread::get_id());
-    REQUIRE(waited == SCE_FIOS_ERROR_CANCELLED && polled == SCE_FIOS_ERROR_CANCELLED);
+    REQUIRE(waited == SCE_FIOS_ERROR_CANCELLED && polled == SCE_FIOS_ERROR_TIMEOUT);
+    REQUIRE(completionsAfterPoll == 0 && lastHook.completions == 1 && lastHook.error == SCE_FIOS_ERROR_CANCELLED);
     for (const SceFiosOp op : {first, other, last}) {
         REQUIRE(sceFiosOpWait(op) == SCE_FIOS_ERROR_CANCELLED);
         sceFiosOpDelete(op);
+    }
+}
+
+static void CheckCallbacksThatWaitForEachOther() {
+    for (const bool workerWaitsFirst : {true, false}) {
+        const auto pause = [](bool wait) { if (wait) std::this_thread::sleep_for(std::chrono::milliseconds(100)); };
+        std::atomic<bool> workerBusy{false};
+        std::atomic<bool> cancelling{false};
+        std::atomic<SceFiosOp> cancelled{0};
+        SceFiosOp queued = 0;
+        int workerResult = SCE_FIOS_OK;
+        int callerResult = SCE_FIOS_ERROR_UNKNOWN;
+        Hook workerHook;
+        Hook cancelledHook;
+        workerHook.onComplete = [&] {
+            workerBusy = true;
+            while (!cancelling) std::this_thread::yield();
+            pause(!workerWaitsFirst);
+            workerResult = sceFiosOpWait(cancelled);
+        };
+        cancelledHook.onComplete = [&] {
+            queued = sceFiosFileGetSize(nullptr, g_fixture.c_str());
+            cancelling = true;
+            pause(workerWaitsFirst);
+            callerResult = sceFiosOpWait(queued);
+        };
+        const SceFiosOpAttr workerAttr = Attributes(workerHook);
+        const SceFiosOpAttr cancelledAttr = Attributes(cancelledHook);
+        const SceFiosOp first = sceFiosFileGetSize(&workerAttr, g_fixture.c_str());
+        while (!workerBusy) std::this_thread::yield();
+        cancelled = sceFiosFileGetSize(&cancelledAttr, g_fixture.c_str());
+        sceFiosOpCancel(cancelled);
+        REQUIRE(sceFiosOpWait(first) == SCE_FIOS_OK && sceFiosOpWait(queued) == SCE_FIOS_OK);
+        std::fprintf(stderr, "worker 0x%08x '%s', caller 0x%08x '%s'\n", static_cast<unsigned>(workerResult), workerHook.failure.c_str(), static_cast<unsigned>(callerResult), cancelledHook.failure.c_str());
+        REQUIRE(workerHook.failure.empty() != cancelledHook.failure.empty());
+        REQUIRE(workerHook.failure.empty() ? workerResult == SCE_FIOS_ERROR_CANCELLED : workerHook.failure == "Wait not implemented");
+        REQUIRE(cancelledHook.failure.empty() ? callerResult == SCE_FIOS_OK : cancelledHook.failure == "Wait not implemented");
+        for (const SceFiosOp op : {first, cancelled.load(), queued}) sceFiosOpDelete(op);
     }
 }
 
@@ -195,6 +238,7 @@ int main(int argc, char** argv) {
     else if (mode == "sync-callback") CheckWaitsFromSyncCallback();
     else if (mode == "delete") CheckDeleteFinishesPendingOperation();
     else if (mode == "cancel") CheckWaitForLaterCancellation();
+    else if (mode == "mutual") CheckCallbacksThatWaitForEachOther();
     else REQUIRE(false);
     REQUIRE(sceFiosIsIdle() && sceFiosGetAllOps(nullptr, 0) == 0);
     sceFiosTerminate();
