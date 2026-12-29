@@ -1858,10 +1858,11 @@ int APS5_VABI _ZN3sce2np9Semaphore6CreateEiiPKc(NpSemaphoreObject* self, int ini
     NpSemaphoreObject local{};
     if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpCreateSema(&local.sema, 0, initial, maximum, name);
+    const int result = sceNpCreateSema(
+        reinterpret_cast<KernelSema*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, sema)), 0, initial, maximum, name);
     if (result < 0) return result;
-    local.state = NP_SEMAPHORE_CREATED;
-    StoreObjectBytes(self, &local, sizeof(local), __func__);
+    const std::int32_t state = NP_SEMAPHORE_CREATED;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, state), &state, sizeof(state), __func__);
     return 0;
 }
 
