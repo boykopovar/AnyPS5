@@ -274,6 +274,28 @@ void Copy(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlo
     Require(log.find("failed") == std::string::npos, "BDA store heap mirror: the copy dispatch failed:\n" + log);
 }
 
+std::string LoadUnderTheGpuMutex(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlock& output) {
+    std::fill(output.Data(), output.Data() + Threads, 0xdeadbeefu);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto address = AddressData(source);
+    const auto out = BufferDescriptor(reinterpret_cast<std::uintptr_t>(output.Data()), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    std::copy(address.begin(), address.end(), userData.begin());
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    const auto result = Compile(device, LoadCode, userData);
+    StderrCapture log;
+    std::string thrown;
+    try {
+        {
+            const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(LoadCode.data()));
+        }
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        thrown = error.what();
+    }
+    return log.Finish() + thrown;
+}
+
 void WritableTests(AgcDriver::VulkanDevice& device) {
     GuestHeap heap(true);
     const OutputBlock output;
@@ -869,13 +891,14 @@ void TrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<
     if (existing) RequireAccepted(Store(device, heap.Address() + StoreOffset), what + " before its page was read-trapped");
     heap.Store(Trapped, 0x404u);
     GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
+    const auto resolved = trapResolves.load(std::memory_order_acquire);
     {
         const PageTrap trap(heap.Address() + Trapped);
-        const auto log = Store(device, heap.Address() + StoreOffset);
+        const auto log = LoadUnderTheGpuMutex(device, heap.Address() + Trapped, output);
         Require(log.find("inaccessible") == std::string::npos, "BDA store heap mirror: a dispatch over " + what + " with a read-trapped page stopped:\n" + log);
         RequireAccepted(log, what + " with a read-trapped page");
-        Copy(device, heap.Address() + Trapped, output);
     }
+    Require(trapResolves.load(std::memory_order_acquire) == resolved, "BDA store heap mirror: the read-trapped page of " + what + " was resolved instead of read through the bypass");
     Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: " + what + " with a read-trapped page was not heap mirrored");
     Require(output.Data()[0] == 0x404u, "BDA store heap mirror: " + what + " holds " + Hex(output.Data()[0]) + " of its read-trapped page, expected 0x404");
 }
@@ -885,11 +908,16 @@ void StoreIntoTrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const s
     const GuestHeap heap(true, runs);
     const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
     std::optional<PageTrap> trap;
-    const auto log = Store(device, heap.Address() + Trapped, [&] {
-        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
-        trap.emplace(heap.Address() + Trapped);
-    });
+    const auto resolved = trapResolves.load(std::memory_order_acquire);
+    const auto log = [&] {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return Store(device, heap.Address() + Trapped, [&] {
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
+            trap.emplace(heap.Address() + Trapped);
+        });
+    }();
     trap.reset();
+    Require(trapResolves.load(std::memory_order_acquire) == resolved, "BDA store heap mirror: the read-trapped page of " + what + " was resolved during the write-back instead of written through the bypass");
     Require(log.find("not writable") == std::string::npos, "BDA store heap mirror: the write-back of " + what + " refused a read-trapped page:\n" + log);
     RequireAccepted(log, "a store into a page of " + what + " that was read-trapped before the write-back");
     RequireStored(heap, Trapped, "a store into a page of " + what + " that was read-trapped before the write-back");
@@ -901,6 +929,7 @@ bool TrappedPageTests(AgcDriver::VulkanDevice& device) {
         std::puts("skipped, the host write watch cannot set the read traps this test needs");
         return false;
     }
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&AgcDriver::Graphics::LabelTrapBypassed);
     std::string failures;
     const auto collect = [&](const std::function<void()>& test) {
         try {

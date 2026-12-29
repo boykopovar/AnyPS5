@@ -1126,16 +1126,23 @@ bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
     next = std::min(next, trapped ? end : begin);
     return trapped;
 }
-
-bool closedPage(std::uintptr_t address) {
-    MEMORY_BASIC_INFORMATION memory{};
-    return VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) == sizeof(memory) && memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS;
-}
 #else
 bool readTrapped(std::uintptr_t, std::uintptr_t&) {
     return false;
 }
 #endif
+
+enum class ClosedRun { Closed, Trapped, Changed };
+
+constexpr unsigned ChangedQueries = 16;
+
+std::atomic<void (*)()> closedRunHookForTest{nullptr};
+
+ClosedRun closedRun(std::uintptr_t cursor, std::uintptr_t& next, std::uint64_t changes) {
+    if (const auto hook = closedRunHookForTest.load(std::memory_order_acquire)) hook();
+    if (readTrapped(cursor, next)) return ClosedRun::Trapped;
+    return GuestWriteWatch::GuestWriteWatchReadTrapChanges_nid_postfix() == changes ? ClosedRun::Closed : ClosedRun::Changed;
+}
 
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
@@ -1146,6 +1153,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
     const auto publication = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
     const auto end = address + bytes;
     auto cursor = address;
+    unsigned changedQueries = 0;
     while (cursor < end) {
         if (const auto* span = pages.spanOf(cursor)) {
             const auto value = span->load(cursor);
@@ -1156,6 +1164,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 continue;
             }
         }
+        const auto changes = GuestWriteWatch::GuestWriteWatchReadTrapChanges_nid_postfix();
 #ifdef _WIN32
         const TimedAccess timed(CounterQuery, 0);
         MEMORY_BASIC_INFORMATION memory{};
@@ -1191,12 +1200,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool writable = readable && writableProtection(protection);
         auto next = std::min(end, regionEnd);
         const bool closed = memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS;
-        const bool trapped = closed && readTrapped(cursor, next);
-        if (closed && !trapped && (!closedPage(cursor) || readTrapped(cursor, next))) continue;
+        const auto run = closed ? closedRun(cursor, next, changes) : ClosedRun::Closed;
+        if (run == ClosedRun::Changed && ++changedQueries <= ChangedQueries) continue;
         if ((memory.Protect & PAGE_GUARD) == 0 && !closed) {
             pages.record(base, regionEnd, readable, writable, generation, access, publication);
         }
-        if (!emit(PageRun{cursor, next, readable, writable, trapped})) return true;
+        if (!emit(PageRun{cursor, next, readable, writable, run == ClosedRun::Trapped})) return true;
         cursor = next;
 #else
         const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -1222,9 +1231,10 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
                 auto next = std::min<std::uintptr_t>(end, query.vma_end);
-                const bool trapped = !readable && readTrapped(cursor, next);
-                if (!trapped) recordRun(next, readable, writable);
-                if (!emit(PageRun{cursor, next, readable, writable, trapped})) return true;
+                const auto run = readable ? ClosedRun::Closed : closedRun(cursor, next, changes);
+                if (run == ClosedRun::Changed && ++changedQueries <= ChangedQueries) continue;
+                if (run == ClosedRun::Closed) recordRun(next, readable, writable);
+                if (!emit(PageRun{cursor, next, readable, writable, run == ClosedRun::Trapped})) return true;
                 cursor = next;
                 continue;
             }
@@ -1284,9 +1294,10 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             continue;
         }
         auto next = std::min(end, run.last);
-        const bool trapped = !run.readable && readTrapped(cursor, next);
-        if (!trapped) recordRun(next, run.readable, run.writable);
-        if (!emit(PageRun{cursor, next, run.readable, run.writable, trapped})) return true;
+        const auto state = run.readable ? ClosedRun::Closed : closedRun(cursor, next, changes);
+        if (state == ClosedRun::Changed && ++changedQueries <= ChangedQueries) continue;
+        if (state == ClosedRun::Closed) recordRun(next, run.readable, run.writable);
+        if (!emit(PageRun{cursor, next, run.readable, run.writable, state == ClosedRun::Trapped})) return true;
         cursor = next;
 #endif
     }
@@ -1406,7 +1417,10 @@ bool Accessible(const void* pointer, std::size_t bytes, bool writable, Protectio
     return address != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - address && checkAccess(address, bytes, writable, nullptr, protection);
 }
 
-#ifdef _WIN32
+void SetClosedRunHookForTest(void (*hook)()) {
+    closedRunHookForTest.store(hook, std::memory_order_release);
+}
+
 bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
     auto& pages = Pages();
     pages.initialize();
@@ -1415,7 +1429,6 @@ bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
     const auto value = span->load(address);
     return value != 0 && span->runEnd(address, value, address + bytes) == address + bytes;
 }
-#endif
 
 std::uint64_t ForgetSerial() {
     Pages().initialize();
