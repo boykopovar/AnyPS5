@@ -1456,12 +1456,20 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
     }
     if (variant == DepthCapture::Refused) {
         auto* const passed = reinterpret_cast<std::uint32_t*>(layout.base + BlockBytes - HtileOffset);
-        auto* const control = submitRewound(layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t), [](CommandBuffer&) {}, [&](CommandBuffer& buffer) { writeDone(buffer, passed); });
-        waitUntil([&] { return parkedOn(control); }, "the queue did not park on the REWIND before the refused start");
+        AgcDriverSuspendPoint_nid_postfix();
+        AgcDriverWaitIdle_nid_postfix();
+        auto* const control = passed + 16;
+        auto* const parkedWords = layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t);
+        auto parkedBuffer = commands(parkedWords);
+        sceAgcAcbWaitRegMem(&parkedBuffer, 0, 3, 0, control, Done, 0xffffffffu, 0);
+        sceAgcAcbWriteData(&parkedBuffer, ComputeMemory, 0, at(passed), &Done, 1, 0, 1);
+        Packet parkedPacket{parkedWords, static_cast<std::uint32_t>(parkedBuffer.cursor_up - parkedWords), 0, {}};
+        check(sceAgcDriverSubmitAcb(0x20, &parkedPacket) == 0, "compute submission failed");
+        waitUntil([&] { return parkedOn(control); }, "the queue did not park on the wait before the refused start");
         bool validated = false;
         AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] {
             validated = true;
-            release(control);
+            std::atomic_ref<std::uint32_t>(*control).store(Done, std::memory_order_release);
         });
         flip();
         AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
