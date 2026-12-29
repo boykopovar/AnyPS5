@@ -277,7 +277,10 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             for key in ("replay_s", "p50"):
                 if type(entry.get(key)) not in (int, float) or not 0 <= entry[key] <= MAX_REPLAY_MEASUREMENT:
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
-        if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
+        measured = passes[1:] if len(passes) > 1 else passes
+        frames = sum(entry["frames"] for entry in measured)
+        intervals = sum(max(0, entry["frames"] - 1) for entry in measured)
+        if frames != native["frames"] or intervals != len(each):
             raise ValueError("native replay pass/frame counts disagree")
         _record_skipped_memory(native, result["issues"])
         result["native"] = native
@@ -569,9 +572,13 @@ def replay_comparison_report(report, markdown=False):
     recipe = result.get("recipe", {})
     arms = recipe.get("arms", {}) if isinstance(recipe, dict) else {}
     settings = [arms.get(arm) for arm in ("baseline", "candidate")] if isinstance(arms, dict) else [None, None]
-    same_settings = all(isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
+    shared = recipe.get("environment", {}) if isinstance(recipe, dict) else None
+    same_settings = isinstance(shared, dict) and all(
+        isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
     if same_settings:
-        same_settings = all(settings[0].get(key) == settings[1].get(key) for key in ("environment", "replay", "library_dirs", "commit"))
+        baseline, candidate = ({**shared, **arm["environment"]} for arm in settings)
+        same_settings = baseline == candidate and all(
+            settings[0].get(key) == settings[1].get(key) for key in ("replay", "library_dirs", "commit"))
     self_baseline = bool(inputs.get("baseline")) and inputs.get("baseline") == inputs.get("candidate") and same_settings
     result["observations"] = observations
     result["self_baseline"] = self_baseline

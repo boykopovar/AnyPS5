@@ -195,6 +195,30 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report["new_diagnostics"], {"probe": ["VUID-A-1"]})
         self.assertEqual(report["exit_code"], 1)
 
+    def test_nested_runtime_directory_link_tracks_artifact_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory).resolve()
+            runtime = build / "runtime"
+            runtime.mkdir()
+            plugins = build / "plugins"
+            plugins.mkdir()
+            artifact = plugins / "example.dll"
+            artifact.write_bytes(b"before")
+            for link, target in ((runtime / "primary", plugins), (runtime / "alias", plugins),
+                                 (plugins / "back", runtime)):
+                if os.name == "nt":
+                    junction = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                                              capture_output=True, timeout=10)
+                    if junction.returncode:
+                        self.skipTest(f"junctions unavailable: {junction.stderr!r}")
+                else:
+                    link.symlink_to(target, target_is_directory=True)
+            before = gate.artifact_hashes(build, [], ["runtime"])
+            self.assertEqual(set(before), {str(artifact)})
+            artifact.write_bytes(b"after")
+            after = gate.artifact_hashes(build, [], ["runtime"])
+            self.assertNotEqual(before[str(artifact)], after[str(artifact)])
+
     def test_nested_runtime_link_cannot_add_an_artifact_outside_the_build(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

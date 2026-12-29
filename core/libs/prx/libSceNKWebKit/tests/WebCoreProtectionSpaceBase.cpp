@@ -1,9 +1,11 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
 #include <type_traits>
@@ -129,11 +131,35 @@ void TestNullThrows() {
 
 }
 
+void TestLegacyLayout() {
+    ProgramSdkVersion::Set(0x03000000);
+    for (std::uint32_t serverType = 0; serverType <= 9; ++serverType) {
+        for (const std::uint32_t scheme : {0u, 1u, 2u, 3u, 6u, 7u, 8u, 9u, 100u, 0x103u}) {
+            alignas(8) unsigned char raw[32];
+            std::memset(raw, 5, sizeof(raw));
+            std::memcpy(raw + 12, &serverType, sizeof(serverType));
+            std::memcpy(raw + 24, &scheme, sizeof(scheme));
+            const auto* const space = reinterpret_cast<const WebCore::ProtectionSpaceBase*>(raw);
+            Require(_ZNK7WebCore19ProtectionSpaceBase7isProxyEv(space) == (serverType >= 5 && serverType <= 8));
+            Require(_ZNK7WebCore19ProtectionSpaceBase26receivesCredentialSecurelyEv(space) == (serverType == 2 || serverType == 4 || serverType == 6 || scheme == 3));
+            Require(_ZNK7WebCore19ProtectionSpaceBase15isPasswordBasedEv(space) == (scheme != 7 && scheme != 8 && scheme != 100));
+        }
+    }
+    RequireThrows([] { _ZNK7WebCore19ProtectionSpaceBase7isProxyEv(nullptr); });
+    std::printf("ProtectionSpaceBase predicates below 6.00: server type at byte 12, scheme at byte 24\n");
+}
+
 int main() {
+    for (const std::uint32_t sdk : {0x09000000u, 0x08000000u}) {
+        ProgramSdkVersion::Set(sdk);
+        TestOffsets();
+        TestIsProxy();
+    }
     TestOffsets();
     TestIsProxy();
     TestReceivesCredentialSecurely();
     TestIsPasswordBased();
     TestFieldIndependence();
     TestNullThrows();
+    TestLegacyLayout();
 }
