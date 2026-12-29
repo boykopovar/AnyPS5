@@ -509,6 +509,14 @@ void RunDuringLeftStore(std::uint64_t, std::size_t) {
     if (const auto run = std::exchange(duringLeftStore, nullptr)) run();
 }
 
+void RunBeforeLeftBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (!stored) RunDuringLeftStore(address, bytes);
+}
+
+void RunBehindLeftBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (stored) RunDuringLeftStore(address, bytes);
+}
+
 struct LeftPlane {
     AgcDriver::VulkanDevice& device;
     const DepthFastClearHarness::Shaders& shaders;
@@ -577,6 +585,17 @@ struct LeftPlane {
 
     void StoresBesideGuestWrite() const {
         StoresBesideGuestWrite([this] { FlushesStencil(); });
+    }
+
+    void ShowsGuestWriteInsideStore(void (*hook)(std::uint64_t, std::size_t, bool)) const {
+        duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(hook);
+        FlushesStencil();
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        Require(!duringLeftStore, "the stencil store stored no bytes from the CPU");
+        Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) == LeftStencilBytes - LateGuestBytes, "a stencil store did not keep the guest's write made inside it beside its own results");
+        const auto shown = Shows(LateGuestStencil);
+        Require(shown == LateGuestBytes, "a draw sees " + std::to_string(shown) + " of the " + std::to_string(LateGuestBytes) + " bytes the guest wrote");
     }
 
     void StoresAround(const LeftPlane& gap, const std::function<void()>& work) const {
@@ -650,6 +669,8 @@ constexpr LeftCase LeftCases[]{
         plane.StoresBesideGuestWrite();
         Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw does not see the guest's write");
     }},
+    {"draw after a guest write before the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBeforeLeftBytes); }},
+    {"draw after a guest write behind the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBehindLeftBytes); }},
     {"draw writing stencil", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.WritesStencil();
@@ -823,6 +844,7 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
             ++failed;
         }
         AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
         StoreGap::Reset();
         duringLeftStore = nullptr;
     }
