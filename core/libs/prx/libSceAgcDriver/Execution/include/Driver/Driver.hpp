@@ -166,6 +166,8 @@ public:
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());
+    using IndirectRecordHook = void (*)(const VulkanDevice& device, const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages, std::uint32_t record);
+    static void SetIndirectRecordHook(IndirectRecordHook hook);
     static void SetDrawEntryHook(void (*hook)());
     static void NotePendingWaitForTest(std::span<const std::uint32_t> packet);
     void HotReloadShaders();
@@ -232,12 +234,13 @@ private:
     void runQueueCensus();
     void stopQueueCensus();
     void reportQueueCensus(const char* reason, bool failing);
-    void reserveOutputs(Submission& submission, const std::map<std::uint32_t, std::shared_ptr<IVideoOutput>>* submittedTo, const Submission::PreparedWaits* atSubmit = nullptr);
+    bool outputClosedSince(const Submission& submission, std::uint32_t handle) const;
+    std::shared_ptr<IRenderingWait> captureWait(const Submission& submission, std::uint32_t handle, std::uint32_t index, bool late);
+    void reserveOutputs(Submission& submission, bool late);
     void executeRewindTail(Submission& stalled);
     void executeCommandsAt(Submission& source, PerformanceTimer& timing, bool rewritten = false);
     bool executeRewrittenRoot(Submission& submission);
     bool rootRewritten(Submission& submission);
-    bool prepareRootWaits(Submission& submission, const Submission& current);
     bool queueBusy(std::uint32_t queue);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
@@ -650,7 +653,6 @@ private:
         std::shared_ptr<IFlipRequest> request;
     };
     std::map<std::uint32_t, EopFlip> eopFlips;
-    std::set<std::pair<std::uint32_t, std::uint32_t>> renderingWaitTargets;
     std::uint32_t nextEopToken = EopFlipTokenBase;
     struct ReopenExemption {
         std::uint32_t flipHandle = 0;
