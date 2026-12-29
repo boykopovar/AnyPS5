@@ -167,7 +167,8 @@ struct HostLaunch {
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
     const char* recorded = std::getenv(MainExecutableVariable);
-    const std::filesystem::path main = recorded != nullptr && *recorded != '\0' ? std::filesystem::path(recorded) : own;
+    const bool hasMain = recorded != nullptr && *recorded != '\0';
+    const std::filesystem::path main = hasMain ? std::filesystem::path(recorded) : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
         launch.executable = main.string();
@@ -179,7 +180,7 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
         }
         launch.executable = target.string();
     }
-    if (setenv(MainExecutableVariable, own.c_str(), 0) != 0) {
+    if (!hasMain && setenv(MainExecutableVariable, own.c_str(), 1) != 0) {
         throw std::runtime_error(std::string("sceSystemServiceLoadExec: cannot set ") + MainExecutableVariable);
     }
     launch.arguments.push_back(launch.executable);

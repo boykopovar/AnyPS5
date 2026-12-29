@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -92,6 +93,22 @@ int main() {
         rejected = true;
     }
     Require(rejected && output == std::array<std::uint64_t, 2>{19, 27}, "reject inconsistent guest string");
+
+    GuestString unreadable{};
+    unreadable.capacity = 1ULL << 48;
+    unreadable.size = 1ULL << 48;
+    unreadable.pointer = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x1000));
+    bool unreadableRejected = false;
+    bool allocated = false;
+    try {
+        ReadDimensions(&unreadable, output.data());
+    } catch (const std::invalid_argument& error) {
+        unreadableRejected = std::strcmp(error.what(), "JPEG dimensions: unreadable guest path") == 0;
+    } catch (const std::bad_alloc&) {
+        allocated = true;
+    }
+    Require(unreadableRejected && !allocated && output == std::array<std::uint64_t, 2>{19, 27},
+            "reject unreadable external guest path before allocation");
 
     TestDimensions("imutil.jpg", 19, 7);
     TestDimensions("image_util_dimensions_test.jpg", 41, 13);
