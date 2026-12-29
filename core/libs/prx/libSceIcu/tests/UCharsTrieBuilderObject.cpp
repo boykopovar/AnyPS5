@@ -489,6 +489,26 @@ void Writes() {
     ExpectInt(liveAllocations, before, "the write tests release everything");
 }
 
+void InaccessibleStatus() {
+    BuilderMemory memory;
+    void* builder = memory.get();
+    std::int32_t status = Success;
+    _ZN6icu_6817UCharsTrieBuilderC1ER10UErrorCode_nid_postfix(builder, &status);
+    Add(builder, u"kept", 1, status);
+    for (auto* const bad : {static_cast<std::int32_t*>(nullptr), reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10})}) {
+        Expect(Rejects([&] { _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErrorCode_nid_postfix(builder, nullptr, 0, bad); }),
+               "add rejects an inaccessible status");
+        Expect(Rejects([&] { _ZN6icu_6817UCharsTrieBuilder5buildE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(builder, Fast, bad); }),
+               "build rejects an inaccessible status");
+        Expect(Rejects([&] { _ZN6icu_6817StringTrieBuilder20createCompactBuilderEiR10UErrorCode_nid_postfix(builder, 16, bad); }),
+               "createCompactBuilder rejects an inaccessible status");
+        Expect(Rejects([&] { _ZN6icu_6817StringTrieBuilder18registerFinalValueEiR10UErrorCode_nid_postfix(builder, 5, bad); }),
+               "registerFinalValue rejects an inaccessible status");
+    }
+    ExpectInt(Read<std::int32_t>(builder, ElementsLength), 1, "the rejected calls leave the elements");
+    _ZN6icu_6817UCharsTrieBuilderD1Ev_nid_postfix(builder);
+}
+
 void Nodes() {
     const int before = liveAllocations;
     BuilderMemory memory;
@@ -542,6 +562,7 @@ int main() {
     Layout();
     Builds();
     Errors();
+    InaccessibleStatus();
     AllocationFailures();
     VirtualDispatch();
     Writes();
