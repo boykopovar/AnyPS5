@@ -1852,7 +1852,15 @@ std::uint32_t EmitTwoDimensionalGatherLod(SpirvValueEmitContext& ctx, const Imag
         }
     }
     const bool compared = setup.dref;
-    const auto reference = compared ? CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout)) : 0u;
+    auto reference = compared ? CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout)) : 0u;
+    if (compared) {
+        const auto format = state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+        const auto unorm = Binary(state, spv::OpIEqual, boolean, format, ConstantU32(state, static_cast<std::uint32_t>(IrBufferFormat::Format16UNorm)));
+        const auto one = ConstantF32Value(state, 1.0f);
+        const auto below = Select(state, f32, Binary(state, spv::OpFOrdLessThan, boolean, reference, ZeroF32(state)), ZeroF32(state), reference);
+        const auto clamped = Select(state, f32, Binary(state, spv::OpFOrdGreaterThan, boolean, below, one), one, below);
+        reference = Select(state, f32, unorm, clamped, reference);
+    }
     const auto function = compared ? GatherCompareFunction(state, access.mem.sampler) : 0u;
     const auto vectorType = ImageVectorType(state, setup.numericClass, 4);
     const auto scalarType = ImageScalarType(state, setup.numericClass);

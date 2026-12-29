@@ -91,6 +91,7 @@ struct Variant {
     std::uint32_t layers = 0u;
     std::uint32_t borderColor = BorderBlack;
     bool offset = false;
+    bool outOfRange = false;
 };
 
 struct Lane {
@@ -213,6 +214,7 @@ std::array<std::uint32_t, 4> Gathered(std::uint32_t tid, const Variant& variant)
 }
 
 std::uint32_t ReferenceCode(std::uint32_t tid, const Variant& variant) {
+    if (variant.outOfRange) return tid % 2u == 0u ? 0u : 65535u;
     const auto code = Gathered(tid, variant)[tid % 4u];
     return tid % 3u == 0u ? code : tid % 3u == 1u ? std::min(code + 1u, 65535u) : std::max(code, 1u) - 1u;
 }
@@ -228,7 +230,7 @@ void FillInput(const Variant& variant) {
         const auto lane = LaneOf(tid, variant);
         std::vector<std::uint32_t> words;
         if (variant.offset) words.push_back(lane.offset);
-        for (const auto value : {Depth(ReferenceCode(tid, variant)), lane.u, lane.v}) words.push_back(std::bit_cast<std::uint32_t>(value));
+        for (const auto value : {variant.outOfRange ? (tid % 2u == 0u ? -0.5f : 1.5f) : Depth(ReferenceCode(tid, variant)), lane.u, lane.v}) words.push_back(std::bit_cast<std::uint32_t>(value));
         if (variant.layers != 0u) words.push_back(std::bit_cast<std::uint32_t>(lane.slice));
         words.push_back(std::bit_cast<std::uint32_t>(lane.lod));
         for (std::size_t word = 0; word < words.size(); ++word) Input[(tid + (word / 4u) * Threads) * 4u + word % 4u] = words[word];
@@ -288,6 +290,8 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        Run(*device, {.name = "references outside 0 to 1, white border", .format = Format16UNorm, .compare = CompareLessEqual, .clampX = ClampBorder, .clampY = ClampBorder, .mipFilter = MipNone, .borderColor = BorderWhite, .outOfRange = true});
+        Run(*device, {.name = "references outside 0 to 1, black border", .format = Format16UNorm, .compare = 6u, .clampX = ClampBorder, .clampY = ClampBorder, .mipFilter = MipNone, .outOfRange = true});
         for (const auto format : {Format32Float, Format16UNorm}) {
             for (std::uint32_t compare = 0; compare < 8u; ++compare) Run(*device, {.name = "clamp to edge", .format = format, .compare = compare});
             Run(*device, {.name = "wrap and mirror, bilinear", .format = format, .clampX = ClampWrap, .clampY = ClampMirror, .xyFilter = 1u});
