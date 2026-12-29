@@ -78,16 +78,6 @@ static bool Faults(Call call) {
     return false;
 }
 
-template <typename Call>
-static bool Throws(Call call) {
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 class GuardedPage {
 public:
     GuardedPage() {
@@ -328,8 +318,8 @@ int main() {
         Require(curl_formget_nid_postfix(form, &serialized, AppendForm) == CURLE_BAD_FUNCTION_ARGUMENT);
         tail->more = nullptr;
         tail->next = reinterpret_cast<guest_curl_httppost*>(~std::uintptr_t{0xFFF});
-        Require(Throws([&] { curl_formget_nid_postfix(form, &serialized, AppendForm); }));
-        Require(Throws([&] { curl_formget_nid_postfix(tail->next, &serialized, AppendForm); }));
+        Require(Faults([&] { curl_formget_nid_postfix(form, &serialized, AppendForm); }));
+        Require(Faults([&] { curl_formget_nid_postfix(tail->next, &serialized, AppendForm); }));
         tail->next = nullptr;
         FreeGuestForms(form);
     }
