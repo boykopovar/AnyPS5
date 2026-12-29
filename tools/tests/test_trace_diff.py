@@ -229,6 +229,21 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(increases["threads"], both["threads"])
         self.assertTrue(all(row["delta_ms_per_frame"] != 0 for row in decreases["slices"] + increases["slices"]))
 
+    def test_coverage_is_opt_in_and_reports_untraced_and_folded_time(self):
+        items = events(10000)
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        b = write_trace(self.tmp.name, "b.json.gz", items)
+        self.assertNotIn("coverage", trace_diff.compare(a, b, top=10))
+        result = trace_diff.compare(a, b, top=10, coverage=True)
+        coverage = result["coverage"]
+        self.assertFalse(coverage["a"]["missing"])
+        self.assertEqual(coverage["a"]["threads"], len({row["thread"] for row in result["threads"]}))
+        self.assertEqual(coverage["delta"]["untraced_ms_per_frame"], 0)
+        self.assertEqual(coverage["delta"]["folded_ms_per_frame"], 0)
+        rendered = trace_diff.markdown(result)
+        self.assertIn("| side | untraced ms/frame | folded ms/frame | threads |", rendered)
+        self.assertNotIn("missing", rendered)
+
     def test_slice_limit_ranks_absolute_changes_then_names(self):
         a = write_trace(self.tmp.name, "a.json.gz", stepped({}))
         b = write_trace(self.tmp.name, "b.json.gz", stepped({0: 11, 2: 5, 3: 12.5}))

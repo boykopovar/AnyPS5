@@ -54,6 +54,16 @@ def instrumentation_name(name):
     return folded.startswith(INSTRUMENTATION_PREFIXES) or folded in INSTRUMENTATION_NAMES
 
 
+def ab_schedule_warnings(environment):
+    warnings = []
+    for name, value in environment.items():
+        if name.upper() == "APS5_AB" and value.strip() not in ("", "0"):
+            warnings.append(f"A/B schedule APS5_AB={value} is active in this clean capture; the native scheduler "
+                            "can toggle rendering settings during the measurement. Remove it for a clean "
+                            "measurement, or run the A/B comparison outside the performance profile.")
+    return warnings
+
+
 def clean_environment(base_env, extra_env, trace_dir, window_kind, window):
     if window_kind not in ("frames", "seconds"):
         raise ValueError("window kind must be frames or seconds")

@@ -28,7 +28,8 @@ class FfmpegCacheKeyTests(unittest.TestCase):
             self.assertIsNotNone(value, f"FFmpeg cache {field} is missing")
         self.assertEqual(save_path[1], restore_path[1])
         self.assertEqual(save_key[1], f"${{{{ steps.{restore_id[1]}.outputs.cache-primary-key }}}}")
-        self.assertEqual(save_condition[1], f"steps.{restore_id[1]}.outputs.cache-hit != 'true'")
+        missed = f"steps.{restore_id[1]}.outputs.cache-hit != 'true'"
+        self.assertIn(save_condition[1], (missed, f"{missed} && github.event_name == 'push'"))
 
     def keys(self, name):
         text = (REPOSITORY / ".github/workflows" / name).read_text(encoding="utf-8")
@@ -64,6 +65,12 @@ class FfmpegCacheKeyTests(unittest.TestCase):
                     1,
                 ),
                 "cache-hit condition": save.replace("cache-hit != 'true'", "cache-hit == 'true'", 1),
+                "event condition": re.sub(
+                    r"cache-hit != 'true'.*",
+                    "cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
+                    save,
+                    count=1,
+                ),
             }
             for mutation, changed_save in mutations.items():
                 with self.subTest(workflow=name, mutation=mutation):
