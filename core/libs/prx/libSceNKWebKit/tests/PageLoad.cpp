@@ -3586,6 +3586,30 @@ void TestAnswersAndLoadsOfAnotherThread() {
     }
 }
 
+void TestCallsInsideAnswers() {
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const bool isBefore6 = sdkVersion < 0x06000000;
+        const std::string ended = isBefore6 ? "\none '' '' 0 '' ''" : "\none ''";
+        const auto play = [](const char* name, Scene::Hook hook, bool isTerminated) {
+            Scene scene(name);
+            WKPageLoadPlainTextString(scene.page, Text("x").Get());
+            scene.Turn();
+            scene.TakeEvents();
+            Asked one{scene, "one", std::move(hook)};
+            one.Ask(WKPageGetContentsAsString);
+            if (isTerminated) WKPageTerminate(scene.page);
+            scene.Turn();
+            return scene.TakeEvents();
+        };
+        Require(play("a question inside an answer", [](Scene& at) { WKPageGetContentsAsString(at.page, &at, &AddContents); }, false) == "\none 'x'\ncontents 'x'");
+        const auto terminated = play("the end of a process inside the answer that the end gives", [](Scene& at) { WKPageTerminate(at.page); }, true);
+        Require(terminated.starts_with(ended + "\nterminated") && terminated.find("terminated") == terminated.rfind("terminated"));
+        const auto frame = play("the main frame inside the answer that the end of a process gives", [](Scene& at) { at.Add(WKPageGetMainFrame(at.page) ? "frame" : "no frame"); }, true);
+        Require(frame.starts_with(ended + (isBefore6 ? "\nno frame" : "\nframe") + "\nterminated"));
+    }
+}
+
 void TestPolicyAnswersOfAnotherThread() {
     const std::pair<const char*, Scene::Hook> calls[] = {
         {"use", [](Scene& scene) { WKFramePolicyListenerUse(scene.listener); }},
@@ -4106,6 +4130,7 @@ int main() {
     TestCallsFromAnotherThread();
     TestOrderOfMessagesFromAnotherThread();
     TestAnswersAndLoadsOfAnotherThread();
+    TestCallsInsideAnswers();
     TestPolicyAnswersOfAnotherThread();
     TestBlobsAllowedByAnotherThread();
     TestStopsOfAnotherThread();
