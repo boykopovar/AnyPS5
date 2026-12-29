@@ -8540,6 +8540,19 @@ void verifyPointerImageTable() {
     const auto phiTable = CompileTable(phiRequest);
     require(phiTable.capture->snapshot.tables.tables.at(0).codes == snapshot.codes, "pointer image table: a pointer read through a phi captured different records");
 
+    for (const std::uint32_t mask : {0x3e0u, 0x5a0u, 0x1fe0u}) {
+        const std::vector<std::uint32_t> scanCode{0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0x7e240500u, 0xbeeb1312u, 0x8f12856bu, 0x8712ff12u, mask, 0xf40c0900u, 0x24000040u,
+            0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+        const auto selected = mask / 32u;
+        std::array<std::uint32_t, 8> kept{};
+        std::copy_n(root + (Palette + selected * 32u) / 4u, kept.size(), kept.begin());
+        entry(selected, TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D));
+        const auto scanTable = CompileTable(request(scanCode, 0x37000u + mask));
+        const auto& scanSnapshot = scanTable.capture->snapshot.tables.tables.at(0);
+        require(scanSnapshot.keys == selected + 1u && scanSnapshot.words.at(scanSnapshot.codes.at(selected)).dwords[0] == root[(Palette + selected * 32u) / 4u], "pointer image table: the record that a masked offset selects with the -1 of an empty s_ff1_i32_b32 is not in the snapshot");
+        entry(selected, kept);
+    }
+
     keys = {};
 #ifdef _WIN32
     VirtualFree(block, 0, MEM_RELEASE);

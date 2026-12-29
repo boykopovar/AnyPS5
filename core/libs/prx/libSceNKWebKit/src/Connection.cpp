@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/src/ClientReader.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
 extern "C" {
@@ -15,6 +16,7 @@ void APS5_VABI WKConnectionPostMessage(const void* connectionRef, const void* me
 
 void APS5_VABI WKConnectionSetConnectionClient(const void* connectionRef, const void* client) {
     auto* conn = NKWebKit::Cast<NKWebKit::Connection>(connectionRef, __func__);
+    conn->client = NKWebKit::ReadClient<WKConnectionClientV0>(static_cast<const WKContextClientBase*>(client), __func__);
     conn->clientConfigured = (client != nullptr);
 }
 

@@ -4757,6 +4757,67 @@ void gcnColorSliceTests() {
     expectFailure([&] { static_cast<void>(DecodeColorBuffer(queue.context, 0)); }, "the color view ends before its first slice");
 }
 
+void gcnInstanceStepRateTests() {
+    using AgcDriver::Graphics::DecodeShaderStages;
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    struct Restore {
+        ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } restore;
+    const auto legacy = [](std::uint32_t components) {
+        auto queue = makeState();
+        queue.context[0x2d5] = 0;
+        queue.shader[0x4a] = components << 24u;
+        return queue;
+    };
+    Require(DecodeShaderStages(legacy(1)).legacyVertex && DecodeShaderStages(legacy(1)).instanceStepRate == 1u, "a PS4 vertex program without VGT_INSTANCE_STEP_RATE_0 does not step once per instance");
+    for (const std::uint32_t rate : {1u, 2u, 3u, 0xffffffffu}) {
+        for (const std::uint32_t components : {1u, 2u, 3u}) {
+            auto queue = legacy(components);
+            queue.context[0x2a8] = rate;
+            const auto stages = DecodeShaderStages(queue);
+            Require(stages.legacyVertex && stages.instanceStepRate == rate, "a PS4 vertex program that reads its instance does not take VGT_INSTANCE_STEP_RATE_0");
+            AgcDriver::Graphics::State state{};
+            state.stages = stages;
+            ShaderRecompiler::ShaderVertexStageInfo vertex{};
+            AgcDriver::Graphics::ApplyInstanceStepRate(state, vertex);
+            Require(vertex.instanceStepRate == rate, "the vertex stage info does not carry VGT_INSTANCE_STEP_RATE_0");
+        }
+    }
+    auto unread = legacy(0);
+    unread.context[0x2a8] = 0;
+    unread.context[0x2a9] = 5;
+    Require(DecodeShaderStages(unread).instanceStepRate == 1u, "a PS4 vertex program that reads no instance takes the instance step rates");
+    auto zero = legacy(1);
+    zero.context[0x2a8] = 0;
+    expectFailure([&] { static_cast<void>(DecodeShaderStages(zero)); }, "GCN vertex instance step rate 0 of VGT_INSTANCE_STEP_RATE_0 is not implemented");
+    auto second = legacy(1);
+    second.context[0x2a9] = 4;
+    Require(DecodeShaderStages(second).instanceStepRate == 1u, "a PS4 vertex program that reads one instance VGPR refuses VGT_INSTANCE_STEP_RATE_1");
+    for (const std::uint32_t components : {2u, 3u}) {
+        auto queue = legacy(components);
+        queue.context[0x2a8] = 2;
+        queue.context[0x2a9] = 4;
+        expectFailure([&] { static_cast<void>(DecodeShaderStages(queue)); }, "GCN vertex instance step rates other than 1 in VGT_INSTANCE_STEP_RATE_1 are not implemented");
+    }
+    AgcDriver::Graphics::State agc{};
+    agc.stages.instanceStepRate = 2;
+    ShaderRecompiler::ShaderVertexStageInfo vertex{};
+    vertex.instanceStepRate = 7;
+    AgcDriver::Graphics::ApplyInstanceStepRate(agc, vertex);
+    Require(vertex.instanceStepRate == 1u, "a vertex program outside the PS4 legacy path takes an instance step rate");
+    ShaderRecompiler::RecompileRequest request{};
+    const std::array<std::uint32_t, 1> code{0xbf810000u};
+    request.shader = {ShaderRecompiler::ShaderStage::Vertex, 0x30000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+    const auto unitHash = ShaderRecompiler::RecompileCacheKey::ContextHash(request);
+    request.context.vertex->instanceStepRate = 3;
+    Require(ShaderRecompiler::RecompileCacheKey::ContextHash(request) != unitHash, "VGT_INSTANCE_STEP_RATE_0 does not key the vertex program's variant");
+    const ShaderRecompiler::RequestSerializer serializer;
+    const auto back = serializer.Deserialize(serializer.Serialize(request));
+    Require(back.request.context.vertex->instanceStepRate == 3u && back.vertex->instanceStepRate == 3u, "VGT_INSTANCE_STEP_RATE_0 did not survive request serialization");
+}
+
 void cmaskTests() {
     using AgcDriver::Graphics::DecodeColorBuffer;
     using AgcDriver::Graphics::CmaskLayout;
@@ -5886,7 +5947,13 @@ void multisampleTests() {
     const auto eliminatePass = DecodeColorMetadataPass(queue);
     Require(eliminatePass.has_value() && eliminatePass->mode == ColorMetadataPass::Mode::EliminateFastClear && eliminatePass->targets.size() == 1 && eliminatePass->targets[0].samples == 4 && eliminatePass->targets[0].cmaskAddress == cmaskAddress && eliminatePass->targets[0].cmaskFastClear && eliminatePass->targets[0].dccAddress != 0, "a fast-clear eliminate of a 4x multisampled target with CMASK and DCC did not decode");
     queue.context[0x202] = 0x00cc0060;
-    expectFailure([&] { DecodeColorMetadataPass(queue); }, "CB DCC decompress over a multisampled color target");
+    const auto decompressPass = DecodeColorMetadataPass(queue);
+    Require(decompressPass.has_value() && decompressPass->mode == ColorMetadataPass::Mode::DccDecompress && decompressPass->targets.size() == 1 && decompressPass->targets[0].samples == 4 && decompressPass->targets[0].dccAddress != 0, "a DCC decompress of a 4x multisampled target did not decode");
+    queue = multisampled();
+    queue.context[0x2f8] = 0;
+    queue.context[0x0] = 0;
+    queue.context[0x202] = 0x00cc0060;
+    expectFailure([&] { DecodeColorMetadataPass(queue); }, "DCC decompress of a multisampled target without a DCC address");
     queue = makeState();
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0050;
@@ -9312,6 +9379,48 @@ void dispatchMoveTests() {
         auto shaped = relocated;
         shaped.bindings[0].guestDescriptor.resize(4);
         refuses(shaped, 0, Refusal::Shape, "a dispatch with another binding shape was served");
+
+        const auto withEmpty = [&](std::array<std::uint32_t, 4> second) {
+            auto program = built;
+            std::copy(second.begin(), second.end(), program.bindings[0].guestDescriptor.begin() + 4);
+            return program;
+        };
+        const auto emptyBase = [&](const void* where) {
+            auto words = vsharp(where, 0);
+            return std::array<std::uint32_t, 4>{words[0], words[1], words[2], words[3]};
+        };
+        const auto builtEmpty = withEmpty(emptyBase(guestMovedFirst.data()));
+        const CompiledShader builtEmptyShader{ShaderRecompiler::ShaderStage::Compute, &builtEmpty, 0};
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        ShaderResources emptyResources(context, builtEmptyShader);
+        auto movedEmpty = withEmpty(emptyBase(guestMovedSecond.data()));
+        const CompiledShader movedEmptyShader{ShaderRecompiler::ShaderStage::Compute, &movedEmpty, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) == ShaderResources::ContentKey(movedEmptyShader, false, true), "moving the base of an empty buffer changed the movable content key");
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, false) != ShaderResources::ContentKey(movedEmptyShader, false, false), "the fixed content key ignored a moved empty buffer");
+        ShaderResources::MoveProof emptyProof;
+        const auto sameEmpty = emptyResources.MovedDispatchBuffers(movedEmptyShader, &recorder, 0, emptyProof);
+        Require(sameEmpty.has_value() && sameEmpty->empty() && emptyProof.refusal == Refusal::None, "an empty buffer with another base was not an exact hit");
+        auto zeroBase = withEmpty(emptyBase(guestMovedSecond.data()));
+        zeroBase.bindings[0].guestDescriptor[4] = 0;
+        zeroBase.bindings[0].guestDescriptor[5] = 0;
+        zeroBase.bindings[0].guestDescriptor[6] = 16;
+        const CompiledShader zeroBaseShader{ShaderRecompiler::ShaderStage::Compute, &zeroBase, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) == ShaderResources::ContentKey(zeroBaseShader, false, true), "an empty buffer with a zero base and another size changed the movable content key");
+        emptyProof = {};
+        const auto sameZeroBase = emptyResources.MovedDispatchBuffers(zeroBaseShader, &recorder, 0, emptyProof);
+        Require(sameZeroBase.has_value() && sameZeroBase->empty() && emptyProof.refusal == Refusal::None, "an empty buffer with a zero base and another size was not an exact hit");
+        auto filled = withEmpty(emptyBase(guestMovedFirst.data()));
+        const auto realWords = vsharp(guestMovedSecond.data(), 24);
+        std::copy(realWords.begin(), realWords.end(), filled.bindings[0].guestDescriptor.begin() + 4);
+        const CompiledShader filledShader{ShaderRecompiler::ShaderStage::Compute, &filled, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) != ShaderResources::ContentKey(filledShader, false, true), "a filled buffer matched the movable content key of an empty one");
+        ShaderResources::MoveProof refusedEmpty;
+        const auto missing = emptyResources.MovedDispatchBuffers(filledShader, &recorder, 0, refusedEmpty);
+        Require(!missing.has_value() && refusedEmpty.refusal == Refusal::NotGuest, "an empty buffer template accepted a filled buffer");
+        ShaderResources filledResources(context, filledShader);
+        refusedEmpty = {};
+        const auto dropped = filledResources.MovedDispatchBuffers(builtEmptyShader, &recorder, 0, refusedEmpty);
+        Require(!dropped.has_value() && refusedEmpty.refusal == Refusal::Written, "a filled buffer template accepted an emptied buffer");
         recorder.Sync();
     }
     {
@@ -9548,6 +9657,35 @@ void resourceTests() {
         return descriptor;
     };
     expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record runs 8 bytes into the render target");
+    const auto swizzledBefore = [&] {
+        auto descriptor = vsharp(reinterpret_cast<const void*>(state.color.address - 64u), 4u);
+        descriptor[1] |= (16u << 16u) | 0x80000000u;
+        descriptor[3] = (descriptor[3] & ~(3u << 28u)) | (3u << 21u);
+        return descriptor;
+    };
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {false}; }), "a read-only swizzled V# whose records end at the render target");
+    {
+        mock = MockVulkan{};
+        auto color = state.color;
+        color.address += 0x10000000u;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {true}; }));
+        const AgcDriver::Graphics::ShaderResources resources(mockContext(), vertex, fragment, color, state.color.address, 64u);
+    }
+    Require(mock.live == 0, "a written swizzled V# whose records end at the index buffer leaked Vulkan objects");
+    {
+        mock = MockVulkan{};
+        auto color = state.color;
+        color.address += 0x10000000u;
+        auto rangeContext = mockContext();
+        rangeContext.limits.maxStorageBufferRange = 64u;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {false}; }));
+        const AgcDriver::Graphics::ShaderResources resources(rangeContext, vertex, fragment, color, 0, 0);
+    }
+    Require(mock.live == 0, "a swizzled V# whose extended tail exceeds maxStorageBufferRange leaked Vulkan objects");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {true}; }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "aliases the render target");
@@ -22238,6 +22376,7 @@ int main(int argc, char** argv) {
         metadataPassTests();
         depthCopyPassTests();
         cmaskTests();
+        gcnInstanceStepRateTests();
         gcnColorSliceTests();
         uint16ExportTests();
         uint8x2TargetTests();
