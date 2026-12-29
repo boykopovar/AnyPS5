@@ -299,7 +299,7 @@ For an emulator action such as `ToggleFullscreen`, add a binding, choose `PAD` a
 
 On the Configuration page, enter the app's exact title ID to download a [per-app profile](#per-app-profiles), such as `anyps5-input.PPSA00001.ini`. Leave the field blank to download the shared `anyps5-input.ini`. Importing `anyps5-input.<TITLEID>.ini` fills the field from the filename. Importing `anyps5-input.ini` clears it.
 
-On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. Open **Controller sticks and triggers** to do the same for `SDLAxis:` lines. These assignments apply to all connected controllers.
+At the top of the Configuration page, use **Controller mapping scope**. **All controllers** edits shared assignments; select **P2** to edit only player slot 2. For example, assign `a` to `Circle` and `righty` to `-RightStickY` in P2 to export `SDLButton:P2:a = Circle` and `SDLAxis:P2:righty = -RightStickY`. A P2 assignment takes priority over the shared assignment for that slot; the shared assignment remains in effect for the other slots. Choose `None` to explicitly disable a button or axis. Choose **No override** to omit the scoped line and inherit the shared assignment, or the built-in default if there is no shared assignment. Each button and axis can appear once per scope per file.
 
 If you reload the same tab with unsaved edits, the input mapper offers to restore or discard its session draft. The draft stays in the browser tab and depends on session storage being available. Copy or download the INI to keep your configuration outside that tab.
 
