@@ -76,6 +76,8 @@ namespace {
         std::uint64_t lastReadAt = 0;
         std::uint64_t readInterval = 0;
         bool connected = false;
+        bool newConnection = true;
+        std::uint8_t connectedCount = 0;
     };
 
     std::mutex stateMutex;
@@ -216,6 +218,14 @@ void InjectSticks(std::array<std::uint8_t, 4>& sticks, const Pad::InputCommandFi
     }
 }
 
+std::uint8_t CountConnection(PadSlot& slot) {
+    if (slot.connected && slot.newConnection) {
+        slot.newConnection = false;
+        ++slot.connectedCount;
+    }
+    return slot.connectedCount;
+}
+
 struct FusedMotion {
     std::array<float, 3> accel;
     std::array<float, 3> gyro;
@@ -288,7 +298,7 @@ void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uin
     data.angular_velocity_z = gyro[2];
 
     data.connected = slot.connected;
-    data.connected_count = slot.connected ? 1 : 0;
+    data.connected_count = CountConnection(slot);
     data.timestamp = changeTime;
 
     const bool injectedContact = !intercepted && injected.hasTouch;
@@ -314,10 +324,11 @@ bool WithdrawnPort(int port, const PadSlot& slot) {
     return port == 0 && !slot.connected;
 }
 
-void FillWithdrawnData(PadData& data, std::uint64_t changeTime) {
+void FillWithdrawnData(PadData& data, PadSlot& slot) {
     std::memset(&data, 0, sizeof(data));
     data.orientation_w = 1.0f;
-    data.timestamp = changeTime;
+    data.timestamp = slot.timestamp;
+    data.connected_count = CountConnection(slot);
 }
 
 Pad::InputCommandFile& InjectedCommands() {
@@ -539,7 +550,7 @@ void Pad::ReadState(int port, PadData& data) {
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
     const bool withdrawn = WithdrawnPort(port, slot);
-    if (withdrawn) FillWithdrawnData(data, slot.timestamp);
+    if (withdrawn) FillWithdrawnData(data, slot);
     else {
         FillData(data, slot, slot.state, now, now, injected, port);
         for (auto it = slot.queue.rbegin(); it != slot.queue.rend() && it->timestamp == now && !it->motionRead; ++it) {
@@ -596,7 +607,7 @@ int Pad::Read(PadData* data, int num, int port) {
     if (WithdrawnPort(port, slot)) {
         if (hasCommands) InjectedCommands().TakeTransitions(now);
         slot.queue.clear();
-        FillWithdrawnData(data[0], slot.timestamp);
+        FillWithdrawnData(data[0], slot);
         return 1;
     }
     if (slot.queue.empty()) {
@@ -848,7 +859,10 @@ void Pad::SetConnected(int port, bool connected) {
     auto& slot = slots[port];
     if (slot.connected == connected) return;
     slot.connected = connected;
-    if (connected) return;
+    if (connected) {
+        slot.newConnection = true;
+        return;
+    }
     slot.state = PadInputState{};
     slot.queue.clear();
     slot.timestamp = sceKernelGetProcessTime();
@@ -858,6 +872,25 @@ void Pad::SetConnected(int port, bool connected) {
     slot.orientation = Quat{};
     slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     slot.lastFuseTime = 0;
+}
+
+PadConnection Pad::Connection(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return {};
+    std::lock_guard lock(stateMutex);
+    return {slots[port].connected, CountConnection(slots[port])};
+}
+
+void Pad::ResetSettings(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    const PadSlot defaults;
+    SetTiltCorrection(port, defaults.tiltCorrection);
+    SetAngularVelocityDeadband(port, defaults.angularVelocityDeadband);
+    SetMotionEnabled(port, defaults.output.motionEnabled);
+    SetVibrationMode(port, defaults.output.vibrationMode);
+    ResetOrientation(port);
+    std::lock_guard lock(stateMutex);
+    slots[port].connectedCount = 0;
+    slots[port].newConnection = true;
 }
 
 bool Pad::IsConnected(int port) {
