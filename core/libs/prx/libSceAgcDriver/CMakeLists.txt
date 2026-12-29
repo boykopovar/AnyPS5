@@ -365,6 +365,23 @@ foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-
     )
     list(APPEND agcSampleOrderShaderHeaders ${agcSampleOrderShaderHeader})
 endforeach()
+foreach(agcSampleZeroColorVariant IN ITEMS "R8;r8ui" "R16;r16ui" "R32;r32ui" "RG32;rg32ui" "RGBA32;rgba32ui")
+    list(GET agcSampleZeroColorVariant 0 agcSampleZeroColorName)
+    list(GET agcSampleZeroColorVariant 1 agcSampleZeroColorFormat)
+    set(agcSampleZeroColorShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/SampleZeroColor.comp)
+    set(agcSampleZeroColorShaderSpv ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}.spv)
+    set(agcSampleZeroColorShaderHeader ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcSampleZeroColorShaderHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DTEXEL_FORMAT=${agcSampleZeroColorFormat} -o "${agcSampleZeroColorShaderSpv}" "${agcSampleZeroColorShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcSampleZeroColorShaderSpv} -DOUTPUT=${agcSampleZeroColorShaderHeader}
+            -DSYMBOL=SAMPLE_ZERO_COLOR_${agcSampleZeroColorName}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcSampleZeroColorShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcSampleZeroColorShaderHeaders ${agcSampleZeroColorShaderHeader})
+endforeach()
 foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" "Linear;frag;1;0" "SmoothFragCoord;frag;0;1" "LinearFragCoord;frag;1;1")
     list(GET agcBarycentricProbeVariant 0 agcBarycentricProbeName)
     list(GET agcBarycentricProbeVariant 1 agcBarycentricProbeExtension)
@@ -385,7 +402,7 @@ foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" 
     )
     list(APPEND agcBarycentricProbeShaderHeaders ${agcBarycentricProbeShaderHeader})
 endforeach()
-foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed)
+foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed Nibble NibbleTruncated)
     string(TOUPPER "${agcFirstSampleClass}" agcFirstSampleSymbol)
     set(agcFirstSampleShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/FirstSample.frag)
     set(agcFirstSampleShaderSpv ${agcTextureDetileGeneratedDir}/FirstSample${agcFirstSampleClass}.spv)
@@ -443,6 +460,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePipelineCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayBuffer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayFormat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HmdOutput.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostHdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/DeviceAccess.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Diagnostics.cpp
@@ -604,11 +622,13 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PassHazards.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RecordingPool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleOrder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleZeroColor.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/StagedMerge.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarrierBatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
         ${agcSampleOrderShaderHeaders}
+        ${agcSampleZeroColorShaderHeaders}
         ${agcBarycentricProbeShaderHeaders}
         ${agcTextureDetileShaderHeader}
         ${agcReadbackHeaders}
@@ -1119,7 +1139,8 @@ if(BUILD_TESTING)
 
     add_test(NAME agc_driver_split_table_call_driver_gpu_rounds COMMAND agc_driver_split_table_call_driver_tests)
     add_test(NAME agc_driver_split_table_call_driver_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --cpu-rounds)
-    set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_split_table_call_driver_async COMMAND agc_driver_split_table_call_driver_tests --async)
+    set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds agc_driver_split_table_call_driver_async PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 60 SKIP_RETURN_CODE 77)
     set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds PROPERTIES PASS_REGULAR_EXPRESSION "a batch of [0-9]+ rounds ran [1-9][0-9]*.*split table call driver test passed")
     set_tests_properties(agc_driver_split_table_call_driver_cpu_rounds PROPERTIES FAIL_REGULAR_EXPRESSION "rounds selected on the GPU")
     add_test(NAME agc_driver_split_table_call_driver_wide_table COMMAND agc_driver_split_table_call_driver_tests --wide-table)
@@ -1150,8 +1171,9 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_split_table_call_driver_straight_over PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ calls a target loaded from a table at program counter 0x4c, but its call table holds 65 distinct targets, more than the 64 that are linked, and the call neither splits")
     set_tests_properties(agc_driver_split_table_call_driver_misaligned_callee PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ splits the call to a target loaded from a table at program counter 0x4c, but its callee address 0x[0-9a-f]+ is not dword aligned")
     set_tests_properties(agc_driver_split_table_call_driver_long_callees PROPERTIES PASS_REGULAR_EXPRESSION "driver failure: compute shader 0x[0-9a-f]+: AGC driver: compute shader 0x[0-9a-f]+ splits the call to a target loaded from a table at program counter 0x4c, but its call table's 68 distinct targets hold more than 67108864 bytes of callee code. at most 67108864 are split")
+    set_tests_properties(agc_driver_split_table_call_driver_async PROPERTIES PASS_REGULAR_EXPRESSION "table 1: [1-9][0-9]* dispatches skipped while the part pipelines built.*table 2: [1-9][0-9]* dispatches skipped while the part pipelines built.*table 3: 0 dispatches skipped while the part pipelines built.*split table call driver test passed")
     if(WIN32)
-        set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds ${splitTableCallDriverModes} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_split_table_call_driver_gpu_rounds agc_driver_split_table_call_driver_cpu_rounds agc_driver_split_table_call_driver_async ${splitTableCallDriverModes} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
     add_test(NAME agc_driver_lookahead_recompile_refusal_skipped COMMAND agc_driver_lookahead_recompile_refusal_tests)
@@ -1293,6 +1315,8 @@ configure_windows_unwind(agc_shader_replay)
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
         tools/PassRecorder.cpp
+        tools/PassStream.cpp
+        tools/WordCloseness.cpp
         Execution/src/FrameCapture.cpp
 )
 target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})

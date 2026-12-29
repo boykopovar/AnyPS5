@@ -25,11 +25,12 @@ HASHED = "9E8ipSX3c9g"
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 
 
-def convert(relinker, work, windows, image, guest, filename):
+def convert(relinker, work, windows, image, guests):
     for directory in ("libs", "src", "sce_module"):
         (work / directory).mkdir()
     (work / "libs/dummy.prx").write_bytes(build_pe([]) if windows else exporting())
-    (work / "sce_module" / filename).write_bytes(guest if windows else page_aligned(guest))
+    for filename, guest in guests.items():
+        (work / "sce_module" / filename).write_bytes(guest if windows else page_aligned(guest))
     (work / "input.elf").write_bytes(image)
     output = work / ("output.exe" if windows else "output.elf")
     result = subprocess.run([relinker, "--registry", "--windows" if windows else "--skip-syscall-check",
@@ -38,7 +39,7 @@ def convert(relinker, work, windows, image, guest, filename):
     return output
 
 
-def check_audit(work, windows, request, kind, mismatch, fails, filename, weak=False):
+def check_audit(work, windows, request, kind, mismatch, fails, filename, weak=False, library="Alias.prx"):
     report = work / "audit.json"
     command = [*sorted(work.glob("*.registry.json")),
                "--libs", work / "libs", "--source", work / "src", "--modules", work / "sce_module", "--json", report]
@@ -50,7 +51,7 @@ def check_audit(work, windows, request, kind, mismatch, fails, filename, weak=Fa
     data = json.loads(report.read_text(encoding="utf-8"))
     record, = data["imports"]
     assert not data["missing_libraries"] and not data["missing_host_dependencies"], data
-    assert (record["library"], record["nid"], record["class"]) == ("Alias.prx", request, kind), record
+    assert (record["library"], record["nid"], record["class"]) == (library, request, kind), record
     assert record["weak"] == weak and record["symbol_mismatch"] == mismatch, record
     assert record["library_mismatch"] == (kind == "implemented"), record
     providers = {filename, filename + ".guest.prx"} if windows else {filename}
@@ -73,7 +74,7 @@ def check_identity(relinker, windows, filename, identities, **tags):
             image = executable("Alias.prx", request + "#A#B")
             if not windows:
                 call_and_exit(image, [0x4a20])
-            output = convert(relinker, work, windows, image, guest, filename)
+            output = convert(relinker, work, windows, image, {filename: guest})
             result = subprocess.run([*loader, output], cwd=work, capture_output=True, timeout=15)
             if not fails:
                 assert result.returncode == 22, result
@@ -83,6 +84,26 @@ def check_identity(relinker, windows, filename, identities, **tags):
             else:
                 assert result.returncode == 127 and b"undefined symbol: shared" in result.stderr, result
             check_audit(work, windows, request, kind, mismatch, fails, filename)
+
+
+def check_module_name(relinker, windows):
+    for exported in ((True, False) if windows else (True,)):
+        with fixture_directory("guest-import-module-") as directory:
+            print(f"Module name of a needed library exported={exported}", flush=True)
+            work = Path(directory)
+            guests = {"aaa.prx": declared_provider(11, ("libOther",)),
+                      "physical.prx": declared_provider(22, ("libGuest",), symbol="shared" if exported else "other")}
+            image = executable("physical.prx", module_name="libGuest", extra_dependencies=("aaa.prx",))
+            if not windows:
+                call_and_exit(image, [0x4a20])
+            output = convert(relinker, work, windows, image, guests)
+            result = subprocess.run([*([] if windows else [LOADER]), output], cwd=work, capture_output=True, timeout=15)
+            if exported:
+                assert result.returncode == 22, result
+            else:
+                assert result.returncode & 0xffffffff == 0xc0000139, result
+                assert b"unresolved ELF import shared from physical.prx" in result.stderr, result
+            check_audit(work, windows, "shared", "module" if exported else "absent", False, not exported, "physical.prx", library="physical.prx")
 
 
 def host_bridge():
@@ -109,7 +130,7 @@ def check_host_scope(relinker):
                     image[0x4000:0x4000 + len(code)] = code
                 else:
                     call_and_exit(image, [0x4a20])
-                output = convert(relinker, work, False, image, guest, "Game.prx")
+                output = convert(relinker, work, False, image, {"Game.prx": guest})
                 needed = needed_libraries(output.read_bytes())
                 assert needed == ["$ORIGIN/app0/sce_module/Game.prx.guest.prx", *dependencies], needed
                 (work / "libs/host.prx").write_bytes(host_module())
@@ -140,6 +161,7 @@ def main():
     relinker = args.relinker.resolve()
     windows = os.name == "nt"
     check_identity(relinker, windows, "Game.prx", ("Alias",))
+    check_module_name(relinker, windows)
     if args.extended:
         check_identity(relinker, windows, "Alias.prx", ())
         check_identity(relinker, windows, "Game.prx", ("Alias",), tag=0x6100000d)

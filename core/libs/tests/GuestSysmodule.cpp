@@ -202,10 +202,6 @@ void CheckUnknownIds() {
         Require(sceSysmoduleIsLoaded(rejected) == kInvalidValue);
         Require(sceSysmoduleUnloadModule(rejected) == kInvalidValue);
     }
-    Require(kModuleTable.find(0x0111) == kModuleTable.end());
-    Require(sceSysmoduleIsLoaded(0x0111) == 0);
-    Require(sceSysmoduleLoadModule(0x0111) == 0);
-    Require(sceSysmoduleUnloadModule(0x0111) == 0);
     Require(ThrowsRuntimeError([internalId] { sceSysmoduleLoadModuleInternal(internalId); }));
     Require(ThrowsRuntimeError([internalId] { sceSysmoduleUnloadModuleInternal(internalId); }));
     int result = 0x5a5a5a5a;
@@ -422,7 +418,7 @@ void CheckAcceptedIdSet(bool ps4) {
     };
     for (std::uint32_t id = 0; id <= 0xffff; ++id) {
         const std::uint16_t value = static_cast<std::uint16_t>(id);
-        Require((sceSysmoduleIsLoaded(value) != kInvalidValue) == accepted(value));
+        Require(sceSysmoduleIsLoaded(value) == (accepted(value) ? kModuleUnloaded : kInvalidValue));
         if (!accepted(value)) {
             Require(sceSysmoduleLoadModule(value) == kInvalidValue);
             Require(sceSysmoduleUnloadModule(value) == kInvalidValue);
@@ -431,9 +427,18 @@ void CheckAcceptedIdSet(bool ps4) {
     for (const std::uint16_t id : kAcceptedWithoutName) {
         Require(accepted(id));
         Require(kModuleTable.find(id) == kModuleTable.end());
+        Require(sceSysmoduleIsLoaded(id) == kModuleUnloaded);
+        Require(sceSysmoduleUnloadModule(id) == kModuleUnloaded);
+        Require(sceSysmoduleLoadModule(id) == 0);
         Require(sceSysmoduleIsLoaded(id) == 0);
         Require(sceSysmoduleLoadModule(id) == 0);
+    }
+    for (const std::uint16_t id : kAcceptedWithoutName) {
         Require(sceSysmoduleUnloadModule(id) == 0);
+        Require(sceSysmoduleIsLoaded(id) == 0);
+        Require(sceSysmoduleUnloadModule(id) == 0);
+        Require(sceSysmoduleIsLoaded(id) == kModuleUnloaded);
+        Require(sceSysmoduleUnloadModule(id) == kModuleUnloaded);
     }
     if (ps4) {
         for (const std::uint16_t id : kPs4Accepted) {

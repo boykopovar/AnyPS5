@@ -2,10 +2,13 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <thread>
 
 namespace {
 
@@ -17,6 +20,11 @@ constexpr int ErrorBadDescriptor = 9;
 constexpr int ErrorInvalid = 22;
 constexpr int ErrorNotSocket = 38;
 constexpr int ErrorNotConnected = 57;
+constexpr int ErrorConnectionAborted = 53;
+constexpr int ErrorWouldBlock = 35;
+
+constexpr int SetStatusFlags = 4;
+constexpr int NonBlocking = 4;
 
 constexpr int AfUnix = 1;
 constexpr int AfInet = 2;
@@ -194,6 +202,39 @@ void AuditConnectedTcpStream() {
     Require(close_nid_postfix(listener) == 0);
 }
 
+void AuditListenerShutdown(int how) {
+    const int listener = socket_nid_postfix(AfInet, SockStream, 0);
+    Require(listener >= 0);
+    std::array<unsigned char, 16> address{16, AfInet, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 4) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    auto waiter = std::async(std::launch::async, [listener] { return Fails(accept_nid_postfix(listener, nullptr, nullptr), ErrorConnectionAborted); });
+    Require(waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+    Require(Fails(shutdown_nid_postfix(listener, how), ErrorNotConnected));
+    if (waiter.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        std::fprintf(stderr, "accept still waits 2 s after shutdown %d of its listener\n", how);
+        std::_Exit(1);
+    }
+    Require(waiter.get());
+#ifdef _WIN32
+    const int client = socket_nid_postfix(AfInet, SockStream, 0);
+    Require(client >= 0 && connect_nid_postfix(client, address.data(), size) == 0);
+    int queued = -1;
+    for (int attempt = 0; attempt < 1000 && queued < 0; ++attempt) {
+        queued = accept_nid_postfix(listener, nullptr, nullptr);
+        if (queued >= 0) break;
+        Require(*__error_nid_postfix() == ErrorConnectionAborted);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(queued >= 0 && close_nid_postfix(queued) == 0 && close_nid_postfix(client) == 0);
+#endif
+    Require(Fails(accept_nid_postfix(listener, nullptr, nullptr), ErrorConnectionAborted));
+    Require(fcntl_nid_postfix(listener, SetStatusFlags, NonBlocking) == 0);
+    Require(Fails(accept_nid_postfix(listener, nullptr, nullptr), ErrorWouldBlock));
+    Require(close_nid_postfix(listener) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -203,5 +244,7 @@ int main() {
     AuditNotConnectedSockets();
     AuditConnectedSocketPair();
     AuditConnectedTcpStream();
+    AuditListenerShutdown(ShutRd);
+    AuditListenerShutdown(ShutRdWr);
     return 0;
 }

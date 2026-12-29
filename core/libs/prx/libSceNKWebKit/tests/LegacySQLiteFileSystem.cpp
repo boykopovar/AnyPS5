@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedSeconds.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -40,7 +42,10 @@ void Check(bool condition, int line) {
 
 constexpr auto appendName = &_ZN7WebCore16SQLiteFileSystem28appendDatabaseFileNameToPathERKN3WTF6StringES4_;
 constexpr auto deleteEmptyDirectory = &_ZN7WebCore16SQLiteFileSystem28deleteEmptyDatabaseDirectoryERKN3WTF6StringE;
-constexpr auto modificationTime = &_ZN7WebCore16SQLiteFileSystem24databaseModificationTimeERKN3WTF6StringE;
+
+NKWebKit::WebCoreAbi::OptionalWallTime modificationTime(const String& fileName) {
+    return ReturnedSeconds::Read(_ZN7WebCore16SQLiteFileSystem24databaseModificationTimeERKN3WTF6StringE, fileName);
+}
 
 String Make(const std::string& text) {
     return _ZN3WTF6String8fromUTF8EPKhm(reinterpret_cast<const unsigned char*>(text.data()), text.size());
@@ -139,6 +144,16 @@ void SetModificationTime(const std::filesystem::path& path, std::int64_t seconds
 #endif
 }
 
+bool RejectsNullResult(ReturnedSeconds::Function function, const String& fileName) {
+    ProgramSdkVersion::Set(0x05000000);
+    try {
+        function(nullptr, &fileName);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
 void* APS5_VABI TestHeapAllocate(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
 void APS5_VABI TestHeapFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI TestHeapCallocate(std::size_t count, std::size_t size) {
@@ -195,6 +210,7 @@ void TestFiles() {
     Require(!modificationTime(guest("missing.db")).hasValue && *__error_nid_postfix() == 2);
     *__error_nid_postfix() = 91;
     Require(modificationTime(guest("old.db")).hasValue && *__error_nid_postfix() == 91);
+    Require(RejectsNullResult(_ZN7WebCore16SQLiteFileSystem24databaseModificationTimeERKN3WTF6StringE, guest("old.db")));
 
     std::filesystem::create_directory(root / "empty");
     Require(deleteEmptyDirectory(guest("empty")));
@@ -222,6 +238,7 @@ void TestFiles() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
     std::array<void*, 10> heapApi{
         reinterpret_cast<void*>(TestHeapAllocate),
         reinterpret_cast<void*>(TestHeapFree),
