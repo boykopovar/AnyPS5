@@ -2110,6 +2110,37 @@ bool GuestTextLength(const char* text, std::size_t& length) {
     }
 }
 
+bool CopyGuestText(const char* text, std::string& out) {
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            const std::size_t len = static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            out.append(chunk, len);
+            out.push_back('\0');
+            return true;
+        }
+        out.append(chunk, count);
+        offset += count;
+    }
+}
+
+bool CopyGuestBytes(const char* source, std::size_t size, std::string& out) {
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - address % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, step)) return false;
+        out.append(chunk, step);
+        offset += step;
+    }
+    return true;
+}
+
 bool GuestBufferReadable(const void* address, std::size_t size) {
     char chunk[4096];
     for (std::size_t offset = 0; offset < size;) {
@@ -3361,13 +3392,13 @@ std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) {
 }
 bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
     const auto local = LoadGuestJsonString(self, __func__);
-    std::size_t length = 0;
-    if (text == nullptr || !GuestTextLength(text, length)) return false;
-    if (!local.text) return CompareText(emptyCharacters, text) == 0;
+    std::string guestText;
+    if (text == nullptr || !CopyGuestText(text, guestText)) return false;
+    if (!local.text) return CompareText(emptyCharacters, guestText.c_str()) == 0;
     const auto header = LoadGuestJsonText(local.text, __func__);
     auto characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
     characters.push_back('\0');
-    return CompareText(characters.c_str(), text) == 0;
+    return CompareText(characters.c_str(), guestText.c_str()) == 0;
 }
 bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3482,16 +3513,22 @@ char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) 
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
     std::size_t count = 0;
-    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    if (needle) {
+        if (!CopyGuestText(needle, guestNeedle)) return static_cast<std::size_t>(-1);
+        count = guestNeedle.size() - 1;
+    }
     if (!local.text) return static_cast<std::size_t>(-1);
-    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle ? guestNeedle.c_str() : nullptr, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
     const auto local = LoadGuestJsonString(self, __func__);
-    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    std::string guestNeedle;
+    if (needle && count && !CopyGuestBytes(needle, count, guestNeedle)) return static_cast<std::size_t>(-1);
     if (!local.text) return static_cast<std::size_t>(-1);
-    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    const char* copied = needle ? (count ? guestNeedle.c_str() : "") : nullptr;
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), copied, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3511,16 +3548,22 @@ std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
     std::size_t count = 0;
-    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    if (needle) {
+        if (!CopyGuestText(needle, guestNeedle)) return static_cast<std::size_t>(-1);
+        count = guestNeedle.size() - 1;
+    }
     if (!local.text) return static_cast<std::size_t>(-1);
-    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle ? guestNeedle.c_str() : nullptr, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
     const auto local = LoadGuestJsonString(self, __func__);
-    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    std::string guestNeedle;
+    if (needle && count && !CopyGuestBytes(needle, count, guestNeedle)) return static_cast<std::size_t>(-1);
     if (!local.text) return static_cast<std::size_t>(-1);
-    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    const char* copied = needle ? (count ? guestNeedle.c_str() : "") : nullptr;
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), copied, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3551,13 +3594,13 @@ std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char cha
 int APS5_VABI _ZNK3sce4Json6String7compareEPKc(const String* self, const char* text) {
     const auto local = LoadGuestJsonString(self, __func__);
     if (!text) throw std::invalid_argument("sce::Json::String::compare: null text");
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
-    if (!local.text) return CompareText(emptyCharacters, text);
+    std::string guestText;
+    if (!CopyGuestText(text, guestText)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
+    if (!local.text) return CompareText(emptyCharacters, guestText.c_str());
     const auto header = LoadGuestJsonText(local.text, __func__);
     auto characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
     characters.push_back('\0');
-    return CompareText(characters.c_str(), text);
+    return CompareText(characters.c_str(), guestText.c_str());
 }
 int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const String* other) {
     const auto local = LoadGuestJsonString(self, __func__);

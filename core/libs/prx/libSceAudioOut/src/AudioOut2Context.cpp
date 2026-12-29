@@ -186,7 +186,7 @@ static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
     }
     context.followsDefaultOutput = !(requested != nullptr && name == requested);
     context.defaultOutput = context.followsDefaultOutput ? name : std::string();
-    context.nextDefaultOutputCheck = Clock::now() + DEFAULT_OUTPUT_CHECK;
+    context.nextDefaultOutputCheck = Now(context) + DEFAULT_OUTPUT_CHECK;
     SDL_PauseAudioDevice(device, 0);
     AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
     return device;
@@ -199,13 +199,14 @@ static void CloseDevice(SDL_AudioDeviceID device) {
 static void UpdateMainDevice(AudioOut2Context& context) {
     if (!context.deviceBacked) return;
     std::lock_guard deviceLock(context.deviceLock);
+    Clock::time_point now;
     SDL_AudioDeviceID current = 0;
     {
         std::lock_guard lock(context.lock);
         if (context.destroyed) return;
         current = context.device;
+        now = Now(context);
     }
-    const auto now = Clock::now();
     bool replace = current == 0 ? now >= context.nextDeviceRetry : SDL_GetAudioDeviceStatus(current) == SDL_AUDIO_STOPPED;
     if (!replace && current != 0 && context.followsDefaultOutput && now >= context.nextDefaultOutputCheck) {
         context.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK;
@@ -227,8 +228,8 @@ static void UpdateMainDevice(AudioOut2Context& context) {
     context.defaultOutput.clear();
     context.hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     const auto device = OpenDevice(context);
-    if (device == 0) context.nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
     std::lock_guard lock(context.lock);
+    if (device == 0) context.nextDeviceRetry = Now(context) + DEFAULT_OUTPUT_CHECK;
     context.device = device;
 }
 
@@ -454,7 +455,7 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
         context->device = device;
         context->deviceBacked = true;
         if (device == 0) {
-            context->nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
+            context->nextDeviceRetry = Now(*context) + DEFAULT_OUTPUT_CHECK;
             context->publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
         }
     }

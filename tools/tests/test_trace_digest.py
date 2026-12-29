@@ -1345,6 +1345,24 @@ class TraceDigestTests(unittest.TestCase):
         self.assertIn(str(summary), result.stderr)
         self.assertIn(self.trace.name, result.stderr)
 
+    def test_cli_rejects_a_summary_whose_window_disagrees_with_the_trace(self):
+        summaries = Path(self.directory.name) / "aps5-summary.jsonl"
+        command = [sys.executable, trace_digest.__file__, str(self.trace), "--json"]
+        for marker, ms, code in [(None, 35.0, 0), (40000.5, 40.0, 0), (40000.5, 40.001, 0),
+                                 (40000.5, 39.999, 2), (40000.5, 35.0, 2)]:
+            with self.subTest(marker=marker, ms=ms):
+                events = EVENTS if marker is None else EVENTS + [{"name": "present window end", "ph": "i", "ts": marker}]
+                with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
+                    json.dump({"traceEvents": events}, handle)
+                summaries.write_text(json.dumps(dict(SUMMARY, window=dict(SUMMARY["window"], ms=ms))) + "\n", encoding="utf-8")
+                for extra in ([], ["--summary", str(summaries)], ["--budget-ms", "16"]):
+                    result = subprocess.run(command + extra, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    if code:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(str(summaries), result.stderr)
+                        self.assertIn(self.trace.name, result.stderr)
+
     def test_frames_end_at_the_window(self):
         result = self.result()
         self.assertEqual(result["frames"], 3)
@@ -2030,7 +2048,7 @@ class IntervalDigestTests(unittest.TestCase):
             self.assertEqual(trace_digest.main([str(self.path)]), 0)
         text = output.getvalue()
         self.assertIn("**4 intervals**, 0.000 to 120.500 s, 7200 presents", text)
-        self.assertIn("| 2 | 30.000-60.500 (dropped) | 1800 | 16.6 | 18.0 | 40.0 | 45.0 | 10.0 | 50 % | Driver.Packet 7.0 |", text)
+        self.assertIn("| 2 | 30.000-60.500 (dropped) | 1800 | 16.6 | 18.0 | 40.0 | 45.0 | 10.0 | queue worker 0x0 50 % | Driver.Packet 7.0 |", text)
         self.assertIn("p99 ms  +@.+  0-40.0", text)
         self.assertIn("changed at interval 4", text)
         output = io.StringIO()
@@ -2076,7 +2094,7 @@ class IntervalDigestTests(unittest.TestCase):
                 self.assertEqual(len(rows), 3)
                 self.assertTrue(all(line.count("|") == 11 for line in rows), rows)
                 cells = [cell.strip() for cell in rows[2].split("|")[1:-1]]
-                self.assertEqual(cells, ["1", "0.000-30.000", "1800", "16.6", "18.0", "20.0", "25.0", "5.0", "50 %", escaped + " 7.5"])
+                self.assertEqual(cells, ["1", "0.000-30.000", "1800", "16.6", "18.0", "20.0", "25.0", "5.0", "queue worker 0x0 50 %", escaped + " 7.5"])
 
     def test_interval_identity_cannot_create_markdown_sections(self):
         line = interval_line(0.0, 30.0, 20.0, 5.0)
@@ -2561,8 +2579,8 @@ class CpuTimeDigestTests(unittest.TestCase):
         lines = text.splitlines()
         self.assertIn("| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | CPU | busiest worker | largest phase |", lines)
         self.assertIn("|---|---|---|---|---|---|---|---|---|---|---|", lines)
-        self.assertIn("| 1 | 0.000-30.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | 12.2 | 50 % | Driver.Packet 7.0 |", lines)
-        self.assertIn("| 3 | 60.000-90.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | - | 50 % | Driver.Packet 7.0 |", lines)
+        self.assertIn("| 1 | 0.000-30.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | 12.2 | queue worker 0x0 50 % | Driver.Packet 7.0 |", lines)
+        self.assertIn("| 3 | 60.000-90.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | - | queue worker 0x0 50 % | Driver.Packet 7.0 |", lines)
         table = lines.index("**Thread CPU** (ms per present)")
         self.assertEqual(lines[table + 2:table + 7], ["| # | presenter | queue worker 0x0 | shader prepare |", "|---|---|---|---|",
                                                       "| 1 | 0.5 | 3.0 | 3.0 |", "| 2 | 1.0 | - | - |", "| 3 | - | - | - |"])
