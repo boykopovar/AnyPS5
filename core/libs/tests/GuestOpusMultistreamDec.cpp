@@ -108,14 +108,16 @@ int main() {
         state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), 1024 * 1024 * 1024);
     REQUIRE(bytesHugeCap == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
 
-    const int bytesTimeout = sceOpusMultistreamDecDecodeWithPriorityAndTimeout(
-        state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, 0xFFFFFFFFu, nullptr);
-    REQUIRE(bytesTimeout == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
-
-    REQUIRE(ThrowsRuntimeError([&] {
-        sceOpusMultistreamDecDecodeWithPriorityAndTimeout(
-            state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, 1000u, nullptr);
-    }));
+    std::uint32_t batch = 0xA5A5A5A5u;
+    for (const std::uint32_t timeout : {0u, 1000u, 0xFFFFFFFFu}) {
+        const auto& packet = stereoPackets.back();
+        const auto packetBytes = static_cast<std::uint32_t>(packet.size());
+        REQUIRE(sceOpusMultistreamDecDecodeWithPriorityAndTimeout(state.data(), packet.data(), packetBytes, pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, timeout, &batch) ==
+                static_cast<int>(pcm16.size() * sizeof(std::int16_t)));
+        REQUIRE(sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(state.data(), packet.data(), packetBytes, pcmFloat.data(), static_cast<std::int32_t>(pcmFloat.size() * sizeof(float)), 40, timeout, &batch) ==
+                static_cast<int>(pcmFloat.size() * sizeof(float)));
+        REQUIRE(batch == 0xA5A5A5A5u && ChannelRms(pcmFloat, 2, 0, 320) > 0.25 && ChannelRms(pcmFloat, 2, 1, 320) < 0.05);
+    }
 
     std::int32_t finalRange = 0;
     REQUIRE(sceOpusMultistreamDecCtl(state.data(), OPUS_GET_FINAL_RANGE_REQUEST, &finalRange) == 0 && finalRange != 0);
