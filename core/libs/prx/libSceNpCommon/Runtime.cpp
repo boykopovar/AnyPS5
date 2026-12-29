@@ -733,6 +733,27 @@ NpEventFlagObject RequireEventFlagInit(const NpEventFlagObject* self, const char
     return local;
 }
 
+template <typename Field>
+Field* CalloutField(void* base, std::size_t offset) {
+    return reinterpret_cast<Field*>(reinterpret_cast<std::uintptr_t>(base) + offset);
+}
+
+template <typename T>
+bool CopyCalloutIn(T& out, const void* source) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&out, source, sizeof(out));
+    errno = savedErrno;
+    return copied;
+}
+
+template <typename T>
+bool CopyCalloutOut(void* destination, const T& value) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    return copied;
+}
+
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
     NpAllocator callbacks {};
     const int savedErrno = errno;
@@ -1612,75 +1633,121 @@ static void* APS5_VABI CalloutThread(void* arg) {
 
 int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, std::size_t stackSize, int priority,
     KernelCpumask affinity) {
-    if (context->initialized > 0) return NP_ERROR_ALREADY_INITIALIZED;
-    context->stopping = 0;
-    context->pending = nullptr;
-    int result = sceNpMutexInit(&context->mutex, name, 1);
+    int initialized = 0;
+    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) GuestFault_nid_no_patch(__func__);
+    if (initialized > 0) return NP_ERROR_ALREADY_INITIALIZED;
+    const int stopping = 0;
+    NpCallout* pending = nullptr;
+    if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, stopping)), stopping) ||
+        !CopyCalloutOut(CalloutField<NpCallout*>(context, offsetof(NpCalloutContext, pending)), pending))
+        GuestFault_nid_no_patch(__func__);
+    auto* mutex = CalloutField<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
+    auto* cond = CalloutField<PthreadCond>(context, offsetof(NpCalloutContext, cond));
+    auto* thread = CalloutField<Pthread>(context, offsetof(NpCalloutContext, thread));
+    int result = sceNpMutexInit(mutex, name, 1);
     if (result < 0) return result;
-    result = sceNpCondInit(&context->cond, name, 0);
+    result = sceNpCondInit(cond, name, 0);
     if (result >= 0) {
-        result = sceNpCreateThread(&context->thread, CalloutThread, context, priority, stackSize, affinity, name);
+        result = sceNpCreateThread(thread, CalloutThread, context, priority, stackSize, affinity, name);
         if (result >= 0) {
-            context->initialized = 1;
+            initialized = 1;
+            if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), initialized))
+                GuestFault_nid_no_patch(__func__);
             return 0;
         }
-        sceNpCondDestroy(&context->cond);
-
+        sceNpCondDestroy(cond);
     }
-    sceNpMutexDestroy(&context->mutex);
-
+    sceNpMutexDestroy(mutex);
     return result;
 }
 
 void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
-    if (context->initialized == 0) return;
-    if (scePthreadEqual(scePthreadSelf(), context->thread) != 0) {
-        sceNpMutexLock(&context->mutex);
-        sceNpMutexUnlock(&context->mutex);
-        sceNpCondDestroy(&context->cond);
-        sceNpMutexDestroy(&context->mutex);
-        scePthreadDetach(context->thread);
-        context->initialized = 0;
+    NpCalloutContext snapshot{};
+    if (!CopyCalloutIn(snapshot, context)) GuestFault_nid_no_patch(__func__);
+    if (snapshot.initialized == 0) return;
+    auto* mutex = CalloutField<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
+    auto* cond = CalloutField<PthreadCond>(context, offsetof(NpCalloutContext, cond));
+    const int zero = 0;
+    if (scePthreadEqual(scePthreadSelf(), snapshot.thread) != 0) {
+        sceNpMutexLock(mutex);
+        sceNpMutexUnlock(mutex);
+        sceNpCondDestroy(cond);
+        sceNpMutexDestroy(mutex);
+        scePthreadDetach(snapshot.thread);
+        if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), zero))
+            GuestFault_nid_no_patch(__func__);
         calloutContextEnded = true;
         return;
     }
-    sceNpMutexLock(&context->mutex);
-
-    context->stopping = 1;
-    sceNpCondSignal(&context->cond);
-    sceNpMutexUnlock(&context->mutex);
-    sceNpJoinThread(context->thread, nullptr);
-    sceNpCondDestroy(&context->cond);
-    sceNpMutexDestroy(&context->mutex);
-
-    context->initialized = 0;
+    sceNpMutexLock(mutex);
+    const int one = 1;
+    if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, stopping)), one)) {
+        sceNpMutexUnlock(mutex);
+        GuestFault_nid_no_patch(__func__);
+    }
+    sceNpCondSignal(cond);
+    sceNpMutexUnlock(mutex);
+    sceNpJoinThread(snapshot.thread, nullptr);
+    sceNpCondDestroy(cond);
+    sceNpMutexDestroy(mutex);
+    if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), zero))
+        GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* callout, std::uint64_t usec,
     void (APS5_VABI *handler)(void* arg), void* arg) {
-    if (context->initialized == 0) return NP_ERROR_NOT_INITIALIZED;
+    int initialized = 0;
+    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) GuestFault_nid_no_patch(__func__);
+    if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     const std::uint64_t now = ClockUsec();
     const std::uint64_t deadline = usec > UINT64_MAX - now ? UINT64_MAX : now + usec;
-    sceNpMutexLock(&context->mutex);
-
-    for (NpCallout* entry = context->pending; entry != nullptr; entry = entry->next) {
+    auto* mutex = CalloutField<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
+    auto* cond = CalloutField<PthreadCond>(context, offsetof(NpCalloutContext, cond));
+    sceNpMutexLock(mutex);
+    NpCallout* entry = nullptr;
+    if (!CopyCalloutIn(entry, CalloutField<NpCallout*>(context, offsetof(NpCalloutContext, pending)))) {
+        sceNpMutexUnlock(mutex);
+        GuestFault_nid_no_patch(__func__);
+    }
+    while (entry != nullptr) {
         if (entry == callout) {
-            sceNpMutexUnlock(&context->mutex);
-
+            sceNpMutexUnlock(mutex);
             return NP_ERROR_ALREADY_QUEUED;
         }
+        NpCallout entryData{};
+        if (!CopyCalloutIn(entryData, entry)) {
+            sceNpMutexUnlock(mutex);
+            GuestFault_nid_no_patch(__func__);
+        }
+        entry = entryData.next;
     }
-    *callout = {};
-    callout->deadline = deadline;
-    callout->handler = handler;
-    callout->arg = arg;
-    NpCallout** link = &context->pending;
-    while (*link != nullptr && callout->deadline > (*link)->deadline) link = &(*link)->next;
-    callout->next = *link;
-    *link = callout;
-    sceNpCondSignal(&context->cond);
-    sceNpMutexUnlock(&context->mutex);
-
+    NpCallout newCallout{};
+    newCallout.deadline = deadline;
+    newCallout.handler = handler;
+    newCallout.arg = arg;
+    NpCallout** link = CalloutField<NpCallout*>(context, offsetof(NpCalloutContext, pending));
+    NpCallout* current = nullptr;
+    for (;;) {
+        if (!CopyCalloutIn(current, link)) {
+            sceNpMutexUnlock(mutex);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (current == nullptr) break;
+        NpCallout currentData{};
+        if (!CopyCalloutIn(currentData, current)) {
+            sceNpMutexUnlock(mutex);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (newCallout.deadline <= currentData.deadline) break;
+        link = CalloutField<NpCallout*>(current, offsetof(NpCallout, next));
+    }
+    newCallout.next = current;
+    if (!CopyCalloutOut(callout, newCallout) || !CopyCalloutOut(link, callout)) {
+        sceNpMutexUnlock(mutex);
+        GuestFault_nid_no_patch(__func__);
+    }
+    sceNpCondSignal(cond);
+    sceNpMutexUnlock(mutex);
     return 0;
 }
 
@@ -1690,30 +1757,43 @@ int APS5_VABI sceNpCalloutStartOnCtx(NpCalloutContext* context, NpCallout* callo
 }
 
 int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callout, int* wasPending) {
-    if (context->initialized == 0) return NP_ERROR_NOT_INITIALIZED;
+    int initialized = 0;
+    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) GuestFault_nid_no_patch(__func__);
+    if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     if (wasPending != nullptr) {
         const int savedErrno = errno;
         const bool writable = GuestWritable_nid_no_patch(wasPending, sizeof(*wasPending));
         errno = savedErrno;
         if (!writable) return NP_ERROR_INVALID_ARGUMENT;
     }
-    sceNpMutexLock(&context->mutex);
-
+    auto* mutex = CalloutField<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
+    sceNpMutexLock(mutex);
     int removed = 0;
-    for (NpCallout** link = &context->pending; *link != nullptr; link = &(*link)->next) {
-        if (*link != callout) continue;
-        *link = callout->next;
-        removed = 1;
-        break;
+    NpCallout** link = CalloutField<NpCallout*>(context, offsetof(NpCalloutContext, pending));
+    for (;;) {
+        NpCallout* current = nullptr;
+        if (!CopyCalloutIn(current, link)) {
+            sceNpMutexUnlock(mutex);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (current == nullptr) break;
+        NpCallout currentData{};
+        if (!CopyCalloutIn(currentData, current)) {
+            sceNpMutexUnlock(mutex);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (current == callout) {
+            if (!CopyCalloutOut(link, currentData.next)) {
+                sceNpMutexUnlock(mutex);
+                GuestFault_nid_no_patch(__func__);
+            }
+            removed = 1;
+            break;
+        }
+        link = CalloutField<NpCallout*>(current, offsetof(NpCallout, next));
     }
-    sceNpMutexUnlock(&context->mutex);
-    if (wasPending != nullptr) {
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(wasPending, &removed, sizeof(removed));
-        errno = savedErrno;
-        if (!copied) return NP_ERROR_INVALID_ARGUMENT;
-    }
-
+    sceNpMutexUnlock(mutex);
+    if (wasPending != nullptr && !CopyCalloutOut(wasPending, removed)) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
