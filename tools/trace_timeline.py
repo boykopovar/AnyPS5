@@ -1,10 +1,14 @@
 import argparse
+import errno
 import heapq
 import html
+import io
 import math
+import os
 import re
 import sys
 import zlib
+from decimal import Decimal, InvalidOperation, localcontext
 from itertools import chain, islice
 from pathlib import Path
 
@@ -49,8 +53,10 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
             begin = max(ts, start_us)
             end = min(finish, end_us)
             if end > begin:
+                clipped = [edge for edge, cut in (("left", ts < start_us), ("right", finish > end_us)) if cut]
                 yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
-                       "name": slice_name, "depth": depth}
+                       "name": slice_name, "depth": depth, "full_dur": dur,
+                       "clipped": None if not clipped else "both" if len(clipped) == 2 else clipped[0]}
 
 
 def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
@@ -88,7 +94,8 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
         w = max(slice_["dur"] / span * width_px, 1.0)
         x = LABEL_WIDTH + min((slice_["ts"] - start_us) / span * width_px, width_px - w)
         bars.append({"thread": slice_["thread"], "tid": slice_["tid"], "name": slice_["name"],
-                     "ms": slice_["dur"] / 1000.0, "x": x, "w": w,
+                     "ms": slice_["dur"] / 1000.0, "full_ms": slice_["full_dur"] / 1000.0,
+                     "clipped": slice_["clipped"], "x": x, "w": w,
                      "y": row_y[(slice_["thread"], slice_["tid"], slice_["depth"])]})
     return {"threads": threads, "bars": bars, "presents": markers, "left_out": visible - len(kept),
             "width": width_px + LABEL_WIDTH, "height": max(next_y, ROW_HEIGHT)}
@@ -109,7 +116,13 @@ def svg(laid):
     for name, y in laid["threads"]:
         parts.append(f'<text x="2" y="{y + 13}" font-size="11">{escape_text(name)}</text>')
     for bar in laid["bars"]:
-        title = escape_text(f'{bar["name"]} ({bar["ms"]:.3f} ms), tid {bar["tid"]}')
+        if bar["clipped"] is None:
+            label = f'{bar["name"]} ({bar["ms"]:.3f} ms), tid {bar["tid"]}'
+        else:
+            edge = {"left": "its left edge", "right": "its right edge", "both": "both edges"}[bar["clipped"]]
+            label = (f'{bar["name"]} ({bar["ms"]:.3f} ms visible of {bar["full_ms"]:.3f} ms, '
+                     f'clipped at {edge}), tid {bar["tid"]}')
+        title = escape_text(label)
         parts.append(f'<rect x="{bar["x"]:.2f}" y="{bar["y"] + 2}" width="{bar["w"]:.2f}" height="{ROW_HEIGHT - 4}" fill="#4a7fc1"><title>{title}</title></rect>')
     parts.append("</svg>")
     return "".join(parts)
@@ -125,11 +138,18 @@ def page(svg_text, title, notes):
 def nonnegative_number(value):
     try:
         number = float(value)
-    except ValueError:
+        milliseconds = Decimal(value)
+    except (ValueError, InvalidOperation):
         raise argparse.ArgumentTypeError("must be a non-negative number below 1e300")
-    if not math.isfinite(number) or not 0 <= number < 1e300:
+    if not math.isfinite(number) or milliseconds < 0 or number >= 1e300:
         raise argparse.ArgumentTypeError("must be a non-negative number below 1e300")
-    return number
+    return milliseconds
+
+
+def microseconds(milliseconds):
+    with localcontext() as context:
+        context.prec = len(milliseconds.as_tuple().digits)
+        return float(milliseconds.scaleb(3))
 
 
 def positive_integer(value):
@@ -149,6 +169,32 @@ def pixel_width(value):
     return number
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(arguments=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -156,14 +202,14 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("trace", type=Path, help="aps5-trace-*.json.gz or .json")
     parser.add_argument("-o", "--output", type=Path, help="HTML file to write (default: the trace name with .html)")
-    parser.add_argument("--from-ms", type=nonnegative_number, default=0.0, help="start of the window, in ms from the trace start")
+    parser.add_argument("--from-ms", type=nonnegative_number, default=Decimal(0), help="start of the window, in ms from the trace start")
     parser.add_argument("--to-ms", type=nonnegative_number, help="end of the window, in ms (default: the end of the trace)")
     parser.add_argument("--thread", action="append", default=[], metavar="NAME", help="draw only threads with this name; repeat to select several")
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
     trace = trace_digest.load_trace(options.trace, include_batches=False)
-    start_us = options.from_ms * 1000.0
+    start_us = microseconds(options.from_ms)
     if options.to_ms is None:
         end_us = max(chain(
             (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
@@ -172,7 +218,7 @@ def main(arguments=None):
             (ts for _, ts, _ in trace.losses),
         ), default=0.0)
     else:
-        end_us = options.to_ms * 1000.0
+        end_us = microseconds(options.to_ms)
     if options.thread:
         trace.select_threads(options.thread)
     if end_us < start_us:
@@ -194,7 +240,7 @@ def main(arguments=None):
     if output.absolute() == options.trace.absolute() or (output.exists() and output.samefile(options.trace)):
         raise ValueError("output must not overwrite the input trace")
     output.write_text(page(svg(laid), options.trace.name, notes), encoding="utf-8", errors="backslashreplace")
-    print(f"wrote {output}")
+    write_stdout(f"wrote {output}\n")
     return 0
 
 

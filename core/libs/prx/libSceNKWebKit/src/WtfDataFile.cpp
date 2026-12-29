@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/WtfDataFileExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
 
 extern "C" {
 
@@ -18,4 +19,7 @@ void APS5_VABI _ZN3WTF15FilePrintStreamD2Ev(Jsc::WtfAbi::FilePrintStream* self) 
     WtfFilePrintStreamDestroy_nid_no_patch(self);
 }
 
+void APS5_VABI _ZN3WTF11setDataFileEPKc(const char* path) {
+    WtfSetDataFilePath_nid_no_patch(path);
+}
 }

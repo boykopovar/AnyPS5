@@ -1,11 +1,23 @@
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -45,6 +57,31 @@ void CheckFailedRename(const fs::path& directory) {
             "the retried write did not persist both unlocks");
 }
 
+#ifdef _WIN32
+void CheckBriefLock(const fs::path& directory) {
+    constexpr int userId = 0x10000000;
+    constexpr unsigned serviceLabel = 1;
+    NpTrophy2::TrophyStore store(directory);
+    Require(store.Unlock(userId, serviceLabel, 0, 1000), "could not create the record to lock");
+    const HANDLE reader = CreateFileW(store.RecordPath(userId, serviceLabel).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Require(reader != INVALID_HANDLE_VALUE, "could not open the record as another program does");
+    std::thread release([reader] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CloseHandle(reader);
+    });
+    bool unlocked = false;
+    try {
+        unlocked = store.Unlock(userId, serviceLabel, 1, 2000);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+    }
+    release.join();
+    Require(unlocked, "a reader that closed the record soon after lost the unlock");
+    NpTrophy2::TrophyStore reloaded(directory);
+    Require(reloaded.UnlockTick(userId, serviceLabel, 0) == 1000 && reloaded.UnlockTick(userId, serviceLabel, 1) == 2000, "the record does not hold both unlocks");
+}
+#endif
+
 }
 
 int main() try {
@@ -57,6 +94,11 @@ int main() try {
             fs::remove_all(directory, ignored);
         }
     } cleanup{directory};
+#ifdef _WIN32
+    CheckBriefLock(directory);
+    fs::remove_all(directory);
+    fs::create_directory(directory);
+#endif
     CheckFailedRename(directory);
     std::puts("Trophy record write failure tests passed");
     return 0;

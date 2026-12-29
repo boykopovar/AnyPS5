@@ -40,6 +40,8 @@ namespace {
 
 constexpr std::uint32_t OpNop = 0x10;
 constexpr std::uint32_t OpClearState = 0x12;
+constexpr std::uint32_t OpCondExec = 0x22;
+constexpr std::uint32_t ConditionalRangeWords = 0x3fffu;
 constexpr std::uint32_t OpContextControl = 0x28;
 constexpr std::uint32_t OpNumInstances = 0x2f;
 constexpr std::uint32_t OpWriteData = 0x37;
@@ -47,12 +49,13 @@ constexpr std::uint32_t OpWaitRegMem = 0x3c;
 constexpr std::uint32_t OpIndirectBuffer = 0x3f;
 constexpr std::uint32_t IndirectBufferWords = 0xfffffu;
 constexpr std::uint32_t IndirectBufferChain = 1u << 20;
-constexpr std::uint32_t CalledBufferLevels = 2;
+constexpr std::uint32_t CalledBufferLevels = 4;
 constexpr std::uint32_t OpAcquireMem = 0x58;
 constexpr std::uint32_t OpSetContextReg = 0x69;
 constexpr std::uint32_t OpSetShReg = 0x76;
 constexpr std::uint32_t OpSetUconfigReg = 0x79;
 constexpr std::uint32_t OpRewind = 0x59;
+constexpr std::uint32_t RewindValid = 0x80000000u;
 constexpr std::uint32_t OpLoadConstRam = 0x80;
 constexpr std::uint32_t OpWriteConstRam = 0x81;
 constexpr std::uint32_t OpDumpConstRam = 0x83;
@@ -73,12 +76,16 @@ constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
 constexpr std::uint32_t HeaderCountMask = 0x3fffu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
+constexpr std::uint32_t PrepareFlipInterrupt = 0x68750780u;
+constexpr std::uint32_t PrepareFlipLabelInterrupt = 0x68750781u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
 constexpr std::uint32_t WaitMemoryEqual = 0x13u;
 constexpr std::uint32_t MaxCommandBufferBytes = 0x3ffffc;
 constexpr std::int16_t EvfiltGraphicsCore = -14;
 
 constexpr int GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT = static_cast<int>(0x80d11000u);
+constexpr int GNM_ERROR_FLIP_REQUEST_FAILED = static_cast<int>(0x8029000au);
+constexpr int GNM_ERROR_FLIP_RESERVATION_INVALID = static_cast<int>(0x80d11080u);
 constexpr int ComputeQueueInvalidPipe = static_cast<int>(0x80d17000u);
 constexpr int GNM_ERROR_VALIDATION_NOT_ENABLED = static_cast<int>(0x80d13fffu);
 constexpr int GNM_ERROR_CAPTURE_RAZOR_NOT_LOADED = static_cast<int>(0x80d15001u);
@@ -189,6 +196,22 @@ constexpr std::array<std::uint32_t, 98> BaseContextState400 = [] {
     return base;
 }();
 
+constexpr std::array<std::uint32_t, 18> BaseContextState = [] {
+    constexpr auto& neo = GnmNeo::ContextState;
+    static_assert(neo[7] == 0xc0016900u && neo[8] == 0x102u);
+    static_assert(neo[13] == 0xc0026900u && neo[14] == 0xebu && neo[16] == 0xff00u);
+    static_assert(neo[17] == 0xc00d1000u);
+    std::array<std::uint32_t, 18> base{};
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < 13; ++i) base[out++] = neo[i];
+    base[out++] = Header(OpSetContextReg, 2);
+    base[out++] = 0x2aa;
+    base[out++] = 0xff;
+    base[out++] = 0xc00e1000u;
+    base[out++] = neo[18];
+    return base;
+}();
+
 struct FrameStart {
     std::uint32_t words[HwInitPacketWords]{};
     std::uint32_t size = 0;
@@ -280,11 +303,12 @@ void Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packe
 }
 
 void LowerCompute(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packet, std::uint32_t level) {
+    if (Opcode(packet[0]) == OpRewind) return;
     if (Opcode(packet[0]) != OpIndirectBuffer || packet.size() != 4 || (packet[0] & 1u) != 0 || (packet[3] & IndirectBufferChain) != 0) {
         Lower(out, packet);
         return;
     }
-    if (level == CalledBufferLevels) NotImplemented_nid_no_patch("a compute command buffer called more than two levels below the ring");
+    if (level == CalledBufferLevels) NotImplemented_nid_no_patch("a compute command buffer called more than four levels below the ring");
     const std::size_t count = packet[3] & IndirectBufferWords;
     if (count == 0) return;
     const auto* target = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(packet[1] & ~3u) | (static_cast<std::uintptr_t>(packet[2] & 0xffffu) << 32));
@@ -294,7 +318,7 @@ void LowerCompute(std::vector<std::uint32_t>& out, std::span<const std::uint32_t
         const auto called = GnmDriver::PacketAt(words, at, "called compute command buffer");
         at += called.size();
         if (IsFiller(called[0])) continue;
-        if (Opcode(called[0]) == OpRewind) NotImplemented_nid_no_patch("a REWIND packet in a command buffer a compute ring calls");
+        if (Opcode(called[0]) == OpRewind && (called[1] & RewindValid) == 0) NotImplemented_nid_no_patch("a REWIND packet in a command buffer a compute ring calls");
         LowerCompute(out, called, level + 1);
     }
 }
@@ -331,24 +355,51 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             }
         }
     };
+    struct ConditionalRange {
+        std::size_t start;
+        std::size_t sourceEnd;
+    };
+    std::vector<ConditionalRange> ranges;
+    const auto closeRanges = [&](std::size_t draw) {
+        std::erase_if(ranges, [&](const ConditionalRange& range) {
+            if (range.sourceEnd > draw) return false;
+            const auto words = out.size() - range.start;
+            if (range.sourceEnd != draw) throw std::runtime_error("GnmDriver: a conditional execution range ends inside a packet");
+            if (words > ConditionalRangeWords) throw std::runtime_error("GnmDriver: a conditional execution range is too long for the packets AGC runs");
+            out[range.start - 1] = (out[range.start - 1] & ~ConditionalRangeWords) | static_cast<std::uint32_t>(words);
+            return true;
+        });
+    };
     for (std::size_t draw = 0; draw < dcb.size();) {
         const auto packet = PacketAt(dcb, draw, "draw command buffer");
         draw += packet.size();
-        if (IsFiller(packet[0])) continue;
+        if (IsFiller(packet[0])) {
+            closeRanges(draw);
+            continue;
+        }
         switch (Opcode(packet[0])) {
+            case OpCondExec:
+                Lower(out, packet);
+                if (packet.size() == 5) ranges.push_back({out.size(), draw + (packet[4] & ConditionalRangeWords)});
+                break;
             case OpWaitOnCeCounter:
+                if (!ranges.empty()) NotImplemented_nid_no_patch("a constant engine counter inside a conditional execution range");
                 runConstant(true);
                 if (g_constantCounter <= g_drawCounter) throw std::runtime_error("GnmDriver: the draw engine waits on a constant engine counter that is never incremented");
                 break;
             case OpIncrementDeCounter:
+                if (!ranges.empty()) NotImplemented_nid_no_patch("a constant engine counter inside a conditional execution range");
                 ++g_drawCounter;
                 break;
             case OpRewind:
-                NotImplemented_nid_no_patch("a REWIND packet in a submitted draw command buffer");
+                if (packet.size() != 2 || (packet[1] & RewindValid) == 0) NotImplemented_nid_no_patch("a REWIND packet in a submitted draw command buffer");
+                break;
             default:
                 Lower(out, packet);
         }
+        closeRanges(draw);
     }
+    if (!ranges.empty()) throw std::runtime_error("GnmDriver: a conditional execution range exceeds its draw command buffer");
     runConstant(false);
     return out;
 }
@@ -416,9 +467,13 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     const std::uint32_t labelLow = reserve[2];
     const std::uint32_t labelHigh = reserve[3];
     const std::uint32_t labelValue = reserve[4];
-    if (kind != PrepareFlip && kind != PrepareFlipLabel) NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an interrupt flip reservation");
-    const auto bufferLabel = BufferLabel(handle, index);
-    auto* at = Emit(reserve, OpWriteData, {WriteDataToMemory, static_cast<std::uint32_t>(bufferLabel), static_cast<std::uint32_t>(bufferLabel >> 32), 1});
+    if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
+        NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an unknown flip reservation kind");
+    auto* at = reserve;
+    if (static_cast<std::int32_t>(index) >= 0) {
+        const auto bufferLabel = BufferLabel(handle, index);
+        at = Emit(at, OpWriteData, {WriteDataToMemory, static_cast<std::uint32_t>(bufferLabel), static_cast<std::uint32_t>(bufferLabel >> 32), 1});
+    }
     const auto argument = static_cast<std::uint64_t>(flipArg);
     *at++ = AgcDriver::FlipPacketHeader;
     *at++ = handle;
@@ -426,7 +481,7 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     *at++ = flipMode;
     *at++ = static_cast<std::uint32_t>(argument);
     *at++ = static_cast<std::uint32_t>(argument >> 32);
-    if (kind == PrepareFlipLabel) at = Emit(at, OpWriteData, {WriteDataToMemory, labelLow & ~3u, labelHigh, labelValue});
+    if (kind == PrepareFlipLabel || kind == PrepareFlipLabelInterrupt) at = Emit(at, OpWriteData, {WriteDataToMemory, labelLow & ~3u, labelHigh, labelValue});
     Nop(at, static_cast<std::uint32_t>(reserve + FlipReserveWords - at) - 1);
 }
 
@@ -591,6 +646,17 @@ std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState350_nid_disambig1(std:
     return WriteHardwareState(cmd, BaseHardwareState350);
 }
 
+std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
+    if (!cmd) return static_cast<std::uint32_t>(-1);
+    if (size != 0x20u) return 0;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    const void* state = neo ? static_cast<const void*>(GnmNeo::ContextState.data()) : BaseContextState.data();
+    const std::size_t bytes = neo ? sizeof(GnmNeo::ContextState) : sizeof(BaseContextState);
+    const GuestArena::HostWrite scope(cmd, bytes);
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, bytes)) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, state, bytes) ? 0x20u : static_cast<std::uint32_t>(-1);
+}
+
 std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd) return static_cast<std::uint32_t>(-1);
     if (size != HwInitPacketWords) return 0;
@@ -681,8 +747,15 @@ int APS5_VABI sceGnmSubmitAndFlipCommandBuffers(std::uint32_t count, std::uint32
     if (count == 0) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
     if (const int error = CheckSubmission(count, dcbs, dcbBytes, ccbs, ccbBytes)) return error;
     if (dcbBytes[count - 1] < FlipReserveWords * 4) throw std::runtime_error("GnmDriver: the last command buffer has no room for a flip reservation");
+    std::uint32_t* reserve = dcbs[count - 1] + dcbBytes[count - 1] / 4 - FlipReserveWords;
+    if (reserve[0] != PrepareFlipHeader) throw std::runtime_error("GnmDriver: the command buffer does not end with a flip reservation");
+    const std::uint32_t kind = reserve[1];
+    if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
+        return GNM_ERROR_FLIP_RESERVATION_INVALID;
+    if (!VideoOutBufferRegistered_nid_postfix(static_cast<int>(handle), static_cast<int>(index))) return GNM_ERROR_FLIP_REQUEST_FAILED;
+    if (kind == PrepareFlipInterrupt || kind == PrepareFlipLabelInterrupt) NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an interrupt flip reservation kind");
     std::lock_guard lock(g_submitMutex);
-    PatchFlip(dcbs[count - 1] + dcbBytes[count - 1] / 4 - FlipReserveWords, handle, index, flipMode, flipArg);
+    PatchFlip(reserve, handle, index, flipMode, flipArg);
     SubmitLocked(count, dcbs, dcbBytes, ccbs, ccbBytes);
     return 0;
 }
@@ -709,7 +782,7 @@ int APS5_VABI sceGnmAddEqEvent(KernelEqueue eq, std::uint64_t id, void* udata) {
     if (id < ComputePipes)
         return AgcDriverAddQueueRangeEqEvent_nid_postfix(eq, FirstComputeQueue + static_cast<std::uint32_t>(id) * QueuesPerPipe, QueuesPerPipe, static_cast<std::uintptr_t>(id), udata);
     if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for an event other than the graphics end of pipe and the releases of the seven compute pipes");
-    return AgcDriverAddQueueEqEvent_nid_postfix(eq, 0, static_cast<std::uintptr_t>(id), udata);
+    return AgcDriverAddQueueRangeEqEvent_nid_postfix(eq, 0, 1, static_cast<std::uintptr_t>(id), udata);
 }
 
 int APS5_VABI sceGnmDeleteEqEvent(KernelEqueue eq, std::uint64_t id) {
@@ -798,15 +871,20 @@ int APS5_VABI sceGnmDebugHardwareStatus() {
 int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords) {
     std::lock_guard lock(g_ringMutex);
     auto& ring = MappedRing(id, "sceGnmDingDong for a queue id that is not mapped");
-    if (nextOffsetInDwords >= ring.size) NotImplemented_nid_no_patch("sceGnmDingDong with an offset past the end of the ring");
+    const std::uint32_t target = std::min(nextOffsetInDwords, ring.size);
+    const std::uint32_t start = ring.writeOffset % ring.size;
+    std::size_t count = 0;
+    if (ring.writeOffset != target) count = target == ring.size ? ring.size - start : (target + ring.size - start) % ring.size;
     std::vector<std::uint32_t> words;
-    for (auto at = ring.writeOffset; at != nextOffsetInDwords; at = (at + 1) & (ring.size - 1)) words.push_back(ring.words[at]);
+    words.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) words.push_back(ring.words[(start + i) % ring.size]);
     std::vector<std::uint32_t> lowered;
-    for (std::size_t at = 0; at < words.size();) {
-        if (!IsFiller(words[at]) && (words[at] >> 30) == 3 && ((words[at] >> 16) & 0x3fffu) + 2 > words.size() - at)
-            NotImplemented_nid_no_patch("sceGnmDingDong with an offset inside a packet");
+    std::size_t at = 0;
+    for (; at < words.size();) {
+        if (!IsFiller(words[at]) && (words[at] >> 30) == 3 && ((words[at] >> 16) & 0x3fffu) + 2 > words.size() - at) break;
         const auto packet = GnmDriver::PacketAt(words, at, "compute ring");
-        if (!IsFiller(packet[0]) && Opcode(packet[0]) == OpRewind) NotImplemented_nid_no_patch("sceGnmDingDong with a REWIND packet in the ring");
+        if (!IsFiller(packet[0]) && Opcode(packet[0]) == OpRewind && (packet[1] & RewindValid) == 0)
+            NotImplemented_nid_no_patch("sceGnmDingDong with a REWIND packet in the ring");
         at += packet.size();
         if (!IsFiller(packet[0])) LowerCompute(lowered, packet, 0);
     }
@@ -818,8 +896,8 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
         const Packet packet{lowered.data(), static_cast<std::uint32_t>(lowered.size()), 0, {}};
         sceAgcDriverSubmitAcb(FirstComputeQueue + id - 1, &packet);
     }
-    ring.writeOffset = nextOffsetInDwords;
-    *ring.readOffset = nextOffsetInDwords;
+    ring.writeOffset = at == words.size() ? target : (start + static_cast<std::uint32_t>(at)) % ring.size;
+    *ring.readOffset = target;
     return 0;
 }
 
@@ -1024,6 +1102,46 @@ int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(std::ui
 
 int APS5_VABI sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(std::uint64_t, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
     return sceGnmSubmitCommandBuffers(count, dcbs, dcbBytes, ccbs, ccbBytes);
+}
+
+int APS5_VABI sceGnmValidateDisableDiagnostics_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidateDisableDiagnostics2_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidateDispatchCommandBuffers_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidateDrawCommandBuffers_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidateGetDiagnosticInfo_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidateGetDiagnostics_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidateGetVersion_nid_disambig1(void) {
+    return 0;
+}
+
+int APS5_VABI sceGnmValidateOnSubmitEnabled_nid_disambig1(void) {
+    return 0;
+}
+
+int APS5_VABI sceGnmValidateResetState_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
+}
+
+int APS5_VABI sceGnmValidationRegisterMemoryCheckCallback_nid_disambig1(void) {
+    return GNM_ERROR_VALIDATION_NOT_ENABLED;
 }
 
 }

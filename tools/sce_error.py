@@ -1,4 +1,6 @@
 import argparse
+import errno
+import io
 import json
 import os
 import re
@@ -26,6 +28,11 @@ DEFINE_DECL = re.compile(
 )
 ENUM_DECL = re.compile(
     rf"^\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*{VALUE_EXPR}\s*,?\s*$"
+)
+
+SIGNED_DECL = re.compile(
+    r"^\s*(?:(?:inline|static|constexpr|const)\s+)+"
+    r"(?:(?:std::)?int(?:32_t)?\s|auto\s[^=]*=\s*(?:static_cast<\s*(?:std::)?int(?:32_t)?\s*>|\(\s*(?:std::)?int(?:32_t)?\s*\)))"
 )
 
 ERROR_NAME_TOKEN = re.compile(
@@ -92,7 +99,14 @@ def parse_error_code(text):
     if re.fullmatch(r"8[0-9A-Fa-f]{7}", raw):
         return int(raw, 16)
     if re.fullmatch(r"-?[0-9]+", raw):
-        value = int(raw, 10)
+        negative = raw.startswith("-")
+        digits = raw[1:] if negative else raw
+        significant = digits.lstrip("0") or "0"
+        if len(significant) > 10:
+            return None
+        value = int(significant, 10)
+        if negative:
+            value = -value
         if -(1 << 31) <= value < (1 << 32):
             return value & 0xFFFFFFFF
     return None
@@ -151,6 +165,7 @@ def scan_file(path, prx_root, repo_root):
     results = []
     kernel = {}
     for line_no, line in enumerate(text.splitlines(), 1):
+        line = line.partition("//")[0]
         if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
             continue
         match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
@@ -173,7 +188,7 @@ def scan_file(path, prx_root, repo_root):
             continue
         if name.startswith("SCE_KERNEL_ERROR_"):
             kernel[name] = code
-        if not is_error_identifier(name):
+        if not is_error_identifier(name) and SIGNED_DECL.match(line) is None:
             continue
         results.append(ErrorDefinition(code, name, library, rel_path, line_no))
     return results
@@ -276,9 +291,10 @@ def query_code(definitions, code):
     }
 
 
-def query_name(definitions, pattern):
+def query_name(definitions, pattern, *, exact=False):
     needle = pattern.lower()
-    matches = [item for item in definitions if needle in item.name.lower()]
+    matches = [item for item in definitions if item.name == pattern] if exact else [
+        item for item in definitions if needle in item.name.lower()]
     return {
         "kind": "name",
         "query": pattern,
@@ -362,6 +378,32 @@ def render_listing(definitions):
     return "\n".join(lines)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -381,6 +423,7 @@ def main(argv=None):
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively")
     args = parser.parse_args(argv)
 
     facility_filter = None
@@ -402,44 +445,48 @@ def main(argv=None):
     if args.facilities:
         rows = build_facilities(definitions)
         if args.json:
-            print(json.dumps(rows, indent=2))
+            write_stdout(json.dumps(rows, indent=2) + "\n")
         else:
-            print(render_facilities(rows))
+            write_stdout(render_facilities(rows) + "\n")
         return 0
 
     if args.conflicts:
         report = find_conflicts(definitions)
         if args.json:
-            print(json.dumps(report, indent=2))
+            write_stdout(json.dumps(report, indent=2) + "\n")
         else:
-            print(render_conflicts(report))
+            write_stdout(render_conflicts(report) + "\n")
         return 0
 
     if not args.queries:
+        if args.exact_name:
+            parser.error("--exact-name requires a name query")
         if args.library is None and facility_filter is None:
             parser.error("provide a query, --library, --facility, --facilities, or --conflicts")
         if args.json:
-            print(json.dumps([item.to_dict() for item in definitions], indent=2))
+            write_stdout(json.dumps([item.to_dict() for item in definitions], indent=2) + "\n")
         else:
-            print(render_listing(definitions))
+            write_stdout(render_listing(definitions) + "\n")
         return 0
 
     results = []
     for query in args.queries:
         code = parse_error_code(query)
+        if code is None and re.fullmatch(r"-?[0-9]+", query):
+            parser.error("decimal error code must fit in a signed or unsigned 32-bit integer")
         if code is not None:
             results.append(query_code(definitions, code))
         else:
-            results.append(query_name(definitions, query))
+            results.append(query_name(definitions, query, exact=args.exact_name))
 
     if args.json:
-        print(json.dumps(results, indent=2))
+        write_stdout(json.dumps(results, indent=2) + "\n")
     else:
         rendered = [
             render_code_result(item) if item["kind"] == "code" else render_name_result(item)
             for item in results
         ]
-        print("\n\n".join(rendered))
+        write_stdout("\n\n".join(rendered) + "\n")
     return 0
 
 
