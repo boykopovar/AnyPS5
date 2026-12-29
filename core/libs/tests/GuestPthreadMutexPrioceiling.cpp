@@ -329,7 +329,13 @@ static void CheckMutexattrGettersErrno() {
     for (void* pointer : badOutputs) {
         auto* out = static_cast<int*>(pointer);
         RequireErrno([&] { return pthread_mutexattr_getpshared_nid_postfix(&attr, out); }, GUEST_EFAULT);
-        RequireErrno([&] { return pthread_mutexattr_getprotocol_nid_postfix(&attr, out); }, GUEST_EFAULT);
+        if (out == nullptr) {
+            errno = 71;
+            Require(Faults([&] { pthread_mutexattr_getprotocol_nid_postfix(&attr, out); }));
+            Require(errno == 71);
+        } else {
+            RequireErrno([&] { return pthread_mutexattr_getprotocol_nid_postfix(&attr, out); }, GUEST_EFAULT);
+        }
         RequireErrno([&] { return pthread_mutexattr_getprioceiling_nid_postfix(&attr, out); }, GUEST_EFAULT);
         RequireErrno([&] { return pthread_mutexattr_gettype_nid_postfix(&attr, out); }, GUEST_EFAULT);
         RequireErrno([&] { return scePthreadMutexattrGetpshared(&attr, out); }, SCE_KERNEL_ERROR_EFAULT);

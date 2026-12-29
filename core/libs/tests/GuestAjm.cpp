@@ -1948,6 +1948,18 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     const auto retry = RunAacFrames(context, fresh, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
     Require(retry.result == 0 && retry.numFrames == AAC_FRAMES && retried == whole);
     Require(sceAjmInstanceDestroy(context, fresh) == 0);
+
+    constexpr std::uint8_t mono[] = {0xff, 0xf9, 0x4c, 0x60, 0x01, 0x60, 0x00, 0x00, 0xd0, 0x00, 0x07};
+    const std::uint32_t replacement = CreateAac(context, M4AAC_STEREO | M4AAC_NONDELAY, 1, 0);
+    std::array<std::int16_t, AAC_FRAME_SAMPLES> monoPcm{};
+    monoPcm.fill(-1);
+    const auto rejected = RunAacFrames(context, replacement, 0, AAC_STEREO, sizeof(AAC_STEREO), monoPcm.data(), sizeof(monoPcm));
+    Require(rejected.result == 0x10 && rejected.inputConsumed == 0 && rejected.outputWritten == 0 && rejected.totalDecodedSamples == 0);
+    const auto accepted = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
+    Require(accepted.result == 0 && accepted.inputConsumed == sizeof(mono) && accepted.outputWritten == sizeof(monoPcm) && accepted.totalDecodedSamples == AAC_FRAME_SAMPLES);
+    Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
+    Require(sceAjmInstanceDestroy(context, replacement) == 0);
+
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
     Require(noRoom.result == 0x10 && noRoom.inputConsumed == 0 && noRoom.outputWritten == 0);
     const auto partial = RunAacFrames(context, adts, 0, AAC_STEREO, offsets[1] - 1, whole.data(), whole.size() * sizeof(std::int16_t));
@@ -2062,6 +2074,36 @@ std::uint32_t CreateOpus(std::uint32_t context, std::uint64_t encoding = 0) {
     Submit(context, info);
     Require(result[0] == 0);
     return instance;
+}
+
+void TestOpusDecodeSingle(std::uint32_t context) {
+    const auto reference = CreateOpus(context);
+    const auto single = CreateOpus(context);
+    constexpr std::size_t packetSamples = 960 * 2;
+    std::array<std::int16_t, 4 * packetSamples> expected{};
+    DecodeSideband whole{};
+    RunDecode(context, reference, OPUS_STEREO, sizeof(OPUS_STEREO), expected.data(), sizeof(expected), whole);
+    Require(whole.result == 0 && whole.inputConsumed == sizeof(OPUS_STEREO) && whole.outputWritten == sizeof(expected));
+
+    std::size_t offset = 0;
+    for (std::size_t packet = 0; packet < 4; ++packet) {
+        Require(offset + 2 <= sizeof(OPUS_STEREO));
+        const std::size_t bytes = 2 + (OPUS_STEREO[offset] | (std::size_t{OPUS_STEREO[offset + 1]} << 8u));
+        Require(offset + bytes <= sizeof(OPUS_STEREO));
+        std::array<std::uint8_t, 0x40> batch{};
+        std::array<std::int16_t, 2 * packetSamples> pcm{};
+        AjmBatchInfo info{};
+        DecodeSideband decoded{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobDecodeSingle(&info, single, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, pcm.data(), sizeof(pcm), &decoded) == 0);
+        Submit(context, info);
+        Require(decoded.result == 0 && decoded.inputConsumed == static_cast<std::int32_t>(bytes));
+        Require(decoded.outputWritten == packetSamples * sizeof(std::int16_t) && decoded.totalDecodedSamples == (packet + 1) * 960);
+        Require(std::equal(pcm.begin(), pcm.begin() + packetSamples, expected.begin() + packet * packetSamples));
+        offset += bytes;
+    }
+    Require(offset == sizeof(OPUS_STEREO));
+    Require(sceAjmInstanceDestroy(context, single) == 0 && sceAjmInstanceDestroy(context, reference) == 0);
 }
 
 void TestOpusIntegerOutput(std::uint32_t context) {
@@ -4339,6 +4381,7 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, false);
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
+    TestOpusDecodeSingle(context);
     TestOpusIntegerOutput(context);
     TestOpusPacketDuration(context);
     TestDecodeSingle(context);

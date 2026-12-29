@@ -32,6 +32,7 @@
 
 /* Adapted from FreeBSD release/11.4.0 lib/libc/net/rthdr.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/net/rthdr.c */
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -67,6 +68,14 @@ std::uint8_t* CmsgData(GuestCmsghdr* cmsg) {
 
 const std::uint8_t* CmsgData(const GuestCmsghdr* cmsg) {
     return reinterpret_cast<const std::uint8_t*>(cmsg) + CmsgHeaderBytes;
+}
+
+GuestRthdr ReadRthdr(const GuestCmsghdr* cmsg, const char* name) {
+    GuestRthdr header;
+    const auto address = reinterpret_cast<std::uintptr_t>(cmsg);
+    if (address == 0 || address > UINTPTR_MAX - CmsgHeaderBytes) GuestFault_nid_no_patch(name);
+    if (!GuestCopyIn_nid_no_patch(&header, CmsgData(cmsg), sizeof(header))) GuestFault_nid_no_patch(name);
+    return header;
 }
 
 GuestRthdr* Rthdr(void* bytes) {
@@ -142,14 +151,12 @@ extern "C" int APS5_VABI inet6_rthdr_add_nid_postfix(GuestCmsghdr* cmsg, const G
 }
 
 extern "C" int APS5_VABI inet6_rthdr_lasthop_nid_postfix(GuestCmsghdr* cmsg, unsigned int flags) {
-    auto* rthdr = reinterpret_cast<GuestRthdr*>(CmsgData(cmsg));
-    switch (rthdr->ip6r_type) {
-    case Ipv6RthdrTypeZero: {
-        auto* rt0 = reinterpret_cast<GuestRthdr0*>(rthdr);
-        if (rt0->ip6r0_segleft > MaximumRthdr0Segments) return -1;
+    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    switch (rthdr.ip6r_type) {
+    case Ipv6RthdrTypeZero:
+        if (rthdr.ip6r_segleft > MaximumRthdr0Segments) return -1;
         if (flags != Ipv6RthdrLoose) return -1;
         break;
-    }
     default:
         return -1;
     }
@@ -157,27 +164,24 @@ extern "C" int APS5_VABI inet6_rthdr_lasthop_nid_postfix(GuestCmsghdr* cmsg, uns
 }
 
 extern "C" int APS5_VABI inet6_rthdr_segments_nid_postfix(const GuestCmsghdr* cmsg) {
-    const auto* rthdr = reinterpret_cast<const GuestRthdr*>(CmsgData(cmsg));
-    switch (rthdr->ip6r_type) {
-    case Ipv6RthdrTypeZero: {
-        const auto* rt0 = reinterpret_cast<const GuestRthdr0*>(rthdr);
-        if (rt0->ip6r0_len % 2 || 46 < rt0->ip6r0_len) return -1;
-        return static_cast<int>((rt0->ip6r0_len * 8) / InAddr6Bytes);
-    }
+    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    switch (rthdr.ip6r_type) {
+    case Ipv6RthdrTypeZero:
+        if (rthdr.ip6r_len % 2 || 46 < rthdr.ip6r_len) return -1;
+        return static_cast<int>((rthdr.ip6r_len * 8) / InAddr6Bytes);
     default:
         return -1;
     }
 }
 
 extern "C" GuestInAddr6* APS5_VABI inet6_rthdr_getaddr_nid_postfix(GuestCmsghdr* cmsg, int idx) {
-    auto* rthdr = reinterpret_cast<GuestRthdr*>(CmsgData(cmsg));
-    switch (rthdr->ip6r_type) {
+    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        auto* rt0 = reinterpret_cast<GuestRthdr0*>(rthdr);
-        if (rt0->ip6r0_len % 2 || 46 < rt0->ip6r0_len) return nullptr;
-        const int naddr = static_cast<int>((rt0->ip6r0_len * 8) / InAddr6Bytes);
+        if (rthdr.ip6r_len % 2 || 46 < rthdr.ip6r_len) return nullptr;
+        const int naddr = static_cast<int>((rthdr.ip6r_len * 8) / InAddr6Bytes);
         if (idx <= 0 || naddr < idx) return nullptr;
-        return AddressAt(rt0, static_cast<std::size_t>(idx - 1));
+        return reinterpret_cast<GuestInAddr6*>(CmsgData(cmsg) + Rthdr0HeaderBytes) + (idx - 1);
     }
     default:
         return nullptr;
@@ -185,12 +189,11 @@ extern "C" GuestInAddr6* APS5_VABI inet6_rthdr_getaddr_nid_postfix(GuestCmsghdr*
 }
 
 extern "C" int APS5_VABI inet6_rthdr_getflags_nid_postfix(const GuestCmsghdr* cmsg, int idx) {
-    const auto* rthdr = reinterpret_cast<const GuestRthdr*>(CmsgData(cmsg));
-    switch (rthdr->ip6r_type) {
+    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        const auto* rt0 = reinterpret_cast<const GuestRthdr0*>(rthdr);
-        if (rt0->ip6r0_len % 2 || 46 < rt0->ip6r0_len) return -1;
-        const int naddr = static_cast<int>((rt0->ip6r0_len * 8) / InAddr6Bytes);
+        if (rthdr.ip6r_len % 2 || 46 < rthdr.ip6r_len) return -1;
+        const int naddr = static_cast<int>((rthdr.ip6r_len * 8) / InAddr6Bytes);
         if (idx < 0 || naddr < idx) return -1;
         return Ipv6RthdrLoose;
     }

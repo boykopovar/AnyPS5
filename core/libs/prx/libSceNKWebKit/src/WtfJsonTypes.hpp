@@ -78,7 +78,9 @@ template<typename T>
 struct RefPtr {
     T* ptr;
 
-    explicit RefPtr(T* value = nullptr) : ptr(value) {
+    RefPtr() : ptr(nullptr) {}
+
+    explicit RefPtr(T* value) : ptr(value) {
         if (ptr) ++ptr->refCount;
     }
 
@@ -133,10 +135,45 @@ struct ValueVtable {
     std::size_t (APS5_VABI *memoryCost)(const Value*);
 };
 
+struct ValueVtable610 {
+    void (APS5_VABI *completeDestructor)(Value*);
+    void (APS5_VABI *deletingDestructor)(Value*);
+    bool (APS5_VABI *asObject)(Value*, RefPtr<Object>&);
+    bool (APS5_VABI *asArray)(Value*, RefPtr<Array>&);
+    void (APS5_VABI *writeJSON)(const Value*, StringBuilder&);
+    std::size_t (APS5_VABI *memoryCost)(const Value*);
+};
+
+class ValueVtablePointer {
+public:
+    ValueVtablePointer(const void* table = nullptr) : table(table) {}
+
+    explicit operator bool() const { return table != nullptr; }
+    const ValueVtablePointer* operator->() const { return this; }
+
+    void deletingDestructor(Value* self) const { static_cast<const ValueVtable*>(table)->deletingDestructor(self); }
+    RefPtr<Object> asObject(Value* self) const;
+    RefPtr<Array> asArray(Value* self) const;
+    bool HasWriteJSON() const;
+    void writeJSON(const Value* self, StringBuilder& output) const;
+    std::size_t memoryCost(const Value* self) const;
+
+private:
+    const void* table;
+};
+
+template<typename TDispatch>
 struct ValueVtableStorage {
     std::ptrdiff_t offsetToTop;
     const void* typeInfo;
-    ValueVtable dispatch;
+    TDispatch dispatch;
+};
+
+struct ValueVtables {
+    ValueVtableStorage<ValueVtable610> v610;
+    ValueVtableStorage<ValueVtable> v613;
+
+    ValueVtablePointer ForProgram() const;
 };
 
 union ValueData {
@@ -147,7 +184,7 @@ union ValueData {
 };
 
 struct Value {
-    const ValueVtable* vptr;
+    ValueVtablePointer vptr;
     mutable unsigned refCount;
     ValueType valueType;
     ValueData data;
@@ -213,10 +250,19 @@ static_assert(offsetof(ValueVtable, asObjectConst) == 24);
 static_assert(offsetof(ValueVtable, asArray) == 32);
 static_assert(offsetof(ValueVtable, writeJSON) == 40);
 static_assert(offsetof(ValueVtable, memoryCost) == 48);
-static_assert(sizeof(ValueVtableStorage) == 72);
-static_assert(offsetof(ValueVtableStorage, offsetToTop) == 0);
-static_assert(offsetof(ValueVtableStorage, typeInfo) == 8);
-static_assert(offsetof(ValueVtableStorage, dispatch) == 16);
+static_assert(sizeof(ValueVtable610) == 48);
+static_assert(offsetof(ValueVtable610, completeDestructor) == 0);
+static_assert(offsetof(ValueVtable610, deletingDestructor) == 8);
+static_assert(offsetof(ValueVtable610, asObject) == 16);
+static_assert(offsetof(ValueVtable610, asArray) == 24);
+static_assert(offsetof(ValueVtable610, writeJSON) == 32);
+static_assert(offsetof(ValueVtable610, memoryCost) == 40);
+static_assert(sizeof(ValueVtablePointer) == 8);
+static_assert(sizeof(ValueVtableStorage<ValueVtable>) == 72);
+static_assert(offsetof(ValueVtableStorage<ValueVtable>, offsetToTop) == 0);
+static_assert(offsetof(ValueVtableStorage<ValueVtable>, typeInfo) == 8);
+static_assert(offsetof(ValueVtableStorage<ValueVtable>, dispatch) == 16);
+static_assert(offsetof(ValueVtableStorage<ValueVtable610>, dispatch) == 16);
 static_assert(sizeof(ValueData) == 8);
 static_assert(alignof(ValueData) == 8);
 static_assert(sizeof(Value) == 24);

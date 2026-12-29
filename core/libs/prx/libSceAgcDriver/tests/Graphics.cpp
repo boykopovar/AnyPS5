@@ -1,4 +1,6 @@
 #include "AllocationCounter.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -180,6 +182,9 @@ void stateDecodeMessageFreeTests() {
     packed.context[0x1b3] = 2;
     packed.context[0x1b4] = 2;
     noExtra("10_11_11 unorm", packed);
+    auto alphaPacked = packed;
+    alphaPacked.context[0x31c] = (packed.context.at(0x31c) & ~0x7cu) | (8u << 2u);
+    noExtra("10_10_10_2 unorm", alphaPacked);
     for (std::uint32_t i = 0; i < 4; ++i) packed.context[0x105 + i] = 0;
     packed.context[0x1e0] = 0x40050504u;
     noExtra("blended 10_11_11 unorm", packed);
@@ -4752,6 +4757,67 @@ void gcnColorSliceTests() {
     expectFailure([&] { static_cast<void>(DecodeColorBuffer(queue.context, 0)); }, "the color view ends before its first slice");
 }
 
+void gcnInstanceStepRateTests() {
+    using AgcDriver::Graphics::DecodeShaderStages;
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    struct Restore {
+        ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } restore;
+    const auto legacy = [](std::uint32_t components) {
+        auto queue = makeState();
+        queue.context[0x2d5] = 0;
+        queue.shader[0x4a] = components << 24u;
+        return queue;
+    };
+    Require(DecodeShaderStages(legacy(1)).legacyVertex && DecodeShaderStages(legacy(1)).instanceStepRate == 1u, "a PS4 vertex program without VGT_INSTANCE_STEP_RATE_0 does not step once per instance");
+    for (const std::uint32_t rate : {1u, 2u, 3u, 0xffffffffu}) {
+        for (const std::uint32_t components : {1u, 2u, 3u}) {
+            auto queue = legacy(components);
+            queue.context[0x2a8] = rate;
+            const auto stages = DecodeShaderStages(queue);
+            Require(stages.legacyVertex && stages.instanceStepRate == rate, "a PS4 vertex program that reads its instance does not take VGT_INSTANCE_STEP_RATE_0");
+            AgcDriver::Graphics::State state{};
+            state.stages = stages;
+            ShaderRecompiler::ShaderVertexStageInfo vertex{};
+            AgcDriver::Graphics::ApplyInstanceStepRate(state, vertex);
+            Require(vertex.instanceStepRate == rate, "the vertex stage info does not carry VGT_INSTANCE_STEP_RATE_0");
+        }
+    }
+    auto unread = legacy(0);
+    unread.context[0x2a8] = 0;
+    unread.context[0x2a9] = 5;
+    Require(DecodeShaderStages(unread).instanceStepRate == 1u, "a PS4 vertex program that reads no instance takes the instance step rates");
+    auto zero = legacy(1);
+    zero.context[0x2a8] = 0;
+    expectFailure([&] { static_cast<void>(DecodeShaderStages(zero)); }, "GCN vertex instance step rate 0 of VGT_INSTANCE_STEP_RATE_0 is not implemented");
+    auto second = legacy(1);
+    second.context[0x2a9] = 4;
+    Require(DecodeShaderStages(second).instanceStepRate == 1u, "a PS4 vertex program that reads one instance VGPR refuses VGT_INSTANCE_STEP_RATE_1");
+    for (const std::uint32_t components : {2u, 3u}) {
+        auto queue = legacy(components);
+        queue.context[0x2a8] = 2;
+        queue.context[0x2a9] = 4;
+        expectFailure([&] { static_cast<void>(DecodeShaderStages(queue)); }, "GCN vertex instance step rates other than 1 in VGT_INSTANCE_STEP_RATE_1 are not implemented");
+    }
+    AgcDriver::Graphics::State agc{};
+    agc.stages.instanceStepRate = 2;
+    ShaderRecompiler::ShaderVertexStageInfo vertex{};
+    vertex.instanceStepRate = 7;
+    AgcDriver::Graphics::ApplyInstanceStepRate(agc, vertex);
+    Require(vertex.instanceStepRate == 1u, "a vertex program outside the PS4 legacy path takes an instance step rate");
+    ShaderRecompiler::RecompileRequest request{};
+    const std::array<std::uint32_t, 1> code{0xbf810000u};
+    request.shader = {ShaderRecompiler::ShaderStage::Vertex, 0x30000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+    const auto unitHash = ShaderRecompiler::RecompileCacheKey::ContextHash(request);
+    request.context.vertex->instanceStepRate = 3;
+    Require(ShaderRecompiler::RecompileCacheKey::ContextHash(request) != unitHash, "VGT_INSTANCE_STEP_RATE_0 does not key the vertex program's variant");
+    const ShaderRecompiler::RequestSerializer serializer;
+    const auto back = serializer.Deserialize(serializer.Serialize(request));
+    Require(back.request.context.vertex->instanceStepRate == 3u && back.vertex->instanceStepRate == 3u, "VGT_INSTANCE_STEP_RATE_0 did not survive request serialization");
+}
+
 void cmaskTests() {
     using AgcDriver::Graphics::DecodeColorBuffer;
     using AgcDriver::Graphics::CmaskLayout;
@@ -5881,7 +5947,13 @@ void multisampleTests() {
     const auto eliminatePass = DecodeColorMetadataPass(queue);
     Require(eliminatePass.has_value() && eliminatePass->mode == ColorMetadataPass::Mode::EliminateFastClear && eliminatePass->targets.size() == 1 && eliminatePass->targets[0].samples == 4 && eliminatePass->targets[0].cmaskAddress == cmaskAddress && eliminatePass->targets[0].cmaskFastClear && eliminatePass->targets[0].dccAddress != 0, "a fast-clear eliminate of a 4x multisampled target with CMASK and DCC did not decode");
     queue.context[0x202] = 0x00cc0060;
-    expectFailure([&] { DecodeColorMetadataPass(queue); }, "CB DCC decompress over a multisampled color target");
+    const auto decompressPass = DecodeColorMetadataPass(queue);
+    Require(decompressPass.has_value() && decompressPass->mode == ColorMetadataPass::Mode::DccDecompress && decompressPass->targets.size() == 1 && decompressPass->targets[0].samples == 4 && decompressPass->targets[0].dccAddress != 0, "a DCC decompress of a 4x multisampled target did not decode");
+    queue = multisampled();
+    queue.context[0x2f8] = 0;
+    queue.context[0x0] = 0;
+    queue.context[0x202] = 0x00cc0060;
+    expectFailure([&] { DecodeColorMetadataPass(queue); }, "DCC decompress of a multisampled target without a DCC address");
     queue = makeState();
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0050;
@@ -9307,6 +9379,48 @@ void dispatchMoveTests() {
         auto shaped = relocated;
         shaped.bindings[0].guestDescriptor.resize(4);
         refuses(shaped, 0, Refusal::Shape, "a dispatch with another binding shape was served");
+
+        const auto withEmpty = [&](std::array<std::uint32_t, 4> second) {
+            auto program = built;
+            std::copy(second.begin(), second.end(), program.bindings[0].guestDescriptor.begin() + 4);
+            return program;
+        };
+        const auto emptyBase = [&](const void* where) {
+            auto words = vsharp(where, 0);
+            return std::array<std::uint32_t, 4>{words[0], words[1], words[2], words[3]};
+        };
+        const auto builtEmpty = withEmpty(emptyBase(guestMovedFirst.data()));
+        const CompiledShader builtEmptyShader{ShaderRecompiler::ShaderStage::Compute, &builtEmpty, 0};
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        ShaderResources emptyResources(context, builtEmptyShader);
+        auto movedEmpty = withEmpty(emptyBase(guestMovedSecond.data()));
+        const CompiledShader movedEmptyShader{ShaderRecompiler::ShaderStage::Compute, &movedEmpty, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) == ShaderResources::ContentKey(movedEmptyShader, false, true), "moving the base of an empty buffer changed the movable content key");
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, false) != ShaderResources::ContentKey(movedEmptyShader, false, false), "the fixed content key ignored a moved empty buffer");
+        ShaderResources::MoveProof emptyProof;
+        const auto sameEmpty = emptyResources.MovedDispatchBuffers(movedEmptyShader, &recorder, 0, emptyProof);
+        Require(sameEmpty.has_value() && sameEmpty->empty() && emptyProof.refusal == Refusal::None, "an empty buffer with another base was not an exact hit");
+        auto zeroBase = withEmpty(emptyBase(guestMovedSecond.data()));
+        zeroBase.bindings[0].guestDescriptor[4] = 0;
+        zeroBase.bindings[0].guestDescriptor[5] = 0;
+        zeroBase.bindings[0].guestDescriptor[6] = 16;
+        const CompiledShader zeroBaseShader{ShaderRecompiler::ShaderStage::Compute, &zeroBase, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) == ShaderResources::ContentKey(zeroBaseShader, false, true), "an empty buffer with a zero base and another size changed the movable content key");
+        emptyProof = {};
+        const auto sameZeroBase = emptyResources.MovedDispatchBuffers(zeroBaseShader, &recorder, 0, emptyProof);
+        Require(sameZeroBase.has_value() && sameZeroBase->empty() && emptyProof.refusal == Refusal::None, "an empty buffer with a zero base and another size was not an exact hit");
+        auto filled = withEmpty(emptyBase(guestMovedFirst.data()));
+        const auto realWords = vsharp(guestMovedSecond.data(), 24);
+        std::copy(realWords.begin(), realWords.end(), filled.bindings[0].guestDescriptor.begin() + 4);
+        const CompiledShader filledShader{ShaderRecompiler::ShaderStage::Compute, &filled, 0};
+        Require(ShaderResources::ContentKey(builtEmptyShader, false, true) != ShaderResources::ContentKey(filledShader, false, true), "a filled buffer matched the movable content key of an empty one");
+        ShaderResources::MoveProof refusedEmpty;
+        const auto missing = emptyResources.MovedDispatchBuffers(filledShader, &recorder, 0, refusedEmpty);
+        Require(!missing.has_value() && refusedEmpty.refusal == Refusal::NotGuest, "an empty buffer template accepted a filled buffer");
+        ShaderResources filledResources(context, filledShader);
+        refusedEmpty = {};
+        const auto dropped = filledResources.MovedDispatchBuffers(builtEmptyShader, &recorder, 0, refusedEmpty);
+        Require(!dropped.has_value() && refusedEmpty.refusal == Refusal::Written, "a filled buffer template accepted an emptied buffer");
         recorder.Sync();
     }
     {
@@ -9543,6 +9657,35 @@ void resourceTests() {
         return descriptor;
     };
     expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record runs 8 bytes into the render target");
+    const auto swizzledBefore = [&] {
+        auto descriptor = vsharp(reinterpret_cast<const void*>(state.color.address - 64u), 4u);
+        descriptor[1] |= (16u << 16u) | 0x80000000u;
+        descriptor[3] = (descriptor[3] & ~(3u << 28u)) | (3u << 21u);
+        return descriptor;
+    };
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {false}; }), "a read-only swizzled V# whose records end at the render target");
+    {
+        mock = MockVulkan{};
+        auto color = state.color;
+        color.address += 0x10000000u;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {true}; }));
+        const AgcDriver::Graphics::ShaderResources resources(mockContext(), vertex, fragment, color, state.color.address, 64u);
+    }
+    Require(mock.live == 0, "a written swizzled V# whose records end at the index buffer leaked Vulkan objects");
+    {
+        mock = MockVulkan{};
+        auto color = state.color;
+        color.address += 0x10000000u;
+        auto rangeContext = mockContext();
+        rangeContext.limits.maxStorageBufferRange = 64u;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {false}; }));
+        const AgcDriver::Graphics::ShaderResources resources(rangeContext, vertex, fragment, color, 0, 0);
+    }
+    Require(mock.live == 0, "a swizzled V# whose extended tail exceeds maxStorageBufferRange leaked Vulkan objects");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {true}; }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "aliases the render target");
@@ -12331,6 +12474,99 @@ void staticDiscardPipelineTests() {
     }
     ClearPipelineLibraries(context.device);
     Require(mock.live == 0, "static discard pipeline tests leaked Vulkan objects");
+}
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::shared_ptr<const ShaderRecompiler::RecompileResult> PatchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
+        return Driver::patchDataWords(variant, words);
+    }
+};
+
+}
+
+namespace {
+
+void relocatedStageInputTests() {
+    using namespace AgcDriver::Graphics;
+    using ShaderRecompiler::ShaderStage;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-relocated-stage-inputs-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_INPUTS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_INPUTS", "1", 1);
+#endif
+    Require(PipelineInputsEnabled(), "the input store is disabled for the relocated stage fixture");
+    std::filesystem::create_directories(PipelineInputsPath().parent_path());
+    const auto replay = StartPipelineJournalReplay({}, 0x5eed'0000'0000'0004ull, {});
+    Require(replay != nullptr, "the replay of the absent journal did not start");
+    replay->Wait();
+
+    const std::array code{0xbf810000u};
+    const std::array memory{ShaderRecompiler::MemoryRegion{0x3000, std::as_bytes(std::span(code))}};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderStage::Vertex, 0x3000, code, 0, {}};
+    request.context.waveSize = 32;
+    request.graphics.emplace();
+    auto compiled = std::make_shared<ShaderRecompiler::RecompileResult>();
+    compiled->runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    compiled->spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 1u, 0u};
+    compiled->bindings.emplace_back().guestDescriptor = std::vector<std::uint32_t>(8u, 1u);
+    const auto source = RecordGraphicsPipelineStageInput(request, memory, compiled, nullptr);
+    Require(source != nullptr && source != compiled, "the stage was not captured with its request");
+
+    AgcDriver::DriverDetail::DispatchVariant variant;
+    variant.compiled = source;
+    variant.flatBinding = 0;
+    variant.dataPositions = {1u};
+    variant.dataSlots = {3u};
+    const std::vector<std::uint32_t> words{10u, 11u};
+    const auto patched = AgcDriver::DriverDetail::DriverTestAccess::PatchDataWords(variant, words);
+    Require(patched->bindings.front().guestDescriptor == std::vector<std::uint32_t>{1u, 1u, 1u, 11u, 1u, 1u, 1u, 1u}, "a data hit did not take the current data words");
+    variant.descriptorPatches = {{0u, 5u, 77u}};
+    AgcDriver::DriverDetail::Driver::applyShaderDataPatches(variant, &words);
+    Require(!variant.PatchesPending() && variant.compiled != source && variant.compiled->bindings.front().guestDescriptor == std::vector<std::uint32_t>{1u, 1u, 1u, 11u, 1u, 77u, 1u, 1u},
+            "a relocated stage did not take its moved user words and the current data words together");
+    Require(source->bindings.front().guestDescriptor == std::vector<std::uint32_t>(8u, 1u), "patching a stage changed its source");
+
+    const std::shared_ptr<Pipeline> pipeline(std::make_shared<int>(), nullptr);
+    const auto record = [&](const ShaderRecompiler::RecompileResult& program, VkPrimitiveTopology topology) {
+        State state{};
+        state.topology = topology;
+        const std::array<CompiledShader, 1> shaders{{{ShaderStage::Vertex, &program, 0}}};
+        RecordGraphicsPipelineInputs({}, state, {}, PipelineSetLayouts{}, shaders, VK_IMAGE_LAYOUT_GENERAL, pipeline);
+    };
+    record(*patched, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    record(*variant.compiled, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+    FlushPipelineInputs();
+    const auto stored = ReadPipelineInputs(PipelineInputsPath());
+    Require(stored.headerValid && !stored.recordErrors && stored.requests.size() == 1 && stored.graphics.size() == 2, "the two draws did not record one request and two recipes");
+    for (const auto& graphics : stored.graphics) {
+        GraphicsPipelineRecipe recipe;
+        Require(DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && graphics.stages.size() == 1 && graphics.stages.front().request == stored.requests.front().id, "a patched stage lost the request of its source");
+        const bool relocated = recipe.state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        Require(graphics.stages.front().substitution == (relocated ? PipelineInputSubstitution::Copied : PipelineInputSubstitution::None),
+                relocated ? "a relocated stage was recorded as an exact match of its source's request" : "a data hit was recorded as a copied stage");
+    }
 }
 
 void pipelineLibraryNarrowKeyTests() {
@@ -15539,6 +15775,60 @@ OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
     }
     std::erase_if(result.locations, [&](const auto& entry) { return !outputs.contains(entry.first); });
     return result;
+}
+
+void unorm10_10_10_2TargetTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    auto queue = makeState();
+    queue.context[0x31c] = (queue.context.at(0x31c) & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (8u << 2u);
+    queue.context[0x1b3] = 2;
+    queue.context[0x1b4] = 2;
+    struct Order {
+        std::uint32_t mapping;
+        std::uint32_t red;
+        std::uint32_t alpha;
+    };
+    constexpr std::array<Order, 4> orders{{{0xe4u, 0x00000003u, 0xffc00000u}, {0xc6u, 0x003ff000u, 0xffc00000u}, {0x1bu, 0xffc00000u, 0x00000003u}, {0x93u, 0x00000ffcu, 0x00000003u}}};
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        const auto what = "a 10_10_10_2 unorm target with component swap " + std::to_string(swap);
+        auto ordered = queue;
+        ordered.context[0x31c] |= swap << 11u;
+        Require(AgcDriver::Graphics::DrawRejection(ordered, false).empty(), "the draw precheck refused " + what);
+        const auto state = AgcDriver::Graphics::DecodeState(ordered);
+        Require(state.color.format == VK_FORMAT_R32_UINT && state.color.elementBytes == 4 && state.color.componentMapping == orders[swap].mapping && state.color.packing == ColorExportPacking::Unorm10_10_10_2 && state.color.partialWriteMask == 0u && AgcDriver::Graphics::ExportPackings(state)[0] == ColorExportPacking::Unorm10_10_10_2, what + " did not decode as a packed R32_UINT attachment");
+        for (const auto& [targetMask, wordMask] : {std::pair{1u, orders[swap].red}, std::pair{8u, orders[swap].alpha}, std::pair{7u, ~orders[swap].alpha}}) {
+            ordered.context[0x8e] = targetMask;
+            const auto merges = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(ordered));
+            Require(merges.size() == 1u && merges[0].mask == wordMask && merges[0].packing == ColorExportPacking::Unorm10_10_10_2 && merges[0].blendControl == 0u, "CB_TARGET_MASK " + std::to_string(targetMask) + " of " + what + " does not merge its own bits");
+        }
+    }
+    auto changed = queue;
+    for (std::uint32_t i = 0; i < 4; ++i) changed.context[0x105 + i] = 0;
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        changed.context[0x31c] = queue.context.at(0x31c) | (swap << 11u);
+        changed.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(changed).blends[0].blendEnable, "a blend that writes the source into a 10_10_10_2 unorm target with component swap " + std::to_string(swap) + " kept blending");
+        for (const auto control : {0x40010504u, 0x61010001u}) {
+            changed.context[0x1e0] = control;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_10_10_2 unorm color target is unsupported");
+        }
+    }
+    changed = queue;
+    changed.context[0x31c] |= 0x40000u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets");
+    changed = queue;
+    changed.context[0x31c] |= 0x10000000u;
+    changed.context[0x325] = 0x1234;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 10_10_10_2 unorm color targets");
+    changed = queue;
+    changed.context[0x31c] |= 4u << 8u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 8 number type 4");
+
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
+    const auto request = packedExportRequest(queue, state, code);
+    const ShaderRecompiler::RequestSerializer serializer;
+    Require(serializer.Deserialize(serializer.Serialize(request)).request.context.pixel->targetExportPacking == request.context.pixel->targetExportPacking, "the 10_10_10_2 unorm packing was lost in serialization");
 }
 
 void unorm4_4_4_4TargetTests() {
@@ -21525,6 +21815,11 @@ int main(int argc, char** argv) {
             std::cout << "pipeline journal recipe, record and replay tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-inputs-relocated-stage") {
+            relocatedStageInputTests();
+            std::puts("relocated stage input tests passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-narrow-keys") {
             pipelineLibraryNarrowKeyTests();
             pipelineLibraryDynamicDepthBiasTests();
@@ -22046,6 +22341,7 @@ int main(int argc, char** argv) {
         unorm10_11_11TargetTests();
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
+        unorm10_10_10_2TargetTests();
         uintTargetTests();
         sintTargetTests();
         DepthBoundsBiasTests();
@@ -22080,6 +22376,7 @@ int main(int argc, char** argv) {
         metadataPassTests();
         depthCopyPassTests();
         cmaskTests();
+        gcnInstanceStepRateTests();
         gcnColorSliceTests();
         uint16ExportTests();
         uint8x2TargetTests();

@@ -2758,6 +2758,25 @@ int main() {
                 "calculated paths are not committed to the source path slots");
         Require(sceAudioPropagationSystemDestroy(direct.system) == 0, "direct render system destroy");
 
+        std::array<std::vector<float>, 2> directionOutputs;
+        for (const std::size_t aimless : {std::size_t{0}, std::size_t{1}}) {
+            MeasuredRig rig;
+            make(rig, none);
+            rig.pcm[0] = 1.0f;
+            const float direction[4]{aimless != 0 ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f};
+            const AudioPropagation::Attribute attribute{1, 0, direction, sizeof(direction), 0, 0};
+            Require(sceAudioPropagationSourceSetAttributes(rig.source, &attribute, 1) == 0, "source direction");
+            attributes(rig);
+            setPath(rig, 1.0f, 0.5f, 0.0f, 1.0f);
+            for (int frame = 0; frame < 3; ++frame) {
+                render(rig);
+                directionOutputs[aimless].insert(directionOutputs[aimless].end(), rig.out.begin(), rig.out.end());
+            }
+            Require(sceAudioPropagationSystemDestroy(rig.system) == 0, "direction render system destroy");
+        }
+        Require(std::any_of(directionOutputs[0].begin(), directionOutputs[0].end(), [](float sample) { return sample != 0.0f; }), "the source with a direction is audible");
+        Require(directionOutputs[1] == directionOutputs[0], "a source without a direction renders as one inside its inner cone");
+
         MeasuredRig atomicCalc;
         make(atomicCalc, none);
         atomicCalc.pcm[0] = 1.0f;

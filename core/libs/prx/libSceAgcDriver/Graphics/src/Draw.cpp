@@ -625,24 +625,24 @@ std::optional<std::vector<std::byte>> cmaskAfterPendingFills(const Recorder& rec
     auto writes = recorder.PendingWritesOver(address, bytes);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::uint32_t> words(bytes / 4u);
-    std::vector<bool> landed(words.size(), false);
+    std::vector<const Recorder::PendingWrite*> landed(words.size(), nullptr);
     for (const auto& write : writes) {
         const auto from = std::max(write.begin, address) & ~std::uint64_t{3};
         const auto to = std::min(write.end, address + bytes);
         for (auto at = from; at < to; at += 4u) {
             const auto index = static_cast<std::size_t>((at - address) / 4u);
-            if (landed[index]) continue;
+            if (landed[index] != nullptr) continue;
             if (write.word < 0 || at < write.begin || at + 4u > write.end) return std::nullopt;
             words[index] = static_cast<std::uint32_t>(write.word);
-            landed[index] = true;
+            landed[index] = &write;
         }
     }
-    if (std::find(landed.begin(), landed.end(), false) != landed.end()) {
+    if (std::ranges::any_of(landed, [](const auto* write) { return write == nullptr || write->finished; })) {
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return std::nullopt;
         GuestMemory::GuardRead(address, bytes);
         const auto* guest = reinterpret_cast<const volatile std::uint32_t*>(address);
         for (std::size_t index = 0; index < words.size(); ++index) {
-            if (!landed[index]) words[index] = guest[index];
+            if (landed[index] == nullptr || landed[index]->finished) words[index] = guest[index];
         }
     }
     std::vector<std::byte> mask(bytes);
@@ -1408,6 +1408,7 @@ bool ValidationKey(const Context& context, std::span<const CompiledShader> shade
         add(context.viewportIndexLayer);
         add(context.shaderTerminateInvocation);
         add(state.paClVsOutCntl);
+        add(state.stereoViewport);
         add(state.vertexPoints);
         add(state.stages.mesh.has_value());
         if (state.stages.mesh) {
@@ -1623,6 +1624,8 @@ void CheckBufferAliases(const ShaderResources& resources, std::span<const Compil
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+                size = ShaderResources::SwizzledBytesUpTo(descriptor, size, targetAddress);
+                if (written) size = ShaderResources::SwizzledBytesUpTo(descriptor, size, indexAddress);
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
                 Require(!overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the render target");
                 Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
@@ -4142,7 +4145,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
     const auto drawUse = resources.BeginDrawUse(*recorder, false);
-    const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr);
+    const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr, drawUse.get());
     static const bool addressReadPasses = std::getenv("APS5_NO_ADDRESS_READ_PASSES") == nullptr;
     const bool readOnlyBda = addressReadPasses && resources.BdaReadOnly();
     outcome.addressDraw = addressBased;
@@ -5654,6 +5657,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
         else if (!state.rasterizerDiscard && prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
+        KeepDrawnDepthPlanesStale(state.depthWrite, writesStencilTarget(state));
     }
     const auto skipDraw = [&] {
         if (unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
@@ -6705,6 +6709,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     if (recipe.hasDepth && writesDepthTarget(state)) {
         const auto unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+        KeepDrawnDepthPlanesStale(state.depthWrite, writesStencilTarget(state));
     }
     auto framebuffer = recipe.framebuffer.lock();
     if (framebuffer == nullptr || (recipe.hasDepth && framebuffer->DepthReleases() != DepthSurfacesReleased())) {

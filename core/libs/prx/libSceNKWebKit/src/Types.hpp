@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -442,6 +443,7 @@ public:
     Retained<Object> lastMessageName;
     Retained<Object> lastMessageBody;
     bool clientConfigured = false;
+    WKConnectionClientV0 client{};
 };
 
 class MessageListener final : public ObjectOf<ObjectType::MessageListener> {
@@ -522,11 +524,13 @@ public:
     Retained<String> mimeType;
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
+    Retained<URL> lastUnreachableURL;
     Object* page = nullptr;
+    Retained<CertificateInfo> certificateInfo;
     Retained<Data> mainResourceData;
     Retained<Data> webArchive;
-    bool isStopped = false;
     bool hasWebPage = false;
+    InstanceCounter<Frame> counter;
 };
 
 class Navigation final : public ObjectOf<ObjectType::Navigation> {
@@ -594,24 +598,6 @@ public:
     std::optional<std::uint16_t> port;
     bool protocolNull = false;
     bool hostNull = false;
-};
-
-class ResourceCacheManager final : public ObjectOf<ObjectType::CacheManager> {
-public:
-    std::uint32_t lastCachesCleared = 0;
-    bool clearedAll = false;
-    std::vector<std::string> origins;
-
-    void ClearAll(std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        clearedAll = true;
-        origins.clear();
-    }
-
-    void ClearForOrigin(const std::string& origin, std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        std::erase(origins, origin);
-    }
 };
 
 class View final : public ObjectOf<ObjectType::View> {

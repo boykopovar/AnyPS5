@@ -144,6 +144,7 @@ struct BufferAttributeGroup {
     int category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
     bool occupied = false;
     bool ps4 = false;
+    bool hmd2 = false;
     uint32_t ps4Pitch = 0;
 };
 

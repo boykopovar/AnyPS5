@@ -632,8 +632,7 @@ bool HasHexadecimalPrefix(const char* text, const char* parsedEnd) {
 double SonyStrtodHost_nid_no_patch(const char* str, char** end) {
     char* parsedEnd = nullptr;
     const double value = ParseFloatHost<double>(str, &parsedEnd, std::strtod);
-    const double magnitude = value < 0 ? -value : value;
-    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && value != 0 && magnitude < std::numeric_limits<double>::min()) errno = ERANGE;
+    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && std::fpclassify(value) == FP_SUBNORMAL) errno = ERANGE;
     SonyStoreHostEnd(end, parsedEnd);
     return value;
 }
