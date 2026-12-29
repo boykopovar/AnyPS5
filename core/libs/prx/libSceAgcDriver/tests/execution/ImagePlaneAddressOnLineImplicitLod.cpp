@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -159,6 +160,12 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_
         Require(bytes > 0u && bytes <= fragment.layout.pushConstantSizeBytes, "the fixture's complete image data does not fit its fragment slot");
         Require(full.pushConstants.size() == bytes && !hasShaderDataBinding(full), "image metadata that fits the fragment slot must use push constants");
         fragment.layout.pushConstantSizeBytes = bytes - sizeof(std::uint32_t);
+        if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
+            const auto withoutState = ShaderRecompiler::Recompile(fragment);
+            const auto remaining = static_cast<std::uint32_t>(withoutState.pushConstants.size());
+            Require(remaining > 0u && remaining < bytes && !hasShaderDataBinding(withoutState), "image metadata must fit the fragment slot without the run-time sampled image state");
+            fragment.layout.pushConstantSizeBytes = remaining - sizeof(std::uint32_t);
+        }
     }
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
     Require(!target.registrationModules || pixelResult.registrationModule, "line swizzle did not exercise its requested registration module");

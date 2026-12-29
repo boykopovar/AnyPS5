@@ -493,10 +493,19 @@ class Main(unittest.TestCase):
         return build_changed_guest_tests.main([str(build), str(changed)])
 
     def test_both_windows_steps_use_the_verdict_selection(self):
+        fixture = self.target("fixture", "SHARED_LIBRARY")
+        fixture["artifacts"] = [{"path": "modules/fixture.prx"}]
+        unrelated = self.target("unrelated", "MODULE_LIBRARY")
+        unrelated["artifacts"] = [{"path": "modules/unrelated.prx"}]
         build = self.fixture([
             self.target("guest_np_common_tests", fragment="libc.prx"),
             self.target("guest_pad_tests", fragment="libc.prx"),
+            fixture, unrelated,
         ])
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test(cleanup "cmake" "-DLIB={build.as_posix()}/modules/fixture.prx" "-P" "cleanup.cmake")\n'
+            f'add_test(guest_pad "{build.as_posix()}/tests/guest_pad_tests.exe" "{build.as_posix()}/modules/unrelated.prx")\n',
+            encoding="utf-8")
         root = Path(self.temporary.name)
         fragment = root / ChangedCTestVerdicts.fragment
         fragment.parent.mkdir(parents=True)
@@ -516,8 +525,10 @@ class Main(unittest.TestCase):
                 selections.append(Path(command[command.index("-I") + 1]).read_text())
             if "--show-only=json-v1" in command:
                 listing = json.loads(self.listing())
+                listing["tests"][0]["properties"] = [{"name": "FIXTURES_REQUIRED", "value": ["modules"]}]
+                listing["tests"].append({"name": "cleanup", "properties": [{"name": "FIXTURES_CLEANUP", "value": ["modules"]}]})
                 if "-I" in command:
-                    listing["tests"] = listing["tests"][:1]
+                    listing["tests"] = [listing["tests"][0], listing["tests"][-1]]
                 return run_result(json.dumps(listing))
             return run_result()
 
@@ -533,7 +544,7 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(selections, ["0,0,0,1\n"])
         builds = [cmd[cmd.index("--target") + 1:] for cmd in commands if cmd[0] == "cmake"]
-        self.assertEqual(builds, [["libs"], ["guest_np_common_tests"]])
+        self.assertEqual(builds, [["libs"], ["fixture", "guest_np_common_tests"]])
 
     def test_mixed_argument_bearing_and_argumentless_tests_all_run(self):
         build = self.fixture([
@@ -1115,9 +1126,9 @@ int main(int argc, char **argv) {
             f'add_test("ordered" "{build.as_posix()}/tests/ordered_tests.exe")\n', encoding="utf-8")
         root, targets = build_changed_guest_tests.host_only.read_reply(build.resolve())
         self.assertEqual(build_changed_guest_tests.core_lib_test_targets(root, targets, [source]), [])
-        cases, required = build_changed_guest_tests.shared_library_test_inputs(build, root, targets, [source])
-        self.assertEqual(cases, {"windows_crash_text", "windows_crash_in_page"})
-        self.assertEqual(required, {"libc", "windows_crash_text_tests"})
+        required = build_changed_guest_tests.shared_library_test_inputs(build, root, targets, [source])
+        self.assertEqual(required, {"windows_crash_text": {"libc", "windows_crash_text_tests"},
+                                    "windows_crash_in_page": {"libc", "windows_crash_text_tests"}})
 
     def test_a_product_source_change_builds_only_its_owning_library(self):
         product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
