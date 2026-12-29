@@ -987,6 +987,22 @@ class FocusedInputEdgeTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, f"identity.*{field}"):
                             performance_bisect.sample_summary(path, "PPSA00000", GOOD)
 
+    def test_sample_rejects_missing_catalog_content_and_keeps_older_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = self.sample_fixture()
+            title = summary["titles"]["PPSA00000"]
+            self.assertEqual(performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)["fps"], 60.0)
+            title["missing_content"] = []
+            performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            title["missing_content"] = ["pak/pak0.pak", "data/level.bin"]
+            with self.assertRaisesRegex(ValueError, "did not load its catalog content: pak/pak0.pak, data/level.bin"):
+                performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            for malformed in ("pak0.pak", None, [""], [3], [" \t"], [["pak0.pak"]]):
+                with self.subTest(missing=malformed), self.assertRaisesRegex(ValueError, "missing_content must be a list"):
+                    title["missing_content"] = malformed
+                    performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+
     def test_sample_requires_content_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

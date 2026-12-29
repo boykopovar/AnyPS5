@@ -131,6 +131,11 @@ def sample_summary(path, title_id, commit):
     content_version = identity["content_version"]
     if not isinstance(content_version, str) or not content_version.strip():
         raise ValueError(f"{path}: measurement is missing a valid content version")
+    missing = title.get("missing_content", [])
+    if not isinstance(missing, list) or not all(isinstance(entry, str) and entry.strip() for entry in missing):
+        raise ValueError(f"{path}: title {title_id} missing_content must be a list of catalog entry names")
+    if missing:
+        raise ValueError(f"{path}: title {title_id} did not load its catalog content: {', '.join(missing)}")
     queued = run.get("pad_queued_s")
     if "pad_queued_s" not in run:
         identity["pad_timeline"] = "none"
