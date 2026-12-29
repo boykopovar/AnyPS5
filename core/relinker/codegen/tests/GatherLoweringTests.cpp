@@ -70,12 +70,15 @@ void decoding() {
     for (const Bytes bytes : {encode(kForms[0], true, {1, 1, 2, 0, 0, 0}), encode(kForms[0], true, {1, 2, 1, 0, 0, 0}), encode(kForms[0], true, {1, 2, 2, 0, 0, 0}),
              Bytes{0xC4, 0xE2, 0x75, 0x90, 0x00}, Bytes{0xC4, 0xE2, 0x75, 0x90, 0x05, 0x10, 0x00, 0x00, 0x00}, Bytes{0xC4, 0xE2, 0x75, 0x90, 0xC1}, Bytes{0xC4, 0xE2, 0x75, 0x94, 0x04, 0x08}, Bytes{0x90}})
         require(!Codegen::DecodeGather(bytes.data(), bytes.size()), "an undefined or unrelated instruction was decoded as a gather");
-    for (const Bytes bytes : {Bytes{0xC4, 0xE2, 0x75, 0x90, 0x04, 0x10, 0x90}, Bytes{0x67, 0xC4, 0xE2, 0x75, 0x90, 0x04, 0x10}}) {
-        bool rejected = false;
-        try { (void)Codegen::DecodeGather(bytes.data(), bytes.size()); }
-        catch (const Codegen::CodegenException&) { rejected = true; }
-        require(rejected, "a gather with trailing bytes or 32-bit addressing was accepted");
-    }
+    const Bytes trailing{0xC4, 0xE2, 0x75, 0x90, 0x04, 0x10, 0x90};
+    bool rejected = false;
+    try { (void)Codegen::DecodeGather(trailing.data(), trailing.size()); }
+    catch (const Codegen::CodegenException&) { rejected = true; }
+    require(rejected, "a gather with trailing bytes was accepted");
+
+    const Bytes address32{0x67, 0xC4, 0xE2, 0x75, 0x90, 0x04, 0x10};
+    const auto decoded32 = Codegen::DecodeGather(address32.data(), address32.size());
+    require(decoded32 && decoded32->Memory.Prefixes == Bytes{0x67}, "a gather with 32-bit addressing was not decoded");
 }
 
 void matching() {
@@ -86,6 +89,10 @@ void matching() {
         require(!intel->Match(bytes.data(), bytes.size()), std::string("Intel mode lowered ") + form.Name);
         const auto match = avx->Match(bytes.data(), bytes.size());
         require(match && match->InstructionName == form.Name && match->Lowering == Codegen::Amd64OnlyLowering::Trampoline && match->RelocatableWindow, std::string("AVX mode did not lower ") + form.Name + " through a movable stub");
+        Bytes prefixed32{0x67};
+        prefixed32.insert(prefixed32.end(), bytes.begin(), bytes.end());
+        const auto match32 = avx->Match(prefixed32.data(), prefixed32.size());
+        require(match32 && match32->InstructionName == form.Name && match32->Lowering == Codegen::Amd64OnlyLowering::Trampoline, std::string("AVX mode did not lower 32-bit addressed ") + form.Name);
     }
 }
 

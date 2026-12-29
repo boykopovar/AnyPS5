@@ -4,6 +4,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
+#include <array>
+#include <functional>
 #include <set>
 
 namespace AgcDriver::Graphics {
@@ -22,12 +24,13 @@ void LogComputePipelineBuildStart(const ShaderRecompiler::RecompileResult& shade
 // the batch completes, so a recorded draw keeps the object (Recorder::Keep) like its pipeline.
 class Framebuffer {
 public:
-    Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers = 1);
+    Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers = 1, std::uint64_t depthReleases = 0);
     ~Framebuffer();
     Framebuffer(const Framebuffer&) = delete;
     Framebuffer& operator=(const Framebuffer&) = delete;
     VkFramebuffer Handle() const { return framebuffer; }
     std::span<const VkImageView> Views() const { return views; }
+    std::uint64_t DepthReleases() const { return depthReleases; }
     // Forgets the handle without destroying it (the device it belongs to is already gone).
     void Abandon() noexcept;
 
@@ -35,6 +38,7 @@ private:
     Context context;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     std::vector<VkImageView> views;
+    std::uint64_t depthReleases;
 };
 
 // The shader modules, layout, render pass and VkPipeline of one draw configuration. Viewport,
@@ -94,7 +98,6 @@ private:
         std::vector<bool> owned;
         VkExtent2D extent;
         std::uint32_t layers = 1;
-        std::uint64_t depthReleases = 0;
         std::shared_ptr<Framebuffer> framebuffer;
     };
     void release() noexcept;
@@ -169,6 +172,30 @@ struct PipelineStoreCounters {
     std::uint64_t bound = 0;
 };
 PipelineStoreCounters PipelineStoreTotals();
+enum class HandoverRefusal : std::size_t { Unready, TessellationGeometry, MeshLayerWindows, StencilReplay, EarlyTestsSampleMask, ProxiedFormat, DeferredBuild, Unkeyed, Unpredictable, Retired, Count };
+struct HandoverPipelineCounters {
+    std::uint64_t requested = 0;
+    std::uint64_t resident = 0;
+    std::uint64_t inFlight = 0;
+    std::uint64_t saturated = 0;
+    std::uint64_t prebuilt = 0;
+    std::uint64_t dropped = 0;
+    std::uint64_t memoryRefused = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t joined = 0;
+    std::uint64_t joinFailed = 0;
+    std::uint64_t takenOver = 0;
+    std::uint64_t createdAtUse = 0;
+    std::uint64_t createdLocked = 0;
+    std::uint64_t constructed = 0;
+    std::uint64_t constructedForRequests = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(HandoverRefusal::Count)> refused{};
+};
+HandoverPipelineCounters HandoverPipelineTotals();
+void NoteHandoverRefusal(HandoverRefusal reason);
+void RetireHandoverRequests(VkDevice device);
+void SetHandoverRunningHookForTest(void (*hook)());
+bool RequestCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, const std::function<bool(std::function<void()>)>& submit);
 // Whether the store may still raise its bound (not fixed by APS5_PIPELINE_STORE_ENTRIES, below 4096).
 bool PipelineStoreCanGrow();
 // The pipeline store's key of a configuration (empty when the configuration gets a private pipeline).

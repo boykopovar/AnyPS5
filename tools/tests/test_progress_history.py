@@ -1033,6 +1033,20 @@ class ProgressHistoryTests(unittest.TestCase):
             self.assertFalse((root / "reports").exists())
             self.assertEqual(cache.read_bytes(), original)
 
+    def test_pages_restores_and_saves_the_cache_it_passes(self):
+        workflow = (progress.ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        steps = workflow.split("      - ")
+        history = [step for step in steps if step.startswith("run: python3 tools/progress_history.py")]
+        self.assertEqual(len(history), 1)
+        self.assertIn(" --cache ", history[0])
+        cache = history[0].split("--cache ", 1)[1].split()[0]
+        index = steps.index(history[0])
+        self.assertIn("uses: actions/cache/restore@", steps[index - 1])
+        self.assertIn(f"path: {cache}\n", steps[index - 1])
+        self.assertIn("uses: actions/cache/save@", steps[index + 1])
+        self.assertIn(f"path: {cache}\n", steps[index + 1])
+        self.assertFalse(cache.startswith("build-wasm/"))
+
 
 class LocationAndSeriesTests(unittest.TestCase):
     def test_used_shader_metrics_lists_only_series_with_counts(self):

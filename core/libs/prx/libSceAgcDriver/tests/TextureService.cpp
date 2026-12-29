@@ -14,15 +14,20 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
 #include "SoftwareLookupDevice.hpp"
+#include "execution/FixtureDeviceSelection.hpp"
 #include <SDL_loadso.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -154,17 +159,21 @@ private:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+            const auto selection = RequestedFixtureDeviceRequest();
             int selectedRank = -1;
+            std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
             VkPhysicalDeviceRobustness2FeaturesEXT supportedRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
             VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             std::uint32_t family = 0;
-            for (const auto physical : devices) {
+            for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+                const auto physical = devices[deviceIndex];
                 VkPhysicalDeviceProperties candidate{};
                 physicalProperties(physical, &candidate);
                 if (candidate.apiVersion < VK_API_VERSION_1_2) continue;
-                const int rank = candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+                if (!FixtureDeviceMatchesRequest(candidate, deviceIndex, selection)) continue;
+                const int rank = FixtureDeviceRank(candidate.deviceType, selection);
                 if (rank <= selectedRank) continue;
                 std::uint32_t extCount = 0;
                 if (extensions(physical, nullptr, &extCount, nullptr) != VK_SUCCESS) continue;
@@ -204,6 +213,7 @@ private:
                 supported12 = features12;
                 supported = features;
                 family = candidateFamily;
+                selectedDeviceIndex = static_cast<std::uint32_t>(deviceIndex);
                 selectedRank = rank;
             }
             if (context.physical == VK_NULL_HANDLE) throw AgcDriver::VulkanUnavailable("no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
@@ -267,7 +277,7 @@ private:
             pool.queueFamilyIndex = family;
             Check(context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &pool, nullptr, &context.pool), "vkCreateCommandPool");
             timeline = enabled12.timelineSemaphore == VK_TRUE;
-            std::cout << "Vulkan device: " << properties.deviceName << '\n';
+            std::cout << "Vulkan device [" << selectedDeviceIndex << "]: " << properties.deviceName << '\n';
         } catch (...) {
             release();
             throw;
@@ -2911,7 +2921,14 @@ struct GuestBlock {
 #ifdef _WIN32
         memory = VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-        memory = std::aligned_alloc(65536, Bytes);
+        constexpr std::uintptr_t Limit = std::uintptr_t{1} << 40u;
+        for (std::uintptr_t hint = 0x60000000u; memory == nullptr && hint < Limit; hint += std::uintptr_t{1} << 21u) {
+            void* mapped = mmap(reinterpret_cast<void*>(hint), Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped == MAP_FAILED) break;
+            const auto address = reinterpret_cast<std::uintptr_t>(mapped);
+            if (address < Limit && address % 65536u == 0u) memory = mapped;
+            else munmap(mapped, Bytes);
+        }
 #endif
         Require(memory != nullptr, "cannot allocate the guest surfaces");
         auto* texels = static_cast<std::uint32_t*>(memory);
@@ -2923,7 +2940,7 @@ struct GuestBlock {
 #ifdef _WIN32
         VirtualFree(memory, 0, MEM_RELEASE);
 #else
-        std::free(memory);
+        munmap(memory, Bytes);
 #endif
     }
     GuestBlock(const GuestBlock&) = delete;
@@ -3292,6 +3309,71 @@ void oneDimensionalArrayTests(const Device& device) {
     recorder.Submit();
     recorder.Sync();
     std::cout << "1D array: a 1D read of a 1D-array T# is served from its first layer\n";
+}
+
+void ps4TableTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    struct GuestMode {
+        bool previous = ShaderRecompiler::GcnGuestShaders();
+        GuestMode() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GuestMode() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+    } guestMode;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2DArray;
+    image.cube = true;
+    image.read = true;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    constexpr std::uint32_t Side = 64u;
+    const auto address = block.Surface(0u);
+    Require(address >> 46u == 0u, "the guest surface lies above the addresses a PS4 T# holds");
+    const auto record = [&](std::uint32_t type, std::uint32_t lastLayer) {
+        return std::array<std::uint32_t, 8>{
+            static_cast<std::uint32_t>(address >> 8u),
+            static_cast<std::uint32_t>((address >> 40u) & 0x3fu) | (10u << 20u),
+            (Side - 1u) | ((Side - 1u) << 14u),
+            0xf2eu | (13u << 20u) | (type << 28u),
+            (Side - 1u) << 13u,
+            lastLayer << 13u,
+            0x123u,
+            0u};
+    };
+    const std::array<std::array<std::uint32_t, 8>, 2> words{record(11u, 0u), record(13u, 2u)};
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 64u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), static_cast<std::uint32_t>(words.size()), 32u, {BindlessUse{Interface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const std::array<std::uint32_t, 4> sampler{};
+    for (const auto& guest : words) {
+        const std::string name = guest == words.front() ? "cube" : "2D array";
+        const auto key = Abi::MakeKey(guest, Interface, 0u, sampler, true);
+        const auto value = service.Find(key);
+        Require(value.has_value(), "the PS4 " + name + " record was not primed");
+        Require(value->fault == 0u, "a PS4 " + name + " T# was refused: " + service.Rejection(value->fault).value_or(""));
+        const auto expected = AgcDriver::Graphics::CachedSampledTexture(context, ShaderRecompiler::GcnImageWords(guest));
+        Require(value->slot != 0u && service.Owner(key).get() == expected.get(), "the PS4 " + name + " T# holds another texture than its translated T#");
+    }
+    recorder.Submit();
+    recorder.Sync();
+    std::cout << "PS4 tables: cube and 2D array T#s in the PS4 layout are served as their translated T#s\n";
 }
 
 void r128Tests(const Device& device) {
@@ -4043,6 +4125,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--per-use-gain") {
             perUseGainTests(*device);
+            return 0;
+        }
+        if (mode == "--ps4-tables") {
+            ps4TableTests(*device);
             return 0;
         }
         if (mode == "--one-dimensional-array") {

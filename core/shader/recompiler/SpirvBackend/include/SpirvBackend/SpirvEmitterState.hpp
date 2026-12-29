@@ -181,6 +181,7 @@ struct SpirvEmitterState {
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
@@ -291,6 +292,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, std::unordered_map<std::uint32_t, std::uint32_t>> flattenedSrtLoads;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
+    std::uint32_t pointSampleSnapFunction = 0;
     bool integerInterpolation = false;
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
@@ -337,6 +339,7 @@ struct SpirvEmitterState {
     std::uint32_t gdsU64Variable = 0;
     std::uint32_t gdsVariable = 0;
     std::uint32_t gdsLength = 0;
+    std::uint32_t gdsGuestLength = 0;
     std::uint32_t pushConstantVariable = 0;
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;

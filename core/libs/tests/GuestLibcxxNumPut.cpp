@@ -680,6 +680,14 @@ void* InsertUnsignedLong(Stream& stream, std::uint64_t value) {
     return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm_nid_postfix(&stream, value);
 }
 
+void* InsertLongLong(Stream& stream, std::int64_t value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEx_nid_postfix(&stream, value);
+}
+
+void* InsertUnsignedLongLong(Stream& stream, std::uint64_t value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEy_nid_postfix(&stream, value);
+}
+
 void* InsertFloat(Stream& stream, float value) {
     return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(&stream, value);
 }
@@ -718,6 +726,11 @@ void TestInserters() {
     RequireText(Inserted(InsertUnsigned, 4000000000u, Dec), "4000000000");
     RequireText(Inserted(InsertLong, std::numeric_limits<std::int64_t>::min(), Dec), "-9223372036854775808");
     RequireText(Inserted(InsertUnsignedLong, std::numeric_limits<std::uint64_t>::max(), Dec), "18446744073709551615");
+    RequireText(Inserted(InsertLongLong, std::numeric_limits<std::int64_t>::min(), Dec), "-9223372036854775808");
+    RequireText(Inserted(InsertUnsignedLongLong, std::numeric_limits<std::uint64_t>::max(), Dec), "18446744073709551615");
+    RequireText(Inserted(InsertLongLong, std::int64_t{-1}, Hex), "ffffffffffffffff");
+    RequireText(Inserted(InsertLongLong, std::int64_t{5}, Dec | ShowPos), "+5");
+    RequireText(Inserted(InsertUnsignedLongLong, std::uint64_t{255}, Hex | ShowBase, 6), "__0xff");
     RequireText(Inserted(InsertFloat, 0.1f, Dec), "0.1");
     RequireText(Inserted(InsertFloat, 0.1f, Dec, 0, Eof, 9), "0.100000001");
     RequireText(Inserted(InsertDouble, 2.5, Dec), "2.5");
@@ -780,6 +793,14 @@ void* APS5_VABI RecordLong(const LibcxxFacet* self, void* out, LibcxxIosBase* io
     return Record(self, 4, out, ios, fill, static_cast<std::uint64_t>(value), 0);
 }
 
+void* APS5_VABI RecordLongLong(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::int64_t value) {
+    return Record(self, 5, out, ios, fill, static_cast<std::uint64_t>(value), 0);
+}
+
+void* APS5_VABI RecordUnsignedLongLong(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
+    return Record(self, 7, out, ios, fill, value, 0);
+}
+
 void* APS5_VABI RecordUnsigned(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
     return Record(self, 6, out, ios, fill, value, 0);
 }
@@ -790,8 +811,8 @@ void* APS5_VABI RecordDouble(const LibcxxFacet* self, void* out, LibcxxIosBase* 
 
 const void* const recordingVtable[11]{
     reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&KeepFacet),
-    reinterpret_cast<const void*>(&RecordBool), reinterpret_cast<const void*>(&RecordLong), nullptr,
-    reinterpret_cast<const void*>(&RecordUnsigned), nullptr, reinterpret_cast<const void*>(&RecordDouble), nullptr, nullptr,
+    reinterpret_cast<const void*>(&RecordBool), reinterpret_cast<const void*>(&RecordLong), reinterpret_cast<const void*>(&RecordLongLong),
+    reinterpret_cast<const void*>(&RecordUnsigned), reinterpret_cast<const void*>(&RecordUnsignedLongLong), reinterpret_cast<const void*>(&RecordDouble), nullptr, nullptr,
 };
 
 void TestGuestFacet() {
@@ -826,6 +847,10 @@ void TestGuestFacet() {
     Require(recording.slot == 8 && recording.floating == 1.5);
     InsertDouble(stream, 0.25);
     Require(recording.slot == 8 && recording.floating == 0.25 && recording.calls == 10);
+    InsertLongLong(stream, -4);
+    Require(recording.slot == 5 && recording.integer == static_cast<std::uint64_t>(std::int64_t{-4}));
+    InsertUnsignedLongLong(stream, 11);
+    Require(recording.slot == 7 && recording.integer == 11 && recording.calls == 12);
     Require(stream.ios.base.state == 0 && buffer.sent.empty());
 
     recording.fail = true;

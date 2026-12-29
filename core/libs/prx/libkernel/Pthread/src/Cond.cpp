@@ -147,7 +147,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
     } trace{caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
         const auto waiter = AddWaiter(condition.get());
-        WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
+        WakingLock<RecursiveTimedMutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
         const auto previousCount = m->_count;
         m->_count = 0;
@@ -317,7 +317,12 @@ int APS5_VABI scePthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 }
 
 int APS5_VABI scePthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex, KernelUseconds usec) {
-    return waitUntil(resolveCond(cond), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
+    auto condition = resolveCond(cond);
+    if (!condition)
+        return SCE_KERNEL_ERROR_EINVAL;
+    if (!mutex)
+        GuestFault_nid_no_patch(__func__);
+    return waitUntil(std::move(condition), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
 }
 
 }
