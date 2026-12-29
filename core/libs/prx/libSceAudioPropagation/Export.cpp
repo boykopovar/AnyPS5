@@ -1092,7 +1092,13 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     }
     std::lock_guard lock(state.mutex);
     const auto lockFound = state.systemLocks.find(system);
-    if (lockFound == state.systemLocks.end() || lockFound->second != systemLock || !liveSystem(state, system)) return ErrorInvalidHandle;
+    if (lockFound == state.systemLocks.end() || lockFound->second != systemLock) return ErrorInvalidHandle;
+    if (!liveSystem(state, system)) {
+        std::lock_guard systemGuard(systemLock->mutex);
+        systemLock->destroying = false;
+        systemLock->changed.notify_all();
+        return ErrorInvalidHandle;
+    }
     const std::uint64_t clearedMagic = 0;
     if (!copyGuestOutBytes(reinterpret_cast<void*>(system), &clearedMagic, sizeof(clearedMagic))) {
         std::lock_guard systemGuard(systemLock->mutex);
