@@ -2297,11 +2297,13 @@ bool APS5_VABI _ZNK3sce2np13NpTitleSecret6EqualsERK16SceNpTitleSecret(const NpTi
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(NpTitleSecretObject* out, const char* hex, std::size_t length) {
-    return OnlyFailure(sceNpStrnParseHex(hex, length, out->secret.data, NP_TITLE_SECRET_SIZE));
+    auto* const secret = reinterpret_cast<std::uint8_t*>(out) + offsetof(NpTitleSecretObject, secret);
+    return OnlyFailure(sceNpStrnParseHex(hex, length, secret, NP_TITLE_SECRET_SIZE));
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8BuildHexERKS1_Pcmb(const NpTitleSecretObject* secret, char* hex, std::size_t size, bool uppercase) {
-    return OnlyFailure(sceNpStrBuildHex(hex, size, secret->secret.data, NP_TITLE_SECRET_SIZE, uppercase));
+    const auto* const data = reinterpret_cast<const std::uint8_t*>(secret) + offsetof(NpTitleSecretObject, secret);
+    return OnlyFailure(sceNpStrBuildHex(hex, size, data, NP_TITLE_SECRET_SIZE, uppercase));
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(const NpTitleSecretObject* lhs, const NpTitleSecretObject* rhs) {

@@ -1194,6 +1194,15 @@ void TestTitleSecretObjects() {
         "the hex form parses back to the same secret");
     Require(_ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(&parsed, hex, 255) == NpInvalidArgument
         && _ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(&parsed, hex, 258) == NpBufferTooSmall, "parsing needs an even length of at most 256 digits");
+    NpTitleSecretObject partial {};
+    _ZN3sce2np13NpTitleSecretC1Ev(&partial);
+    std::memset(partial.secret.data, 0x5A, sizeof(partial.secret.data));
+    Require(_ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(&partial, "12AB", 4) == 0 && partial.secret.data[0] == 0x12 && partial.secret.data[1] == 0xAB
+        && partial.secret.data[2] == 0x5A && partial.secret.data[127] == 0x5A, "short hex keeps the untouched secret bytes");
+    auto* unmappedSecret = reinterpret_cast<NpTitleSecretObject*>(static_cast<std::uintptr_t>(0x1000));
+    Require(_ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(unmappedSecret, "12AB", 4) == NpInvalidArgument
+        && _ZN3sce2np13NpTitleSecret8BuildHexERKS1_Pcmb(unmappedSecret, hex, sizeof(hex), false) == NpInvalidArgument,
+        "an unmapped title secret returns NpInvalidArgument");
 
     AllocatorRecord record {};
     NpAllocator allocator {RecordAllocate, nullptr, RecordRelease, &record};
