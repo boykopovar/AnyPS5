@@ -891,7 +891,9 @@ int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, long* eline)
     char buffer[512];
     while (char* received = fgets_nid_postfix(buffer, sizeof(buffer), stream)) content.append(received);
     fclose_nid_postfix(stream);
-    const bool parsed = Parse(content, *data, eline);
+    long localLine = 0;
+    const bool parsed = Parse(content, *data, eline ? &localLine : nullptr);
+    if (eline && !GuestCopyOut_nid_no_patch(eline, &localLine, sizeof(localLine))) GuestFault_nid_no_patch(__func__);
     return parsed ? 1 : 0;
 }
 
