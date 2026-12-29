@@ -14,6 +14,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestWindow.hpp"
+#include "prx/libc/include/LibcxxCodecvtUtf8Wide.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@ struct TypeInfoVtable;
 
 extern "C" {
 extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix;
 extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix;
 }
 
@@ -849,7 +851,17 @@ extern const LibcException::MultipleTypeRecord<2> _ZTINSt3__17codecvtIcc11__mbst
     {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&LibcxxCodecvtBaseType, PublicBase}},
 };
 
+extern const LibcException::TypeRecord _ZTINSt3__114__codecvt_utf8IwEE_nid_postfix {
+    TypeInfoVptr(_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix), "NSt3__114__codecvt_utf8IwEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&libcxxWideCodecvtType_nid_no_patch),
+};
+
 }
+
+const LibcException::MultipleTypeRecord<2> libcxxWideCodecvtType_nid_no_patch {
+    TypeInfoVptr(_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix), "NSt3__17codecvtIwc11__mbstate_tEE", 0, 2,
+    {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&LibcxxCodecvtBaseType, PublicBase}},
+};
 
 namespace GuestLocale {
 

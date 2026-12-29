@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -562,11 +563,24 @@ void ReferencedRegistrationPreparation() {
     Require(unrelatedSettled && unrelatedOrder.load() == 1u, "a submission binding the queued program did not wait for its preparation");
 }
 
+void WaitForSubmission(const std::shared_future<void>& gate) {
+    using namespace AgcDriver::DriverDetail;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    std::array<UnacceptedSubmit, MaximumUnacceptedSubmits> pending{};
+    while (gate.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout) {
+        const auto count = UnacceptedSubmits(pending);
+        for (const auto& submit : std::span(pending).first(count)) {
+            if (submit.stage == SubmitStage::ShaderPreparation && submit.stageTenthsOfMs >= 1000) return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return;
+    }
+}
+
 std::future<void> QueueSlowPreparation(std::promise<void>& release) {
     auto finished = std::make_shared<std::promise<void>>();
     auto result = finished->get_future();
     AgcDriver::DriverDetail::SubmitRegistrationPreparation([gate = release.get_future().share(), finished] {
-        gate.wait_for(std::chrono::milliseconds(1500));
+        WaitForSubmission(gate);
         finished->set_value();
     });
     return result;
