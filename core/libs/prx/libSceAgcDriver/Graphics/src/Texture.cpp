@@ -6144,6 +6144,7 @@ void StorageTexture::listPending() {
 }
 
 bool StorageTexture::HasUnstoredResults() const {
+    if (std::ranges::any_of(adoptedSources, [](const auto& source) { return source->HasUnstoredResults(); })) return true;
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
     return dirty || holdsSlot;

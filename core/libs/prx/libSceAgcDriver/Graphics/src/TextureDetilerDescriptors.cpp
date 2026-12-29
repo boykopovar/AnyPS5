@@ -129,7 +129,7 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
     auto result = allocate();
     if (failed(result) && releaseMemory(what)) result = allocate();
     if (failed(result) && !standalone) {
-        if (!ring.pools.empty() && ring.used < setsPerPool) ring.serials[ring.current] = std::max(ring.serials[ring.current], recorder->OpenSerial());
+        if (!ring.pools.empty() && ring.used == 0) ring.serials[ring.current] = std::max(ring.serials[ring.current], recorder->OpenSerial());
         ring.used = setsPerPool;
         poolLimit = 0;
         result = allocate();
