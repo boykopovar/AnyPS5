@@ -575,5 +575,23 @@ class LossEvidence(CaptureFixture):
                 self.assertEqual(self.capture_fixture()["state"], expected)
 
 
+class AbScheduleWarnings(unittest.TestCase):
+    def test_active_ab_schedule_from_recipe_or_host_is_warned_and_kept(self):
+        base = {"APS5_AB": "5:APS5_NO_TARGET_MEMO"}
+        environment, removed = performance_capture.clean_environment(base, {}, ".", "seconds", (30, 10))
+        self.assertEqual(environment["APS5_AB"], "5:APS5_NO_TARGET_MEMO")
+        self.assertNotIn("APS5_AB", removed)
+        warnings = performance_capture.ab_schedule_warnings(environment)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("APS5_AB=5:APS5_NO_TARGET_MEMO", warnings[0])
+        recipe_set, _ = performance_capture.clean_environment({}, {"APS5_AB": "2:X"}, ".", "seconds", (30, 10))
+        self.assertEqual(len(performance_capture.ab_schedule_warnings(recipe_set)), 1)
+
+    def test_clean_profile_without_ab_or_with_disabled_ab_has_no_warning(self):
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_TRACE_SECONDS": "30:10"}), [])
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_AB": "0"}), [])
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_AB": " "}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

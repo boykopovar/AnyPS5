@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -49,6 +50,27 @@ std::uint64_t& DeviceProcLookups() {
 }
 
 }
+
+#ifndef _WIN32
+namespace {
+struct Flush {
+    struct stat file;
+    bool named;
+};
+int flushError = 0;
+std::filesystem::path flushWatched;
+std::vector<Flush> flushes;
+}
+
+extern "C" int fsync(int descriptor) {
+    struct stat file {};
+    struct stat named {};
+    if (::fstat(descriptor, &file) == 0) flushes.push_back({file, ::stat(flushWatched.c_str(), &named) == 0 && named.st_ino == file.st_ino});
+    if (flushError == 0) return 0;
+    errno = flushError;
+    return -1;
+}
+#endif
 
 namespace {
 
@@ -1043,7 +1065,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "flush-before-replace" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1220,6 +1242,30 @@ int main(int argc, char** argv) {
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
         std::puts("first-save: the save after a cache's first one in a new folder wrote the file without reading it back");
         return 0;
+    }
+    if (mode == "flush-before-replace") {
+#ifdef _WIN32
+        return 77;
+#else
+        flushWatched = file;
+        Grow(cache->Handle());
+        flushes.clear();
+        cache->SaveNow();
+        struct stat saved {};
+        Check(Read(file).size() == 24 + 128 && ::stat(file.c_str(), &saved) == 0, "the save did not write the grown cache");
+        Check(std::any_of(flushes.begin(), flushes.end(), [&](const Flush& flush) { return flush.file.st_ino == saved.st_ino && flush.file.st_size == saved.st_size && !flush.named; }), "the saved cache file was not flushed to disk before it replaced the old one");
+        const auto kept = Read(file);
+        Grow(cache->Handle(), 192);
+        flushError = EIO;
+        cache->SaveNow();
+        flushError = 0;
+        const auto temporaries = std::count_if(std::filesystem::directory_iterator(file.parent_path()), std::filesystem::directory_iterator{}, [](const auto& entry) { return entry.path().filename().string().find(".tmp") != std::string::npos; });
+        Check(Read(file) == kept && temporaries == 0, "a save whose flush failed replaced the cache file or left its temporary file behind");
+        cache.reset();
+        Check(caches.empty(), "the flush test leaked Vulkan objects");
+        std::puts("flush-before-replace: a save flushes the new cache file to disk before it replaces the old one, and keeps the old one when the flush fails");
+        return 0;
+#endif
     }
     if (mode == "stale-merge") {
         {

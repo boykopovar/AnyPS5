@@ -883,8 +883,10 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                     for (std::uint32_t channel = 0; channel < 4; ++channel) initial[channel] = channel == (alphaOnMsb ? 3u : 0u) ? static_cast<float>(alphaOne) : static_cast<float>(colorOne);
                     if (code == 0x20u) initial = {0.125f, 0.5f, 0.75f, 1.0f};
                     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
-                    if (cmaskMode != 0) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+                    const auto decompress = cmaskMode != 0 ? AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress : AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress;
+                    device.ColorMetadataPass({decompress, {target}});
                     Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    if (cmaskMode == 0) device.ColorMetadataPass({decompress, {target}});
                     if (cmaskMode != 0) {
                         auto recolored = target;
                         recolored.clearWords = {0x3c003c00u, 0x3c003c00u};

@@ -705,6 +705,29 @@ void FaultPerUse(Scene& scene) {
     scene.Point(good);
 }
 
+void DrawSetsReused(Scene& scene) {
+    constexpr std::size_t Slot = PointerSlots + 2048;
+    constexpr std::size_t PerBatch = 3;
+    scene.Store(scene.constants, 0, 165);
+    scene.PointThrough(Slot, scene.constants.Address());
+    Require(scene.DrawnColor() == 165, "address draw space reuse: the setup draw for reused draw sets did not read the guest constant");
+    scene.Wait();
+    const auto batch = [&] {
+        const auto before = Builds();
+        for (std::size_t draw = 0; draw < PerBatch; ++draw) scene.Draw();
+        scene.Wait();
+        Require(Builds() == before, "address draw space reuse: the reused draw-set draws built their address space again");
+    };
+    batch();
+    if (AgcDriver::Graphics::ShaderResources::SpaceReuseDisabled()) return;
+    const auto before = AgcDriver::Graphics::ShaderResources::DrawSetWrites();
+    batch();
+    batch();
+    const auto writes = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - before;
+    Require(writes == 0, "address draw space reuse: repeated batches of concurrent draws sharing one cached build wrote " + std::to_string(writes) + " draw descriptor sets, expected none");
+    Require(scene.Color() == 165, "address draw space reuse: the reused draw-set draws did not read the guest constant");
+}
+
 void Counters(Scene& scene) {
     using AgcDriver::Graphics::AddressDrawReuse;
     const auto good = scene.constants.Address();
@@ -1390,7 +1413,7 @@ struct NamedCase {
     Case run;
 };
 
-constexpr std::array<NamedCase, 22> DefaultCases{{
+constexpr std::array<NamedCase, 23> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
@@ -1399,6 +1422,7 @@ constexpr std::array<NamedCase, 22> DefaultCases{{
     {"no-recipe", NoRecipe},
     {"moved-vertices", MovedVertices},
     {"fault-per-use", FaultPerUse},
+    {"draw-sets-reused", DrawSetsReused},
     {"counters", Counters},
     {"pending-snapshot-write", PendingSnapshotWrite},
     {"pending-image-vertices", PendingImageVertices},
@@ -1424,11 +1448,12 @@ constexpr std::array<NamedCase, 1> QueuedCases{{
     {"queued-read-depth-expand", QueuedReadDepthExpand},
 }};
 
-constexpr std::array<NamedCase, 4> TransitionCases{{
+constexpr std::array<NamedCase, 5> TransitionCases{{
     {"unchanged", UnchangedInputs},
     {"idle-free", IdleFree},
     {"mapped-read", MappedRead},
     {"moved-vertices", MovedVertices},
+    {"draw-sets-reused", DrawSetsReused},
 }};
 
 }
