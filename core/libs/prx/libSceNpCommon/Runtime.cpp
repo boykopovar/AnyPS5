@@ -481,13 +481,17 @@ void* const NpSemaphoreVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD0Ev),
 };
 
-void RequireSemaphoreInit(const NpSemaphoreObject* self) {
-    if (self->state == 0) sceNpPanic();
+NpSemaphoreObject RequireSemaphoreInit(const NpSemaphoreObject* self) {
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || local.state == 0) sceNpPanic();
+    return local;
 }
 
 void ReleaseSemaphore(NpSemaphoreObject* self) {
-    if (self->state == NP_SEMAPHORE_OPENED) NotImplemented_nid_no_patch("sce::np::Semaphore: closing an opened semaphore (sceKernelCloseSema)");
-    else if (self->state == NP_SEMAPHORE_CREATED) sceNpDeleteSema(self->sema);
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) sceNpPanic();
+    if (local.state == NP_SEMAPHORE_OPENED) NotImplemented_nid_no_patch("sce::np::Semaphore: closing an opened semaphore (sceKernelCloseSema)");
+    else if (local.state == NP_SEMAPHORE_CREATED) sceNpDeleteSema(local.sema);
 }
 
 
@@ -614,8 +618,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
         result = StreamNotify(ctx, cursor, got);
         if (result < 0) return result;
         if (got == 0) {
-            *read = total;
-            return 0;
+            return GuestCopyOut_nid_no_patch(read, &total, sizeof(total)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
         }
         total += got;
         cursor += got;
@@ -627,8 +630,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
     result = StreamNotify(ctx, &probe, got);
     if (result < 0) return result;
     if (got != 0) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
-    *read = size;
-    return 0;
+    return GuestCopyOut_nid_no_patch(read, &size, sizeof(size)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* skipped) {
@@ -638,7 +640,12 @@ int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* 
         int result = StreamRead(self, handle, buffer, sizeof(buffer), &got);
         if (result >= 0 && got > sizeof(buffer)) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
         if (result >= 0) result = StreamNotify(ctx, buffer, got);
-        if (skipped != nullptr) *skipped += static_cast<std::int64_t>(got);
+        if (skipped != nullptr) {
+            std::int64_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, skipped, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+            current += static_cast<std::int64_t>(got);
+            if (!GuestCopyOut_nid_no_patch(skipped, &current, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+        }
         if (result < 0) return result;
         if (got == 0) return 0;
     }
@@ -657,7 +664,7 @@ int ReadData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, st
         total += got;
     } while (got != 0 && total != size);
     if (result >= 0) result = total == size ? 0 : NP_ERROR_STREAM_SHORT;
-    if (read != nullptr) *read = total;
+    if (read != nullptr && !GuestCopyOut_nid_no_patch(read, &total, sizeof(total))) return NP_ERROR_INVALID_ARGUMENT;
     return result;
 }
 
@@ -667,7 +674,12 @@ int SkipData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t 
     while (size >= 1) {
         std::size_t done = 0;
         result = ReadData(self, handle, ctx, buffer, std::min(static_cast<std::size_t>(size), sizeof(buffer)), &done);
-        if (skipped != nullptr) *skipped += static_cast<std::int64_t>(done);
+        if (skipped != nullptr) {
+            std::int64_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, skipped, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+            current += static_cast<std::int64_t>(done);
+            if (!GuestCopyOut_nid_no_patch(skipped, &current, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+        }
         size -= static_cast<std::int64_t>(done);
         if (result < 0) return result;
     }
@@ -703,7 +715,7 @@ int WriteData(NpStreamWriter* self, void* handle, NpStreamCtx* ctx, const void* 
         total += got;
     }
     if (result >= 0) result = 0;
-    if (written != nullptr) *written = total;
+    if (written != nullptr && !GuestCopyOut_nid_no_patch(written, &total, sizeof(total))) return NP_ERROR_INVALID_ARGUMENT;
     return result;
 }
 
@@ -715,8 +727,10 @@ void* const NpEventFlagVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD0Ev),
 };
 
-void RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
-    if (self->state == 0) GuestFault_nid_no_patch(function);
+NpEventFlagObject RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || local.state == 0) GuestFault_nid_no_patch(function);
+    return local;
 }
 
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
@@ -1817,8 +1831,8 @@ void APS5_VABI sceNpDbgDumpBinary(const void* data, std::size_t size) {
 }
 
 void APS5_VABI _ZN3sce2np9SemaphoreC1Ev(NpSemaphoreObject* self) {
-    self->vtable = &NpSemaphoreVtable[2];
-    self->state = 0;
+    const NpSemaphoreObject local{&NpSemaphoreVtable[2], nullptr, 0};
+    StoreObjectBytes(self, &local, sizeof(local), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9SemaphoreC2Ev(NpSemaphoreObject* self) {
@@ -1826,9 +1840,12 @@ void APS5_VABI _ZN3sce2np9SemaphoreC2Ev(NpSemaphoreObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9SemaphoreD1Ev(NpSemaphoreObject* self) {
-    self->vtable = &NpSemaphoreVtable[2];
-    if (self->state == NP_SEMAPHORE_OPENED) NotImplemented_nid_no_patch("sce::np::Semaphore: closing an opened semaphore (sceKernelCloseSema)");
-    else if (self->state == NP_SEMAPHORE_CREATED) sceKernelDeleteSema(self->sema);
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    local.vtable = &NpSemaphoreVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, vtable), &local.vtable, sizeof(local.vtable), __func__);
+    if (local.state == NP_SEMAPHORE_OPENED) NotImplemented_nid_no_patch("sce::np::Semaphore: closing an opened semaphore (sceKernelCloseSema)");
+    else if (local.state == NP_SEMAPHORE_CREATED) sceKernelDeleteSema(local.sema);
 }
 
 void APS5_VABI _ZN3sce2np9SemaphoreD2Ev(NpSemaphoreObject* self) {
@@ -1836,43 +1853,52 @@ void APS5_VABI _ZN3sce2np9SemaphoreD2Ev(NpSemaphoreObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9SemaphoreD0Ev(NpSemaphoreObject* self) {
-    self->vtable = &NpSemaphoreVtable[2];
+    const void* const* vtable = &NpSemaphoreVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, vtable), &vtable, sizeof(vtable), __func__);
     ReleaseSemaphore(self);
     _ZN3sce2np6ObjectdlEPv(self);
 }
 
 bool APS5_VABI _ZNK3sce2np9Semaphore6IsInitEv(const NpSemaphoreObject* self) {
-    return self->state != 0;
+    NpSemaphoreObject local{};
+    return self && GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) && local.state != 0;
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore6CreateEiiPKc(NpSemaphoreObject* self, int initial, int maximum, const char* name) {
-    if (self->state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpCreateSema(&self->sema, 0, initial, maximum, name);
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpCreateSema(
+        reinterpret_cast<KernelSema*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, sema)), 0, initial, maximum, name);
     if (result < 0) return result;
-    self->state = NP_SEMAPHORE_CREATED;
+    const std::int32_t state = NP_SEMAPHORE_CREATED;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, state), &state, sizeof(state), __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore4OpenEPKc(NpSemaphoreObject* self, const char*) {
-    if (self->state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
     NotImplemented_nid_no_patch("sce::np::Semaphore::Open: opening a named semaphore (sceKernelOpenSema)");
     return 0;
 }
 
 void APS5_VABI _ZN3sce2np9Semaphore7DestroyEv(NpSemaphoreObject* self) {
     ReleaseSemaphore(self);
-    self->state = 0;
+    const std::int32_t state = 0;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpSemaphoreObject, state), &state, sizeof(state), __func__);
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore4WaitEj(NpSemaphoreObject* self, std::uint32_t usec) {
-    RequireSemaphoreInit(self);
+    const auto local = RequireSemaphoreInit(self);
     KernelUseconds timeout = usec;
-    return NpResult(sceNpWaitSema(self->sema, usec != 0 ? &timeout : nullptr));
+    return NpResult(sceNpWaitSema(local.sema, usec != 0 ? &timeout : nullptr));
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore6SignalEv(NpSemaphoreObject* self) {
-    RequireSemaphoreInit(self);
-    return NpResult(sceNpSignalSema(self->sema));
+    const auto local = RequireSemaphoreInit(self);
+    return NpResult(sceNpSignalSema(local.sema));
 }
 void APS5_VABI _ZN3sce2np5MutexC1Ev(NpMutexObject* self) {
     self->vtable = &NpMutexVtable[2];
@@ -2273,11 +2299,13 @@ bool APS5_VABI _ZNK3sce2np13NpTitleSecret6EqualsERK16SceNpTitleSecret(const NpTi
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(NpTitleSecretObject* out, const char* hex, std::size_t length) {
-    return OnlyFailure(sceNpStrnParseHex(hex, length, out->secret.data, NP_TITLE_SECRET_SIZE));
+    auto* const secret = reinterpret_cast<std::uint8_t*>(out) + offsetof(NpTitleSecretObject, secret);
+    return OnlyFailure(sceNpStrnParseHex(hex, length, secret, NP_TITLE_SECRET_SIZE));
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8BuildHexERKS1_Pcmb(const NpTitleSecretObject* secret, char* hex, std::size_t size, bool uppercase) {
-    return OnlyFailure(sceNpStrBuildHex(hex, size, secret->secret.data, NP_TITLE_SECRET_SIZE, uppercase));
+    const auto* const data = reinterpret_cast<const std::uint8_t*>(secret) + offsetof(NpTitleSecretObject, secret);
+    return OnlyFailure(sceNpStrBuildHex(hex, size, data, NP_TITLE_SECRET_SIZE, uppercase));
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(const NpTitleSecretObject* lhs, const NpTitleSecretObject* rhs) {
@@ -2535,8 +2563,8 @@ bool APS5_VABI _ZN3sce2npneERKNS0_8NpCommIdERK20SceNpCommunicationId(const NpCom
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagC1Ev(NpEventFlagObject* self) {
-    self->vtable = &NpEventFlagVtable[2];
-    self->state = 0;
+    const NpEventFlagObject local{&NpEventFlagVtable[2], nullptr, 0};
+    StoreObjectBytes(self, &local, sizeof(local), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagC2Ev(NpEventFlagObject* self) {
@@ -2544,12 +2572,15 @@ void APS5_VABI _ZN3sce2np9EventFlagC2Ev(NpEventFlagObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9EventFlag4dtorEv(NpEventFlagObject* self) {
-    if (self->state == NP_EVENT_FLAG_OPENED) sceKernelCloseEventFlag(self->flag);
-    else if (self->state == NP_EVENT_FLAG_CREATED) sceKernelDeleteEventFlag(self->flag);
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state == NP_EVENT_FLAG_OPENED) sceKernelCloseEventFlag(local.flag);
+    else if (local.state == NP_EVENT_FLAG_CREATED) sceKernelDeleteEventFlag(local.flag);
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagD1Ev(NpEventFlagObject* self) {
-    self->vtable = &NpEventFlagVtable[2];
+    const void* const* vtable = &NpEventFlagVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, vtable), &vtable, sizeof(vtable), __func__);
     _ZN3sce2np9EventFlag4dtorEv(self);
 }
 
@@ -2558,61 +2589,80 @@ void APS5_VABI _ZN3sce2np9EventFlagD2Ev(NpEventFlagObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagD0Ev(NpEventFlagObject* self) {
-    self->vtable = &NpEventFlagVtable[2];
-    if (self->state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(self->flag);
-    else if (self->state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(self->flag);
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    local.vtable = &NpEventFlagVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, vtable), &local.vtable, sizeof(local.vtable), __func__);
+    if (local.state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(local.flag);
+    else if (local.state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(local.flag);
     _ZN3sce2np6ObjectdlEPv(self);
 }
 
 void APS5_VABI _ZN3sce2np9EventFlag4ctorEv(NpEventFlagObject* self) {
-    self->state = 0;
+    const std::int32_t state = 0;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &state, sizeof(state), __func__);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CreateEPKcj(NpEventFlagObject* self, const char* name, std::uint32_t attr) {
-    if (self->state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpCreateEventFlag(&self->flag, name, attr, 0);
-    if (result >= 0) self->state = NP_EVENT_FLAG_CREATED;
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpCreateEventFlag(
+        reinterpret_cast<KernelEventFlag*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, flag)), name, attr, 0);
+    if (result >= 0) {
+        const std::int32_t state = NP_EVENT_FLAG_CREATED;
+        StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &state, sizeof(state), __func__);
+    }
     return result;
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4OpenEPKc(NpEventFlagObject* self, const char* name) {
-    if (self->state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpOpenEventFlag(&self->flag, name);
-    if (result >= 0) self->state = NP_EVENT_FLAG_OPENED;
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpOpenEventFlag(
+        reinterpret_cast<KernelEventFlag*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, flag)), name);
+    if (result >= 0) {
+        const std::int32_t state = NP_EVENT_FLAG_OPENED;
+        StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &state, sizeof(state), __func__);
+    }
     return result;
 }
 
 void APS5_VABI _ZN3sce2np9EventFlag7DestroyEv(NpEventFlagObject* self) {
-    if (self->state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(self->flag);
-    else if (self->state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(self->flag);
-    self->state = 0;
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.state == NP_EVENT_FLAG_OPENED) sceNpCloseEventFlag(local.flag);
+    else if (local.state == NP_EVENT_FLAG_CREATED) sceNpDeleteEventFlag(local.flag);
+    local.state = 0;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &local.state, sizeof(local.state), __func__);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag3SetEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Set");
-    return NpResult(sceKernelSetEventFlag(self->flag, pattern));
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Set");
+    return NpResult(sceKernelSetEventFlag(local.flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4PollEmjPm(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
-    return NpResult(sceNpPollEventFlag(self->flag, pattern, mode, result));
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
+    return NpResult(sceNpPollEventFlag(local.flag, pattern, mode, result));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4WaitEmjPmj(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result, std::uint32_t usec) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
     KernelUseconds timeout = usec;
-    return sceNpWaitEventFlag(self->flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
+    return sceNpWaitEventFlag(local.flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag5ClearEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
-    return NpResult(sceKernelClearEventFlag(self->flag, pattern));
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
+    return NpResult(sceKernelClearEventFlag(local.flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CancelEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
+    const auto local = RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
     int waiting = 0;
-    return sceNpCancelEventFlag(self->flag, pattern, &waiting);
+    return sceNpCancelEventFlag(local.flag, pattern, &waiting);
 }
 
 }
