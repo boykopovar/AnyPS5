@@ -555,6 +555,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/LaneOperationProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/StartupProbeCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -1481,6 +1482,9 @@ if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
     list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths|_private_graphics|_deleted_file)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
+    get_directory_property(agcStartupProbeTests TESTS)
+    list(FILTER agcStartupProbeTests EXCLUDE REGEX "^(agc_driver_float16_conversion_probe(_spirv)?|agc_driver_float16_fma_probe(_spirv)?|agc_driver_float16_nan_probe(_spirv)?|agc_driver_gcn_device_startup_probes|agc_driver_lane_operations(_startup)?|agc_startup_probe_cache)$")
+    set_property(TEST ${agcStartupProbeTests} APPEND PROPERTY ENVIRONMENT "APS5_STARTUP_PROBE_CACHE=${CMAKE_CURRENT_BINARY_DIR}/startup-probe-cache")
 endif()
 
 add_test_executable(agc_run_report_shader_failure_tests EXCLUDE_FROM_ALL tests/RunReportShaderFailure.cpp)
