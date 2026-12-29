@@ -5472,7 +5472,10 @@ void composedRefreshTests(const Device& device) {
     constexpr std::uint32_t Format32Uint = 20u;
     constexpr std::uint32_t Side = 64u;
     constexpr std::size_t Bytes = std::size_t{Side} * Side * 4u;
+    constexpr std::size_t PageBytes = 4096u;
     const auto address = block.Surface(3u);
+    const auto twinAddress = block.Surface(5u);
+    for (const auto surface : {address, twinAddress}) std::memset(reinterpret_cast<void*>(surface), 0x5a, Bytes);
     Recorder recorder(context, device.Timeline());
     recorder.Activate();
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -5503,7 +5506,6 @@ void composedRefreshTests(const Device& device) {
         Require(StorageTexture::FlushPending(address, Bytes, nullptr, "composed refresh test"), "composed refresh: the merged results were not pending at the store-back");
     }
     recorder.Sync();
-    const auto twinAddress = block.Surface(5u);
     auto twinDescriptor = GuestDescriptor(twinAddress, Side, Format32Uint);
     twinDescriptor[3] &= ~(0x1fu << 20u);
     auto twin = StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(twinDescriptor), 0);
@@ -5513,18 +5515,15 @@ void composedRefreshTests(const Device& device) {
     recorder.Sync();
     std::memcpy(reinterpret_cast<void*>(twinAddress + 256u), title.data(), sizeof(title));
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    const std::vector<std::byte> twinBefore(reinterpret_cast<const std::byte*>(twinAddress), reinterpret_cast<const std::byte*>(twinAddress) + Bytes);
     Require(StorageTexture::FlushPending(twinAddress, Bytes, nullptr, "composed refresh twin reference"), "composed refresh: the twin's results were not pending");
     recorder.Sync();
     const auto* merged = reinterpret_cast<const std::uint8_t*>(address);
     const auto* direct = reinterpret_cast<const std::uint8_t*>(twinAddress);
     std::size_t differing = 0;
-    for (std::size_t at = 0; at < Bytes; ++at) {
-        const bool mergedStored = merged[at] != std::to_integer<std::uint8_t>(before[at]);
-        const bool directStored = direct[at] != std::to_integer<std::uint8_t>(twinBefore[at]);
-        if (mergedStored != directStored || (mergedStored && merged[at] != direct[at])) ++differing;
-    }
+    for (std::size_t at = 0; at < Bytes; ++at) differing += merged[at] != direct[at];
     Require(differing == 0u, "composed refresh: the merged refresh and a direct store-back leave different bytes: " + std::to_string(differing));
+    Require(std::memcmp(merged + 256u, title.data(), sizeof(title)) == 0, "composed refresh: the title's bytes were overwritten");
+    Require(!watched || std::all_of(merged + PageBytes, merged + Bytes, [](std::uint8_t byte) { return byte == 0x3cu; }), "composed refresh: a page the title did not write lost the image's results");
     std::cout << "composed refresh: own pending results and a title write over " << (watched ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << (watched ? " memory were merged on the GPU without a store-back or a wait\n" : " memory were stored back\n");
     gpu.unlock();
 }
