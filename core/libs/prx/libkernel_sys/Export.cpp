@@ -389,12 +389,14 @@ bool IsDotOrDotDot(std::string_view path) {
 #ifdef _WIN32
 std::error_code ReplaceEmptyDirectory(const std::filesystem::path& source, const std::filesystem::path& destination, const std::error_code& refused) {
     static std::atomic<std::uint64_t> next{0};
-    auto aside = destination;
-    aside += ".renameat-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(next.fetch_add(1));
+    const auto aside = destination.parent_path() / (".renameat-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(next.fetch_add(1)));
     if (RenameNative_nid_no_patch(destination, aside, false)) return refused;
-    if (RenameNative_nid_no_patch(source, destination, false)) {
+    std::error_code listing;
+    const bool empty = std::filesystem::is_empty(aside, listing);
+    if (!empty || RenameNative_nid_no_patch(source, destination, false)) {
         const auto restored = RenameNative_nid_no_patch(aside, destination, false);
-        return restored ? restored : refused;
+        if (restored) return restored;
+        return empty || listing ? refused : std::make_error_code(std::errc::directory_not_empty);
     }
     std::error_code ignored;
     std::filesystem::remove(aside, ignored);
