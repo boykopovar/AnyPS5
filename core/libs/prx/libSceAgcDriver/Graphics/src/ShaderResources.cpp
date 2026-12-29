@@ -2332,6 +2332,7 @@ static std::vector<std::pair<std::uint64_t, std::uint64_t>> WrittenVolumeBytes(c
 
 static void claimStoredMultisampleMemory(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint32_t mip, MultisampleStoreClaims& claims) {
     if (!MultisampleColorTargetOverlaps(resource.baseAddress, guestBytes)) return;
+    static_cast<void>(StorageFormatForGuest(context, resource.format));
     const auto viewed = ArrayLayerWindow(resource, context.limits.maxImageArrayLayers);
     for (const auto& [begin, end] : WrittenStorageBytes(viewed, mip).bytes) claims.Claim(begin, end - begin);
     for (const auto& [begin, end] : WrittenVolumeBytes(viewed, mip)) claims.Claim(begin, end - begin);
