@@ -1276,11 +1276,15 @@ def main(arguments=None):
     if options.summary and summary is None:
         parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
+        end = trace.summary_end(summary)
+        if end is not None and trace.window_end is not None and abs(end - trace.window_end) > 0.5 + 0.001:
+            source = options.summary or Path(options.trace).with_name("aps5-summary.jsonl")
+            parser.exit(2, f"FAIL: {source}: the summary record for {Path(options.trace).name} ends its window at "
+                           f"{end / 1000:.3f} ms but the trace ends it at {trace.window_end / 1000:.3f} ms\n")
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:

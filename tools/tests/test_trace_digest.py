@@ -1345,6 +1345,24 @@ class TraceDigestTests(unittest.TestCase):
         self.assertIn(str(summary), result.stderr)
         self.assertIn(self.trace.name, result.stderr)
 
+    def test_cli_rejects_a_summary_whose_window_disagrees_with_the_trace(self):
+        summaries = Path(self.directory.name) / "aps5-summary.jsonl"
+        command = [sys.executable, trace_digest.__file__, str(self.trace), "--json"]
+        for marker, ms, code in [(None, 35.0, 0), (40000.5, 40.0, 0), (40000.5, 40.001, 0),
+                                 (40000.5, 39.999, 2), (40000.5, 35.0, 2)]:
+            with self.subTest(marker=marker, ms=ms):
+                events = EVENTS if marker is None else EVENTS + [{"name": "present window end", "ph": "i", "ts": marker}]
+                with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
+                    json.dump({"traceEvents": events}, handle)
+                summaries.write_text(json.dumps(dict(SUMMARY, window=dict(SUMMARY["window"], ms=ms))) + "\n", encoding="utf-8")
+                for extra in ([], ["--summary", str(summaries)], ["--budget-ms", "16"]):
+                    result = subprocess.run(command + extra, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    if code:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(str(summaries), result.stderr)
+                        self.assertIn(self.trace.name, result.stderr)
+
     def test_frames_end_at_the_window(self):
         result = self.result()
         self.assertEqual(result["frames"], 3)
