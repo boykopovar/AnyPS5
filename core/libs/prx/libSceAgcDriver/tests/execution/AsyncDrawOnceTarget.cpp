@@ -1,8 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTargetHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -201,6 +205,53 @@ void DrawUntilReady(const PixelProgram& program, const void* color) {
     Require(false, "a draw was still skipped after 8 rounds of background work had finished");
 }
 
+struct View {
+    std::uint32_t first;
+    std::uint32_t last;
+};
+
+enum class Surface { Array, PlainArray, Volume, Depth };
+
+AgcDriver::Graphics::State LayerView(Surface surface, const View& view) {
+    AgcDriver::Graphics::State state{};
+    const auto address = AddressOf(Blocks);
+    if (surface == Surface::Depth) {
+        AgcDriver::Graphics::DepthTarget depth{};
+        depth.extent = {Width, Height};
+        depth.format = VK_FORMAT_D32_SFLOAT;
+        depth.firstSlice = view.first;
+        depth.lastSlice = view.last;
+        depth.layers = view.last + 1u - view.first;
+        depth.address = address + view.first * AgcDriver::Graphics::DepthPlaneBytes(depth, 4u);
+        state.depth = depth;
+        state.depthWrite = true;
+        return state;
+    }
+    const std::uint32_t attrib3 = surface == Surface::Array ? 0x4dc6c003u : surface == Surface::Volume ? 0x4ec6c003u : 0x4dc6c000u;
+    const AgcDriver::Registers context{
+        {0x207, view.first != view.last ? 1u << 18u : 0u}, {0x318, static_cast<std::uint32_t>(address >> 8u)}, {0x390, static_cast<std::uint32_t>(address >> 40u)},
+        {0x31b, view.first | (view.last << 13u)}, {0x31c, 0x8028}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b8, attrib3}, {0x323, 0}, {0x324, 0},
+    };
+    state.colors.push_back(AgcDriver::Graphics::DecodeColorBuffer(context, 0));
+    return state;
+}
+
+bool RedrawnThrough(Surface surface, const std::array<View, 3>& views) {
+    AgcDriver::DriverDetail::DrawTargetHistory history;
+    bool redrawn = false;
+    for (std::uint64_t flip = 0; flip < views.size(); ++flip) redrawn = history.Redrawn(LayerView(surface, views[flip]), flip);
+    return redrawn;
+}
+
+void RunLayerViews() {
+    for (const auto& [surface, name] : {std::pair{Surface::Array, "an array target"}, std::pair{Surface::PlainArray, "a target without an array size"}, std::pair{Surface::Volume, "a 3D target"}, std::pair{Surface::Depth, "a depth target"}}) {
+        const std::string what = std::string("a layer of ") + name;
+        Require(RedrawnThrough(surface, {{{0, 3}, {1, 2}, {2, 2}}}), what + " drawn in the two frames before through views with other first slices counts as a new target");
+        Require(!RedrawnThrough(surface, {{{2, 2}, {1, 2}, {0, 3}}}), what + " counts as drawn in the two frames before, but layers beside it were not");
+        Require(!RedrawnThrough(surface, {{{0, 1}, {0, 1}, {2, 2}}}), what + " that was never drawn counts as drawn in the two frames before");
+    }
+}
+
 void Run() {
     auto& redrawn = Blocks[0];
     auto& once = Blocks[1];
@@ -229,22 +280,22 @@ void Run() {
 
     WhileShadersWait([&] {
         program = NewPixelProgram();
-        Draw(program, once.data());
+        Draw(program, once.data(), depth.data(), GreaterEqual);
     });
     RequireFilled(once, program.texel, "a target drawn once, whose shader was still being prepared");
     Flip();
 
     PixelProgram second;
     WhileShadersWait([&] {
-        Draw(known, twice.data());
+        Draw(known, twice.data(), depth.data(), GreaterEqual);
         second = NewPixelProgram();
-        Draw(second, twice.data());
+        Draw(second, twice.data(), depth.data(), GreaterEqual);
     });
     RequireFilled(twice, second.texel, "a target whose second draw in its first frame had a shader that was still being prepared");
     Flip();
     WhileShadersWait([&] {
         second = NewPixelProgram();
-        Draw(second, twice.data());
+        Draw(second, twice.data(), depth.data(), GreaterEqual);
     });
     RequireFilled(twice, second.texel, "a target whose second draw came after a flip and had a shader that was still being prepared");
 
@@ -314,6 +365,7 @@ int main() {
         }
         RegisterAcceptedFlips();
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
+        RunLayerViews();
         Run();
         try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
         return 0;
