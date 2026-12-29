@@ -4259,6 +4259,70 @@ void TestSourceOfAFrameWhosePageWaits() {
     }
 }
 
+void TestSourceOfAFrameDuringALoad() {
+    enum class During { Load, Callback, CallbackThatCloses };
+    const auto play = [](During during, bool isThere) {
+        Scene asking("page that asks another one");
+        Scene shown("page that loads while another one asks", false, asking.page);
+        for (auto* scene : {&asking, &shown}) {
+            WKPageLoadPlainTextString(scene->page, Text("old").Get());
+            scene->Turn();
+            scene->TakeEvents();
+        }
+        const auto* frame = WKPageGetMainFrame(shown.page);
+        Text8 source;
+        const auto ask = [&] { WKPageGetSourceForFrame(asking.page, frame, &source, &TakeText); };
+        std::atomic<int> step{0};
+        const auto go = [&step](int next) {
+            step = next;
+            step.notify_all();
+        };
+        if (during != During::Load) {
+            shown.stateHooks[LoadingChanged] = [&](Scene& scene) {
+                if (isThere) {
+                    go(1);
+                    step.wait(1);
+                } else {
+                    ask();
+                }
+                if (during == During::CallbackThatCloses) WKPageClose(scene.page);
+                if (!isThere) return;
+                go(3);
+                step.wait(3);
+            };
+        }
+        const auto load = [&] {
+            WKPageLoadPlainTextString(shown.page, Text("new").Get());
+            if (during == During::Load) ask();
+        };
+        if (!isThere) {
+            load();
+        } else if (during == During::Load) {
+            OnAnotherThread(load);
+        } else {
+            std::thread other(load);
+            step.wait(0);
+            ask();
+            go(2);
+            step.wait(2);
+            RunUntilIdle();
+            Require(!source.count);
+            go(4);
+            other.join();
+        }
+        RunUntilIdle();
+        Require(source.count == 1 && !shown.stateHooks[LoadingChanged]);
+        return source.text + asking.TakeEvents() + shown.TakeEvents() + "\n" + PageText(shown.page);
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto during : {During::Load, During::Callback, During::CallbackThatCloses}) {
+            const auto expected = play(during, false);
+            ExpectEvents(play(during, true), expected, __LINE__);
+        }
+    }
+}
+
 struct KeptListener {
     explicit KeptListener(const void* page) {
         WKPageNavigationClientV3 client{};
@@ -4843,6 +4907,7 @@ int main() {
     TestCallsInsideAnswers();
     TestPolicyAnswersOfAnotherThread();
     TestSourceOfAFrameWhosePageWaits();
+    TestSourceOfAFrameDuringALoad();
     TestBlobsAllowedByAnotherThread();
     TestStopsOfAnotherThread();
     TestContentsThatStopForAnotherThread();
