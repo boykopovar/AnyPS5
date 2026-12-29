@@ -620,6 +620,23 @@ void TestCdataEndings() {
     ProgramSdkVersion::Set(0);
 }
 
+void TestFormEndTags() {
+    const struct {
+        std::u16string_view input;
+        std::string_view before616;
+        std::string_view since616;
+    } cases[] = {
+        {u"<template><form><form></form><i></i></form></template>", "quirks html(head(template({form(form) i})) body)", "quirks html(head(template({form(form i)})) body)"},
+        {u"<form><table><td></form></table><form></form><i>", "quirks html(head body(form(table(tbody(tr(td))) form) i))", "quirks html(head body(form(table(tbody(tr(td))) form i)))"},
+        {u"<form><p></form><i>", "quirks html(head body(form(p) i))", "quirks html(head body(form(p) i))"},
+    };
+    for (const std::uint32_t sdkVersion : {0u, 0x05500000u, 0x06000000u, 0x08600000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const auto& test : cases) Require(ParseWhole(test.input) == (sdkVersion == 0x09000000u ? test.since616 : test.before616));
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 int SiblingCount(const Dom::Node& parent) {
     int count = 0;
     for (const Dom::Node* child = Dom::FirstChild(parent); child; child = child->next) ++count;
@@ -814,6 +831,7 @@ int main() {
         TestScriptingFlag();
         TestScripts();
         TestCdataEndings();
+        TestFormEndTags();
         TestLimits();
         TestReferenceAtTheEndOfAPiece();
         TestNodeLifetime();
