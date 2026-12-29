@@ -1762,16 +1762,80 @@ void frameSegment(
         const auto fdeEnd = static_cast<std::size_t>(function.End - ph.MappedAddress);
         const auto limit = dataStart(start, fdeEnd);
         ++report.Functions;
-        const auto skip = [&](const char* reason) { ++report.Skipped[reason]; };
+        std::vector<Insn> body;
+        const auto liveSpans = [&]() -> std::optional<std::vector<RedZoneFunction>> {
+            if (body.empty()) return std::nullopt;
+            const auto begin = static_cast<std::int64_t>(body.front().Offset);
+            const auto end = static_cast<std::int64_t>(body.back().Offset + body.back().Length);
+            std::vector<std::vector<std::size_t>> predecessors(body.size());
+            std::vector<bool> live(body.size(), false);
+            std::vector<std::size_t> work;
+            const auto mark = [&](const std::size_t k) {
+                if (live[k]) return;
+                live[k] = true;
+                work.push_back(k);
+            };
+            for (std::size_t k = 0; k < body.size(); ++k) {
+                const auto& insn = body[k];
+                const auto* code = seg.data() + insn.Offset;
+                const auto flow = insn.Info.FlowKind;
+                if (flow == ControlFlowKind::Call || flow == ControlFlowKind::IndirectCall || flow == ControlFlowKind::IndirectJump) return std::nullopt;
+                const auto lead = code[insn.Info.OpcodeOffset];
+                if (pushesOrPops(code, insn) || rspAdjustment(code, insn) || (!insn.Info.IsTwoByteOpcode && (lead == 0xc8 || lead == 0xc9))) return std::nullopt;
+                const auto use = memoryUse(code, insn);
+                if (use.RegisterRsp || (use.RspBased && (use.Indexed || use.Address))) return std::nullopt;
+                if (use.RspBased && use.RspDisp < 0) mark(k);
+                if (insn.Length == 1 && code[0] == 0xcc) for (std::size_t j = k; j < body.size(); ++j) mark(j);
+                bool leaves = false;
+                if (flow == ControlFlowKind::Sequential || flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::Trap) {
+                    if (k + 1 < body.size() && body[k + 1].Offset == insn.Offset + insn.Length) predecessors[k + 1].push_back(k);
+                    else leaves = true;
+                }
+                if (flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::UnconditionalJump) {
+                    if (!insn.Info.HasBranchTarget || insn.Info.HasRipRelativeDisp) return std::nullopt;
+                    const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
+                    if (target < begin || target >= end) leaves = true;
+                    else {
+                        const auto found = std::lower_bound(body.begin(), body.end(), static_cast<std::size_t>(target), [](const Insn& item, const std::size_t value) { return item.Offset < value; });
+                        if (found == body.end() || found->Offset != static_cast<std::size_t>(target)) return std::nullopt;
+                        predecessors[static_cast<std::size_t>(found - body.begin())].push_back(k);
+                    }
+                }
+                if (leaves) mark(k);
+            }
+            while (!work.empty()) {
+                const auto k = work.back();
+                work.pop_back();
+                for (const auto previous : predecessors[k]) mark(previous);
+            }
+            std::vector<RedZoneFunction> spans;
+            for (std::size_t k = 0; k < body.size(); ++k) {
+                if (!live[k]) continue;
+                const auto first = ph.MappedAddress + body[k].Offset;
+                const auto last = first + body[k].Length;
+                if (!spans.empty() && spans.back().End == first) spans.back().End = last;
+                else spans.push_back({first, last});
+            }
+            if (static_cast<std::size_t>(end) < limit) {
+                if (!spans.empty() && spans.back().End == ph.MappedAddress + static_cast<std::uint64_t>(end)) spans.back().End = ph.MappedAddress + limit;
+                else spans.push_back({ph.MappedAddress + static_cast<std::uint64_t>(end), ph.MappedAddress + limit});
+            }
+            return spans;
+        };
+        const auto skip = [&](const char* reason, const char* first = nullptr, const bool decoded = true) {
+            ++report.Skipped[reason];
+            RedZoneUnframed unframed{function.Begin, function.End, reason, first != nullptr ? first : "", std::nullopt};
+            if (decoded) unframed.Live = liveSpans();
+            report.Unframed.push_back(std::move(unframed));
+        };
 
         const std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(limit));
-        std::vector<Insn> body;
         std::vector<InstructionMatch> matches;
         try {
             matches = scanner->ScanCodeSection(code, 0, code.size());
         } catch (const CodegenException& error) {
             if (limit != segSize || start + static_cast<std::size_t>(error.FailureOffset) + 15 <= seg.size()) throw;
-            skip("instruction crosses the segment end");
+            skip("instruction crosses the segment end", nullptr, false);
             continue;
         }
         const auto int3 = [&](const auto& match) { return code[match.Offset] == 0xcc && match.Length == 1; };
@@ -2950,9 +3014,9 @@ void frameSegment(
         static const bool describe = std::getenv("APS5_RELINK_REDZONE_SKIPS") != nullptr;
         if (describe) std::fprintf(stderr, "red-zone skip 0x%llx-0x%llx: %s\n", static_cast<unsigned long long>(ph.MappedAddress + start), static_cast<unsigned long long>(ph.MappedAddress + limit), reason);
         const auto fallBack = [&](const char* why) {
-            if (storeGuards == nullptr) { skip(why); return; }
+            if (storeGuards == nullptr) { skip(why, why); return; }
             const char* guardReason = nullptr;
-            if (!guard(guardReason)) skip(guardReason);
+            if (!guard(guardReason)) skip(guardReason, why);
         };
         if (!relocateRefused) {
             fallBack(reason);
@@ -3169,6 +3233,7 @@ void measureUncovered(const std::vector<std::uint8_t>& fileBytes, const Domain::
         if (belowRsp) {
             ++report.UncoveredBelowRsp;
             report.UncoveredBelowRspAddresses.push_back(ph.MappedAddress + begin + *first);
+            report.Unframed.push_back({ph.MappedAddress + begin + *first, ph.MappedAddress + begin + last, "code outside every function's bounds that accesses memory below rsp", "", std::nullopt});
         }
     };
     std::size_t cursor = 0;
@@ -3179,6 +3244,96 @@ void measureUncovered(const std::vector<std::uint8_t>& fileBytes, const Domain::
     if (cursor < segSize) gap(cursor, segSize);
 }
 
+}
+
+std::vector<RedZoneFunction> SplitUncoveredCode(
+    const std::vector<std::uint8_t>& fileBytes,
+    const std::vector<Domain::ProgramHeader>& codeSegments,
+    const std::vector<RedZoneFunction>& functions,
+    const std::vector<Domain::CodeRange>& data
+) {
+    std::vector<RedZoneFunction> pieces;
+    const X64InstructionDecoder decoder;
+    for (const auto& ph : codeSegments) {
+        const auto segOffset = static_cast<std::size_t>(ph.Offset);
+        const auto segSize = static_cast<std::size_t>(ph.FileSize);
+        if (segOffset > fileBytes.size() || segSize > fileBytes.size() - segOffset) continue;
+        const auto* seg = fileBytes.data() + segOffset;
+        std::vector<std::pair<std::size_t, std::size_t>> dataSpans;
+        const auto addTo = [&](std::vector<std::pair<std::size_t, std::size_t>>& out, const std::uint64_t begin, const std::uint64_t end) {
+            if (end <= begin || end <= ph.MappedAddress || (begin >= ph.MappedAddress && begin - ph.MappedAddress >= segSize)) return;
+            out.emplace_back(
+                begin <= ph.MappedAddress ? std::size_t{0} : static_cast<std::size_t>(begin - ph.MappedAddress),
+                static_cast<std::size_t>(std::min<std::uint64_t>(end - ph.MappedAddress, segSize))
+            );
+        };
+        for (const auto& range : data) addTo(dataSpans, range.Begin, range.End);
+        std::sort(dataSpans.begin(), dataSpans.end());
+        std::vector<std::uint64_t> callTargetBits((segSize + 63) / 64, 0);
+        const auto scanCalls = [&](const std::size_t begin, const std::size_t end) {
+            walkUncovered(seg + begin, end - begin, decoder, [&](const std::size_t at, const DecodedInstructionInfo& info) {
+                if (info.Length == 0 || info.FlowKind != ControlFlowKind::Call || !info.HasBranchTarget || info.HasRipRelativeDisp) return;
+                const auto target = static_cast<std::int64_t>(begin + at + info.Length) + info.BranchDisp;
+                if (target >= 0 && static_cast<std::size_t>(target) < segSize) {
+                    const auto index = static_cast<std::size_t>(target);
+                    callTargetBits[index >> 6] |= (std::uint64_t{1} << (index & 63));
+                }
+            });
+        };
+        {
+            std::size_t cursor = 0;
+            for (const auto& [begin, end] : dataSpans) {
+                if (begin > cursor) scanCalls(cursor, begin);
+                cursor = std::max(cursor, end);
+            }
+            if (cursor < segSize) scanCalls(cursor, segSize);
+        }
+        const auto isCallTarget = [&](const std::size_t offset) {
+            return offset < segSize && (callTargetBits[offset >> 6] & (std::uint64_t{1} << (offset & 63))) != 0;
+        };
+        std::vector<std::pair<std::size_t, std::size_t>> spans = dataSpans;
+        for (const auto& function : functions) addTo(spans, function.Begin, function.End);
+        std::sort(spans.begin(), spans.end());
+        const auto gap = [&](const std::size_t begin, const std::size_t end) {
+            const auto* code = seg + begin;
+            const auto codeSize = end - begin;
+            std::optional<std::size_t> start;
+            std::size_t last = 0;
+            std::optional<std::int64_t> reach;
+            bool opaque = false;
+            const auto close = [&]() {
+                if (start && last > *start) pieces.push_back({ph.MappedAddress + begin + *start, ph.MappedAddress + begin + last});
+                start.reset();
+                reach.reset();
+                opaque = false;
+            };
+            bool afterExit = false;
+            walkUncovered(code, codeSize, decoder, [&](const std::size_t at, const DecodedInstructionInfo& info) {
+                const auto kind = uncoveredKind(code, at, info);
+                if (kind == UncoveredKind::Break) { close(); afterExit = false; return; }
+                if (kind == UncoveredKind::Nop) return;
+                const bool prologue = at + 4 <= codeSize && code[at] == 0x55 && code[at + 1] == 0x48 && code[at + 2] == 0x89 && code[at + 3] == 0xe5;
+                const bool unreached = !opaque && (!reach || *reach < static_cast<std::int64_t>(at));
+                if (start && (isCallTarget(begin + at) || (afterExit && (prologue || unreached)))) close();
+                if (!start) start = at;
+                last = at + info.Length;
+                if (info.FlowKind == ControlFlowKind::IndirectJump) opaque = true;
+                if ((info.FlowKind == ControlFlowKind::ConditionalBranch || info.FlowKind == ControlFlowKind::UnconditionalJump) && info.HasBranchTarget && !info.HasRipRelativeDisp) {
+                    const auto target = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
+                    reach = reach ? std::max(*reach, target) : target;
+                }
+                afterExit = info.FlowKind == ControlFlowKind::Return || info.FlowKind == ControlFlowKind::UnconditionalJump || info.FlowKind == ControlFlowKind::IndirectJump || (info.Length == 2 && code[at] == 0x0f && code[at + 1] == 0x0b);
+            });
+            close();
+        };
+        std::size_t cursor = 0;
+        for (const auto& [begin, end] : spans) {
+            if (begin > cursor) gap(cursor, begin);
+            cursor = std::max(cursor, end);
+        }
+        if (cursor < segSize) gap(cursor, segSize);
+    }
+    return pieces;
 }
 
 void ApplyRedZoneSiteEdits(std::vector<TrampolineSite>& sites, const std::vector<RedZoneSiteEdit>& edits) {

@@ -834,9 +834,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             std::copy(patch.Bytes.begin(), patch.Bytes.end(), image.Bytes.begin() + static_cast<std::ptrdiff_t>(patch.Offset));
         }
         image.Dynamic.TailEntries = std::move(referencedTail.Continuations);
+        RedZoneImageSummary guestRedZone;
+        std::optional<std::vector<RedZoneRvaRange>> guestRedZoneRanges;
         if (redZoneCoverage != nullptr && windows) {
+            ++redZoneCoverage->GuestModules;
             const auto intelSites = image.Trampolines.size();
-            const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)), false, image.Dynamic.RelaData);
+            const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)), false, image.Dynamic.RelaData, &guestRedZone);
+            if (guestRedZone.Framed) guestRedZoneRanges = RedZoneRvaRanges(image.Bytes, image.Headers, guestRedZone.Unframed);
             if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RedZoneSites = std::span<const Codegen::TrampolineSite>(image.Trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
         }
         const auto relativeDirectory = appDirectory(image);
@@ -860,12 +864,16 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         std::vector<std::uint8_t> output;
         const auto message = [&](std::string_view text) { progress.Message(text); };
         const auto withTail = [&](const auto& write) { return WriteWithReferencedTail(image.Dynamic, Io::Utf8Path(image.SourcePath), message, write); };
-        if (windows) output = withTail([&](const auto& report) {
-            auto attempt = runtime;
-            auto written = Elfpatcher::GuestModuleWriter().WriteWindows(image, attempt, report);
-            runtime = std::move(attempt);
-            return written;
-        });
+        if (windows) {
+            output = withTail([&](const auto& report) {
+                auto attempt = runtime;
+                auto written = Elfpatcher::GuestModuleWriter().WriteWindows(image, attempt, report);
+                runtime = std::move(attempt);
+                return written;
+            });
+            if (redZoneCoverage != nullptr && (!guestRedZone.Framed || !guestRedZoneRanges || !MarkRedZoneFramed(output, *guestRedZoneRanges)))
+                ++redZoneCoverage->UnmarkedGuestModules;
+        }
         else {
             std::string guestRunPath = runPath;
             const auto relativeRoot = Io::LexicallyRelative(outputDirectory, Io::NormalizePath(destination)).generic_string();

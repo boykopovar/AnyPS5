@@ -1637,6 +1637,111 @@ void reportsUncoveredCodeBelowRsp() {
             "uncovered PLT, below-rsp, or unallocated below-rbp gaps were not reported cleanly");
     require(report.UncoveredBelowRspAddresses == std::vector<std::uint64_t>({Base + rspGapOffset, Base + rbpGapOffset}),
             "uncovered below-rsp addresses did not match the rsp and unallocated rbp gaps while excluding data and allocated rbp");
+    require(report.Unframed.size() == 2 && report.Unframed[0].Begin == Base + rspGapOffset && report.Unframed[1].Begin == Base + rbpGapOffset,
+            "uncovered below-rsp and unallocated below-rbp gaps were not listed in report.Unframed");
+}
+
+const std::vector<std::uint8_t> LoadFsZero{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+const std::vector<std::uint8_t> SetByteAtRdi{0xc6, 0x87, 0x61, 0x04, 0x00, 0x00, 0x01};
+
+Codegen::RedZoneFrameReport frameOne(const std::vector<std::uint8_t>& function) {
+    const auto input = image({function});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    return report;
+}
+
+void marksOnlyTheInstructionsThatReachAValueBelowRsp() {
+    std::vector<std::uint8_t> body = LoadFsZero;
+    append(body, {0x48, 0x85, 0xc0, 0x74, static_cast<std::uint8_t>(StoreBelowRsp.size() + LoadBelowRsp.size())});
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    append(body, SetByteAtRdi);
+    const auto report = frameOne(framelessLeaf({}, body, Ret));
+    require(report.Framed == 0 && report.Unframed.size() == 1 && report.Unframed[0].Live, "a skipped leaf with plain control flow got no live spans");
+    const auto& live = *report.Unframed[0].Live;
+    const auto begin = Base + 0x40;
+    const auto lastRead = begin + LoadFsZero.size() + 5 + StoreBelowRsp.size() + LoadBelowRsp.size();
+    require(live.size() == 1 && live[0].Begin == begin && live[0].End == lastRead, "the live span does not end at the last read below rsp");
+}
+
+void keepsTheBranchesThatLeaveALeafLive() {
+    std::vector<std::uint8_t> body = LoadFsZero;
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    const auto branch = 0x40 + body.size();
+    const auto displacement = static_cast<std::int32_t>(0) - static_cast<std::int32_t>(branch + 6);
+    append(body, {0x0f, 0x85, static_cast<std::uint8_t>(displacement), static_cast<std::uint8_t>(displacement >> 8), static_cast<std::uint8_t>(displacement >> 16), static_cast<std::uint8_t>(displacement >> 24)});
+    append(body, SetByteAtRdi);
+    const auto report = frameOne(framelessLeaf({}, body, Ret));
+    require(report.Unframed.size() == 1 && report.Unframed[0].Live, "a skipped leaf that branches out got no live spans");
+    const auto& live = *report.Unframed[0].Live;
+    require(live.size() == 1 && live[0].Begin == Base + 0x40 && live[0].End == Base + branch + 6, "a branch out of the leaf, after which its caller may still read below rsp, was left out of the live span");
+}
+
+void keepsTheWholeLeafWhenItsFlowIsUnknown() {
+    std::vector<std::uint8_t> body = LoadFsZero;
+    append(body, StoreBelowRsp);
+    append(body, LoadBelowRsp);
+    append(body, SetByteAtRdi);
+    const auto indirect = frameOne(framelessLeaf({}, body, {0xff, 0xe0}));
+    require(indirect.Unframed.size() == 1 && !indirect.Unframed[0].Live, "a skipped leaf with an indirect jump was narrowed");
+    std::vector<std::uint8_t> copied = body;
+    append(copied, {0x48, 0x89, 0xe0});
+    const auto copiesRsp = frameOne(framelessLeaf({}, copied, Ret));
+    require(copiesRsp.Unframed.size() == 1 && !copiesRsp.Unframed[0].Live, "a skipped leaf that copies rsp was narrowed");
+    std::vector<std::uint8_t> trapped = body;
+    trapped.push_back(0xcc);
+    append(trapped, LoadBelowRsp);
+    const auto afterTrap = frameOne(framelessLeaf({}, trapped, Ret));
+    const auto& range = afterTrap.Unframed.at(0);
+    require(range.Live && range.Live->size() == 1 && range.Live->front().Begin == range.Begin && range.Live->front().End == range.End, "code after an int3 that the scan did not reach was left out of the live spans");
+}
+
+void listsEverySkippedLeafWithItsRange() {
+    const auto input = image({leaf(StoreBelowPushes), leaf(StoreBelowPushes)});
+    Codegen::TrampolineSite first{};
+    first.Address = Base + 0x40;
+    first.Length = 5;
+    Codegen::TrampolineSite second{};
+    second.Address = input.functions[1].Begin;
+    second.Length = 5;
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {first, second}, report, displacements);
+    require(sites.empty() && report.Skipped.at("overlaps another stub") == 2 && report.Unframed.size() == 2, "skipped leaves were not listed");
+    for (std::size_t index = 0; index < 2; ++index)
+        require(report.Unframed[index].Begin == input.functions[index].Begin && report.Unframed[index].End == input.functions[index].End, "a skipped leaf was listed with the wrong range");
+}
+
+void splitsCodeOutsideFunctionBounds() {
+    std::vector<std::uint8_t> bytes = padTo({0xc3}, 0x10);
+    append(bytes, callTo(0x10, 0x30));
+    append(bytes, callTo(0x15, 0x3e));
+    bytes.push_back(0xc3);
+    bytes = padTo(bytes, 0x20);
+    append(bytes, {0x0f, 0x1f, 0x44, 0x00, 0x00, 0x66, 0x90});
+    bytes = padTo(bytes, 0x30);
+    append(bytes, {0x48, 0x89, 0x7c, 0x24, 0xf8, 0x0f, 0x1f, 0x00, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3});
+    append(bytes, {0x31, 0xc0, 0xc3});
+    bytes = padTo(bytes, 0x50);
+    const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, Base, Base, bytes.size(), bytes.size(), 16}};
+    const auto pieces = Codegen::SplitUncoveredCode(bytes, segments, {{Base, Base + 1}});
+    require(pieces.size() == 3, "code outside function bounds split into " + std::to_string(pieces.size()) + " functions, not 3");
+    require(pieces[0].Begin == Base + 0x10 && pieces[0].End == Base + 0x1b, "the caller outside function bounds was not split at its int3 padding");
+    require(pieces[1].Begin == Base + 0x30 && pieces[1].End == Base + 0x3e, "a function with a nop inside was split at the nop, or nop padding made a function");
+    require(pieces[2].Begin == Base + 0x3e && pieces[2].End == Base + 0x41, "a call target right after a ret was not split off");
+    bytes.resize(0x50);
+    append(bytes, {0x85, 0xc0, 0x74, 0x01, 0xc3, 0x31, 0xc0, 0xc3, 0x8b, 0x07, 0x85, 0xc0, 0xc3});
+    bytes = padTo(bytes, 0x70);
+    const std::vector<Domain::ProgramHeader> longer{{1, 5, 0, Base, Base, bytes.size(), bytes.size(), 16}};
+    const auto split = Codegen::SplitUncoveredCode(bytes, longer, {{Base, Base + 1}});
+    require(split.size() == 5, "code after a ret split into " + std::to_string(split.size() - 3) + " functions, not 2");
+    require(split[3].Begin == Base + 0x50 && split[3].End == Base + 0x58, "a cold block after a ret was split off its function");
+    require(split[4].Begin == Base + 0x58 && split[4].End == Base + 0x5d, "code no branch reaches after a ret did not start a function");
+    const auto excludingData = Codegen::SplitUncoveredCode(bytes, longer, {{Base, Base + 1}}, {{Base + 0x50, Base + 0x5d}});
+    require(excludingData.size() == 3, "data ranges were not excluded when splitting uncovered code");
 }
 
 void skipsSitesTakenByOtherStubs() {
@@ -3152,6 +3257,11 @@ int main() {
         widensTheLastOperandInAStubWithoutMovingItsLiterals();
         relocatesLeavesWithRelativeAndAbsoluteJumpTables();
         reportsUncoveredCodeBelowRsp();
+        marksOnlyTheInstructionsThatReachAValueBelowRsp();
+        keepsTheBranchesThatLeaveALeafLive();
+        keepsTheWholeLeafWhenItsFlowIsUnknown();
+        listsEverySkippedLeafWithItsRange();
+        splitsCodeOutsideFunctionBounds();
         skipsSitesTakenByOtherStubs();
         framesLeafWithoutFramePointer();
         shiftsByTheDeepestOperandBelowRsp();

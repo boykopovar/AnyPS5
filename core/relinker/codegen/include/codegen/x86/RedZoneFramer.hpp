@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,14 @@ namespace Codegen {
 struct RedZoneFunction {
     std::uint64_t Begin = 0;
     std::uint64_t End = 0;
+};
+
+struct RedZoneUnframed {
+    std::uint64_t Begin = 0;
+    std::uint64_t End = 0;
+    std::string Reason;
+    std::string FirstReason;
+    std::optional<std::vector<RedZoneFunction>> Live;
 };
 
 struct RedZoneSiteEdit {
@@ -53,6 +62,7 @@ struct RedZoneFrameReport {
     std::size_t UncoveredPltRanges = 0;
     std::size_t UncoveredBelowRsp = 0;
     std::vector<std::uint64_t> UncoveredBelowRspAddresses;
+    std::vector<RedZoneUnframed> Unframed;
     std::vector<RedZoneSiteEdit> SiteEdits;
     std::vector<Domain::VirtualAddress> LoweredSites;
     std::map<std::string, std::size_t> Skipped;
@@ -71,6 +81,12 @@ struct RedZoneDisplacement {
 bool StubKeepsRedZone(const TrampolineSite& site);
 void LowerRspAroundStub(TrampolineSite& site);
 void ApplyRedZoneSiteEdits(std::vector<TrampolineSite>& sites, const std::vector<RedZoneSiteEdit>& edits);
+std::vector<RedZoneFunction> SplitUncoveredCode(
+    const std::vector<std::uint8_t>& fileBytes,
+    const std::vector<Domain::ProgramHeader>& codeSegments,
+    const std::vector<RedZoneFunction>& functions,
+    const std::vector<Domain::CodeRange>& data = {}
+);
 
 std::vector<TrampolineSite> FrameRedZoneFunctions(
     const std::vector<std::uint8_t>& fileBytes,

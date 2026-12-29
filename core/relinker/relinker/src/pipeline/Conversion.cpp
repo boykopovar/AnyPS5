@@ -150,9 +150,12 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     const auto intelSites = trampolines.size();
     std::vector<Codegen::RedZoneDisplacement> displacements;
     RedZoneCoverage redZoneCoverage;
+    RedZoneImageSummary executableRedZone;
+    std::optional<std::vector<RedZoneRvaRange>> executableRedZoneRanges;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        displacements = FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), true, result.DynamicSection.RelaData);
+        displacements = FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), true, result.DynamicSection.RelaData, &executableRedZone);
+        if (executableRedZone.Framed) executableRedZoneRanges = RedZoneRvaRanges(sourceBytes, result.OriginalHeaders, executableRedZone.Unframed);
     }
     GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
 
@@ -245,6 +248,20 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     } catch (Domain::RelinkerException& error) {
         if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(input.InputPath);
         throw;
+    }
+
+    if (options.FrameRedZone && windows) {
+        const bool marked = executableRedZone.Framed && executableRedZoneRanges && MarkRedZoneFramed(executableBytes, *executableRedZoneRanges);
+        std::ostringstream summary;
+        summary << "Red-zone framing: ";
+        if (marked && executableRedZoneRanges->empty())
+            summary << "the executable is marked as framed (0 leaves or code ranges left)";
+        else if (marked)
+            summary << "the executable is marked as framed except the ranges it lists (" << (executableRedZone.Skipped + executableRedZone.Unexamined) << " leaves or code ranges left, " << executableRedZoneRanges->size() << " listed in the mark)";
+        else
+            summary << "the executable is not marked as framed";
+        summary << "; " << redZoneCoverage.UnmarkedGuestModules << " of " << redZoneCoverage.GuestModules << " guest modules are not marked\n";
+        inputProgress.Message(summary.str());
     }
 
     if (!windows) inputProgress.Report({Domain::ProgressStage::Image, Io::Utf8Path(input.InputPath), 1, 1});
