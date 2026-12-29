@@ -1106,6 +1106,149 @@ static bool running_title(const SceSaveDataTitleId* titleId) {
     return std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) == 0;
 }
 
+static constexpr std::size_t BACKUP_READ_CHUNK = 65536;
+
+static bool backup_file_readable(const std::filesystem::path& path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error) || error) {
+        return false;
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return false;
+    }
+    char chunk[BACKUP_READ_CHUNK];
+    while (file) {
+        file.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
+        if (file.bad()) {
+            return false;
+        }
+    }
+    return file.eof();
+}
+
+static bool backup_payload_intact(const std::string& backup) {
+    std::error_code error;
+    if (!std::filesystem::is_directory(backup, error) || error) {
+        return false;
+    }
+    for (auto it = std::filesystem::recursive_directory_iterator(backup, error); !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+        if (entry_is_directory(*it)) {
+            continue;
+        }
+        if (!it->is_regular_file(error) || error || !backup_file_readable(it->path())) {
+            return false;
+        }
+    }
+    return !error;
+}
+
+static bool parse_backup_blocks(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return false;
+    }
+    file >> std::ws;
+    if (file.bad()) {
+        return false;
+    }
+    const auto first = file.peek();
+    if (file.bad() || first < '0' || first > '9') {
+        return false;
+    }
+    std::uint64_t blocks = 0;
+    while (file.peek() >= '0' && file.peek() <= '9') {
+        if (file.bad()) {
+            return false;
+        }
+        const auto digit = static_cast<std::uint64_t>(file.get() - '0');
+        if (file.bad() || blocks > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+            return false;
+        }
+        blocks = blocks * 10 + digit;
+    }
+    if (blocks == 0 || file.bad()) {
+        return false;
+    }
+    file >> std::ws;
+    if (file.bad()) {
+        return false;
+    }
+    const auto trailing = file.peek();
+    return !file.bad() && trailing == std::ifstream::traits_type::eof() && file.eof();
+}
+
+static bool backup_blocks_intact(const std::string& backup) {
+    std::error_code error;
+    const auto type = std::filesystem::status(blocks_path(backup), error).type();
+    if (type == std::filesystem::file_type::not_found) {
+        return true;
+    }
+    if (error) {
+        return false;
+    }
+    if (type != std::filesystem::file_type::regular) {
+        return false;
+    }
+    return parse_backup_blocks(blocks_path(backup));
+}
+
+static bool same_file_bytes(const std::filesystem::path& left, const std::filesystem::path& right) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(left, error) || error || !std::filesystem::is_regular_file(right, error) || error) {
+        return false;
+    }
+    std::ifstream leftFile(left, std::ios::binary);
+    std::ifstream rightFile(right, std::ios::binary);
+    if (!leftFile || !rightFile) {
+        return false;
+    }
+    char leftChunk[BACKUP_READ_CHUNK];
+    char rightChunk[BACKUP_READ_CHUNK];
+    while (leftFile && rightFile) {
+        leftFile.read(leftChunk, static_cast<std::streamsize>(sizeof(leftChunk)));
+        rightFile.read(rightChunk, static_cast<std::streamsize>(sizeof(rightChunk)));
+        if (leftFile.bad() || rightFile.bad() || leftFile.gcount() != rightFile.gcount() ||
+            std::memcmp(leftChunk, rightChunk, static_cast<std::size_t>(leftFile.gcount())) != 0) {
+            return false;
+        }
+    }
+    return leftFile.eof() && rightFile.eof();
+}
+
+static bool same_backup_copy(const std::string& left, const std::string& right) {
+    if (tree_sizes(left) != tree_sizes(right) || !same_file_bytes(param_path(left), param_path(right))) {
+        return false;
+    }
+    std::error_code error;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(left, error)) {
+        if (error) {
+            return false;
+        }
+        if (entry_is_directory(entry)) {
+            continue;
+        }
+        const auto relative = entry.path().lexically_relative(left);
+        if (!same_file_bytes(entry.path(), std::filesystem::path(right) / relative)) {
+            return false;
+        }
+    }
+    if (error) {
+        return false;
+    }
+    std::error_code leftError;
+    const auto leftBlocks = std::filesystem::status(blocks_path(left), leftError).type();
+    if (leftBlocks != std::filesystem::file_type::not_found && leftError) {
+        return false;
+    }
+    std::error_code rightError;
+    const auto rightBlocks = std::filesystem::status(blocks_path(right), rightError).type();
+    if ((rightBlocks != std::filesystem::file_type::not_found && rightError) || leftBlocks != rightBlocks) {
+        return false;
+    }
+    return leftBlocks == std::filesystem::file_type::not_found || same_file_bytes(blocks_path(left), blocks_path(right));
+}
+
 static int read_backup_entry(const std::string& entry, SaveDataParam* param) {
     std::error_code error;
     if (!std::filesystem::exists(entry, error)) {
@@ -1122,6 +1265,9 @@ static int read_backup_entry(const std::string& entry, SaveDataParam* param) {
     }
     const auto blocks = std::filesystem::status(blocks_path(backup), error).type();
     if (blocks != std::filesystem::file_type::not_found && blocks != std::filesystem::file_type::regular) {
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    if (!backup_payload_intact(backup) || !backup_blocks_intact(backup) || !backup_file_readable(param_path(backup))) {
         return SAVE_DATA_ERROR_INTERNAL;
     }
     if (param != nullptr && !writeGuest(param, &stored, sizeof(stored))) {
@@ -1241,7 +1387,8 @@ static void restoreSave(const std::string& dirName) {
     const auto blocks = plain_type(blocks_path(backup));
     copy_transaction_save(backup, next);
     if (tree_sizes(next) != tree_sizes(backup) || plain_type(param_path(next)) != std::filesystem::file_type::regular ||
-        std::filesystem::file_size(param_path(next)) != sizeof(SaveDataParam) || plain_type(blocks_path(next)) != blocks) {
+        std::filesystem::file_size(param_path(next)) != sizeof(SaveDataParam) || plain_type(blocks_path(next)) != blocks ||
+        !same_backup_copy(next, backup) || !backup_blocks_intact(next)) {
         throw std::filesystem::filesystem_error("SaveData: the staged copy of the backup is incomplete", staging, std::make_error_code(std::errc::io_error));
     }
     publish_prepared(publication, {save_root() + "/" + dirName});
