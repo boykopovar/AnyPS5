@@ -98,6 +98,46 @@ class CheckCompileDatabaseNulTests(unittest.TestCase):
 
 
 class CheckCompileHeaderTests(CheckCompileFixture):
+    def test_removed_headers_check_recorded_consumers(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source(".gitignore", "build/\n")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(RemovedHeader C)
+add_library(example STATIC consumer.c other.c removed.c)
+""")
+        header = self.source("old.h", "#define VALUE 1\n")
+        consumer = self.source("consumer.c", '#include "old.h"\nint x = VALUE;\n')
+        other = self.source("other.c", "int y;\n")
+        removed = self.source("removed.c", '#include "old.h"\nint gone = VALUE;\n')
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], cwd=self.root, check=True)
+        subprocess.run([cmake, "-S", str(self.root), "-B", str(self.build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}"], check=True, capture_output=True)
+        subprocess.run([cmake, "--build", str(self.build)], check=True, capture_output=True)
+
+        header.unlink()
+        removed.unlink()
+        ordinary = self.tool("--base", "HEAD", "--dry-run")
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        self.assertEqual(json.loads(ordinary.stdout)["translation_units"], [])
+        for rename in (False, True):
+            with self.subTest(rename=rename):
+                if rename:
+                    subprocess.run(["git", "restore", "old.h"], cwd=self.root, check=True)
+                    subprocess.run(["git", "mv", "old.h", "new.h"], cwd=self.root, check=True)
+                    other.write_text("int z;\n", encoding="utf-8")
+                planned = self.tool("--headers", "--base", "HEAD", "--dry-run")
+                self.assertEqual(planned.returncode, 0, planned.stderr)
+                units = json.loads(planned.stdout)["translation_units"]
+                self.assertCountEqual([Path(unit["source"]) for unit in units], [consumer, other] if rename else [consumer])
+                checked = self.tool("--headers", "--base", "HEAD")
+                self.assertEqual(checked.returncode, 1, checked.stderr)
+                self.assertIn("old.h", checked.stderr)
+
     def test_checks_only_configurations_that_include_the_header(self):
         cmake = shutil.which("cmake")
         ninja = shutil.which("ninja")
