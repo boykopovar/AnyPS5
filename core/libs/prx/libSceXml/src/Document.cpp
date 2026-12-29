@@ -165,7 +165,13 @@ void Attach(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std
         delete owned;
         throw std::logic_error("sce::Xml::Dom::Document: writing to an unwritable document block");
     }
-    WriteGuestHandle(document, impl, "sce::Xml::Dom::Document");
+    try {
+        WriteGuestHandle(document, impl, "sce::Xml::Dom::Document");
+    } catch (...) {
+        allocator->vtable->deallocate(allocator, impl, userData);
+        delete owned;
+        throw;
+    }
 }
 
 const Generation& Live(const XmlHandle* document) {
@@ -346,9 +352,9 @@ void DocumentDestroy(XmlHandle* document) {
     const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
     if (localDoc.impl == nullptr) return;
     DocumentRef* ref = RefOf(&localDoc);
+    WriteGuestHandle(document, nullptr, "sce::Xml::Dom::Document");
     ref->allocator->vtable->deallocate(ref->allocator, localDoc.impl, ref->userData);
     delete ref;
-    WriteGuestHandle(document, nullptr, "sce::Xml::Dom::Document");
 }
 
 int DocumentTerminate(XmlHandle* document) {
@@ -888,7 +894,12 @@ XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNo
     if (document == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
     const XmlHandle localDoc = ReadGuestHandle(document, function);
     XmlString localName{};
-    if (localDoc.impl == nullptr || name == nullptr || !CopyInGuest(localName, name) || localName.buffer == nullptr) {
+    if (localDoc.impl == nullptr || name == nullptr) {
+        SetString(result, nullptr, function);
+        return result;
+    }
+    if (!CopyInGuest(localName, name)) GuestFault_nid_no_patch(function);
+    if (localName.buffer == nullptr) {
         SetString(result, nullptr, function);
         return result;
     }
@@ -1013,7 +1024,9 @@ int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const X
     const XmlHandle localList = ReadGuestHandle(list, "sce::Xml::Dom::Document");
     if (localDoc.impl == nullptr || localList.impl == nullptr) return ListNotInitialized;
     XmlString localName{};
-    if (name == nullptr || !CopyInGuest(localName, name) || localName.buffer == nullptr || localName.size == 0) return NodeListReplace(list, {});
+    if (name == nullptr) return NodeListReplace(list, {});
+    if (!CopyInGuest(localName, name)) throw std::logic_error("sce::Xml::Dom::Document: getElementsByTagName reading an unreadable name faults in 13.42");
+    if (localName.buffer == nullptr || localName.size == 0) return NodeListReplace(list, {});
     Live(&localDoc);
     Generation& generation = *RefOf(&localDoc)->generation;
     constexpr std::size_t Chunk = 64 * 1024;
