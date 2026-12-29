@@ -21,7 +21,7 @@ static bool SameStatus(const VideoOutOutputStatus& a, const VideoOutOutputStatus
     return std::memcmp(&a, &b, sizeof(a)) == 0;
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     int handle = 0;
     try {
@@ -51,4 +51,9 @@ int main() {
     Require(sceVideoOutClose(handle) == 0);
     Require(RejectsHandle(handle));
     LibcRunShutdown_nid_postfix();
+    return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

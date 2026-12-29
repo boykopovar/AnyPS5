@@ -64,7 +64,7 @@ class TestShardTests(unittest.TestCase):
 def run_git(root, *arguments, input_bytes=None, raw=False):
     environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1"}
     output = subprocess.run(["git", "-C", str(root), "-c", "user.name=Rebase Test", "-c", "user.email=test@example.com",
-                             "-c", "commit.gpgsign=false", *arguments], input=input_bytes, capture_output=True,
+                             "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", *arguments], input=input_bytes, capture_output=True,
                             text=input_bytes is None and not raw, check=True, env=environment).stdout
     if raw:
         return output
