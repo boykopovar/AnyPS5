@@ -208,18 +208,28 @@ void ExportWide(const GuestStroker& stroker, unsigned borders, GuestOutline* out
     else FT_Stroker_ExportBorder(stroker.host, borders == 1 ? FT_STROKER_BORDER_LEFT : FT_STROKER_BORDER_RIGHT, &native);
     for (std::size_t index = 0; index < points; ++index) pointTail[index] = {nativePoints[index].x, nativePoints[index].y};
     for (std::size_t index = 0; index < contours; ++index) contourTail[index] += header.n_points;
-    outline->n_points = static_cast<std::uint16_t>(header.n_points + points);
-    outline->n_contours = static_cast<std::uint16_t>(header.n_contours + contours);
+    const std::uint16_t counts[2] = {
+        static_cast<std::uint16_t>(header.n_contours + contours),
+        static_cast<std::uint16_t>(header.n_points + points)
+    };
+    if (!GuestCopyOut_nid_no_patch(outline, counts, sizeof(counts))) {
+        throw std::runtime_error(std::string(function) + ": unwritable outline storage");
+    }
 }
 
 void ExportStroke(void* stroker, unsigned borders, GuestOutline* outline, const char* function) {
     if (!stroker || !outline) return;
     if constexpr (SharedPoints) {
-        FT_Outline native = NativeOutline(*outline, reinterpret_cast<FT_Vector*>(outline->points));
+        GuestOutline local{};
+        if (!GuestCopyIn_nid_no_patch(&local, outline, sizeof(local))) GuestFault_nid_no_patch(function);
+        FT_Outline native = NativeOutline(local, reinterpret_cast<FT_Vector*>(local.points));
         if (borders == 3) FT_Stroker_Export(NativeStroker(stroker), &native);
         else FT_Stroker_ExportBorder(NativeStroker(stroker), borders == 1 ? FT_STROKER_BORDER_LEFT : FT_STROKER_BORDER_RIGHT, &native);
-        outline->n_contours = native.n_contours;
-        outline->n_points = native.n_points;
+        const std::uint16_t counts[2] = {
+            static_cast<std::uint16_t>(native.n_contours),
+            static_cast<std::uint16_t>(native.n_points)
+        };
+        if (!GuestCopyOut_nid_no_patch(outline, counts, sizeof(counts))) GuestFault_nid_no_patch(function);
     } else {
         ExportWide(*StrokerState(stroker), borders, outline, function);
     }

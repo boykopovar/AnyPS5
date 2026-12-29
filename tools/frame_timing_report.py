@@ -85,7 +85,9 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         if outlier_limit:
             record_outlier(outliers, outlier_limit, line_number, line, offset, metrics)
         for name, count, total, maximum, size in metrics:
-            stage = stages.setdefault(name, {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0})
+            stage = stages.get(name)
+            if stage is None:
+                stage = stages[name] = {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0}
             stage['count'] += int(count)
             stage['total_ms'] += float(total)
             stage['max_ms'] = max(stage['max_ms'], float(maximum))
