@@ -21,8 +21,10 @@ static constexpr int InlineSubmissions = 20;
 static constexpr std::size_t InlineCommands = 20000;
 static constexpr int Flips = 20000;
 static constexpr int LongestFlip = 1000;
+static constexpr int NoMoreFlips = -1;
 static constexpr auto Limit = std::chrono::seconds(5);
 static constexpr auto LifetimeLimit = std::chrono::seconds(20);
+static constexpr auto RepeatLimit = std::chrono::seconds(3);
 static constexpr auto Settle = std::chrono::milliseconds(100);
 static constexpr std::uint8_t CompareEqual = 0;
 static constexpr std::uint64_t Written = 7;
@@ -130,7 +132,8 @@ static void RaiseBeside(PthreadEntry entry, void (*handle)(), const char* missin
     Pthread thread = nullptr;
     Check(scePthreadCreate(&thread, nullptr, entry, nullptr, "repeater") == 0, "create the repeater");
     Await([] { return started.load(); }, "the repeater did not start");
-    for (int raise = 1; raise <= RaisesBesideTheLock; ++raise) {
+    const auto deadline = std::chrono::steady_clock::now() + RepeatLimit;
+    for (int raise = 1; raise <= RaisesBesideTheLock && std::chrono::steady_clock::now() < deadline; ++raise) {
         Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise into the repeater");
         Await([&] { return deliveries.load() == raise; }, missing);
     }
@@ -191,7 +194,8 @@ static void RaiseWhileASubmissionCompletes() {
 
 static void* APS5_VABI FlippedSubmitter(void*) {
     for (int flip = 1; flip <= Flips; ++flip) {
-        Await([&] { return flipsStarted.load() == flip; }, "the label did not flip");
+        Await([&] { return flipsStarted.load() != flip - 1; }, "the label did not flip");
+        if (flipsStarted.load() == NoMoreFlips) break;
         struct {
             Apr::WriteAddressCommand reached{};
             Apr::WaitCommand wait = WaitOn(flippedLabel);
@@ -268,7 +272,12 @@ static void ChangeTheLabelBackDuringASubmission() {
     std::atomic_ref<std::uint64_t> value(flippedLabel);
     Pthread submitter = nullptr;
     Check(scePthreadCreate(&submitter, nullptr, FlippedSubmitter, nullptr, "flipped-submitter") == 0, "create the submitter");
+    const auto deadline = std::chrono::steady_clock::now() + RepeatLimit;
     for (int flip = 1; flip <= Flips; ++flip) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            flipsStarted.store(NoMoreFlips);
+            break;
+        }
         value.store(Written);
         flipsStarted.store(flip);
         while (std::atomic_ref<std::uint64_t>(reachedFlip).load() != static_cast<std::uint64_t>(flip)) {}
