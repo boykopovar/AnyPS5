@@ -10,6 +10,7 @@
 #include "prx/libSceNKWebKit/src/OpenPanelParameters.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/RenderTree.hpp"
+#include "prx/libSceNKWebKit/tests/ThreadRunLoop.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -3904,26 +3905,19 @@ static void TestRunLoopRounds() {
 
 static void TestRunLoopThreads() {
     std::string order;
-    std::string refusal;
     std::function<void()> task = [&] { order += 't'; };
     std::function<void()> stop = [&] {
         order += 's';
         WKRunLoopStopMain();
     };
-    const auto runOnAnotherThread = [&] {
-        refusal.clear();
-        std::thread([&] {
+    const auto runOnAnotherThread = [] {
+        std::thread([] {
             WKRunLoopInitializeMain();
-            try {
-                WKRunLoopRunMain();
-            } catch (const std::runtime_error& error) {
-                refusal = error.what();
-            }
+            NKWebKit::Tests::RunLoopOfThisThread();
         }).join();
-        Require(refusal == "WKRunLoopRunMain: the run loop of another thread than the main thread not implemented");
     };
     WKRunLoopCallOnMainThread(RunLoopStep, &task);
-    ExpectReturn("another thread asks for the run loop of the main thread");
+    ExpectReturn("another thread runs its own run loop");
     runOnAnotherThread();
     Require(order.empty());
     std::function<void()> during = [&] {
