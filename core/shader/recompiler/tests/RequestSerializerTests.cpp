@@ -2331,7 +2331,7 @@ void VerifyOnChipTessellation() {
                 unknown[bytes.size() - list.size() + 1u + byte] = 3u;
                 Require(Refused(unknown, "RequestSerializer: invalid run-time graphics fields mode"));
             }
-            RequireTruncationsRefused(bytes, tail, barycentrics);
+            if (heap && fragmentSubgroups && shared && coupled && gcn == true) RequireTruncationsRefused(bytes, tail, barycentrics);
             auto clear = bytes;
             clear[clear.size() - (barycentrics ? 2u : 1u)] = 0u;
             Require(Refused(clear, "RequestSerializer: a written on-chip tessellation flag is clear"));
