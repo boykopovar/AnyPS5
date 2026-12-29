@@ -81,6 +81,7 @@ namespace {
     };
 
     std::mutex stateMutex;
+    std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> opened{};
     std::array<PadSlot, PAD_MAX_CONTROLLERS> slots = [] {
         std::array<PadSlot, PAD_MAX_CONTROLLERS> initialSlots{};
         initialSlots[0].connected = true;
@@ -883,7 +884,21 @@ PadConnection Pad::Connection(int port) {
     return {slots[port].connected, CountConnection(slots[port])};
 }
 
-void Pad::ResetSettings(int port) {
+bool Pad::IsPortOpen(int port) {
+    return port >= 0 && port < PAD_MAX_CONTROLLERS && opened[port];
+}
+
+bool Pad::OpenPort(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return false;
+    std::lock_guard lock(stateMutex);
+    if (opened[port]) return false;
+    slots[port].connectedCount = 0;
+    slots[port].newConnection = true;
+    opened[port] = true;
+    return true;
+}
+
+void Pad::ClosePort(int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     const PadSlot defaults;
     SetTiltCorrection(port, defaults.tiltCorrection);
@@ -894,6 +909,7 @@ void Pad::ResetSettings(int port) {
     std::lock_guard lock(stateMutex);
     slots[port].connectedCount = 0;
     slots[port].newConnection = true;
+    opened[port] = false;
 }
 
 bool Pad::IsConnected(int port) {

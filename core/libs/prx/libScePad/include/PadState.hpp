@@ -94,7 +94,9 @@ void SetAngularVelocityDeadband(bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
 PadConnection Connection(int port);
-void ResetSettings(int port);
+bool IsPortOpen(int port);
+bool OpenPort(int port);
+void ClosePort(int port);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
