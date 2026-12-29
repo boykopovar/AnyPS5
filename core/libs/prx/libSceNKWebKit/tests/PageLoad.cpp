@@ -3540,6 +3540,35 @@ void TestGoingToItems() {
     }
 }
 
+void APS5_VABI RunTheLoopAtAListChange(const void* page, const void*, const void*, const void* clientInfo) {
+    auto& scene = SceneOf(clientInfo);
+    WKPageSetPageLoaderClient(page, nullptr);
+    scene.Add("list");
+    for (int turn = 0; turn < 10; ++turn) {
+        WKRunLoopCallOnMainThread(&StopTheLoop, nullptr);
+        WKRunLoopRunMain();
+    }
+    scene.Add("list ends");
+}
+
+void TestLoopInsideAMoveInTheList() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        ItemScene scene("a loop inside a move in the list", {"https://example.test/x", "https://example.test/y"}, nullptr, false);
+        WKPageSetPageStateClient(scene.page, nullptr);
+        WKPageLoaderClientV6 client{};
+        client.base = {6, &scene};
+        client.didChangeBackForwardList = &RunTheLoopAtAListChange;
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        LoadAlternate(scene, "<p>z", "https://example.test/", "https://example.test/z");
+        scene.TakeEvents();
+        scene.Turn();
+        RequireEvents(scene, "\nlist\nlist ends" + kAskedForX + "\nparsed");
+    }
+}
+
 void TestScales() {
     for (const auto version : {0x05000000u, 0x08000000u, 0x09000000u}) {
         const ProgramOf program(version);
@@ -5779,6 +5808,7 @@ int main() {
     TestStateCallbacks();
     TestProcesses();
     TestGoingToItems();
+    TestLoopInsideAMoveInTheList();
     TestScales();
     TestProcessSwapPreference();
     TestProcessSwapSites();

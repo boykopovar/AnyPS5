@@ -1422,12 +1422,17 @@ void PageLoader::webPageGoToItem(const Load& load) {
 
 void PageLoader::webPageMoveList(const Retained<BackForwardListItem>& item, Message next) {
     ++process->synchronousMessages;
-    post([item, next = std::move(next)](PageLoader& loader) {
+    auto move = deliveryOf([item, next = std::move(next)](PageLoader& loader) {
         const auto waiting = loader.process;
         static_cast<BackForwardList&>(*loader.page.backForwardList).GoToItem(item);
         if (loader.hasRunningProcess() && loader.process == waiting) next(loader);
     });
-    dispatchInOrder([waiting = process] { waiting->DidAnswerSynchronousMessage(); });
+    dispatchInOrder([waiting = process, move = std::move(move)] {
+        FirstError error;
+        error.Keep(move);
+        error.Keep([&waiting] { waiting->DidAnswerSynchronousMessage(); });
+        error.Throw();
+    });
 }
 
 void PageLoader::webPageLoadItem(const Load& load) {
