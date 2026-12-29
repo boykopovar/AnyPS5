@@ -10583,11 +10583,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         return;
     }
     releaseReadTraps(true);
-    original.resize(static_cast<std::size_t>(guestBytes));
-    const auto guestBytesOf = [&](std::uint32_t layer) { return std::span(original).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer))); };
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (layers[layer] && !layerOriginal[layer] && !holdsKeyClear) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), guestBytesOf(layer));
-    }
     // A surface whose memory is no longer registered (freed, or re-registered under another
     // allocation: no readable registered range contains it) has nothing to receive its results;
     // the round trip through the CPU below would store stale texels over whatever the memory
@@ -10621,13 +10616,27 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         }
         return;
     }
-    if (const auto hook = storePreparedHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     // The store below compares against the guest bytes, read now when `original` does not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
     Require(!unsavedOutsideWatch, unsavedCause);
     auto newer = newerPendingRanges(layers);
+    const auto* recorder = Recorder::Active();
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        const auto bytes = static_cast<std::size_t>(layerBytes(layer));
+        if (layers[layer] && ((recorder != nullptr && recorder->PendingWriteOverlaps(layerBegin(layer), bytes)) || AnyShadowedOverlaps(layerBegin(layer), bytes))) layerOriginal[layer] = false;
+    }
+    {
+        const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Store);
+        GuestMemory::FlushGpuWrites(firstStored, static_cast<std::size_t>(lastStored - firstStored));
+    }
+    original.resize(static_cast<std::size_t>(guestBytes));
+    const auto guestBytesOf = [&](std::uint32_t layer) { return std::span(original).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer))); };
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (layers[layer] && !layerOriginal[layer] && !holdsKeyClear) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), guestBytesOf(layer));
+    }
+    if (const auto hook = storePreparedHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     std::vector<std::pair<std::uint64_t, std::uint64_t>> left;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guestWritten, unproven;
     constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
@@ -10662,10 +10671,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         if (layers[layer]) readGuest(layer, false);
     }
     if (const auto hook = storeSnapshotHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    {
-        const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Store);
-        GuestMemory::FlushGpuWrites(stores.front().first, static_cast<std::size_t>(stores.back().second - stores.front().first));
-    }
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
         const auto bytes = static_cast<std::size_t>(layerBytes(layer));
