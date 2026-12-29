@@ -489,6 +489,7 @@ void retiredTableTests(const Context& context) {
         std::vector<std::unique_ptr<GuestBufferMemory>> memories;
         std::size_t reaped = 0;
         bool exactTables = true;
+        bool firstReleased = true;
         for (std::size_t round = 0; round < rounds; ++round) {
             auto built = build(static_cast<std::uint8_t>(round), 256 * (round % 7));
             exactTables = exactTables && exact(built);
@@ -498,6 +499,12 @@ void retiredTableTests(const Context& context) {
                 owned.push_back(std::move(built.bda));
             }
             memories.push_back(std::move(built.memory));
+            if (round == 0) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (retiredBuilds.load() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+                firstReleased = retiredBuilds.load() != 0;
+                if (!firstReleased) break;
+            }
             for (const auto done = retiredBuilds.load(); reaped < done; ++reaped) memories[reaped].reset();
         }
         finished.store(true);
@@ -505,6 +512,7 @@ void retiredTableTests(const Context& context) {
         memories.clear();
         const auto end = BdaResources::TableCacheCounters();
         const auto built = (end.misses - start.misses) - (end.patchedTables - start.patchedTables);
+        Require(firstReleased, "the releasing thread of the retired table stress test released no table within 10 seconds");
         Require(exactTables, "a BDA table built while another thread retired tables differs from a new one");
         Require(retiredBuilds.load() == rounds, "the releasing thread of the retired table stress test did not release every build");
         Require(end.patchedTables != start.patchedTables, "no BDA table of the retired table stress test was built into a retired one");
