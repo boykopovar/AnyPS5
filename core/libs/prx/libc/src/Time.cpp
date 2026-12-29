@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestTimeZoneName.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
@@ -623,6 +625,28 @@ char* GuestZoneName(int index) {
 }
 }
 
+std::string GuestLocale::FormatTimeConversion(const GuestTm& time, const char* format, char conversion) {
+    std::optional<ZoneScope> zone;
+    if (conversion == 'z' || conversion == 'Z' ||
+        ((conversion == 'c' || conversion == 'x' || conversion == 'X') &&
+         &conversionFormats() != &cConversionFormats())) {
+        zone.emplace();
+        tzset_nid_postfix();
+    }
+
+    std::string text(64, '\0');
+    for (;;) {
+        FormatBuffer<char> buffer{text.data(), text.size()};
+        formatTime(buffer, format, time);
+        if (!buffer.full) {
+            text.resize(buffer.offset);
+            return text;
+        }
+        if (text.size() > text.max_size() / 2) throw std::length_error("time_put conversion exceeds string capacity");
+        text.resize(text.size() * 2);
+    }
+}
+
 extern "C" {
 
 char* tzname_nid_postfix[2] = {GuestZoneName(0), GuestZoneName(1)};
@@ -701,6 +725,10 @@ std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_poi
     std::int64_t value{};
     if (!GuestCopyIn_nid_no_patch(&value, microseconds, sizeof(value))) throw std::invalid_argument("system_clock::to_time_t: unreadable time point");
     return value / 1000000;
+}
+
+std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock11from_time_tEl_nid_postfix(std::int64_t seconds) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(seconds) * 1000000u);
 }
 
 int APS5_VABI timespec_get_nid_postfix(KernelTimespec* ts, int base) {

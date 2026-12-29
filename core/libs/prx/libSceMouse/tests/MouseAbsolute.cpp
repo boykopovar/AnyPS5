@@ -133,6 +133,43 @@ bool HasUntouchedGap(const AbsoluteRecord& record) {
     return true;
 }
 
+void CheckCancelledRelativeMotion(ReadAbsoluteFn readAbsolute, AbsoluteRecord (&records)[64]) {
+    MouseData relative[MOUSE_MAX_DATA_NUM]{};
+    Button(1, true);
+    Button(1, false);
+    for (int i = 0; i < MOUSE_MAX_DATA_NUM; ++i) {
+        Motion(1, 1);
+        Motion(-1, -1);
+    }
+    Motion(5, 2);
+    Require(sceMouseRead(MOUSE_HANDLE, relative, MOUSE_MAX_DATA_NUM) == 3 &&
+                relative[0].buttons == 1 && relative[1].buttons == 0 && relative[1].x_axis == 0 &&
+                relative[2].buttons == 0 && relative[2].x_axis == 5 && relative[2].y_axis == 2,
+            "cancelled motion displaced a click or delayed the latest delta");
+    Require(readAbsolute(MOUSE_HANDLE, records, MOUSE_MAX_DATA_NUM) == MOUSE_MAX_DATA_NUM &&
+                records[MOUSE_MAX_DATA_NUM - 3].x == 1 && records[MOUSE_MAX_DATA_NUM - 2].x == 0 &&
+                records[MOUSE_MAX_DATA_NUM - 1].x == 5,
+            "relative cancellation changed individual absolute samples");
+
+    Motion(1, 0);
+    Motion(-1, 0);
+    MouseInputEvent wheel{};
+    wheel.wheel = 2;
+    wheel.tilt = -1;
+    MousePublishInput_nid_no_patch(wheel);
+    Motion(3, 0);
+    MouseInputEvent reset{};
+    reset.resetButtons = true;
+    MousePublishInput_nid_no_patch(reset);
+    Motion(INT32_MAX, INT32_MIN);
+    Motion(1, -1);
+    Require(sceMouseRead(MOUSE_HANDLE, relative, MOUSE_MAX_DATA_NUM) == 5 &&
+                relative[0].x_axis == 0 && relative[1].wheel == 2 && relative[1].tilt == -1 &&
+                relative[2].x_axis == 3 && relative[3].x_axis == 0 &&
+                relative[4].x_axis == INT32_MAX && relative[4].y_axis == INT32_MIN,
+            "motion crossed a wheel or reset report or failed to saturate");
+}
+
 void CheckGuardedAbsoluteReads(ReadAbsoluteFn readAbsolute, AbsoluteRecord (&records)[64]) {
     GuardedPages guarded;
     std::memset(guarded.base, 0xA5, guarded.pageSize);
@@ -280,6 +317,8 @@ int main() {
         Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK && sceMouseOpen(1, 0, 0, nullptr) == MOUSE_HANDLE, what);
         Require(readAbsolute(MOUSE_HANDLE, records, 64) == 1 && sceMouseRead(MOUSE_HANDLE, relative, 64) == 1, what);
     };
+    reopen("reopening for the relative cancellation check failed");
+    CheckCancelledRelativeMotion(readAbsolute, records);
     reopen("reopening for the queued precision check failed");
     Require(setMode(MOUSE_HANDLE, 1) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "turning high precision on failed");
     for (int i = 0; i < 10; ++i) Motion(1, 0);

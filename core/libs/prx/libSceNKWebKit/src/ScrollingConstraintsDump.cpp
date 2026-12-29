@@ -27,6 +27,9 @@
 
 #include "prx/libSceNKWebKit/include/WebCoreDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/FloatDump.hpp"
+
+#include <cstddef>
 
 namespace {
 
@@ -41,19 +44,41 @@ void DumpProperty(TextStream& stream, const char* name, const TValue& value, TWr
     _ZN3WTF10TextStream8endGroupEv(&stream);
 }
 
+using AbsolutePositionConstraints613 = WebCore::AbsolutePositionConstraintsOf<WebCore::FloatSize613>;
+using FixedPositionViewportConstraints613 = WebCore::FixedPositionViewportConstraintsOf<WebCore::FloatSize613, WebCore::FloatRect613>;
+
+static_assert(sizeof(AbsolutePositionConstraints613) == 20);
+static_assert(offsetof(AbsolutePositionConstraints613, m_layerPositionAtLastLayout) == 12);
+static_assert(sizeof(FixedPositionViewportConstraints613) == 56);
+static_assert(offsetof(FixedPositionViewportConstraints613, m_viewportRectAtLastLayout) == 24);
+static_assert(offsetof(FixedPositionViewportConstraints613, m_layerPositionAtLastLayout) == 44);
+
+template<typename TConstraints>
+TextStream& DumpAbsolutePosition(TextStream& stream, const TConstraints& constraints) {
+    DumpProperty(stream, "layer-position-at-last-layout", constraints.m_layerPositionAtLastLayout, _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE);
+    return stream;
+}
+
+template<typename TConstraints>
+TextStream& DumpFixedPosition(TextStream& stream, const TConstraints& constraints, const WebCore::FloatRect613& viewportRect) {
+    DumpProperty(stream, "viewport-rect-at-last-layout", viewportRect, WebCore::DumpFloatRect);
+    DumpProperty(stream, "layer-position-at-last-layout", constraints.m_layerPositionAtLastLayout, _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE);
+    return stream;
+}
+
 }
 
 extern "C" {
 
 TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_27AbsolutePositionConstraintsE(TextStream& stream, const WebCore::AbsolutePositionConstraints& constraints) {
-    DumpProperty(stream, "layer-position-at-last-layout", constraints.m_layerPositionAtLastLayout, _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE);
-    return stream;
+    if (!WebCore::ProgramUsesFloats613()) return DumpAbsolutePosition(stream, constraints);
+    return DumpAbsolutePosition(stream, reinterpret_cast<const AbsolutePositionConstraints613&>(constraints));
 }
 
 TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_32FixedPositionViewportConstraintsE(TextStream& stream, const WebCore::FixedPositionViewportConstraints& constraints) {
-    DumpProperty(stream, "viewport-rect-at-last-layout", constraints.m_viewportRectAtLastLayout, _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE);
-    DumpProperty(stream, "layer-position-at-last-layout", constraints.m_layerPositionAtLastLayout, _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE);
-    return stream;
+    if (!WebCore::ProgramUsesFloats613()) return DumpFixedPosition(stream, constraints, WebCore::ToFloats613(constraints.m_viewportRectAtLastLayout));
+    const auto& constraints613 = reinterpret_cast<const FixedPositionViewportConstraints613&>(constraints);
+    return DumpFixedPosition(stream, constraints613, constraints613.m_viewportRectAtLastLayout);
 }
 
 }

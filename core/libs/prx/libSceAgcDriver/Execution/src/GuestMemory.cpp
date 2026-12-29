@@ -1187,6 +1187,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             return true;
         }
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
+        if (memory.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(cursor, &memory));
         // Debug aid: APS5_TRACE_QUERY prints every 16th page query with its cost.
         static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
         if (traceQuery) {
@@ -1617,6 +1618,7 @@ struct WriteTracker {
     struct Leaf {
         std::array<std::uint64_t, LeafBlocks> blocks{};
         std::array<std::uint64_t, LeafBlocks> cpuBlocks{};
+        std::array<std::uint64_t, LeafBlocks> driverBlocks{};
         std::array<std::uint64_t, LeafBlocks / CoarseBlocks> coarseBlocks{};
 #ifdef _WIN32
         std::array<std::uint64_t, LeafBlocks> hintBlocks{};
@@ -1666,6 +1668,23 @@ struct WriteTracker {
     };
     std::array<ExactObservation, 16> exactObservations{};
     std::size_t nextExactObservation = 0;
+    struct RefusedObservation {
+        std::uint64_t first = 0;
+        std::uint64_t stop = 0;
+        std::uint64_t tick = 0;
+        std::uint64_t time = 0;
+        std::uint64_t untrapped = 0;
+    };
+    std::array<RefusedObservation, 1024> refusedObservations{};
+
+    static std::size_t refusedSlot(std::uint64_t first, std::uint64_t stop) {
+        return static_cast<std::size_t>(((first >> 12) * 0x9e3779b97f4a7c15ull ^ (stop >> 12) * 0xc2b2ae3d27d4eb4full) >> 54);
+    }
+
+    bool refusedObservation(std::uint64_t first, std::uint64_t stop, std::uint64_t need, std::uint64_t timeNeed) const {
+        const auto& entry = refusedObservations[refusedSlot(first, stop)];
+        return entry.first == first && entry.stop == stop && (entry.tick >= need || (timeNeed != 0 && entry.time > timeNeed)) && entry.untrapped == GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+    }
 
     bool exactlyObserved(std::uint64_t first, std::uint64_t stop, std::uint64_t need, std::uint64_t timeNeed, bool& hitByTime) const {
         for (const auto& entry : exactObservations) {
@@ -1887,7 +1906,15 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, std::uint64_t> rewatchStamps;
     std::atomic<bool> anyRewatchStamp{false};
     std::unordered_map<std::uint64_t, std::uint64_t> genuineStamps;
+    std::unordered_map<std::uint64_t, std::uint64_t> unwatchedStamps;
     std::atomic<bool> anyGenuineStamp{false};
+    bool rewatching = false;
+
+    void noteGenuineStore(std::uint64_t block, std::uint64_t stampGeneration) {
+        auto& genuine = (rewatching ? unwatchedStamps : genuineStamps)[block];
+        genuine = std::max(genuine, stampGeneration);
+        anyGenuineStamp.store(true, std::memory_order_release);
+    }
 
     struct CpuPages {
         std::array<std::uint64_t, WritePagesPerBlock> pages{};
@@ -1898,6 +1925,14 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, CpuPages> windowPages;
     std::unordered_map<std::uint64_t, CpuPages> rewatchPages;
     std::map<std::uint64_t, std::uint64_t> refused;
+    struct UnreachedPage {
+        std::uint64_t generation = 0;
+        std::uint64_t before = 0;
+    };
+    struct UnreachedPages {
+        std::array<UnreachedPage, WritePagesPerBlock> pages{};
+    };
+    std::unordered_map<std::uint64_t, UnreachedPages> unreachedPages;
 
     void noteCpuStore(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
         notePages(cpuPages, begin, end, stampGeneration);
@@ -1906,6 +1941,47 @@ struct WriteTracker {
 
     void noteCpuTouch(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
         notePages(cpuPages, begin, end, stampGeneration);
+    }
+
+    void noteUnreached(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
+        for (auto block = blockOf(begin); block <= blockOf(end - 1); ++block) {
+            const auto blockStart = blockBegin(block);
+            const auto from = std::max(begin, blockStart) - blockStart;
+            const auto to = std::min<std::uint64_t>(end, blockStart + WriteBlockBytes) - blockStart;
+            const auto stamps = cpuPages.find(block);
+            auto& entry = unreachedPages[block];
+            for (auto page = from / WritePageBytes; page <= (to - 1) / WritePageBytes; ++page) {
+                auto& mark = entry.pages[page];
+                if (mark.generation == stampGeneration) continue;
+                const auto stamp = stamps != cpuPages.end() ? stamps->second.pages[page] : 0;
+                mark = {stampGeneration, mark.generation != 0 && stamp == mark.generation ? mark.before : stamp};
+            }
+        }
+    }
+
+    std::uint64_t newestUnknownMark(std::uint64_t block) const {
+        std::uint64_t newest = 0;
+        if (const auto found = refused.find(block); found != refused.end()) newest = found->second;
+        if (const auto found = unreachedPages.find(block); found != unreachedPages.end()) {
+            for (const auto& mark : found->second.pages) newest = std::max(newest, mark.generation);
+        }
+        return newest;
+    }
+
+    bool provenCpuStore(std::uint64_t block, std::uint64_t since, std::uint64_t newestMark) const {
+        if (cpuStampOf(block) > newestMark) return true;
+        const auto stamps = cpuPages.find(block);
+        if (stamps == cpuPages.end()) return false;
+        const auto marks = unreachedPages.find(block);
+        for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
+            auto stamp = stamps->second.pages[page];
+            if (marks != unreachedPages.end()) {
+                const auto& mark = marks->second.pages[page];
+                if (mark.generation != 0 && stamp == mark.generation) stamp = mark.before;
+            }
+            if (stamp > since) return true;
+        }
+        return false;
     }
 
     void noteWalkStore(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
@@ -2092,6 +2168,11 @@ struct WriteTracker {
         return leaf != nullptr ? leaf->cpuBlocks[block % LeafBlocks] : 0;
     }
 
+    std::uint64_t driverStampOf(std::uint64_t block) const {
+        const auto& leaf = leaves[block / LeafBlocks];
+        return leaf != nullptr ? leaf->driverBlocks[block % LeafBlocks] : 0;
+    }
+
     bool storedOver(std::uint64_t address, std::uint64_t end, std::uint64_t generation, bool walked, bool storesOnly = false) const {
         for (auto block = blockOf(address); block <= blockOf(end - 1); ++block) {
             if (stampOf(block) <= generation) continue;
@@ -2223,6 +2304,7 @@ struct WriteTracker {
             coarse = std::max(coarse, stampGeneration);
         }
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
+        else leaf.driverBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
     }
 };
@@ -2323,6 +2405,7 @@ std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
+std::atomic<bool> observationFailureForTest{false};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
@@ -2376,17 +2459,21 @@ void stampWrittenRun(void* context, std::uintptr_t begin, std::uintptr_t end) {
         noteWrittenRun(runs, begin, end, generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
             tracker.stamp(block, generation, runs.kind);
-            if (runs.kind == StampKind::Cpu) {
-                auto& genuine = tracker.genuineStamps[block];
-                genuine = std::max(genuine, generation);
-                tracker.anyGenuineStamp.store(true, std::memory_order_release);
-            }
+            if (runs.kind == StampKind::Cpu) tracker.noteGenuineStore(block, generation);
         }
     }
 #ifndef _WIN32
     collectDirtyRuns.fetch_add(1, std::memory_order_relaxed);
 #endif
 }
+
+#ifndef _WIN32
+void stampUnreachedRun(void* context, std::uintptr_t begin, std::uintptr_t end) {
+    auto& runs = *static_cast<StampRuns*>(context);
+    if (end <= begin) return;
+    runs.tracker.noteUnreached(begin, end, runs.tracker.generation.load(std::memory_order_relaxed));
+}
+#endif
 
 void stampWindowRuns(StampRuns& runs) {
     const auto pages = PagesOf(runs.windowRuns);
@@ -2405,11 +2492,7 @@ void stampWindowRuns(StampRuns& runs) {
             if (!kept) tracker.notePages(tracker.windowPages, page, page + WritePageBytes, generation);
             const auto block = tracker.blockOf(page);
             tracker.stamp(block, generation, kept ? runs.window->held : runs.kind);
-            if (runs.kind == StampKind::Cpu && !kept) {
-                auto& genuine = tracker.genuineStamps[block];
-                genuine = std::max(genuine, generation);
-                tracker.anyGenuineStamp.store(true, std::memory_order_release);
-            }
+            if (runs.kind == StampKind::Cpu && !kept) tracker.noteGenuineStore(block, generation);
         }
     }
 }
@@ -2475,8 +2558,8 @@ bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, 
     const bool complete = collectWindowsWrites(runs, first, stop, armedOnly);
 #else
     const auto dirtyRuns = collectDirtyRuns.load(std::memory_order_relaxed);
-    const auto collect = armedOnly ? &GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix : &GuestWriteWatch::GuestWriteWatchCollect_nid_postfix;
-    const bool complete = collect(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &runs);
+    const auto collect = armedOnly ? &GuestWriteWatch::GuestWriteWatchCollectArmedReporting_nid_postfix : &GuestWriteWatch::GuestWriteWatchCollectReporting_nid_postfix;
+    const bool complete = collect(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &stampUnreachedRun, &runs);
     if (collectDirtyRuns.load(std::memory_order_relaxed) != dirtyRuns) collectDirty.fetch_add(1, std::memory_order_relaxed);
 #endif
     if (window != nullptr) stampWindowRuns(runs);
@@ -2612,6 +2695,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         }
         if (open) addRun(from, lastBlock);
     }
+    if (!runs.empty() && shared && tracker.refusedObservation(first, stop, std::max(epoch, tracker.observationFloor.load(std::memory_order_relaxed)), since != 0 ? std::max(since, tracker.observationTimeFloor.load(std::memory_order_relaxed)) : 0)) {
+        collectMemoHits.fetch_add(1, std::memory_order_relaxed);
+        return {Status::Refused, 0};
+    }
     if (runs.empty()) {
         collectMemoHits.fetch_add(1, std::memory_order_relaxed);
         if (hitByTime) sharedWalkHits.fetch_add(1, std::memory_order_relaxed);
@@ -2619,8 +2706,14 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     std::optional<TimedAccess> timed;
     if (!runs.empty()) timed.emplace(CounterCollect, bytes);
     const auto walkStarted = !runs.empty() ? SteadyNanoseconds() : 0;
+    const auto untrapped = !runs.empty() && shared ? GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() : 0;
+    const auto beforeWalk = tracker.generation.load(std::memory_order_relaxed);
     std::size_t done = 0;
     auto status = Status::Complete;
+    if (observationFailureForTest.load(std::memory_order_acquire)) {
+        runs.clear();
+        status = Status::Failed;
+    }
     for (auto& run : runs) {
         bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
         if (!complete && (run.first < first || run.stop > stop)) {
@@ -2638,6 +2731,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         if (shared && run.exact) tracker.exactObservations[tracker.nextExactObservation++ % tracker.exactObservations.size()] = {run.first, run.stop, tick, walkStarted};
         ++done;
     }
+    if (shared && status == Status::Refused && !tracker.refusedSince(first, stop, beforeWalk)) tracker.refusedObservations[WriteTracker::refusedSlot(first, stop)] = {first, stop, tick, walkStarted, untrapped};
     lock.Stabilize();
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     observationPoint(2);
@@ -2724,6 +2818,10 @@ void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);
 }
 
+void SetObservationFailureForTest(bool fail) {
+    observationFailureForTest.store(fail, std::memory_order_release);
+}
+
 std::atomic<void (*)(std::uint64_t, std::size_t)> writeChangedIfHeldHook{nullptr};
 
 void SetWriteChangedIfHeldHookForTest(void (*hook)(std::uint64_t, std::size_t)) {
@@ -2798,8 +2896,9 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch, std::vector<std::pair<std::uint64_t, std::uint64_t>>* unproven) {
     written.clear();
+    if (unproven != nullptr) unproven->clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
@@ -2853,9 +2952,10 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         }
     }
     walkSpan();
+    auto* ranges = &written;
     const auto append = [&](std::uint64_t begin, std::uint64_t stop) {
-        if (!written.empty() && written.back().second == begin) written.back().second = stop;
-        else written.emplace_back(begin, stop);
+        if (!ranges->empty() && ranges->back().second == begin) ranges->back().second = stop;
+        else ranges->emplace_back(begin, stop);
     };
     for (auto block = first; block <= last; ++block) {
         const bool cpu = tracker.cpuStampOf(block) > since;
@@ -2866,6 +2966,11 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto window = tracker.windowPages.find(block);
         const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
         const bool rewatched = rewatch != tracker.rewatchPages.end();
+        if (unproven != nullptr) {
+            const auto newest = tracker.newestUnknownMark(block);
+            const bool windowStore = window != tracker.windowPages.end() && std::ranges::max(window->second.pages) > since;
+            ranges = newest > since && !windowStore && !tracker.provenCpuStore(block, since, newest) ? unproven : &written;
+        }
         std::array<bool, WritePagesPerBlock> listed{};
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
@@ -3425,7 +3530,17 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
             continue;
         }
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
+        bool walked = true;
+        for (auto from = begin; walked && from < end;) {
+            const bool watched = tracker.coverage.Covers(from, WritePageBytes);
+            auto to = from + WritePageBytes;
+            while (to < end && tracker.coverage.Covers(to, WritePageBytes) == watched) to += WritePageBytes;
+            tracker.rewatching = !watched;
+            walked = walkWrites(tracker, from, to, StampKind::Cpu);
+            from = to;
+        }
+        tracker.rewatching = false;
+        if (!walked || !tracker.coverage.Restore(begin, bytes)) continue;
         clearExplicitUnwatchPages(begin, bytes);
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
@@ -3572,7 +3687,7 @@ bool WriteWatched() {
     return tracker.watched;
 }
 
-bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+static bool rewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation, bool acceptUnwatchedStores) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || generation == 0) return false;
     auto& tracker = Tracker();
     if (!tracker.anyRewatchStamp.load(std::memory_order_acquire)) return false;
@@ -3583,10 +3698,12 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
     if (tracker.newestUnstampedStamp(address, end) > generation) return false;
     bool rewatched = false;
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1); ++block) {
-        if (tracker.anyGenuineStamp.load(std::memory_order_acquire)) {
-            const auto genuine = tracker.genuineStamps.find(block);
-            if (genuine != tracker.genuineStamps.end() && genuine->second > generation) return false;
-        }
+        const auto storedSince = [&](const auto& stamps) {
+            const auto stored = stamps.find(block);
+            return stored != stamps.end() && stored->second > generation;
+        };
+        if (tracker.anyGenuineStamp.load(std::memory_order_acquire) && (storedSince(tracker.genuineStamps) || (!acceptUnwatchedStores && storedSince(tracker.unwatchedStamps)))) return false;
+        if (tracker.driverStampOf(block) > generation) return false;
         const auto stamp = tracker.stampOf(block);
         if (stamp <= generation) continue;
         const auto found = tracker.rewatchStamps.find(block);
@@ -3594,6 +3711,14 @@ bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t 
         rewatched = true;
     }
     return rewatched;
+}
+
+bool OnlyRewatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    return rewatchedSince(address, bytes, generation, false);
+}
+
+bool StoredOnlyUnwatchedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    return rewatchedSince(address, bytes, generation, true);
 }
 
 bool Rewatched(std::uint64_t address, std::size_t bytes) {
@@ -3708,6 +3833,15 @@ bool UnchangedSinceAll(std::span<const UnchangedQuery> queries) {
         if (!tracker.rangeUnchanged(address, bytes, generation)) return false;
     }
     return true;
+}
+
+bool StoreUnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || generation == 0 || !tracker.covers(address, bytes)) return false;
+    return tracker.rangeUnchanged(address, bytes, generation, true, true);
 }
 
 std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
@@ -4209,7 +4343,7 @@ bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std:
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
-    return tracker.cpuUnchanged(address, bytes, generation);
+    return !tracker.refusedSince(address, address + bytes, generation) && tracker.cpuUnchanged(address, bytes, generation);
 }
 
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
@@ -4252,6 +4386,31 @@ bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std
         if (k < cpu.size()) cpu[k] = generation == 0 || tracker.cpuStampOf(block) > generation ? 1 : 0;
     }
     if (observedGeneration != nullptr) *observedGeneration = tracker.generation.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu, std::span<std::uint8_t> unknown) {
+    std::fill(changed.begin(), changed.end(), BlockWritten);
+    std::fill(cpu.begin(), cpu.end(), std::uint8_t{1});
+    std::fill(unknown.begin(), unknown.end(), std::uint8_t{1});
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || bytes == 0 || !tracker.covers(address, bytes)) return false;
+    const auto first = tracker.blockOf(address);
+    const auto last = tracker.blockOf(address + bytes - 1);
+    for (auto block = first; block <= last; ++block) {
+        const auto k = block - first;
+        if (k >= generations.size() || k >= changed.size()) break;
+        const auto generation = generations[k];
+        if (generation == 0) continue;
+        const auto newest = tracker.newestUnknownMark(block);
+        const bool proven = newest > generation && tracker.provenCpuStore(block, generation, newest);
+        if (newest > generation && !proven) continue;
+        changed[k] = proven || tracker.stampOf(block) > generation ? BlockWritten : BlockUnchanged;
+        if (k < cpu.size()) cpu[k] = proven || tracker.cpuStampOf(block) > generation ? 1 : 0;
+        if (k < unknown.size()) unknown[k] = 0;
+    }
     return true;
 }
 
@@ -5003,7 +5162,7 @@ void visitReadablePages(std::byte* destination, std::uint64_t source, std::size_
         MEMORY_BASIC_INFORMATION memory{};
         require(VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) == sizeof(memory), "cannot query guest memory after a failed committed read");
         const bool readable = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && readableProtection(memory.Protect & 0xffu);
-        visit(offset, chunk, readable && readPages(destination + offset, cursor, chunk));
+        visit(offset, chunk, (readable && readPages(destination + offset, cursor, chunk)) || GuestArena::GuestArenaReadSettled_nid_no_patch(cursor, destination + offset, chunk));
         offset += chunk;
     }
 }
@@ -5174,7 +5333,7 @@ void ReadCommittedCheckedUnsynced(std::uint64_t address, std::span<std::byte> de
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     const auto copy = [](std::uint64_t source, std::span<std::byte> out) {
 #ifdef _WIN32
-        return readPages(out.data(), source, out.size());
+        return readPages(out.data(), source, out.size()) || GuestArena::GuestArenaReadSettled_nid_no_patch(source, out.data(), out.size());
 #elif defined(__APPLE__)
         mach_vm_size_t copied = 0;
         const auto result = mach_vm_read_overwrite(mach_task_self(), source, out.size(), reinterpret_cast<mach_vm_address_t>(out.data()), &copied);

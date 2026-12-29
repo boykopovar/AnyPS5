@@ -141,6 +141,21 @@ void TestBuffersSetBeforeOnePushPlayInOrder() {
     RequirePlayed(played, {&first, &second, &third});
 }
 
+void TestReusedBufferInOnePortBurst() {
+    const auto first = Grain(0.01f);
+    const auto second = Grain(0.02f);
+    const auto third = Grain(0.03f);
+    auto buffer = first;
+    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+        SetData(port, buffer.data());
+        SetData(port, second.data());
+        std::copy(third.begin(), third.end(), buffer.begin());
+        SetData(port, buffer.data());
+        for (int i = 0; i < 3; ++i) Require(sceAudioOut2ContextPush(context, 1) == 0);
+    });
+    RequirePlayed(played, {&first, &second, &third});
+}
+
 void TestBurstThenGapKeepsEveryBuffer() {
     const auto first = Grain(0.01f);
     const auto second = Grain(0.02f);
@@ -533,6 +548,7 @@ int main() {
     TestPushingThreadWaitsForAdvance();
     TestBuffersSetBeforeOnePushPlayInOrder();
     TestBurstThenGapKeepsEveryBuffer();
+    TestReusedBufferInOnePortBurst();
     TestShortPlaybackDrainsWithoutAnotherPush(false);
     TestShortPlaybackDrainsWithoutAnotherPush(true);
     TestAdvancingPortWithoutNewBufferPlaysSilence();
