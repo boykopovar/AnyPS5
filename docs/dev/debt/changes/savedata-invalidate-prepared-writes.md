@@ -8,7 +8,7 @@
 
 ## change [sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData]
 
-- [sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) - console backup recovery and power-loss behavior are unmeasured. Recovery checks directory layout, metadata length and path types, not payload or block-sidecar content integrity. A complete published backup is selected even after a failed rollback; otherwise the previous complete copy is recovered. Invalid layouts and unsafe paths preserve recovery material; incomplete plain staging is discarded.
+- [sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) - console backup recovery and power-loss behavior are unmeasured. Recovery reads every payload file and, when a block sidecar is present, requires one non-zero integer as `keep_save_blocks` writes it; a backup that fails those checks returns `SAVE_DATA_ERROR_INTERNAL` and keeps recovery material. Payload bytes are not checksummed: the host backup format stores no digest. A complete published backup is selected even after a failed rollback; otherwise the previous complete copy is recovered. Invalid layouts and unsafe paths preserve recovery material; incomplete plain staging is discarded.
 
 ## change [sceSaveDataLoadIcon, sceSaveDataSaveIcon]
 

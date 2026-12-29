@@ -404,6 +404,9 @@ static void TestCaseSensitiveHostDirectory() {
     AddPathAlias_nid_no_patch("/sensitive-host", host.c_str());
     Require(ResolvePath_nid_no_patch("/sensitive-host/file.txt") == root / "File.txt");
     Require(ResolvePath_nid_no_patch("/sensitive-host/sub") == root / "Sub");
+    Require(ResolvePath_nid_no_patch("/sensitive-host/absent.txt") == root / "absent.txt");
+    Require(ResolvePath_nid_no_patch("/sensitive-host/sub/absent.txt") == root / "Sub" / "absent.txt");
+    Require(ResolvePath_nid_no_patch("/sensitive-host/Absent/Deeper/file.txt") == root / "Absent" / "Deeper" / "file.txt");
     Require(ResolvePathOrRelinkedModule_nid_no_patch("/sensitive-host/libcase.prx") == root / "libCase.prx.guest.prx");
     bool ambiguous = false;
     try { ResolvePath_nid_no_patch("/sensitive-host/BOTH/file.txt"); }

@@ -22,6 +22,7 @@
 #include "Numeric.hpp"
 #include "Set.hpp"
 #include "UnicodeSetObject.hpp"
+#include "UnicodeStringSearch.hpp"
 #include "HashTable.hpp"
 #include "Version.hpp"
 #include "RecoveredInventory.hpp"
