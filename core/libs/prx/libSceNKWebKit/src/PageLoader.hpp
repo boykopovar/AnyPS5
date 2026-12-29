@@ -114,12 +114,25 @@ private:
     std::uint64_t lastQuestion = 0;
 };
 
+class LaunchSettings {
+public:
+    using Change = std::function<void(WebCoreAbi::Settings&)>;
+
+    void SetStart(Change change) { start = std::move(change); }
+    WebCoreAbi::Settings& Started();
+
+private:
+    Change start;
+    std::shared_ptr<WebCoreAbi::Settings> settings;
+};
+
 struct DocumentLoad {
     Retained<Navigation> navigation;
     std::string url;
     std::string mimeType;
     DocumentSource source;
     DocumentSettings settings;
+    std::shared_ptr<LaunchSettings> pageSettings;
     LoadedDocument content;
     bool usesNetwork = false;
 };
@@ -172,7 +185,6 @@ private:
     struct Link {
         Page* page;
         Load document;
-        std::shared_ptr<WebCoreAbi::Settings> settings;
         std::size_t messageHolds = 0;
         std::vector<std::function<void()>> heldMessages;
 
@@ -199,7 +211,7 @@ private:
 
     DocumentSettings documentSettings() const;
     void startSettings();
-    void changeSettings(std::function<void(WebCoreAbi::Settings&)> change);
+    void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
     void dispatch(std::function<void()> task);
     void post(std::function<void(PageLoader&)> message);
@@ -254,6 +266,7 @@ private:
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
 
+    std::shared_ptr<LaunchSettings> settings;
     bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;

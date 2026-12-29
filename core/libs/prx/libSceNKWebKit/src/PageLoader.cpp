@@ -401,9 +401,14 @@ std::shared_ptr<WebCoreAbi::Settings> MakeSettings() {
     return {WebCoreAbi::CreateSettings().release(), [](WebCoreAbi::Settings* settings) { RunOnMainRunLoop([settings] { WebCoreAbi::SettingsRelease()(settings); }); }};
 }
 
-void Read(DocumentLoad& load, const std::string& address, WebCoreAbi::Settings* settings, const char* function) {
+void ReadContent(DocumentLoad& load, const char* function) {
+    LeavePage(load);
+    load.content = ReadDocument(load.source, load.settings, load.pageSettings ? &load.pageSettings->Started() : nullptr, function);
+}
+
+void Read(DocumentLoad& load, const std::string& address, const char* function) {
     load.source.url = ParseURL(address).url;
-    load.content = ReadDocument(load.source, load.settings, settings, function);
+    ReadContent(load, function);
     if (!load.content.decoded.usesDefaultEncoding) RequireEncoding(load, function);
 }
 
@@ -435,6 +440,12 @@ void WebProcess::AnswerOpenQuestions() {
     FirstError error;
     for (const auto& question : questions) error.Keep([&question] { question.second(false); });
     error.Throw();
+}
+
+WebCoreAbi::Settings& LaunchSettings::Started() {
+    if (!settings) settings = MakeSettings();
+    if (const auto apply = std::exchange(start, nullptr)) apply(*settings);
+    return *settings;
 }
 
 void PageLoader::Link::Show(Load load) {
@@ -546,17 +557,20 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     const bool isOnMainRunLoop = _ZN3WTF13isMainRunLoopEv();
     if (isOnMainRunLoop) {
         if (!hasRunningProcess()) startSettings();
-        Read(*load, baseURL, link->settings.get(), function);
+        load->pageSettings = settings;
+        Read(*load, baseURL, function);
     }
 
     const MessageHold hold(link);
     if (!hasRunningProcess()) launchProcess(function);
+    const bool isRead = isOnMainRunLoop && load->pageSettings == settings;
+    load->pageSettings = settings;
     load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.SetPendingAPIRequest({lastNavigationID, baseURL});
-    post([load = Load(std::move(load)), address = std::move(baseURL), isRead = isOnMainRunLoop, function](PageLoader& loader) {
-        if (!isRead) Read(*load, address, loader.link->settings.get(), function);
+    post([load = Load(std::move(load)), address = std::move(baseURL), isRead, function](PageLoader& loader) {
+        if (!isRead) Read(*load, address, function);
         loader.webPageLoadData(load);
     });
 }
@@ -631,19 +645,18 @@ void PageLoader::startSettings() {
     if (ProgramWebKitVersion() != WebKitVersion::V613) return;
     const Preferences& preferences = PreferencesOf(page);
     supportsAsyncScrolling = WebCoreAbi::SupportsAsyncScrolling(preferences);
-    const auto start = [link = link, preferences = preferences.ExactCopy(), page = WebCoreAbi::PageStart{page.backgroundExtendsBeyondPage, page.useFixedLayout}] {
-        if (!link->settings) link->settings = MakeSettings();
-        WebCoreAbi::StartPage(*link->settings, *preferences, page);
-    };
-    if (_ZN3WTF13isMainRunLoopEv()) start();
-    else dispatch(start);
+    if (!settings) settings = std::make_shared<LaunchSettings>();
+    settings->SetStart([preferences = preferences.ExactCopy(), page = WebCoreAbi::PageStart{page.backgroundExtendsBeyondPage, page.useFixedLayout}](WebCoreAbi::Settings& started) {
+        WebCoreAbi::StartPage(started, *preferences, page);
+    });
+    if (_ZN3WTF13isMainRunLoopEv()) settings->Started();
 }
 
-void PageLoader::changeSettings(std::function<void(WebCoreAbi::Settings&)> change) {
-    if (!hasRunningProcess()) return;
-    dispatch([link = link, sender = std::weak_ptr(process), change = std::move(change)] {
+void PageLoader::changeSettings(LaunchSettings::Change change) {
+    if (!hasRunningProcess() || !settings) return;
+    dispatch([settings = settings, sender = std::weak_ptr(process), change = std::move(change)] {
         const auto sending = sender.lock();
-        if (sending && sending->running && link->settings) change(*link->settings);
+        if (sending && sending->running) change(settings->Started());
     });
 }
 
@@ -848,10 +861,8 @@ void PageLoader::resetStateAfterProcessExited() {
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
     page.inspector->page = nullptr;
-    RunOnMainRunLoop([link = link] {
-        link->settings = nullptr;
-        link->ForgetDocuments();
-    });
+    settings = nullptr;
+    RunOnMainRunLoop([link = link] { link->ForgetDocuments(); });
     FirstError error;
     error.Keep([this] { endQuestions(); });
     pageLoadState.Reset();
@@ -1105,8 +1116,7 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
     if (auto current = documentSettings(); current != load->settings) {
         load->settings = std::move(current);
-        LeavePage(*load);
-        load->content = ReadDocument(load->source, load->settings, link->settings.get(), "NKWebKit page load");
+        ReadContent(*load, "NKWebKit page load");
     }
     RequireEncoding(*load, "NKWebKit page load");
     provisionalLoad = nullptr;
