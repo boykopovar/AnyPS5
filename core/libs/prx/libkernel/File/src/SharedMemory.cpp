@@ -245,11 +245,28 @@ int NamedGuestError(int error) {
 
 std::string NamedHostName(const char* path, int& error) {
     if (path == nullptr) { error = EFAULT; return {}; }
+    std::string local;
+    local.reserve(1024);
+    char chunk[1024];
     std::size_t length = 0;
-    while (length < 1024 && path[length] != '\0') ++length;
-    if (length == 1024) { error = ENAMETOOLONG; return {}; }
-    if (length == 0 || path[0] != '/') { error = EINVAL; return {}; }
-    const auto digest = Nid::Sha1(std::vector<std::uint8_t>(path, path + length));
+    bool terminated = false;
+    while (length < 1024) {
+        const auto address = reinterpret_cast<std::uintptr_t>(path) + length;
+        const std::size_t step = std::min<std::size_t>(1024 - length, 4096 - (address % 4096));
+        if (!GuestCopyIn_nid_no_patch(chunk, path + length, step)) { error = EFAULT; return {}; }
+        if (const void* end = std::memchr(chunk, 0, step)) {
+            const std::size_t part = static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            local.append(chunk, part);
+            length += part;
+            terminated = true;
+            break;
+        }
+        local.append(chunk, step);
+        length += step;
+    }
+    if (!terminated) { error = ENAMETOOLONG; return {}; }
+    if (length == 0 || local[0] != '/') { error = EINVAL; return {}; }
+    const auto digest = Nid::Sha1(std::vector<std::uint8_t>(local.begin(), local.end()));
     std::string hostName;
 #ifndef _WIN32
     hostName = "/anyps5-shm-";
