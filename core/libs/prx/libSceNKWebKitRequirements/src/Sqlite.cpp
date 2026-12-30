@@ -4,9 +4,13 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <new>
 #include <string>
 #include <vector>
@@ -247,12 +251,112 @@ sqlite3_destructor_type HostDestructor(NKWebKit::GuestSqliteDestructor destructo
 
 #endif
 
+constexpr std::size_t kHostPageSize = 4096;
+
+void RequireGuestBytes(const void* source, std::size_t bytes, const char* caller) {
+    if (bytes == 0) return;
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (address > std::numeric_limits<std::uintptr_t>::max() - (bytes - 1)) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(caller);
+    }
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    while (offset < bytes) {
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        const std::size_t count = std::min(pageRemain, bytes - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), count)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += count;
+    }
+    errno = savedErrno;
+}
+
+void RequireGuestCString(const char* source, const char* caller) {
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    for (;;) {
+        if (address > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), pageRemain)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        if (std::memchr(chunk.data(), '\0', pageRemain) != nullptr) {
+            errno = savedErrno;
+            return;
+        }
+        if (pageRemain > std::numeric_limits<std::size_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += pageRemain;
+    }
+}
+
+void RequireGuestUtf16String(const void* source, const char* caller) {
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    unsigned char pending = 0;
+    bool havePending = false;
+    for (;;) {
+        if (address > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), pageRemain)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        std::size_t index = 0;
+        if (havePending) {
+            if (pending == 0 && static_cast<unsigned char>(chunk[0]) == 0) {
+                errno = savedErrno;
+                return;
+            }
+            havePending = false;
+            index = 1;
+        }
+        while (index + 1 < pageRemain) {
+            if (chunk[index] == 0 && chunk[index + 1] == 0) {
+                errno = savedErrno;
+                return;
+            }
+            index += 2;
+        }
+        if (index < pageRemain) {
+            pending = static_cast<unsigned char>(chunk[index]);
+            havePending = true;
+        }
+        if (pageRemain > std::numeric_limits<std::size_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += pageRemain;
+    }
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI sqlite3_bind_blob_nid_postfix(sqlite3_stmt* statement, int index, const void* data, int size,
     NKWebKit::GuestSqliteDestructor destructor) {
+    if (data && size > 0) RequireGuestBytes(data, static_cast<std::size_t>(size), __func__);
     return sqlite3_bind_blob(statement, index, data, size, HostDestructor(destructor));
 }
 
@@ -278,11 +382,19 @@ int APS5_VABI sqlite3_bind_parameter_count_nid_postfix(sqlite3_stmt* statement) 
 
 int APS5_VABI sqlite3_bind_text_nid_postfix(sqlite3_stmt* statement, int index, const char* text, int size,
     NKWebKit::GuestSqliteDestructor destructor) {
+    if (text) {
+        if (size < 0) RequireGuestCString(text, __func__);
+        else RequireGuestBytes(text, static_cast<std::size_t>(size), __func__);
+    }
     return sqlite3_bind_text(statement, index, text, size, HostDestructor(destructor));
 }
 
 int APS5_VABI sqlite3_bind_text16_nid_postfix(sqlite3_stmt* statement, int index, const void* text, int size,
     NKWebKit::GuestSqliteDestructor destructor) {
+    if (text) {
+        if (size < 0) RequireGuestUtf16String(text, __func__);
+        else RequireGuestBytes(text, static_cast<std::size_t>(size & ~1), __func__);
+    }
     return sqlite3_bind_text16(statement, index, text, size, HostDestructor(destructor));
 }
 
