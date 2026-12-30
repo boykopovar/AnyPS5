@@ -2,6 +2,7 @@
 #include "ThreadOwned.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/WriteRangeSet.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -110,12 +111,11 @@ bool InCode(const ShaderRecompiler::MemoryRegion& region, const std::shared_ptr<
     return !code->header.empty() && region.guestAddress >= code->headerAddress && region.guestAddress < code->headerAddress + code->header.size();
 }
 
-bool OverlapsRange(std::span<const ShaderRecompiler::MemoryRegion> regions, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, const std::shared_ptr<const ShaderSnapshot>& code, const PreparedShaderState::UserDataLink* linking) {
+bool OverlapsRange(std::span<const ShaderRecompiler::MemoryRegion> regions, const WriteRangeSet& ranges, const std::shared_ptr<const ShaderSnapshot>& code, const PreparedShaderState::UserDataLink* linking) {
     for (const auto& region : regions) {
         if (InCode(region, code) && (linking == nullptr || !linking->Overlaps(region.guestAddress, region.bytes.size()))) continue;
-        for (const auto& [begin, end] : ranges) {
-            if (begin < region.guestAddress + region.bytes.size() && region.guestAddress < end) return true;
-        }
+        const auto regionEnd = region.guestAddress > std::numeric_limits<std::uint64_t>::max() - region.bytes.size() ? std::numeric_limits<std::uint64_t>::max() : region.guestAddress + region.bytes.size();
+        if (ranges.Overlaps(region.guestAddress, regionEnd)) return true;
     }
     return false;
 }
@@ -168,7 +168,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
     ++stats.runs;
     QueueState scratch = live;
     std::vector<RunLabel> labels;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    WriteRangeSet writes;
     for (const auto& label : deferredLabels().labels) NoteLabel(labels, label.address, std::span<const std::byte>(label.bytes).first(label.size));
     struct Resolving {
         std::size_t offset;
@@ -349,8 +349,9 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                 } catch (const std::exception&) {
                     break;
                 }
-                const auto argumentsEnd = arguments + 3u * sizeof(std::uint32_t);
-                const bool written = std::any_of(writes.begin(), writes.end(), [&](const auto& range) { return range.first < argumentsEnd && arguments < range.second; })
+                const auto wrappedArguments = arguments > std::numeric_limits<std::uint64_t>::max() - 3u * sizeof(std::uint32_t);
+                const auto argumentsEnd = wrappedArguments ? std::numeric_limits<std::uint64_t>::max() : arguments + 3u * sizeof(std::uint32_t);
+                const bool written = wrappedArguments || writes.Overlaps(arguments, argumentsEnd)
                     || std::any_of(labels.begin(), labels.end(), [&](const RunLabel& label) { return label.address < argumentsEnd && arguments < label.address + label.size; });
                 if (written && indirectArgumentsPath(packet, arguments) != IndirectGpu) {
                     ++stats.writtenBefore;
@@ -405,7 +406,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     ++stats.unknownWrites;
                     break;
                 }
-                writes.insert(writes.end(), itemWrites.begin(), itemWrites.end());
+                for (const auto& [begin, end] : itemWrites) writes.Add(begin, end);
             } else {
                 ++stats.unknownWrites;
                 break;
@@ -428,7 +429,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             }
             if (!label) break;
             NoteLabel(labels, label->address, label->Bytes());
-            writes.emplace_back(label->address, label->address + label->Bytes().size());
+            writes.Add(label->address, label->address + label->Bytes().size());
         } else if (opcode != 0x3f && opcode != 0x42 && opcode != 0x46 && opcode != 0x58) {
             if (Pm4::AccessesMemory(header) && prebuildOnly) {
                 cursor = next;

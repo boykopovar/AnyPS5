@@ -13140,6 +13140,28 @@ void barycentricEmulationTests() {
     expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(vertex, plain, target, limits)); }, "does not emulate barycentrics");
     expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(vertex, fragment, target, std::nullopt)); }, "geometry shaders are unavailable");
     expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(vertex, fragment, target, GeometryStageLimits{64u, 12u, 256u, 1024u, 128u})); }, "exceeds device limits");
+    {
+        const auto fitting = TryBuildBarycentricGeometryShader(vertex, fragment, target, limits);
+        Require(fitting.has_value() && fitting->spirv == geometry.spirv, "a barycentric geometry stage within the device limits was not built");
+        for (const auto& narrow : {GeometryStageLimits{4u, 128u, 256u, 1024u, 128u}, GeometryStageLimits{64u, 12u, 256u, 1024u, 128u}, GeometryStageLimits{64u, 128u, 2u, 1024u, 128u}, GeometryStageLimits{64u, 128u, 256u, 12u, 128u}, GeometryStageLimits{64u, 128u, 256u, 1024u, 4u}}) {
+            Require(!TryBuildBarycentricGeometryShader(vertex, fragment, target, narrow).has_value(), "a barycentric geometry stage beyond the device limits was built");
+        }
+        expectFailure([&] { static_cast<void>(TryBuildBarycentricGeometryShader(vertex, plain, target, limits)); }, "does not emulate barycentrics");
+        auto topology = state;
+        for (const bool restart : {false, true}) {
+            for (const bool listRestart : {false, true}) {
+                for (const bool indexed : {false, true}) {
+                    topology.primitiveRestart = restart;
+                    topology.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                    Require(BarycentricPatchTopology(topology, listRestart, indexed) == !(restart && listRestart), "barycentric patches misjudged a triangle list");
+                    topology.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                    Require(BarycentricPatchTopology(topology, listRestart, indexed) == !(restart && indexed), "barycentric patches misjudged a triangle strip");
+                    topology.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+                    Require(!BarycentricPatchTopology(topology, listRestart, indexed), "barycentric patches accepted a triangle fan");
+                }
+            }
+        }
+    }
     Require(VariableBuiltIns(geometry, spv::BuiltInLayer) == 0u, "the generated geometry stage writes a layer");
     {
         RecompileResult layered;
