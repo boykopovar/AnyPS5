@@ -2,7 +2,7 @@
 
 ## change [Faulting arguments]
 
-- [Faulting arguments](../../../core/libs/prx/libfontconfig/Objects.cpp) - a null, unreadable or unwritable argument that Fontconfig 2.15.0 dereferences calls `GuestFault_nid_no_patch`: patterns, language sets, object names, languages, matrices, object sets with entries, and outputs on a match. `FcFontRenderPrepare` throws through `NotImplemented_nid_no_patch` for the null patterns 2.15.0 only asserts against. `FcPatternReference(nullptr)` and `FcPatternDestroy(nullptr)` call `GuestFault_nid_no_patch`, because the firmware 13.42 disassembly in the review above dereferences both at `0x9f0` and `0x7e0` respectively. A readable pointer this library did not return, or has freed, throws `std::invalid_argument`, where 2.15.0 would use whatever is stored there; not measured on a console.
+- [Faulting arguments](../../../core/libs/prx/libfontconfig/Objects.cpp) - a null, unreadable or unwritable argument that Fontconfig 2.15.0 dereferences calls `GuestFault_nid_no_patch`: patterns, language sets, object names, languages, matrices, object sets with entries, and outputs on a match. `FcFontRenderPrepare` throws through `NotImplemented_nid_no_patch` for the null patterns 2.15.0 only asserts against. `FcPatternReference(nullptr)` and `FcPatternDestroy(nullptr)` call `GuestFault_nid_no_patch`, because the firmware 13.42 disassembly in the review above dereferences both at `0x9f0` and `0x7e0` respectively. A readable pattern or language-set pointer this library did not return, or has freed, throws `std::invalid_argument`, where 2.15.0 would use whatever is stored there; not measured on a console.
 
 ## change [FcFontList, FcFontSetMatch, FcFontMatch, FcFontSort and FcConfigSubstitute]
 

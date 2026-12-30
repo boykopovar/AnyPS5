@@ -779,7 +779,12 @@ static void GuestPointerChecks() {
     FcObjectSet negativeSet{-1, 0, nullptr};
     for (auto* source : {pattern, static_cast<FcPattern*>(nullptr)}) {
         auto* none = FcPatternFilter(source, &negativeSet);
-        CHECK(none != nullptr && FcPatternGetInteger_nid_postfix(none, "weight", 0, nullptr) == FcResultNoMatch);
+        CHECK(none != nullptr);
+        for (const char* object : {"weight", "scalable", "family", "matrix", "charset", "lang"}) {
+            FcValue value{};
+            CHECK(FcPatternGet_nid_postfix(pattern, object, 0, &value) == FcResultMatch);
+            CHECK(FcPatternGet_nid_postfix(none, object, 0, &value) == FcResultNoMatch);
+        }
         FcPatternDestroy_nid_postfix(none);
     }
     EXPECT_FAULT(FcPatternFilter(nullptr, &boundaryEntrySet));
