@@ -175,8 +175,14 @@ static bool ReleaseExpandedCommandBuffer(Apr::CommandBufferObject* buffer) {
     return true;
 }
 
-static bool ReleaseExpandedCommandBufferByOriginalBase(const void* base) {
-    if (!base) return false;
+enum class OriginalBaseRelease {
+    NotFound,
+    Released,
+    RestoreFailed,
+};
+
+static OriginalBaseRelease ReleaseExpandedCommandBufferByOriginalBase(const void* base) {
+    if (!base) return OriginalBaseRelease::NotFound;
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     for (auto it = g_expandedCommandBuffers.begin(); it != g_expandedCommandBuffers.end(); ++it) {
         if (it->second.originalBase == base) {
@@ -187,14 +193,14 @@ static bool ReleaseExpandedCommandBufferByOriginalBase(const void* base) {
                 local.size = it->second.originalSize;
                 local.offset = 0;
                 local.numCommands = 0;
-                CopyGuestOut(oldBuffer, local);
+                if (!CopyGuestOut(oldBuffer, local)) return OriginalBaseRelease::RestoreFailed;
             }
             GuestHeap::GuestHeapFree_nid_postfix(it->second.allocation);
             g_expandedCommandBuffers.erase(it);
-            return true;
+            return OriginalBaseRelease::Released;
         }
     }
-    return false;
+    return OriginalBaseRelease::NotFound;
 }
 
 static void* ResolveBufferBase(void* base) {
@@ -903,7 +909,9 @@ int APS5_VABI sceAmprCommandBufferSetBuffer(Apr::CommandBufferObject* buffer, vo
     if (!CopyGuestIn(local, buffer)) return SCE_KERNEL_ERROR_EFAULT;
     ReleaseExpandedCommandBuffer(buffer);
     if (!CopyGuestIn(local, buffer)) return SCE_KERNEL_ERROR_EFAULT;
-    ReleaseExpandedCommandBufferByOriginalBase(memory);
+    if (ReleaseExpandedCommandBufferByOriginalBase(memory) == OriginalBaseRelease::RestoreFailed) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     local.base = static_cast<uint8_t*>(memory);
     local.size = size;
     local.offset = 0;

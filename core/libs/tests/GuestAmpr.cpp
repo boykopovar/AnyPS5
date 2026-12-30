@@ -803,6 +803,50 @@ void TestNopBufferFaults() {
         Require(header == 0x5452000Fu);
     }
 
+    {
+#ifdef _WIN32
+        auto* const objectPage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(objectPage != nullptr);
+#else
+        void* const objectMapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(objectMapped != MAP_FAILED);
+        auto* const objectPage = static_cast<std::uint8_t*>(objectMapped);
+#endif
+        auto* const expandedOwner = reinterpret_cast<Apr::CommandBufferObject*>(objectPage);
+        std::array<std::uint8_t, 32> smallMemory{};
+        alignas(8) std::uint64_t done = 0;
+        Require(sceAmprCommandBufferConstructor(expandedOwner) == 0);
+        Require(sceAmprCommandBufferSetBuffer(expandedOwner, smallMemory.data(), static_cast<std::uint32_t>(smallMemory.size())) == 0);
+        Require(sceAmprCommandBufferWriteAddressOnCompletion(expandedOwner, &done, 1) == 0);
+        Require(sceAmprCommandBufferWriteAddressOnCompletion(expandedOwner, &done, 2) == 0);
+        auto* const expandedBase = expandedOwner->base;
+        Require(expandedBase != nullptr && expandedBase != smallMemory.data());
+#ifdef _WIN32
+        Require(VirtualProtect(objectPage, pageSize, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(objectPage, pageSize, PROT_READ) == 0);
+#endif
+        Apr::CommandBufferObject second{};
+        Require(sceAmprCommandBufferConstructor(&second) == 0);
+        errno = EILSEQ;
+        Require(sceAmprCommandBufferSetBuffer(&second, smallMemory.data(), static_cast<std::uint32_t>(smallMemory.size())) == invalidPointer);
+        Require(errno == EILSEQ && second.base == nullptr && expandedOwner->base == expandedBase);
+#ifdef _WIN32
+        Require(VirtualProtect(objectPage, pageSize, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(objectPage, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+        Require(sceAmprCommandBufferSetBuffer(&second, smallMemory.data(), static_cast<std::uint32_t>(smallMemory.size())) == 0);
+        Require(expandedOwner->base == smallMemory.data() && expandedOwner->offset == 0 && second.base == smallMemory.data());
+        Require(sceAmprCommandBufferDestructor(&second) == 0);
+        Require(sceAmprCommandBufferDestructor(expandedOwner) == 0);
+#ifdef _WIN32
+        VirtualFree(objectPage, 0, MEM_RELEASE);
+#else
+        munmap(objectMapped, pageSize);
+#endif
+    }
+
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
 #else
