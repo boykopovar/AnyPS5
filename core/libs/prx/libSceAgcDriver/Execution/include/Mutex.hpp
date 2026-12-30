@@ -7,6 +7,15 @@
 #include <thread>
 #include "prx/libc/include/HostAddressWait.hpp"
 #endif
+#ifdef __linux__
+#include <cerrno>
+#include <cstdio>
+#include <immintrin.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace AgcDriver {
 
@@ -27,6 +36,24 @@ inline bool AddressWaits() noexcept {
 }
 #endif
 
+#ifdef __linux__
+namespace MutexDetail {
+
+static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) && std::atomic<std::uint32_t>::is_always_lock_free);
+
+inline long Futex(const std::atomic<std::uint32_t>& word, int operation, std::uint32_t value) noexcept {
+    return ::syscall(SYS_futex, reinterpret_cast<const std::uint32_t*>(&word), operation, value, nullptr, nullptr, 0);
+}
+
+inline void ReportRefusedWait(int error) noexcept {
+    static std::atomic_flag reported;
+    if (!reported.test_and_set(std::memory_order_relaxed))
+        std::fprintf(stderr, "[lock] the kernel refused to wait on a driver lock word (errno %d); polling it instead\n", error);
+}
+
+}
+#endif
+
 inline void WaitWhile(const std::atomic<std::uint32_t>& word, std::uint32_t value) noexcept {
 #ifdef _WIN32
     if (MutexDetail::AddressWaits()) {
@@ -36,7 +63,24 @@ inline void WaitWhile(const std::atomic<std::uint32_t>& word, std::uint32_t valu
         return;
     }
 #endif
+#ifdef __linux__
+    constexpr int Pauses = 12;
+    constexpr int Spins = 16;
+    for (int spin = 0; spin < Spins; ++spin) {
+        if (word.load(std::memory_order_relaxed) != value) return;
+        if (spin < Pauses) _mm_pause();
+        else ::sched_yield();
+    }
+    while (word.load(std::memory_order_relaxed) == value) {
+        if (MutexDetail::Futex(word, FUTEX_WAIT_PRIVATE, value) == 0) continue;
+        const int error = errno;
+        if (error == EAGAIN || error == EINTR) continue;
+        MutexDetail::ReportRefusedWait(error);
+        ::sched_yield();
+    }
+#else
     word.wait(value, std::memory_order_relaxed);
+#endif
 }
 
 inline void WakeOne(std::atomic<std::uint32_t>& word) noexcept {
@@ -46,7 +90,11 @@ inline void WakeOne(std::atomic<std::uint32_t>& word) noexcept {
         return;
     }
 #endif
+#ifdef __linux__
+    MutexDetail::Futex(word, FUTEX_WAKE_PRIVATE, 1);
+#else
     word.notify_one();
+#endif
 }
 
 inline void WakeAll(std::atomic<std::uint32_t>& word) noexcept {
@@ -56,7 +104,11 @@ inline void WakeAll(std::atomic<std::uint32_t>& word) noexcept {
         return;
     }
 #endif
+#ifdef __linux__
+    MutexDetail::Futex(word, FUTEX_WAKE_PRIVATE, INT32_MAX);
+#else
     word.notify_all();
+#endif
 }
 
 class Mutex {
