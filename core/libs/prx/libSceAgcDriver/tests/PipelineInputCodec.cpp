@@ -1260,6 +1260,7 @@ int main() try {
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckRecordedOptionalTarget("laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics);
+    CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);
     CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);

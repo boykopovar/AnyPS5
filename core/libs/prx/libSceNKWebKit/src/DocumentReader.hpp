@@ -17,6 +17,7 @@ struct DocumentSource {
     std::u16string encoding;
     WebCoreAbi::OwnedUrl url;
     bool isMarkup = false;
+    std::u16string mimeType;
 };
 
 struct LoadedDocument {

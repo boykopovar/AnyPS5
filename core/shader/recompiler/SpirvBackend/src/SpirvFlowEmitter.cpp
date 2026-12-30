@@ -1456,7 +1456,9 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     // and a read from the next write. The block may be entered right after a write.
     bool ldsWritten = true;
     bool ldsRead = false;
-    for (const IrValue* inst : block->Instructions()) {
+    const auto& instructions = block->Instructions();
+    for (auto iter = instructions.begin(); iter != instructions.end(); ++iter) {
+        const IrValue* inst = *iter;
         if (selected.deferred.contains(inst)) continue;
         if (!selected.outputs.empty() && inst == selected.outputs.front()) {
             const NestedRegion nested(state);
@@ -1501,6 +1503,17 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
                 }
                 ldsWritten |= writes;
                 ldsRead |= access != SharedAccess::Write;
+            }
+        }
+        if (auto nextIter = std::next(iter); nextIter != instructions.end()) {
+            const IrValue* nextInst = *nextIter;
+            if (!selected.deferred.contains(nextInst) && !grouped.contains(nextInst) && !regions.contains(nextInst) && IsOrderedWriteExchangePair(state, *inst, *nextInst)) {
+                EmitOrderedWriteExchangePair(ctx, *inst, *nextInst);
+                ldsWritten = true;
+                ldsRead = true;
+                state.bindlessBlockProbes.clear();
+                iter = nextIter;
+                continue;
             }
         }
         const bool shared = state.laneCount == 2u && inst->Type() != IrType::Void && !IrOpcodeHasSideEffects(inst->Opcode()) && state.sharedLaneValues.contains(inst);
