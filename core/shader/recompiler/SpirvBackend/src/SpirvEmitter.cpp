@@ -496,10 +496,10 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         return Emit(program, inputInfo, bindings, indexed, info);
     }
     if (info != nullptr) info->keptPastUnreachable.clear();
+    static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
+    const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
+    const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
     if (state.spannedWave) {
-        static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
-        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
-        const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
         const bool safeUnreachable = target.spannedUnreachableStays || !SpannedUnreachableOutsideSpecializedSwitch(words).has_value();
         if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !safeUnreachable, outlined)) throw SpannedWaveUnsupported(*reason);
         if (target.spannedUnreachableStays) {
@@ -511,8 +511,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
             }
         }
     } else {
-        if (state.laneOrderRounds) {
-            if (auto reason = SubgroupBarrierInDivergentFlow(words)) throw std::runtime_error("lane-ordered LDS atomic rounds: " + *reason);
+        if (state.laneOrderRounds && !state.narrowWave) {
+            if (auto reason = SubgroupBarrierInDivergentFlow(words, state.waveLdsScope, snapshots, outlined)) throw LaneOrderedLdsAtomicsUnsupported(*reason);
         }
         if (state.usedNarrowWaveExchange) {
             if (auto reason = SpannedBarrierInDivergentFlow(words, {}, true, outlined)) throw NarrowWaveExchangeUnsupported(*reason);

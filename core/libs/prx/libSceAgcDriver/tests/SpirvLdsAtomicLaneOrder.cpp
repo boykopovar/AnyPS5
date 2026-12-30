@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvSpannedUniformity.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -5,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
@@ -52,6 +54,12 @@ constexpr std::uint32_t RestoreExec32 = 0xbefe030au;
 constexpr std::uint32_t SkipIfExecZero = 0xbf880005u;
 constexpr std::uint32_t SkipIfSccZero = 0xbf840005u;
 constexpr std::uint32_t SkipIfVccZero = 0xbf860005u;
+constexpr std::uint32_t LoadScalar = 0xf4000200u;
+constexpr std::uint32_t LoadScalarOffset = 0xfa000000u;
+constexpr std::uint32_t LoadedNotZero = 0xbf078008u;
+constexpr std::uint32_t StoreBuffer = 0xe0700000u;
+constexpr std::uint32_t StoreBufferOperands = 0x80010200u;
+constexpr std::uint32_t LoadedAddress = 0x30000u;
 constexpr std::uint32_t TripCount = 0x36080083u;
 constexpr std::uint32_t CopyExec64 = 0xbe8a047eu;
 constexpr std::uint32_t CopyExec32 = 0xbe8a037eu;
@@ -70,6 +78,7 @@ struct Options {
     std::uint32_t ldsDwords = 64u;
     bool spanned = false;
     bool moltenVk = false;
+    bool loads = false;
 };
 
 struct Usage {
@@ -86,6 +95,9 @@ void Require(bool condition, const std::string& message) {
 Usage Compile(std::span<const std::uint32_t> body, const Options& options) {
     std::vector<std::uint32_t> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     if (options.arithmetic) capabilities.push_back(spv::CapabilityGroupNonUniformArithmetic);
+    const std::array<std::uint32_t, 8> loadedUserData{LoadedAddress, 0u, 0u, 0u, 0x40000u, 0u, 256u, 0x31016facu};
+    const std::array<std::uint32_t, 4> loadedData{1u, 0u, 0u, 0u};
+    const std::array<MemoryRegion, 1> loadedMemory{{{LoadedAddress, std::as_bytes(std::span(loadedData))}}};
     const std::array<std::uint32_t, 4> userData{};
     const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     std::vector<std::uint32_t> code{AddressZero, DataOne};
@@ -96,11 +108,15 @@ Usage Compile(std::span<const std::uint32_t> body, const Options& options) {
     request.context.waveSize = options.waveSize;
     request.context.userDataBaseRegister = 0;
     request.context.userData = userData;
+    if (options.loads) {
+        request.context.userData = loadedUserData;
+        request.context.memory = loadedMemory;
+    }
     request.context.compute = ShaderComputeStageInfo{{options.threads, 1u, 1u}, options.ldsDwords, {false, false, false}, false, 1u};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010300u;
     request.target.subgroupSize = options.subgroupSize;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -518,11 +534,11 @@ void CheckDivergentGuestFlow() {
             const auto label = "ds_wrxchg_rtn_b32 under " + kind + ", wave" + std::to_string(shape.waveSize) + ", " + std::to_string(shape.threads) + " threads" + (shape.spanned ? ", spanned" : "");
             const auto usage = Compile(body, options);
             CheckRoundBarrier(usage, spv::OpAtomicExchange, shape.atomics, {shape.scope}, label);
-            const auto reason = shape.spanned ? SpannedBarrierInDivergentFlow(usage.words) : SubgroupBarrierInDivergentFlow(usage.words);
+            const auto reason = shape.spanned ? SpannedBarrierInDivergentFlow(usage.words) : SubgroupBarrierInDivergentFlow(usage.words, shape.scope);
             Require(!reason, label + ": " + reason.value_or(""));
             if (shape.spanned) continue;
             ++controls;
-            rejected += SubgroupBarrierInDivergentFlow(WithPerInvocationBallots(usage).words) ? 1u : 0u;
+            rejected += SubgroupBarrierInDivergentFlow(WithPerInvocationBallots(usage).words, shape.scope) ? 1u : 0u;
         }
     }
     Require(rejected == controls, "the uniformity check accepts " + std::to_string(controls - rejected) + " of " + std::to_string(controls) + " lane loops whose ballots were made per-invocation");
@@ -533,10 +549,92 @@ void CheckWithoutArithmetic() {
     Require(Count(ordered, spv::OpAtomicIAdd) == 2u && GroupArithmetic(ordered) == 0u && !ordered.arithmeticCapability, "without subgroup arithmetic, a lane-ordered ds_add_rtn_u32 does not take the serialized path");
 }
 
+std::vector<std::uint32_t> LoadedConditionBody() {
+    return {LoadScalar, LoadScalarOffset, WaitLds, LoadedNotZero, SkipIfSccZero, DsWrxchgRtnB32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn, StoreBuffer, StoreBufferOperands};
 }
 
-int main() {
+struct LoadedShape {
+    std::uint32_t waveSize;
+    std::uint32_t threads;
+    bool spanned;
+    std::uint32_t atomics;
+    std::uint32_t scope;
+};
+
+constexpr std::array<LoadedShape, 5> LoadedShapes{{
+    {32u, 256u, false, 1u, spv::ScopeSubgroup},
+    {32u, 32u, false, 1u, spv::ScopeWorkgroup},
+    {64u, 256u, false, 2u, spv::ScopeSubgroup},
+    {64u, 64u, false, 2u, spv::ScopeWorkgroup},
+    {64u, 64u, true, 1u, spv::ScopeWorkgroup},
+}};
+
+Options LoadedOptions(const LoadedShape& shape) {
+    Options options;
+    options.moltenVk = true;
+    options.loads = true;
+    options.waveSize = shape.waveSize;
+    options.threads = shape.threads;
+    options.spanned = shape.spanned;
+    return options;
+}
+
+std::string LoadedLabel(const LoadedShape& shape) {
+    return "ds_wrxchg_rtn_b32 under s_cbranch_scc0 on a loaded value beside a buffer store, wave" + std::to_string(shape.waveSize) + ", " + std::to_string(shape.threads) + " threads" + (shape.spanned ? ", spanned" : "");
+}
+
+void CheckLoadedCondition() {
+    for (const auto& shape : LoadedShapes) {
+        const auto usage = Compile(LoadedConditionBody(), LoadedOptions(shape));
+        CheckRoundBarrier(usage, spv::OpAtomicExchange, shape.atomics, {shape.scope}, LoadedLabel(shape));
+        if (shape.waveSize == 32u) Require(SubgroupBarrierInDivergentFlow(usage.words, shape.scope).has_value(), LoadedLabel(shape) + ": the condition does not come from memory the check counts as written, so this case does not cover the snapshot list");
+    }
+}
+
+void CheckFallbackKeepsHostOrder() {
+    Require(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS") != nullptr, "the fallback check needs APS5_NO_SPANNED_SNAPSHOT_LOADS");
+    for (const auto& shape : LoadedShapes) {
+        if (shape.waveSize != 32u) continue;
+        auto options = LoadedOptions(shape);
+        const auto ordered = Compile(LoadedConditionBody(), options);
+        options.ordered = false;
+        Require(ordered.words == Compile(LoadedConditionBody(), options).words, LoadedLabel(shape) + ": a program whose round barriers the uniformity check refuses did not fall back to the unordered emission");
+    }
+}
+
+void CheckSingleLaneWaves() {
+    Require(std::getenv("APS5_SINGLE_LANE") != nullptr, "the single lane check needs APS5_SINGLE_LANE=all");
+    Options options;
+    options.moltenVk = true;
+    options.threads = 64u;
+    CheckRoundBarrier(Compile({MoveExecLo, EvenLanes, MoveExecHi, HighPattern, DsWrxchgRtnB32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn}, options), spv::OpAtomicExchange, 1u, {spv::ScopeWorkgroup}, "wave64 ds_wrxchg_rtn_b32 at one lane per invocation on a 32-lane host");
+    const auto add = Compile({DsAddRtnU32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn}, options);
+    Require(GroupArithmetic(add) == 0u, "wave64 ds_add_rtn_u32 at one lane per invocation is aggregated inside one of its two host subgroups");
+    CheckRoundBarrier(add, spv::OpAtomicIAdd, 1u, {spv::ScopeWorkgroup}, "wave64 ds_add_rtn_u32 at one lane per invocation on a 32-lane host");
+    options.threads = 256u;
+    for (const std::uint32_t opcode : {DsWrxchgRtnB32, DsAddRtnU32}) {
+        const auto atomic = opcode == DsWrxchgRtnB32 ? spv::OpAtomicExchange : spv::OpAtomicIAdd;
+        options.ordered = false;
+        const auto unordered = Compile({opcode, ReturnOperands, WaitLds, DsWriteB32, WriteReturn}, options);
+        options.ordered = true;
+        const auto ordered = Compile({opcode, ReturnOperands, WaitLds, DsWriteB32, WriteReturn}, options);
+        Require(Count(ordered, atomic) == Count(unordered, atomic) && Count(ordered, spv::OpLoopMerge) == Count(unordered, spv::OpLoopMerge) && GroupArithmetic(ordered) == 0u, "an LDS atomic of a wave64 program at one lane per invocation with several waves per workgroup does not take the plain path");
+    }
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
+        const std::string_view mode = argc > 1 ? argv[1] : "";
+        if (mode == "--fallback") {
+            CheckFallbackKeepsHostOrder();
+            return 0;
+        }
+        if (mode == "--single-lane") {
+            CheckSingleLaneWaves();
+            return 0;
+        }
         CheckAddAggregates();
         CheckUnusedReturnIsUnchanged();
         CheckMinScansWithShuffles();
@@ -548,6 +646,7 @@ int main() {
         CheckOtherRoundsAreOrdered();
         CheckUnscopedWavesTakeThePlainPath();
         CheckDivergentGuestFlow();
+        CheckLoadedCondition();
         std::puts("SPIR-V LDS atomic lane order tests passed");
         return 0;
     } catch (const std::exception& error) {

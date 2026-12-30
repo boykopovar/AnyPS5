@@ -107,6 +107,10 @@ struct NarrowWaveExchangeUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+struct LaneOrderedLdsAtomicsUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class SpirvEmitter {
 public:
     [[nodiscard]] std::vector<std::uint32_t> Emit(const IrProgram& program, const CompiledBindingLayout& bindings, const SpirvTargetOptions& target) const;

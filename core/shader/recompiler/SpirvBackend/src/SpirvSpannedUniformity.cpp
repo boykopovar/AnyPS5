@@ -312,7 +312,7 @@ bool ImageRead(spv::Op op) {
 
 class Analysis {
 public:
-    Analysis(const Module& module, bool subgroupCollectives, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits) : module(module), subgroupCollectives(subgroupCollectives), unreachableExits(unreachableExits) {
+    Analysis(const Module& module, bool subgroupCollectives, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::optional<std::uint32_t> barrierScope = std::nullopt) : module(module), subgroupCollectives(subgroupCollectives), unreachableExits(unreachableExits), barrierScope(barrierScope) {
         for (const auto variable : snapshotVariables) {
             if (module.nonWritable.contains(variable)) snapshots.insert(variable);
         }
@@ -320,7 +320,7 @@ public:
             for (const auto& block : function.blocks) {
                 for (const auto& instruction : block.body) {
                     const auto op = Opcode(instruction);
-                    if (op == spv::OpControlBarrier) barriers.insert(function.id);
+                    if (CheckedBarrier(instruction)) barriers.insert(function.id);
                     bool hasResult = false;
                     bool hasType = false;
                     spv::HasResultAndType(op, &hasResult, &hasType);
@@ -371,6 +371,13 @@ private:
         std::unordered_map<std::uint32_t, std::uint32_t> idom;
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> children;
     };
+
+    bool CheckedBarrier(const Instruction& instruction) const {
+        if (Opcode(instruction) != spv::OpControlBarrier) return false;
+        if (!barrierScope || instruction.size() < 2u) return true;
+        const auto scope = module.constants.find(instruction[1]);
+        return scope == module.constants.end() || scope->second == *barrierScope;
+    }
 
     static std::uint32_t WrittenPointer(const Instruction& instruction) {
         const auto op = Opcode(instruction);
@@ -675,7 +682,7 @@ private:
                     }
                     continue;
                 }
-                if (inDivergentFlow && !report && (op == spv::OpControlBarrier || (op == spv::OpFunctionCall && instruction.size() > 3u && barriers.contains(instruction[3])))) {
+                if (inDivergentFlow && !report && (CheckedBarrier(instruction) || (op == spv::OpFunctionCall && instruction.size() > 3u && barriers.contains(instruction[3])))) {
                     report = std::string(op == spv::OpControlBarrier ? "an OpControlBarrier" : "a call reaching an OpControlBarrier") + " in block %" + std::to_string(label) + " of function %" + std::to_string(function.id) + " sits in control flow a per-invocation value decides";
                     if (const auto found = decidedBy.find(label); found != decidedBy.end()) {
                         const auto [branch, condition] = found->second;
@@ -760,6 +767,7 @@ private:
     const Module& module;
     const bool subgroupCollectives;
     bool unreachableExits = true;
+    std::optional<std::uint32_t> barrierScope;
     std::unordered_map<std::uint32_t, std::uint32_t> types;
     std::unordered_set<std::uint32_t> written;
     std::unordered_set<std::uint32_t> barriers;
@@ -792,9 +800,10 @@ std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::ui
     return Analysis(module, false, snapshotVariables, unreachableExits).Run();
 }
 
-std::optional<std::string> SubgroupBarrierInDivergentFlow(std::span<const std::uint32_t> words) {
-    const auto module = Parse(words);
-    return Analysis(module, true, {}, true).Run();
+std::optional<std::string> SubgroupBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::uint32_t barrierScope, std::span<const std::uint32_t> snapshotVariables, std::span<const std::uint32_t> inlinedFunctions) {
+    auto module = Parse(words);
+    InlineCalls(module, inlinedFunctions);
+    return Analysis(module, true, snapshotVariables, true, barrierScope).Run();
 }
 
 std::optional<std::string> SpannedUnreachableOutsideSpecializedSwitch(std::span<const std::uint32_t> words) {
