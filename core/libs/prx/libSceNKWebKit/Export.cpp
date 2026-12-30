@@ -22443,19 +22443,7 @@ int APS5_VABI _ZNK7WebCore8Position10downstreamENS_27EditingBoundaryCrossingRule
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Position13containerNodeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Position24computeNodeAfterPositionEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Position24parentAnchoredEquivalentEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Position25computeNodeBeforePositionEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
