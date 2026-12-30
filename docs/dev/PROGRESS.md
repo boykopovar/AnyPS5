@@ -25,6 +25,8 @@ For these wrappers, the JSON group adds `shared_sources` with the source library
 
 A library with no scanned definitions and no shared sources, such as one whose `Export.cpp` only has `APS5_DUMMY_FUN` because its functions are implemented in another library, is listed as having no exports instead of `0/0`. It is left out of the map.
 
+A library name that does not fit its map tile keeps its start and end around `..`. The tile's tooltip has the full name.
+
 ## History
 
 The table's Functions implemented column shows the net change in implemented library functions since the previous recorded day, independently of changes to the declared total. The first point is `n/a` because it has no previous measurement. The column is calculated for every historical point when the page is generated.

@@ -1235,9 +1235,16 @@ def label_width(label, size):
 
 def library_label(group, w, h):
     label = group["label"]
-    while label and label_width(label, 12) > w - 6:
-        label = label[:-1]
-    return label if (label == group["label"] or len(label) >= 3) and h > 22 else ""
+    if h <= 22:
+        return ""
+    if label_width(label, 12) <= w - 6:
+        return label
+    for length in range(len(label) - 1, 1, -1):
+        tail = max(1, length // 3)
+        cut = f"{label[:length - tail]}..{label[-tail:]}"
+        if label_width(cut, 12) <= w - 6:
+            return cut
+    return ""
 
 
 def tile_label(group, w, h):

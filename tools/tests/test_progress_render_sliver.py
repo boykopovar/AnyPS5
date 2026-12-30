@@ -77,6 +77,28 @@ class ProgressRenderSliverTests(unittest.TestCase):
                     end = float(start) + sum(self.DEJAVU_WIDTHS[c] for c in label)
                     self.assertLessEqual(end, float(left) + float(width) - 1, label)
 
+    def test_cut_library_labels_are_marked_and_keep_both_ends(self):
+        names = ("Web", "WebTrophyStreaming", "VideoStreamingEngineAudioOnly", "VideoStreamingEngine_sys")
+        for width in (40, 60, 1000 / progress.GRID_COLUMNS):
+            labels = [progress.library_label({"label": name}, width, progress.GRID_ROW) for name in names]
+            self.assertEqual(labels[0], "Web")
+            for name, label in zip(names[1:], labels[1:]):
+                with self.subTest(name=name, width=width):
+                    self.assertRegex(label, r"^\w+\.\.\w+$")
+                    start, end = label.split("..")
+                    self.assertTrue(name.startswith(start) and name.endswith(end), label)
+        self.assertEqual(len(set(labels)), len(names))
+
+    def test_shader_maps_keep_their_label_rule(self):
+        forms = [{"name": name, "label": name, "done": count, "todo": 0}
+                 for name, count in (("VOPC", 300), ("VOP1 in VOP3", 60), ("SOPC", 8))]
+        shaders = progress.summarize(forms)
+        rects = progress.squarify([g["done"] for g in forms], 0, progress.HEADER, progress.PANEL_WIDTH, progress.MAP_HEIGHT)
+        expected = [progress.tile_label(g, w, h) for g, (_, _, w, h) in zip(forms, rects)]
+        svg = progress.render(progress.summarize([]), shaders)
+        self.assertEqual(re.findall(r'font-size="12"[^>]*>([^<]*)<', svg), [label for label in expected if label])
+        self.assertEqual(progress.tile_label({"label": "SOPC"}, 31, 40), "SOP")
+
     def test_cells_without_area(self):
         self.assertEqual(progress.cells(5, 0, 0, 0, 10), [])
         self.assertEqual(progress.cells(5, 0, 0, -1, 10), [])
