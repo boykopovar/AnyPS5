@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -62,3 +63,16 @@ public:
     VideoOutTestEnvironment(const VideoOutTestEnvironment&) = delete;
     VideoOutTestEnvironment& operator=(const VideoOutTestEnvironment&) = delete;
 };
+
+#ifdef __APPLE__
+extern "C" [[noreturn]] void Aps5StartGuest_nid_no_patch(void (*entry)(void*, void*), void* block);
+#endif
+
+template<int (*Run)()>
+int RunVideoOutTest() {
+#ifdef __APPLE__
+    Aps5StartGuest_nid_no_patch([](void*, void*) { std::exit(Run()); }, nullptr);
+#else
+    return Run();
+#endif
+}

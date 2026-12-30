@@ -1,0 +1,8 @@
+add_test_executable(agc_resident_owed_tests EXCLUDE_FROM_ALL tests/ResidentOwed.cpp tests/AllocationFailure.cpp)
+target_include_directories(agc_resident_owed_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_resident_owed_tests PRIVATE libc)
+set_target_properties(agc_resident_owed_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_resident_owed_tests)
+if(BUILD_TESTING)
+    agc_add_default_test(agc_resident_owed_tests)
+endif()

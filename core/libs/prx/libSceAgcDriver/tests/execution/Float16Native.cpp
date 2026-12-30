@@ -173,7 +173,7 @@ int main() {
             std::puts("f16 native: skipped, the device has no native f16 with RTE rounding and kept denormals");
             return VulkanTestSkipped;
         }
-        const bool fused = supports(spv::CapabilityFMAKHR);
+        const bool fused = supports(spv::CapabilityFMAKHR) && target.fmaFloat16;
         const bool probed = !fused && target.float16FusedFma;
         std::vector<std::uint32_t> withoutFloat16;
         std::ranges::copy_if(target.supportedCapabilities, std::back_inserter(withoutFloat16), [](std::uint32_t capability) { return capability != spv::CapabilityFloat16; });
