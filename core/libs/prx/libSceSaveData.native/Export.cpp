@@ -655,7 +655,7 @@ extern "C" {
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     SaveDataCommitParam local{};
     if (param != nullptr && !readGuest(param, local)) return SAVE_DATA_ERROR_PARAMETER;
-    const bool backup = (local.commit_mode & SAVE_DATA_COMMIT_MODE_BACKUP) != 0;
+    if ((local.commit_mode & ~SAVE_DATA_COMMIT_MODE_BACKUP) != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     std::vector<const MountSlot*> mounts;
     for (const auto& slot : g_slots) {
@@ -665,7 +665,7 @@ int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     for (auto& slot : g_slots) {
         if (!slot.transaction_dir.empty() && slot.resource == local.resource) slot.committed = rc == SAVE_DATA_OK;
     }
-    if (rc == SAVE_DATA_OK && backup) {
+    if (rc == SAVE_DATA_OK && (local.commit_mode & SAVE_DATA_COMMIT_MODE_BACKUP) != 0) {
         for (const auto* mounted : mounts) PostEvent(backup_mount(SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP, *mounted));
     }
     SAVEDATA_TRACE("commit resource=%d mode=0x%x mounts=%zu -> 0x%08x", local.resource, local.commit_mode, mounts.size(), static_cast<unsigned>(rc));
