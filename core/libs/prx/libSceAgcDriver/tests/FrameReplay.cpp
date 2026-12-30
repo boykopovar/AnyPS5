@@ -1367,6 +1367,7 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
     const bool sixteenBits = variant == DepthCapture::Plain16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Stored16 || variant == DepthCapture::Unobserved16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16 || variant == DepthCapture::Slice16;
     const bool sliced = variant == DepthCapture::Slice || variant == DepthCapture::Slice16;
     const bool titleStore = variant == DepthCapture::Stored16 || variant == DepthCapture::Unobserved16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16;
+    const bool drawnOverStore = variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Taken16;
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
@@ -1502,8 +1503,8 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
         check(header.find("less than 4 GiB free") != std::string::npos && header.find("\"depth_planes\":0,") != std::string::npos, "a capture stopped for disk space before its snapshot wrote depth planes: " + header);
         return;
     }
-    const auto recorded = std::string("\"depth_planes\":") + (variant == DepthCapture::Plain || variant == DepthCapture::Refused || variant == DepthCapture::Slice ? "2" : variant == DepthCapture::UnobservedStencil || variant == DepthCapture::Plain16 || variant == DepthCapture::Slice16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 ? "1" : "0") + ",";
-    const auto left = std::string("\"depth_planes_left\":") + (variant == DepthCapture::UnobservedStencil || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Unobserved16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 ? "1" : variant == DepthCapture::UnswizzledStencil || variant == DepthCapture::Taken16 ? "2" : "0");
+    const auto recorded = std::string("\"depth_planes\":") + (variant == DepthCapture::Plain || variant == DepthCapture::Refused || variant == DepthCapture::Slice ? "2" : variant == DepthCapture::UnobservedStencil || variant == DepthCapture::Plain16 || variant == DepthCapture::Slice16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || drawnOverStore ? "1" : "0") + ",";
+    const auto left = std::string("\"depth_planes_left\":") + (variant == DepthCapture::UnobservedStencil ? "1" : variant == DepthCapture::UnswizzledStencil ? "2" : "0");
     check(header.find(recorded) != std::string::npos && header.find(left) != std::string::npos, "the capture header does not count the depth planes: " + header);
     if (variant == DepthCapture::Refused) {
         std::uint64_t planeBytes = 0;
@@ -1519,8 +1520,9 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
         const AgcDriver::Graphics::ColorTargetLayout tiles(DepthWidth, DepthHeight, AgcDriver::Graphics::ColorTileMode::Z64KBX, texelBytes, sliceXor);
         check(tiles.Bytes() == HtileOffset && bytes.size() >= offset + HtileOffset, where + " has no whole plane");
         std::vector<std::byte> expected(titleMemory.begin() + static_cast<std::ptrdiff_t>(offset), titleMemory.begin() + static_cast<std::ptrdiff_t>(offset + HtileOffset));
-        if ((!titleStore || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16) && variant != DepthCapture::UnswizzledStencil && (variant != DepthCapture::UnobservedStencil || offset != StencilOffset)) {
+        if ((!titleStore || drawnOverStore || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16) && variant != DepthCapture::UnswizzledStencil && (variant != DepthCapture::UnobservedStencil || offset != StencilOffset)) {
             std::vector<std::byte> linear(tiles.LinearBytes());
+            if (drawnOverStore) tiles.Detile(expected, linear);
             for (std::size_t texel = 0; texel < CopyTexels; ++texel) {
                 if (covered[texel]) std::memcpy(linear.data() + texel * texelBytes, &value, texelBytes);
             }
@@ -1545,7 +1547,7 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
     check(replayed(tool, capture, layout.source, Bytes, " --verify-reset") == targetBytes, "the replay's copy target differs from the one the title's run wrote");
 }
 
-void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated) {
+void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated, const std::string& failure = CaptureFailure, const std::string& warning = CaptureFailure) {
     const auto layout = allocate();
     const auto copied = pattern(9);
     std::memcpy(layout.source, copied.data(), copied.size());
@@ -1556,18 +1558,47 @@ void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool termina
     copyFrame(layout.firstCommands, layout, layout.firstTarget);
     AgcDriverWaitIdle_nid_postfix();
     if (terminated) LibcRunFailureReports_nid_no_patch();
-    else AgcDriverReportFailure_nid_postfix(std::make_exception_ptr(std::runtime_error(CaptureFailure)));
+    else AgcDriverReportFailure_nid_postfix(std::make_exception_ptr(std::runtime_error(failure)));
 
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
     check(std::filesystem::exists(capture / "capture.json"), "the capture stopped by a failure has no metadata");
     const FrameCaptureReader reader(capture);
-    const std::string reason = terminated ? "stopped: the process terminated" : std::string("stopped: driver failure: ") + CaptureFailure;
+    const std::string reason = terminated ? "stopped: the process terminated" : "stopped: driver failure: " + warning;
     check(!reader.Truncated(), "the capture stopped by a failure is truncated");
-    check(reader.Header().find(reason) != std::string::npos, "the capture header does not give the stop reason: " + reader.Header());
+    check(reader.Header().find("\"warnings\":[\"" + reason + "\"") != std::string::npos, "the capture header does not give the stop reason: " + reader.Header().substr(0, 8192));
     check(std::ranges::any_of(reader.Calls(), [](const auto& call) { return call.kind == FrameCallKind::Submit; }), "the submission before the failure was not flushed to the capture");
     check(replayed(tool, capture, layout.firstTarget, DataBytes) == copied, "the replay of the stopped capture did not run the recorded copy");
+}
+
+std::string multilineFailure() {
+    return std::string(CaptureFailure) + "\nRecompileRequest:\n" + std::string(8192, 'Q');
+}
+
+std::string longFailure() {
+    std::string failure = std::string(CaptureFailure) + " ";
+    for (std::size_t index = 0; index < 4096; ++index) failure += "\xc3\xa9";
+    return failure;
+}
+
+std::string injectedFailure(std::string_view mode) {
+    if (mode == "capture_driver_failure") return CaptureFailure;
+    if (mode == "capture_multiline_failure") return multilineFailure();
+    if (mode == "capture_long_failure") return longFailure();
+    return {};
+}
+
+void testCaptureStoppedByMultilineFailure(const std::filesystem::path& tool) {
+    testCaptureStoppedByFailure(tool, false, multilineFailure());
+}
+
+void testCaptureStoppedByLongFailure(const std::filesystem::path& tool) {
+    constexpr std::size_t WarningBytes = 4096;
+    const std::string prefix = "stopped: driver failure: ";
+    std::string warning = std::string(CaptureFailure) + " ";
+    while (prefix.size() + warning.size() + 2 <= WarningBytes) warning += "\xc3\xa9";
+    testCaptureStoppedByFailure(tool, false, longFailure(), warning);
 }
 
 void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
@@ -3191,11 +3222,13 @@ int main(int argc, char** argv) {
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
         {"rewind_store", testStoreAfterGatedCopy}, {"store_idle", testStoreAfterGatedCopyIdle}, {"store_idle_rewind", testStoreAfterRewoundCopyIdle}, {"store_idle_unwatched", testUnwatchedStoreBeforeReservation}, {"store_second_wait", testStoreBeforeSecondWaitOnGate}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_copy_held", testStoreBesideHeldCopy}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"busy_start", testBusyStart}, {"gpu_store", testGpuStoreBehindRewind}, {"gpu_store_half", testGpuStoreOverHalfLabel}, {"gpu_fill", testFillRewrittenByTitle}, {"gpu_fill_half", testFillWordHalfStored}, {"gpu_restore_cached", testGpuFillRestoredToCachedValue}, {"unwatched_start", testInitiallyUnwatchedTitleStores}, {"unwatched_late", testLaterUnwatchedTitleStores}, {"unwatched_shared", testSharedTitleStores}, {"section_once", testUnchangedSectionStoredOnce}, {"partly_watched_once", testPartlyWatchedBlockOnce}, {"gpu_cleared", testFillClearedBeforeRange}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"held_label_byte", testHeldLabelByte}, {"held_shared_byte", testHeldSharedByte}, {"held_unrestored_bytes", testHeldUnrestoredBytes}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"rewind_release_gpu_store", testReleaseDeltaKeepsControl}, {"unfinished_exit", testUnfinishedReplayExits},
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
-        {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
+        {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }},
+        {"capture_multiline_failure", testCaptureStoppedByMultilineFailure},
+        {"capture_long_failure", testCaptureStoppedByLongFailure}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain); }}, {"depth_unobserved_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnobservedStencil); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain16); }}, {"depth16_stored_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Stored16); }}, {"depth16_unobserved_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unobserved16); }}, {"depth16_rebound_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Rebound16); }}, {"depth16_redrawn_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Redrawn16); }}, {"depth16_late_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Late16); }}, {"depth16_late_unobserved_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::LateUnobserved16); }}, {"depth16_cleared_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Cleared16); }}, {"depth16_cleared_first_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::ClearedFirst16); }}, {"depth16_seeded_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Seeded16); }}, {"depth16_unwatched_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unwatched16); }}, {"depth16_taken_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Taken16); }}, {"depth_slice_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Slice); }}, {"depth16_slice_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Slice16); }}, {"depth_unswizzled_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnswizzledStencil); }}, {"depth_disk_low_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::DiskLow); }}, {"depth_refused_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Refused); }}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "resumed_without_start" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|resumed_without_start|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|busy_start|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|held_unrestored_bytes|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|allocation_ranges|gpu_only|passes|rewind_after_last_call|rewind_release_gpu_store|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|resumed_without_start|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|busy_start|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|held_unrestored_bytes|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|allocation_ranges|gpu_only|passes|rewind_after_last_call|rewind_release_gpu_store|unfinished_exit|capture_driver_failure|capture_terminated|capture_multiline_failure|capture_long_failure]\n");
         return 2;
     }
     int status = 0;
@@ -3228,14 +3261,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());
         status = 1;
     }
+    const std::string injected = injectedFailure(mode);
     try {
         AgcDriverShutdown_nid_postfix();
-        if (mode == "capture_driver_failure" && status == 0) {
+        if (!injected.empty() && status == 0) {
             std::fprintf(stderr, "FAILED shutdown: the injected driver failure was not propagated\n");
             return 1;
         }
     } catch (const std::exception& error) {
-        if (mode != "capture_driver_failure" || std::string_view(error.what()) != CaptureFailure) {
+        if (injected.empty() || error.what() != injected) {
             std::fprintf(stderr, "FAILED shutdown: %s\n", error.what());
             return 1;
         }

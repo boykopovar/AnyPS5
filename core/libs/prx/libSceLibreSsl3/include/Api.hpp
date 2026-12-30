@@ -345,6 +345,7 @@ LibreSsl3Rsa* APS5_VABI PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
 void APS5_VABI PKCS7_free_nid_postfix(LibreSsl3Pkcs7* pkcs7);
 void APS5_VABI PKCS8_PRIV_KEY_INFO_free_nid_postfix(LibreSsl3Pkcs8PrivKeyInfo* info);
 int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa);
+int APS5_VABI RSA_generate_key_ex_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa, int bits, Bignum* exponent, void* callback);
 void APS5_VABI RSA_get0_key_nid_postfix(const LibreSsl3Rsa* rsa, const void** n, const void** e, const void** d);
 void APS5_VABI RSA_free_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa);
 LibreSsl3Rsa* APS5_VABI RSA_new_nid_disambig1_nid_postfix();
@@ -492,6 +493,7 @@ int APS5_VABI tls_handshake_nid_postfix(TlsContext* context);
 void APS5_VABI AUTHORITY_KEYID_free_nid_postfix(void* authorityKeyId);
 void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* extension);
 int APS5_VABI ASN1_INTEGER_set_nid_postfix(Asn1String* integer, std::int64_t value);
+std::int64_t APS5_VABI ASN1_INTEGER_get_nid_disambig1_nid_postfix(const Asn1String* value);
 int APS5_VABI RSA_set0_factors_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* p, LibreSsl3Bignum* q);
 int APS5_VABI X509_set_pubkey_nid_postfix(LibreSsl3X509* certificate, LibreSsl3EvpPkey* key);
 int APS5_VABI BIO_get_shutdown_nid_postfix(LibreSsl::Bio* bio);

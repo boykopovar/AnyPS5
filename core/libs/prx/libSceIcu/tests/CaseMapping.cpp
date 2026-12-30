@@ -1,9 +1,11 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -286,6 +288,55 @@ void TestComparison() {
 
 }
 
+namespace {
+
+void TestGuestPointers() {
+    auto* const unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    const auto* const unmappedLocale = reinterpret_cast<const char*>(unmapped);
+    char16_t buffer[8] = {};
+    std::int32_t error = Success;
+    std::int32_t first = -1;
+    std::int32_t second = -1;
+    const auto faults = [](auto call, const char* what) { ExpectThrow<GuestFaultError>(call, what); };
+    faults([&] { u_strToUpper_nid_postfix(buffer, 8, u"a", 1, "", unmapped); }, "u_strToUpper status");
+    faults([&] { u_strToUpper_nid_postfix(buffer, 8, u"a", 1, unmappedLocale, &error); }, "u_strToUpper locale");
+    faults([&] { u_strToLower_nid_postfix(buffer, 8, u"A", 1, unmappedLocale, &error); }, "u_strToLower locale");
+    faults([&] { u_strFoldCase_nid_postfix(buffer, 8, u"A", 1, 0, unmapped); }, "u_strFoldCase status");
+    faults([&] { u_strCaseCompare_nid_postfix(u"a", 1, u"a", 1, 0, unmapped); }, "u_strCaseCompare status");
+    faults([&] { u_caseInsensitivePrefixMatch_nid_postfix(u"a", 1, u"a", 1, 0, &first, &second, unmapped); }, "u_caseInsensitivePrefixMatch status");
+    faults([&] { u_caseInsensitivePrefixMatch_nid_postfix(u"a", 1, u"a", 1, 0, unmapped, &second, &error); }, "u_caseInsensitivePrefixMatch first length");
+    faults([&] { u_caseInsensitivePrefixMatch_nid_postfix(u"a", 1, u"a", 1, 0, &first, unmapped, &error); }, "u_caseInsensitivePrefixMatch second length");
+    for (auto* map : {_ZN6icu_687CaseMap7toLowerEPKcjPKDsiPDsiPNS_5EditsER10UErrorCode_nid_postfix,
+                      _ZN6icu_687CaseMap7toUpperEPKcjPKDsiPDsiPNS_5EditsER10UErrorCode_nid_postfix}) {
+        faults([&] { map(unmappedLocale, 0, u"a", 1, buffer, 8, nullptr, &error); }, "CaseMap locale");
+        faults([&] { map("", 0, u"a", 1, buffer, 8, nullptr, unmapped); }, "CaseMap status");
+    }
+    faults([&] { _ZN6icu_687CaseMap4foldEjPKDsiPDsiPNS_5EditsER10UErrorCode_nid_postfix(0, u"a", 1, buffer, 8, nullptr, unmapped); }, "CaseMap::fold status");
+    ExpectInt(error, Success, "faults leave the status");
+
+    GuardedBuffer names;
+    for (const char* locale : {"tr", "tur", "TUR", "az", "aze"}) {
+        const std::size_t size = std::strlen(locale) + 1;
+        auto* const name = names.At<char>(size);
+        std::memcpy(name, locale, size);
+        ExpectMapping(u_strToUpper_nid_postfix, name, u"i", u"\u0130", "u_strToUpper with a locale before a guard page");
+    }
+    auto* const shortName = names.At<char>(3);
+    std::memcpy(shortName, "tr-", 3);
+    ExpectMapping(u_strToUpper_nid_postfix, shortName, u"i", u"\u0130", "u_strToUpper reads no further than the language");
+    std::memcpy(shortName, "tur", 3);
+    faults([&] { u_strToUpper_nid_postfix(buffer, 8, u"i", 1, shortName, &error); }, "u_strToUpper locale reaching a guard page");
+
+    GuardedBuffer control;
+    auto* const status = control.At<std::int32_t>(1);
+    *status = Success;
+    control.ReadOnly();
+    ExpectInt(u_strToUpper_nid_postfix(buffer, 8, u"a", 1, "", status), 1, "an unchanged status is not written");
+    faults([&] { u_strToUpper_nid_postfix(buffer, 1, u"ab", 2, "", status); }, "a changed read-only status");
+}
+
+}
+
 int main() {
     TestMapping();
     TestCaseMapResults();
@@ -293,5 +344,6 @@ int main() {
     TestCaseMapOverlap();
     TestCaseMapEdits();
     TestComparison();
+    TestGuestPointers();
     std::puts("ICU case mapping tests passed");
 }
