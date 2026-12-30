@@ -22,6 +22,33 @@ constexpr int NoConv = 3;
 constexpr std::uint32_t GenerateHeader = 2;
 constexpr std::uint32_t ConsumeHeader = 4;
 
+long allocated = 0;
+
+void* APS5_VABI Allocate(std::size_t size) {
+    ++allocated;
+    return std::malloc(size ? size : 1);
+}
+
+void APS5_VABI Release(void* pointer) {
+    if (pointer != nullptr) --allocated;
+    std::free(pointer);
+}
+
+void* APS5_VABI Callocate(std::size_t count, std::size_t size) {
+    ++allocated;
+    return std::calloc(count ? count : 1, size ? size : 1);
+}
+
+void* APS5_VABI UnexpectedReallocate(void*, std::size_t) { std::abort(); }
+void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
+int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
+
+const std::array<void*, 10> heap{
+    reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release), reinterpret_cast<void*>(Callocate),
+    reinterpret_cast<void*>(UnexpectedReallocate), reinterpret_cast<void*>(UnexpectedAlign), reinterpret_cast<void*>(UnexpectedReallocate),
+    reinterpret_cast<void*>(UnexpectedPosixAlign),
+};
+
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
     std::fprintf(stderr, "check failed at line %u\n", location.line());
@@ -190,6 +217,27 @@ void TestLifecycle() {
     allocated->vtable->onZeroShared(allocated);
 }
 
+void TestNamedLocale() {
+    Facet facet;
+    _ZNSt3__17codecvtIwc11__mbstate_tEC2Em_nid_postfix(&facet.base, 0);
+    Require(facet.locale == nullptr);
+    const long before = allocated;
+    const auto* const vtable = facet.base.vtable;
+    facet.locale = calloc_nid_postfix(1, 0x40);
+    Require(facet.locale != nullptr && allocated == before + 1);
+    const GuestLocale::LibcxxFacetVtable derived{};
+    facet.base.vtable = &derived;
+    _ZNSt3__17codecvtIwc11__mbstate_tED2Ev_nid_postfix(&facet.base);
+    Require(allocated == before && facet.base.vtable == vtable);
+
+    auto* const object = static_cast<Facet*>(_Znwm_nid_postfix(sizeof(Facet)));
+    _ZNSt3__17codecvtIwc11__mbstate_tEC2Em_nid_postfix(&object->base, 0);
+    object->locale = calloc_nid_postfix(1, 0x40);
+    Require(allocated == before + 2);
+    object->base.vtable->onZeroShared(&object->base);
+    Require(allocated == before);
+}
+
 void TestInvalid() {
     const Facet facet;
     const char* next = nullptr;
@@ -217,7 +265,8 @@ void TestInvalid() {
 }
 
 int main() {
-    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    ApplicationHeapRegister_nid_no_patch(heap.data());
+    TestNamedLocale();
     TestEncode();
     TestDecode();
     TestProperties();

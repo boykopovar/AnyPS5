@@ -3,6 +3,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libc/include/LibcxxFilesystem.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ LibcxxFacet* LibcxxNamedCollate_nid_no_patch();
 struct GuestLocale::LibcxxLocaleImp {
     std::atomic<std::int64_t> sharedOwners;
     std::vector<GuestLocale::LibcxxFacet*> facets;
-    const char* name;
+    std::string name;
 };
 
 namespace {
@@ -175,9 +176,10 @@ LibcxxLocaleImp* AcquireGlobal() {
 }
 
 LibcxxLocaleImp* MakeNamed(const std::string& name) {
-    if (!name.empty() && name != "C")
-        _ZSt15_Xruntime_errorPKc_nid_postfix(("collate_byname<char>::collate_byname failed to construct for " + name).c_str());
-    auto imp = std::make_unique<LibcxxLocaleImp>(0, Classic().imp->facets, name.empty() ? "" : "C");
+    const std::string requested(name.c_str());
+    if (!requested.empty() && requested != "C")
+        _ZSt15_Xruntime_errorPKc_nid_postfix(("collate_byname<char>::collate_byname failed to construct for " + requested).c_str());
+    auto imp = std::make_unique<LibcxxLocaleImp>(0, Classic().imp->facets, name);
     for (LibcxxFacet* facet : imp->facets)
         if (facet != nullptr) AddShared(facet);
     LibcxxFacet* const collate = GuestLocale::LibcxxNamedCollate_nid_no_patch();
@@ -323,9 +325,7 @@ void APS5_VABI _ZNSt3__16localeC1EPKc_nid_postfix(LibcxxLocale* self, const char
 
 void APS5_VABI _ZNSt3__16localeC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix(LibcxxLocale* self, const void* name) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
-    const std::string text = ReadLibcxxString(name);
-    if (text.find('\0') != std::string::npos) NotImplemented_nid_no_patch(__func__);
-    self->imp = MakeNamed(text);
+    self->imp = MakeNamed(ReadLibcxxString(name));
 }
 
 LibcxxLocale* APS5_VABI _ZNSt3__16locale6globalERKS0__nid_postfix(LibcxxLocale* result, const LibcxxLocale* locale) {
@@ -336,7 +336,7 @@ LibcxxLocale* APS5_VABI _ZNSt3__16locale6globalERKS0__nid_postfix(LibcxxLocale* 
         const std::lock_guard lock(globalMutex);
         result->imp = std::exchange(Global().imp, imp);
     }
-    if (std::strcmp(imp->name, "*") != 0) setlocale_nid_postfix(0, imp->name);
+    if (imp->name != "*") setlocale_nid_postfix(0, imp->name.c_str());
     return result;
 }
 
@@ -394,19 +394,20 @@ const LibcxxLocale* APS5_VABI _ZNSt3__16locale7classicEv_nid_postfix() {
 }
 
 void* APS5_VABI _ZNKSt3__16locale4nameEv_nid_postfix(void* result, const LibcxxLocale* self) {
-    const char* name = ImpOf(self)->name;
-    const std::size_t size = std::strlen(name);
-    std::array<char, 24> representation{};
-    representation[0] = static_cast<char>(2 * size);
-    std::memcpy(representation.data() + 1, name, size);
-    if (!GuestCopyOut_nid_no_patch(result, representation.data(), representation.size())) APS5_INVALID_ARG_EX;
+    const std::string& name = ImpOf(self)->name;
+    std::array<std::byte, 24> representation{};
+    LibcxxFilesystem::WritePath(representation.data(), name, LibcxxFilesystem::RecommendCapacity(name.size()), __func__);
+    if (!GuestCopyOut_nid_no_patch(result, representation.data(), representation.size())) {
+        LibcxxFilesystem::ReleasePath(representation.data());
+        APS5_INVALID_ARG_EX;
+    }
     return result;
 }
 
 bool APS5_VABI _ZNKSt3__16localeeqERKS0__nid_postfix(const LibcxxLocale* self, const LibcxxLocale* other) {
     const LibcxxLocaleImp* left = ImpOf(self);
     const LibcxxLocaleImp* right = ImpOf(other);
-    return left == right || (std::strcmp(left->name, "*") != 0 && std::strcmp(left->name, right->name) == 0);
+    return left == right || (left->name != "*" && left->name == right->name);
 }
 
 bool APS5_VABI _ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(const LibcxxLocale* self, LibcxxLocaleId* id) {

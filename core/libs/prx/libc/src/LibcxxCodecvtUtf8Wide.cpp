@@ -136,9 +136,9 @@ void APS5_VABI _ZNSt3__17codecvtIwc11__mbstate_tEC2Em_nid_postfix(GuestLocale::L
 void APS5_VABI _ZNSt3__17codecvtIwc11__mbstate_tED2Ev_nid_postfix(GuestLocale::LibcxxFacet* self) {
     WideCodecvt facet{};
     GuestCopyInOrThrow(&facet, self, sizeof(facet), "libc++ codecvt<wchar_t>: unreadable facet");
-    if (facet.locale != nullptr) NotImplemented_nid_no_patch(__func__);
     facet.base.vtable = &WideCodecvtVtable.facet;
     GuestCopyOutOrThrow(self, &facet.base.vtable, sizeof(facet.base.vtable), "libc++ codecvt<wchar_t>: unwritable facet");
+    if (facet.locale != nullptr) free_nid_postfix(const_cast<void*>(facet.locale));
     _ZNSt3__16locale5facetD2Ev_nid_postfix(self);
 }
 

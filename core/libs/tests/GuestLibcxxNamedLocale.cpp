@@ -68,6 +68,12 @@ LibcxxLocale FromString(const void* name) {
     return result;
 }
 
+LibcxxLocale Copy(const LibcxxLocale& locale) {
+    LibcxxLocale result{};
+    _ZNSt3__16localeC1ERKS0__nid_postfix(&result, &locale);
+    return result;
+}
+
 LibcxxLocale SetGlobal(const LibcxxLocale& locale) {
     LibcxxLocale previous{};
     Require(_ZNSt3__16locale6globalERKS0__nid_postfix(&previous, &locale) == &previous);
@@ -80,9 +86,15 @@ const LibcxxLocale& Classic() {
 
 std::string Name(const LibcxxLocale& locale) {
     std::array<char, 24> name{};
-    _ZNKSt3__16locale4nameEv_nid_postfix(&name, &locale);
-    Require((name[0] & 1) == 0);
-    return {name.data() + 1, static_cast<std::size_t>(name[0] >> 1)};
+    Require(_ZNKSt3__16locale4nameEv_nid_postfix(&name, &locale) == &name);
+    if ((name[0] & 1) == 0) return {name.data() + 1, static_cast<std::size_t>(name[0] >> 1)};
+    std::array<std::uint64_t, 3> header{};
+    std::memcpy(header.data(), name.data(), sizeof(header));
+    auto* const data = reinterpret_cast<char*>(header[2]);
+    Require(header[1] > 22 && header[0] == ((header[1] + 16) / 16 * 16 | 1) && data[header[1]] == '\0');
+    std::string text(data, header[1]);
+    _ZdlPv_nid_postfix(data);
+    return text;
 }
 
 bool Equal(const LibcxxLocale& left, const LibcxxLocale& right) {
@@ -112,10 +124,25 @@ void TestNames() {
         RequireThrows<std::runtime_error>([&] { const Locale locale(longName.c_str()); }, message);
     }
     RequireThrows<std::runtime_error>([] { FromString(String("POSIX").bytes.data()); });
-    const String embedded(std::string_view("C\0x", 3));
-    const auto notImplemented = NotImplementedCalls_nid_no_patch();
-    RequireThrows<std::runtime_error>([&] { FromString(&embedded); });
-    Require(NotImplementedCalls_nid_no_patch() == notImplemented + 1);
+    RequireThrows<std::runtime_error>([] { FromString(String(std::string_view("ab\0c", 4)).bytes.data()); },
+        "collate_byname<char>::collate_byname failed to construct for ab");
+    for (const std::size_t tail : {0u, 1u, 20u, 21u, 30u, 31u, 5000u}) {
+        for (const std::string start : {"C", ""}) {
+            const std::string text = start + '\0' + std::string(tail, 'x');
+            const Locale embedded(FromString(&static_cast<const String&>(String(text))));
+            const Locale same(FromString(&static_cast<const String&>(String(text))));
+            Require(Name(embedded.value) == text && Equal(embedded.value, same.value));
+            Require(!Equal(embedded.value, c.value) && !Equal(embedded.value, empty.value) && !Equal(c.value, embedded.value));
+            Require(Use(embedded.value, _ZNSt3__17collateIcE2idE_nid_postfix) == Use(c.value, _ZNSt3__17collateIcE2idE_nid_postfix));
+            const Locale copy(Copy(embedded.value));
+            Require(Name(copy.value) == text);
+        }
+    }
+    GuardedBuffer unwritable;
+    RequireThrows<std::invalid_argument>([&] { _ZNKSt3__16locale4nameEv_nid_postfix(nullptr, &c.value); });
+    RequireThrows<std::invalid_argument>([&] { _ZNKSt3__16locale4nameEv_nid_postfix(unwritable.At<char>(1), &c.value); });
+    const Locale longName(FromString(&static_cast<const String&>(String(std::string("C\0", 2) + std::string(40, 'x')))));
+    RequireThrows<std::invalid_argument>([&] { _ZNKSt3__16locale4nameEv_nid_postfix(unwritable.At<char>(1), &longName.value); });
 
     RequireThrows<std::invalid_argument>([] { _ZNSt3__16localeC1EPKc_nid_postfix(nullptr, "C"); });
     RequireThrows<std::invalid_argument>([] { FromString(nullptr); });
@@ -215,6 +242,14 @@ void TestGlobal() {
         Require(Name(previous.value).empty());
         const Locale current;
         Require(current.value.imp == Classic().imp);
+    }
+    {
+        const Locale embedded(FromString(String(std::string_view("C\0x", 3)).bytes.data()));
+        const Locale previous(SetGlobal(embedded.value));
+        const Locale current;
+        Require(current.value.imp == embedded.value.imp && std::strcmp(setlocale_nid_postfix(0, nullptr), "C") == 0);
+        const Locale restored(SetGlobal(Classic()));
+        Require(Name(restored.value) == std::string_view("C\0x", 3));
     }
     const LibcxxLocale empty{};
     RequireThrows<std::invalid_argument>([&] { SetGlobal(empty); });
