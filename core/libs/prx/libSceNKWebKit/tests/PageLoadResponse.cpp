@@ -230,8 +230,41 @@ void TestUserAgent() {
     for (std::size_t index = 0; index < requests.size(); ++index) ExpectText(agentOf(requests[index]), index < 2 || index == 6 ? "Second" : "First", static_cast<int>(index));
 }
 
+void TestSecurityPolicies() {
+    const std::string type = "Content-Type: text/html\r\n", header = "Content-Security-Policy: ", reportOnly = "Content-Security-Policy-Report-Only: ";
+    const std::string script = "NKWebKit page load: a document with the element script not implemented", link = "NKWebKit page load: a document with the element link not implemented";
+    const auto loads = [](std::string_view body, const std::string& headers, const char* bypassingScheme = nullptr) {
+        server->Serve("policy", {PageOf(body, headers)});
+        NetworkScene scene;
+        if (bypassingScheme) WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(scene.context.Get(), Owned(WKStringCreateWithUTF8CString(bypassingScheme)).Get());
+        scene.LoadURL("policy");
+        const auto end = std::chrono::steady_clock::now() + kLongestWait;
+        while (scene.events.find("\nfinish") == std::string::npos && std::chrono::steady_clock::now() < end) {
+            if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
+            std::this_thread::sleep_for(1ms);
+        }
+        return TitleOf(scene);
+    };
+    constexpr std::string_view scripts = "<title>Shown</title><script>1</script><script src=/a.js></script>", sheet = "<title>Shown</title><link rel=stylesheet href=byp:x>";
+    RequireText(loads(scripts, type), script);
+    RequireText(loads(scripts, type + header + "script-src 'none'\r\n"), "Shown");
+    RequireText(loads(scripts, type + header + "script-src *\r\n"), script);
+    RequireText(loads(scripts, type + header + "default-src 'none', script-src *\r\n"), "Shown");
+    RequireText(loads(scripts, type + header + "script-src *\r\n" + header + "default-src 'none'\r\n"), "Shown");
+    RequireText(loads(scripts, type + header + "default-src 'none'\r\n" + header + "script-src *\r\n"), script);
+    RequireText(loads(scripts, type + header + "sandbox\r\n"), "Shown");
+    RequireText(loads(scripts, type + reportOnly + "script-src 'none'\r\n"), script);
+    RequireText(loads("<title>Shown</title><body onload=go()>", type), "NKWebKit page load: a document with the attribute onload not implemented");
+    RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "script-src 'self'\r\n"), "Shown");
+    RequireText(loads("<title>Shown</title><style>@import 'x'</style><p style='background:url(x)'>", type + header + "style-src 'self'\r\n"), "Shown");
+    RequireText(loads(sheet, type), link);
+    RequireText(loads(sheet, type + header + "style-src *\r\n"), "Shown");
+    RequireText(loads(sheet, type + header + "style-src *\r\n", "byp"), link);
+    RequireText(loads(sheet, type + header + "style-src *\r\n", "Byp"), Program() < ProgramSdk::Sdk900 ? link : "Shown");
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestContentEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent});
+    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestContentEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent, &TestSecurityPolicies});
 }
