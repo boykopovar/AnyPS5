@@ -9,11 +9,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_conventions import DEBT as INDEX, LIST_ITEM, debt_name, fenced_lines, link_syntax
+from check_conventions import BLOCK_START, DEBT as INDEX, LIST_ITEM, debt_name, fenced_lines, link_syntax
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
+THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}[ \t]*")
 LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
+
+
+def paragraph_line(line):
+    content = line.lstrip()
+    return (bool(content) and not content.startswith(("<", "|"))
+            and not BLOCK_START.match(content) and not THEMATIC_BREAK.fullmatch(content))
 
 
 def parse(text):
@@ -33,18 +40,23 @@ def parse(text):
             section = heading[2] if len(heading[1]) == 3 else section
             current = block = None
             items.append(["heading", section, [line]])
-        elif line.startswith("- ") and not re.fullmatch(r"(?:-[ \t]*){3,}", line):
+        elif line.startswith("- ") and not THEMATIC_BREAK.fullmatch(line):
             current = ["entry", section, [line]]
             width = LIST_ITEM.match(line.expandtabs(4)).end()
-            indent = " " * width if width <= 5 and line[1:].strip() else "  "
+            indented_code = width > 5
+            indent = "  " if indented_code or not line[1:].strip() else " " * width
+            paragraph = not indented_code and paragraph_line(line[2:])
             block = None
             items.append(current)
             blanks = []
         elif not line.strip():
             block = None
             blanks.append(line)
-        elif current and line.expandtabs(4).startswith(indent if blanks else " "):
+        elif current and (line.expandtabs(4).startswith(indent)
+                          or (not blanks and paragraph and paragraph_line(line))):
             current[2] += blanks + [line]
+            indented_code = (blanks or not paragraph) and line.expandtabs(4).startswith(indent + "    ")
+            paragraph = not indented_code and paragraph_line(line)
             blanks = []
         else:
             current = None

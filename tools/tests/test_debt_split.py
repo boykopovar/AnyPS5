@@ -725,6 +725,18 @@ class ReadPreambleTests(unittest.TestCase):
 
 
 class SplitMarkdownTests(unittest.TestCase):
+    def test_wrapped_entry_ends_at_the_next_markdown_block(self):
+        wrapped = "- The pending change affects\n" + A_STUB[2:] + "\nwhen the flag is set."
+        cases = ((wrapped, " > A separate note"), (wrapped, "***"),
+                 (wrapped, " ~~~md\n### Example\n" + B_STUB + "\n ~~~"),
+                 (wrapped + "\n\n      example output", "A separate paragraph"))
+        for entry, block in cases:
+            with self.subTest(block=block):
+                index, files, order = debt_split.split(f"### Build\n\n{entry}\n{block}\n")
+                self.assertEqual(files, {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+                self.assertEqual(order, ["Build"])
+                self.assertEqual(debt_split.render_index(index), f"### Build\n\n{block}\n")
+
     def test_thematic_break_does_not_turn_the_next_paragraph_into_an_entry(self):
         note = "- - -\n  " + A_STUB[2:]
         entry = "- - " + B_STUB
