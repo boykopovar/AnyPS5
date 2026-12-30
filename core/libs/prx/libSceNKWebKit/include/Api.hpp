@@ -10,7 +10,6 @@ class DOMWrapperWorld;
 
 extern "C" {
 
-int APS5_VABI _ZN9Inspector17ScriptDebugServer23removeBreakpointActionsEm();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal8Settings11getPropertyERKN3WTF6StringE();
 int APS5_VABI _ZN9Inspector21InjectedScriptManagerdaEPv();
 int APS5_VABI _ZN3JSC6JSLock12DropAllLocksC2ERNS_2VME();
@@ -19,7 +18,6 @@ int APS5_VABI _ZN7WebCore15JSDOMWindowBaseD1Ev();
 int APS5_VABI _ZN9Inspector22InspectorDebuggerAgent24continueUntilNextRunLoopERN3WTF6StringE();
 int APS5_VABI _ZN7WebCore8Settings27setLoadsImagesAutomaticallyEb();
 int APS5_VABI _ZN7WebCore18JSHTMLInputElementC2ERKS0_();
-int APS5_VABI _ZN9Inspector21InspectorConsoleAgent5resetEv();
 int APS5_VABI _ZN7WebCore4Node16addEventListenerERKN3WTF10AtomStringEONS1_3RefINS_13EventListenerENS1_13DumbPtrTraitsIS6_EEEERKNS_11EventTarget23AddEventListenerOptionsE();
 int APS5_VABI _ZN7WebCore18TextureMapperLayer14paintRecursiveERKNS_25TextureMapperPaintOptionsE();
 void* APS5_VABI _ZN7WebCore9GLContextnwEm(std::size_t size);
@@ -36,9 +34,7 @@ int APS5_VABI _ZN3JSC49throwConstructorCannotBeCalledAsFunctionTypeErrorEPNS_14J
 int APS5_VABI WKNotificationManagerProviderDidUpdateNotificationPolicy();
 bool APS5_VABI _ZN7WebCore29isCharacterSmartReplaceExemptEib(int character, bool isPreviousCharacter);
 int APS5_VABI _ZNK7WebCore11MediaPlayer9userAgentEv();
-int APS5_VABI _ZNK7WebCore8Document7fgColorEv();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal23stopProfilingJavaScriptEv();
-int APS5_VABI WKWheelEventMake();
 int APS5_VABI _ZNK7WebCore11WindowProxy6windowEv();
 int APS5_VABI WKPageLoadFile();
 int APS5_VABI _ZN3JSC13JSSetIterator14finishCreationERNS_2VMEPNS_5JSSetENS_13IterationKindE();
@@ -76,9 +72,7 @@ int APS5_VABI _ZN7WebCore21markerTextForListItemEPNS_7ElementE();
 int APS5_VABI _ZN7WebCore11MediaPlayer13addVideoTrackERNS_17VideoTrackPrivateE();
 int APS5_VABI _ZThn16_N9Inspector22InspectorDebuggerAgent19evaluateOnCallFrameERN3WTF6StringERKS2_S5_PS4_PKbS8_S8_S8_S8_S8_RNS1_6RefPtrINS_8Protocol7Runtime12RemoteObjectENS1_13DumbPtrTraitsISC_EEEERNS1_8OptionalIbEERNSH_IiEE();
 int APS5_VABI _ZNK7WebCore11CryptoKeyEC9exportRawEv();
-int APS5_VABI _ZN9Inspector22InspectorDebuggerAgent20setPauseOnAssertionsERN3WTF6StringEb();
 int APS5_VABI _ZN7WebCore14ResourceLoader5startEv();
-int APS5_VABI _ZN9Inspector21InspectorRuntimeAgent6enableERN3WTF6StringE();
 int APS5_VABI _ZN7WebCore27PlatformMediaSessionManager30stopAllMediaPlaybackForProcessEv();
 int APS5_VABI _ZN7WebCore23ApplicationCacheStorage16originsWithCacheEv();
 int APS5_VABI _ZThn16_N9Inspector21InspectorRuntimeAgent8evaluateERN3WTF6StringERKS2_PS4_PKbS8_PKiS8_S8_S8_S8_RNS1_6RefPtrINS_8Protocol7Runtime12RemoteObjectENS1_13DumbPtrTraitsISE_EEEERNS1_8OptionalIbEERNSJ_IiEE();

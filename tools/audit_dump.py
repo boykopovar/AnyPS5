@@ -185,8 +185,13 @@ def convert(relinker, source, output, extra, windows, flags=()):
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
+def may_name_directory(path, directory):
+    return len(path.parts) == len(directory.parts) and all(
+        "~" in part or part.casefold() == name.casefold() for part, name in zip(path.parts, directory.parts))
+
+
 def same_reset_directory(path, missing):
-    if missing is None or str(path).casefold() != str(missing).casefold():
+    if missing is None or not may_name_directory(path, missing):
         return False
     try:
         return path.parts == missing.parts or path.samefile(missing)
