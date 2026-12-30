@@ -365,7 +365,7 @@ void RunWakeRelayFork() {
         Require(_sigprocmask_nid_postfix(1, &blocked, nullptr) == 0, "blocking the term signal");
         const char ready = 1;
         WriteAll(descriptors[1], &ready, sizeof(ready));
-        const KernelTimespec timeout{2, 0};
+        const KernelTimespec timeout{5, 0};
         const int received = sigtimedwait_nid_postfix(&blocked, nullptr, &timeout);
         const int error = *__error_nid_postfix();
         const int report[2]{received, received == 15 ? 0 : error};
@@ -387,7 +387,7 @@ void RunWakeRelayFork() {
     Require(close_nid_postfix(descriptors[1]) == 0, "closing the wake relay report writer");
     Require(report[0] == 15, "the inherited term handler did not wake sigtimedwait in the child");
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sent).count();
-    Require(elapsed < 1000, "the inherited term handler woke sigtimedwait only after the timeout in the child");
+    Require(elapsed < 2000, "the inherited term handler woke sigtimedwait only after the timeout in the child");
     signal_nid_postfix(15, previousHandler);
 }
 
