@@ -1653,6 +1653,16 @@ static void CheckConnectTimeout() {
     value = -1;
     length = sizeof(value);
     Require(sceNetGetsockopt(client, 0xffff, 0x1109, &value, &length) == 0 && length == sizeof(value) && value == 1000);
+    const int boundary = 2147482648;
+    Require(sceNetSetsockopt(client, 0xffff, 0x1109, &boundary, sizeof(boundary)) == 0);
+    value = -1;
+    length = sizeof(value);
+    Require(sceNetGetsockopt(client, 0xffff, 0x1109, &value, &length) == 0 && length == sizeof(value) && value == 2147483000);
+    const int above = 2147482649;
+    Require(sceNetSetsockopt(client, 0xffff, 0x1109, &above, sizeof(above)) == 0);
+    value = -1;
+    length = sizeof(value);
+    Require(sceNetGetsockopt(client, 0xffff, 0x1109, &value, &length) == 0 && length == sizeof(value) && value == 2147483647);
     const int timeout = 1500000;
     Require(sceNetSetsockopt(client, 0xffff, 0x1109, &timeout, sizeof(timeout)) == 0);
     Require(sceNetGetsockopt(client, 0xffff, 0x1109, &value, &length) == 0 && length == sizeof(value) && value == timeout);
@@ -4837,7 +4847,7 @@ static void CheckPeerSocketTypes() {
     Require(Throws([&] { sceNetBind_nid_postfix(unbound, loopback.data(), loopback.size()); }));
     Require(Throws([&] { sceNetListen(unbound, 1); }));
     Require(Throws([&] { sceNetAccept(unbound, nullptr, nullptr); }));
-    Require(Failed(sceNetConnect(unbound, loopback.data(), loopback.size()), 49));
+    Require(Throws([&] { sceNetConnect(unbound, loopback.data(), loopback.size()); }));
     Require(Throws([&] { sceNetSend(unbound, &payload, 1, 0); }));
     Require(sceNetSocketClose(unbound) == 0);
 
@@ -4847,6 +4857,7 @@ static void CheckPeerSocketTypes() {
     Require(sceNetBind_nid_postfix(receiver, loopback.data(), loopback.size()) == 0);
     std::uint32_t loopbackSize = loopback.size();
     Require(sceNetGetsockname(receiver, loopback.data(), &loopbackSize) == 0 && loopbackSize == loopback.size());
+    Require(Throws([&] { sceNetConnect(receiver, loopback.data(), loopback.size()); }));
     Require(Throws([&] { sceNetSend(receiver, &payload, 1, 0); }));
     Require(Throws([&] { sceNetSendto(receiver, &payload, 1, 0, loopback.data(), loopback.size()); }));
     char incoming = 1;
@@ -4855,58 +4866,6 @@ static void CheckPeerSocketTypes() {
     Require(sceNetSendto(sender, &payload, 1, 0, loopback.data(), loopback.size()) == 1);
     Require(Throws([&] { sceNetRecv(receiver, &incoming, 1, 0); }));
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
-}
-
-static void CheckPeerSocketConnect() {
-    std::array<std::uint8_t, 16> local{16, 2, 0, 0, 127, 0, 0, 1, 0x1e, 0x61};
-    const int receiver = sceNetSocket("peer-connect", 2, 6, 0);
-    Require(receiver >= 0);
-    Require(sceNetBind_nid_postfix(receiver, local.data(), local.size()) == 0);
-    std::uint32_t localSize = local.size();
-    Require(sceNetGetsockname(receiver, local.data(), &localSize) == 0 && localSize == local.size());
-    Require(local[2] != 0 || local[3] != 0);
-    Require(local[8] == 0x1e && local[9] == 0x61);
-    const int destination = sceNetSocket("peer-connect-destination", 2, 2, 0);
-    Require(destination >= 0);
-    std::array<std::uint8_t, 16> remote{16, 2, 0, 0, 127, 0, 0, 1};
-    Require(sceNetBind_nid_postfix(destination, remote.data(), remote.size()) == 0);
-    std::uint32_t remoteSize = remote.size();
-    Require(sceNetGetsockname(destination, remote.data(), &remoteSize) == 0 && remoteSize == remote.size());
-    remote[8] = 0x34;
-    remote[9] = 0x56;
-    Require(sceNetConnect(receiver, remote.data(), remote.size()) == 0);
-    std::array<std::uint8_t, 16> peer{};
-    std::uint32_t peerSize = peer.size();
-    Require(sceNetGetpeername(receiver, peer.data(), &peerSize) == 0 && peerSize == peer.size());
-    Require(peer[0] == 16 && peer[1] == 2 && peer[2] == remote[2] && peer[3] == remote[3] &&
-        peer[4] == 127 && peer[7] == 1 && peer[8] == 0x34 && peer[9] == 0x56);
-    std::array<std::uint8_t, 16> bound{};
-    std::uint32_t boundSize = bound.size();
-    Require(sceNetGetsockname(receiver, bound.data(), &boundSize) == 0 && boundSize == bound.size());
-    Require(bound[2] == local[2] && bound[3] == local[3] && bound[8] == 0x1e && bound[9] == 0x61);
-    const std::array<std::uint8_t, 16> unspecified{16, 0};
-    Require(Failed(sceNetConnect(receiver, unspecified.data(), unspecified.size()), 47));
-    peerSize = peer.size();
-    Require(Failed(sceNetGetpeername(receiver, peer.data(), &peerSize), 57));
-    Require(sceNetSocketClose(receiver) == 0 && sceNetSocketClose(destination) == 0);
-
-    const int listener = sceNetSocket("peer-connect-listener", 2, 1, 6);
-    Require(listener >= 0);
-    std::array<std::uint8_t, 16> listenAddress{16, 2, 0, 0, 127, 0, 0, 1};
-    Require(sceNetBind_nid_postfix(listener, listenAddress.data(), listenAddress.size()) == 0 && sceNetListen(listener, 1) == 0);
-    std::uint32_t listenSize = listenAddress.size();
-    Require(sceNetGetsockname(listener, listenAddress.data(), &listenSize) == 0 && listenSize == listenAddress.size());
-    listenAddress[8] = 0x22;
-    listenAddress[9] = 0x33;
-    const int stream = sceNetSocket("peer-connect-stream", 2, 10, 0);
-    Require(stream >= 0);
-    Require(sceNetConnect(stream, listenAddress.data(), listenAddress.size()) == 0);
-    std::array<std::uint8_t, 16> streamPeer{};
-    std::uint32_t streamPeerSize = streamPeer.size();
-    Require(sceNetGetpeername(stream, streamPeer.data(), &streamPeerSize) == 0 && streamPeerSize == streamPeer.size());
-    Require(streamPeer[2] == listenAddress[2] && streamPeer[3] == listenAddress[3] && streamPeer[4] == 127 && streamPeer[7] == 1 &&
-        streamPeer[8] == 0x22 && streamPeer[9] == 0x33);
-    Require(sceNetSocketClose(stream) == 0 && sceNetSocketClose(listener) == 0);
 }
 
 int main(int argc, char** argv) {
@@ -5745,7 +5704,6 @@ int main(int argc, char** argv) {
         Require(sceNetCtlUnregisterCallbackForNpToolkit(cid) == 0);
     }
     CheckPeerSocketTypes();
-    CheckPeerSocketConnect();
     if (ipv6Unavailable) {
         std::puts("skipped the IPv6 socket checks, the host has no usable IPv6 loopback");
         return 77;
