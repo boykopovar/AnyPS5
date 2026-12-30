@@ -435,6 +435,20 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual([text.text for text in root.findall("{*}text")],
                          ["shader prepare (tid 3)", "shader prepare (tid 7)", "shader prepare (tid 19)"])
 
+    def test_generated_track_labels_preserve_literal_names(self):
+        names = {7: "Pool 1", 12: "Pool 1", 42: "Pool 1 (tid 7)", 43: "Pool 1 (tid 7) #2"}
+        items = [{"name": "thread_name", "ph": "M", "tid": tid, "args": {"name": name}}
+                 for tid, name in names.items()]
+        items.extend(complete(tid, "work", 0, 10 if tid == 12 else 5) for tid in names)
+        for cap in (1, 4):
+            with self.subTest(cap=cap):
+                laid = trace_timeline.layout(trace_timeline_slices(items), 0, 10, 300, max_slices=cap)
+                root = ElementTree.fromstring(trace_timeline.svg(laid))
+                labels = [text.text for text in root.findall("{*}text")]
+                self.assertEqual(len(set(labels)), len(names))
+                self.assertIn("tid 7", labels[0])
+                self.assertEqual(labels[1:], ["Pool 1 (tid 12)", names[42], names[43]])
+
     def test_layout_keeps_the_longest_slices_and_counts_the_rest(self):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000, max_slices=1)
         self.assertEqual(len(laid["bars"]), 1)

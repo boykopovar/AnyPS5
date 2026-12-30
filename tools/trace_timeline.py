@@ -114,7 +114,14 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
     next_y = ROW_HEIGHT if visible_presents else 0
     axis_x = LABEL_WIDTH
     for (name, tid), levels in sorted(depths.items()):
-        label = f"{name} (tid {tid})" if name_counts[name] > 1 else name
+        label = name
+        if name_counts[name] > 1:
+            base = f"{name} (tid {tid})"
+            label = base
+            suffix = 2
+            while label in name_counts:
+                label = f"{base} #{suffix}"
+                suffix += 1
         threads.append((label, next_y))
         axis_x = max(axis_x, label_width(label) + 6)
         for row, depth in enumerate(sorted(levels)):
