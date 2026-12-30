@@ -2535,7 +2535,7 @@ int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
     bool nothing = false;
     const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, nullptr, nullptr, &nothing)
                                                           : ReceiveStream(s, buf, len, flags, &nothing);
-    if (result >= 0 && IsPeerDescriptor(s) && !nothing) NotImplemented_nid_no_patch(__func__);
+    if (result >= 0 && IsPeerDescriptor(s) && !(len == 0 && nothing)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 

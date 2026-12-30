@@ -4888,6 +4888,18 @@ static void CheckPeerSocketRecv() {
     Require(Failed(sceNetRecv(stream, buffer, sizeof(buffer), DontWait), 57));
     Require(Failed(sceNetRecv(stream, buffer, sizeof(buffer), WaitAll | DontWait), 57));
     Require(sceNetSocketClose(stream) == 0);
+#if defined(_WIN32) || defined(__APPLE__)
+    const int stopped = sceNetSocket("peer-recv-stopped", 2, 6, 0);
+    Require(stopped >= 0);
+    Require(Failed(sceNetShutdown(stopped, 0), 57));
+    Require(Throws([&] { sceNetRecv(stopped, buffer, sizeof(buffer), 0); }));
+    Require(Throws([&] { sceNetRecv(stopped, buffer, sizeof(buffer), DontWait); }));
+    Require(Throws([&] { sceNetRecv(stopped, buffer, sizeof(buffer), WaitAll); }));
+    Require(sceNetRecv(stopped, buffer, 0, 0) == 0);
+    Require(sceNetRecv(stopped, buffer, 0, DontWait) == 0);
+    Require(sceNetRecv(stopped, buffer, 0, WaitAll) == 0);
+    Require(sceNetSocketClose(stopped) == 0);
+#endif
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
