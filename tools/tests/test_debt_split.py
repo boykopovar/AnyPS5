@@ -725,6 +725,13 @@ class ReadPreambleTests(unittest.TestCase):
 
 
 class SplitMarkdownTests(unittest.TestCase):
+    def test_indented_example_keeps_its_literal_blank_lines(self):
+        example = "    first()\n\n      \n\n    last()"
+        text = f"### Build\n\n{example}\n\nA separate note.\n\n{A_STUB}\n"
+        index, files, _ = debt_split.split(text)
+        self.assertEqual(debt_split.render_index(index), f"### Build\n\n{example}\n\nA separate note.\n")
+        self.assertEqual(files, {"libSceA": {"Build": [A_STUB.replace("../../", "../../../")]}})
+
     def test_wrapped_entry_ends_at_the_next_markdown_block(self):
         wrapped = "- The pending change affects\n" + A_STUB[2:] + "\nwhen the flag is set."
         cases = ((wrapped, " > A separate note"), (wrapped, "***"),

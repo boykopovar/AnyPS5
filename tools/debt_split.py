@@ -9,7 +9,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_conventions import BLOCK_START, DEBT as INDEX, LIST_ITEM, debt_name, fenced_lines, link_syntax
+from check_conventions import (
+    BLOCK_START, DEBT as INDEX, LIST_ITEM, debt_name, fenced_lines, indented_code_lines, link_syntax,
+)
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
@@ -31,8 +33,9 @@ def parse(text):
     blanks = []
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     fenced = fenced_lines(text)
+    indented = indented_code_lines(text)
     for number, line in enumerate(text.removesuffix("\n").split("\n"), 1):
-        if number in fenced and block is not None:
+        if number in fenced and block is not None and not blanks:
             block[2].append(line)
             continue
         heading = HEADING.match(line)
@@ -50,7 +53,6 @@ def parse(text):
             items.append(current)
             blanks = []
         elif not line.strip():
-            block = None
             blanks.append(line)
         elif current and (line.expandtabs(4).startswith(indent)
                           or (not blanks and paragraph and paragraph_line(line))):
@@ -60,6 +62,13 @@ def parse(text):
             blanks = []
         else:
             current = None
+            if block is not None and blanks:
+                previous = number - len(blanks) - 1
+                if previous in indented and number in indented:
+                    block[2].extend(blanks)
+                else:
+                    block = None
+            blanks = []
             if block is None:
                 block = ["text", section, []]
                 items.append(block)
