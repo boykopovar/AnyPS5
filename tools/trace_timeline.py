@@ -32,6 +32,22 @@ def window_slices(trace, start_us, end_us, threads=None):
     return list(iter_window_slices(trace, start_us, end_us, threads))
 
 
+def add_time(left_us, right_us):
+    left_ns, right_ns = left_us * 1000.0, right_us * 1000.0
+    if left_ns.is_integer() and right_ns.is_integer():
+        return (left_ns + right_ns) / 1000.0
+    return float(Decimal(str(left_us)) + Decimal(str(right_us)))
+
+
+def trace_end(trace):
+    return max(chain(
+        (add_time(ts, dur) for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
+        trace.frame_boundaries(),
+        (ts for counters in trace.folded.values() for ts, _ in counters),
+        (ts for _, ts, _ in trace.losses),
+    ), default=0.0)
+
+
 def iter_window_slices(trace, start_us, end_us, threads=None):
     for tid, slices in trace.slices.items():
         name = trace.name(tid)
@@ -47,7 +63,7 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
                     upper = middle
             slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
-            finish = ts + dur
+            finish = add_time(ts, dur)
             if finish <= start_us:
                 continue
             begin = max(ts, start_us)
@@ -210,15 +226,7 @@ def main(arguments=None):
     options = parser.parse_args(arguments)
     trace = trace_digest.load_trace(options.trace, include_batches=False)
     start_us = microseconds(options.from_ms)
-    if options.to_ms is None:
-        end_us = max(chain(
-            (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
-            trace.frame_boundaries(),
-            (ts for counters in trace.folded.values() for ts, _ in counters),
-            (ts for _, ts, _ in trace.losses),
-        ), default=0.0)
-    else:
-        end_us = microseconds(options.to_ms)
+    end_us = trace_end(trace) if options.to_ms is None else microseconds(options.to_ms)
     if options.thread:
         trace.select_threads(options.thread)
     if end_us < start_us:

@@ -54,6 +54,21 @@ class TimelineTests(unittest.TestCase):
         durations = sorted(slice_["dur"] for slice_ in slices)
         self.assertEqual(durations, [1000, 2000, 3000])
 
+    def test_fractional_slice_ends_on_the_window_boundary(self):
+        trace = trace_of([complete(1, "outer", 10000.1, 20000.2),
+                          complete(1, "nested", 30000.299, 0.001),
+                          complete(1, "next", 30000.3, 1)])
+        before = trace_timeline.window_slices(trace, 0, 30000.3)
+        self.assertEqual([(s["name"], s["clipped"]) for s in before], [("outer", None), ("nested", None)])
+        after = trace_timeline.window_slices(trace, 30000.3, 30001.3)
+        self.assertEqual([s["name"] for s in after], ["next"])
+
+    def test_cli_window_can_start_at_the_last_fractional_slice_end(self):
+        path = Path(self.tmp.name) / "capture.json"
+        path.write_text(json.dumps(document([complete(1, "last", 20000.1, 1.1)])), encoding="utf-8")
+        self.assertEqual(trace_timeline.main([str(path), "--from-ms", "20.0012"]), 0)
+        self.assertIn("0 threads, 0 bars", path.with_suffix(".html").read_text(encoding="utf-8"))
+
     def test_cli_fractional_window_preserves_exact_boundaries(self):
         path = Path(self.tmp.name) / "capture.json"
         events = [complete(1, "before", 951, 50), complete(1, "after", 2007, 50)]
