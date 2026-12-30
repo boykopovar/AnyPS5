@@ -2281,11 +2281,43 @@ public:
 #endif
     }
 
+    void ReadOnlyTail() {
+        Require(size > guard, "the guarded mapping has a tail page");
+#ifdef _WIN32
+        DWORD previous {};
+        Require(VirtualProtect(base + guard, size - guard, PAGE_READONLY, &previous) != 0, "the tail page is made read-only");
+#else
+        Require(mprotect(base + guard, size - guard, PROT_READ) == 0, "the tail page is made read-only");
+#endif
+    }
+
+    std::size_t PageSize() const { return guard; }
+
 private:
     char* base = nullptr;
     std::size_t size = 0;
     std::size_t guard = 0;
 };
+
+void TestRingBufMemoryReadOnlyBoundary() {
+    RingBufferAllocator tracker;
+    NpAllocatorEx allocator {{RingBufferAllocate, RingBufferReallocate, RingBufferRelease, &tracker}, 0x1234};
+    GuardedPage pages(2);
+    auto* const memory = reinterpret_cast<NpRingBufMemory*>(pages.End() - pages.PageSize() - 32);
+    _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, &allocator);
+    const NpRingBufMemory before = *memory;
+    pages.ReadOnlyTail();
+    errno = 71;
+    bool refused = false;
+    try {
+        _ZN3sce2np13RingBufMemory4InitEm(memory, 4);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && tracker.allocations == 0 && tracker.releases == 0 && errno == 71
+            && std::memcmp(memory, &before, sizeof(before)) == 0,
+        "a memory ring buffer crossing into a read-only page is refused without allocating");
+}
 
 template <class Call>
 bool FaultsLikeTheConsole(Call call) {
@@ -3119,6 +3151,7 @@ int main(int argc, char** argv) {
     TestRingBufBounds();
     TestRingBufAsserts();
     TestRingBufInitCleanup();
+    TestRingBufMemoryReadOnlyBoundary();
     TestRingBufGuestPointers();
     TestMemoryStreams();
     TestTitleIdObjects();

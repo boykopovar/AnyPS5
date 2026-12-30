@@ -362,6 +362,11 @@ int APS5_VABI _ZN3sce2np13RingBufMemory4InitEm(NpRingBufMemory* self, std::size_
     constexpr const char* Function = "sce::np::RingBufMemory::Init";
     NpRingBufMemory memory = Load(self, Function);
     const NpAllocatorEx allocator = Load(memory.allocator, Function);
+    const NpRingBufMemory original = memory;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(NpRingBufMemory));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("sce::np::RingBufMemory::Init: the guest memory is not writable");
     auto* buf = static_cast<std::uint8_t*>(allocator.allocator.allocate(bufSize, allocator.allocator.context));
     if (buf == nullptr) return allocator.outOfMemoryError;
     try {
@@ -370,7 +375,12 @@ int APS5_VABI _ZN3sce2np13RingBufMemory4InitEm(NpRingBufMemory* self, std::size_
         Attach(memory.ringBuf, buf, bufSize);
         Store(self, memory, Function);
     } catch (...) {
-        allocator.allocator.release(buf, allocator.allocator.context);
+        const int restoreErrno = errno;
+        GuestCopyOut_nid_no_patch(self, &original, sizeof(original));
+        NpRingBufMemory stored {};
+        const bool readable = GuestCopyIn_nid_no_patch(&stored, self, sizeof(stored));
+        errno = restoreErrno;
+        if (!readable || stored.ringBuf.buf != buf) allocator.allocator.release(buf, allocator.allocator.context);
         throw;
     }
     return 0;
