@@ -73,8 +73,8 @@ std::uint32_t BlockBytesFor(TextureTileMode tileMode) {
     throw std::runtime_error("AGC graphics: TextureDetiler encountered an unknown tile mode");
 }
 
-std::uint32_t PipelineKey(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image) {
-    return (image ? 1u << 18 : 0u) | (thick ? 1u << 17 : 0u) | (retile ? 1u << 16 : 0u) | (static_cast<std::uint32_t>(tileMode) << 8) | elementBytes;
+std::uint32_t PipelineKey(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image, bool singleBlocks) {
+    return (singleBlocks ? 1u << 19 : 0u) | (image ? 1u << 18 : 0u) | (thick ? 1u << 17 : 0u) | (retile ? 1u << 16 : 0u) | (static_cast<std::uint32_t>(tileMode) << 8) | elementBytes;
 }
 
 std::vector<DetileWindow> OversizedBands(const Context& context, TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, bool thick, bool linearBuffer, const DetileWindow& window) {
@@ -105,11 +105,22 @@ std::vector<DetileWindow> OversizedBands(const Context& context, TextureTileMode
         band.linearBase = linearBuffer ? band.rowBegin * layout.pitchBytes : 0u;
         band.linearBytes = linearBuffer ? std::min<std::uint64_t>(layout.linearSize - band.linearBase, static_cast<std::uint64_t>(band.rowEnd - band.rowBegin) * layout.pitchBytes) : 0u;
         band.pipeBankXor = window.pipeBankXor;
+        band.singleBlocks = window.singleBlocks;
         if (band.rangeBegin < band.rangeEnd) bands.push_back(band);
     }
     return bands;
 }
 
+}
+
+bool TextureDetiler::FitsStorageRange(const Context& context, const TileMipLayout& layout) {
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const std::uint64_t limit = context.limits.maxStorageBufferRange;
+    return limit > alignment + 4u && layout.tiledSize <= limit - alignment - 4u;
+}
+
+bool TextureDetiler::MovesWholeMip(const Context& context, TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, bool thick) {
+    return FitsStorageRange(context, layout) || !OversizedBands(context, tileMode, elementBytes, layout, thick, false, {}).empty();
 }
 
 TextureDetiler::TextureDetiler(const Context& context) : context(context) {
@@ -272,16 +283,18 @@ bool TextureDetiler::MovesWholeWords(std::uint32_t elementBytes, bool equation, 
     return image ? retile && !equation : !retile || !equation;
 }
 
-VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image) {
+VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image, bool singleBlocks) {
     Require(std::has_single_bit(elementBytes) && elementBytes <= 16u, "unsupported element size for texture detiling");
-    const auto key = PipelineKey(tileMode, elementBytes, retile, thick, image);
+    Require(!singleBlocks || !retile, "single-key blocks are only expanded by a detile");
+    const auto key = PipelineKey(tileMode, elementBytes, retile, thick, image, singleBlocks);
     for (const auto& entry : pipelines) {
         if (entry.first == key) return entry.second;
     }
     // Constants 0-3 select element size, block size, addressing family and direction; 4-19 carry the
     // per-bit XOR equation for the equation family (2); 20-21 override the block extent in elements.
     const bool gcn = IsGcnTiled(tileMode);
-    std::array<std::uint32_t, 26> values{elementBytes, gcn ? 0u : BlockBytesFor(tileMode), tileMode == TextureTileMode::kLinear ? 0u : 1u, retile ? 1u : 0u};
+    std::array<std::uint32_t, 27> values{elementBytes, gcn ? 0u : BlockBytesFor(tileMode), tileMode == TextureTileMode::kLinear ? 0u : 1u, retile ? 1u : 0u};
+    values[26] = singleBlocks ? 1u : 0u;
     if (gcn) {
         Require(!thick || IsGcnThick(tileMode), "PS4 thin tiled surfaces are detiled thin");
         const auto geometry = GcnTiling(tileMode, elementBytes);
@@ -314,7 +327,7 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
         else if (words) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SPV), "vkCreateShaderModule detile image words");
         else shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_SPV, sizeof(TEXTURE_DETILE_IMAGE_SPV), "vkCreateShaderModule");
     }
-    std::array<VkSpecializationMapEntry, 26> entries{};
+    std::array<VkSpecializationMapEntry, 27> entries{};
     for (std::uint32_t index = 0; index < entries.size(); ++index) entries[index] = {index, index * 4u, 4};
     VkSpecializationInfo specialization{};
     specialization.mapEntryCount = static_cast<std::uint32_t>(entries.size());
@@ -364,7 +377,7 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     checkWindow(layout, window, columnEnd, rowEnd);
     const auto mipMode = MipTileMode(tileMode, layout);
     const bool mipThick = thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled);
-    const auto target = pipeline(mipMode, elementBytes, retile, mipThick);
+    const auto target = pipeline(mipMode, elementBytes, retile, mipThick, false, window.singleBlocks);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
     const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
@@ -432,17 +445,17 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
 
 void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
-    const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : repack == TextureRepack::Depth32Stride ? 8u : 4u;
+    const std::uint64_t texelBytes = RepackSourceBytes(repack);
     Require(bytes != 0 && bytes % texelBytes == 0 && sourceOffset % texelBytes == 0 && destinationOffset % 4u == sourceOffset % 4u, "a texel repack needs whole aligned texels");
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
-    const std::uint64_t expansion = repack == TextureRepack::DepthStencilToFloat ? 2u : 1u;
+    const std::uint64_t destinationTexelBytes = RepackDestinationBytes(repack);
     const std::uint64_t limit = context.limits.maxStorageBufferRange;
-    if (sourceOffset % alignment + bytes + 2u > limit || destinationOffset % alignment + (bytes + 2u) * expansion > limit) {
-        const auto step = limit > alignment + 8u ? (limit - alignment - 8u) / expansion / 8u * 8u : 0u;
+    if (sourceOffset % alignment + bytes + 2u > limit || destinationOffset % alignment + bytes / texelBytes * destinationTexelBytes + 2u > limit) {
+        const auto step = limit > alignment + 8u ? (limit - alignment - 8u) / std::max(texelBytes, destinationTexelBytes) * texelBytes / 8u * 8u : 0u;
         Require(step != 0u, "a texel repack does not fit the device's storage buffer range");
         if (bytes > step) {
             for (std::uint64_t done = 0; done < bytes; done += step) {
-                DispatchRepack(commands, source, sourceOffset + done, destination, destinationOffset + (repack == TextureRepack::Depth32Stride ? done / 2u : done * expansion), std::min(step, bytes - done), repack);
+                DispatchRepack(commands, source, sourceOffset + done, destination, destinationOffset + done / texelBytes * destinationTexelBytes, std::min(step, bytes - done), repack);
             }
             return;
         }
@@ -467,9 +480,9 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
     const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
     const auto sourceRange = sourceOffset - sourceDescriptorOffset + bytes;
-    const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes * expansion;
+    const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes / texelBytes * destinationTexelBytes;
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a texel repack exceeds the device's storage buffer range");
-    const auto words = repack == TextureRepack::Depth32Stride ? bytes / 8u : bytes / 4u;
+    const auto words = bytes / std::max<std::uint64_t>(texelBytes, 4u);
     if (skipLow != 0u || skipHigh != 0u) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     constexpr std::uint64_t rowWords = 64u * 1024u;
     const auto rows = (words + rowWords - 1u) / rowWords;
@@ -659,7 +672,7 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     std::uint32_t columnEnd = 0, rowEnd = 0;
     checkWindow(layout, window, columnEnd, rowEnd);
     const auto mipMode = MipTileMode(tileMode, layout);
-    const auto target = pipeline(mipMode, elementBytes, retile, false, true);
+    const auto target = pipeline(mipMode, elementBytes, retile, false, true, window.singleBlocks);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto descriptorOffset = tiledOffset - tiledOffset % alignment;
     const auto base = tiledOffset - descriptorOffset;

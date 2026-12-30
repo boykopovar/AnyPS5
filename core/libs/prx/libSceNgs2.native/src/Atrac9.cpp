@@ -530,15 +530,26 @@ int APS5_VABI sceNgs2ParseWaveformData(const void* data, size_t data_size, Ngs2W
     Ngs2WaveformInfo local{};
     if (!WriteGuest(info, local)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     if (data == nullptr) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
+    struct GuestWaveformReadError {};
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    const auto readBytes = [bytes](std::size_t at, std::size_t) { return bytes + at; };
+    std::vector<std::vector<std::uint8_t>> pieces;
+    const auto readBytes = [&](std::size_t at, std::size_t count) -> const std::uint8_t* {
+        if (at > data_size || count > data_size - at) throw GuestWaveformReadError{};
+        auto& piece = pieces.emplace_back(std::max<std::size_t>(count, 1));
+        if (count != 0 && !ReadGuestBytes(piece.data(), bytes + at, count)) throw GuestWaveformReadError{};
+        return piece.data();
+    };
     int result;
-    if (IsVag(data_size, bytes)) {
-        result = ParseVag(data_size, readBytes, local);
-    } else {
-        RiffChunks chunks;
-        result = ReadChunks(data_size, readBytes, chunks);
-        if (result == SCE_NGS2_OK) result = ParseWaveform(chunks, data_size, local);
+    try {
+        if (IsVag(data_size, data_size >= 4 ? readBytes(0, 4) : nullptr)) {
+            result = ParseVag(data_size, readBytes, local);
+        } else {
+            RiffChunks chunks;
+            result = ReadChunks(data_size, readBytes, chunks);
+            if (result == SCE_NGS2_OK) result = ParseWaveform(chunks, data_size, local);
+        }
+    } catch (const GuestWaveformReadError&) {
+        return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
     }
     return WriteGuest(info, local) ? result : SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
 }

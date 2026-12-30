@@ -127,7 +127,7 @@ float FromHalf(std::uint16_t half) {
     return (half & 0x8000u) != 0 ? -magnitude : magnitude;
 }
 
-std::span<const std::uint32_t> Program(const Color& exported, bool compressed) {
+std::span<const std::uint32_t> Program(const Color& exported, bool compressed, bool unwritten = false) {
     Require(programCount < Programs.size(), "too many test programs");
     auto& code = Programs[programCount++];
     std::size_t at = 0;
@@ -142,6 +142,10 @@ std::span<const std::uint32_t> Program(const Color& exported, bool compressed) {
         code[at++] = 0x00000504u;
     } else {
         for (std::uint32_t channel = 0; channel < 4; ++channel) move(4 + channel, std::bit_cast<std::uint32_t>(exported[channel]));
+        if (unwritten) {
+            code[at++] = 0xf800001fu;
+            code[at++] = 0x04050607u;
+        }
         code[at++] = 0xf800180fu;
         code[at++] = 0x07060504u;
     }
@@ -216,7 +220,7 @@ AgcDriver::QueueState Queue(const Block& block, const Format& format, const Swap
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
-        {0x8e, targetMask}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x8e, targetMask}, {0x8f, exportFormat > 0xfu ? 0xffu : 0xfu}, {0x202, 0xcc0010},
         {0x1c4, 0}, {0x1c5, exportFormat}, {0x1c3, 4},
         {0x318, static_cast<std::uint32_t>(block.Address() >> 8u)}, {0x390, static_cast<std::uint32_t>(block.Address() >> 40u)},
         {0x31b, 0}, {0x31c, (format.format << 2u) | (format.number << 8u) | (swap.value << 11u) | (format.normalized ? 0x8000u : 0u)}, {0x31d, 0},
@@ -288,12 +292,14 @@ void Draw(Renderer& renderer, const AgcDriver::Graphics::State& decoded, std::ui
         target,
         PixelPushLayout(renderer.vertexPush, target)
     };
+    AgcDriver::Graphics::DropUnwrittenExports(state, *fragment.context.pixel);
     const auto handle = ShaderRecompiler::PrepareShader(fragment);
     AgcDriver::DriverDetail::ShaderSnapshot snapshot{codeAddress, 0, 1, {pixelCode.begin(), pixelCode.end()}, {}};
     snapshot.prepared->entries.push_back({0, handle});
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     fragment.context.pixel->reversedBlend = state.reversedBlend;
+    AgcDriver::Graphics::DropUnwrittenExports(state, *fragment.context.pixel);
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto materialize = [&](const ShaderRecompiler::RecompileRequest& request) {
         const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request);
@@ -486,6 +492,7 @@ int main() {
         const auto compressed = Program(exported, true);
         const auto clamped = Program(outOfRange, false);
         const auto unclamped = Program(strongAlpha, false);
+        const auto beside = Program(exported, false, true);
         const std::array<BlendCase, 14> cases{{
             {"SRC_ALPHA + ONE_MINUS_SRC_ALPHA, alpha ONE + ONE_MINUS_SRC_ALPHA", 0x65010504u, 0xfu, true},
             {"SRC_ALPHA + ONE_MINUS_SRC_ALPHA, alpha ONE + ONE_MINUS_SRC_ALPHA, red, green and blue written", 0x65010504u, 0x7u, true},
@@ -529,6 +536,7 @@ int main() {
                 };
                 for (const auto& test : cases) run(test, Float32Export, wide, exported, "32_ABGR exports");
                 run(cases[0], Float16Export, compressed, exported, "FP16_ABGR exports");
+                run(cases[0], Float32Export | (Float32Export << 4u), beside, exported, "a second export that no target takes");
                 if (format.normalized) {
                     run(cases[0], Float32Export, clamped, outOfRange, "32_ABGR exports outside [0, 1]");
                     run(cases[5], Float32Export, clamped, outOfRange, "32_ABGR exports outside [0, 1]");

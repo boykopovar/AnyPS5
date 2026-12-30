@@ -10,12 +10,15 @@
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Codegen {
@@ -442,7 +445,8 @@ public:
         std::vector<std::uint8_t> fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
-        const std::vector<Domain::CodeRange>& unwindRanges
+        const std::vector<Domain::CodeRange>& unwindRanges,
+        const std::vector<Domain::CodeRange>& patchedRanges
     ) const override;
 
 private:
@@ -463,7 +467,9 @@ private:
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
         const std::vector<Domain::CodeRange>& unwindRanges,
+        const std::vector<Domain::CodeRange>& patchedRanges,
         ConvertResult& result,
+        std::vector<TrampolineSite>& placedLast,
         std::uint64_t completed,
         std::uint64_t total
     ) const;
@@ -676,7 +682,9 @@ void Amd64OnlyConverter::_convertSegment(
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
     const std::vector<Domain::CodeRange>& unwindRanges,
+    const std::vector<Domain::CodeRange>& patchedRanges,
     ConvertResult& result,
+    std::vector<TrampolineSite>& placedLast,
     std::uint64_t completed,
     std::uint64_t total
 ) const {
@@ -800,6 +808,7 @@ void Amd64OnlyConverter::_convertSegment(
     std::set<std::size_t> movableNopOffsets;
     std::set<std::size_t> claimed;
     std::set<std::size_t> consumed;
+    std::set<Domain::FileByteOffset> absorbed;
     std::optional<std::size_t> firstModifiedOffset;
     const auto noteModification = [&](const std::size_t offset) {
         if (!firstModifiedOffset || offset < *firstModifiedOffset)
@@ -820,16 +829,17 @@ void Amd64OnlyConverter::_convertSegment(
             movableNopOffsets.insert(offset);
             if (item.Index != kNoMatchIndex)
                 movableNops.insert(item.Index);
-        } else if (item.Index != kNoMatchIndex) {
+        } else if (item.Index != kNoMatchIndex && !item.Substitution.PlacedLast) {
             pendingIndices.insert(item.Index);
         }
     }
+    std::stable_partition(pending.begin(), pending.end(), [](const Pending& item) { return !item.Substitution.PlacedLast; });
 
     std::size_t processed = 0;
     for (const auto& item : pending) {
-        if (progress && processed != 0 && processed % 256 == 0) progress(completed + std::uint64_t{2} * segSize + item.Instruction.Offset, total);
+        if (progress && !item.Substitution.PlacedLast && processed != 0 && processed % 256 == 0) progress(completed + std::uint64_t{2} * segSize + item.Instruction.Offset, total);
         ++processed;
-        if (item.Index != kNoMatchIndex && consumed.contains(item.Index))
+        if (item.Index != kNoMatchIndex && (consumed.contains(item.Index) || (item.Substitution.PlacedLast && claimed.contains(item.Index))))
             continue;
         const auto& match = item.Instruction;
         const auto& substitution = item.Substitution;
@@ -866,6 +876,7 @@ void Amd64OnlyConverter::_convertSegment(
                 break;
             }
             std::vector<std::size_t> taken;
+            bool coveredByPatch = false;
             try {
                 std::size_t siteLength = match.Length;
                 auto stub = substitution;
@@ -903,8 +914,15 @@ void Amd64OnlyConverter::_convertSegment(
                 const auto hit = std::upper_bound(branchTargets.begin(), branchTargets.end(), address);
                 if (hit != branchTargets.end() && *hit < address + siteLength)
                     throw CodegenException("Branch enters an AMD-only instruction", ph.Offset + (*hit - ph.MappedAddress));
+                if (substitution.PlacedLast) {
+                    coveredByPatch = std::any_of(patchedRanges.begin(), patchedRanges.end(), [&](const Domain::CodeRange& range) { return range.Begin < address + siteLength && range.End > address; });
+                    if (coveredByPatch)
+                        throw CodegenException("A patch covers the site of an optional stub", fileOffset);
+                    for (const auto k : taken)
+                        absorbed.insert(static_cast<Domain::FileByteOffset>(ph.Offset + matches[k].Offset));
+                }
                 const auto begin = seg.begin() + static_cast<std::ptrdiff_t>(match.Offset);
-                result.Trampolines.push_back({
+                (substitution.PlacedLast ? placedLast : result.Trampolines).push_back({
                     fileOffset,
                     address,
                     siteLength,
@@ -923,7 +941,7 @@ void Amd64OnlyConverter::_convertSegment(
                 if (!substitution.Optional)
                     throw;
                 ++result.KeptCount;
-                result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, 0, Amd64OnlyLowering::Kept});
+                result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, 0, Amd64OnlyLowering::Kept, coveredByPatch});
                 continue;
             }
             break;
@@ -935,6 +953,8 @@ void Amd64OnlyConverter::_convertSegment(
 
         result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, replacementLength, substitution.Lowering});
     }
+    if (!absorbed.empty())
+        result.KeptCount -= std::erase_if(result.Reports, [&](const Amd64OnlySubstitutionReport& report) { return report.Lowering == Amd64OnlyLowering::Kept && absorbed.contains(report.Offset); });
 
     if (progress) progress(completed + std::uint64_t{3} * segSize, total);
 }
@@ -943,7 +963,8 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
-    const std::vector<Domain::CodeRange>& unwindRanges
+    const std::vector<Domain::CodeRange>& unwindRanges,
+    const std::vector<Domain::CodeRange>& patchedRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -954,11 +975,13 @@ ConvertResult Amd64OnlyConverter::Convert(
     }
     if (progress) progress(0, total);
     std::uint64_t completed = 0;
+    std::vector<TrampolineSite> placedLast;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, patchedRanges, result, placedLast, completed, total);
         completed += 3 * ph.FileSize;
     }
+    std::move(placedLast.begin(), placedLast.end(), std::back_inserter(result.Trampolines));
     if (progress) progress(total, total);
     result.Bytes = std::move(fileBytes);
     return result;
@@ -968,6 +991,15 @@ ConvertResult Amd64OnlyConverter::Convert(
 
 std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) {
     return std::make_unique<Amd64OnlyConverter>(target, std::move(progress), keepSegmentAccesses, reportRosettaHostFeatures);
+}
+
+std::string DescribeKept(const Amd64OnlySubstitutionReport& report, const std::string_view module) {
+    std::ostringstream message;
+    message << "Intel substitution: ";
+    if (!module.empty())
+        message << module << ": ";
+    message << report.InstructionName << " at 0x" << std::hex << report.Offset << std::dec << " (" << report.OriginalLength << " bytes) kept: " << (report.CoveredByPatch ? "a patch covers its site" : "no room for a jump") << '\n';
+    return message.str();
 }
 
 }

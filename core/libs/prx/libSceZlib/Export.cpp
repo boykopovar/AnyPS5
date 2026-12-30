@@ -75,47 +75,24 @@ struct InflateDecoder {
 };
 
 struct CompletedQueue {
-    std::vector<std::uint64_t> entries;
-    std::size_t head = 0;
-    std::size_t count = 0;
+    std::uint64_t first = 0;
+    std::uint64_t end = 0;
 
-    bool Empty() const { return count == 0; }
+    bool Empty() const { return first == end; }
 
-    std::uint64_t Front() const { return entries[head]; }
+    std::uint64_t Front() const { return first; }
 
     void PushBack(std::uint64_t id) {
-        if (count == entries.size()) {
-            const std::size_t newCapacity = entries.empty() ? 64 : entries.size() * 2;
-            std::vector<std::uint64_t> grown(newCapacity);
-            if (count != 0) {
-                const std::size_t tail = entries.size() - head;
-                const std::size_t first = std::min(count, tail);
-                std::copy_n(entries.data() + head, first, grown.data());
-                if (count > first) {
-                    std::copy_n(entries.data(), count - first, grown.data() + first);
-                }
-            }
-            entries = std::move(grown);
-            head = 0;
-        }
-        const std::size_t mask = entries.size() - 1;
-        entries[(head + count) & mask] = id;
-        ++count;
+        if (Empty()) first = id;
+        else if (id != end) throw std::logic_error("sceZlibInflate: nonconsecutive completion ID");
+        end = id + 1;
     }
 
-    void PopBack() { --count; }
+    void PopBack() { --end; }
 
-    void PopFront() {
-        if (count == 0) return;
-        head = (head + 1) & (entries.size() - 1);
-        --count;
-        if (count == 0) head = 0;
-    }
+    void PopFront() { ++first; }
 
-    void Clear() {
-        head = 0;
-        count = 0;
-    }
+    void Clear() { first = end; }
 };
 
 constexpr std::size_t MAX_POOLED_DECODERS = 16;
