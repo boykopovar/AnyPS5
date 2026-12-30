@@ -373,6 +373,8 @@ std::uint64_t LumaBytes(std::uint32_t width, std::uint32_t height, std::uint32_t
 }
 
 std::uint32_t ConfiguredSampleBytes(std::uint32_t codec, std::uint32_t profile) {
+    if (codec == CodecAvc && (profile == AV_PROFILE_H264_HIGH_10 || profile == AV_PROFILE_H264_HIGH_422 ||
+                              profile == AV_PROFILE_H264_HIGH_444_PREDICTIVE || profile == AV_PROFILE_H264_CAVLC_444)) return 2;
     return (codec == CodecHevc || codec == CodecVp9) && profile == 2 ? 2 : 1;
 }
 

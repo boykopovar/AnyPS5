@@ -475,6 +475,29 @@ void testVp9PictureMetadata() {
     observeUntracked(firstOutput);
 }
 
+void testHigh10Avc() {
+    for (const auto profile : {100u, 110u, 122u, 244u, 44u}) {
+        const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 1, CodecAvc, profile, 0, 160, 32, 4, 1};
+        DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
+        check(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0, "AVC memory query failed");
+        const auto pitch = profile == 100 ? 256u : 512u;
+        check(memory.maxFrameBufferSize == pitch * 32 * 3 / 2, "AVC profile " + std::to_string(profile) + " reported " + std::to_string(memory.maxFrameBufferSize) + " bytes");
+    }
+    constexpr std::array<std::uint8_t, 88> high10{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x6e, 0x10, 0x0a, 0xa6, 0xcb, 0x85, 0x2d, 0x35, 0x02, 0x02, 0x01,
+        0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x81, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee,
+        0x00, 0x97, 0x2c, 0x8b, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x6b, 0xfe, 0xee, 0x82, 0xbe, 0x05,
+        0x37, 0xde, 0x91, 0x36, 0xfc, 0x3a, 0xb1, 0x85, 0xac, 0xe2, 0xaa, 0x94, 0x73, 0xe3, 0xaa, 0x0b,
+        0xd3, 0x43, 0x7c, 0x56, 0x7c, 0xc0, 0xff, 0x2b, 0xd3, 0x57, 0xf6, 0x2d, 0x09, 0x91, 0xbc, 0xea,
+        0xde, 0xa9, 0x38, 0xd3, 0xd2, 0x1c, 0x53, 0xed};
+    checkPicture(CodecAvc, 110, 160, 32, high10, [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        check(output.framePitch == 256 && output.framePitchInBytes == 512, "AVC High 10 pitch differs");
+        const auto uv = output.framePitchInBytes * output.frameHeight;
+        const auto sample = [&](std::size_t offset) { return buffer[offset] | (buffer[offset + 1] << 8); };
+        check(sample(0) == 64 && sample(160) == 940 && sample(uv) == 256 && sample(uv + 2) == 768, "AVC High 10 samples differ");
+    });
+}
+
 void testTenBit() {
     for (const auto codec : {CodecHevc, CodecVp9}) {
         for (const auto [profile, expected] : {std::pair<std::uint32_t, std::uint64_t>{1, 2048ull * 1088 * 3 / 2}, {2, 3840ull * 1088 * 3 / 2}}) {
@@ -1426,6 +1449,7 @@ int main(int argc, char** argv) {
         testDecode(false, true);
         testAvcPictureMetadata();
         testFullRangeAvc();
+        testHigh10Avc();
         const auto hevc = hevcUnits(HevcStream.data(), HevcStream.size());
         testClip(CodecHevc, 1, hevc, HevcHashes);
         std::vector<std::vector<std::uint8_t>> hevcLengthPrefixed;
