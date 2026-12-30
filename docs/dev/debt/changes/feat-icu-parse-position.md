@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add [ICU ParsePosition exports]
+
+- [ICU ParsePosition exports](../../../core/libs/prx/libSceIcu/ParsePosition.cpp) implement the 12 `icu_68::ParsePosition` constructors, destructors, assignment, equality, `clone`, `getIndex` and `getErrorIndex` symbols removed from [LegacyExports.cpp](../../../core/libs/prx/libSceIcu/LegacyExports.cpp), following [ICU 68.2 parsepos.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/parsepos.cpp) and [parsepos.h](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/parsepos.h) with [RttiClassIds.cpp](../../../core/libs/prx/libSceIcu/RttiClassIds.cpp) providing `getDynamicClassID`. Null, unmapped or unwritable `ParsePosition` pointers fault via `GuestFault_nid_no_patch` while preserving `errno`, and `clone` returns null when allocation fails. Console ABI, vtable layout and behavior remain unverified. Closes when: compared with a console.

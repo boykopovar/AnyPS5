@@ -95,3 +95,4 @@
 #include "NormalizationObjects.hpp"
 #include "CanonicalIteratorObject.hpp"
 #include "BreakIterator.hpp"
+#include "ParsePosition.hpp"
