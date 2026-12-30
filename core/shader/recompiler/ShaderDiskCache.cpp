@@ -1166,7 +1166,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.read);
         out.Value(buffer.written);
         out.Value(buffer.atomic);
-        out.Value(buffer.lds);
+        out.Value(buffer.ignoresPrevious);
         out.Value(buffer.formatted);
         out.Value(buffer.descriptorFormatted);
         out.Value(buffer.formattedReadMask);
@@ -1300,7 +1300,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.read);
         in.Value(buffer.written);
         in.Value(buffer.atomic);
-        in.Value(buffer.lds);
+        in.Value(buffer.ignoresPrevious);
         in.Value(buffer.formatted);
         in.Value(buffer.descriptorFormatted);
         in.Value(buffer.formattedReadMask);
@@ -1492,7 +1492,7 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.idxen);
     out.Value(memory.offen);
     out.Value(memory.planningOnly);
-    out.Value(memory.lds);
+    out.Value(memory.ignoresPrevious);
     out.Value(memory.coherent);
     out.Value(memory.gpuDescriptor);
     out.Value(memory.flushDenormals);
@@ -1530,7 +1530,7 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.idxen);
     in.Value(memory.offen);
     in.Value(memory.planningOnly);
-    in.Value(memory.lds);
+    in.Value(memory.ignoresPrevious);
     in.Value(memory.coherent);
     in.Value(memory.gpuDescriptor);
     in.Value(memory.flushDenormals);

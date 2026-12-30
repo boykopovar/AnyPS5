@@ -1660,7 +1660,7 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
     const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
     const std::uint32_t previous = instruction.ArgumentCount() > 4u ? context.Arg(instruction, 4u) : 0u;
-    const bool preserveType2 = previous != 0u && !memory.lds && !GcnGuestShaders();
+    const bool preserveType2 = previous != 0u && !memory.ignoresPrevious && !GcnGuestShaders();
     return EmitValueOrDefaultIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), type, zero, [&] {
         const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u), preserveType2);
         const auto read = [&]() -> std::uint32_t {

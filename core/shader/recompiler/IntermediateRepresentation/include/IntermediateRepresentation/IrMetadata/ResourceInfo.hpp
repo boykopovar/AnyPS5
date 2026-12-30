@@ -48,7 +48,7 @@ struct MemoryInfo {
     bool idxen = false;
     bool offen = false;
     bool planningOnly = false;
-    bool lds = false;
+    bool ignoresPrevious = false;
     bool coherent = false;
     bool gpuDescriptor = false;
     bool flushDenormals = false;
