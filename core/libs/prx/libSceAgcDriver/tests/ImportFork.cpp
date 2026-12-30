@@ -54,9 +54,12 @@ bool OpenImportGate(std::uintptr_t, std::size_t) {
 void RunPromotedImportFork() {
     void* block = GuestHeap::GuestHeapAllocate_nid_postfix(64);
     Require(block != nullptr, "allocating the imported guest block");
-    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(block), false);
-    Require(range != nullptr, "looking up the mapped range");
-    GuestAllocations::Mapped mapped{range};
+    GuestAllocations::Mapped mapped;
+    {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(block), false);
+        Require(range != nullptr, "looking up the mapped range");
+        mapped.push_back(range);
+    }
     AgcDriver::Graphics::Context context{};
     context.hostImportAlignment = 64;
     importPinnedEntered.store(false, std::memory_order_release);
