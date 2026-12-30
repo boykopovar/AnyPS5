@@ -257,13 +257,15 @@ std::size_t SubgroupResultOperand(const std::vector<std::uint32_t>& instruction)
     case spv::OpGroupNonUniformAllEqual:
     case spv::OpGroupNonUniformBroadcastFirst:
     case spv::OpGroupNonUniformBallot:
+        return 0u;
     case spv::OpGroupNonUniformBallotFindLSB:
     case spv::OpGroupNonUniformBallotFindMSB:
-        return 0u;
+        return instruction.size() > 4u ? 4u : SIZE_MAX;
     case spv::OpGroupNonUniformBroadcast:
     case spv::OpGroupNonUniformShuffle:
         return instruction.size() > 5u ? 5u : SIZE_MAX;
     case spv::OpGroupNonUniformBallotBitCount:
+        return instruction.size() > 5u && instruction[4] == spv::GroupOperationReduce ? 5u : SIZE_MAX;
     case spv::OpGroupNonUniformIAdd:
     case spv::OpGroupNonUniformFAdd:
     case spv::OpGroupNonUniformIMul:

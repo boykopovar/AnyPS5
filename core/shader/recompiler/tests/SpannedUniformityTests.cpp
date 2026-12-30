@@ -524,6 +524,26 @@ int main() {
     };
     expectSubgroup("a barrier under a shuffle from a uniform invocation", shuffled(Two), false);
     expectSubgroup("a barrier under a shuffle from a per-lane invocation", shuffled(First + 1u), true);
+    const auto lowestBit = [](bool perLane) {
+        return joined([perLane](Module& module) {
+            const auto word = perLane ? First + 1u : Two;
+            module.emit(spv::OpCompositeConstruct, {Uint4, First + 5u, word, word, word, word});
+            module.emit(spv::OpGroupNonUniformBallotFindLSB, {Uint, First + 6u, Three, First + 5u});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expectSubgroup("a barrier under the lowest bit of a uniform mask", lowestBit(false), false);
+    expectSubgroup("a barrier under the lowest bit of a per-lane mask", lowestBit(true), true);
+    const auto counted = [](bool perLane) {
+        return joined([perLane](Module& module) {
+            const auto word = perLane ? First + 1u : Two;
+            module.emit(spv::OpCompositeConstruct, {Uint4, First + 5u, word, word, word, word});
+            module.emit(spv::OpGroupNonUniformBallotBitCount, {Uint, First + 6u, Three, spv::GroupOperationReduce, First + 5u});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expectSubgroup("a barrier under the bit count of a uniform mask", counted(false), false);
+    expectSubgroup("a barrier under the bit count of a per-lane mask", counted(true), true);
     const auto summed = [](spv::GroupOperation operation) {
         return joined([operation](Module& module) {
             module.emit(spv::OpGroupNonUniformIAdd, {Uint, First + 6u, Three, static_cast<std::uint32_t>(operation), First + 1u});
