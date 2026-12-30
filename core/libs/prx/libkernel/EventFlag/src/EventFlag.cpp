@@ -434,19 +434,37 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
         return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EACCES);
     }
     if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
+    const bool trace = TraceSync();
+    const void* const caller = trace ? __builtin_return_address(0) : nullptr;
+    const auto finish = [&](int result, uint64_t observed, bool queued = false) {
+        if (trace) {
+            const int savedErrno = errno;
+            std::fprintf(stderr, "[evf] wait end %p '%s' want=0x%llx mode=0x%x result=0x%x observed=0x%llx have=0x%llx queued=%d caller=%p\n",
+                         static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned>(result),
+                         static_cast<unsigned long long>(observed), static_cast<unsigned long long>(flag->_pattern), queued, caller);
+            errno = savedErrno;
+        }
+        return result;
+    };
     if (IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) {
-        if (!Consume(flag, bit_pattern, wait_mode, result_pat)) return SCE_KERNEL_ERROR_EFAULT;
-        return SCE_OK;
+        const uint64_t observed = flag->_pattern;
+        return finish(Consume(flag, bit_pattern, wait_mode, result_pat) ? SCE_OK : SCE_KERNEL_ERROR_EFAULT, observed);
     }
     KernelUseconds limit = 0;
-    if (timeout && !LoadGuest(timeout, limit)) return SCE_KERNEL_ERROR_EFAULT;
-    if (TraceSync()) std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p outer=%p\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(limit) : -1, __builtin_return_address(0), static_cast<void**>(static_cast<void**>(__builtin_frame_address(0))[0])[1]);
+    if (timeout && !LoadGuest(timeout, limit)) return finish(SCE_KERNEL_ERROR_EFAULT, 0);
+    if (trace) {
+        const int savedErrno = errno;
+        std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p\n",
+                     static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode,
+                     static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(limit) : -1, caller);
+        errno = savedErrno;
+    }
     if (timeout && limit == 0) {
         if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), 0, true);
-        return ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_ETIMEDOUT);
+        return finish(ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_ETIMEDOUT), flag->_pattern);
     }
     if (!WritableForWait(timeout, sizeof(*timeout)) ||
-        !WritableForWait(result_pat, sizeof(*result_pat))) return SCE_KERNEL_ERROR_EFAULT;
+        !WritableForWait(result_pat, sizeof(*result_pat))) return finish(SCE_KERNEL_ERROR_EFAULT, 0);
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
     waiter.waitMode = wait_mode;
@@ -496,8 +514,8 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
         pattern = flag->_pattern;
     }
     result = ReportPattern(result_pat, pattern, result);
-    if (!remainingStored) return SCE_KERNEL_ERROR_EFAULT;
-    return result == SCE_KERNEL_ERROR_ETIMEDOUT ? FailWithErrno(result) : result;
+    if (!remainingStored) result = SCE_KERNEL_ERROR_EFAULT;
+    return finish(result == SCE_KERNEL_ERROR_ETIMEDOUT ? FailWithErrno(result) : result, pattern, true);
 }
 
 }

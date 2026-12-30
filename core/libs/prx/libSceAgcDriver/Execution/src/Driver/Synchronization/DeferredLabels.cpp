@@ -160,6 +160,14 @@ bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
     return true;
 }
 
+bool Driver::submitStrandedWork(VulkanDevice& localDevice) {
+    if (!localDevice.OpenCompletionPending() || runningWorkers.load(std::memory_order_acquire) != 0) return false;
+    if (DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || localDevice.SubmittedWorkRunning()) return false;
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(false);
+    return true;
+}
+
 std::uint64_t Driver::batchIdleCap() {
     static const std::uint64_t value = [] {
         const char* text = std::getenv("APS5_BATCH_IDLE_CAP");

@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/tests/HeldCall.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstdint>
@@ -322,6 +323,22 @@ void TestConnectionThatThrowsWhenItCloses() {
     RequireEvents(context, ". swap\n. url\nconnection 1\np0 start\n. certificate\np0 commit\np0 finish\n. title\n");
 }
 
+void TestLaunchOfAnotherThread() {
+    Context context;
+    context.ListenToConnections();
+    context.ListenToHistory();
+    context.ListenToBundle(1);
+    const Page page(context);
+    HeldCall held;
+    context.launching = [&held] { held.Hold(); };
+    Require(held.Run([&page] { page.Load("<p>one", "https://example.test/a"); }, [&context] {
+        RunUntilIdle();
+        RequireEvents(context, "user data\n");
+    }));
+    RunUntilIdle();
+    RequireEvents(context, "populate\nconnection 1\n");
+}
+
 void TestLaunchOutlivesTheContext() {
     static int created;
     created = 0;
@@ -477,6 +494,7 @@ int main() {
     TestLaunch();
     TestClosedPages();
     TestConnectionThatThrowsWhenItCloses();
+    TestLaunchOfAnotherThread();
     TestLaunchOutlivesTheContext();
     TestPageClosedWhileTheUserDataIsAsked();
     TestHistory();

@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     Require(SDL_Init(SDL_INIT_VIDEO) == 0, SDL_GetError());
     SDL_DisplayMode desktop{};
     Require(SDL_GetDesktopDisplayMode(0, &desktop) == 0, SDL_GetError());
-    if (desktop.refresh_rate < 120 && !requireDisplay) {
+    if (desktop.refresh_rate < 119 && !requireDisplay) {
         std::puts("skipped, current display does not provide 120 Hz");
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return 77;

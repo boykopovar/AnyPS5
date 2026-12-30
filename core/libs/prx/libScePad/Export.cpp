@@ -57,7 +57,6 @@ constexpr int PAD_ERROR_NOT_PERMITTED = static_cast<int>(0x80920101);
 constexpr int PAD_ERROR_INVALID_BUFFER_LENGTH = static_cast<int>(0x80920102);
 constexpr int PAD_ERROR_INVALID_REPORT_ID = static_cast<int>(0x80920104);
 
-std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_opened{};
 std::array<std::atomic_bool, PAD_MAX_CONTROLLERS * PAD_VR_PORT_TYPE_COUNT> g_vrOpened{};
 std::atomic_bool g_remoteOpened{false};
 std::array<std::atomic<int>, PAD_SPECIAL_HANDLE_COUNT> g_specialUsers{};
@@ -82,7 +81,7 @@ int SpecialHandleOf(int userId) {
 int PortOf(int handle) {
     if (handle < PAD_HANDLE_BASE || handle >= PAD_HANDLE_BASE + PAD_MAX_CONTROLLERS) return -1;
     const int port = handle - PAD_HANDLE_BASE;
-    return g_opened[port] ? port : -1;
+    return Pad::IsPortOpen(port) ? port : -1;
 }
 
 bool VrPortType(int type) {
@@ -235,8 +234,8 @@ int APS5_VABI scePadClose_nid_postfix(int handle) {
  std::lock_guard lock(g_settingsMutex);
  const int port = PortOf(handle);
  if (port < 0) return PAD_ERROR_INVALID_HANDLE;
- Pad::ResetSettings(port);
- return g_opened[port].exchange(false) ? PAD_OK : PAD_ERROR_INVALID_HANDLE;
+ Pad::ClosePort(port);
+ return PAD_OK;
 }
 
 int APS5_VABI scePadVrControllerSetVibration(std::int32_t handle, std::uint8_t intensity) {
@@ -329,7 +328,7 @@ int APS5_VABI scePadGetHandle(int user_id, int type, int index) {
  if (type == PAD_PORT_TYPE_SPECIAL) return SpecialHandleOf(user_id);
  if (SystemRemote(user_id, type)) return g_remoteOpened ? PAD_REMOTE_HANDLE : PAD_ERROR_DEVICE_NO_HANDLE;
  const int port = PortForUser(user_id, type, index);
- if (port < 0 || !g_opened[port]) return PAD_ERROR_DEVICE_NO_HANDLE;
+ if (port < 0 || !Pad::IsPortOpen(port)) return PAD_ERROR_DEVICE_NO_HANDLE;
  return PAD_HANDLE_BASE + port;
 }
 
@@ -486,14 +485,23 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
  if (port < 0) {
   return PAD_ERROR_INVALID_ARG;
  }
- const bool alreadyOpened = g_opened[port].exchange(true);
- return alreadyOpened ? PAD_ERROR_ALREADY_OPENED : PAD_HANDLE_BASE + port;
+ std::lock_guard lock(g_settingsMutex);
+ return Pad::OpenPort(port) ? PAD_HANDLE_BASE + port : PAD_ERROR_ALREADY_OPENED;
 }
 
 int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) {
- if (!ValidPort(userId, type, index) || param == nullptr) {
-  return PAD_ERROR_INVALID_ARG;
- }
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (type != PAD_PORT_TYPE_STANDARD && type != PAD_PORT_TYPE_SPECIAL) return PAD_ERROR_INVALID_ARG;
+ if (!ValidPort(userId, type, index) || param == nullptr) return PAD_ERROR_INVALID_ARG;
+ std::array<std::uint8_t, 7> prefix{};
+ const int savedErrno = errno;
+ const bool copied = GuestCopyIn_nid_no_patch(prefix.data(), param, prefix.size());
+ errno = savedErrno;
+ if (!copied) return PAD_ERROR_INVALID_ARG;
+ const int firstProduct = prefix[2] | (prefix[3] << 8);
+ const int lastProduct = prefix[4] | (prefix[5] << 8);
+ const auto kind = prefix[6];
+ if (firstProduct > lastProduct || kind > 3) return PAD_ERROR_INVALID_ARG;
  if (type != PAD_PORT_TYPE_SPECIAL) NotImplemented_nid_no_patch(__func__);
  return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
@@ -775,10 +783,7 @@ int APS5_VABI scePadIsRemoteController(int handle, bool* remote) {
 }
 
 int APS5_VABI scePadSetAngularVelocityBiasCorrectionState(int handle, bool enabled) {
- if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (enabled) NotImplemented_nid_no_patch(__func__);
- return PAD_OK;
+ return ChangeSetting(handle, [enabled](int port) { Pad::SetAngularVelocityBiasCorrection(port, enabled); });
 }
 
 APS5_EXPORT("n3kSX62fgNo", scePadUnknown_n3kSX62fgNo);

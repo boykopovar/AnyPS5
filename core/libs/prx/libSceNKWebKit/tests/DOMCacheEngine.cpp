@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 using NKWebKit::HttpAbi::HTTPHeaderMap;
@@ -101,7 +103,6 @@ struct RequestOf {
     }
 };
 
-using Request = RequestOf<ResourceRequestBase>;
 using LegacyRequest = RequestOf<LegacyResourceRequestBase>;
 
 struct Response {
@@ -148,9 +149,10 @@ constexpr CacheQueryOptions kIgnoreMethod{false, true, false};
 constexpr CacheQueryOptions kIgnoreVary{false, false, true};
 constexpr CacheQueryOptions kIgnoreSearchAndVary{true, false, true};
 
-static bool Cached(std::string_view requestURL, std::string_view cachedURL, const CacheQueryOptions& options) {
-    Request request(requestURL);
-    Request cached(cachedURL);
+template<typename TBase>
+static bool CachedAs(std::string_view requestURL, std::string_view cachedURL, const CacheQueryOptions& options) {
+    RequestOf<TBase> request(requestURL);
+    RequestOf<TBase> cached(cachedURL);
     Response response;
     request.Snapshot();
     cached.Snapshot();
@@ -165,6 +167,10 @@ static bool Cached(std::string_view requestURL, std::string_view cachedURL, cons
     Require(legacy.Untouched() && (!url.impl || url.impl->refCount == urlCount));
     NKWebKit::WtfAbi::Release(url.impl);
     return result;
+}
+
+static bool Cached(std::string_view requestURL, std::string_view cachedURL, const CacheQueryOptions& options) {
+    return NKWebKit::WithProgramLayout<LegacyResourceRequestBase, LegacyResourceRequestBase, ResourceRequestBase>([&]<typename TBase>(std::type_identity<TBase>) { return CachedAs<TBase>(requestURL, cachedURL, options); });
 }
 
 static void TestTheURLs() {
@@ -199,11 +205,16 @@ static void TestTheURLs() {
 
 using Headers = std::initializer_list<std::pair<std::string_view, std::string_view>>;
 
-static bool Vary(const String& vary, Headers requestHeaders, Headers cachedHeaders, const CacheQueryOptions& options = kDefault) {
-    Request request("https://a.example/page", requestHeaders);
-    Request cached("https://a.example/page", cachedHeaders);
+template<typename TBase>
+static bool VaryAs(const String& vary, Headers requestHeaders, Headers cachedHeaders, const CacheQueryOptions& options) {
+    RequestOf<TBase> request("https://a.example/page", requestHeaders);
+    RequestOf<TBase> cached("https://a.example/page", cachedHeaders);
     Response response(vary);
     return matchCached(&request.base, &cached.base, response.Base(), &options);
+}
+
+static bool Vary(const String& vary, Headers requestHeaders, Headers cachedHeaders, const CacheQueryOptions& options = kDefault) {
+    return NKWebKit::WithProgramLayout<LegacyResourceRequestBase, LegacyResourceRequestBase, ResourceRequestBase>([&]<typename TBase>(std::type_identity<TBase>) { return VaryAs<TBase>(vary, requestHeaders, cachedHeaders, options); });
 }
 
 static bool Vary(std::string_view vary, Headers requestHeaders, Headers cachedHeaders, const CacheQueryOptions& options = kDefault) {
@@ -262,12 +273,15 @@ static void TestTheVaryHeader() {
     Require(Vary(Wide(u" Accept , X-Custom"), {{"Accept", "a"}, {"X-Custom", "1"}}, {{"Accept", "a"}, {"X-Custom", "1"}}));
     Require(!Vary(Wide(u" Accept , X-Custom"), {{"Accept", "a"}, {"X-Custom", "1"}}, {{"Accept", "a"}, {"X-Custom", "2"}}));
     Require(!Vary(Wide(u"*"), {}, {}));
+}
 
-    Request request("https://a.example/page", {{"Accept", "a"}});
-    Request cached("https://a.example/page", {{"Accept", "b"}});
+template<typename TBase>
+static void TestIgnoredVary() {
+    RequestOf<TBase> request("https://a.example/page", {{"Accept", "a"}});
+    RequestOf<TBase> cached("https://a.example/page", {{"Accept", "b"}});
     Response none;
     Require(matchCached(&request.base, &cached.base, none.Base(), &kDefault));
-    Request other("https://a.example/other", {{"Accept", "a"}});
+    RequestOf<TBase> other("https://a.example/other", {{"Accept", "a"}});
     Response star("*");
     Require(!matchCached(&other.base, &cached.base, star.Base(), &kIgnoreVary));
 }
@@ -344,9 +358,10 @@ static void TestTheStoredHeaders() {
     NKWebKit::WtfAbi::Release(url.impl);
 }
 
-static void TestInvalidArguments() {
-    Request request("https://a.example/page");
-    Request cached("https://a.example/page");
+template<typename TBase>
+static void TestArgumentsAndMark() {
+    RequestOf<TBase> request("https://a.example/page");
+    RequestOf<TBase> cached("https://a.example/page");
     Response response("Accept");
     LegacyRequest legacy("https://a.example/page");
     URL url = Parse("https://a.example/page");
@@ -363,32 +378,28 @@ static void TestInvalidArguments() {
 
     Response none;
     Stored empty{};
-    request.base.resourceRequestUpdated = false;
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, none.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kIgnoreVary); }));
-    request.base.resourceRequestUpdated = true;
-    cached.base.resourceRequestUpdated = false;
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, none.Base(), &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchCached(&request.base, &cached.base, response.Base(), &kIgnoreVary); }));
-    cached.base.resourceRequestUpdated = true;
-    Require(matchCached(&request.base, &cached.base, response.Base(), &kDefault));
+    for (auto* unmarked : {&request.base, &cached.base}) {
+        for (const auto& [answer, options] : {std::pair{&response, &kDefault}, std::pair{&none, &kDefault}, std::pair{&response, &kIgnoreVary}}) {
+            unmarked->resourceRequestUpdated = false;
+            Require(matchCached(&request.base, &cached.base, answer->Base(), options) && unmarked->resourceRequestUpdated);
+        }
+    }
     legacy.base.resourceRequestUpdated = false;
-    Require(Throws<std::logic_error>([&] { matchStored(&legacy.base, &url, false, &headers.map, &kDefault); }));
-    Require(Throws<std::logic_error>([&] { matchStored(&legacy.base, &url, false, &empty.map, &kIgnoreVary); }));
-    Require(Throws<std::logic_error>([&] { matchStored(&legacy.base, &url, true, &empty.map, &kDefault); }));
-    legacy.base.resourceRequestUpdated = true;
-    Require(matchStored(&legacy.base, &url, false, &empty.map, &kDefault));
+    Require(!matchStored(&legacy.base, &url, true, &empty.map, &kDefault) && legacy.base.resourceRequestUpdated);
+    legacy.base.resourceRequestUpdated = false;
+    Require(matchStored(&legacy.base, &url, false, &empty.map, &kDefault) && legacy.base.resourceRequestUpdated);
     Require(request.Untouched() && cached.Untouched() && legacy.Untouched());
     NKWebKit::WtfAbi::Release(url.impl);
 }
 
 int main() {
-    TestTheURLs();
-    TestTheVaryHeader();
-    TestTheStoredHeaders();
-    TestInvalidArguments();
+    ResourceRequestPrograms::ForEachRequestLayout([]<typename TBase>() {
+        TestTheURLs();
+        TestTheVaryHeader();
+        TestIgnoredVary<TBase>();
+        TestTheStoredHeaders();
+        TestArgumentsAndMark<TBase>();
+    });
     std::puts("libSceNKWebKit DOM cache engine tests passed");
     return 0;
 }
