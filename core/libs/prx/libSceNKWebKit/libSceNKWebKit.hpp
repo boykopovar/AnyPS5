@@ -139,6 +139,7 @@
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfAtomStringExports.hpp"
 #include "prx/libSceNKWebKit/include/InterfaceBaseExports.hpp"
+#include "prx/libSceNKWebKit/include/DomRangeExports.hpp"
 #include "prx/libSceNKWebKit/include/DOMExceptionExports.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
 #include "prx/libSceNKWebKit/include/PerspectiveTransformOperationExports.hpp"
