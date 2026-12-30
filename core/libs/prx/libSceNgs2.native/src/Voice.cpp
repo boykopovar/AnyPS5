@@ -164,6 +164,7 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
                     }
                     for (auto& overlap : conv.overlap) std::fill(overlap.begin(), overlap.end(), 0.0f);
                     conv.fdlCursor = 0;
+                    conv.partitionOffset = 0;
                     conv.pendingTail = 0;
                 }
                 if (IsSampler()) {
