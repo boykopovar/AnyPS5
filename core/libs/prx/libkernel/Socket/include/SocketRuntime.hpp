@@ -66,3 +66,4 @@ extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int de
 extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
 extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)());
 extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)());

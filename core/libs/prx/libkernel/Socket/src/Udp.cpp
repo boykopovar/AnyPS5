@@ -446,6 +446,7 @@ std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
 std::atomic<void (*)(int)> g_closingForTests{nullptr};
 std::atomic<void (*)()> g_waitEnteredForTests{nullptr};
 std::atomic<void (*)()> g_pollRecordScanForTests{nullptr};
+std::atomic<void (*)()> g_receiveHeldForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
     int family = 0;
@@ -1887,7 +1888,10 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
     const auto attempt = [&] {
 #ifdef __linux__
         std::unique_lock<std::mutex> peekLock;
-        if (socket.type != 1) peekLock = std::unique_lock<std::mutex>(socket.peekMutex);
+        if (socket.type != 1) {
+            peekLock = std::unique_lock<std::mutex>(socket.peekMutex);
+            if (const auto hook = g_receiveHeldForTests.load()) hook();
+        }
 #endif
         std::int64_t result = CountReceive(socket, flags, receive);
 #ifdef _WIN32
@@ -4267,8 +4271,7 @@ static bool PollPeekRecord(const Socket& socket, int offset, ssize_t& length, in
 }
 
 static bool PollScannedDataQueued(Socket& socket, int lowWater) {
-    std::unique_lock<std::mutex> peekLock(socket.peekMutex, std::try_to_lock);
-    if (!peekLock.owns_lock()) return false;
+    std::lock_guard<std::mutex> peekLock(socket.peekMutex);
     int savedOffset = -1;
     socklen_t savedLength = sizeof(savedOffset);
     if (::getsockopt(socket.value, SOL_SOCKET, HostPeekOffset, &savedOffset, &savedLength) != 0)
@@ -4776,6 +4779,10 @@ extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
 
 extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)()) {
     g_pollRecordScanForTests.store(hook);
+}
+
+extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)()) {
+    g_receiveHeldForTests.store(hook);
 }
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
