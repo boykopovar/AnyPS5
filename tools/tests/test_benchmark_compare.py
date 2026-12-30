@@ -656,6 +656,19 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertIn("Raw mean/max: 1000.001 / 1000.001 ms", summary)
         self.assertIn("| 1920x1080 | 1 | 1000.001 |", summary)
 
+    def test_benchmark_markdown_preserves_percentages_near_minus_100(self):
+        baseline = [0] * 99 + [2500000, 2500000]
+        report = benchmark_comparison(
+            ("A1", "baseline", "1", [benchmark_interval(baseline, end=5)]),
+            ("B1", "candidate", "1", [benchmark_interval([1] * 100 + [2499900], end=2.5)]),
+            ("A2", "baseline", "2", [benchmark_interval(baseline, end=5, first=101)]),
+            ("B2", "candidate", "2", [benchmark_interval([0] * 100 + [2500000], end=2.5)]))
+        text = benchmark_compare.benchmark_report(report)
+        self.assertIn("| 1 | A1 | B1 | True | 100 | -99.99996 |", text)
+        self.assertIn("| 2 | A2 | B2 | True | 100 | -100 |", text)
+        self.assertIn("| frame_ms.p99 | 2 | -99.99998 | -100 | -99.99996 |", text)
+        self.assertIn("| frame_ms.p50 | 0 | n/a | n/a | n/a |", text)
+
     def test_comparison_markdown_retains_recorded_identity_and_attempts(self):
         runs = self.abba()[:2]
         identity = {"gpu": "FixtureGPU alpha", "driver": "Fixture driver 42", "os": "FixtureOS 27",

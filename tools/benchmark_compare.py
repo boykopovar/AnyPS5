@@ -524,6 +524,11 @@ def benchmark_duration_display(value):
     return "n/a" if value is None else f"{value:.10g}"
 
 
+def benchmark_percent_display(value):
+    text = benchmark_display(value)
+    return str(value) if text == "-100" and value != -100 else text
+
+
 def benchmark_report(report):
     if report["format"] == "aps5-bench-summary/1":
         metadata, metrics = report["metadata"], report["metrics"]
@@ -574,14 +579,14 @@ def benchmark_report(report):
                       "| --- | --- | --- | --- | ---: | ---: |"])
         for row in report["pairs"]:
             lines.append(f"| {cell(row['id'])} | {cell(row['baseline'])} | {cell(row['candidate'])} | {row['complete']} | "
-                         f"{benchmark_display(row['metrics']['fps']['change_pct'])} | "
-                         f"{benchmark_display(row['metrics']['frame_ms.p99']['change_pct'])} |")
+                         f"{benchmark_percent_display(row['metrics']['fps']['change_pct'])} | "
+                         f"{benchmark_percent_display(row['metrics']['frame_ms.p99']['change_pct'])} |")
         lines.extend(["", "## Descriptive run-pair effects", "",
                       "| Metric | Pairs | Mean change (%) | Min (%) | Max (%) |",
                       "| --- | ---: | ---: | ---: | ---: |"])
         for name, values in report["aggregate"]["metrics"].items():
-            lines.append(f"| {cell(name)} | {values['n']} | {benchmark_display(values['mean_change_pct'])} | "
-                         f"{benchmark_display(values['min_change_pct'])} | {benchmark_display(values['max_change_pct'])} |")
+            changes = [benchmark_percent_display(values[key]) for key in ("mean_change_pct", "min_change_pct", "max_change_pct")]
+            lines.append(f"| {cell(name)} | {values['n']} | {' | '.join(changes)} |")
         lines.extend(["", "## Capture selections and hashes", ""])
         for row in report["runs"]:
             if row["summary"]:
