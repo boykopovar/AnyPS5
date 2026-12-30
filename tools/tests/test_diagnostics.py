@@ -1136,6 +1136,24 @@ class DiagnosticsTableTests(unittest.TestCase):
         self.assertEqual(window.selection(), [])
         self.assertFalse(tree.focus())
 
+    def test_gui_row_details(self):
+        window = self.window
+        window.tools = [dict(name=name, status="available") for name in ("first", "second")]
+        window.populate()
+        tree = window.extra
+        first, second = tree.get_children()
+        for i, region in enumerate(("heading", "nothing", "cell"), 1):
+            with self.subTest(region=region), mock.patch.object(tree, "identify_region", return_value=region), \
+                    mock.patch.object(tree, "identify_row", return_value=second if region == "cell" else ""):
+                window.tabs.select(3)
+                tree.selection_set(first)
+                for stamp in (i * 1000, i * 1000 + 100):
+                    tree.event_generate("<ButtonPress-1>", x=5, y=5, time=stamp)
+                    tree.event_generate("<ButtonRelease-1>", x=5, y=5, time=stamp + 20)
+                self.assertEqual(window.tabs.index("current"), 2 if region == "cell" else 3)
+                if region == "cell":
+                    self.assertEqual(json.loads(window.details.get("1.0", "end")), [window.tools[1]])
+
 
 if __name__ == "__main__":
     unittest.main()

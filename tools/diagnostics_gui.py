@@ -123,7 +123,7 @@ class Window:
         tree.pack(fill="both", expand=True)
         for column in columns:
             tree.heading(column, text=column.title(), command=lambda c=column: self.sort(tree, c))
-        tree.bind("<Double-1>", lambda _: self.show_selection())
+        tree.bind("<Double-1>", self.show_selection)
         tree.bind("<Control-c>", lambda _: self.copy_row())
         return tree
 
@@ -163,7 +163,14 @@ class Window:
         tree = self.extra if self.tabs.index("current") == 3 else self.table
         return [tree.data[k] for k in tree.selection()]
 
-    def show_selection(self):
+    def show_selection(self, event=None):
+        if event is not None:
+            tree = event.widget
+            key = tree.identify_row(event.y)
+            if not key or tree.identify_region(event.x, event.y) != "cell":
+                return
+            tree.selection_set(key)
+            tree.focus(key)
         self.evidence_rows = self.selection()
         self.display(self.details, self.evidence_rows)
         self.tabs.select(2)
