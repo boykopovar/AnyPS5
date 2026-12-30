@@ -2810,6 +2810,7 @@ void verifyBindingPlanSelection() {
     builder.Populate(full, compiled, plan, 0u, snapshot, {});
     require(full.bindings.size() == 4u, "binding plan lost a descriptor before module selection");
     require(full.bindings[0].bufferAtomic == std::vector<bool>{true, false} && full.bindings[0].bufferWritten == std::vector<bool>{true, false} && full.bindings[0].bufferRead == std::vector<bool>{false, true} && full.bindings[0].bufferScalar == std::vector<bool>{false, true}, "binding plan lost buffer access metadata");
+    info.buffers[1].scalar = false;
     require(full.bindings[0].bufferReadBound == std::vector<std::uint32_t>{0u, 68u}, "binding plan did not bound a read-only buffer by its static reads, or bounded an atomic one");
     {
         auto dynamic = info;
