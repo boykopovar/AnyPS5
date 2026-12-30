@@ -60,7 +60,7 @@ def checks(cache, *, for_seed=True):
 
 def quote(value):
     value = value.replace("\\", "\\\\").replace('"', '\\"')
-    return '"' + value.replace("$", "\\$").replace("\r", "\\r") + '"'
+    return '"' + value.replace("$", "\\$").replace("@", "\\@").replace("\r", "\\r") + '"'
 
 
 def write_seed(path, text):

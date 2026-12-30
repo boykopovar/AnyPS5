@@ -565,6 +565,14 @@ class ConfigureSeedRoundTripTests(ConfigureSeedProject):
         self.assertEqual(configure_seed.checks(self.root / "carriage" / "CMakeCache.txt"),
                          {"MINI\rNAME": ("before\rafter", "Test help\rtail")})
 
+    def test_literal_at_references_round_trip(self):
+        cache = self.root / "literal.txt"
+        cache.write_text("//Test @CMAKE_VERSION@\nMINI_@CMAKE_VERSION@:INTERNAL=path\\@CMAKE_VERSION@\n",
+                         encoding="utf-8")
+        self.configure_cache_only("literal", "-C", str(self.seed(cache, "literal.cmake")))
+        self.assertEqual(configure_seed.checks(self.root / "literal" / "CMakeCache.txt"),
+                         {"MINI_@CMAKE_VERSION@": (r"path\@CMAKE_VERSION@", "Test @CMAKE_VERSION@")})
+
     def test_values_cmake_quotes_for_trailing_whitespace_round_trip(self):
         source = self.root / "quoted-source"
         source.mkdir(exist_ok=True)
