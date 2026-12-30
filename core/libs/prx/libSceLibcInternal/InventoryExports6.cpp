@@ -61,11 +61,6 @@ void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED2Ev
     (void)self;
 }
 
-int APS5_VABI _ZNSt5ctypeIwED1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI malloc_get_malloc_state_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;

@@ -58,7 +58,7 @@ void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev
 
 int APS5_VABI _ZSt15_sceLibcLocinfoPKc_nid_postfix();
 int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE9pbackfailEi_nid_postfix();
-int APS5_VABI _ZNSt5ctypeIwED1Ev_nid_postfix();
+void APS5_VABI _ZNSt5ctypeIwED1Ev_nid_postfix(GuestLocale::CtypeFacet* self);
 int APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1EPKcm_nid_postfix();
 int APS5_VABI _ZNSt6locale7_LocimpC1Eb_nid_postfix();
 int APS5_VABI _ZNSt8numpunctIwE5_InitERKSt8_Locinfob_nid_postfix();
