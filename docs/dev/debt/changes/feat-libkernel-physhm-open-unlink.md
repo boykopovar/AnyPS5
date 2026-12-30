@@ -1,0 +1,5 @@
+# libkernel
+
+## change [physhm_open, physhm_unlink]
+
+- [physhm_open, physhm_unlink](../../../core/libs/prx/libkernel/File/src/SharedMemory.cpp) (libkernel, NIDs `n371J5cP+uo` and `AUqJNkobQ1c`) - 13.60 libkernel.sprx makes them syscalls 629 and 630. `physhm_open(path, flags, mode, type)` takes path 1 as anonymous, else needs a leading `/` (`EINVAL`); bit 0 or flags outside 0x200e02 are `EINVAL`, anonymous needs `O_RDWR`, creation accepts type 0 to 20 except 10 (`EINVAL`); existing names: `O_CREAT|O_EXCL` `EEXIST`, `O_TRUNC` `EOPNOTSUPP`; the fd is close-on-exec. Separate namespace from `shm_open`. read/write/pread/pwrite/vectors/fchmod return `EOPNOTSUPP`; lseek `ESPIPE`; ftruncate rounds to 16 KiB pages, refuses shrink with `EOPNOTSUPP`, growth failure `ENOMEM`; ioctl accepts only 0x4004a200 (1 anonymous, 0 named); fstat reports mode 0x9000 | permissions with 16 KiB size/blocks; mmap maps it. Type effect, auth-ID path check and 0x200000 pool choice unmodeled; poll, kqfilter, chown keep shared-memory answers. Unmeasured on PS5.

@@ -161,6 +161,14 @@ void RequireFinishedLocked(std::int32_t id, const char* function) {
 
 std::int64_t NativePread(std::int32_t fd, void* buf, std::size_t nbyte, std::int64_t offset) {
     if (File::IsVirtualDirectoryDescriptor(fd)) { errno = EISDIR; return -1; }
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(fd)) {
+#ifdef EOPNOTSUPP
+        errno = EOPNOTSUPP;
+#else
+        errno = 45;
+#endif
+        return -1;
+    }
     const GuestArena::HostWrite destination(buf, nbyte);
     if (!destination.Open()) {
         errno = EFAULT;
@@ -186,6 +194,14 @@ std::int64_t NativePread(std::int32_t fd, void* buf, std::size_t nbyte, std::int
 
 std::int64_t NativePwrite(std::int32_t fd, const void* buf, std::size_t nbyte, std::int64_t offset) {
     if (File::IsVirtualDirectoryDescriptor(fd)) { errno = EISDIR; return -1; }
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(fd)) {
+#ifdef EOPNOTSUPP
+        errno = EOPNOTSUPP;
+#else
+        errno = 45;
+#endif
+        return -1;
+    }
     if (offset < 0) {
         errno = EINVAL;
         return -1;
@@ -221,6 +237,10 @@ bool RunRequest(KernelAioRwRequest& req, bool write) {
         if (error == EFAULT) req.result->return_value = static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT);
         if (error == EINVAL) req.result->return_value = static_cast<std::int64_t>(SCE_KERNEL_ERROR_EINVAL);
         if (error == EISDIR) req.result->return_value = static_cast<std::int64_t>(SCE_KERNEL_ERROR_EISDIR);
+#ifdef EOPNOTSUPP
+        if (error == EOPNOTSUPP) req.result->return_value = static_cast<std::int64_t>(SCE_KERNEL_ERROR_EOPNOTSUPP);
+#endif
+        if (error == 45) req.result->return_value = static_cast<std::int64_t>(SCE_KERNEL_ERROR_EOPNOTSUPP);
         req.result->state = AioCompleted;
         return true;
     }
