@@ -1342,8 +1342,8 @@ std::size_t snapshotBytes(const std::optional<CommittedSlabs>& slabs, std::size_
     return slabs.has_value() ? static_cast<std::size_t>(slabs->slabs.size() * slabs->slabBytes) : guestBytes;
 }
 
-void CheckSnapshotUpload(const Context& context, std::size_t bytes) {
-    if (bytes > context.maxMemoryAllocationSize) throw std::runtime_error("sampled texture snapshot needs a single upload buffer of " + std::to_string(bytes) + " bytes, exceeding maxMemoryAllocationSize " + std::to_string(context.maxMemoryAllocationSize));
+bool UploadBufferFirst(const Context& context, std::size_t bytes) {
+    return bytes > context.maxMemoryAllocationSize;
 }
 
 std::optional<std::span<const std::uint32_t>> packedSlabs(const std::optional<CommittedSlabs>& slabs) {
@@ -1644,7 +1644,11 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         const auto slabs = slabbed ? committedSlabs(resource, guestBytes, std::nullopt) : std::nullopt;
         if (slabs.has_value()) reportCommittedSlabs(resource, *slabs, guestBytes);
         const auto snapshotSize = snapshotBytes(slabs, bytes);
-        CheckSnapshotUpload(context, snapshotSize);
+        if (UploadBufferFirst(context, snapshotSize)) {
+            auto staging = std::make_shared<Buffer>(context, snapshotSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            readSnapshot(resource, *keys, slabs, staging->Bytes());
+            return std::make_shared<Texture>(context, *context.detiler, resource, components, std::move(staging), depthCompare, layerRows, packedSlabs(slabs), unormView);
+        }
         std::vector<std::byte> snapshot(snapshotSize);
         readSnapshot(resource, *keys, slabs, snapshot);
         return std::make_shared<Texture>(context, *context.detiler, resource, components, snapshot, depthCompare, layerRows, nullptr, packedSlabs(slabs), std::span<const HostImportCopy>{}, unormView);
@@ -1782,14 +1786,14 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         entry.accounted = entry.texture->AllocationBytes();
         counters.imported.fetch_add(1, std::memory_order_relaxed);
     } else {
-        CheckSnapshotUpload(context, snapshotSize);
         // Snapshot before the upload so a write racing with it is caught by the next comparison.
         const bool pending = *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
         if (pending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
         if (entry.slabs.has_value()) reportCommittedSlabs(resource, *entry.slabs, guestBytes);
         const bool dropped = *keys == DccKeys::Uncompressed && snapshotSize > SnapshotCompareBytes && (entry.generation != 0 || (!pending && untracked[0] != 0));
+        const bool uploadFirst = UploadBufferFirst(context, snapshotSize);
         std::shared_ptr<Buffer> staging;
-        if (dropped) {
+        if (dropped || uploadFirst) {
             parkSnapshot(cache, recycled);
             expireSpareSnapshots(cache, Recorder::Presents());
             staging = std::make_shared<Buffer>(context, snapshotSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -1799,6 +1803,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         }
         const auto read = staging != nullptr ? staging->Bytes() : std::span<std::byte>(entry.bytes);
         readSnapshot(resource, *keys, entry.slabs, read);
+        if (uploadFirst && !dropped) entry.bytes.assign(read.begin(), read.end());
         if (!pending) entry.untracked = untracked;
         static const bool traceTextures = std::getenv("APS5_TRACE_TEXTURES") != nullptr;
         if (traceTextures) {

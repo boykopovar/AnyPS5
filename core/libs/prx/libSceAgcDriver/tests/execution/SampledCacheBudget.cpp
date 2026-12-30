@@ -3379,22 +3379,60 @@ std::uint64_t FullSampledLookups() {
     return total;
 }
 
+PFN_vkAllocateMemory snapshotAllocate = nullptr;
+std::function<VkResult()> onSnapshotAllocation;
+
+VkResult VKAPI_CALL ObserveSnapshotAllocation(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
+    if (onSnapshotAllocation) {
+        const auto result = onSnapshotAllocation();
+        if (result != VK_SUCCESS) return result;
+    }
+    return snapshotAllocate(device, info, allocator, memory);
+}
+
 void snapshotUploadTests(Context context) {
     WatchedSurface surface(context);
     const auto words = Descriptor(surface.Address(), Side, Format32UInt);
     const auto bytes = SurfaceGuestBytes(DecodeTextureResource(words));
+    Require(context.functions != nullptr, "the snapshot upload tests need the device function table");
+    auto functions = *context.functions;
+    snapshotAllocate = context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory");
+    functions.allocateMemory = ObserveSnapshotAllocation;
+    context.functions = &functions;
     context.maxMemoryAllocationSize = bytes - 1;
-    std::string refusal;
+    const auto fill = [&](std::uint32_t value) {
+        std::ranges::fill(std::span(reinterpret_cast<std::uint32_t*>(surface.Address()), bytes / sizeof(std::uint32_t)), value);
+    };
+    std::size_t refused = 0;
+    onSnapshotAllocation = [&] {
+        ++refused;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    bool allocationFailed = false;
     try {
         CachedSampledTableTexture(context, words);
-    } catch (const std::runtime_error& error) {
-        refusal = error.what();
+    } catch (const VulkanCallError& error) {
+        allocationFailed = error.AllocationFailed();
     }
-    Require(refusal.find("maxMemoryAllocationSize") != std::string::npos, "a sampled snapshot larger than the device allocation limit was not refused: " + refusal);
-    context.maxMemoryAllocationSize = bytes;
-    const auto texture = CachedSampledTableTexture(context, words);
-    const auto texels = FetchTexels(context, *texture, Side);
-    Require(std::ranges::all_of(texels, [](auto value) { return value == 0x5a5a5a5au; }), "the sampled snapshot at the allocation limit did not preserve its texels");
+    Require(refused != 0 && allocationFailed, "a failed upload buffer allocation did not reach the caller as one");
+    std::size_t allocations = 0;
+    onSnapshotAllocation = [&] {
+        if (allocations++ == 0) fill(0x3c3c3c3cu);
+        return VK_SUCCESS;
+    };
+    auto texture = CachedSampledTableTexture(context, words);
+    onSnapshotAllocation = nullptr;
+    Require(allocations != 0, "the sampled snapshot upload allocated no memory");
+    const auto holds = [&](std::uint32_t expected) {
+        return std::ranges::all_of(FetchTexels(context, *texture, Side), [&](auto value) { return value == expected; });
+    };
+    Require(holds(0x3c3c3c3cu), "a sampled snapshot above the advertised allocation size was read before its upload buffer was allocated");
+    fill(0x5a5a5a5au);
+    AgcDriver::GuestMemory::CollectWritesUncached(surface.Address(), bytes);
+    texture = CachedSampledTableTexture(context, words);
+    Require(holds(0x5a5a5a5au), "a sampled snapshot above the advertised allocation size kept its old texels after a guest write");
+    texture.reset();
+    ClearCachedTextures(context.device);
 }
 
 void lookupMemoProofTests(const Context& context, const std::string& mode) {
