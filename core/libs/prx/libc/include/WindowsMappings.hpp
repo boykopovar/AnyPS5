@@ -38,6 +38,22 @@ public:
         armHook.store(hook, std::memory_order_release);
     }
 
+    static void SetWriteSink(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept) {
+        writeSink.store(sink, std::memory_order_release);
+    }
+
+    static bool ArmsUnderImports() {
+        return armPrivateBlocks() || armResidentRuns();
+    }
+
+    static std::uint64_t ArmingReleases() {
+        return armingReleases.load(std::memory_order_acquire);
+    }
+
+    static bool PrivateBlocksArmed() {
+        return privateBlocksArmed.load(std::memory_order_acquire);
+    }
+
     static WindowsMappings& Get() {
         static auto* mappings = new WindowsMappings;
         return *mappings;
@@ -121,6 +137,8 @@ public:
                 cursor += size;
             } else {
                 if (memory.State != MEM_COMMIT) throw std::runtime_error("guest memory is not committed");
+                reopenPartialArmed(cursor, stop);
+                forgetArmed(cursor, stop);
                 for (auto mapped = views.lower_bound(cursor & ~(pageBytes - 1)); mapped != views.end() && mapped->first < stop; ++mapped) {
                     mapped->second.protection = protection;
                     mapped->second.armed = 0;
@@ -304,13 +322,13 @@ public:
             }
             auto& page = *it->second.page;
             ++page.pins;
+            invalidate(page);
             for (const auto alias : page.aliases) {
                 auto& view = views.at(alias);
                 if (view.armed == 0) continue;
                 protectSubpages(alias, view.armed, view.protection, "pin shared guest page writable", view.viewBytes);
                 view.armed = 0;
             }
-            invalidate(page);
         }
     }
 
@@ -345,6 +363,7 @@ public:
             const bool marked = page.comparedWhenShared;
             page.comparedWhenShared = true;
             it->second.slot->comparedWhenShared = true;
+            noteStore(page, allSubpages);
             for (const auto alias : page.aliases) {
                 auto& view = views.at(alias);
                 if (view.resident) continue;
@@ -375,6 +394,72 @@ public:
         }
     }
 
+    void HoldArming(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        openArmed(address, address + bytes);
+        armingHeld.emplace(address, address + bytes);
+        armingHolds.fetch_add(1, std::memory_order_release);
+    }
+
+    void ReleaseArming(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        eraseOwnedRange(armingHeld, address, address + bytes);
+        armingHolds.fetch_sub(1, std::memory_order_release);
+        armingReleases.fetch_add(1, std::memory_order_release);
+    }
+
+    bool ArmingHeld(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address || armingHolds.load(std::memory_order_acquire) == 0 || !armPrivateBlocks()) return false;
+        std::lock_guard lock(mutex);
+        return overlapsOwnedRange(armingHeld, address & ~(ownedBlockBytes - 1), ((address + bytes - 1) | (ownedBlockBytes - 1)) + 1);
+    }
+
+    std::uint64_t HeldChecks() {
+        std::lock_guard lock(mutex);
+        return heldChecks;
+    }
+
+    bool ArmNotices(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        std::lock_guard lock(mutex);
+        if (!visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return noticeable(block); }, [&](SharedPage& page, std::uint8_t mask) { return tracked(page, mask); })) return false;
+        return visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return armNotice(block); }, [&](SharedPage& page, std::uint8_t mask) {
+            page.noticed |= mask;
+            return true;
+        });
+    }
+
+    bool NoticesArmed(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        std::lock_guard lock(mutex);
+        return visitNoticed(address, address + bytes, [&](std::uintptr_t block) {
+            const auto found = armedPrivate.find(block);
+            return found != armedPrivate.end() && found->second.noticed;
+        }, [&](SharedPage& page, std::uint8_t mask) {
+            return (page.noticed & mask) == mask && tracked(page, mask);
+        });
+    }
+
+    template <typename Function>
+    auto OpenArmed(std::uintptr_t first, std::uintptr_t end, Function&& function) {
+        std::lock_guard lock(mutex);
+        openArmed(first, end);
+        return function();
+    }
+
+    template <typename Function>
+    auto OpenNotices(std::uintptr_t first, std::uintptr_t end, Function&& function) {
+        std::lock_guard lock(mutex);
+        for (auto block = first & ~(ownedBlockBytes - 1); !armedPrivate.empty() && block < end; block += ownedBlockBytes) {
+            if (const auto found = armedPrivate.find(block); found != armedPrivate.end() && found->second.noticed) openArmedBlock(block, found->second);
+        }
+        return function();
+    }
+
+    void OpenNotices(std::uintptr_t first, std::uintptr_t end) {
+        OpenNotices(first, end, [] {});
+    }
+
     bool HandleWrite(std::uintptr_t address) {
         if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
@@ -384,15 +469,21 @@ public:
             if (const auto armed = armedPrivate.find(block); armed != armedPrivate.end()) {
                 if (armed->second.armed != 0) {
                     ownedPending[block] |= static_cast<std::uint16_t>(std::uint16_t{1} << ((address - block) / 4096));
+                    const bool noticed = armed->second.noticed;
                     openArmedBlock(block, armed->second);
-                    if (armed->second.faults < ArmFaultLimit) ++armed->second.faults;
+                    if (!noticed && armed->second.faults < ArmFaultLimit) ++armed->second.faults;
                     return true;
                 }
                 const auto memory = query(address);
                 if (memory.State == MEM_COMMIT && (memory.Protect & 0xffu) == PAGE_READWRITE) return true;
             }
         }
-        if (found == views.end() || !writable(found->second.protection)) return false;
+        if (found == views.end()) {
+            if (privateAllocationEnd(address) == 0) return false;
+            const auto memory = query(address);
+            return memory.State == MEM_COMMIT && writable(memory.Protect & 0xffu);
+        }
+        if (!writable(found->second.protection)) return false;
         auto& view = found->second;
         if (view.resident) {
             if ((view.armed & subpagesOf(base, address, address + 1)) != 0) {
@@ -488,6 +579,7 @@ public:
             const auto written = subpagesOf(it->first, address, end);
             if (store) invalidate(it->first, view, written);
             else if (view.resident) forgetClean(it->first, it->first + pageBytes);
+            else noteStore(*view.page, allSubpages);
             const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
             if (opened == 0) continue;
             protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
@@ -644,7 +736,16 @@ public:
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
         std::lock_guard lock(mutex);
         const auto found = views.find(address & ~(pageBytes - 1));
-        if (found == views.end()) return false;
+        if (found == views.end()) {
+            const auto armed = armedPrivate.find(address & ~(ownedBlockBytes - 1));
+            if (armed == armedPrivate.end()) return false;
+            if (armed->second.armed == 0) {
+                const auto memory = query(address);
+                if (memory.State != MEM_COMMIT || memory.Protect != PAGE_READWRITE) return false;
+            }
+            *protection = PAGE_READWRITE;
+            return true;
+        }
         *protection = found->second.protection;
         return true;
     }
@@ -1114,6 +1215,7 @@ private:
         std::uint16_t armed = 0;
         std::uint8_t clean = 0;
         std::uint8_t faults = 0;
+        bool noticed = false;
     };
     static constexpr std::uint8_t ArmAfterCleanWalks = 3;
     static constexpr std::uint8_t ArmFaultLimit = 4;
@@ -1121,6 +1223,18 @@ private:
 
     static inline std::atomic<bool (*)()> armGate{nullptr};
     static inline std::atomic<void (*)(std::uintptr_t)> armHook{nullptr};
+    static inline std::atomic<void (*)(std::uintptr_t, std::uintptr_t) noexcept> writeSink{nullptr};
+    static inline std::atomic<bool> privateBlocksArmed{false};
+
+    static void emitStore(std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (const auto sink = writeSink.load(std::memory_order_acquire)) sink(begin, end);
+    }
+
+    static void noteStore(std::uintptr_t block, ArmedBlock& entry) noexcept {
+        if (!entry.noticed) return;
+        entry.noticed = false;
+        emitStore(block, block + ownedBlockBytes);
+    }
 
     static bool armPrivateBlocks() {
         const auto gate = armGate.load(std::memory_order_acquire);
@@ -1146,6 +1260,7 @@ private:
     }
 
     void openArmedBlock(std::uintptr_t block, ArmedBlock& entry) {
+        noteStore(block, entry);
         DWORD previous = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(block), ownedBlockBytes, PAGE_READWRITE, &previous)) fail("reopen an armed private guest block");
         entry.armed = 0;
@@ -1176,36 +1291,98 @@ private:
 
     void forgetArmed(std::uintptr_t first, std::uintptr_t end) {
         if (armedPrivate.empty() || end <= first) return;
-        for (auto block = first & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) armedPrivate.erase(block);
+        for (auto block = first & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) {
+            const auto found = armedPrivate.find(block);
+            if (found == armedPrivate.end()) continue;
+            noteStore(block, found->second);
+            armedPrivate.erase(found);
+        }
     }
 
-    void armBlock(std::uintptr_t block, ArmedBlock& entry) {
+    static bool wholeBlockWritable(std::uintptr_t block) {
         const auto memory = query(block);
-        if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE || memory.Protect != PAGE_READWRITE || reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize < block + ownedBlockBytes) {
-            entry.faults = ArmFaultLimit;
-            return;
-        }
+        return memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE && memory.Protect == PAGE_READWRITE && reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize >= block + ownedBlockBytes;
+    }
+
+    bool armingHeldOver(std::uintptr_t block) const {
+        ++heldChecks;
+        return overlapsOwnedRange(armingHeld, block, block + ownedBlockBytes);
+    }
+
+    bool closeBlock(std::uintptr_t block) {
+        if (armingHeldOver(block)) return false;
+        privateBlocksArmed.store(true, std::memory_order_seq_cst);
         DWORD previous = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(block), ownedBlockBytes, PAGE_READONLY, &previous)) {
-            entry.faults = ArmFaultLimit;
-            return;
-        }
+        if (!VirtualProtect(reinterpret_cast<void*>(block), ownedBlockBytes, PAGE_READONLY, &previous)) return false;
         if (const auto hook = armHook.load(std::memory_order_acquire)) hook(block);
+        return true;
+    }
+
+    std::uint16_t harvestBlock(std::uintptr_t block) {
         std::array<void*, ownedBlockBytes / 4096> written{};
         ULONG_PTR reported = written.size();
         DWORD granularity = 0;
-        const bool walked = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) == 0;
-        if (!walked || reported != 0) {
-            auto& pending = ownedPending[block];
-            if (walked) {
-                for (ULONG_PTR index = 0; index < reported; ++index) pending |= static_cast<std::uint16_t>(std::uint16_t{1} << ((reinterpret_cast<std::uintptr_t>(written[index]) - block) / 4096));
-            } else {
-                pending = 0xffffu;
-            }
+        if (watchWrites(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) != 0) {
+            forgetZero(block, block + ownedBlockBytes);
+            return 0xffffu;
+        }
+        std::uint16_t pages = 0;
+        for (ULONG_PTR index = 0; index < reported; ++index) pages |= static_cast<std::uint16_t>(std::uint16_t{1} << ((reinterpret_cast<std::uintptr_t>(written[index]) - block) / 4096));
+        return pages;
+    }
+
+    void armBlock(std::uintptr_t block, ArmedBlock& entry) {
+        if (armingHeldOver(block)) return;
+        if (!wholeBlockWritable(block) || !closeBlock(block)) {
+            entry.faults = ArmFaultLimit;
+            return;
+        }
+        if (const auto written = harvestBlock(block); written != 0) {
+            ownedPending[block] |= written;
             openArmedBlock(block, entry);
             return;
         }
         entry.armed = 0xffffu;
+    }
+
+    template <typename Private, typename Shared>
+    bool visitNoticed(std::uintptr_t address, std::uintptr_t end, Private&& visitPrivate, Shared&& visitShared) {
+        for (auto cursor = address; cursor < end;) {
+            const auto base = cursor & ~(pageBytes - 1);
+            const auto found = views.find(base);
+            if (found != views.end() && !found->second.resident) {
+                if (!visitShared(*found->second.page, subpagesOf(base, address, end))) return false;
+                cursor = base + pageBytes;
+                continue;
+            }
+            const auto block = cursor & ~(ownedBlockBytes - 1);
+            if (!visitPrivate(block)) return false;
+            cursor = block + ownedBlockBytes;
+        }
+        return true;
+    }
+
+    bool noticeable(std::uintptr_t block) const {
+        if (const auto found = armedPrivate.find(block); found != armedPrivate.end() && found->second.armed != 0) return true;
+        if (!armPrivateBlocks() || armedPrivate.size() >= ArmedBlockLimit || armingHeldOver(block)) return false;
+        if (overlapsOwnedRange(ownedPins, block, block + ownedBlockBytes) || overlapsOwnedRange(ownedHostAccess, block, block + ownedBlockBytes)) return false;
+        const auto view = views.find(block);
+        if (view != views.end() ? !view->second.resident : privateAllocationEnd(block) < block + ownedBlockBytes) return false;
+        return wholeBlockWritable(block);
+    }
+
+    bool armNotice(std::uintptr_t block) {
+        auto& entry = armedPrivate[block];
+        if (entry.armed == 0) {
+            if (!closeBlock(block)) return false;
+            disown(block, block + ownedBlockBytes);
+            auto run = residentRuns.upper_bound(block);
+            if (run != residentRuns.begin() && std::prev(run)->second.end > block) std::prev(run)->second.reset = true;
+            if (const auto written = harvestBlock(block); written != 0) ownedPending[block] |= written;
+            entry.armed = 0xffffu;
+        }
+        entry.noticed = true;
+        return true;
     }
 
     void noteWalkedBlocks(std::uintptr_t first, std::uintptr_t stop, void* const* written, std::size_t count) {
@@ -1668,7 +1845,7 @@ private:
             if (it->first != expected || !view.resident || view.protection != protection || view.hostWrites != 0 || view.hostImports != 0 || view.pins != 0) return false;
             expected = it->first + pageBytes;
         }
-        if (expected < stop) return false;
+        if (expected < stop || overlapsOwnedRange(armingHeld, from, stop)) return false;
         DWORD previous;
         const auto readOnly = protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
         if (!VirtualProtect(reinterpret_cast<void*>(from), stop - from, readOnly, &previous)) fail("arm resident memory write tracking");
@@ -1795,6 +1972,7 @@ private:
         std::uint64_t aliasStamp = 0;
         std::uint32_t pins = 0;
         bool comparedWhenShared = false;
+        std::uint8_t noticed = 0;
     };
     struct Section {
         HANDLE handle;
@@ -2266,7 +2444,33 @@ private:
         remember(cleanRanges, start, end);
     }
 
+    bool noticeable(const SharedPage& page) const {
+        if (page.comparedWhenShared || page.pins != 0) return false;
+        return std::ranges::all_of(page.aliases, [&](const auto alias) {
+            const auto& view = views.at(alias);
+            return !view.resident && !view.fileBacked && view.hostWrites == 0 && view.hostImports == 0;
+        });
+    }
+
+    bool tracked(const SharedPage& page, std::uint8_t mask) const {
+        return noticeable(page) && std::ranges::all_of(page.aliases, [&](const auto alias) {
+            const auto& view = views.at(alias);
+            return !writable(view.protection) || (view.armed & mask) == mask;
+        });
+    }
+
+    static void noteStore(SharedPage& page, std::uint8_t mask) noexcept {
+        const auto written = static_cast<std::uint8_t>(page.noticed & mask);
+        if (written == 0) return;
+        page.noticed &= static_cast<std::uint8_t>(~written);
+        for (std::size_t sub = 0; sub < subpages; ++sub) {
+            if ((written & (1u << sub)) == 0) continue;
+            for (const auto alias : page.aliases) emitStore(alias + sub * subpageBytes, alias + (sub + 1) * subpageBytes);
+        }
+    }
+
     void invalidate(SharedPage& page, std::uint8_t mask = allSubpages) {
+        noteStore(page, mask);
         for (std::size_t sub = 0; sub < subpages; ++sub) {
             if ((mask & (1u << sub)) == 0) continue;
             ++page.generation[sub];
@@ -2419,6 +2623,7 @@ private:
                 if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(cursor), MEM_PRESERVE_PLACEHOLDER)) fail("unmap shared guest page");
                 for (auto found = views.lower_bound(cursor); found != views.end() && found->first < allocationEnd;) {
                     if (found->second.page != nullptr) {
+                        noteStore(*found->second.page, allSubpages);
                         std::erase(found->second.page->aliases, found->first);
                         found->second.page->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                     }
@@ -2483,6 +2688,10 @@ private:
     OwnedRanges ownedPins;
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
+    OwnedRanges armingHeld;
+    std::atomic<std::size_t> armingHolds{0};
+    mutable std::uint64_t heldChecks = 0;
+    static inline std::atomic<std::uint64_t> armingReleases{0};
     std::vector<PointerImport> openPointerImports;
     std::vector<WaitingHostStore> waitingHostStores;
     std::condition_variable_any pointerImportsDone;

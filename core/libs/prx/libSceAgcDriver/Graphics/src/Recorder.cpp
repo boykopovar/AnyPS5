@@ -2162,6 +2162,11 @@ std::uint64_t Recorder::HookSyncCount() {
     return syncCounts[1] + syncCounts[2] + unlockedHookSyncs.load(std::memory_order_relaxed);
 }
 
+std::uint64_t Recorder::WorkSyncCount() {
+    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    return syncCounts[1] + syncCounts[2] + syncCounts[3] + syncCounts[4] + unlockedHookSyncs.load(std::memory_order_relaxed);
+}
+
 bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
     std::lock_guard tableLock(labelTableMutex);
     return labelTableOwner != nullptr && labelTableOwner->storedBytesLocked(address, bytes);
@@ -5325,6 +5330,23 @@ void Recorder::OnDiscard(std::function<void()> action) {
     open->discards.push_back(std::move(action));
 }
 
+void Recorder::OnFinished(std::function<void()> action) {
+    ensureOpen();
+    open->finished.push_back(std::move(action));
+}
+
+void Recorder::RunFinished() {
+    if (finishedCheckedAt == submissions) return;
+    finishedCheckedAt = submissions;
+    for (const auto& batch : inFlight) {
+        if (batch->finished.empty()) continue;
+        ++finishedChecks;
+        if (!gpuDone(*batch)) return;
+        if (batch->submitResult != VK_SUCCESS) return;
+        for (const auto& action : std::exchange(batch->finished, {})) action();
+    }
+}
+
 void Recorder::ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo) {
     ensureOpen();
     if (injectedDiscardRegistrationFailures.load(std::memory_order_relaxed) != 0 && injectedDiscardRegistrationFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::bad_alloc();
@@ -7248,6 +7270,8 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             Check(result, failedWait);
         }
     }
+    for (const auto& action : batch->finished) action();
+    batch->finished.clear();
     if (!publishActions || validationFailure != nullptr) {
         batch->validations.clear();
         batch->completions.clear();

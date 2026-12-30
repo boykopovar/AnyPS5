@@ -186,6 +186,8 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    void NoteComposedFrom(std::span<const std::shared_ptr<StorageTexture>> images);
+    bool HoldsResultsOf(std::span<const std::shared_ptr<StorageTexture>> images) const;
     bool ViewsExternalImage() const { return image == VK_NULL_HANDLE && storageSource == nullptr; }
     const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
@@ -254,6 +256,7 @@ private:
     VkComponentMapping viewComponents{};
     std::shared_ptr<ResidentColor> source;
     std::shared_ptr<StorageTexture> storageSource;
+    std::vector<std::pair<std::weak_ptr<StorageTexture>, std::uint64_t>> composedFrom;
     std::unique_ptr<CommandBatch> upload;
     PerUseCopy perUseCopy = PerUseCopy::None;
     std::function<std::shared_ptr<Texture>()> reuseLookup;
@@ -307,6 +310,7 @@ public:
         std::vector<std::shared_ptr<StorageTexture>> sources;
         std::shared_ptr<StorageTexture> detached;
         bool handed = false;
+        bool composed = false;
         CreationHandOver() = default;
         CreationHandOver(CreationHandOver&&) = default;
         CreationHandOver& operator=(CreationHandOver&&) = default;
@@ -361,6 +365,17 @@ public:
     // any unit was: a reader of the import must sync for a publish as for a store. Only images
     // with a pending unit inside the range are stored (APS5_NO_FLUSH_PRETEST=1 lists every
     // overlapping pending image, as before).
+    static std::optional<std::vector<std::shared_ptr<StorageTexture>>> PendingImagesOver(const Context& context, std::uint64_t address, std::size_t bytes);
+    static std::uint64_t ComposedCreations();
+    static std::uint64_t GpuComposedImages();
+    static std::uint64_t ComposedImportCopies();
+    static std::uint64_t ComposingCpuWaits();
+    enum class ComposeRefusal : std::uint8_t { None, Shadowed, Unwatched, NoImport };
+    static void RefuseComposingForTest(ComposeRefusal refusal);
+    static std::uint64_t ComposedRefreshes();
+    static std::shared_ptr<Buffer> ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t* collected = nullptr, std::vector<std::byte>* guest = nullptr);
+    std::uint64_t Writes() const { return writes; }
+    bool HoldsResultsOf(const std::shared_ptr<StorageTexture>& other) const;
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
     static bool FlushPendingForGpuAccess(std::uint64_t address, std::size_t bytes, const char* reason);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
@@ -394,7 +409,7 @@ public:
     static void BumpPendingSerial();
     // Whether an image with results pending, or one a FlushPending is storing right now, overlaps
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
-    static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const StorageTexture* const> except = {});
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
     static bool AnyPendingInside(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
@@ -720,7 +735,7 @@ private:
     void upload(const std::vector<bool>* layers = nullptr);
     void clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range);
     std::vector<bool> cpuUploadLayers(const std::vector<bool>& units) const;
-    void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false);
+    void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false, bool flush = true);
     bool keepWrittenSince(std::uint32_t unit);
     enum class BaselineMiss : std::uint8_t {
         None,
@@ -749,7 +764,7 @@ private:
     void awaitRebase(std::uint32_t unit);
     bool originalHolds(std::uint64_t address, std::size_t bytes) const;
     bool guestBytesStillHeld() const;
-    bool compareUntracked(std::uint64_t address, std::size_t bytes, std::span<std::uint8_t> changed, bool memoize = false) const;
+    bool compareUntracked(std::uint64_t address, std::size_t bytes, std::span<std::uint8_t> changed, bool memoize = false, bool flush = true) const;
     enum class RewatchProof { None, Unchanged, Changed };
     RewatchProof rewatchProof(std::uint64_t begin, std::uint64_t end, bool queried) const;
     void confirmRewatched(std::uint64_t spanBegin, std::span<std::uint8_t> stamped, std::span<std::uint8_t> cpu, std::vector<bool>* comparedUnits) const;
@@ -762,7 +777,7 @@ private:
     void writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess = false);
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
-    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage);
+    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage, bool flush) const;
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
@@ -905,6 +920,29 @@ private:
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
+    void recordPendingInto(Recorder& recorder, std::uint64_t begin, std::uint64_t end, VkBuffer destination);
+    struct StoreDecision {
+        bool empty = false;
+        bool refused = false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> keep;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> keptBlocks;
+        std::vector<bool> skippedLayer;
+        std::vector<bool> splitLayer;
+        bool skippedAny = false;
+        bool resultsDropped = false;
+        bool leftPending = false;
+        std::size_t skipped = 0;
+        std::uint64_t firstStored = 0;
+        std::uint64_t lastStored = 0;
+        std::uint64_t walked = 0;
+        bool watched = false;
+        DrawnArea drawn;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        bool unsavedOutsideWatch = false;
+        std::string unsavedCause;
+    };
+    StoreDecision decideStores(const std::vector<bool>& layers, bool composing, const std::function<void()>& beforeCompare, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {}) const;
+    static std::optional<CreationHandOver> composedCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, const std::shared_ptr<StorageTexture>& detached);
     void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true, std::optional<std::uint64_t> streamPosition = std::nullopt);
     bool hasTiledReadbackEdges() const;
     bool unitUnmapped(std::uint32_t unit) const;

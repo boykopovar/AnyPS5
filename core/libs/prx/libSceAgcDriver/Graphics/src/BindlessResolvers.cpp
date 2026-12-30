@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -178,6 +179,10 @@ std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t by
     return GuestMemory::CollectWrites(address, bytes);
 }
 
+std::uint64_t GuestBindlessMemory::CollectNow(std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::CollectWritesUncached(address, bytes);
+}
+
 bool GuestBindlessMemory::CollectForPresent(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::CollectWritesUncached(address, bytes) != 0u;
 }
@@ -192,6 +197,22 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
 
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
+}
+
+bool GuestBindlessMemory::Arm(std::uint64_t address, std::size_t bytes) {
+    return pages.Arm(address, bytes);
+}
+
+bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
+    return pages.Armed(address, bytes);
+}
+
+bool GuestBindlessMemory::ArmingHeld(std::uint64_t address, std::size_t bytes) {
+    return pages.ArmingHeld(address, bytes);
+}
+
+std::uint64_t GuestBindlessMemory::ArmingReleases() {
+    return pages.ArmingReleases();
 }
 
 bool GuestBindlessMemory::WritePending(std::uint64_t address, std::size_t bytes) {
@@ -284,6 +305,11 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     }
     prepared.address = address;
     prepared.bytes = state->guestBytes;
+    if (state->resource.dccAddress != 0u) {
+        prepared.inputAddress = state->resource.dccAddress;
+        prepared.inputBytes = DccKeyBytes(state->guestBytes);
+        prepared.inputGeneration = GuestMemory::CollectWrites(prepared.inputAddress, static_cast<std::size_t>(prepared.inputBytes));
+    }
     prepared.generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(state->guestBytes));
     prepared.state = std::move(state);
     return prepared;
@@ -313,11 +339,17 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
+    resolution.state = prepared.state;
     if (const auto* source = texture->StorageSource()) resolution.storageImage = source->Image();
     resolution.externalImage = texture->ViewsExternalImage();
     resolution.dcc = state->resource.dccAddress != 0u;
+    resolution.inputAddress = prepared.inputAddress;
+    resolution.inputBytes = prepared.inputBytes;
+    resolution.inputGeneration = prepared.inputGeneration;
     const bool copied = texture->IsDepthCopy() || texture->RefreshedPerUse();
     resolution.perUse = copied || resolution.dcc;
+    resolution.converted = resolution.perUse;
+    resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
     if (!copied && keyGeneration != 0u && HoldsGuestContent(*texture, *state)) {
         resolution.keyAddress = state->resource.dccAddress;
         resolution.keyBytes = DccKeyBytes(state->guestBytes);
@@ -362,6 +394,7 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.settled.has_value() || !prepared.refusal.empty()) return prepared.refusal.empty();
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
+    if (prepared.inputBytes != 0u) prepared.inputGeneration = GuestMemory::CollectWrites(prepared.inputAddress, static_cast<std::size_t>(prepared.inputBytes));
     return true;
 }
 
@@ -396,6 +429,18 @@ void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> quer
     if (!foreign.empty()) {
         static_cast<void>(StorageTexture::ScanPending(foreign));
         for (std::size_t index = 0; index < sourced.size(); ++index) pending[sourced[index]].overlaps = foreign[index].overlaps;
+    }
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        if (!pending[index].overlaps || std::ranges::find(sourced, index) != sourced.end()) continue;
+        const auto* texture = static_cast<const Texture*>(queries[index].resolution->owner.get());
+        const auto state = std::static_pointer_cast<Prepared>(queries[index].resolution->state);
+        if (state == nullptr || state->resource.dccAddress != 0u) continue;
+        const auto images = StorageTexture::PendingImagesOver(context, queries[index].begin, static_cast<std::size_t>(queries[index].end - queries[index].begin));
+        if (!images.has_value() || images->empty()) continue;
+        const bool held = texture != nullptr && texture->HoldsResultsOf(*images);
+        if (!held && !PendingResultsConvertForSample(state->resource, state->guestBytes)) continue;
+        pending[index].overlaps = false;
+        queries[index].refresh = !held;
     }
     DepthSurfacesPendingResultsOverlap(depth);
     const auto guards = std::make_unique<bool[]>(queries.size());

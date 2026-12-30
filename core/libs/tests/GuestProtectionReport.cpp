@@ -1,6 +1,11 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#ifdef _WIN32
+#include "ProcessParametersFixture.hpp"
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -101,12 +106,33 @@ void NullOutputs() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), Page) == 0, "unmap of the flexible mapping failed");
 }
 
+#ifdef _WIN32
+void ArmedHeapReports() {
+    Require(ProcessParametersFixture::Install(reinterpret_cast<std::byte*>(GetModuleHandleW(nullptr)), 0), "the process parameters could not be installed");
+    constexpr std::size_t Block = 0x10000;
+    auto* const heap = static_cast<unsigned char*>(malloc_nid_postfix(4 * Block));
+    Require(heap != nullptr, "heap allocation failed");
+    auto* const block = reinterpret_cast<unsigned char*>((reinterpret_cast<std::uintptr_t>(heap) + Block - 1) & ~(Block - 1));
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+    Require(GuestArena::GuestArenaArmWriteNotices_nid_no_patch(reinterpret_cast<std::uintptr_t>(block), Block), "a heap block was not armed for write notices");
+    RequireReported(block, 0x3, "a heap block armed for write notices");
+    *static_cast<volatile unsigned char*>(block) = 1;
+    Require(!GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(block), 1), "a store left the heap block armed");
+    RequireReported(block, 0x3, "a heap block after its write notice");
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+    free_nid_postfix(heap);
+}
+#endif
+
 }
 
 int main() {
     try {
         ProtectedReports();
         NullOutputs();
+#ifdef _WIN32
+        ArmedHeapReports();
+#endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "unexpected exception: %s\n", error.what());
         return 1;

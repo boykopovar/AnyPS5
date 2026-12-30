@@ -5,6 +5,7 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
@@ -43,6 +44,18 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
     textures[1].fill(0x40400000u);
     const auto threads = std::min(32u, device.Target().subgroupSize);
     CompiledShaderArtifact artifact;
+    const char* lazyValue = std::getenv("APS5_BINDLESS_LAZY");
+    const bool lazy = heap && lazyValue != nullptr && std::string_view(lazyValue) == "1";
+    for (std::uint32_t pass = lazy ? 0u : 1u; pass < 2u; ++pass) {
+    if (pass == 1u && lazy) {
+        device.WaitIdle();
+        for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
+            const auto unresolved = iteration % 6u == 0u ? 0xdeadbeefu : 0u;
+            Require(guest[iteration].output[0] == unresolved, "lazy bindless: a key on its first use did not read the null descriptor at " + std::to_string(iteration) + " value=" + std::to_string(guest[iteration].output[0]));
+        }
+        device.BindlessPresentWait();
+        device.BindlessPresentWait();
+    }
     for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
         auto& data = guest[iteration];
         const auto table = Buffer(data.heap.data(), 32u, 4u);
@@ -103,6 +116,7 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
         device.Dispatch(shader, 1u, 1u, 1u);
         device.SubmitRecorded(false);
     }
+    }
     device.WaitIdle();
     for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
         const auto expected = iteration % 6u == 0u ? 0xdeadbeefu : iteration % 4u < 2u ? textures[iteration % 2u][0] : 0u;
@@ -145,6 +159,13 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
         Require(compiled.bindlessHeap, "bindless overlap regression shader did not use the bindless heap");
         return compiled;
     };
+    if (lazy) {
+        device.Dispatch(makeBindlessShader(overlapGuests[0]), 1u, 1u, 1u);
+        device.SubmitRecorded(false);
+        device.WaitIdle();
+        device.BindlessPresentWait();
+        device.BindlessPresentWait();
+    }
     const auto bindlessWarmup = makeBindlessShader(overlapGuests[0]);
     const auto bindlessControl = makeBindlessShader(overlapGuests[1]);
     const auto bindlessRaw = makeBindlessShader(overlapGuests[2]);

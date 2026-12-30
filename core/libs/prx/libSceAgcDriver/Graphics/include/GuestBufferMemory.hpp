@@ -31,6 +31,8 @@ struct GuestMemorySnapshot {
     bool compared = false;
 };
 
+class ImportArmingHold;
+
 // A guest allocation imported with VK_EXT_external_memory_host, usable by the GPU in place.
 struct HostImport {
     std::uint64_t base;
@@ -49,6 +51,7 @@ struct HostImport {
     bool joined = false;
     bool label = false;
     std::shared_ptr<void> chunk;
+    std::shared_ptr<const void> writableHold;
     mutable std::uint64_t lastUse = 0;
     std::uint64_t lead = 0;
     std::uint64_t memoryBase = 0;
@@ -58,6 +61,7 @@ struct HostImport {
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
     bool carried = false;
+    std::shared_ptr<ImportArmingHold> armingHold {};
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -203,10 +207,13 @@ struct HostImportSettleCounts {
     std::uint64_t parked = 0;
     std::uint64_t unmapWaits = 0;
     std::uint64_t keptCompared = 0;
+    std::uint64_t recorded = 0;
+    std::uint64_t examined = 0;
 };
 HostImportSettleCounts HostImportSettles();
 // Tests: how many imports settleImport has used on the settle queue.
 std::uint64_t HostImportsSettled();
+void RecordHeldImportUses(const Context& context, Recorder& recorder);
 bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
 // Whether an existing import covers [address, address + bytes), without reconciling the imports
 // with the registry or making one (HostImportFor may take a registry lease): a hint for choices
