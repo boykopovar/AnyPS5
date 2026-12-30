@@ -7727,10 +7727,6 @@ int APS5_VABI WKPageComputePagesForPrinting() {
 
 
 
-int APS5_VABI WKPageCopySessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageCountStringMatches() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7842,10 +7838,6 @@ int APS5_VABI WKPageRequestStorageAccessConfirmResultListenerCall() {
 }
 
 int APS5_VABI WKPageRestoreFromSessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20997,18 +20989,6 @@ int APS5_VABI _ZNK7WebCore16HTMLStyleElement8disabledEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore16HTMLTableElement5tFootEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLTableElement5tHeadEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLTableElement7captionEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore16HTMLTitleElement4textEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21299,14 +21279,6 @@ int APS5_VABI _ZNK7WebCore19HTMLOptGroupElement18ownerSelectElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore19HTMLTableRowElement15sectionRowIndexEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore19HTMLTableRowElement8rowIndexEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore19HTMLTextAreaElement12defaultValueEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21354,23 +21326,7 @@ int APS5_VABI _ZNK7WebCore20FontAttributeChanges18createEditingStyleEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore20HTMLTableCellElement18rowSpanForBindingsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore20HTMLTableCellElement5scopeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore20HTMLTableCellElement7colSpanEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore20HTMLTableCellElement9cellAboveEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore20HTMLTableCellElement9cellIndexEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 

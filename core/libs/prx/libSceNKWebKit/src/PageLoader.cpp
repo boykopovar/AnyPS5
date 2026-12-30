@@ -287,11 +287,13 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/FirstError.hpp"
+#include "prx/libSceNKWebKit/src/HistoryItemAbi.hpp"
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
+#include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 #include "prx/libSceNKWebKit/src/WtfRunLoopAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
@@ -726,12 +728,12 @@ void PageLoader::GoToItem(const Retained<BackForwardListItem>& item, const char*
     if (!current) GuestFault_nid_no_patch(function);
 
     const auto load = MakeLoad();
-    load->url = item->url.value_or(std::string());
+    load->url = item->Address().value_or(std::string());
     load->targetItem = item;
     if (current.Get() != item.Get()) load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({load->navigation ? load->navigation->navigationID : 0, item->url});
+    pageLoadState.SetPendingAPIRequest({load->navigation ? load->navigation->navigationID : 0, item->Address()});
     const bool isKnownToWebProcess = std::ranges::any_of(process->pages, [&item](const Page* other) {
         return static_cast<const BackForwardList&>(*other->backForwardList).Contains(*item);
     });
@@ -816,10 +818,21 @@ void PageLoader::DidChangeBackForwardList(const Retained<BackForwardListItem>& a
         const auto removedItems = removed.empty() ? nullptr : Make<Array>(std::move(removed));
         loaderClient->didChangeBackForwardList(&page, added.Get(), removedItems.Get(), loaderClient->base.clientInfo);
     }
+    updateCanGoBackAndForward();
+}
+
+void PageLoader::RestoreBackForwardList(SessionHistory history) {
+    if (!history.currentIndex) return;
+    const auto protectedPage = Retained<Page>::Share(&page);
+    static_cast<BackForwardList&>(*page.backForwardList).Restore(std::move(history.items), *history.currentIndex);
+    updateCanGoBackAndForward();
+}
+
+void PageLoader::updateCanGoBackAndForward() {
     const PageLoadState::Transaction transaction(pageLoadState);
     const auto& list = static_cast<const BackForwardList&>(*page.backForwardList);
     pageLoadState.SetCanGoBack(list.BackCount() != 0);
-    pageLoadState.SetCanGoForward(list.ForwardCount() != 0);
+    pageLoadState.SetCanGoForward(list.ItemFromCurrent(1).Get() != nullptr);
 }
 
 void PageLoader::LogBackNavigation(std::size_t delta) {
@@ -1132,6 +1145,7 @@ void PageLoader::launchProcess(const char* function) {
         launched->running = true;
         launched->context = Retained<Object>::Share(&pool);
         launched->connection = Make<Connection>();
+        launched->objectIdentifier = WtfAbi::GenerateObjectIdentifier();
         dispatchInOrder([launching = std::weak_ptr(launched), sharedPool = Retained<ProcessPool>::Share(&pool)] {
             if (const auto process = launching.lock()) DidFinishLaunching(*sharedPool, *process);
         });
@@ -1500,7 +1514,7 @@ void PageLoader::webPageLoadData(const Load& load) {
     const auto& shown = link->document;
     if (shown && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(shown->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
-    const auto isOfCurrentItem = [this](const std::optional<std::string>& url) { return currentItem && (url == currentItem->url || url == currentItem->originalURL); };
+    const auto isOfCurrentItem = [this](const std::optional<std::string>& url) { return currentItem && (url == currentItem->Address() || url == currentItem->OriginalAddress()); };
     load->reloadsCurrentItem = isOfCurrentItem(load->url);
     load->isBlobOfShownDocument = shown && IsBlobOf(ParseURL(load->url), ParseURL(shown->url));
     if (load->IsAlternate()) {
@@ -1610,7 +1624,12 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     if (load->targetItem) {
         currentItem = load->targetItem;
     } else if (load->IsAlternate() && !load->reloadsCurrentItem) {
-        currentItem = Make<BackForwardListItem>(load->unreachableURL, nullptr, load->unreachableURL);
+        const auto left = std::exchange(currentItem, Make<BackForwardListItem>(load->unreachableURL, nullptr, load->unreachableURL));
+        currentItem->state.processIdentifier = process->objectIdentifier;
+        currentItem->state.itemIdentifier = ++process->lastItemIdentifier;
+        currentItem->state.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+        currentItem->state.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+        if (left) post([left, scale = webPageScaleFactor](PageLoader&) { left->state.mainFrame.pageScaleFactor = scale; });
         post([item = currentItem](PageLoader& loader) { static_cast<BackForwardList&>(*loader.page.backForwardList).AddItem(item); });
         post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
     }
@@ -1645,7 +1664,7 @@ void PageLoader::webPageTellWaitingTitle() {
 void PageLoader::webPageUpdateTitle(const Load& load) {
     if (link->document != load) return;
     const auto itemTitleLength = ProgramWebKitVersion() == WebKitVersion::V616 ? kMaximumTitleLength : load->content.title->size();
-    if (currentItem) post([item = currentItem, title = load->content.title->substr(0, itemTitleLength)](PageLoader&) { item->title = Make<String>(title); });
+    if (currentItem) post([item = currentItem, title = load->content.title->substr(0, itemTitleLength)](PageLoader&) { item->state.title = ToSessionText(title); });
     post([load](PageLoader& loader) { loader.didUpdateHistoryTitle(load); });
     post([load](PageLoader& loader) { loader.didReceiveTitle(load->content.title->substr(0, kMaximumTitleLength)); });
 }
