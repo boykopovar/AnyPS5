@@ -277,6 +277,22 @@ void TileModeSwitchWithOtherStencil(AgcDriver::VulkanDevice& device, const Depth
     RequireDrawAgainstPattern(pixels, extent, what + ": back in the first tiling after that draw");
 }
 
+void DrawnInBothTilings(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
+    constexpr VkExtent2D extent{512, 256};
+    auto* plane = static_cast<std::byte*>(AllocateWatched(3u * Block));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    Surface firstDepth{address, address + Block, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    firstDepth.gcnTileMode = first;
+    Surface secondDepth{address, address + 2u * Block, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    secondDepth.gcnTileMode = second;
+    DrawPattern(device, shaders, firstDepth, extent, pixels);
+    DrawPattern(device, shaders, secondDepth, extent, pixels);
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
+    device.WaitIdle();
+    RequirePattern(plane, Describe(second, extent), "PS4 depth tile mode " + std::to_string(static_cast<int>(second)) + " drawn over a pending draw in tile mode " + std::to_string(static_cast<int>(first)));
+}
+
 void TakenPlaneOverRetiredTiling(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
     constexpr VkExtent2D extent{512, 256};
     const auto layout = Describe(second, extent);
@@ -386,6 +402,8 @@ int main() {
         TileModeSwitch(*device, shaders, Modes[1], Modes[0]);
         TileModeSwitchWithOtherStencil(*device, shaders, Modes[0], Modes[1]);
         TileModeSwitchWithOtherStencil(*device, shaders, Modes[1], Modes[0]);
+        DrawnInBothTilings(*device, shaders, Modes[0], Modes[1]);
+        DrawnInBothTilings(*device, shaders, Modes[1], Modes[0]);
         TakenPlaneOverRetiredTiling(*device, shaders, Modes[0], Modes[1]);
         TakenPlaneOverRetiredTiling(*device, shaders, Modes[1], Modes[0]);
         StoreDuringReload(*device, shaders, Modes[0], Modes[1]);
