@@ -23,7 +23,7 @@ void TestResponse() {
 
     scene.onResponse = [](Scene&, const void* listener) { WKFramePolicyListenerIgnore(listener); };
     RequirePart(scene.RunURL("a.html"), "\nfail WebKitErrorDomain 102 'Frame load interrupted' a.html | ");
-    RequireText(scene.StopReason("a.png"), "NKWebKit page load: the MIME type \"image/png\" not implemented");
+    RequireText(NetworkScene().StopReason("a.png"), "NKWebKit page load: the MIME type \"image/png\" not implemented");
     server->Serve("bare", {PageOf("<title>Bare</title>", "Location\r\nContent-Type: text/html\r\n", "302 Found")});
     NetworkScene next;
     RequirePart(next.RunURL("bare"), ShownAs("bare", "0.50"));
@@ -131,7 +131,8 @@ void TestCookies() {
     Require(requests[1].find(name + "=1") != std::string::npos && requests[1].find("other") == std::string::npos);
     NetworkScene next;
     next.RunURL("a.html");
-    Require(server->TakeRequests().front().find(name + "=1") != std::string::npos);
+    constexpr std::uint32_t firstSdkVersionWithOneNetworkProcess = 0x06000000;
+    Require((server->TakeRequests().front().find(name + "=1") != std::string::npos) == (Program() >= firstSdkVersionWithOneNetworkProcess));
 }
 
 void TestHeaders() {

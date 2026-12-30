@@ -12,6 +12,7 @@ Object::Object() {
 std::uint32_t TypeID(ObjectType type) {
     using enum ObjectType;
     if (type == OpenPanelResultListener) type = FramePolicyListener;
+    if (type == CookieManager) return ProgramWebKitVersion() == WebKitVersion::V610 ? TypeID(ContextMenuListener) + 1 : 0;
     const auto number = static_cast<std::uint32_t>(type);
     switch (ProgramWebKitVersion()) {
         case WebKitVersion::V610: {

@@ -34,7 +34,6 @@ void APS5_VABI WKContextSetAdditionalPluginsDirectory();
 void APS5_VABI WKContextSetPlugInAutoStartOriginHashes();
 void APS5_VABI WKContextSetPlugInAutoStartOrigins();
 void APS5_VABI WKContextSetPlugInAutoStartOriginsFilteringOutEntriesAddedAfterTime();
-void APS5_VABI WKContextSetPrimaryWebsiteDataStore();
 void APS5_VABI WKCookieManagerDeleteAllCookies();
 void APS5_VABI WKCookieManagerSetHTTPCookieAcceptPolicy();
 void APS5_VABI WKPreferencesSetQTKitEnabled();

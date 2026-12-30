@@ -110,9 +110,12 @@ int main() {
             using enum NKWebKit::ObjectType;
             check("WKBundlePageGroupGetTypeID", sdkVersion, WKBundlePageGroupGetTypeID(), 125);
             check("WKMediaSessionMetadataGetTypeID", sdkVersion, WKMediaSessionMetadataGetTypeID(), 0);
+            check("a cookie manager", sdkVersion, NKWebKit::TypeID(CookieManager), NKWebKit::TypeID(ContextMenuListener) + 1);
+            check("the type after a cookie manager", sdkVersion, NKWebKit::TypeID(CustomHeaderFields), NKWebKit::TypeID(CookieManager) + 1);
             for (const auto later : {InspectorConfiguration, SpeechRecognitionPermissionCallback, MediaKeySystemPermissionCallback})
                 check("a type that 610 does not have", sdkVersion, NKWebKit::TypeID(later), 0);
         }
+        if (program != 0) check("a cookie manager", sdkVersion, NKWebKit::TypeID(NKWebKit::ObjectType::CookieManager), 0);
         const auto certificate = NKWebKit::Make<NKWebKit::CertificateInfo>();
         check("a certificate object", sdkVersion, WKGetTypeID(certificate.Get()), 4);
         const auto listener = NKWebKit::Make<NKWebKit::OpenPanelResultListener>();

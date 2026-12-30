@@ -145,6 +145,7 @@ enum class ObjectType : std::uint32_t {
     AccessibilityObject,
     MediaSessionMetadata,
     BundlePageGroup,
+    CookieManager,
 };
 
 class Object {

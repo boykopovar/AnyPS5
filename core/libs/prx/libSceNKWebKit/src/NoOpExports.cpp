@@ -89,9 +89,6 @@ void APS5_VABI WKContextSetPlugInAutoStartOrigins() {
 void APS5_VABI WKContextSetPlugInAutoStartOriginsFilteringOutEntriesAddedAfterTime() {
 }
 
-void APS5_VABI WKContextSetPrimaryWebsiteDataStore() {
-}
-
 void APS5_VABI WKCookieManagerDeleteAllCookies() {
 }
 

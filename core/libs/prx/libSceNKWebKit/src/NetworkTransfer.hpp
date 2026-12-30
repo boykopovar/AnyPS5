@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
+#include "prx/libSceNKWebKit/src/NetworkProxy.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -17,11 +18,14 @@ struct NetworkRequest {
     std::string address;
     std::vector<std::string> headers;
     std::chrono::seconds timeout;
+    NetworkProxy proxy = {};
+    std::string additionalRootCertificates = {};
 };
 
 class NetworkTransfer {
 public:
     struct Client {
+        std::function<void(const HttpResponse& response)> didArrive;
         std::function<void(HttpResponse response)> didReceiveResponse;
         std::function<void(std::vector<std::uint8_t> bytes)> didReceiveData;
         std::function<void(std::optional<LoadError> error)> didFinish;
@@ -33,6 +37,7 @@ public:
     ~NetworkTransfer();
 
     void Continue();
+    void Stop();
 
 private:
     struct State;

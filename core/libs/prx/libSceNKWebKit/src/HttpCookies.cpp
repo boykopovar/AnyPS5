@@ -162,17 +162,56 @@ bool KeepsPromiseOfName(const Cookie& cookie) {
     return !name.starts_with("__Host-") || (cookie.secure && Latin1Bytes(WebCoreAbi::View(cookie.path)) == "/" && IsEmpty(cookie.domain));
 }
 
+std::optional<Cookie> CookieFor(const WtfAbi::URL& url, std::string_view line) {
+    auto cookie = ReadCookie(line);
+    if (!cookie || !KeepsPromiseOfName(*cookie)) return std::nullopt;
+    if (IsEmpty(cookie->domain)) cookie->domain = StringOf(Lowered(Latin1Bytes(_ZNK3WTF3URL4hostEv(&url))));
+    if (IsEmpty(cookie->path)) cookie->path = _ZN7WebCore10CookieUtil17defaultPathForURLERKN3WTF3URLE(&url);
+    if (_ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&cookie->domain)) return std::nullopt;
+    return cookie;
+}
+
+template <typename TMatches>
+bool HasCookie(const WebCoreAbi::SessionCookieJar& jar, TMatches&& matches) {
+    const auto cookies = jar.allCookies();
+    return std::any_of(cookies.buffer, cookies.buffer + cookies.size, matches);
+}
+
+bool HasCookiesOfSite(const WebCoreAbi::SessionCookieJar& jar, const std::string& host) {
+    const auto name = StringOf(host);
+    if (host.empty() || _ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&name)) return false;
+    const auto registrable = _ZN7WebCore28topPrivatelyControlledDomainERKN3WTF6StringE(&name);
+    const auto site = IsEmpty(registrable) ? host : Latin1Bytes(WebCoreAbi::View(registrable));
+    return HasCookie(jar, [&](const Cookie& cookie) {
+        const auto domain = Latin1Bytes(WebCoreAbi::View(cookie.domain));
+        return domain == site || (!IsEmpty(registrable) && domain.ends_with("." + site));
+    });
+}
+
+bool ReplacesHiddenCookie(const WebCoreAbi::SessionCookieJar& jar, const Cookie& cookie) {
+    const auto isSame = [](const WtfAbi::String& text, const WtfAbi::String& other) { return Latin1Bytes(WebCoreAbi::View(text)) == Latin1Bytes(WebCoreAbi::View(other)); };
+    return HasCookie(jar, [&](const Cookie& stored) { return stored.httpOnly && isSame(stored.name, cookie.name) && isSame(stored.domain, cookie.domain) && isSame(stored.path, cookie.path); });
+}
+
 }  // namespace
 
 void StoreCookies(WebCoreAbi::SessionCookieJar& jar, const WtfAbi::URL& url, const HttpResponse& response) {
     for (const std::string_view header : response.headers) {
         if (!EqualsIgnoringAsciiCase(header.substr(0, kSetCookie.size()), kSetCookie)) continue;
-        auto cookie = ReadCookie(header.substr(kSetCookie.size()));
-        if (!cookie || !KeepsPromiseOfName(*cookie)) continue;
-        if (IsEmpty(cookie->domain)) cookie->domain = StringOf(Lowered(Latin1Bytes(_ZNK3WTF3URL4hostEv(&url))));
-        if (IsEmpty(cookie->path)) cookie->path = _ZN7WebCore10CookieUtil17defaultPathForURLERKN3WTF3URLE(&url);
-        if (!_ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&cookie->domain)) jar.addCookie(*cookie, url);
+        if (const auto cookie = CookieFor(url, header.substr(kSetCookie.size()))) jar.addCookie(*cookie, url);
     }
+}
+
+void StoreCookieOfProgram(NetworkSession& session, const std::string& hostname, std::u16string_view text) {
+    auto& jar = session.Cookies();
+    const auto address = ParseURL(hostname);
+    const auto policy = session.acceptPolicy;
+    const bool isAccepted = policy == CookieAcceptPolicy::Always || (policy == CookieAcceptPolicy::OnlyFromMainDocumentDomain && HasCookiesOfSite(jar, Lowered(address.host)));
+    if (!isAccepted || text.empty()) return;
+    std::string line;
+    for (const auto unit : text) line += unit <= 0xff ? static_cast<char>(unit) : '?';
+    const auto cookie = CookieFor(address.url, line);
+    if (cookie && !cookie->httpOnly && !ReplacesHiddenCookie(jar, *cookie)) jar.addCookie(*cookie, ParseURL("https://" + address.host).url);
 }
 
 std::string CookieHeader(const WebCoreAbi::SessionCookieJar& jar, const WtfAbi::URL& url) {

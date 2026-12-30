@@ -1,0 +1,27 @@
+# libSceNKWebKit
+
+## remove | `WKHTTPCookieStoreDeleteAllCookies` |
+
+## remove | `WKHTTPCookieStoreSetCookieForHostname` |
+
+## remove | `WKHTTPCookieStoreSetHTTPCookieAcceptPolicy` |
+
+## remove | `WKWebsiteDataStoreCreateNonPersistentDataStore` |
+
+## remove | `WKWebsiteDataStoreCreateWithConfiguration` |
+
+## remove | `WKWebsiteDataStoreDisableNetworkProxySettings` |
+
+## remove | `WKWebsiteDataStoreEnableCustomNetworkProxySettings` |
+
+## remove | `WKWebsiteDataStoreEnableDefaultNetworkProxySettings` |
+
+## remove | `WKWebsiteDataStoreGetHTTPCookieStore` |
+
+## remove | `WKWebsiteDataStoreSetAdditionalRootCA` |
+
+## add Functional
+
+- [Website data stores](../../../core/libs/prx/libSceNKWebKit/src/WebsiteDataStore.cpp) (libSceNKWebKit) - a data store keeps cookies and network settings only. A configured store reads its cookie file name and none of its other paths, limits and flags: there is no disk cache, no local storage and no database behind a page load here. Cookie files are not written: stores with the same cookie file share one jar in memory until the program ends. Below 6.00 the functions for cookies, proxy and certificates read the page lists of the contexts on the calling thread without a lock, as upstream: on another thread than the main one they can crash the program while pages are opened or closed. Not compared with a console module. Closes when: the cookie file and the caches of a store are kept on disk and compared with a console module.
+- [HTTP cookie stores](../../../core/libs/prx/libSceNKWebKit/src/HTTPCookieStore.cpp) (libSceNKWebKit) - which behaviour a program gets depends on its SDK version, which is our rule and not a measurement: below 6.00 the texts of 3.00 to 5.00, from 6.00 to 8.60 the one of 613, from 9.00 on the one of 616. The accept policies 0 and 2 store what the loads of a page bring, because a page load here is always one of the main document. A cookie that a program sets has the same limits as one of a page load. A cookie that replaces another one keeps its place among the cookies that a request sends, upstream moves it to the end. Closes when: compared with a console module.
+- [Network settings of a data store](../../../core/libs/prx/libSceNKWebKit/src/NetworkProxy.cpp) (libSceNKWebKit) - the default setting is no proxy, a proxy in the environment of the host is not used. The certificates that a program adds are put behind the certificate list of the console; without that list only the added ones count, while upstream ignores them then. From 6.00 on they also count for the loads of other stores until new ones replace them, as upstream, because all stores share one network process. Each load is checked with the present list; upstream before 9.00 goes on using an open connection after a change. An `https` proxy ends every load with the curl error 4, our libcurl supports none. The name and password of a proxy are decoded three times, as upstream; a space, `@`, `/`, `?` or `#` works here after one escape, upstream needs three. Client certificates, the network bandwidth and the disk cache of a store are missing. Closes when: compared with a console module.

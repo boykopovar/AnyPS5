@@ -197,3 +197,4 @@
 #include "prx/libSceNKWebKit/include/FloatRectFitExports.hpp"
 #include "prx/libSceNKWebKit/include/PatternExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
+#include "prx/libSceNKWebKit/include/WebsiteDataStoreExports.hpp"

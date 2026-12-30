@@ -93,9 +93,11 @@ public:
         for (auto& connection : connections) connection.join();
     }
 
-    void Serve(const std::string& path, std::deque<Reply> list) {
+    void Serve(const std::string& path, std::deque<Reply> list) { ServeTarget("/" + path, std::move(list)); }
+
+    void ServeTarget(const std::string& target, std::deque<Reply> list) {
         const std::lock_guard lock(mutex);
-        replies["/" + path] = std::move(list);
+        replies[target] = std::move(list);
     }
 
     void SendRest() {
@@ -183,7 +185,14 @@ inline Reply PartOf(std::string_view body, bool staysOpen) {
     return {"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\n\r\n" + std::string(body), staysOpen};
 }
 
+inline void TurnOnce() {
+    WKRunLoopCallOnMainThread([](void*) APS5_VABI { WKRunLoopStopMain(); }, nullptr);
+    WKRunLoopRunMain();
+}
+
 struct NetworkScene : Scene {
+    using Scene::Scene;
+
     void LoadURL(const std::string& address) {
         const Owned addressRef(WKURLCreateWithUTF8CString(FullAddress(address).c_str()));
         WKPageLoadURL(page, addressRef.Get());
@@ -241,6 +250,11 @@ struct NetworkScene : Scene {
         client.didChangeIsLoading = [](const void* clientInfo) APS5_VABI { SceneOf(clientInfo).events += "\nloading"; };
         client.didChangeNetworkRequestsInProgress = [](const void* clientInfo) APS5_VABI { SceneOf(clientInfo).events += "\nnetwork"; };
         WKPageSetPageStateClient(page, &client.base);
+    }
+
+    void EndAndLoad(const std::string& address) {
+        WKPageTerminate(page);
+        LoadURL(address);
     }
 
     static std::string FullAddress(const std::string& address) { return address.find(':') == std::string::npos ? server->root + address : address; }
