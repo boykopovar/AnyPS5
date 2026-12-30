@@ -300,7 +300,11 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             }
             case 'd':
             case 'e': {
-                while (*b == ' ') ++b;
+                if (*f == 'e' && *b != ' ' && std::isspace(static_cast<unsigned char>(*b))) {
+                    ++b;
+                } else {
+                    while (*b == ' ') ++b;
+                }
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 1, 31, val)) return nullptr;
                 tm.tm_mday = val;

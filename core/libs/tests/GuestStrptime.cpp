@@ -296,6 +296,11 @@ static void TestWhitespaceAndRemainder() {
     Require(tm.tm_year == 126);
     Require(tm.tm_mon == 10);
     Require(tm.tm_mday == 23);
+
+    rem = strptime_nid_postfix("\t7 Mar 2025, 11:22", "%e %b %Y", &tm);
+    Require(rem != nullptr && std::strcmp(rem, ", 11:22") == 0);
+    Require(tm.tm_mday == 7 && tm.tm_mon == 2 && tm.tm_year == 125);
+    Require(strptime_nid_postfix("\t 7", "%e", &tm) == nullptr);
 }
 
 static void TestModifiersAndEscapes() {
