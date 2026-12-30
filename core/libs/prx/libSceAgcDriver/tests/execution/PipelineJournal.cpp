@@ -2361,6 +2361,7 @@ int main(int argc, char** argv) {
                 release.set_value();
                 flush.get();
                 Require(mismatched && !early && finished->load(), "flushing the inputs skipped an accepted callback after a device mismatch");
+                Require(std::filesystem::remove(marker), "the marker of the cut tail was not retained");
                 const auto matched = AgcDriver::Tools::CheckPipelineInputs({path, PipelineJournalPath()});
                 Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input does not match the journal this build wrote");
                 return 0;
