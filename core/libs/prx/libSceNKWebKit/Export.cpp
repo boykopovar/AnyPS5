@@ -1652,10 +1652,6 @@ int APS5_VABI _ZN7WebCore11RemoteFrameC2EONS_21GlobalFrameIdentifierE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore33validateCrossOriginResourcePolicyERKNS_14SecurityOriginERKN3WTF3URLERKNS_16ResourceResponseE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore16WebSocketChannelC2ERNS_8DocumentERNS_22WebSocketChannelClientERNS_14SocketProviderE() {
     NotImplemented_nid_no_patch(__func__);
 }
