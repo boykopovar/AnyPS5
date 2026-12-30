@@ -268,7 +268,14 @@ std::size_t BytesOf(const Shape& shape) {
     return static_cast<std::size_t>(Graphics::DescribeSurface(Resource(shape, 0, Format32UInt)).guestBytes);
 }
 
-void Upload(AgcDriver::VulkanDevice& device, const Shape& shape) {
+bool Available(bool available, const std::string& what) {
+    if (available) return true;
+    Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "storage padding blocks: this case requires " + what);
+    std::printf("skipped, %s are unavailable\n", what.c_str());
+    return false;
+}
+
+bool Upload(AgcDriver::VulkanDevice& device, const Shape& shape) {
     const GuestBlock block(BytesOf(shape));
     Surface surface(device, shape, block.Address());
     const auto image = surface.Create();
@@ -286,9 +293,10 @@ void Upload(AgcDriver::VulkanDevice& device, const Shape& shape) {
     const auto expected = surface.Read(*surface.Create());
     Require(expected != first, "storage padding blocks: the processor stores changed no texel");
     Require(surface.Read(*image) == expected, "storage padding blocks: the image differs from one made from the same memory");
+    return true;
 }
 
-void WriteBack(AgcDriver::VulkanDevice& device, const Shape& shape) {
+bool WriteBack(AgcDriver::VulkanDevice& device, const Shape& shape) {
     const GuestBlock block(BytesOf(shape));
     Surface surface(device, shape, block.Address());
     const auto image = surface.Create();
@@ -300,19 +308,17 @@ void WriteBack(AgcDriver::VulkanDevice& device, const Shape& shape) {
     for (const auto unit : surface.Visible()) surface.Flush(unit, 1);
     surface.RequireStored(before, surface.Visible(), surface.Texels());
     Require(!image->Dirty(), "storage padding blocks: flushing every unit left the image pending");
+    return true;
 }
 
-void WriteBackAcrossSlabs(AgcDriver::VulkanDevice& device, const Shape& shape) {
-    if (!Graphics::UnitShadowEnabled()) return;
+bool WriteBackAcrossSlabs(AgcDriver::VulkanDevice& device, const Shape& shape) {
+    if (!Available(Graphics::UnitShadowEnabled(), "unit shadows")) return false;
     const auto bytes = BytesOf(shape);
     constexpr std::size_t Reserved = std::size_t{20} << 20u;
     const GuestBlock block(Reserved);
     Surface probe(device, shape, block.Address());
     const auto* import = probe.Import(block.Address(), Reserved);
-    if (import == nullptr) {
-        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "storage padding blocks: the guest block has no host import");
-        return;
-    }
+    if (!Available(import != nullptr, "host imports")) return false;
     const auto boundary = Graphics::SlabBoundary(*import, block.Address() + bytes);
     Require(boundary + bytes <= block.Address() + Reserved, "storage padding blocks: the guest block holds no slab boundary");
     Surface surface(device, shape, boundary - probe.Empty().front() * UnitBytes);
@@ -323,13 +329,15 @@ void WriteBackAcrossSlabs(AgcDriver::VulkanDevice& device, const Shape& shape) {
     surface.Flush(0, surface.Units());
     Require(StorageTexture::SlabRetiles() != retiles, "storage padding blocks: no window was retiled into the slabs");
     surface.RequireStored(before, surface.Visible(), surface.Texels());
+    return true;
 }
 
-void Borrow(AgcDriver::VulkanDevice& device, const Shape& shape) {
+bool Borrow(AgcDriver::VulkanDevice& device, const Shape& shape) {
     const GuestBlock block(BytesOf(shape));
     Surface surface(device, shape, block.Address());
     const auto image = surface.Create();
     const auto alias = surface.Create(Format32Float);
+    if (!Available(surface.Import(block.Address(), BytesOf(shape)) != nullptr, "host imports")) return false;
     const auto before = surface.Snapshot();
     surface.ClearAndMark(*alias);
     for (const auto unit : surface.Visible()) surface.Flush(unit, 1);
@@ -340,6 +348,7 @@ void Borrow(AgcDriver::VulkanDevice& device, const Shape& shape) {
     surface.Refresh(*image);
     surface.Flush(0, surface.Units());
     surface.RequireStored(before, surface.Visible(), surface.Texels());
+    return true;
 }
 
 }
@@ -348,19 +357,23 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        if (context.driverId == VK_DRIVER_ID_MESA_LLVMPIPE) Graphics::SetImportWatch(context, Graphics::ImportWatch::Watch);
         struct Check {
             const char* name;
-            void (*run)(AgcDriver::VulkanDevice&, const Shape&);
+            bool (*run)(AgcDriver::VulkanDevice&, const Shape&);
             bool planarOnly;
         };
         constexpr std::array Checks{Check{"upload", &Upload, false}, Check{"write-back", &WriteBack, false}, Check{"write-back across slabs", &WriteBackAcrossSlabs, true}, Check{"borrow", &Borrow, false}};
         std::size_t failed = 0;
+        std::size_t skipped = 0;
         for (const auto& check : Checks) {
             for (const auto& shape : Shapes) {
                 if (check.planarOnly && shape.depth > 1u) continue;
                 try {
-                    check.run(*device, shape);
-                    std::printf("passed: %s, %s\n", check.name, shape.name);
+                    const bool ran = check.run(*device, shape);
+                    if (!ran) ++skipped;
+                    std::printf("%s: %s, %s\n", ran ? "passed" : "not run", check.name, shape.name);
                 } catch (const std::exception& error) {
                     ++failed;
                     std::printf("failed: %s, %s: %s\n", check.name, shape.name, error.what());
@@ -368,7 +381,8 @@ int main() {
                 std::fflush(stdout);
             }
         }
-        return failed == 0 ? 0 : 1;
+        if (failed != 0) return 1;
+        return skipped == 0 ? 0 : VulkanTestSkipped;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
