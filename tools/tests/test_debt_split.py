@@ -732,6 +732,63 @@ class SplitMarkdownTests(unittest.TestCase):
         self.assertEqual(debt_split.render_index(index), f"### Build\n\n{example}\n\nA separate note.\n")
         self.assertEqual(files, {"libSceA": {"Build": [A_STUB.replace("../../", "../../../")]}})
 
+    def test_lazy_prose_with_block_like_prefixes(self):
+        for line in (" <5 ms delay", " #hashtag is unsupported", " <https://example.org>", " ####### text", " | is prose"):
+            with self.subTest(line=line):
+                entry = A_STUB + "\n" + line
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+        for line in (" # Heading", " <div>", " <!-- note -->"):
+            with self.subTest(line=line):
+                index, _, _ = debt_split.split("### Build\n" + A_STUB + "\n" + line)
+                self.assertIn(("text", line), index)
+
+    def test_nested_paragraph_keeps_its_lazy_continuation(self):
+        for nested in ("- nested text", "1. nested text", "> quoted text", "- > quoted text"):
+            with self.subTest(nested=nested):
+                entry = A_STUB + "\n  " + nested + "\n continuation"
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+
+    def test_entry_fence_ends_before_the_next_section(self):
+        for marker, indent in (("- ", "  "), ("-   ", "    ")):
+            with self.subTest(marker=marker):
+                example = marker + "```md\n" + indent + A_STUB + "\n" + indent + "```"
+                text = f"### Build\n{example}\nA note\n### Runtime\n{B_STUB}\n"
+                index, files, order = debt_split.split(text)
+                self.assertIn(("entry", example), index)
+                self.assertEqual(order, ["Build", "Runtime"])
+                self.assertEqual(files, {"libSceB": {"Runtime": [B_STUB.replace("../../", "../../../")]}})
+
+    def test_nested_fences_keep_sample_links_literal(self):
+        for marker in ("- ", "1. "):
+            with self.subTest(marker=marker):
+                indent = " " * (2 + len(marker))
+                example = f"  {marker}~~~md\n{indent}{B_STUB}\n{indent}~~~"
+                entry = A_STUB + "\n" + example
+                moved = A_STUB.replace("../../", "../../../") + "\n" + example
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1], {"libSceA": {"Build": [moved]}})
+
+        example = "\n  -     " + B_STUB
+        moved = A_STUB.replace("../../", "../../../") + example
+        self.assertEqual(debt_split.split("### Build\n" + A_STUB + example)[1], {"libSceA": {"Build": [moved]}})
+
+    def test_list_fence_preserves_following_headings(self):
+        for marker in ("+ ", "* ", "1. "):
+            with self.subTest(marker=marker):
+                text = f"### Build\n{marker}~~~md\n   ### Example\n   ~~~\nA note\n### Later\n"
+                self.assertEqual(debt_split.sections_of(text), ["Build", "Later"])
+
+    def test_code_span_stops_at_a_paragraph_break(self):
+        link = "[libSceB](../../core/libs/prx/libSceB/Export.cpp)"
+        for blank in ("", "  ", "\t"):
+            with self.subTest(blank=blank):
+                entry = f"- Literal `\n{blank}\n  {link} and `"
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceB": {"Build": [entry.replace("../../", "../../../")]}})
+        sample = f"- Example `\n  {link} and `"
+        self.assertEqual(debt_split.split("### Build\n" + sample)[1], {})
+
     def test_wrapped_entry_ends_at_the_next_markdown_block(self):
         wrapped = "- The pending change affects\n" + A_STUB[2:] + "\nwhen the flag is set."
         cases = ((wrapped, " > A separate note"), (wrapped, "***"),

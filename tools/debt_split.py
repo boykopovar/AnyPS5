@@ -11,7 +11,7 @@ from itertools import groupby
 from pathlib import Path
 
 from check_conventions import (
-    BLOCK_START, DEBT as INDEX, LIST_ITEM, debt_name, fenced_lines, indented_code_lines, link_syntax,
+    BLOCK_START, DEBT as INDEX, FENCE, LIST_ITEM, debt_name, indented_code_lines, link_syntax,
 )
 
 DEBT_DIR = "docs/dev/debt"
@@ -20,9 +20,21 @@ THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}[ \t]*")
 LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
 
 
-def paragraph_line(line):
+def paragraph_line(line, *, nested=False):
     content = line.lstrip()
-    return (bool(content) and not content.startswith(("<", "|"))
+    if nested:
+        while not THEMATIC_BREAK.fullmatch(content):
+            marker = LIST_ITEM.match(content) or re.match(r">[ \t]?", content)
+            if not marker:
+                break
+            if marker.re is LIST_ITEM and len(marker[3]) > 4:
+                return False
+            content = content[marker.end():].lstrip()
+    if content.startswith("#"):
+        return not re.match(r"#{1,6}(?:[ \t]|$)", content)
+    if content.startswith("<"):
+        return not re.match(r"<(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]|/?>|$))", content)
+    return (bool(content) and not (content.startswith("|") and "|" in content[1:])
             and not BLOCK_START.match(content) and not THEMATIC_BREAK.fullmatch(content))
 
 
@@ -34,6 +46,39 @@ def entry_content(line):
     return " " * width, expanded[width:]
 
 
+def list_fences(lines):
+    fenced = {}
+    columns = [0]
+    closing = None
+    for number, line in enumerate(lines, 1):
+        expanded = line.expandtabs(4)
+        if closing and (not line.strip() or expanded.startswith(" " * columns[-1])):
+            fenced[number] = start
+            if closing.fullmatch(expanded[columns[-1]:]):
+                closing = None
+            continue
+        closing = None
+        if not line.strip():
+            continue
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        while indent < columns[-1]:
+            columns.pop()
+        content = expanded[columns[-1]:]
+        while (item := LIST_ITEM.match(content)) and not THEMATIC_BREAK.fullmatch(content):
+            if len(item[3]) > 4:
+                fenced[number] = number
+                break
+            width = item.end() if item[3] else item.end(2) + 1
+            columns.append(columns[-1] + width)
+            content = content[width:]
+        match = FENCE.match(content)
+        if match and (match[1][0] == "~" or "`" not in content[match.end():]):
+            start = number
+            fenced[number] = start
+            closing = re.compile(r" {0,3}" + match[1][0] + "{" + str(len(match[1])) + r",}[ \t]*")
+    return fenced
+
+
 def parse(text):
     items = []
     section = None
@@ -41,21 +86,22 @@ def parse(text):
     block = None
     blanks = []
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    fenced = fenced_lines(text)
+    lines = text.removesuffix("\n").split("\n")
+    fenced = list_fences(lines)
     indented = indented_code_lines(text)
-    for number, line in enumerate(text.removesuffix("\n").split("\n"), 1):
-        if number in fenced and block is not None and not blanks:
-            block[2].append(line)
+    for number, line in enumerate(lines, 1):
+        if fenced.get(number, number) != number:
+            items[-1][2].append(line)
             continue
         heading = HEADING.match(line)
         if heading:
             section = heading[2] if len(heading[1]) == 3 else section
             current = block = None
             items.append(["heading", section, [line]])
-        elif line.startswith("- ") and not THEMATIC_BREAK.fullmatch(line):
+        elif line.startswith(("- ", "-\t")) and not THEMATIC_BREAK.fullmatch(line):
             current = ["entry", section, [line]]
             indent, first = entry_content(line)
-            paragraph = not first.startswith("    ") and paragraph_line(first)
+            paragraph = not first.startswith("    ") and paragraph_line(first, nested=True)
             block = None
             items.append(current)
             blanks = []
@@ -65,7 +111,7 @@ def parse(text):
                           or (not blanks and paragraph and paragraph_line(line))):
             current[2] += blanks + [line]
             indented_code = (blanks or not paragraph) and line.expandtabs(4).startswith(indent + "    ")
-            paragraph = not indented_code and paragraph_line(line)
+            paragraph = not indented_code and paragraph_line(line, nested=True)
             blanks = []
         else:
             current = None
@@ -86,14 +132,14 @@ def parse(text):
 def markdown_blocks(text):
     lines = text.splitlines(keepends=True)
     content = [line.rstrip("\r\n") for line in lines]
-    if content and content[0].startswith("- "):
+    literal = set(list_fences(content))
+    if content and content[0].startswith(("- ", "-\t")):
         indent, content[0] = entry_content(content[0])
         content[1:] = [line.expandtabs(4).removeprefix(indent) for line in content[1:]]
-    literal = fenced_lines("\n".join(content))
     for number in literal:
         content[number - 1] = ""
     literal.update(indented_code_lines("\n".join(content)))
-    for code, group in groupby(enumerate(lines, 1), lambda item: item[0] in literal):
+    for code, group in groupby(enumerate(lines, 1), lambda item: item[0] in literal or not item[1].strip()):
         yield code, "".join(line for _, line in group)
 
 
