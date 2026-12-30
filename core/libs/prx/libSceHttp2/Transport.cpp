@@ -61,6 +61,7 @@ constexpr int GoawayReceived = static_cast<int>(0x817b120a);
 constexpr int StreamReset = static_cast<int>(0x817b122a);
 constexpr std::uint32_t MeasuredStreamErrors = 13;
 constexpr int NetworkError = static_cast<int>(0x80431063);
+constexpr int UnsupportedScheme = static_cast<int>(0x817B1061);
 constexpr std::array<int, 7> HandshakeFailures{
     static_cast<int>(0x8095f00b), static_cast<int>(0x8095f00c), static_cast<int>(0x8095f00d), static_cast<int>(0x8095f010),
     static_cast<int>(0x8095170d), static_cast<int>(0x80951d78), static_cast<int>(0x80410136)};
@@ -150,9 +151,21 @@ struct Url {
     bool secure = true;
 };
 
+bool Secure(std::string_view url) {
+    return url.size() >= 8 && Lower(std::string(url.substr(0, 8))) == "https://";
+}
+
+bool Plain(std::string_view url) {
+    return url.size() >= 7 && Lower(std::string(url.substr(0, 7))) == "http://";
+}
+
+bool SupportedScheme(std::string_view url) {
+    return Secure(url) || Plain(url);
+}
+
 Url Parse(std::string_view text) {
-    const bool secure = text.size() >= 8 && Lower(std::string(text.substr(0, 8))) == "https://";
-    Require(secure || (text.size() >= 7 && Lower(std::string(text.substr(0, 7))) == "http://"), "sceHttp2: unsupported URL scheme");
+    const bool secure = Secure(text);
+    Require(secure || Plain(text), "sceHttp2: unsupported URL scheme");
     for (const unsigned char c : text) Require(c > 0x20 && c != 0x7f, "sceHttp2: invalid URL character");
     text.remove_prefix(secure ? 8 : 7);
     const auto end = text.find_first_of("/?#");
@@ -379,6 +392,7 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
 
 struct Request::State {
     const int id;
+    const bool supportedScheme;
     Url url;
     const int version;
     bool useHttp2 = false;
@@ -444,7 +458,7 @@ struct Request::State {
     bool ignoresTotalTimeout = false;
 
     State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target, bool ignoresOverallTimeout)
-        : id(id), url(Parse(target)), version(version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
+        : id(id), supportedScheme(SupportedScheme(target)), url(supportedScheme ? Parse(target) : Url{}), version(version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
         Require(!method.empty() && nghttp2_check_method(reinterpret_cast<const std::uint8_t*>(method.data()), method.size()),
             "sceHttp2CreateRequestWithURL: invalid method");
         Require(version >= 1 && version <= 3, "sceHttp2: unsupported version");
@@ -1296,6 +1310,7 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
+        if (!state->supportedScheme) state->Raise(UnsupportedScheme, "sceHttp2: unsupported URL scheme");
         if (disconnected) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
