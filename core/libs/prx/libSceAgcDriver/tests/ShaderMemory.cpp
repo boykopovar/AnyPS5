@@ -9648,7 +9648,7 @@ void verifyBindlessLazyTableColumns() {
     const auto again = CompileTable(request);
     const auto againAfter = ResourceMaterializer::TableReuse();
     require(layoutOnlyEnabled ? againAfter.layoutShared > after.layoutShared : againAfter.layoutShared == after.layoutShared, "bindless lazy tables: a repeated capture did not reuse each layout-only column");
-    require(again.result->bindlessTables == compiled.result->bindlessTables, "bindless lazy tables: the reused capture changed the bindless registrations");
+    require(std::ranges::equal(again.result->bindlessTables, compiled.result->bindlessTables), "bindless lazy tables: the reused capture changed the bindless registrations");
     auto disabledRequest = request;
     disabledRequest.target.bindlessImages = false;
     const auto disabledBefore = ResourceMaterializer::TableReuse();

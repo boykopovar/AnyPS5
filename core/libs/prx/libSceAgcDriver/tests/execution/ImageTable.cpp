@@ -4686,7 +4686,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     result.vertexHeap = vertexResult.bindlessHeap;
     result.pixelHeap = pixelResult.bindlessHeap;
     result.pixelTableRegistrations = pixelResult.bindlessTables.size();
-    result.pixelTables = pixelResult.bindlessTables;
+    result.pixelTables = pixelResult.bindlessTables.Values();
     ForEachSpirvInstruction(pixelResult.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t>) {
         if (opcode == SpirvQuadBroadcast) ++result.quadBroadcasts;
     });
