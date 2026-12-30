@@ -35,6 +35,14 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_optional_frame_times(self):
+        text = section("Run")
+        data = report("stop-none.json")
+        self.assertNotIn("Frame times:", render(data))
+        self.assertIn(summary_line(data, "Rendering"), text)
+        self.assertRegex(text, r"`frameMs` and `longestFrameMs`[^.]*optional")
+        self.assertIn("`Frame times` line", text)
+
     def test_report_duration(self):
         text = section("Run")
         data = report("stop-none.json")

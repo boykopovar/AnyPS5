@@ -77,6 +77,8 @@ The run ID and commit are checked only against their hexadecimal patterns. The r
 
 The summary pairs the furthest stage with the total run time. In `stop-none.json`, `Progress: presents after 312.4 seconds` means the run lasted 312.4 seconds. The first frame was presented at 9.3 seconds (`milestones.firstPresent`), and the window used to calculate average FPS lasted 303.1 seconds (`fpsWindowSeconds`).
 
+The same example shows `Rendering: 12580 frames, 41.50 average FPS` without a `Frame times` line. The fields `frameMs` and `longestFrameMs` are optional in version 1. The summary shows whichever measurements are available and omits the line if both fields are absent or `null`.
+
 | Field | Meaning |
 |---|---|
 | `seconds` | Total elapsed time in seconds from the start of the run. |
