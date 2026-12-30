@@ -512,7 +512,8 @@ void* const NpCondVtable[] = {
 };
 
 void RequireMutexInit(const NpMutexObject* self, const char* function) {
-    if (!self->isInit) GuestFault_nid_no_patch(function);
+    NpMutexObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || !local.isInit) GuestFault_nid_no_patch(function);
 }
 
 void RequireMutexResult(int result, const char* function) {
@@ -1992,9 +1993,8 @@ int APS5_VABI _ZN3sce2np9Semaphore6SignalEv(NpSemaphoreObject* self) {
     return NpResult(sceNpSignalSema(local.sema));
 }
 void APS5_VABI _ZN3sce2np5MutexC1Ev(NpMutexObject* self) {
-    self->vtable = &NpMutexVtable[2];
-    self->mutex = nullptr;
-    self->isInit = false;
+    const NpMutexObject local{&NpMutexVtable[2], nullptr, false};
+    StoreObjectBytes(self, &local, sizeof(local), __func__);
 }
 
 void APS5_VABI _ZN3sce2np5MutexC2Ev(NpMutexObject* self) {
@@ -2002,11 +2002,14 @@ void APS5_VABI _ZN3sce2np5MutexC2Ev(NpMutexObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np5Mutex4dtorEv(NpMutexObject* self) {
-    if (self->isInit) scePthreadMutexDestroy(&self->mutex);
+    NpMutexObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.isInit) scePthreadMutexDestroy(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex)));
 }
 
 void APS5_VABI _ZN3sce2np5MutexD1Ev(NpMutexObject* self) {
-    self->vtable = &NpMutexVtable[2];
+    const void* const* vtable = &NpMutexVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, vtable), &vtable, sizeof(vtable), __func__);
     _ZN3sce2np5Mutex4dtorEv(self);
 }
 
@@ -2015,31 +2018,41 @@ void APS5_VABI _ZN3sce2np5MutexD2Ev(NpMutexObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np5MutexD0Ev(NpMutexObject* self) {
-    self->vtable = &NpMutexVtable[2];
-    if (self->isInit) sceNpMutexDestroy(&self->mutex);
+    NpMutexObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    local.vtable = &NpMutexVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, vtable), &local.vtable, sizeof(local.vtable), __func__);
+    if (local.isInit) sceNpMutexDestroy(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex)));
     _ZN3sce2np6ObjectdlEPv(self);
 }
 
 void APS5_VABI _ZN3sce2np5Mutex4ctorEv(NpMutexObject* self) {
-    self->isInit = false;
+    const bool isInit = false;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, isInit), &isInit, sizeof(isInit), __func__);
 }
 
 int APS5_VABI _ZN3sce2np5Mutex4InitEPKcj(NpMutexObject* self, const char* name, std::uint32_t flags) {
-    if (self->isInit) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpMutexInit(&self->mutex, name, flags & 1);
+    NpMutexObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.isInit) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpMutexInit(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex)), name, flags & 1);
     if (result < 0) return result;
-    self->isInit = true;
+    const bool isInit = true;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, isInit), &isInit, sizeof(isInit), __func__);
     return 0;
 }
 
 void APS5_VABI _ZN3sce2np5Mutex7DestroyEv(NpMutexObject* self) {
-    if (self->isInit) sceNpMutexDestroy(&self->mutex);
-    self->isInit = false;
+    NpMutexObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.isInit) sceNpMutexDestroy(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex)));
+    const bool isInit = false;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, isInit), &isInit, sizeof(isInit), __func__);
 }
 
 bool APS5_VABI _ZN3sce2np5Mutex7TryLockEv(NpMutexObject* self) {
     RequireMutexInit(self, "sce::np::Mutex::TryLock");
-    const int result = sceNpMutexTryLock(&self->mutex);
+    const int result = sceNpMutexTryLock(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex)));
     if (result == NP_ERROR_MUTEX_BUSY) return false;
     RequireMutexResult(result, "sce::np::Mutex::TryLock");
     return true;
@@ -2047,12 +2060,12 @@ bool APS5_VABI _ZN3sce2np5Mutex7TryLockEv(NpMutexObject* self) {
 
 void APS5_VABI _ZN3sce2np5Mutex4LockEv(NpMutexObject* self) {
     RequireMutexInit(self, "sce::np::Mutex::Lock");
-    RequireMutexResult(sceNpMutexLock(&self->mutex), "sce::np::Mutex::Lock");
+    RequireMutexResult(sceNpMutexLock(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex))), "sce::np::Mutex::Lock");
 }
 
 void APS5_VABI _ZN3sce2np5Mutex6UnlockEv(NpMutexObject* self) {
     RequireMutexInit(self, "sce::np::Mutex::Unlock");
-    RequireMutexResult(sceNpMutexUnlock(&self->mutex), "sce::np::Mutex::Unlock");
+    RequireMutexResult(sceNpMutexUnlock(reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpMutexObject, mutex))), "sce::np::Mutex::Unlock");
 }
 
 void APS5_VABI _ZN3sce2np4CondC1Ev(NpCondObject* self) {
