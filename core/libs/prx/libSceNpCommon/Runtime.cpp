@@ -763,6 +763,11 @@ NpAllocator GuestAllocator(const void* allocator, const char* function) {
     return callbacks;
 }
 
+NpAllocator* EmbeddedAllocator(NpAllocatorEx* allocator) {
+    if (allocator == nullptr) return nullptr;
+    return reinterpret_cast<NpAllocator*>(reinterpret_cast<std::uintptr_t>(allocator) + offsetof(NpAllocatorEx, allocator));
+}
+
 void* AllocateObject(std::size_t size, NpAllocator* allocator) {
     constexpr const char* Function = "sce::np::Object::operator new";
     const NpAllocator callbacks = GuestAllocator(allocator, Function);
@@ -1156,7 +1161,7 @@ NpAllocatorEx* APS5_VABI sceNpGlobalHeapGetAllocatorExPtr(void) {
 }
 
 NpAllocator* APS5_VABI _sceNpAllocatorExConvertAllocator(NpAllocatorEx* allocator) {
-    return &allocator->allocator;
+    return EmbeddedAllocator(allocator);
 }
 
 void* APS5_VABI _sceNpAllocatorExMalloc(NpAllocatorEx* allocator, std::size_t size) {
@@ -1316,11 +1321,11 @@ void APS5_VABI _ZN3sce2np6ObjectdaEPvR14SceNpAllocator(void* object, NpAllocator
 }
 
 void* APS5_VABI _ZN3sce2np6ObjectnwEmR16SceNpAllocatorEx(std::size_t size, NpAllocatorEx* allocator) {
-    return AllocateObject(size, &allocator->allocator);
+    return AllocateObject(size, EmbeddedAllocator(allocator));
 }
 
 void* APS5_VABI _ZN3sce2np6ObjectnaEmR16SceNpAllocatorEx(std::size_t size, NpAllocatorEx* allocator) {
-    return AllocateObject(size, &allocator->allocator);
+    return AllocateObject(size, EmbeddedAllocator(allocator));
 }
 
 void APS5_VABI _ZN3sce2np6ObjectdlEPvR16SceNpAllocatorEx(void* object, NpAllocatorEx*) {
