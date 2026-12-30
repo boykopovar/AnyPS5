@@ -36,7 +36,11 @@ public:
     bool Open(const std::string& path) {
         if (file.open(file.object_ptr, path.c_str()) < 0) return false;
         opened = true;
-        size = file.size(file.object_ptr);
+        return OpenWithSize(file.size(file.object_ptr));
+    }
+
+    bool OpenWithSize(std::uint64_t length) {
+        size = length;
         if (size > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return false;
         auto* buffer = static_cast<std::uint8_t*>(av_malloc(BufferSize));
         if (!buffer) return false;
