@@ -380,9 +380,31 @@ void UnmappedSendRequest(int tmpl) {
     auto* const unmapped = reinterpret_cast<const void*>(0x20);
     RequireErrno(sceHttp2SendRequest(request, unmapped, 8), invalidValue);
     RequireErrno(sceHttp2SendRequestAsync(request, unmapped, 8, nullptr, nullptr), invalidValue);
+    Require(sceHttp2SetTimeOut(request, 500000) == 0);
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == notConnected);
     std::array<char, 8> payload{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
     Require(sceHttp2SendRequest(request, payload.data(), payload.size()) == 0);
     Require(sceHttp2DeleteRequest(request) == 0);
+#ifdef _WIN32
+    _putenv("APS5_NET_DISCONNECTED=1");
+#else
+    setenv("APS5_NET_DISCONNECTED", "1", 1);
+#endif
+    const int offline = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/offline-body", 8);
+    Require(offline > 0);
+    RequireErrno(sceHttp2SendRequestAsync(offline, unmapped, 8, nullptr, nullptr), invalidValue);
+    Require(sceHttp2SetTimeOut(offline, 500000) == 0);
+    Require(sceHttp2WaitAsync(offline, &result, nullptr, nullptr) == notConnected);
+    Require(sceHttp2SendRequestAsync(offline, payload.data(), payload.size(), nullptr, nullptr) == 0);
+    Require(sceHttp2WaitAsync(offline, &result, nullptr, nullptr) == 0);
+    Require(result.req_id == offline && result.event_type == 0 && result.result == static_cast<int>(0x80431063));
+    Require(sceHttp2DeleteRequest(offline) == 0);
+#ifdef _WIN32
+    _putenv("APS5_NET_DISCONNECTED=");
+#else
+    unsetenv("APS5_NET_DISCONNECTED");
+#endif
 }
 
 struct SynchronizedBodyServer {

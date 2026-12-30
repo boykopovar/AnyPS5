@@ -779,6 +779,38 @@ struct AsyncPhases {
     }
 };
 
+struct AsyncQueue {
+    KernelEqueue eq = 0;
+    int tag = 0;
+    Http2AsyncOption option{};
+    explicit AsyncQueue(int request) {
+        Require(sceKernelCreateEqueue(&eq, "http2-async") == 0, "async equeue");
+        Require(sceKernelAddUserEventEdge(eq, request) == 0, "async user event");
+        option.equeue = eq;
+        option.user_event_id = request;
+        option.user_data = &tag;
+    }
+    AsyncQueue(const AsyncQueue&) = delete;
+    AsyncQueue& operator=(const AsyncQueue&) = delete;
+    ~AsyncQueue() {
+        Require(sceKernelDeleteUserEvent(eq, option.user_event_id) == 0, "delete async user event");
+        Require(sceKernelDeleteEqueue(eq) == 0, "delete async equeue");
+    }
+    void ExpectEvent() {
+        KernelEvent event{};
+        int count = 0;
+        const KernelUseconds timeout = 10000000;
+        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1, "async event");
+        Require(event.ident == static_cast<std::uintptr_t>(option.user_event_id) && event.udata == option.user_data, "async event payload");
+    }
+    void ExpectNoEvent() {
+        KernelEvent event{};
+        int count = 0;
+        const KernelUseconds timeout = 200000;
+        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) != 0, "deleted request drops completion");
+    }
+};
+
 void AsyncDeletionPublicationRace(int ssl, AsyncPhase deletion = AsyncPhase::Deleting) {
     std::fprintf(stderr, "HTTP2 resolved wait during deletion phase %d\n", static_cast<int>(deletion));
     Server server(Mode::StallResponse);
@@ -898,6 +930,78 @@ void AsyncWorkerStartFailure(int ssl, bool read) {
     else server.Join();
 }
 
+void AsyncSendSubmission(int ssl) {
+    std::fprintf(stderr, "HTTP2 async send submission scenario\n");
+    constexpr int busy = static_cast<int>(0x817b1021);
+    constexpr int networkError = static_cast<int>(0x80431063);
+    {
+        Server server(Mode::StallResponse);
+        Client client(ssl);
+        client.Create(server.Url(), "POST", 4);
+        AsyncQueue queue(client.request);
+        const std::array<char, 4> body{'b', 'o', 'd', 'y'};
+        Require(sceHttp2SendRequestAsync(client.request, body.data(), body.size(), &queue.option, nullptr) == 0, "in-flight async send submission");
+        server.WaitStage(2);
+        Require(sceHttp2SendRequestAsync(client.request, body.data(), body.size(), &queue.option, nullptr) == busy, "second async send while in flight is busy");
+        queue.ExpectNoEvent();
+        server.Release();
+        queue.ExpectEvent();
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "in-flight async send completion");
+        Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "in-flight async send result");
+        std::uint32_t poll = 0;
+        Http2AsyncResult extra{};
+        Require(sceHttp2WaitAsync(client.request, &extra, &poll, nullptr) == static_cast<int>(0x817b1065), "busy submission queues no extra completion");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete in-flight async send request");
+        server.Join();
+    }
+    {
+        Client client(ssl);
+        client.Create("http://127.0.0.1:1/busy", "POST", 0);
+        AsyncPhases phases(client.request);
+        const char byte = 'x';
+        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "queued-failure async send submission");
+        phases.Wait(AsyncPhase::Published);
+        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == busy, "second async send while completion queued is busy");
+        Http2AsyncResult result{};
+        Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "queued async send failure reaches waiter");
+        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "busy clears after wait consumes completion");
+        phases.Wait(AsyncPhase::Published, 2);
+        Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "second queued async send failure reaches waiter");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete queued-failure async send request");
+    }
+    const char* previous = std::getenv("APS5_NET_DISCONNECTED");
+    const bool hadPrevious = previous != nullptr;
+    const std::string saved = previous ? previous : "";
+#ifdef _WIN32
+    Require(::_putenv_s("APS5_NET_DISCONNECTED", "1") == 0, "enable offline async send submission");
+#else
+    Require(::setenv("APS5_NET_DISCONNECTED", "1", 1) == 0, "enable offline async send submission");
+#endif
+    {
+        Client client(ssl);
+        client.Create("https://example.invalid/async-send-busy");
+        AsyncQueue queue(client.request);
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send submission");
+        queue.ExpectEvent();
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == busy, "second offline async send while completion queued is busy");
+        queue.ExpectNoEvent();
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "offline async send completion");
+        Require(result.req_id == client.request && result.event_type == 0 && result.result == networkError, "offline async send result");
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send after wait is accepted");
+        queue.ExpectEvent();
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "second offline async send completion");
+        Require(result.req_id == client.request && result.event_type == 0 && result.result == networkError, "second offline async send result");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete offline async send request");
+    }
+#ifdef _WIN32
+    Require(::_putenv_s("APS5_NET_DISCONNECTED", hadPrevious ? saved.c_str() : "") == 0, "restore offline state");
+#else
+    Require((hadPrevious ? ::setenv("APS5_NET_DISCONNECTED", saved.c_str(), 1) : ::unsetenv("APS5_NET_DISCONNECTED")) == 0, "restore offline state");
+#endif
+}
+
 void AsyncCompletionStorage(int ssl, bool offline) {
     try { throw std::bad_alloc(); } catch (const std::bad_alloc&) {}
     std::fprintf(stderr, "HTTP2 completion storage allocation rejection offline %d\n", offline ? 1 : 0);
@@ -931,6 +1035,11 @@ void AsyncCompletionStorage(int ssl, bool offline) {
                 : sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr);
             Require(result == 0, "accept completion storage probe operation");
             phases.Wait(AsyncPhase::Published, ++published);
+            if (offline) {
+                Http2AsyncResult completion{};
+                Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved offline completion");
+                Require(completion.req_id == client.request && completion.event_type == 0 && completion.result == static_cast<int>(0x80431063), "reserved offline completion identity");
+            }
         }
     } catch (const std::bad_alloc&) {
         g_http2RejectAllocations = false;
@@ -946,18 +1055,17 @@ void AsyncCompletionStorage(int ssl, bool offline) {
     Require(!allocationFailed, "completion publication does not allocate accepted storage");
     phases.Wait(AsyncPhase::Published, 32);
     Require(g_http2RejectedAllocations.load() == 0, "completion publication attempted no allocations");
-    int bytes = 0;
-    for (unsigned index = 0; index != buffers.size(); ++index) {
-        Http2AsyncResult completion{};
-        Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved completion");
-        Require(completion.req_id == client.request && completion.event_type == (offline ? 0 : 1), "reserved completion identity");
-        if (offline) Require(completion.result == static_cast<int>(0x80431063), "reserved offline completion result");
-        else {
+    if (!offline) {
+        int bytes = 0;
+        for (unsigned index = 0; index != buffers.size(); ++index) {
+            Http2AsyncResult completion{};
+            Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved completion");
+            Require(completion.req_id == client.request && completion.event_type == 1, "reserved completion identity");
             Require(completion.result >= 0 && completion.result <= 13, "reserved read completion result");
             bytes += completion.result;
         }
+        Require(bytes == 13, "reserved read completions retain every byte");
     }
-    if (!offline) Require(bytes == 13, "reserved read completions retain every byte");
     Http2AsyncResult empty{};
     std::uint32_t timeout = 0;
     Require(sceHttp2WaitAsync(client.request, &empty, &timeout, nullptr) == static_cast<int>(0x817b1065), "all reserved completions consumed once");
@@ -2623,38 +2731,6 @@ void AsyncUnregisteredEvent(int ssl) {
     Require(sceKernelDeleteEqueue(eq) == 0, "delete unregistered event equeue");
 }
 
-struct AsyncQueue {
-    KernelEqueue eq = 0;
-    int tag = 0;
-    Http2AsyncOption option{};
-    explicit AsyncQueue(int request) {
-        Require(sceKernelCreateEqueue(&eq, "http2-async") == 0, "async equeue");
-        Require(sceKernelAddUserEventEdge(eq, request) == 0, "async user event");
-        option.equeue = eq;
-        option.user_event_id = request;
-        option.user_data = &tag;
-    }
-    AsyncQueue(const AsyncQueue&) = delete;
-    AsyncQueue& operator=(const AsyncQueue&) = delete;
-    ~AsyncQueue() {
-        Require(sceKernelDeleteUserEvent(eq, option.user_event_id) == 0, "delete async user event");
-        Require(sceKernelDeleteEqueue(eq) == 0, "delete async equeue");
-    }
-    void ExpectEvent() {
-        KernelEvent event{};
-        int count = 0;
-        const KernelUseconds timeout = 10000000;
-        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1, "async event");
-        Require(event.ident == static_cast<std::uintptr_t>(option.user_event_id) && event.udata == option.user_data, "async event payload");
-    }
-    void ExpectNoEvent() {
-        KernelEvent event{};
-        int count = 0;
-        const KernelUseconds timeout = 200000;
-        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) != 0, "deleted request drops completion");
-    }
-};
-
 char* GuestTestPages(bool readOnly) {
 #ifdef _WIN32
     SYSTEM_INFO info{};
@@ -3953,6 +4029,8 @@ int main(int argc, char** argv) {
     Require(sceSslLoadCert(ssl, 1, authorities, nullptr, nullptr) == 0, "trust loopback CA");
     if (argc == 2 && std::string_view(argv[1]) == "--async-deletion-publication-race") {
         AsyncDeletionPublicationRace(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--async-send-submission") {
+        AsyncSendSubmission(ssl);
     } else if (argc == 3 && std::string_view(argv[1]) == "--async-completion-storage") {
         Require(std::string_view(argv[2]) == "read" || std::string_view(argv[2]) == "offline", "completion storage probe mode");
         AsyncCompletionStorage(ssl, std::string_view(argv[2]) == "offline");
