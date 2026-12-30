@@ -1465,9 +1465,15 @@ def forms_table(forms):
             "</table>"]
 
 
+def form_names_table(groups):
+    return "<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>"
+                               for label, names in groups) + "</table>"
+
+
 def gfx1013_section(source):
     instructions, dpp = source["instructions"], source["dpp"]
     missing = [(form_label(form), form["missing"]) for form in source["forms"] if form["missing"]]
+    untranslated = [(form_label(form), form["untranslated"]) for form in source["forms"] if form["untranslated"]]
     return "\n".join([
         "<h2>gfx1013 reference shader coverage</h2>",
         "<table><tr><th>Measure</th><th>Count</th><th>Of</th></tr>",
@@ -1481,8 +1487,9 @@ def gfx1013_section(source):
         "Literal positions, SDWA selectors and NSA operand layouts are not separate forms. "
         "Decoded means opcode-table recognition; a translator case does not establish correct execution.</p>",
         "<h3>gfx1013 reference forms not decoded</h3>",
-        "<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>"
-                             for label, names in missing) + "</table>" if missing else "<p>Every reference form is decoded.</p>",
+        form_names_table(missing) if missing else "<p>Every reference form is decoded.</p>",
+        "<h3>gfx1013 reference forms decoded, no translator case</h3>",
+        form_names_table(untranslated) if untranslated else "<p>Every decoded form has a translator case.</p>",
     ])
 
 
@@ -1502,7 +1509,7 @@ def still_needed_html(source):
     for heading, groups in data["lists"]:
         right.append(f"<h4>{escape(heading)}</h4>")
         if groups:
-            right.append("<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>" for label, names in groups) + "</table>")
+            right.append(form_names_table(groups))
     title = "<h2>RDNA2 reference still needed</h2>" if "profiles" in source else "<h2>Still needed</h2>"
     return "\n".join([title, '<div class="cols">', "<div>", *left, "</div>", "<div>", *right, "</div>", "</div>"])
 

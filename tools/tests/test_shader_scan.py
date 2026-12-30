@@ -403,6 +403,27 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(alone.count("<th>Encoding</th>"), 1)
         self.assertEqual(form_rows(alone), rdna2)
 
+    def test_page_lists_decoded_forms_without_a_translator_case_for_every_measured_profile(self):
+        def listed(page, heading):
+            table = page.partition(heading)[2].partition("<table>")[2].partition("</table>")[0]
+            return re.findall(r"<td>(.*?)</td><td class='names'><code>(.*?)</code>", table)
+
+        forms = [{"encoding": "MIMG", "form": "base", "total": 3, "decoded": 2, "translated": 0, "missing": ["I_MISSING"], "untranslated": ["I_A", "I_B"]},
+                 {"encoding": "VOP1", "form": "dpp8", "total": 1, "decoded": 1, "translated": 0, "missing": [], "untranslated": ["V_DPP"]}]
+        profile = {"instructions": {"total": 3, "decoded": 2, "translated": 0}, "dpp": {"total": 1, "decoded": 1}, "untranslated": ["I_A"], "forms": forms}
+        rdna2 = [("VOP2 vop3", "V_A, V_B"), ("VOP2 dpp16", "V_Z")]
+        page = progress.summary(self.GROUP, self.GROUP, {**self.SOURCE, "profiles": {"gfx1013": profile}})
+        gfx1013, _, reference = page.partition("<h2>RDNA2 reference: counted from the code</h2>")
+        self.assertEqual(listed(gfx1013, "<h3>gfx1013 reference forms decoded, no translator case</h3>"), [("MIMG", "I_A, I_B"), ("VOP1 dpp8", "V_DPP")])
+        self.assertEqual(listed(gfx1013, "<h3>gfx1013 reference forms not decoded</h3>"), [("MIMG", "I_MISSING")])
+        self.assertEqual(listed(reference, "<h4>Decoded, no translator case (3)</h4>"), rdna2)
+        translated = {**profile, "forms": [{**form, "untranslated": []} for form in forms]}
+        page = progress.summary(self.GROUP, self.GROUP, {**self.SOURCE, "profiles": {"gfx1013": translated}})
+        self.assertIn("<p>Every decoded form has a translator case.</p>", page)
+        alone = progress.summary(self.GROUP, self.GROUP, self.SOURCE)
+        self.assertNotIn("gfx1013", alone)
+        self.assertEqual(listed(alone, "<h4>Decoded, no translator case (3)</h4>"), rdna2)
+
     def test_unavailable_profile_does_not_leave_a_stale_badge(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
