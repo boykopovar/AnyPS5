@@ -1807,13 +1807,8 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
     CheckStreamScansetReadsNul();
     const std::string path = base + ".written";
     constexpr char appended[] = "0123456789XY";
-#if defined(__GLIBC__)
-    constexpr char afterReadAhead[] = "0XY3456789";
-    constexpr char afterPushBack[] = "XY23456789";
-#else
     constexpr char afterReadAhead[] = "0123456789XY";
     constexpr char afterPushBack[] = "0123456789XY";
-#endif
     using Write = void (*)(FileStream*);
     for (const Write write : {
              +[](FileStream* stream) { Require(fwrite_nid_postfix("XY", 1, 2, stream) == 2, "fwrite after fgetc on an update stream"); },
@@ -1862,6 +1857,22 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
     CheckWriteAfterRead(path, "r+b", afterPushBack, [](FileStream* stream) {
         Require(fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z', "ungetc after fgetc on an r+ stream");
         Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after ungetc on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "0XY3456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 0, SEEK_CUR) == 0, "fseek SEEK_CUR after fgetc on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after fgetc and fseek SEEK_CUR on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "01XY456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0, "fseek SEEK_SET inside read buffer on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after fseek SEEK_SET inside read buffer on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", afterReadAhead, [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0 && fgetc_nid_postfix(stream) == '2', "fgetc after fseek SEEK_SET inside read buffer on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after positioned fgetc on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "XY23456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z' && fseek_nid_postfix(stream, 0, SEEK_CUR) == 0, "fseek SEEK_CUR after ungetc on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after ungetc and fseek SEEK_CUR on an r+ stream");
     });
     CheckWriteAfterRead(path, "rb", "0123456789", [](FileStream* stream) {
         Require(fgetc_nid_postfix(stream) == '0', "fgetc on a read-only stream");

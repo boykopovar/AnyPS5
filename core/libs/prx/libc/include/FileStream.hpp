@@ -185,6 +185,12 @@ class FileStream {
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
+#ifdef __GLIBC__
+    bool positionedForWrite = false;
+    const char* positionedReadBase = nullptr;
+    const char* positionedReadPtr = nullptr;
+    const char* positionedReadEnd = nullptr;
+#endif
     FileStream* _nextStream_nid_no_patch = nullptr;
     std::shared_ptr<FileStreamGate> _gate_nid_no_patch;
     std::uint64_t _registryId_nid_no_patch = 0;
@@ -268,6 +274,33 @@ public:
     }
     bool PushbackLive() const { return !PushedBackBytes().empty(); }
     void ClearPushback() { ClearPushbackFor(LoadHandleAtomic_nid_no_patch()); }
+#ifdef __GLIBC__
+    void ClearPositioned() {
+        positionedForWrite = false;
+        positionedReadBase = nullptr;
+        positionedReadPtr = nullptr;
+        positionedReadEnd = nullptr;
+    }
+    void NotePositioned() {
+        auto* native = LoadHandleAtomic_nid_no_patch();
+        if (native && !::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr) {
+            positionedForWrite = true;
+            positionedReadBase = native->_IO_read_base;
+            positionedReadPtr = native->_IO_read_ptr;
+            positionedReadEnd = native->_IO_read_end;
+        } else {
+            ClearPositioned();
+        }
+    }
+    bool PositionedSinceReadUnlocked(std::FILE* native) const {
+        return positionedForWrite &&
+            (native->_flags & 0x100) == 0 &&
+            native->_IO_save_base == nullptr &&
+            native->_IO_read_base == positionedReadBase &&
+            native->_IO_read_ptr == positionedReadPtr &&
+            native->_IO_read_end == positionedReadEnd;
+    }
+#endif
 
     bool IsRegularFile() {
         if (seekableCache < 0) {
@@ -452,6 +485,9 @@ public:
 #endif
         _guest = {};
         ClearPushback();
+#ifdef __GLIBC__
+        ClearPositioned();
+#endif
         guestError = false;
         randomDevice = false;
         lowSurrogate = 0;
@@ -822,9 +858,14 @@ public:
 #ifdef __GLIBC__
             auto* native = GetHandle();
             if (!::__fwriting(native)) {
-                if (native->_IO_write_base == nullptr) {
-                    ::_IO_free_backup_area(native);
-                    ClearPushback();
+                const bool keepReadPosition = PositionedSinceReadUnlocked(native);
+                ClearPositioned();
+                if (!keepReadPosition) {
+                    if ((native->_flags & 0x100) != 0 || native->_IO_save_base != nullptr) {
+                        ::_IO_free_backup_area(native);
+                        ClearPushback();
+                    }
+                    native->_IO_read_ptr = native->_IO_read_end;
                 }
                 native->_flags &= ~_IO_EOF_SEEN;
                 RefreshUnlockedStatus();
@@ -934,6 +975,9 @@ public:
         ::_unlock_file(native);
 #endif
         ClearPushbackFor(native);
+#ifdef __GLIBC__
+        ClearPositioned();
+#endif
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;

@@ -59,6 +59,9 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
         }
     }
     stream->ClearPushback();
+#ifdef __GLIBC__
+    stream->ClearPositioned();
+#endif
     bool synchronized = true;
 #ifdef _WIN32
     stream->DropPushbackBuffer();
