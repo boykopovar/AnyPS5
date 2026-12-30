@@ -1043,11 +1043,10 @@ int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* bloc
         GuestWrite before;
         GuestWrite behind;
         GuestWrite during;
-        bool pageLeft = false;
     };
     constexpr std::array<Case, 5> cases{{
         {"a cleared surface, a page written during the round trip", true, OldValue, {}, {}, {0x8000, 4096, 0x5a}},
-        {"a cleared surface, part of a page written before the snapshot and the inverse of its old bytes after it", true, OldValue, {0xa000, 64, 0x5a}, {}, {0xa800, 64, InverseOldValue}, true},
+        {"a cleared surface, part of a page written before the snapshot and the inverse of its old bytes after it", true, OldValue, {0xa000, 64, 0x5a}, {}, {0xa800, 64, InverseOldValue}},
         {"a cleared surface, part of a page written and collected behind the snapshot", true, OldValue, {}, {0xa800, 64, 0x5a}, {}},
         {"a cleared surface over bytes of the clear value, part of a page written and collected behind the snapshot", true, 0x00, {}, {0xa800, 64, 0x5a}, {}},
         {"a stored surface, a page written during the round trip", false, OldValue, {}, {}, {0x8000, 4096, 0x5a}},
@@ -1084,15 +1083,13 @@ int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* bloc
         StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
         device.WaitIdle();
         Require(roundTrips == 1, what + ": the store made no GPU round trip of its own");
-        Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) - dropped == (test.pageLeft ? 1u : 0u), what + ": the store did not count dropped results exactly when it left a page to the guest");
+        Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) - dropped == 1u, what + ": the store did not count the results dropped in the page it left to the guest");
         RequireKeys(keys, 0xff, what + ": the keys after the store");
         std::vector<std::uint8_t> expected(SurfaceBytes, test.cleared ? std::uint8_t{0x00} : test.old);
         for (std::uint32_t x = 0; x < Threads; ++x) std::memset(expected.data() + layout.Offset(x, 0), 0xff, 4);
-        if (test.pageLeft) {
-            std::memset(expected.data() + test.before.offset / 4096 * 4096, test.old, 4096);
-            std::memset(expected.data() + test.before.offset, test.before.value, test.before.bytes);
-        }
         const auto late = test.behind.bytes != 0 ? test.behind : test.during;
+        std::memset(expected.data() + late.offset / 4096 * 4096, test.old, 4096);
+        std::memset(expected.data() + test.before.offset, test.before.value, test.before.bytes);
         std::memset(expected.data() + late.offset, late.value, late.bytes);
         std::size_t lost = 0;
         std::size_t wrong = 0;

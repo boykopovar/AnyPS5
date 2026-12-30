@@ -314,6 +314,8 @@ struct LateWrite {
 };
 
 constexpr LateWrite LateWrites[] = {
+    {"before its round trip", StorageTexture::StoreStep::Prepared, false, TakenBack::Never},
+    {"before its round trip, taken back before the rest is stored", StorageTexture::StoreStep::Prepared, false, TakenBack::BeforeTheRest},
     {"during its round trip", StorageTexture::StoreStep::RoundTrip, false, TakenBack::Never},
     {"behind its bytes", StorageTexture::StoreStep::Stored, false, TakenBack::Never},
     {"during its round trip, taken back behind its bytes", StorageTexture::StoreStep::RoundTrip, false, TakenBack::BehindTheBytes},

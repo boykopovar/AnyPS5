@@ -122,6 +122,19 @@ void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool store
     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
 
+constexpr std::size_t PageWords = 0x1000 / sizeof(std::uint64_t);
+
+std::uint64_t HeapWord(std::size_t index) {
+    return index % 2 == 0 ? 0x309764a70u + index * 0x100u : 0u;
+}
+
+void GuestReusesAsHeap(std::uint64_t, std::size_t) {
+    hookCalls.fetch_add(1, std::memory_order_relaxed);
+    auto* words = reinterpret_cast<volatile std::uint64_t*>(static_cast<std::uintptr_t>(hookBegin.load(std::memory_order_relaxed)));
+    for (std::size_t index = 0; index < PageWords; ++index) words[index] = HeapWord(index);
+    for (std::size_t index = PageWords; index < 2 * PageWords; ++index) words[index] = 0;
+}
+
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
     refreshesUnchanged.fetch_add(1, std::memory_order_relaxed);
 }
@@ -255,6 +268,29 @@ void RequireRefreshUploads(GuestSurface& surface, const char* when, const char* 
 
 std::size_t CountNot(std::span<const std::byte> bytes, std::uint8_t value) {
     return static_cast<std::size_t>(std::count_if(bytes.begin(), bytes.end(), [value](std::byte byte) { return byte != std::byte{value}; }));
+}
+
+void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced) {
+    Produce(surface);
+    const auto page = static_cast<std::size_t>(hookBegin.load(std::memory_order_relaxed) - surface.Address());
+    Require(CountNot(produced.subspan(page, 0x1000), 0) != 0 && CountNot(produced.subspan(page + 0x1000, 0x1000), 0) != 0, "idle store guest writes: the image has no results in the pages the guest reuses");
+    hookCalls.store(0, std::memory_order_relaxed);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestReusesAsHeap);
+    IdleStore();
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
+    Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the store over memory the guest reuses did not take the CPU write-back path");
+    std::vector<std::uint64_t> words(2 * PageWords);
+    AgcDriver::GuestMemory::Read(surface.Address() + page, std::as_writable_bytes(std::span(words)));
+    std::array<std::size_t, 3> lost{};
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto expected = index < PageWords ? HeapWord(index) : 0u;
+        if (words[index] != expected) ++lost[index >= PageWords ? 2 : index % 2];
+    }
+    std::printf("idle store guest writes: the store tore %zu of %zu pointers, and replaced %zu of %zu zeroes beside them and %zu of %zu in a page of zeroes\n", lost[0], PageWords / 2, lost[1], PageWords / 2, lost[2], PageWords);
+    Require(lost[0] == 0, "idle store guest writes: the idle store tore pointers the guest wrote during its GPU round trip");
+    Require(lost[1] == 0, "idle store guest writes: the idle store replaced zeroes the guest wrote beside pointers during its GPU round trip");
+    Require(lost[2] == 0, "idle store guest writes: the idle store replaced a page of zeroes the guest wrote over zeroes during its GPU round trip");
+    RequireRefreshUploads(surface, "that reused its memory during the round trip", "idle store guest writes: the image counted memory the guest reused during the round trip as its own");
 }
 
 void WriteTwiceAroundSnapshot(GuestSurface& surface, std::span<const std::byte> produced) {
@@ -1074,6 +1110,7 @@ int main(int argc, char** argv) {
         Require(decidedLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after it was prepared");
         RequireRefreshUploads(surface, "after the store was prepared", "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
 
+        ReuseAsHeap(surface, produced);
         WriteTwiceAroundSnapshot(surface, produced);
         WriteIntoUnchangedUnit(surface, produced);
         for (const bool beforeDispatch : {false, true}) {
