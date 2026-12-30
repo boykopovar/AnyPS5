@@ -4749,7 +4749,7 @@ void Recorder::KeepBytesWithOutstanding(const void* owner, std::size_t bytes) {
     try {
         open->outstandingKept.emplace_back(owner, previous.serial);
         try {
-            if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
+            KeepBytes(owner, std::max(bytes, standby->second));
         } catch (...) {
             open->outstandingKept.pop_back();
             throw;
