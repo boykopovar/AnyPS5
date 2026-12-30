@@ -2659,17 +2659,19 @@ void AsyncReadSubmission(int ssl) {
     std::fprintf(stderr, "HTTP2 async read submission scenario\n");
     constexpr int busy = static_cast<int>(0x817b1021);
     {
-        Server server(Mode::StallBody);
+        Server server(Mode::Normal);
         Client client(ssl);
         client.Create(server.Url());
-        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "prepare stalled body for async read submission");
-        server.WaitStage(2);
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "prepare response for async read submission");
         AsyncQueue queue(client.request);
+        AsyncPhases phases(client.request);
+        phases.Block(AsyncPhase::WorkerEntered);
         std::array<char, 64> buffer{};
         Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &queue.option, nullptr) == 0, "in-flight async read submission");
+        phases.Wait(AsyncPhase::WorkerEntered);
         Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == busy, "second async read while one is in flight is busy");
         queue.ExpectNoEvent();
-        server.Release();
+        phases.Release(AsyncPhase::WorkerEntered);
         queue.ExpectEvent();
         Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &queue.option, nullptr) == busy, "async read while its completion is unconsumed is busy");
         queue.ExpectNoEvent();
