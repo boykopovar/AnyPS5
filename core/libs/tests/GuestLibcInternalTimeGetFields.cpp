@@ -38,6 +38,23 @@ extern std::uint64_t _ZNSt5ctypeIwE2idE_nid_postfix;
 
 namespace {
 
+struct CharTimeGetStorage {
+    GuestLocale::Facet base;
+    const char* days;
+    const char* months;
+    const char* amPm;
+    std::int32_t dateOrder;
+    std::uint32_t padding;
+    void* narrowState;
+    void* wideState;
+    std::array<std::byte, 32> suffix;
+};
+
+static_assert(offsetof(CharTimeGetStorage, dateOrder) == 0x28);
+static_assert(offsetof(CharTimeGetStorage, narrowState) == 0x30);
+static_assert(offsetof(CharTimeGetStorage, wideState) == 0x38);
+static_assert(offsetof(CharTimeGetStorage, suffix) == 0x40);
+
 struct WideTimeGetView {
     GuestLocale::Facet base;
     const char16_t* days;
@@ -563,6 +580,87 @@ void InputStreambuf<TChar>::Setup(std::basic_string<TChar> text, bool buffered) 
 
 GuestLocale::InputIterator EndIter() {
     return GuestLocale::InputIterator{{0, 1}};
+}
+
+void CheckCharTimeGetConstructors() {
+    using Refs = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+    using Named = void (APS5_VABI*)(GuestLocale::Facet*, const char*, std::size_t);
+    using FromInfo = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    const auto before = NotImplementedCalls_nid_no_patch();
+    const auto* names = _Getptimes_nid_postfix();
+    constexpr std::size_t refs = 0x200000009ULL;
+    const auto check = [&](auto construct, auto... args) {
+        CharTimeGetStorage storage{};
+        storage.padding = 0xa5a5a5a5u;
+        storage.suffix.fill(std::byte{0x5a});
+        const auto suffix = storage.suffix;
+        storage.base.reserved = 0x5a5a5a5a;
+        construct(&storage.base, args..., refs);
+        Require(storage.base.vtable && storage.base.vtable->destroy && storage.base.references == 9 && storage.base.reserved == 0x5a5a5a5a, "char time_get stores the low reference count and preserves the neighboring word");
+        Require(storage.days && std::strcmp(storage.days, names->days) == 0 && storage.months && std::strcmp(storage.months, names->months) == 0,
+            "char time_get C weekday and month names");
+        Require(storage.amPm && std::string_view(storage.amPm) == ":AM:am:PM:pm", "char time_get C morning and evening names");
+        const auto* vtable = reinterpret_cast<const GuestLocale::TimeGetVtable*>(storage.base.vtable);
+        Require(vtable->dateOrder && vtable->getWeekday && vtable->getDate && vtable->getMonthname && vtable->getYear, "char time_get installs date and weekday methods");
+        Require(storage.dateOrder == 2 && vtable->dateOrder(&storage.base) == 2, "char time_get month-day-year order");
+        Require(storage.padding == 0xa5a5a5a5u, "char time_get preserves the padding after date order");
+        Require(storage.narrowState == _Getpmbstate_nid_postfix() && storage.wideState == _Getpwcstate_nid_postfix(),
+            "char time_get stores the current conversion states");
+        Require(storage.suffix == suffix, "char time_get leaves the bytes after the facet untouched");
+
+        GuestLocale::IosBase ios{};
+        ios.locale = &_ZSt21_sceLibcClassicLocale_nid_postfix;
+        GuestTm tm{};
+        std::int32_t state = 0;
+        InputStreambuf<char> sb{};
+        sb.Setup("thu.", true);
+        vtable->getWeekday(&storage.base, sb.Begin(), EndIter(), &ios, &state, &tm);
+        Require(state == 0 && tm.tm_wday == 4 && sb.RemainingFirst() == '.', "char time_get dispatches a buffered weekday");
+        sb.Setup("Nov 7, 26", false);
+        vtable->getDate(&storage.base, sb.Begin(), EndIter(), &ios, &state, &tm);
+        Require(state == 1 && tm.tm_mon == 10 && tm.tm_mday == 7 && tm.tm_year == 126, "char time_get dispatches an unbuffered date through month and year");
+        const auto freesBeforeDestroy = g_freeCount;
+        storage.base.vtable->destroy(&storage.base);
+        Require(g_freeCount == freesBeforeDestroy, "char time_get destroy leaves caller storage and borrowed data alone");
+        Require(FaultsAsGuest([&] { construct(nullptr, args..., refs); }), "char time_get faults on a null object");
+
+        auto* facet = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(offsetof(CharTimeGetStorage, suffix)));
+        construct(facet, args..., 1);
+        const auto* methods = facet->vtable;
+        Require(methods && methods->retain && methods->release && methods->deleteObject, "char time_get installs lifetime methods");
+        const auto freesBeforeDelete = g_freeCount;
+        methods->retain(facet);
+        Require(facet->references == 2, "char time_get retain adds one reference");
+        Require(methods->release(facet) == nullptr && g_freeCount == freesBeforeDelete && facet->references == 1, "char time_get release keeps a shared facet");
+        Require(methods->release(facet) == facet && g_freeCount == freesBeforeDelete && facet->references == 0,
+            "char time_get final release returns the facet for deletion");
+        methods->deleteObject(facet);
+        Require(g_freeCount == freesBeforeDelete + 1 && g_lastFreed == facet, "char time_get deleteObject frees only the facet");
+    };
+    for (const auto construct : {ResolveExport<Refs>("_ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix"),
+                                 ResolveExport<Refs>("dU8Q2yzFNQg_nid_no_patch_cut")}) {
+        check(construct);
+    }
+    CharTimeGetStorage invalid{};
+    for (const auto construct : {ResolveExport<Named>("_ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1EPKcm_nid_postfix"),
+                                 ResolveExport<Named>("M0n7l76UVyE_nid_no_patch_cut")}) {
+        check(construct, "C");
+        Require(Throws([&] { construct(&invalid.base, nullptr, refs); }), "char time_get rejects a null locale name");
+        Require(Throws([&] { construct(&invalid.base, "en_US", refs); }), "char time_get rejects unsupported locale names");
+        Require(invalid.base.vtable == nullptr, "char time_get rejects a locale before publishing the facet");
+    }
+    GuestLocale::LocinfoStorage info{};
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(&info, "C");
+    for (const auto construct : {ResolveExport<FromInfo>("iO5AOflrTaA_nid_no_patch_cut"), ResolveExport<FromInfo>("l7OtvplI42U_nid_no_patch_cut")}) {
+        check(construct, &info);
+        Require(FaultsAsGuest([&] { construct(&invalid.base, nullptr, refs); }), "char time_get faults on a null _Locinfo");
+        auto unsupported = info;
+        unsupported.bytes[sizeof(unsupported.bytes) - 1] = 1;
+        Require(Throws([&] { construct(&invalid.base, &unsupported, refs); }), "char time_get rejects unmodeled _Locinfo state");
+        Require(invalid.base.vtable == nullptr, "invalid _Locinfo does not publish the facet");
+    }
+    _ZNSt8_LocinfoD1Ev_nid_postfix(&info);
+    Require(NotImplementedCalls_nid_no_patch() == before + 2, "only unmodeled _Locinfo states stop");
 }
 
 bool APS5_VABI CustomWideIs(const GuestLocale::Facet*, short mask, std::uint16_t ch) {
@@ -2075,6 +2173,7 @@ int main(int argc, char** argv) {
         reinterpret_cast<void*>(&TestHeapPosixAlign),
     };
     ApplicationHeapRegister_nid_no_patch(api.data());
+    if (hasLibrary) CheckCharTimeGetConstructors();
     CheckGroup1ConstructionAndLifetime();
     CheckB2AdditionalCtorsAndGetcat(hasLibrary);
     CheckGetcatReadOnlySlot();
