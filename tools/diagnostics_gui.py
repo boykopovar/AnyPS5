@@ -133,13 +133,18 @@ class Window:
             tree.move(key, "", n)
 
     def populate(self):
+        query = self.filter.get().casefold()
         for tree, rows in ((self.table, self.report.get("findings", [])), (self.extra, self.tools)):
             tree.delete(*tree.get_children())
             tree.data = {}
+            columns = tree["columns"]
             for row in rows:
-                if self.filter.get().casefold() in json.dumps(row, ensure_ascii=False).casefold():
-                    key = tree.insert("", "end", values=[str(row.get(c, ""))[:500] for c in tree["columns"]])
-                    tree.data[key] = row
+                values = [str(row.get(c, "")) for c in columns]
+                if query and not any(query in value.casefold() for value in values):
+                    if query not in json.dumps(row, ensure_ascii=False).casefold():
+                        continue
+                key = tree.insert("", "end", values=[value[:500] for value in values])
+                tree.data[key] = row
 
     def selection(self):
         if self.tabs.index("current") == 2:

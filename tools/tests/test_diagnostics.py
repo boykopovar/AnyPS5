@@ -1089,6 +1089,18 @@ class DiagnosticsTableTests(unittest.TestCase):
         window.sort(tree, "evidence")
         self.assertEqual(tree.get_children(), (first, second))
 
+    def test_gui_filter_text(self):
+        window = self.window
+        window.tools = [dict(name="Inspector", description=r'Samples\Résumé "One"', status="available")]
+        window.report = {"findings": [dict(id="hidden", subject="paint", evidence={"calls": 42})]}
+        for query, tree in ((r"samples\résumé", window.extra), ('Résumé "one"', window.extra),
+                            ("'calls': 42", window.table), ("hidden", window.table)):
+            with self.subTest(query=query):
+                window.filter.set(query)
+                self.assertEqual(len(tree.get_children()), 1)
+        window.filter.set("unmatched")
+        self.assertFalse(window.table.get_children() or window.extra.get_children())
+
 
 if __name__ == "__main__":
     unittest.main()
