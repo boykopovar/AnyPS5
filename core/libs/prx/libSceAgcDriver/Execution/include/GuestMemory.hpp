@@ -110,7 +110,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes);
 void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes));
 void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
-void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
+void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, bool keepGuest = false);
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1, const std::function<void()>& stored = {});
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
@@ -185,7 +185,8 @@ bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
 bool StoreUnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 std::uint64_t WriteGeneration();
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch = false);
+// With `unproven`, the ranges of the blocks only a failed walk stamped go there instead of `written`.
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch = false, std::vector<std::pair<std::uint64_t, std::uint64_t>>* unproven = nullptr);
 std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed);
 void SetChangedSinceWalkFailureForTest(bool fail);
 bool UnchangedCommittedSince(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t generation);
@@ -299,6 +300,7 @@ struct GpuUseObservation {
     std::uint64_t epoch = 0;
     std::uint64_t unwatched = 0;
     std::uint64_t mapping = 0;
+    std::uint64_t walked = 0;
 };
 void CollectWritesForGpuUse(const UnchangedQuery& range, GpuUseObservation& observation);
 struct Observation {
@@ -337,6 +339,7 @@ bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, st
 constexpr std::uint8_t BlockUnchanged = 0;
 constexpr std::uint8_t BlockWritten = 1;
 bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu = {}, std::uint64_t* observedGeneration = nullptr);
+bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu, std::span<std::uint8_t> unknown);
 void BlocksUnchangedSince(std::span<const UnchangedQuery> queries, std::span<std::uint8_t> unchanged);
 
 // Serializes device work: draws, dispatches, presentation and the deferred write-backs below. The

@@ -367,15 +367,18 @@ void DrawFinisher::Enqueue(Job job) {
 
 void DrawFinisher::Enqueue(Job job, Pending held) {
     SetDrawThreadFlag(FinisherProducerBit, true);
-    constexpr std::size_t depth = 16;
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Job>, ReclaimStorage>();
     const ClearOnExit<Job> clearReclaim{reclaim};
     std::unique_lock lock(mutex);
     if (!ran.empty()) std::swap(ran, reclaim);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
-    if (jobs.size() >= depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
-    idle.wait(lock, [&] { return jobs.size() < depth; });
+    if (jobs.size() >= Depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
+    while (jobs.size() >= Depth) {
+        ++producersWaiting;
+        producerWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
+    }
     jobs.push_back(std::move(job));
     countPendingWrites(held);
     pending.push_back(std::move(held));
@@ -394,11 +397,11 @@ void DrawFinisher::run() {
     NameDriverThread("draw-finish");
     PerformanceTrace::BindThread("draw finisher");
     ReserveFinisherCore();
+    Job* job = nullptr;
+    bool failed = false;
     for (;;) {
-        Job* job = nullptr;
-        bool failed = false;
-        SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
-        {
+        if (job == nullptr) {
+            SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
             std::unique_lock lock(mutex);
             sleeping = true;
             wake.wait(lock, [&] { return !jobs.empty(); });
@@ -416,6 +419,7 @@ void DrawFinisher::run() {
         } catch (...) {
             error = std::current_exception();
         }
+        const bool everyJob = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherBatchWake);
         std::lock_guard lock(mutex);
         if (error != nullptr && failure == nullptr) failure = error;
         ran.push_back(std::move(jobs.front()));
@@ -423,7 +427,21 @@ void DrawFinisher::run() {
         uncountPendingWrites(pending.front());
         pending.pop_front();
         outstanding.fetch_sub(1, std::memory_order_release);
-        idle.notify_all();
+        if (everyJob || (producersWaiting != 0 && jobs.size() <= ResumeDepth) || (drainersWaiting != 0 && jobs.empty())) {
+            producersWaiting = 0;
+            drainersWaiting = 0;
+            idle.notify_all();
+        }
+        job = everyJob || jobs.empty() ? nullptr : &jobs.front();
+        failed = failure != nullptr;
+    }
+}
+
+void DrawFinisher::waitUntilEmpty(std::unique_lock<std::mutex>& lock) {
+    while (!jobs.empty()) {
+        ++drainersWaiting;
+        drainWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
     }
 }
 
@@ -431,7 +449,7 @@ void DrawFinisher::Settle() {
     if (!Busy() || OnFinisherThread()) return;
     if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher settle under the GPU lock");
     std::unique_lock lock(mutex);
-    idle.wait(lock, [&] { return jobs.empty(); });
+    waitUntilEmpty(lock);
 }
 
 void DrawFinisher::Drain() {
@@ -440,7 +458,7 @@ void DrawFinisher::Drain() {
     if (holdJobsUntilDrain.load(std::memory_order_relaxed)) drainRequested.store(true, std::memory_order_release);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
-    if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
+    waitUntilEmpty(lock);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
 }
 

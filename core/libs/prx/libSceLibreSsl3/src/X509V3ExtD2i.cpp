@@ -3896,13 +3896,25 @@ void LibreSsl3::Private::FreeIssuingDistPoint(void* value) {
 
 extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* extension) {
     if (!extension) throw std::invalid_argument(std::string(__func__) + ": null extension");
-    if (extension->object && extension->object->length > 0 && !extension->object->data)
-        throw std::invalid_argument(std::string(__func__) + ": null extension object data");
-    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(extension->object);
+    LibreSsl3X509Extension localExtension{};
+    int savedErrno = errno;
+    const bool copiedExtension = GuestCopyIn_nid_no_patch(&localExtension, extension, sizeof(localExtension));
+    errno = savedErrno;
+    if (!copiedExtension) GuestFault_nid_no_patch(__func__);
+    if (localExtension.object) {
+        LibreSslAsn1Object localObject{};
+        savedErrno = errno;
+        const bool copiedObject = GuestCopyIn_nid_no_patch(&localObject, localExtension.object, sizeof(localObject));
+        errno = savedErrno;
+        if (!copiedObject) GuestFault_nid_no_patch(__func__);
+        if (localObject.length > 0 && !localObject.data)
+            throw std::invalid_argument(std::string(__func__) + ": null extension object data");
+    }
+    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(localExtension.object);
     if (nid == 0) return nullptr;
     for (const Method& method : Methods) {
         if (method.nid != nid) continue;
-        return Decode(*extension, method.decoder);
+        return Decode(localExtension, method.decoder);
     }
     return nullptr;
 }
