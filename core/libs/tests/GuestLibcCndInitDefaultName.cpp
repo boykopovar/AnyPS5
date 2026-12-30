@@ -61,8 +61,11 @@ int main() {
     });
     RequireThrows<GuestFaultError>([] { _Cnd_destroy_nid_postfix(nullptr); });
     RequireThrows<std::invalid_argument>([] { _Cnd_signal_nid_postfix(nullptr); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&empty); });
+    Require(_Cnd_signal_nid_postfix(&empty) == success && empty != nullptr);
+    _Cnd_destroy_nid_postfix(&empty);
+    empty = nullptr;
     RequireThrows<std::invalid_argument>([] { _Cnd_broadcast_nid_postfix(nullptr); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&empty); });
+    Require(_Cnd_broadcast_nid_postfix(&empty) == success && empty != nullptr);
+    _Cnd_destroy_nid_postfix(&empty);
     return 0;
 }

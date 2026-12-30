@@ -46,6 +46,7 @@ struct UserMessage {
     std::int32_t buttonType;
     std::int32_t pad;
     const char* message;
+    const char* const* buttons = nullptr;
 };
 
 struct Param {
@@ -95,6 +96,15 @@ void Results() {
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogGetStatus() == StatusFinished, "the second dialog did not finish");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the picked YES button was not returned");
+    const char* labels[] = {"Save", "Discard"};
+    UserMessage custom{9, 0, "Keep changes?", labels};
+    Param customParam(MsgDialog::ModeUserMsg, &custom);
+    Require(sceMsgDialogOpen(&customParam) == 0 && Session() == ModalDialogState::Showing, "the custom buttons were skipped");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the first custom button was not returned");
+    Require(sceMsgDialogOpen(&customParam) == 0, "the custom dialog did not reopen");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "cancel did not choose the second custom button");
     for (const int buttonType : {7, 8}) {
         UserMessage focusSecond{buttonType, 0, "Delete?"};
         Param secondParam(MsgDialog::ModeUserMsg, &focusSecond);

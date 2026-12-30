@@ -74,7 +74,7 @@ public:
 
     explicit KeyboardMouse(InputConfiguration configuration);
     void Replace(InputConfiguration next);
-    InputRequests HandleEvent(const SDL_Event& event, Clock::time_point now);
+    InputRequests HandleEvent(const SDL_Event& event, Clock::time_point now, bool allowPadToggles = true);
     InputRequests PadChordRequests(std::uint32_t buttons);
     bool Advance(Clock::time_point now);
     void SetMouseMode(bool enabled);
