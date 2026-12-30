@@ -7,11 +7,13 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawProgramTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTargetHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BarycentricGeometryCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -141,6 +143,8 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
         require(verdict != DrawVerdict::Split, merge ? "the merge pass of a late-test merge split still writes depth or stencil" : "the depth pass of a late-test merge split asked to split again");
         return verdict;
     };
+    std::optional<SynchronousDrawCompileScope> preparing;
+    if (split.synchronousCompile) preparing.emplace();
     if (pass(false, true) == DrawVerdict::Rejected || pass(true, true) == DrawVerdict::Rejected) return DrawVerdict::Rejected;
     const SynchronousDrawCompileScope synchronous;
     const auto depthPass = pass(false, false);
@@ -148,6 +152,15 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
     const auto mergePass = pass(true, false);
     if (mergePass == DrawVerdict::Rejected) return mergePass;
     return depthPass == DrawVerdict::Drawn || mergePass == DrawVerdict::Drawn ? DrawVerdict::Drawn : DrawVerdict::Nothing;
+}
+
+namespace {
+
+DrawTargetHistory& drawTargetHistory() {
+    static auto& history = *new DrawTargetHistory;
+    return history;
+}
+
 }
 
 struct DrawTail {
@@ -166,6 +179,7 @@ struct DrawTail {
     std::uint64_t drawAlias = 0;
     bool lookupDeferred = false;
     bool behindWait = false;
+    bool synchronousCompile = false;
     bool pipelined = false;
     bool traceIndirect = false;
     std::uint64_t dumpTarget = 0;
@@ -277,7 +291,17 @@ void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Grap
 
 namespace {
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> IndirectRecordViews(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    auto views = Graphics::GuestViewsOf(indirect.arguments, static_cast<std::size_t>(std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes)));
+    if (indirect.countIndirect) {
+        const auto count = Graphics::GuestViewsOf(indirect.countAddress, sizeof(std::uint32_t));
+        views.insert(views.end(), count.begin(), count.end());
+    }
+    return views;
+}
+
 std::vector<Pm4::DrawArguments> ReadIndirectRecords(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    for (const auto& [begin, end] : IndirectRecordViews(indirect)) GuestMemory::FlushGpuWrites(begin, static_cast<std::size_t>(end - begin));
     const auto count = indirect.countIndirect ? std::min(Pm4::ReadDrawCount(indirect), indirect.count) : indirect.count;
     std::vector<Pm4::DrawArguments> records;
     records.reserve(count);
@@ -496,13 +520,11 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.pipelined = DrawPipeline::Active();
     const bool pipelined = tail.pipelined;
     static const bool pipelinedIndirect = std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
+    const auto recordViews = drawParameters.indirect ? IndirectRecordViews(*drawParameters.indirect) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     if (pipelined && drawParameters.indirect) {
-        const auto& indirect = *drawParameters.indirect;
         auto& pipeline = DrawPipeline::Queue0();
-        const std::uint64_t argumentBytes = std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes);
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> records{{{indirect.arguments, indirect.arguments + argumentBytes}, {indirect.countAddress, indirect.countAddress + (indirect.countIndirect ? sizeof(std::uint32_t) : 0u)}}};
-        const bool overlaps = pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(argumentBytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)));
-        const bool underImage = !overlaps && (pipeline.Busy() || DrawFinisher::Busy()) && Graphics::StorageTexture::AnyPendingOverlaps(records);
+        const bool overlaps = pipeline.Busy() && pipeline.OverlapsAny(recordViews);
+        const bool underImage = !overlaps && (pipeline.Busy() || DrawFinisher::Busy()) && Graphics::StorageTexture::AnyPendingOverlaps(recordViews);
         if (!pipelinedIndirect || overlaps || underImage) pipeline.Drain(DrawPipeline::DrainReason::Indirect, 0x100, overlaps ? "arguments_queued" : underImage ? "arguments_under_image" : "unpipelined");
     }
     auto& traceIndirect = tail.traceIndirect;
@@ -683,9 +705,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         NoteResultWarning(ResultWarning::DrawSkipped);
         return drawn();
     }
+    const auto waitsForShaders = [&] { return AsyncDrawCompile() && (!drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)) || !graphics.depthTest || graphics.depthCompare == VK_COMPARE_OP_ALWAYS); };
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
-        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height};
+        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height, waitsForShaders()};
         return DrawVerdict::Split;
     }
     auto& pixel = tail.pixel;
@@ -705,10 +728,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         const auto bytes = indirect.RangeBytes();
         if (!settledReads || bytes == 0 || bytes > std::numeric_limits<std::size_t>::max()) return false;
         if (bytes > UINT64_MAX - indirect.arguments || (indirect.countIndirect && indirect.countAddress > UINT64_MAX - 4u)) return false;
-        const auto labelOver = [](std::uint64_t address, std::uint64_t length) { return std::ranges::any_of(deferredLabels().labels, [&](const DeferredLabel& label) { return label.address < address + length && address < label.address + label.size; }); };
-        if (labelOver(indirect.arguments, bytes) || (indirect.countIndirect && labelOver(indirect.countAddress, 4))) return false;
+        const auto labelOver = [](const auto& view) { return std::ranges::any_of(deferredLabels().labels, [&](const DeferredLabel& label) { return label.address < view.second && view.first < label.address + label.size; }); };
+        if (std::ranges::any_of(recordViews, labelOver)) return false;
         auto& pipeline = DrawPipeline::Queue0();
-        if (DrawPipeline::Active() && pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(bytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)))) return false;
+        if (DrawPipeline::Active() && pipeline.Busy() && pipeline.OverlapsAny(recordViews)) return false;
         return !DrawFinisher::Busy();
     };
     const bool checkEmpty = emptyIndirectSkip && drawParameters.indirect && !programs.empty();
@@ -717,16 +740,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const bool readOnCpu = known != cpuIndirectPrograms.end() && !classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant);
     if (checkEmpty && !(readOnCpu && AnyRecordSeemsToDraw(*drawParameters.indirect, recordDraws))) {
         const auto settledRecords = [&] {
-            const auto& records = *drawParameters.indirect;
-            const auto& context = localDevice->graphicsContext();
-            const auto argumentBytes = static_cast<std::size_t>(std::max<std::uint64_t>(records.RangeBytes(), records.recordBytes));
-            if (DrawFinisher::Busy()) {
-                auto& finisher = DrawFinisher::Get();
-                if (finisher.PendingOverlaps(records.arguments, records.arguments + argumentBytes)) return false;
-                if (records.countIndirect && finisher.PendingOverlaps(records.countAddress, records.countAddress + 4)) return false;
-            }
-            if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
-            return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
+            if (DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlapsAny(recordViews)) return false;
+            return !Graphics::IndirectRecordsPending(localDevice->graphicsContext(), recordViews);
         };
         const bool learned = readOnCpu && settledRecords();
         if (!classified && !learned) {
@@ -735,7 +750,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (recordsUnqueued()) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
                 std::unique_lock settledLock(GuestMemory::GpuMutex(), std::try_to_lock);
-                if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
+                if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(recordViews)) {
                     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
                     bool any = count > SettledScanRecords;
                     for (std::uint32_t record = 0; record < count && !any; ++record) {
@@ -809,6 +824,9 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (drain) DrawFinisher::Get().Drain();
         else DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Reads, false);
     }
+    std::optional<SynchronousDrawCompileScope> synchronous;
+    if (waitsForShaders()) synchronous.emplace();
+    tail.synchronousCompile = SynchronousDrawCompile();
     auto& memory = tail.memory;
     auto& linked = tail.linked;
     memory.reserve(2 * programs.size() + 32);
@@ -874,6 +892,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (profile) tail.handedAt = std::chrono::steady_clock::now();
         DrawFinisher::Get().Enqueue([this, tailHolder] {
             auto& job = *tailHolder;
+            std::optional<SynchronousDrawCompileScope> synchronousJob;
+            if (job.synchronousCompile) synchronousJob.emplace();
             const auto pickedAt = job.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             PendingDrawPhases outer{};
             if (job.profile) {
@@ -1446,13 +1466,14 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         results.reserve(programs.size() + 2u);
         const bool tessellation = localDevice->Target().tessellation.has_value();
         const bool patchTopology = Graphics::BarycentricPatchTopology(graphics, localDevice->PrimitiveListRestart(), drawParameters.indexed);
-        std::optional<ShaderRecompiler::RecompileResult> geometry;
-        if (Graphics::BarycentricGeometryRoute(*programResults[0], lastVertexPatches, geometryLimits.has_value(), tessellation)) {
-            geometry = ShaderRecompiler::TryBuildBarycentricGeometryShader(*programResults[0], *programResults[1], localDevice->Target(), geometryLimits);
-            require(geometry.has_value() || (tessellation && patchTopology), "the emulated barycentric interface exceeds the geometry stage's device limits, and the tessellation patches that would replace it need tessellation shaders and a triangle list or strip they can take");
+        static auto& geometryStages = *new Graphics::BarycentricGeometryCache;
+        auto geometry = !lastVertexPatches && geometryLimits ? geometryStages.Find(*programResults[0], *programResults[1], localDevice->Target(), *geometryLimits) : nullptr;
+        if (geometry == nullptr && Graphics::BarycentricGeometryRoute(*programResults[0], lastVertexPatches, geometryLimits.has_value(), tessellation)) {
+            geometry = geometryStages.Build(*programResults[0], *programResults[1], localDevice->Target(), geometryLimits);
+            require(geometry != nullptr || (tessellation && patchTopology), "the emulated barycentric interface exceeds the geometry stage's device limits, and the tessellation patches that would replace it need tessellation shaders and a triangle list or strip they can take");
         }
-        if (geometry) {
-            results.push_back(std::move(*geometry));
+        if (geometry != nullptr) {
+            results.push_back(*geometry);
             stages.insert(stages.begin() + 1, Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
         } else {
             require(patchTopology || !ShaderRecompiler::FindVertexLayerOutput(programResults[0]->spirv.Words()), "a vertex gl_Layer with emulated barycentrics goes through tessellation patches, which need a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw; the geometry stage cannot forward it, as Vulkan does not fix its input vertex order relative to the provoking vertex");
