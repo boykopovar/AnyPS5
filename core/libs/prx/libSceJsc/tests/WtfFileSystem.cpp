@@ -202,7 +202,18 @@ void TestPathByAppendingComponent() {
         CheckPath(Wide(u"root"), Wide(u"leaf"), u"root/leaf", true, __LINE__);
         CheckPath(Narrow("caf\xe9"), component, u"caf\u00e9/dir", false, __LINE__);
         CheckPath(baseWithNul, componentWithNul, u"a/d", true, __LINE__);
+        CheckPath(path, Wide(u"\xdc00"), u"/app0/\ufffd", false, __LINE__);
+        CheckPath(path, Wide(u"\xd800x"), u"/app0/\ufffdx", false, __LINE__);
+        CheckPath(Wide(u"\xdc00"), component, u"\ufffd/dir", false, __LINE__);
+        String beforeNul;
+        _ZN3WTF6String6appendEPKDsj(&beforeNul, u"\xd800\0x", 3);
+        CheckPath(beforeNul, component, u"\ufffd/dir", false, __LINE__);
         const auto invalid = Wide(isolated);
+        String afterNul;
+        _ZN3WTF6String6appendEPKDsj(&afterNul, u"a\0\xd800", 3);
+        CheckPath(afterNul, component, u"a/dir", true, __LINE__);
+        CheckPath(invalid, path, u"/app0", true, __LINE__);
+        Check(!_ZN3WTF14FileSystemImpl24pathByAppendingComponentERKNS_6StringES3_(&invalid, &component).impl, __LINE__);
         Check(!_ZN3WTF14FileSystemImpl24pathByAppendingComponentERKNS_6StringES3_(&path, &invalid).impl, __LINE__);
     }
     Check(path.impl->refCount == 2 && component.impl->refCount == 2, __LINE__);

@@ -91,6 +91,21 @@ struct PathText {
     bool is8Bit = true;
 };
 
+void ReplaceUnpairedSurrogatesExceptFinalLead(std::u16string& units) {
+    for (std::size_t i = 0; i < units.size(); ++i) {
+        auto& unit = units[i];
+        if (unit < 0xd800 || unit > 0xdfff) continue;
+        if (unit < 0xdc00) {
+            if (i + 1 == units.size()) break;
+            if (units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff) {
+                ++i;
+                continue;
+            }
+        }
+        unit = u'\ufffd';
+    }
+}
+
 PathText ReadPath(const String* input, WebKitVersion version, const char* caller) {
     StringImpl* impl = nullptr;
     if (!GuestPtr<StringImpl*>(input).CopyIn(impl)) GuestFault_nid_no_patch(caller);
@@ -112,6 +127,7 @@ PathText ReadPath(const String* input, WebKitVersion version, const char* caller
     } else {
         text.units.resize(header.length);
         if (!GuestPtr<char16_t>(header.data).CopyIn(text.units.data(), text.units.size())) GuestFault_nid_no_patch(caller);
+        if (version != WebKitVersion::V610) ReplaceUnpairedSurrogatesExceptFinalLead(text.units);
     }
     return text;
 }
