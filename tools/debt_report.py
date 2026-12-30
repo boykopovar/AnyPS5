@@ -35,7 +35,8 @@ GENERIC = {"int", "void", "char", "bool", "float", "double", "size_t", "ssize_t"
            "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
            "nullptr", "true", "false", "errno", "main", "this"}
 CLOSES = re.compile(r"Closes when:(.*)", re.S)
-SENTENCE = r"(?:[^.]|\.(?!\s|$))*"
+SENTENCE_CHAR = r"(?:[^.]|\.(?!\s|$))"
+SENTENCE = SENTENCE_CHAR + "*"
 CLAUSE = r"(?:[^.;:]|[.:](?!\s|$))*"
 ON_CONSOLE = r"\b(?:PS5|console)\b"
 HOST_CONTRAST = re.compile(r"\b(?:but|while|whereas)\s+(?=(?:(?:the|a)\s+)?(?:host|Linux|Windows|macOS)\b)", re.I)
@@ -55,11 +56,13 @@ SIGNATURE_PHRASE = (r"(?=,| (?:and|or|of|for) )"
                     r"(?:,? (?:and |or )?(?!(?:is|are|remains?|but|while|whereas)\b)(?:[\w-]+|`[\w-]+`)){1,5}")
 SIGNATURE = (rf"(?:signatures?|prototypes?)(?: (?:itself|themselves)|{SIGNATURE_PHRASE})?"
              r" (?:are|is|remains?) (?:unknown|unverified)\b")
+PARAMETER_LIST = (r"parameter lists?\b(?:(?!\b(?:known|verified|confirmed|but|while|whereas)\b)"
+                  rf"{SENTENCE_CHAR})*\b(?:but )?(?:unverified|unknown)\b")
 GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeForce|RDNA ?\d?|GCN)"
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
     ("firmware", re.compile(rf"\b(?:unknown signatures?\b|{SIGNATURE}|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
-                            rf"|no credible prototype|parameter lists?\b{SENTENCE}\b(?:unverified|unknown)\b|import[- ]resolution\b|declared without parameters\b|parameterless\b"
+                            rf"|no credible prototype|{PARAMETER_LIST}|import[- ]resolution\b|declared without parameters\b|parameterless\b"
                             rf"|unidentified export\b|signature\b{SENTENCE}\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
     ("console", re.compile(rf"\b(?:{NOT_MEASURED}|unmeasured\b|not (?:been )?measured\b|{NOT_CHECKED}"
                            r"|(?:not|never) (?:confirmed|verified|checked) on (?:a |the )?(?:PS5|console|hardware)\b|nothing is checked on the console\b|no console\b"

@@ -213,6 +213,10 @@ class LabelTests(unittest.TestCase):
         cases = {
             "measured with the [hardware oracle](../HW_ORACLE.md) on RDNA2, not on the console's gfx1013": "console",
             "the parameter list of `libSceExample.sprx` 13.42 is unknown": "firmware",
+            "the parameter list in libSceExample.sprx is known, but behavior is unknown on a console": "console",
+            "the parameter lists are verified and timing is unverified on a PS5": "console",
+            "parameter lists, return types and behavior remain unverified": "firmware",
+            "the parameter list is documented but unverified on a PS5": "firmware",
             "the console's answer in libSceExample.sprx 13.42 is unknown": "console",
             "the console's answer is 0. An unknown flag throws": "code",
             "the console's answer is 0.\nAn unknown flag throws": "code",
