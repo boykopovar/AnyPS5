@@ -523,6 +523,7 @@ private:
     static std::uint64_t batchCap();
     static std::uint64_t batchIdleCap();
     static bool submitIfGpuIdle(VulkanDevice& localDevice, bool draws);
+    bool submitStrandedWork(VulkanDevice& localDevice);
     void recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue);
     bool recordLabelsForPacket(VulkanDevice* localDevice, std::uint32_t queue);
     void recordQueuedLabelsBeforeRead(std::uint32_t queue);
