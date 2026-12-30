@@ -21,6 +21,7 @@ inline constexpr int ButtonTypeNone = 2;
 inline constexpr int ButtonTypeOkCancel = 3;
 inline constexpr int ButtonTypeYesNoFocusNo = 7;
 inline constexpr int ButtonTypeOkCancelFocusCancel = 8;
+inline constexpr int ButtonTypeTwoButtons = 9;
 
 inline constexpr int ButtonIdOk = 1;
 inline constexpr int ButtonIdNo = 2;
@@ -34,6 +35,7 @@ struct ParsedParam {
     bool hasText = false;
     int buttonType = ButtonTypeOk;
     std::string text;
+    std::string labels[2];
 };
 
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
@@ -54,6 +56,18 @@ inline bool ReadGuest(void*, const void*, std::size_t) {
     return false;
 }
 #endif
+
+inline std::string ReadButtonLabel(const char* label) {
+    std::string text;
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    for (std::size_t i = 0; i < MaxMessageBytes && i <= UINTPTR_MAX - address; ++i) {
+        char character = 0;
+        if (!ReadGuest(&character, reinterpret_cast<const void*>(address + i), sizeof(character))) return {};
+        if (character == '\0') return text;
+        text.push_back(character);
+    }
+    return {};
+}
 
 inline ParsedParam ParseParam(const void* param) {
     ParsedParam parsed;
@@ -80,6 +94,14 @@ inline ParsedParam ParseParam(const void* param) {
         parsed.hasText = true;
         if (character == '\0') break;
         parsed.text.push_back(character);
+    }
+    if (parsed.hasText && buttonType == ButtonTypeTwoButtons) {
+        const char* const* buttons = nullptr;
+        const char* labels[2]{};
+        if (ReadGuest(&buttons, userMsg + 0x10, sizeof(buttons)) && ReadGuest(labels, buttons, sizeof(labels))) {
+            parsed.labels[0] = ReadButtonLabel(labels[0]);
+            parsed.labels[1] = ReadButtonLabel(labels[1]);
+        }
     }
     return parsed;
 }

@@ -291,7 +291,7 @@ int APS5_VABI SSL_is_quic_nid_postfix(const LibreSsl3Ssl* ssl) {
         throw std::invalid_argument("SSL_is_quic requires an SSL");
     if (ParentLayout(ssl, __func__))
         return 0;
-    return ssl->quicMethod != nullptr ? 1 : 0;
+    return ReadField(ssl, &LibreSsl3Ssl::quicMethod, __func__) != nullptr ? 1 : 0;
 }
 
 int APS5_VABI SSL_set_quic_transport_params_nid_postfix(LibreSsl3Ssl* ssl, const std::uint8_t* params, std::size_t paramsLength) {
@@ -301,16 +301,23 @@ int APS5_VABI SSL_set_quic_transport_params_nid_postfix(LibreSsl3Ssl* ssl, const
         throw std::invalid_argument("SSL_set_quic_transport_params requires parameters for a non-zero length");
     if (ParentLayout(ssl, __func__))
         NotImplemented_nid_no_patch("SSL_set_quic_transport_params on a libSceLibreSsl connection");
-    FreeZero(ssl->quicTransportParams, ssl->quicTransportParamsLength);
-    ssl->quicTransportParams = nullptr;
-    ssl->quicTransportParamsLength = 0;
+    auto* const oldParams = ReadField(ssl, &LibreSsl3Ssl::quicTransportParams, __func__);
+    const auto oldLength = ReadField(ssl, &LibreSsl3Ssl::quicTransportParamsLength, __func__);
+    WriteField(ssl, &LibreSsl3Ssl::quicTransportParams, static_cast<std::uint8_t*>(nullptr), __func__);
+    WriteField(ssl, &LibreSsl3Ssl::quicTransportParamsLength, std::size_t{0}, __func__);
+    FreeZero(oldParams, oldLength);
     auto* copy = static_cast<std::uint8_t*>(malloc_nid_postfix(paramsLength));
     if (!copy)
         return 0;
-    if (paramsLength > 0)
-        std::memcpy(copy, params, paramsLength);
-    ssl->quicTransportParams = copy;
-    ssl->quicTransportParamsLength = paramsLength;
+    const int savedErrno = errno;
+    const bool copied = paramsLength == 0 || GuestCopyIn_nid_no_patch(copy, params, paramsLength);
+    errno = savedErrno;
+    if (!copied) {
+        FreeZero(copy, paramsLength);
+        GuestFault_nid_no_patch(__func__);
+    }
+    WriteField(ssl, &LibreSsl3Ssl::quicTransportParams, copy, __func__);
+    WriteField(ssl, &LibreSsl3Ssl::quicTransportParamsLength, paramsLength, __func__);
     return 1;
 }
 
