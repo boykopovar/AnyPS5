@@ -158,6 +158,71 @@ static void TestFullBox() {
     _ZN7WebCore10ISOFullBoxD2Ev(box);
 }
 
+static void TestOriginalFormat(std::uint32_t version) {
+    ProgramSdkVersion::Set(version);
+    Storage<OriginalFormatBox> storage;
+    auto* const format = storage.Get();
+    _ZN7WebCore20ISOOriginalFormatBoxC1Ev(format);
+    Require(storage.IsTailUntouched() && !format->box.size && !format->box.extendedType.buffer);
+    Require(!_ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(format));
+
+    View view("??" + BoxBytes("frma", "avc1tail", 100));
+    std::uint32_t offset = 2;
+    Require(_ZN7WebCore6ISOBox4readERN3JSC8DataViewERj(&format->box, view.data, offset));
+    Require(offset == (ProgramWebKitVersion() == WebKitVersion::V616 ? 18U : 118U));
+    Require(format->box.boxType == 0x66726d61 && _ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(format) == 0x61766331);
+    View large(BigEndian(1, 4) + "frma" + BigEndian(20, 8) + "mp4a");
+    offset = 0;
+    Require(_ZN7WebCore20ISOOriginalFormatBox5parseERN3JSC8DataViewERj(format, large.data, offset));
+    Require(offset == 20 && format->box.size == 20 && format->dataFormat == 0x6d703461);
+
+    view.SetLength(13);
+    offset = 2;
+    Require(!ParseVirtually(format, &view.data, offset) && offset == 10 && format->dataFormat == 0x6d703461);
+    offset = 2;
+    Require(!_ZN7WebCore6ISOBox4readERN3JSC8DataViewERj(&format->box, view.data, offset) && offset == 2);
+    view.SetLength(9);
+    Require(!_ZN7WebCore20ISOOriginalFormatBox5parseERN3JSC8DataViewERj(format, view.data, offset));
+    Require(offset == 6 && format->dataFormat == 0x6d703461 && storage.IsTailUntouched());
+    _ZN7WebCore20ISOOriginalFormatBoxD1Ev(format);
+}
+
+static void TestOriginalFormatCopies() {
+    Storage<OriginalFormatBox> storage;
+    auto* const source = storage.Get();
+    _ZN7WebCore20ISOOriginalFormatBoxC2Ev(source);
+    View view(BoxBytes("frma", "hvc1"));
+    Require(_ZN7WebCore6ISOBox4readERN3JSC8DataViewE(&source->box, view.data));
+    source->box.extendedType = ByteVector(3);
+    source->box.extendedType.size = 3;
+    std::memcpy(source->box.extendedType.buffer, "xyz", 3);
+    for (const auto construct : {&_ZN7WebCore20ISOOriginalFormatBoxC1ERKS0_, &_ZN7WebCore20ISOOriginalFormatBoxC2ERKS0_}) {
+        Storage<OriginalFormatBox> other;
+        auto* const copy = other.Get();
+        construct(copy, *source);
+        Require(copy->box.size == 12 && copy->dataFormat == 0x68766331 && copy->box.vtable == source->box.vtable);
+        Require(copy->box.extendedType.buffer != source->box.extendedType.buffer && Same(copy->box.extendedType, "xyz"));
+        copy->box.extendedType.buffer[1] = 0;
+        copy->dataFormat = 0;
+        Require(&_ZN7WebCore20ISOOriginalFormatBoxaSERKS0_(copy, *source) == copy);
+        Require(&_ZN7WebCore20ISOOriginalFormatBoxaSERKS0_(copy, *copy) == copy);
+        Require(copy->dataFormat == 0x68766331 && Same(copy->box.extendedType, "xyz") && other.IsTailUntouched());
+        _ZN7WebCore20ISOOriginalFormatBoxD2Ev(copy);
+    }
+    auto* const heap = static_cast<OriginalFormatBox*>(_ZN3WTF10fastMallocEm(sizeof(OriginalFormatBox)));
+    _ZN7WebCore20ISOOriginalFormatBoxC1ERKS0_(heap, *source);
+    _ZN7WebCore20ISOOriginalFormatBoxD0Ev(heap);
+    CutGuest<OriginalFormatBox> cut;
+    std::uint32_t offset = 0;
+    Require(RefusesGuest([&] { _ZN7WebCore20ISOOriginalFormatBoxC1Ev(cut.Get()); }));
+    Require(RefusesGuest([&] { _ZN7WebCore20ISOOriginalFormatBoxaSERKS0_(source, *cut); }));
+    Require(RefusesGuest([&] { _ZN7WebCore20ISOOriginalFormatBox5parseERN3JSC8DataViewERj(cut.Get(), view.data, offset); }));
+    Require(cut.IsUntouched() && !offset && Same(source->box.extendedType, "xyz"));
+    CutGuest<OriginalFormatBox> shortBox(*source);
+    Require(RefusesGuest([&] { _ZN7WebCore6ISOBox4readERN3JSC8DataViewERj(&shortBox.Get()->box, view.data, offset); }) && !offset);
+    _ZN7WebCore20ISOOriginalFormatBoxD1Ev(source);
+}
+
 static void TestParse() {
     Storage<FullBox> storage;
     FullBox* const box = storage.Get();
@@ -445,10 +510,12 @@ int main() {
     ProgramSdkVersion::Set(0x08000000);
     TestBox();
     TestFullBox();
+    TestOriginalFormatCopies();
     TestParse();
     TestWebVTTCue();
     for (const std::uint32_t version : {0x05000000U, 0x08000000U, 0x09000000U}) {
         TestReadOfVersion(version);
+        TestOriginalFormat(version);
         TestShortStringBox(version);
         TestUnreachableViews(version);
     }

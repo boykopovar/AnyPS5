@@ -1,4 +1,6 @@
 // Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/graphics/iso/ISOBox.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/graphics/iso/ISOOriginalFormatBox.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/graphics/iso/ISOOriginalFormatBox.h
 /*
  * Copyright (C) 2017 Apple Inc. All rights reserved.
  *
@@ -212,6 +214,24 @@ private:
     std::uint32_t m_flags{0};
 };
 
+class IsoOriginalFormatBox final : public IsoBox {
+public:
+    IsoOriginalFormatBox() = default;
+    IsoOriginalFormatBox(const IsoOriginalFormatBox&) = default;
+    IsoOriginalFormatBox& operator=(const IsoOriginalFormatBox&) = default;
+    APS5_VABI ~IsoOriginalFormatBox() override = default;
+
+    bool APS5_VABI Parse(DataView& view, std::uint32_t& offset) override {
+        RequireWritableGuest(this, sizeof(*this), __func__);
+        const DataBytes bytes = BytesOf(&view);
+        RequireWritableGuest(&offset, sizeof(offset), "WebCore::ISOOriginalFormatBox::parse(JSC::DataView&, unsigned int&)");
+        return ParseHeader(bytes, offset) && ReadBigEndian(m_dataFormat, bytes, offset);
+    }
+
+private:
+    std::uint32_t m_dataFormat{0};
+};
+
 class IsoStringBox final : public IsoBox {
 public:
     APS5_VABI ~IsoStringBox() override = default;
@@ -323,6 +343,8 @@ static_assert(offsetof(LegacyPeekResult, boxType) == 8);
 static_assert(offsetof(LegacyPeekResult, size) == 16);
 static_assert(sizeof(IsoBox) == sizeof(Box));
 static_assert(sizeof(IsoFullBox) == sizeof(FullBox));
+static_assert(sizeof(IsoOriginalFormatBox) == sizeof(OriginalFormatBox));
+static_assert(alignof(IsoOriginalFormatBox) == alignof(OriginalFormatBox));
 static_assert(sizeof(IsoWebVTTCue) == sizeof(WebVTTCue));
 
 template<typename TBox, typename TRecord>
@@ -424,6 +446,43 @@ void APS5_VABI _ZN7WebCore10ISOFullBoxD2Ev(FullBox* self) {
 
 bool APS5_VABI _ZN7WebCore10ISOFullBox5parseERN3JSC8DataViewERj(FullBox* self, DataView& view, std::uint32_t& offset) {
     return As<IsoFullBox>(self, __func__).IsoFullBox::Parse(view, offset);
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxC1Ev(OriginalFormatBox* self) {
+    new (&As<IsoOriginalFormatBox>(self, __func__)) IsoOriginalFormatBox;
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxC2Ev(OriginalFormatBox* self) {
+    new (&As<IsoOriginalFormatBox>(self, __func__)) IsoOriginalFormatBox;
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxC1ERKS0_(OriginalFormatBox* self, const OriginalFormatBox& other) {
+    new (&As<IsoOriginalFormatBox>(self, __func__)) IsoOriginalFormatBox(As<IsoOriginalFormatBox>(&other, __func__));
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxC2ERKS0_(OriginalFormatBox* self, const OriginalFormatBox& other) {
+    new (&As<IsoOriginalFormatBox>(self, __func__)) IsoOriginalFormatBox(As<IsoOriginalFormatBox>(&other, __func__));
+}
+
+OriginalFormatBox& APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxaSERKS0_(OriginalFormatBox* self, const OriginalFormatBox& other) {
+    As<IsoOriginalFormatBox>(self, __func__) = As<IsoOriginalFormatBox>(&other, __func__);
+    return *self;
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxD0Ev(OriginalFormatBox* self) {
+    delete &As<IsoOriginalFormatBox>(self, __func__);
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxD1Ev(OriginalFormatBox* self) {
+    As<IsoOriginalFormatBox>(self, __func__).~IsoOriginalFormatBox();
+}
+
+void APS5_VABI _ZN7WebCore20ISOOriginalFormatBoxD2Ev(OriginalFormatBox* self) {
+    As<IsoOriginalFormatBox>(self, __func__).~IsoOriginalFormatBox();
+}
+
+bool APS5_VABI _ZN7WebCore20ISOOriginalFormatBox5parseERN3JSC8DataViewERj(OriginalFormatBox* self, DataView& view, std::uint32_t& offset) {
+    return As<IsoOriginalFormatBox>(self, __func__).IsoOriginalFormatBox::Parse(view, offset);
 }
 
 void APS5_VABI _ZN7WebCore12ISOWebVTTCueC1ERKN3WTF9MediaTimeES4_(WebVTTCue* self, const MediaTime& presentationTime, const MediaTime& duration) {

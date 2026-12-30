@@ -35,6 +35,11 @@ struct Box {
     ByteVector extendedType;
 };
 
+struct OriginalFormatBox {
+    Box box;
+    std::uint32_t dataFormat;
+};
+
 struct FullBox {
     Box box;
     std::uint8_t version;
@@ -78,6 +83,8 @@ static_assert(sizeof(Box) == 0x28);
 static_assert(offsetof(Box, size) == 0x08);
 static_assert(offsetof(Box, boxType) == 0x10);
 static_assert(offsetof(Box, extendedType) == 0x18);
+static_assert(std::is_standard_layout_v<OriginalFormatBox> && sizeof(OriginalFormatBox) == 0x30);
+static_assert(offsetof(OriginalFormatBox, dataFormat) == 0x28);
 static_assert(sizeof(FullBox) == 0x30);
 static_assert(offsetof(FullBox, version) == 0x28);
 static_assert(offsetof(FullBox, flags) == 0x2c);
