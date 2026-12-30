@@ -327,14 +327,24 @@ void GuestWritesUnitAndClears(std::uint64_t address, std::size_t bytes) {
 
 std::span<float> writtenBeforeCopy;
 std::span<float> writtenDuringCopy;
+std::span<float> writtenBehindStore;
 
 void GuestWritesBeforeCopy(std::uint64_t, std::size_t) {
     std::ranges::fill(std::exchange(writtenBeforeCopy, {}), LateGuestDepth);
 }
 
+void ClearsBehindGuestWrites() {
+    if (const auto* plane = std::exchange(clearedInStore, nullptr)) plane->FillsHtile(0u);
+}
+
 void GuestWritesDuringCopyAndClears(std::uint64_t, std::size_t) {
     std::ranges::fill(std::exchange(writtenDuringCopy, {}), LastGuestDepth);
-    if (const auto* plane = std::exchange(clearedInStore, nullptr)) plane->FillsHtile(0u);
+    if (writtenBehindStore.empty()) ClearsBehindGuestWrites();
+}
+
+void GuestWritesBehindStoreAndClears(std::uint64_t, std::size_t) {
+    std::ranges::fill(std::exchange(writtenBehindStore, {}), LastGuestDepth);
+    ClearsBehindGuestWrites();
 }
 
 struct LeftCase {
@@ -443,25 +453,41 @@ constexpr LeftCase LeftCases[]{
             plane.HoldsClear();
         }
     }},
-    {"clear behind guest writes before and during the copy", [](LeftPlane& plane) {
+    {"clear behind guest writes in every step of the store", [](LeftPlane& plane) {
         using AgcDriver::Graphics::StorageTexture;
         const auto page = [&](std::size_t unit, std::size_t index) { return std::span(plane.plane + unit * UnitTexels + index * PageTexels, PageTexels); };
-        const std::pair<std::span<float>, std::span<float>> writes[]{{page(LeftUnit, 0), {}}, {page(LeftUnit, 0), page(LeftUnit, 1)}, {page(LeftUnit, 0), page(LeftUnit, 0)}, {page(UnwatchedUnit, 0), {}}, {{}, page(UnwatchedUnit, 0)}};
-        for (const auto& [before, during] : writes) {
-            const auto unit = static_cast<std::size_t>((before.empty() ? during : before).data() - plane.plane) / UnitTexels;
+        struct Writes {
+            std::size_t unit;
+            std::span<float> beforeStore, beforeCopy, duringCopy, behindStore;
+            std::size_t units = 1;
+        };
+        const Writes writes[]{
+            {LeftUnit, {}, page(LeftUnit, 0), {}, {}},
+            {LeftUnit, {}, page(LeftUnit, 0), page(LeftUnit, 1), {}},
+            {LeftUnit, {}, page(LeftUnit, 0), page(LeftUnit, 0), {}},
+            {LeftUnit, {}, page(LeftUnit, 1), {}, page(LeftUnit, 0)},
+            {LeftUnit, {}, page(LeftUnit, 0), {}, page(LeftUnit, 0)},
+            {LeftUnit, page(LeftUnit, 0), {}, page(LeftUnit, 0), {}},
+            {LeftUnit, {}, page(LeftUnit, 1), {}, page(LeftUnit, 0), Units - LeftUnit},
+            {UnwatchedUnit, {}, page(UnwatchedUnit, 0), {}, {}},
+            {UnwatchedUnit, {}, {}, page(UnwatchedUnit, 0), {}},
+            {UnwatchedUnit, {}, page(UnwatchedUnit, 1), {}, page(UnwatchedUnit, 0)},
+        };
+        for (const auto& write : writes) {
             for (const bool inStore : {true, false}) {
                 plane.FillsHtile(ExpandedHtile);
                 Fill(plane.plane, ClearedDepth);
                 plane.WritesDepth();
-                writtenBeforeCopy = before;
-                writtenDuringCopy = during;
+                writtenBeforeCopy = write.beforeCopy;
+                writtenDuringCopy = write.duringCopy;
+                writtenBehindStore = write.behindStore;
                 clearedInStore = inStore ? &plane : nullptr;
                 StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, GuestWritesBeforeCopy);
                 StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, GuestWritesDuringCopyAndClears);
-                plane.Flushes(unit, 1);
-                StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
-                StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
-                Require(writtenBeforeCopy.empty() && writtenDuringCopy.empty() && clearedInStore == nullptr, "the depth store made no round trip through the CPU");
+                StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Stored, GuestWritesBehindStoreAndClears);
+                StoreGap::Around(plane.base + write.unit * Block, [&] { std::ranges::fill(write.beforeStore, LateGuestDepth); }, [&] { plane.Flushes(write.unit, write.units); });
+                for (const auto step : {StorageTexture::StoreStep::Prepared, StorageTexture::StoreStep::RoundTrip, StorageTexture::StoreStep::Stored}) StorageTexture::SetStoreHookForTest(step, nullptr);
+                Require(writtenBeforeCopy.empty() && writtenDuringCopy.empty() && writtenBehindStore.empty() && clearedInStore == nullptr, "the depth store made no round trip through the CPU");
                 if (!inStore) plane.FillsHtile(0u);
                 plane.Flushes();
                 plane.HoldsClear();
