@@ -12,6 +12,7 @@
 #include "HostImportWatch.hpp"
 #include "VulkanTestDevice.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -108,6 +109,29 @@ void Draw(const Graphics::Context& context, const std::shared_ptr<StorageTexture
     image->MarkSliceDirty(slice, 1);
 }
 
+void CheckFillAfterStore(AgcDriver::VulkanDevice& device, const Graphics::Context& context, Graphics::TextureDetiler& detiler) {
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, MemoryBytes, Unit, 0, &physical) == 0, "idle shadow alias: cannot allocate the direct memory");
+    auto* view = MapView(physical);
+    auto* other = MapView(physical);
+    for (std::size_t offset = 0; offset < MemoryBytes; offset += sizeof(Untouched)) std::memcpy(view + offset, &Untouched, sizeof(Untouched));
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (const auto* mapped : {view, other}) Require(Graphics::HostImportFor(context, AddressOf(mapped), MemoryBytes, Graphics::ImportRequester::Access) != nullptr, "idle shadow alias: cannot import the memory");
+    const auto array = MakeImage(context, detiler, view, Slices);
+    Draw(context, array, 0, Older);
+    StorageTexture::FlushPending(AddressOf(view), MemoryBytes, nullptr, "storage refresh", Graphics::PublishScope::None);
+    Require(Graphics::AnyShadowedOverlaps(AddressOf(view), SliceBytes), "idle shadow alias: the stored slice does not wait in the unit shadow");
+    Draw(context, array, 1, Beside);
+    const std::array<std::uint32_t, 4> pattern{Newer, Newer, Newer, Newer};
+    Require(device.FillBuffer(AddressOf(other), SliceBytes, pattern), "idle shadow alias: the fill was not recorded");
+    Require(Graphics::AnyShadowedOverlaps(AddressOf(view), SliceBytes), "idle shadow alias: the stored slice left the unit shadow before the idle flush");
+    Require(StorageTexture::FlushAllPendingUntil("idle", [] { return false; }), "idle shadow alias: the idle flush stopped early");
+    Require(!Graphics::AnyShadowedOverlaps(AddressOf(view), SliceBytes), "idle shadow alias: the idle flush left the stored slice in the unit shadow");
+    device.WaitIdle();
+    RequireWords(view + SliceBytes, Beside, "the slice drawn beside filled memory");
+    RequireWords(view, Newer, "memory filled through another address after a slice went to the unit shadow");
+}
+
 int Run() {
     auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
@@ -133,6 +157,7 @@ int Run() {
         std::puts("skipped, the host import is compared, not write-watched: unit shadows cover write-watched memory only");
         return VulkanTestSkipped;
     }
+    CheckFillAfterStore(*device, context, detiler);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto array = MakeImage(context, detiler, view, Slices);
