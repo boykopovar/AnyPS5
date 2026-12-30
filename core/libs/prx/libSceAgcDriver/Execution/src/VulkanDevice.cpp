@@ -4305,11 +4305,14 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
     if (key.identity.Empty()) return true;
     const auto start = std::chrono::steady_clock::now();
-    if (total != std::chrono::steady_clock::duration::max()) {
+    std::chrono::steady_clock::duration reserved{};
+    {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        const auto waited = state->computePipelineWaits.find(key);
-        deadline = std::min(deadline, start + total - (waited == state->computePipelineWaits.end() ? std::chrono::steady_clock::duration{} : waited->second));
+        auto& waited = state->computePipelineWaits[key];
+        reserved = std::max(std::min(deadline - start, total - waited), reserved);
+        waited += reserved;
     }
+    deadline = start + reserved;
     const bool settled = [&] {
         while (true) {
             std::shared_future<std::shared_ptr<ComputePipelineObjects>> building;
@@ -4334,8 +4337,16 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
     }();
     std::lock_guard pipelines(state->computePipelinesMutex);
     if (settled) state->computePipelineWaits.erase(key);
-    else state->computePipelineWaits[key] += std::chrono::steady_clock::now() - start;
+    else if (const auto waited = state->computePipelineWaits.find(key); waited != state->computePipelineWaits.end()) waited->second += std::chrono::steady_clock::now() - start - reserved;
     return settled;
+}
+
+bool VulkanDevice::ComputePipelineWaitSpent(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::duration total) {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    const auto waited = state->computePipelineWaits.find(key);
+    return waited != state->computePipelineWaits.end() && waited->second >= total;
 }
 
 VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand) {
