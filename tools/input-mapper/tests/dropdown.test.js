@@ -11,7 +11,11 @@ const element = () => Object.assign(new EventTarget(), {
     append(...children) { this.children.push(...children); },
     replaceChildren() { this.children = []; },
     setAttribute(name, value) { this.attributes.set(name, value); },
-    focus() { document.activeElement = this; },
+    focus() {
+        if (document.activeElement === this) return;
+        document.activeElement = this;
+        this.dispatchEvent(new Event('focus'));
+    },
     scrollIntoView() {}
 });
 const dialog = Object.assign(element(), {
@@ -78,6 +82,23 @@ test('choosing the selected type preserves the binding until the type changes', 
     assert.equal(select.value, 'MOUSE');
     assert.equal(binding, '');
     assert.equal(changes, 1);
+});
+
+test('Tab returns to the option focused without selecting it', () => {
+    const control = createDropdown({label: 'Cross key', choices: ['J', 'K', 'L'], value: 'K', text: {}});
+    control.trigger.dispatchEvent(new Event('click'));
+    const options = document.getElementById('picker-options').children;
+    options[0].focus();
+    assert.equal(control.select.value, 'K');
+    assert.equal(options[1].attributes.get('aria-selected'), 'true');
+
+    document.getElementById('picker-search').focus();
+    const stops = options.filter(option => option.tabIndex === 0);
+    assert.deepEqual(stops.map(option => option.textContent), ['J']);
+    stops[0].focus();
+    stops[0].dispatchEvent(new Event('click'));
+    dialog.dispatchEvent(new Event('close'));
+    assert.equal(control.select.value, 'J');
 });
 
 test('the picker lets an IME handle keys during composition', () => {
