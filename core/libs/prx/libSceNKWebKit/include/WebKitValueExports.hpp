@@ -430,9 +430,10 @@ bool APS5_VABI WKBundleBackForwardListItemIsSame(const void* item1Ref, const voi
 bool APS5_VABI WKBundleBackForwardListItemIsTargetItem(const void* itemRef);
 const void* APS5_VABI WKBundlePageGroupCopyIdentifier(const void* groupRef);
 std::uint32_t APS5_VABI WKBundlePageGroupGetTypeID();
-const void* APS5_VABI WKFrameGetMainResourceData(const void* frameRef);
+void APS5_VABI WKFrameGetMainResourceData(const void* frameRef, WKResultErrorFunction callback, void* context);
 const void* APS5_VABI WKFrameGetPage(const void* frameRef);
-const void* APS5_VABI WKFrameGetWebArchive(const void* frameRef);
+void APS5_VABI WKFrameGetResourceData(const void* frameRef, const void* urlRef, WKResultErrorFunction callback, void* context);
+void APS5_VABI WKFrameGetWebArchive(const void* frameRef, WKResultErrorFunction callback, void* context);
 void APS5_VABI WKFrameStopLoading(const void* frameRef);
 double APS5_VABI WKBundlePageGetPageZoomFactor(const void* pageRef);
 double APS5_VABI WKBundlePageGetTextZoomFactor(const void* pageRef);
@@ -546,6 +547,7 @@ void APS5_VABI WKPageGetContentsAsMHTMLData(const void* pageRef, void* context, 
 void APS5_VABI WKPageGetContentsAsString(const void* pageRef, void* context, WKResultErrorFunction callback);
 void APS5_VABI WKPageGetSamplingProfilerOutput(const void* pageRef, void* context, WKResultErrorFunction callback);
 void APS5_VABI WKPageGetSelectionAsWebArchiveData(const void* pageRef, void* context, WKResultErrorFunction callback);
+void APS5_VABI WKPageGetSourceForFrame(const void* pageRef, const void* frameRef, void* context, WKResultErrorFunction callback);
 void APS5_VABI WKPageRenderTreeExternalRepresentation(const void* pageRef, void* context, WKResultErrorFunction callback);
 const void* APS5_VABI WKPageCopyRelatedPages(const void* pageRef);
 std::int32_t APS5_VABI WKPageGetProcessIdentifier(const void* pageRef);

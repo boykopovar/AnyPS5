@@ -1310,7 +1310,7 @@ private:
                 records.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
                 return;
             }
-            records.base = heap.Base48();
+            records.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
             records.size = heap.GetSize();
             if (column.selected) {
                 Select(column, records);
@@ -2131,7 +2131,7 @@ private:
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
-                child.base = heap.Base48();
+                child.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
                 child.size = heap.GetSize();
                 child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
@@ -4236,7 +4236,7 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D gather has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
         if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D gather with unnormalized coordinates is not implemented");
-        if (rawImageType(descriptor) == ImageType::Color1D) {
+        if (const auto type = rawImageType(descriptor); type == ImageType::Color1D || type == ImageType::Color2D || type == ImageType::Color2DArray) {
             samplerState = 0u;
             continue;
         }

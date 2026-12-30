@@ -318,8 +318,10 @@ struct Context {
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
     VkDeviceSize maxBufferSize = 0;
+    bool residencyNonResidentStrict = false;
     PFN_vkGetPhysicalDeviceSparseImageFormatProperties sparseImageFormatProperties = nullptr;
     std::uint32_t queueFamily = 0;
+    bool queueTimestamps = true;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     VkQueue sparseQueue = VK_NULL_HANDLE;
     std::mutex* sparseQueueMutex = nullptr;

@@ -425,7 +425,7 @@ int APS5_VABI sceAudio3dInitialize(int64_t reserved) {
         std::lock_guard lock(g_mutex);
         if (g_ps4_process && g_initialized) return AUDIO3D_ERROR_NOT_READY;
         if (reserved != 0) return AUDIO3D_ERROR_INVALID_PARAMETER;
-        if (g_initialized) Unsupported("sceAudio3dInitialize", "repeated initialization");
+        if (g_initialized) return AUDIO3D_ERROR_NOT_READY;
         g_initialized = true;
         return 0;
     }();
