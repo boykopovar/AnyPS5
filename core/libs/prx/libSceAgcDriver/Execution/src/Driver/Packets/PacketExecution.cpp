@@ -445,7 +445,8 @@ void Driver::execute(Submission& submission) {
         if (pipelined && predicated && !queue.predication.snapshot && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(queue.predication.address, Pm4::PredicationBytes(queue.predication))) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode, "predication");
         timing.Mark("pipeline_drain");
         std::shared_lock deviceUse(deviceReplacement, std::defer_lock);
-        if (opcode != 0x3c && opcode != 0x93 && header != RenderingWaitPacketHeader && header != FlipPacketHeader) deviceUse.lock();
+        const bool waitPacket = opcode == 0x3c || opcode == 0x93 || header == RenderingWaitPacketHeader || Pm4::SemaphoreWait(packet);
+        if (!waitPacket && header != FlipPacketHeader) deviceUse.lock();
 
         timing.Mark("device_lock");
         GuestMemory::SetCurrentPacket(header == FlipPacketHeader ? 0xffffu : opcode, submission.queue);
@@ -520,7 +521,6 @@ void Driver::execute(Submission& submission) {
         traceLabel(packet, submission.queue);
         timing.Mark("prepare_memory");
 
-        const bool waitPacket = opcode == 0x3c || opcode == 0x93 || header == RenderingWaitPacketHeader;
         struct Progress {
             Driver& driver;
             bool counted;
@@ -637,6 +637,9 @@ void Driver::execute(Submission& submission) {
                     next += nextCount;
                 }
             }
+        } else if (Pm4::SemaphoreWait(packet)) {
+            timed(&WorkerProfile::waitMs, [&] { waitSemaphore(packet, submission.queue); });
+            gateOpened() = true;
         } else if (drawPacket) {
             landPendingWaits(submission.queue);
             packetCounters.CountDraw();
@@ -754,7 +757,7 @@ void Driver::execute(Submission& submission) {
             if (endOfPipeInterrupt && !interruptDeferred) deliverGuestEopInterrupt(submission.queue, packet[7] & 0x0fffffffu);
         }
         if (drawPacket || (sampleDump && wroteOnGpu)) Graphics::Recorder::CountRecordedWork();
-        timing.Mark(header == RenderingWaitPacketHeader ? "rendering_wait" : opcode == 0x3c || opcode == 0x93 ? "memory_wait" : opcode == 0x15 || opcode == 0x16 ? "dispatch" : drawPacket ? "draw" : "execute");
+        timing.Mark(header == RenderingWaitPacketHeader ? "rendering_wait" : waitPacket ? "memory_wait" : opcode == 0x15 || opcode == 0x16 ? "dispatch" : drawPacket ? "draw" : "execute");
         if (submission.queue == 0) timing.FinishPacket(submission.serial, cursor, opcode, count);
         else timing.Finish();
         cursor = nextCursor;

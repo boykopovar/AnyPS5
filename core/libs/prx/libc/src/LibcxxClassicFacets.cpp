@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/LibcxxFilesystem.hpp"
+#include "prx/libc/include/exceptions/Runtime.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +18,9 @@ struct TypeInfoVtable;
 }
 
 extern "C" {
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
 extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix;
 }
 
 namespace GuestLocale {
@@ -286,6 +290,51 @@ const CollateVtable<TChar> ClassicCollateVtable{
     ClassicCollateCompare<TChar>, ClassicCollateTransform<TChar>, ClassicCollateHash<TChar>,
 };
 
+constexpr std::int64_t NoCatalog = -1;
+
+std::int64_t APS5_VABI ClassicMessagesOpen(const LibcxxFacet*, const void*, const void*) {
+    return NoCatalog;
+}
+
+void* APS5_VABI ClassicMessagesGet(void* result, const LibcxxFacet*, std::int64_t, int, int, const void* defaultText) {
+    const auto text = LibcxxFilesystem::ReadPath(defaultText, __func__).text;
+    constexpr StringRepresentation empty{};
+    StoreBytes(result, empty.data(), empty.size());
+    return _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm_nid_postfix(
+        result, text.data(), text.size());
+}
+
+void APS5_VABI ClassicMessagesClose(const LibcxxFacet*, std::int64_t) {}
+
+struct MessagesVtable {
+    std::intptr_t offsetToTop;
+    const LibcException::MultipleTypeRecord<2>* type;
+    LibcxxFacetVtable base;
+    decltype(&ClassicMessagesOpen) open;
+    decltype(&ClassicMessagesGet) get;
+    decltype(&ClassicMessagesClose) close;
+};
+
+static_assert(offsetof(MessagesVtable, open) - offsetof(MessagesVtable, base) == 0x18);
+static_assert(offsetof(MessagesVtable, close) - offsetof(MessagesVtable, base) == 0x28);
+
+constexpr std::int64_t PublicBase = 2;
+
+const LibcException::TypeRecord MessagesBaseType{
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix) + 2,
+    "NSt3__113messages_baseE", nullptr,
+};
+
+const LibcException::MultipleTypeRecord<2> ClassicMessagesType{
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__18messagesIcEE", 0, 2,
+    {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&MessagesBaseType, PublicBase}},
+};
+
+const MessagesVtable ClassicMessagesVtable{
+    0, &ClassicMessagesType, ClassicFacetBase, ClassicMessagesOpen, ClassicMessagesGet, ClassicMessagesClose,
+};
+
 }
 
 namespace GuestLocale {
@@ -295,11 +344,13 @@ LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id) {
     static ClassicNumpunctFacet<char16_t> wideNumpunct{{&ClassicWideNumpunctVtable.base, 1}, u'.', u',', {}};
     static LibcxxFacet narrowCollate{&ClassicCollateVtable<char>.base, 1};
     static LibcxxFacet wideCollate{&ClassicCollateVtable<char16_t>.base, 1};
+    static LibcxxFacet narrowMessages{&ClassicMessagesVtable.base, 1};
     if (id == &_ZNSt3__18numpunctIcE2idE_nid_postfix) return &narrowNumpunct.base;
     if (id == &_ZNSt3__18numpunctIwE2idE_nid_postfix) return &wideNumpunct.base;
     if (id == &_ZNSt3__17collateIcE2idE_nid_postfix) return &narrowCollate;
     if (id == &_ZNSt3__17collateIwE2idE_nid_postfix) return &wideCollate;
     if (id == &_ZNSt3__15ctypeIwE2idE_nid_postfix) return LibcxxClassicWideCtype_nid_no_patch();
+    if (id == &_ZNSt3__18messagesIcE2idE_nid_postfix) return &narrowMessages;
     return nullptr;
 }
 

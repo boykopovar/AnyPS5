@@ -689,12 +689,13 @@ The summary's scope durations are wall time aggregated across threads. Nested sc
 
 The shader preparation threads are traced as well, `shader prepare`, with a buffer for 32,768 events each. A wait for the GPU mutex on a traced thread is a `GpuMutex.wait.<site>` slice (`dispatch`, `draw`, `present`, `flush` and so on, as on the `[lock]` line).
 
-A queue worker's `WAIT_REG_MEM` or `WAIT_REG_MEM_64` is also a `Driver.MemoryWait.<phase>.<exit>` slice, from the start of the wait to its end, on every queue. A wait that a worker lands before a guest read because another queue's label satisfied it (the `[landwait]` line) is a `Driver.LandingWait.<phase>.<exit>` slice. `<phase>` is `entry` when the wait ended before the worker published that it is blocked and `blocked` when it ended in the poll loop. `<exit>` names what satisfied the wait:
+A queue worker's `WAIT_REG_MEM`, `WAIT_REG_MEM_64` or `MEM_SEMAPHORE` wait is also a `Driver.MemoryWait.<phase>.<exit>` slice, from the start of the wait to its end, on every queue. A wait that a worker lands before a guest read because another queue's label satisfied it (the `[landwait]` line) is a `Driver.LandingWait.<phase>.<exit>` slice. `<phase>` is `entry` when the wait ended before the worker published that it is blocked and `blocked` when it ended in the poll loop. `<exit>` names what satisfied the wait:
 
 - `recorder.queue_0x<q>`: the recorder's label table held the value; `<q>` is the queue that recorded the label, written as in the worker's thread name (`queue_0x0`, `queue_0x20`).
 - `store.queue_0x<q>`: a label store of queue `<q>` that the driver noted gave the value, whether or not it had reached memory.
 - `memory`: guest memory held the value and no noted label store gave it. That is a title CPU store, or a GPU write that the driver does not track as a label and that reached memory.
 - `held_at_submit`: memory already satisfied the wait when its submission arrived.
+- `semaphore`: a `MEM_SEMAPHORE` wait took its semaphore.
 - `settled` (landings only): the recorded writes to the address completed.
 
 A writer queue outside `0x0` to `0x58` is `queue_other`.

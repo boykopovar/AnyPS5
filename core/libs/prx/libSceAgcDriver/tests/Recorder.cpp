@@ -8356,6 +8356,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
             auto stored = std::make_shared<Buffer>(context, bound, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::ranges::fill(stored->Bytes(), std::byte{0x22});
             CopyBuffer(context, commands, stored->Handle(), 0, view.buffer, view.offset, staged ? bound : end);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
             recorder.Keep(stored);
             memory.RecordCopyBacks(recorder);
             recorder.Sync();
