@@ -24,6 +24,7 @@
 #include "Mixer.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel_sys/include/AdditionalExports.hpp"
 
@@ -317,36 +318,23 @@ std::size_t AudioOutBufferBytes(std::uint32_t len, std::uint32_t param) {
     return static_cast<std::size_t>(len) * channels[format] * sample_size[format];
 }
 
+using SubmissionHookSlot = HostThreadSlot<GuestAudio3dTest::SubmissionHook, struct SubmissionHookTag>;
+using SubmissionHookDataSlot = HostThreadSlot<void*, struct SubmissionHookDataTag>;
+
 int DrainAssociatedAudioOuts() {
-    while (true) {
-        int handle = 0;
-        Audio3dAudioOut* output = nullptr;
-        std::list<std::vector<std::uint8_t>> frame;
-        {
-            std::lock_guard lock(g_mutex);
-            const auto entry = std::find_if(g_port.audio_out_ports.begin(), g_port.audio_out_ports.end(),
-                [](const auto& candidate) { return !candidate.second.pending.empty(); });
-            if (entry == g_port.audio_out_ports.end()) return 0;
-            handle = entry->first;
-            output = &entry->second;
-            frame.splice(frame.end(), output->pending, output->pending.begin());
-            output->flushing = 1;
+    std::unique_lock lock(g_mutex);
+    for (auto& [handle, output] : g_port.audio_out_ports) {
+        for (auto remaining = output.pending.size(); remaining != 0; --remaining) {
+            const auto& frame = output.pending.front();
+            lock.unlock();
+            if (const auto hook = SubmissionHookSlot::Get()) hook(handle, SubmissionHookDataSlot::Get());
+            const int result = AudioOutOutput_nid_no_patch(handle, output.generation, frame.data(), frame.size());
+            if (result < 0) return result;
+            lock.lock();
+            output.pending.pop_front();
         }
-        const auto finish = [&](bool submitted) {
-            std::lock_guard lock(g_mutex);
-            if (!submitted) output->pending.splice(output->pending.begin(), frame);
-            output->flushing = 0;
-        };
-        int result = 0;
-        try {
-            result = AudioOutOutput_nid_no_patch(handle, output->generation, frame.front().data(), frame.front().size());
-        } catch (...) {
-            finish(false);
-            throw;
-        }
-        finish(result >= 0);
-        if (result < 0) return result;
     }
+    return 0;
 }
 
 template<typename Frames>
@@ -409,6 +397,11 @@ bool CopyOutU32(std::uint32_t* dst, std::uint32_t value) {
     return copied;
 }
 
+}
+
+void GuestAudio3dTest::SetSubmissionHook_nid_no_patch(SubmissionHook hook, void* data) {
+    SubmissionHookSlot::Set(hook);
+    SubmissionHookDataSlot::Set(data);
 }
 
 extern "C" {
