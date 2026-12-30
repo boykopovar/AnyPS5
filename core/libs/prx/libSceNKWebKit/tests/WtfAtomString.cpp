@@ -424,6 +424,17 @@ void TestNumbers() {
     Require(IsAtom(_ZN3WTF10AtomString6numberEm(std::numeric_limits<std::uint64_t>::max()).string, "18446744073709551615"));
     Require(IsAtom(_ZN3WTF10AtomString6numberEy(18446744073709551615ull).string, "18446744073709551615"));
     Require(IsAtom(_ZN3WTF10AtomString6numberEi(0).string, "0"));
+    const AtomString single = _ZN3WTF10AtomString6numberEf(0.1f);
+    Require(IsAtom(single.string, "0.1") && single.string.impl->refCount == 2);
+    {
+        const AtomString same = _ZN3WTF10AtomString6numberEd(0.1);
+        const String literal = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("0.1"), 3);
+        Require(single.string.impl == same.string.impl && single.string.impl == literal.impl);
+        Require(single.string.impl->refCount == 6);
+    }
+    Require(single.string.impl->refCount == 2);
+    Require(IsAtom(_ZN3WTF10AtomString6numberEd(static_cast<double>(0.1f)).string, "0.10000000149011612"));
+    Require(IsAtom(_ZN3WTF10AtomString6numberEf(-0.0f).string, "0"));
 }
 
 void TestUtf8AndCase() {

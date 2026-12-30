@@ -134,6 +134,37 @@ void TestMediaTime() {
     Require(Text(_ZNK3WTF9MediaTime12toJSONStringEv(&infinite)).starts_with("{\"value\":\"NEGATIVE_INFINITY\",\"numerator\":-1,\"denominator\":-294967296,"), "infinite time");
 }
 
+void TestFloatingPointNumbers() {
+    Require(Text(_ZN3WTF6String6numberEf(0.1f)) == "0.1", "shortest single");
+    Require(Text(_ZN3WTF6String6numberEd(static_cast<double>(0.1f))) == "0.10000000149011612", "shortest widened single");
+    Require(Text(_ZN3WTF6String6numberEd(-0.0)) == "0", "unsigned zero");
+    Require(Text(_ZN3WTF6String6numberEd(1e-6)) == "0.000001", "smallest decimal exponent");
+    Require(Text(_ZN3WTF6String6numberEf(1e-7f)) == "1e-7", "negative exponent");
+    Require(Text(_ZN3WTF6String6numberEd(1e21)) == "1e+21", "positive exponent");
+    Require(Text(_ZN3WTF6String6numberEf(std::numeric_limits<float>::quiet_NaN())) == "NaN", "single NaN");
+}
+
+void TestFixedPrecision() {
+    constexpr std::uint32_t keep = 0;
+    constexpr std::uint32_t truncate = 1;
+    const auto single = _ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE;
+    const auto real = _ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE;
+    Require(Text(single(0.1f, 9, keep)) == "0.100000001", "precision uses the widened single");
+    Require(Text(single(-0.0f, 3, keep)) == "0.00", "zero padding");
+    Require(Text(single(1.25f, 2, truncate)) == "1.3", "round a halfway value up");
+    Require(Text(real(-1.25, 2, keep)) == "-1.3", "round a negative halfway value away from zero");
+    Require(Text(real(12.5, 5, keep)) == "12.500", "keep fractional zeros");
+    Require(Text(real(12.5, 5, truncate)) == "12.5", "truncate fractional zeros");
+    Require(Text(single(10000.0f, 3, keep)) == "1.00e+4", "pad the mantissa");
+    Require(Text(single(10000.0f, 3, truncate)) == "1e+4", "preserve the exponent");
+    Require(Text(real(999.5, 3, keep)) == "1.00e+3", "carry into exponential notation");
+    Require(Text(real(1.0, 100, keep)) == "1." + std::string(99, '0'), "maximum precision");
+    const String zero = single(1.0f, 0, keep);
+    const String excessive = real(1.0, 101, truncate);
+    Require(zero.impl && !zero.impl->length && excessive.impl && !excessive.impl->length, "invalid precision returns an empty string");
+    Require(Text(real(-std::numeric_limits<double>::infinity(), 0, keep)) == "-Infinity", "infinity precedes precision validation");
+}
+
 void TestFixedWidth() {
     Require(Text(_ZN3WTF6String24numberToStringFixedWidthEdj(1.005, 2)) == "1.00", "rounds the exact value");
     Require(Text(_ZN3WTF6String24numberToStringFixedWidthEdj(-0.5, 0)) == "-1", "rounds halves away from zero");
@@ -152,6 +183,8 @@ int main() {
         TestBitVectorDump();
         TestMetaAllocatorHandleDump();
         TestMediaTime();
+        TestFloatingPointNumbers();
+        TestFixedPrecision();
         TestFixedWidth();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

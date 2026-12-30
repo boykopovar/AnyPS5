@@ -76,6 +76,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/WtfAtomStringExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
@@ -464,6 +465,14 @@ AtomString APS5_VABI _ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(const char* st
     if (length > std::numeric_limits<int>::max()) throw std::length_error("WTF::AtomString::fromUTF8Internal: too many characters");
     const CheckedCharacters copy({start, static_cast<unsigned>(length), true}, __func__);
     return AtomString{NKWebKit::WtfAbi::AtomFrom(_ZN3WTF6String8fromUTF8EPKhm(static_cast<const unsigned char*>(copy.View().data), length))};
+}
+
+AtomString APS5_VABI _ZN3WTF10AtomString6numberEd(double number) {
+    return NumberAtom(_ZN3WTF6String6numberEd(number));
+}
+
+AtomString APS5_VABI _ZN3WTF10AtomString6numberEf(float number) {
+    return NumberAtom(_ZN3WTF6String6numberEf(number));
 }
 
 AtomString APS5_VABI _ZN3WTF10AtomString6numberEi(int number) {

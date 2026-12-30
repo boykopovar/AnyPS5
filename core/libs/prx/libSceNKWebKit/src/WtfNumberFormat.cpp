@@ -67,7 +67,8 @@ constexpr int DecimalInShortestLow = -6;
 constexpr int DecimalInShortestHigh = 21;
 constexpr int MaxFixedDigitsAfterPoint = 100;
 constexpr double FirstNonFixed = 1e21;
-constexpr unsigned MaxPrecisionDigits = 120;
+constexpr unsigned MaxPrecisionDigits = 100;
+constexpr std::uint32_t TruncateTrailingZeros = 1;
 constexpr int MaxLeadingPaddingZeroesInPrecisionMode = 6;
 constexpr int MaxTrailingPaddingZeroesInPrecisionMode = 0;
 
@@ -196,7 +197,7 @@ std::string NumberToFixedWidthString(double number, unsigned decimalPlaces) {
     return result;
 }
 
-std::string NumberToFixedPrecisionString(double number, unsigned significantFigures) {
+static std::string FormatPrecision(double number, unsigned significantFigures, bool truncateTrailingZeros) {
     if (!std::isfinite(number)) return SpecialValue(number);
     if (significantFigures < 1 || significantFigures > MaxPrecisionDigits) return std::string();
     const int precision = static_cast<int>(significantFigures);
@@ -235,6 +236,7 @@ std::string NumberToFixedPrecisionString(double number, unsigned significantFigu
     } else {
         CreateDecimalRepresentation(result, digits, decimalPoint, std::max(0, precision - decimalPoint));
     }
+    if (!truncateTrailingZeros) return result;
     auto point = result.find('.');
     if (point == std::string::npos) return result;
     auto pastMantissa = result.find('e', point + 1);
@@ -245,6 +247,10 @@ std::string NumberToFixedPrecisionString(double number, unsigned significantFigu
     if (truncated == point + 1) truncated = point;
     result.erase(truncated, pastMantissa - truncated);
     return result;
+}
+
+std::string NumberToFixedPrecisionString(double number, unsigned significantFigures) {
+    return FormatPrecision(number, significantFigures, true);
 }
 
 }  // namespace NKWebKit::WtfAbi
@@ -260,15 +266,36 @@ std::string FixedWidthWithNegativePlaces(double number, unsigned negatedPlaces, 
     return text.substr(0, text.size() - 1) + std::string(negatedPlaces, '0');
 }
 
-}
-
-extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String24numberToStringFixedWidthEdj(double number, unsigned decimalPlaces) {
+NKWebKit::WtfAbi::String NumberString(const std::string& text) {
     using namespace NKWebKit::WtfAbi;
-    const bool hasNegativePlaces = decimalPlaces > static_cast<unsigned>(std::numeric_limits<int>::max()) && std::fabs(number) < FirstNonFixed;
-    const std::string text = hasNegativePlaces ? FixedWidthWithNegativePlaces(number, 0u - decimalPlaces, __func__) : NumberToFixedWidthString(number, decimalPlaces);
     if (text.empty()) return String(EmptyStringImpl());
     void* characters = nullptr;
     String result(CreateUninitialized(static_cast<unsigned>(text.size()), true, characters));
     std::copy(text.begin(), text.end(), static_cast<char*>(characters));
     return result;
+}
+
+}  // namespace
+
+extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String24numberToStringFixedWidthEdj(double number, unsigned decimalPlaces) {
+    using namespace NKWebKit::WtfAbi;
+    const bool hasNegativePlaces = decimalPlaces > static_cast<unsigned>(std::numeric_limits<int>::max()) && std::fabs(number) < FirstNonFixed;
+    const std::string text = hasNegativePlaces ? FixedWidthWithNegativePlaces(number, 0u - decimalPlaces, __func__) : NumberToFixedWidthString(number, decimalPlaces);
+    return NumberString(text);
+}
+
+extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(double number, unsigned precision, std::uint32_t policy) {
+    return NumberString(NKWebKit::WtfAbi::FormatPrecision(number, precision, policy == TruncateTrailingZeros));
+}
+
+extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE(float number, unsigned precision, std::uint32_t policy) {
+    return NumberString(NKWebKit::WtfAbi::FormatPrecision(number, precision, policy == TruncateTrailingZeros));
+}
+
+extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String6numberEd(double number) {
+    return NumberString(NKWebKit::WtfAbi::NumberToString(number));
+}
+
+extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String6numberEf(float number) {
+    return NumberString(NKWebKit::WtfAbi::NumberToString(number));
 }

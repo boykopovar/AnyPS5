@@ -8,6 +8,8 @@
 extern "C" {
 
 NKWebKit::WtfAbi::AtomString APS5_VABI _ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(const char* start, const char* end);
+NKWebKit::WtfAbi::AtomString APS5_VABI _ZN3WTF10AtomString6numberEd(double number);
+NKWebKit::WtfAbi::AtomString APS5_VABI _ZN3WTF10AtomString6numberEf(float number);
 NKWebKit::WtfAbi::AtomString APS5_VABI _ZN3WTF10AtomString6numberEi(int number);
 NKWebKit::WtfAbi::AtomString APS5_VABI _ZN3WTF10AtomString6numberEj(unsigned number);
 NKWebKit::WtfAbi::AtomString APS5_VABI _ZN3WTF10AtomString6numberEm(std::uint64_t number);
