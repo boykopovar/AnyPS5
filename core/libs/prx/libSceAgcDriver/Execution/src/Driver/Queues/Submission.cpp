@@ -127,6 +127,7 @@ bool progressEligible(const Submission& submission) {
         if (count == 0 || count > packet.size()) return false;
         const auto opcode = (packet[0] >> 8u) & 0xffu;
         const bool type3 = (packet[0] >> 30u) == 3;
+        if (Pm4::SemaphoreWait(packet.first(count))) return false;
         if (type3 && (opcode == 0x3c || opcode == 0x93)) {
             if (!knownWrite || Pm4::Predicated(packet[0]) || ((packet[1] >> 4u) & 3u) != 1u) return false;
             const auto wait = Pm4::DecodeWait(packet.first(count));
@@ -1349,6 +1350,7 @@ bool Driver::waitFree(const Submission& submission) {
         const auto header = submission.commands[at];
         const auto opcode = (header >> 8u) & 0xffu;
         if ((header >> 30u) == 3u && (opcode == 0x3c || opcode == 0x93)) return false;
+        if (Pm4::SemaphoreWait(std::span<const std::uint32_t>(submission.commands).subspan(at))) return false;
     }
     return true;
 }
