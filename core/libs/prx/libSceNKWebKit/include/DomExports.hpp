@@ -40,6 +40,8 @@ static_assert(offsetof(ExceptionOrString, hasValue) == 16);
 
 extern "C" {
 
+void* APS5_VABI _ZNK7WebCore16EventListenerMap4findERKN3WTF10AtomStringE(const void* self, const NKWebKit::WtfAbi::AtomString* eventType);
+
 unsigned APS5_VABI _ZNK7WebCore4Node16computeNodeIndexEv(const NKWebKit::WebCoreAbi::Node* self);
 bool APS5_VABI _ZNK7WebCore4Node14isDescendantOfERKS0_(const NKWebKit::WebCoreAbi::Node* self, const NKWebKit::WebCoreAbi::Node* other);
 bool APS5_VABI _ZNK7WebCore4Node26containsIncludingShadowDOMEPKS0_(const NKWebKit::WebCoreAbi::Node* self, const NKWebKit::WebCoreAbi::Node* node);

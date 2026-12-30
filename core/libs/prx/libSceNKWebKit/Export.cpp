@@ -4752,10 +4752,6 @@ int APS5_VABI _ZN7WebCore9ImageData6createEjj() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore16EventListenerMap4findERKN3WTF10AtomStringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Settings38setSubpixelAntialiasedLayerTextEnabledEb() {
     NotImplemented_nid_no_patch(__func__);
 }
