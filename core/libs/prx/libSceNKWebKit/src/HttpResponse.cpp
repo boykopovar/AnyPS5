@@ -170,6 +170,20 @@ std::u16string HttpResponse::ContentLanguage() const {
     return Latin1Text(StripSpace(languages.substr(0, languages.find(','))));
 }
 
+std::string HttpResponse::ContentEncoding() const {
+    for (const std::string_view header : headers) {
+        if (!IsNamed(header, "content-encoding")) continue;
+        auto names = header.substr(header.find(':') + 1);
+        while (!names.empty()) {
+            const auto end = std::min(names.find(','), names.size());
+            const auto name = StripSpace(names.substr(0, end));
+            if (!name.empty() && !EqualsIgnoringAsciiCase(name, "identity") && !EqualsIgnoringAsciiCase(name, "none")) return std::string(name);
+            names.remove_prefix(std::min(end + 1, names.size()));
+        }
+    }
+    return {};
+}
+
 std::optional<std::u16string> HttpResponse::SuggestedFilename() const {
     const auto disposition = Header("content-disposition");
     std::string_view rest = disposition;

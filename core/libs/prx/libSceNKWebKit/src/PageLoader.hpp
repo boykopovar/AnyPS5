@@ -418,7 +418,7 @@ private:
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
     void webPageReadSource(DocumentLoad& load) const;
-    void webPageReadArrived(const Load& load, bool isComplete);
+    void webPageReadArrived(const Load& load);
     void webPageDropHeldText(DocumentLoad& load) const;
     void webPageShowDocument(const Load& load);
     void webPageCommitDocument(const Load& load);

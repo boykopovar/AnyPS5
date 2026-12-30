@@ -24,6 +24,7 @@ struct HttpResponse {
     std::string MimeType() const;
     std::u16string Encoding() const;
     std::u16string ContentLanguage() const;
+    std::string ContentEncoding() const;
     std::optional<std::u16string> SuggestedFilename() const;
 };
 

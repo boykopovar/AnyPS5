@@ -270,8 +270,8 @@ bool Transfer::receiveData(std::string_view data) {
 
 bool Transfer::giveResponse() {
     hasGivenResponse = true;
-    Tell([given = std::move(response)](const NetworkTransfer::Client& receiver) { receiver.didReceiveResponse(given); });
     const auto start = std::chrono::steady_clock::now();
+    Tell([given = std::move(response)](const NetworkTransfer::Client& receiver) { receiver.didReceiveResponse(given); });
     {
         std::unique_lock lock(mutex);
         changed.wait(lock, [this] { return mayContinue || isCancelled; });
