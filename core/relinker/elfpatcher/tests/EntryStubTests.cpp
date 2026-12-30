@@ -214,11 +214,17 @@ void windowsKernelVariantImportsSearchCanonicalKernelAfterTheRequestedVariant() 
     using namespace Elfpatcher::Windows;
     const auto nativeImports = WindowsImportBuilder().Build(0x1000);
     const std::vector<std::string> libraries{"libkernel_sys.prx", "libc.prx", "libkernel.prx"};
-    const std::vector<PeImport> imports{{.Name = "getpagesize", .TargetRva = 0x2000, .Addend = 0, .Library = "libkernel_sys.prx"}};
+    const std::vector<PeImport> imports{
+        {.Name = "getpagesize", .TargetRva = 0x2000, .Addend = 0, .Library = "libkernel_sys.prx"},
+        {.Name = "getpid", .TargetRva = 0x2008, .Addend = 0, .Library = "libkernel_sys.prx"},
+    };
     const auto stub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, imports, "$ORIGIN/libs", false, false);
     const std::vector<std::uint8_t> expected{0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0};
-    require(std::search(stub.Data.Data.begin(), stub.Data.Data.end(), expected.begin(), expected.end()) != stub.Data.Data.end(),
-            "a scoped libkernel_sys import does not search the requested variant before canonical libkernel and libc");
+    const auto& data = stub.Data.Data;
+    const auto table = std::search(data.begin(), data.end(), expected.begin(), expected.end());
+    require(table != data.end(), "a scoped libkernel_sys import does not search the requested variant before canonical libkernel and libc");
+    require(std::search(table + expected.size(), data.end(), expected.begin(), expected.end()) == data.end(),
+            "imports with the same kernel fallback order emitted duplicate tables");
 }
 
 void windowsKernelVariantDependenciesLoadCanonicalKernel() {

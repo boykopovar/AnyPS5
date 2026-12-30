@@ -1,5 +1,6 @@
 #include "prx/libSceJsc/include/WtfDataLogExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfDataFileExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/FileStream.hpp"
@@ -417,6 +418,18 @@ void CheckInstalledStream(const std::filesystem::path& directory, FilePrintStrea
     FlushStream(&stream);
     Require(ReadAll(directory / name) == "routed 7", "dataFile output reaches the installed stream");
 
+    for (const std::uint32_t version : {ProgramSdk::Sdk300, ProgramSdk::Sdk800, 0u}) {
+        ProgramSdk::Use(version);
+        FilePrintStream* next = Open("next.txt");
+        const std::size_t mark = ReleaseMark();
+        InstallDataFile(AsStream(next));
+        Require(&_ZN3WTF8dataFileEv() == AsStream(next), "before 9.00 a second setDataFile replaces the stream");
+        Require(!ReleasedSince(mark, installed), "setDataFile leaves the replaced stream alone");
+        _ZN3WTF15FilePrintStreamD0Ev(installed);
+        installed = next;
+    }
+
+    ProgramSdk::Use(ProgramSdk::Sdk900);
     FilePrintStream* second = Open("second.txt");
     PrintStreamPtr secondOwner{AsStream(second)};
     Require(ThrowsLogicError([&secondOwner] {
@@ -540,6 +553,8 @@ void RunInstallNull() {
 
 int main(int argc, char** argv) {
     RegisterTrackingHeap();
+    ProgramSdk::Install();
+    ProgramSdk::Use(ProgramSdk::Sdk900);
     const auto root = std::filesystem::temp_directory_path();
     const auto prefix = "anyps5-wtf-data-log-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto directory = CreateTemporaryDirectory(root, prefix);

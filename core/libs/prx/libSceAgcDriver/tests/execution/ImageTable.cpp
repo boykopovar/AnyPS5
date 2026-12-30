@@ -406,6 +406,14 @@ alignas(256) constexpr auto RuntimePointerWithStorageTableCode = [] {
     return code;
 }();
 
+alignas(256) constexpr std::array<std::uint32_t, 35> MaskedSetBitLoopCode{
+    0xf4080200u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0xf4200b04u, 0xfa000000u,
+    0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xbeae0380u,
+    0xbead132cu, 0x8f12852du, 0x8712ff12u, 0x00001fe0u, 0xf40c0900u, 0x24000040u, 0xf09c0f08u, 0x01090401u, 0x7e12022eu, 0x34101286u,
+    0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0x802e812eu, 0xbeac1b2du, 0xbf07802cu, 0xbf85ffeeu,
+    0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 30> SplitRecordCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0xf4280a02u, 0x24000020u, 0x360200bfu, 0x7e020d01u,
@@ -2528,6 +2536,8 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
     std::vector<std::uint32_t> extra;
     std::vector<std::uint32_t> wideRoots;
     std::uint32_t rootBytes = 64u;
+    std::uint32_t rootLowBits = 0u;
+    std::uint32_t keyLowBits = 0u;
     const std::array images{Image(FloatTexels.data(), Format32Float), Image(UintTexels.data(), Format32UInt), Image(SintTexels.data(), Format32SInt)};
     const std::array<std::function<std::uint32_t(std::uint32_t)>, 3> texels{
         [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); },
@@ -2559,8 +2569,10 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
             table[1] |= 16u << 16u;
             table[3] = 0x00005204u;
         }
-        const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+        auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
         const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+        table[0] |= rootLowBits;
+        keys[0] |= keyLowBits;
         std::copy(table.begin(), table.end(), Srt.begin());
         std::copy(keys.begin(), keys.end(), Srt.begin() + 4u);
         std::copy(output.begin(), output.end(), Srt.begin() + 8u);
@@ -2700,6 +2712,35 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
     };
     for (std::uint32_t parent = 0; parent < 2u; ++parent) {
         Require(covers(records[parent].data() + 40u, 16u) && covers(palettes[parent].data(), 64u), "nested image table: a V# or its palette is absent from the write-overlap ranges");
+    }
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        const auto with = " with a base " + std::to_string(lowBits) + " bytes past a dword";
+        const auto check = [&](const std::string& what) {
+            const auto unaligned = run();
+            Require(!Faulted(unaligned), "nested image table: " + what + with + " faulted:\n" + unaligned.log);
+            Require(unaligned.words == original.words, "nested image table: " + what + with + " was not read from the dword below");
+        };
+        for (auto& record : records) record[40] |= lowBits;
+        check("a nested V#");
+        for (auto& record : records) record[40] &= ~3u;
+        rootLowBits = lowBits;
+        check("the record table");
+        rootLowBits = 0u;
+        keyLowBits = lowBits;
+        check("the key buffer");
+        keyLowBits = 0u;
+        const auto mapped = records[0];
+        records[0][40] = 0xfffff000u | lowBits;
+        records[0][41] |= 0xffffu;
+        for (std::uint32_t group = 0; group < 4u; ++group) Keys[group * 2u] = 1u;
+        const auto unselected = run();
+        Require(!Faulted(unselected), "nested image table: an unselected unmapped nested V#" + with + " faulted:\n" + unselected.log);
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(unselected, group, Lanes, texels[1u + Keys[group * 2u + 1u]], "nested image table: beside an unmapped nested V#" + with);
+        std::copy(keys.begin(), keys.end(), Keys.begin());
+        const auto selectedUnmapped = run();
+        Require(Faulted(selectedUnmapped) && selectedUnmapped.log.find("unmapped") != std::string::npos, "nested image table: a selected unmapped nested V#" + with + " did not fault:\n" + selectedUnmapped.log);
+        Require(std::all_of(selectedUnmapped.words.begin(), selectedUnmapped.words.end(), [](auto word) { return word == 0xdeadbeefu; }), "nested image table: a selected unmapped nested V#" + with + " published copied output");
+        records[0] = mapped;
     }
     auto loop = std::vector<std::uint32_t>(NestedRecordCode.begin(), NestedRecordCode.end() - 1u);
     const auto secondLow = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(records[1].data()));
@@ -5625,6 +5666,23 @@ void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
 
 }
 
+void RunMaskedSetBitTests(AgcDriver::VulkanDevice& device) {
+    Fill();
+    std::fill(Root.begin(), Root.end(), 0u);
+    SetEntry(31, Image(FloatTexels.data(), Format32Float));
+    SetEntry(255, Image(UintTexels.data(), Format32UInt));
+    Keys = {};
+    for (const std::uint32_t set : {0x80000000u, 0u}) {
+        Keys[0] = set;
+        const auto run = RunPointer(device, MaskedSetBitLoopCode, 1);
+        Require(!Faulted(run), "masked set-bit key: the selected entry faulted for the set " + Hex(set) + ":\n" + run.log);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto expected = set != 0u ? std::bit_cast<std::uint32_t>(FloatTexels[lane]) : UintTexels[lane];
+            Require(Output[lane * 4u] == expected, "masked set-bit key: the set " + Hex(set) + " read " + Hex(Output[lane * 4u]) + " at lane " + std::to_string(lane) + ", expected " + Hex(expected));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
@@ -5823,6 +5881,7 @@ int main(int argc, char** argv) {
         }
         if (runs(Groups[2])) {
             RunPointerTests(*device);
+            RunMaskedSetBitTests(*device);
             RunPointerRecordTests(*device);
             RunPointerChainRecordTests(*device);
             RunSplitRecordTests(*device);
