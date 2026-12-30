@@ -56,8 +56,8 @@ SIGNATURE_PHRASE = (r"(?=,| (?:and|or|of|for) )"
                     r"(?:,? (?:and |or )?(?!(?:is|are|remains?|but|while|whereas)\b)(?:[\w-]+|`[\w-]+`)){1,5}")
 SIGNATURE = (rf"(?:signatures?|prototypes?)(?: (?:itself|themselves)|{SIGNATURE_PHRASE})?"
              r" (?:are|is|remains?) (?:unknown|unverified)\b")
-PARAMETER_LIST = (r"parameter lists?\b(?:(?!\b(?:known|verified|confirmed|but|while|whereas)\b)"
-                  rf"{SENTENCE_CHAR})*\b(?:but )?(?:unverified|unknown)\b")
+PARAMETER_LIST = (rf"parameter lists?\b(?:(?!\b(?:known|verified|confirmed|but|while|whereas)\b){SENTENCE_CHAR})*\b"
+                  r"(?:(?:known,? )?but (?:(?:is|are|remains?|stays?) )?(?:still )?)?(?:unverified|unknown)\b")
 GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeForce|RDNA ?\d?|GCN)"
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
