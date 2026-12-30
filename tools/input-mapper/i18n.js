@@ -1786,6 +1786,8 @@ export function translate(locale, key, values = {}) {
 }
 
 const controllerSlotError = /^Controller slot must be P1, P2, P3 or P4\.$/u;
+const turboModeError = /Mode must be TURBO\.$/u;
+const turboRateError = /^(TurboRateHz) must be a whole number from (\d+) to (\d+)\.$/u;
 
 function diagnosticOwners(verb, conjunction, builtin, period = '.') {
     return [/^((?:KEY|MOUSE|WHEEL|PAD):.+) controls (.+)\.$/u, (_, source, owners) => {
@@ -1797,6 +1799,10 @@ function diagnosticOwners(verb, conjunction, builtin, period = '.') {
 const diagnostics = {
     'zh-Hans': [
         [controllerSlotError, '手柄的玩家编号必须是 P1、P2、P3 或 P4。'],
+        [turboModeError, '模式必须是 TURBO。'],
+        ['Turbo can only be used on a pad button.', 'Turbo 只能用于手柄按键。'],
+        ['Turbo cannot use the mouse wheel.', 'Turbo 不能用于鼠标滚轮。'],
+        [turboRateError, '$1 必须是 $2 到 $3 之间的整数。'],
         [/^Unknown SDL controller button '(.*)'\.$/u, '无法识别 SDL 手柄按键“$1”。'],
         [/^Unknown SDL controller axis '(.*)'\.$/u, '无法识别 SDL 手柄轴“$1”。'],
         [/^(SDLAxis:(?:P[1-4]:)?\w+): expected a stick axis or None\.$/u, '$1 的值必须是摇杆轴名或 None。'],
@@ -1829,6 +1835,7 @@ const diagnostics = {
     ],
     'ar-EG': [
         [controllerSlotError, 'رقم اللاعب لوحدة التحكم لازم يكون P1 أو P2 أو P3 أو P4.'],
+        [turboModeError, 'الوضع لازم يكون TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo ينفع يتستخدم على زرار pad بس.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo مينفعش يستخدم عجلة الماوس.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 لازم يكون رقم صحيح من $2 لـ $3.'],
@@ -1860,6 +1867,7 @@ const diagnostics = {
     ],
     'sv': [
         [controllerSlotError, 'Handkontrollens spelarplats måste vara P1, P2, P3 eller P4.'],
+        [turboModeError, 'Läget måste vara TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo kan bara användas på en pad-knapp.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo kan inte använda mushjulet.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 måste vara ett heltal från $2 till $3.'],
@@ -1891,6 +1899,7 @@ const diagnostics = {
     ],
     'pt-BR': [
         [controllerSlotError, 'O número do jogador atribuído ao controle deve ser P1, P2, P3 ou P4.'],
+        [turboModeError, 'O modo deve ser TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo só pode ser usado em um botão do controle.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo não pode usar a roda do mouse.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 deve ser um número inteiro de $2 a $3.'],
@@ -1923,6 +1932,7 @@ const diagnostics = {
     ],
     'es': [
         [controllerSlotError, 'El número de jugador del mando debe ser P1, P2, P3 o P4.'],
+        [turboModeError, 'El modo debe ser TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo solo puede usarse en un botón del mando.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo no puede usar la rueda del ratón.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 debe ser un número entero de $2 a $3.'],
@@ -1958,6 +1968,7 @@ const diagnostics = {
     ],
     'de': [
         [controllerSlotError, 'Der Controller-Slot muss P1, P2, P3 oder P4 sein.'],
+        [turboModeError, 'Der Modus muss TURBO sein.'],
         ['Turbo can only be used on a pad button.', 'Turbo lässt sich nur auf einer Controller-Taste verwenden.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo kann das Mausrad nicht verwenden.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 muss eine ganze Zahl von $2 bis $3 sein.'],
@@ -1993,6 +2004,7 @@ const diagnostics = {
     ],
     'fr': [
         [controllerSlotError, 'Le numéro de joueur associé à la manette doit être P1, P2, P3 ou P4.'],
+        [turboModeError, 'Le mode doit être TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo ne peut être utilisé que sur un bouton de manette.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo ne peut pas utiliser la molette de la souris.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 doit être un nombre entier de $2 à $3.'],
@@ -2029,6 +2041,10 @@ const diagnostics = {
     ],
     'tr': [
         [controllerSlotError, 'Kumandanın oyuncu numarası P1, P2, P3 veya P4 olmalıdır.'],
+        [turboModeError, 'Mod değeri TURBO olmalıdır.'],
+        ['Turbo can only be used on a pad button.', 'Turbo yalnızca kumanda düğmelerinde kullanılabilir.'],
+        ['Turbo cannot use the mouse wheel.', 'Turbo fare tekerleğiyle kullanılamaz.'],
+        [turboRateError, '$1, $2 ile $3 arasında bir tam sayı olmalıdır.'],
         [/Unknown SDL controller button '(.*)'\./u, "Bilinmeyen SDL kumanda düğmesi: '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Bilinmeyen SDL kumanda ekseni: '$1'."],
         ['expected a stick axis or None.', 'değer bir çubuk ekseni ya da None olmalıdır.'],

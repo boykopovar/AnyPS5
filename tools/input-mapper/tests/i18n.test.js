@@ -235,6 +235,28 @@ test('TURBO and TurboRateHz diagnostics are translated in each locale that trans
     assert.equal(diagnostic('ar-EG', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz لازم يكون رقم صحيح من 1 لـ 30.');
 });
 
+test('Turbo errors keep the action, mode token and rate limits', () => {
+    const {errors} = parseIni('Shake = TURBO KEY:X\nCross = TURBO WHEEL:Up\nTurboRateHz = 31');
+    assert.deepEqual(errors.map(({message}) => diagnostic('tr', message)), [
+        'Shake: Turbo yalnızca kumanda düğmelerinde kullanılabilir.',
+        'Cross: Turbo fare tekerleğiyle kullanılamaz.',
+        'TurboRateHz, 1 ile 30 arasında bir tam sayı olmalıdır.'
+    ]);
+    assert.deepEqual(errors.map(({message}) => diagnostic('zh-Hans', message)), [
+        'Shake: Turbo 只能用于手柄按键。',
+        'Cross: Turbo 不能用于鼠标滚轮。',
+        'TurboRateHz 必须是 1 到 30 之间的整数。'
+    ]);
+    const [mode] = validate([{action: 'Cross', type: 'KEY', value: 'F', mode: 'RAPID'}]).errors;
+    const [rejected] = parseIni('Mode must be TURBO. = KEY:F').errors;
+    for (const code of controllerLocales) {
+        const translated = diagnostic(code, mode.message);
+        assert.match(translated, /^Cross\b.*\bTURBO\b/u, code);
+        assert.doesNotMatch(translated, /Mode must be/u, code);
+        assert.ok(diagnostic(code, rejected.message).startsWith('Mode must be TURBO.'), code);
+    }
+});
+
 test('Portuguese diagnostics keep action and type tokens', () => {
     assert.equal(diagnostic('pt-BR', 'Cross: Unknown or empty KEY value.'), 'Cross: Valor KEY desconhecido ou vazio.');
     assert.equal(diagnostic('pt-BR', 'Cross: duplicate KEY:F will be omitted.'), 'Cross: duplicado KEY:F será omitido.');
