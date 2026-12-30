@@ -87,11 +87,45 @@ std::atomic<std::uint64_t> hostWriteNotes{0};
 std::atomic<std::uint64_t> hostWritesAnywhere{0};
 std::atomic<std::uint64_t> aliasedNotes{0};
 
+#ifdef _WIN32
+constexpr std::size_t ListedRanges = 64;
+
+std::size_t joinClosestRanges(std::array<std::uintptr_t, 2 * ListedRanges>& listed, std::size_t count) {
+    std::array<std::pair<std::uintptr_t, std::uintptr_t>, ListedRanges> ranges;
+    for (std::size_t index = 0; index < count; ++index) ranges[index] = {listed[2 * index], listed[2 * index + 1]};
+    std::sort(ranges.begin(), ranges.begin() + static_cast<std::ptrdiff_t>(count));
+    while (count > WriteRanges) {
+        std::size_t closest = 0;
+        auto smallest = std::numeric_limits<std::uintptr_t>::max();
+        for (std::size_t index = 0; index + 1 < count; ++index) {
+            const auto gap = ranges[index + 1].first > ranges[index].second ? ranges[index + 1].first - ranges[index].second : 0;
+            if (gap >= smallest) continue;
+            smallest = gap;
+            closest = index;
+        }
+        ranges[closest].second = std::max(ranges[closest].second, ranges[closest + 1].second);
+        const auto joined = ranges.begin() + static_cast<std::ptrdiff_t>(closest) + 1;
+        std::copy(joined + 1, ranges.begin() + static_cast<std::ptrdiff_t>(count), joined);
+        --count;
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+        listed[2 * index] = ranges[index].first;
+        listed[2 * index + 1] = ranges[index].second;
+    }
+    return count;
+}
+#endif
+
 WriteRecord rangedRecord(std::uintptr_t address, std::size_t bytes, bool hostWrite) {
     WriteRecord record{0, hostWrite};
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return record;
 #ifdef _WIN32
-    if (!WindowsMappings::Get().AliasRanges(address, bytes, record.ranges.data(), WriteRanges, &record.count)) record.count = 0;
+    std::array<std::uintptr_t, 2 * ListedRanges> listed;
+    std::size_t count = 0;
+    if (!WindowsMappings::Get().AliasRanges(address, bytes, listed.data(), ListedRanges, &count)) return record;
+    if (count > WriteRanges) count = joinClosestRanges(listed, count);
+    std::copy_n(listed.begin(), 2 * count, record.ranges.begin());
+    record.count = count;
 #endif
     return record;
 }
