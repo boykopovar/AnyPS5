@@ -1,6 +1,7 @@
 import argparse
 import bisect
 import errno
+from fractions import Fraction
 import gzip
 import hashlib
 import io
@@ -174,6 +175,10 @@ def load_benchmark(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def benchmark_ratio(count, elapsed):
+    return count / Fraction(str(elapsed))
+
+
 def benchmark_metrics(intervals):
     frames = sorted(frame for interval in intervals for frame in interval["frame_us"])
     count = len(frames)
@@ -189,8 +194,8 @@ def benchmark_metrics(intervals):
     return {
         "frames": count,
         "elapsed_s": elapsed,
-        "fps": fps,
-        "mean_frame_ms": sum(frames) / count / 1000 if count and not saturated else None,
+        "fps": float(benchmark_ratio(count, elapsed)) if fps is not None else None,
+        "mean_frame_ms": sum(frames) / (count * 1000) if count and not saturated else None,
         "frame_ms": quantiles,
         "gpu_busy_ms_per_frame": math.fsum(interval["gpu_busy_ms"] for interval in intervals) / count if count else None,
         "zero_frames": bisect.bisect_right(frames, 0),
@@ -363,6 +368,24 @@ def benchmark_metric_value(summary, key):
     return value
 
 
+def benchmark_pair_metrics(summary, intervals):
+    metrics = summary["metrics"]
+    count = metrics["frames"]
+    values = {}
+    for key in METRICS:
+        value = benchmark_metric_value(summary, key)
+        if value is None:
+            continue
+        if key == "fps":
+            values[key] = benchmark_ratio(count, metrics["elapsed_s"])
+        elif key == "mean_frame_ms":
+            total_us = sum(sum(intervals[i]["frame_us"]) for i in summary["selection"]["indices"])
+            values[key] = Fraction(total_us, count * 1000)
+        else:
+            values[key] = Fraction(str(value))
+    return values
+
+
 def benchmark_capture_digest(data):
     intervals = []
     for interval in data["intervals"]:
@@ -389,6 +412,7 @@ def compare_benchmark_runs(path, require_matching_context=False):
         status = attempt.get("status", "included")
         row = {key: attempt[key] for key in ("id", "arm", "pair")}
         row["status"] = status
+        run_metrics = {}
         if status != "included":
             row["reason"] = attempt["reason"]
             row["summary"] = None
@@ -416,6 +440,7 @@ def compare_benchmark_runs(path, require_matching_context=False):
                 raise ValueError(f"{attempt['id']}: {error}") from error
             summary["source"]["path"] = attempt["capture"]
             row["summary"] = summary
+            run_metrics = benchmark_pair_metrics(summary, loaded["data"]["intervals"])
             warnings.extend(f"{row['id']}: {warning}" for warning in summary["warnings"])
             context = benchmark_context(summary)
             if reference is None:
@@ -435,30 +460,29 @@ def compare_benchmark_runs(path, require_matching_context=False):
                                         "reference": previous_build[field], "value": build[field]})
         runs.append(row)
         pair = pairs.setdefault(row["pair"], {})
-        pair[row["arm"]] = row
+        pair[row["arm"]] = row["id"], run_metrics
     pair_rows = []
+    effects = {key: [] for key in METRICS}
     for name, pair in pairs.items():
-        baseline, candidate = pair.get("baseline"), pair.get("candidate")
-        before = baseline.get("summary") if baseline else None
-        after = candidate.get("summary") if candidate else None
-        complete = bool(before and after and before["metrics"]["frames"] and after["metrics"]["frames"])
-        metrics = {key: delta(benchmark_metric_value(before, key) if before else None,
-                              benchmark_metric_value(after, key) if after else None)
-                   for key in METRICS}
-        pair_rows.append({"id": name, "baseline": baseline["id"] if baseline else None,
-                          "candidate": candidate["id"] if candidate else None, "complete": complete,
-                          "metrics": metrics})
+        baseline, before = pair.get("baseline", (None, {}))
+        candidate, after = pair.get("candidate", (None, {}))
+        complete = bool(before and after)
+        metrics = {}
+        for key in METRICS:
+            change = delta(before.get(key), after.get(key))
+            if change["change_pct"] is not None:
+                effects[key].append(change["change_pct"])
+            metrics[key] = {field: float(value) if value is not None else None for field, value in change.items()}
+        pair_rows.append({"id": name, "baseline": baseline, "candidate": candidate, "complete": complete, "metrics": metrics})
         if not complete:
             warnings.append(f"Pair {name} has missing, failed, excluded or empty-frame evidence; it is not a complete timing pair.")
     aggregate = {"complete_pairs": sum(row["complete"] for row in pair_rows), "metrics": {}}
-    for key in METRICS:
-        effects = [row["metrics"][key]["change_pct"] for row in pair_rows
-                   if row["complete"] and row["metrics"][key]["change_pct"] is not None]
+    for key, values in effects.items():
         aggregate["metrics"][key] = {
-            "n": len(effects),
-            "mean_change_pct": statistics.mean(effects) if effects else None,
-            "min_change_pct": min(effects) if effects else None,
-            "max_change_pct": max(effects) if effects else None,
+            "n": len(values),
+            "mean_change_pct": float(statistics.mean(values)) if values else None,
+            "min_change_pct": float(min(values)) if values else None,
+            "max_change_pct": float(max(values)) if values else None,
         }
     if differences:
         warnings.append("Recorded configuration or within-arm build identity differs; results do not isolate the code change.")
