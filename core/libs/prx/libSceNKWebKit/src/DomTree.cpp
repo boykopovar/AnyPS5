@@ -825,11 +825,11 @@ void HideNonce(Element& element) {
     if (!written || !written->value || !written->value->length) return;
 
     const auto index = written - AttributesOf(element).data();
-    const String nonce = WtfAbi::MakeString(UnitsOf(NonceOf(element)));
+    const bool isNonceUsable = NonceOf(element);
     UniqueElementData* data = CreateUniqueElementData(element, 0);
     DestroyElementData(std::exchange(element.elementData, data));
     WtfAbi::Release(std::exchange(data->attributeVector.buffer[index].value, WtfAbi::EmptyStringImpl()));
-    SetNonce(element, *nonce.impl);
+    if (!isNonceUsable) SetNonce(element, *WtfAbi::EmptyStringImpl());
 }
 
 bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
