@@ -1669,6 +1669,19 @@ Texture::Texture(const Context& context, VkImage depthImage, VkFormat depthForma
     firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
 }
 
+namespace {
+std::atomic<std::uint64_t> releasedTextureSerial{0};
+}
+
+std::uint64_t ReleasedTextureSerial() {
+    return releasedTextureSerial.load(std::memory_order_acquire);
+}
+
+void Texture::MarkReleased() {
+    released.store(true, std::memory_order_release);
+    releasedTextureSerial.fetch_add(1, std::memory_order_release);
+}
+
 Texture::~Texture() {
     release();
 }

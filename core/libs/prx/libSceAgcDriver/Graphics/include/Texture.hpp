@@ -206,7 +206,7 @@ public:
     };
     static ReuseLookupCounts TakeReuseLookupCounts();
     bool Released() const { return released.load(std::memory_order_acquire); }
-    void MarkReleased() { released.store(true, std::memory_order_release); }
+    void MarkReleased();
     struct KeptUse {
         std::uint64_t present;
         std::chrono::steady_clock::time_point used;
@@ -273,6 +273,7 @@ private:
 
 VkFormat AttachmentProxyFormat(const Context& context, VkFormat format);
 VkFormat SrgbTwinFormat(const Context& context, VkFormat format, bool unormView = false);
+std::uint64_t ReleasedTextureSerial();
 
 // A guest texture a shader writes through a storage image. It is uploaded like a sampled texture;
 // after the GPU work completes its results are stored to guest memory (retiled, changed bytes only),

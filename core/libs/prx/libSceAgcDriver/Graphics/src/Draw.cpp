@@ -4100,16 +4100,58 @@ bool ParallelAtlasEnabled() {
     return enabled;
 }
 
+struct BindlessShaderCache {
+    const TextureService* service = nullptr;
+    std::vector<BindlessTableRegistration> tables;
+    std::vector<std::uint64_t> ids;
+};
+
+struct BindlessShaderCachesStorage {};
+struct BindlessServedIdsStorage {};
+
 bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
     if (BindlessHeapStages(shaders) == 0u) return false;
     Require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image draw needs the device's descriptor heap and texture service");
-    std::vector<BindlessTableRegistration> tables;
-    for (const auto& shader : shaders) {
-        if (shader.program->bindlessHeap) tables.insert(tables.end(), shader.program->bindlessTables.begin(), shader.program->bindlessTables.end());
-    }
+    auto& caches = HostThreadLocal<std::unordered_map<const ShaderRecompiler::RecompileResult*, BindlessShaderCache>, BindlessShaderCachesStorage>();
+    auto& servedIds = HostThreadLocal<std::vector<std::uint64_t>, BindlessServedIdsStorage>();
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-    ServeBindlessTables(context, recorder, tables);
+    auto& service = *context.textureService;
+    if (caches.size() > 4096u) caches.clear();
+    bool cached = true;
+    std::size_t count = 0;
+    for (const auto& shader : shaders) {
+        if (!shader.program->bindlessHeap) continue;
+        const auto found = caches.find(shader.program);
+        if (found == caches.end() || found->second.service != &service || found->second.tables.size() != shader.program->bindlessTables.size() || !std::equal(found->second.tables.begin(), found->second.tables.end(), shader.program->bindlessTables.begin())) {
+            cached = false;
+            break;
+        }
+        count += found->second.ids.size();
+    }
+    if (cached) {
+        servedIds.clear();
+        servedIds.reserve(count);
+        for (const auto& shader : shaders) {
+            if (!shader.program->bindlessHeap) continue;
+            const auto& ids = caches.at(shader.program).ids;
+            servedIds.insert(servedIds.end(), ids.begin(), ids.end());
+        }
+        if (service.TryServeFast(servedIds, recorder)) return true;
+    }
+    servedIds.clear();
+    for (const auto& shader : shaders) {
+        if (!shader.program->bindlessHeap) continue;
+        std::vector<std::uint64_t> ids;
+        ids.reserve(shader.program->bindlessTables.size());
+        for (const auto& registration : shader.program->bindlessTables) ids.push_back(service.Register(registration));
+        auto& entry = caches[shader.program];
+        entry.service = &service;
+        entry.tables.assign(shader.program->bindlessTables.begin(), shader.program->bindlessTables.end());
+        entry.ids = std::move(ids);
+        servedIds.insert(servedIds.end(), entry.ids.begin(), entry.ids.end());
+    }
+    service.Serve(servedIds, recorder);
     return true;
 }
 

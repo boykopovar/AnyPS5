@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -59,6 +60,13 @@ public:
     void ForgetReportedMisses();
     std::uint32_t RingCapacity() const { return ringCapacity; }
     std::uint32_t SeenSlots() const { return seenSlots; }
+    struct FastState {
+        std::uint64_t mutation = 0;
+        std::uint64_t published = 0;
+        std::uint64_t batch = 0;
+        std::uint64_t misses = 0;
+    };
+    FastState FastStatus() const;
 
     struct Counts {
         std::uint64_t publications = 0;
@@ -87,6 +95,8 @@ private:
         std::vector<std::shared_ptr<Buffer>> deferred;
         std::uint32_t capacity = 0;
         bool clearSeen = true;
+        std::atomic<std::uint64_t> mutation{0};
+        std::atomic<std::uint64_t> missSerial{0};
     };
     static void drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);
     static void appendMisses(Rings& rings, const std::shared_ptr<Buffer>& drained);
@@ -109,6 +119,8 @@ private:
     std::uint64_t discardBatch = 0;
     std::shared_ptr<Rings> rings;
     Counts totals;
+    std::atomic<std::uint64_t> publishedEpoch{0};
+    std::atomic<std::uint64_t> publishedBatch{0};
 };
 
 }

@@ -23,6 +23,8 @@ public:
     std::uint64_t MappingSerial() override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
     bool WritePending(std::uint64_t address, std::size_t bytes) override;
+    std::uint64_t ChangeSerial() override;
+    std::uint64_t ChangeEpoch() override;
 };
 
 class DriverBindlessResolver final : public BindlessResolver {

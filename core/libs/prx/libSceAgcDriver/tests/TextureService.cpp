@@ -542,6 +542,7 @@ public:
         return true;
     }
     std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override {
+        collects.fetch_add(1, std::memory_order_relaxed);
         const bool covers = watchedSurface != 0u && address <= watchedSurface && watchedSurface - address < bytes;
         const bool merged = bytes > TextureService::PageBytes;
         if (covers && onCollect && merged != hookOnRetry) std::exchange(onCollect, nullptr)();
@@ -555,6 +556,7 @@ public:
             }
             stamps[delayedSurface / TextureService::PageBytes] = ++generation;
             delayedSurface = 0u;
+            changeSerial.fetch_add(1, std::memory_order_release);
         }
         return generation;
     }
@@ -599,6 +601,20 @@ public:
         std::lock_guard lock(mutex);
         return mappedLocked(address, bytes);
     }
+    std::uint64_t ChangeSerial() override {
+        if (watchedSurface != 0u || onCollect || hookOnRetry || uncollectable || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return 0u;
+        return changeSerial.load(std::memory_order_acquire);
+    }
+    std::uint64_t ChangeEpoch() override {
+        return changeEpoch.load(std::memory_order_acquire);
+    }
+    void SetChangeSerial(std::uint64_t serial) {
+        changeSerial.store(serial, std::memory_order_release);
+    }
+    std::atomic<std::uint64_t> changeEpoch{0};
+    std::uint64_t Collects() const {
+        return collects.load(std::memory_order_relaxed);
+    }
     void Write(std::uint64_t address, std::span<const std::uint32_t> words) {
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         Touch(address, words.size() * 4u);
@@ -607,16 +623,19 @@ public:
         std::lock_guard lock(mutex);
         ++generation;
         for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) stamps[page] = generation;
+        changeSerial.fetch_add(1, std::memory_order_release);
     }
     void Unmap(std::uint64_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         holes.emplace_back(address, address + bytes);
         ++mapping;
+        changeSerial.fetch_add(1, std::memory_order_release);
     }
     void Remap() {
         std::lock_guard lock(mutex);
         holes.clear();
         ++mapping;
+        changeSerial.fetch_add(1, std::memory_order_release);
     }
     void StallNextRead() {
         std::lock_guard lock(mutex);
@@ -662,6 +681,8 @@ private:
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
+    std::atomic<std::uint64_t> collects{0};
+    std::atomic<std::uint64_t> changeSerial{1};
     std::uint32_t failReads = 0;
     bool stallNext = false;
     bool stalled = false;
@@ -860,7 +881,28 @@ public:
                 std::ranges::any_of(producers, [&](std::uint64_t address) { return query.begin <= address && address < query.end; });
         }
     }
-    std::optional<std::uint64_t> ProducerSerial() override { return producerSerial; }
+    std::optional<std::uint64_t> ProducerSerial() override {
+        const auto mix = [](std::uint64_t hash, std::uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); };
+        auto serial = producerSerial;
+        serial = mix(serial, lookupSerial);
+        serial = mix(serial, producer ? *producer + 1u : 0u);
+        for (const auto value : producers) serial = mix(serial, value);
+        for (const auto value : reused) serial = mix(serial, value);
+        for (const auto value : dcc) serial = mix(serial, value);
+        for (const auto value : storage) serial = mix(serial, value);
+        for (const auto value : external) serial = mix(serial, value);
+        for (const auto value : keyed) serial = mix(serial, value);
+        for (const auto value : released) serial = mix(serial, value);
+        for (const auto& [image, variant] : variants) serial = mix(serial, (static_cast<std::uint64_t>(image) << 32u) | variant);
+        for (const auto& [image, placement] : placed) {
+            serial = mix(serial, (static_cast<std::uint64_t>(image) << 32u) ^ placement.first);
+            serial = mix(serial, placement.second);
+        }
+        serial = mix(serial, refuseWhilePending ? 1u : 0u);
+        serial = mix(serial, settleOnPrepare ? 1u : 0u);
+        serial = mix(serial, settleOnScan ? 1u : 0u);
+        return serial;
+    }
     std::optional<std::uint64_t> LookupSerial() override { return lookupSerial; }
     bool RefreshGeneration(BindlessPrepared& prepared) override {
         ++refreshes;
@@ -2776,6 +2818,102 @@ void rewrittenInBatchTests(const Device& device) {
     std::cout << "table rewritten within one batch: " << counts.evicted << " keys of former records retired, the table kept whole\n";
 }
 
+void serveFastPathTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    auto serving = fixture.context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{fixture.Registration(0u, 8u)};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto primed = service.Totals();
+    const auto publications = fixture.table->Totals().publications;
+    const auto collects = fixture.memory->Collects();
+    Require(primed.fastServes == 0u, "the first serve of a new table took the fast path");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto steady = service.Totals();
+    Require(steady.fastServes == primed.fastServes + 1u && fixture.memory->Collects() == collects && fixture.table->Totals().publications == publications,
+            "a repeated serve in the same batch did not skip the texture service locks, publication and memory validation");
+    fixture.records[3u] = {10u, 0x22u, 777u, true};
+    fixture.write(3u, true);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto rewritten = service.Totals();
+    Require(rewritten.fastServes == steady.fastServes && rewritten.recordsChanged == steady.recordsChanged + 1u && fixture.memory->Collects() > collects,
+            "a guest write did not keep the next serve off the fast path and re-decode the table");
+    const auto afterRewriteCollects = fixture.memory->Collects();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == rewritten.fastServes + 1u && fixture.memory->Collects() == afterRewriteCollects,
+            "the serve after the rewritten table was re-decoded did not take the fast path");
+    const auto clears = fixture.table->Totals().seenClears;
+    fixture.table->ForgetReportedMisses();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto cleared = service.Totals();
+    Require(cleared.fastServes == rewritten.fastServes + 1u && fixture.table->Totals().seenClears == clears + 1u,
+            "a reported-miss set clear did not keep the serve off the fast path and republish the seen mask");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == cleared.fastServes + 1u, "the serve after the seen-mask publication did not take the fast path");
+    const auto rings = fixture.table->Totals().rings;
+    Advance(recorder);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto advanced = service.Totals();
+    Require(advanced.fastServes == cleared.fastServes + 1u && fixture.table->Totals().rings == rings + 1u,
+            "a new batch did not keep the serve off the fast path and publish a new miss ring");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == advanced.fastServes + 1u, "the serve after the new batch publication did not take the fast path");
+    const std::array<BindlessTableRegistration, 1> other{fixture.Registration(8u, 8u)};
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, other);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    auto alternating = service.Totals().fastServes;
+    const auto alternatingCollects = fixture.memory->Collects();
+    const auto alternatingPublications = fixture.table->Totals().publications;
+    for (std::uint32_t turn = 0; turn < 2u; ++turn) {
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, other);
+        Require(service.Totals().fastServes == ++alternating && fixture.memory->Collects() == alternatingCollects && fixture.table->Totals().publications == alternatingPublications,
+                "serving two primed tables in turn did not keep a fast path snapshot for each of them");
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        Require(service.Totals().fastServes == ++alternating && fixture.memory->Collects() == alternatingCollects && fixture.table->Totals().publications == alternatingPublications,
+                "serving two primed tables in turn did not keep a fast path snapshot for each of them");
+    }
+    const auto missesBefore = service.Totals().misses;
+    std::fill_n(reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data()), Fixture::Records, 16u);
+    {
+        const auto commands = recorder.Commands();
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    fixture.Dispatch(recorder, 0x930u);
+    recorder.Sync();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().misses > missesBefore, "the dispatch did not report the unserved key as a miss");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto missed = service.Totals();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == missed.fastServes + 1u, "a miss resolved and installed kept the second serve off the fast path");
+    fixture.memory->SetChangeSerial(1019u);
+    fixture.memory->changeEpoch.store(319u, std::memory_order_release);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto epoch319 = service.Totals().fastServes;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == epoch319 + 1u, "a repeated serve with collect epoch 319 did not take the fast path");
+    fixture.memory->changeEpoch.store(320u, std::memory_order_release);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == epoch319 + 1u, "collect epoch 319 to 320 did not change the memory proof");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == epoch319 + 2u, "the serve after collect epoch 319 to 320 did not take the fast path again");
+    {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::GuestBindlessMemory guestMemory;
+        Require(guestMemory.ChangeEpoch() == AgcDriver::GuestMemory::CollectEpoch(), "GuestBindlessMemory did not report the collect epoch as its proof epoch");
+    }
+    const auto line = service.TakeFrameLine(0u);
+    Require(line.find(" fast)") != std::string::npos, "the frame line does not report fast serves next to the serve calls: " + line);
+    recorder.Sync();
+    std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once; alternating tables stay fast; a resolved miss and collect epoch changes keep the proof honest\n";
+}
+
 void oversizedWorkerTests(const Device& device) {
     Fixture fixture(device, 64u, 64u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -3967,6 +4105,7 @@ void fullKeyTableTests(const Device& device) {
     crowdedTests(device);
     servingTests(device);
     rewrittenServedTablesTests(device);
+    serveFastPathTests(device);
     pendingMissTests(device);
     fittingMissTests(device);
     mixedMissBatchTests(device);
@@ -4077,7 +4216,9 @@ void surfaceRangeTests(const Device& device) {
         service.Serve(tables, recorder);
         const auto after = service.Totals();
         const Served served{after.surfaceRebuilds - before.surfaceRebuilds, after.servedChecked - before.servedChecked, after.servedStale - before.servedStale};
-        Require(served == wanted, what + ": " + std::to_string(served.rebuilds) + " range rebuilds, " + std::to_string(served.checked) + " checked and " + std::to_string(served.stale) + " stale, expected " + std::to_string(wanted.rebuilds) + ", " + std::to_string(wanted.checked) + " and " + std::to_string(wanted.stale));
+        const bool fast = after.fastServes != before.fastServes;
+        const bool matched = fast ? wanted.rebuilds == 0u && wanted.stale == 0u && served == Served{0u, 0u, 0u} : served == wanted;
+        Require(matched, what + ": " + std::to_string(served.rebuilds) + " range rebuilds, " + std::to_string(served.checked) + " checked and " + std::to_string(served.stale) + " stale, expected " + std::to_string(wanted.rebuilds) + ", " + std::to_string(wanted.checked) + " and " + std::to_string(wanted.stale) + (fast ? " (fast served)" : ""));
     };
     {
         Fixture fixture(device);
@@ -7698,6 +7839,10 @@ int main(int argc, char** argv) {
             producerSettlesDuringServeTests(*device);
             tableSamplerProducerTests(*device);
             pairProducerTests(*device);
+            return 0;
+        }
+        if (mode == "--serve-fast-path") {
+            serveFastPathTests(*device);
             return 0;
         }
         serviceTests(*device);

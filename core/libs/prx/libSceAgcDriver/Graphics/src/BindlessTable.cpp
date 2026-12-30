@@ -88,8 +88,13 @@ std::uint64_t BindlessTable::HeaderAddress() const {
     return header->DeviceAddress();
 }
 
+BindlessTable::FastState BindlessTable::FastStatus() const {
+    return {rings->mutation.load(std::memory_order_acquire), publishedEpoch.load(std::memory_order_acquire), publishedBatch.load(std::memory_order_acquire), rings->missSerial.load(std::memory_order_acquire)};
+}
+
 DeviceImageKeys::Insertion BindlessTable::Insert(const Key& key, const DeviceImageValue& value) {
     std::lock_guard lock(mutex);
+    rings->mutation.fetch_add(1, std::memory_order_release);
     return keys.Insert(key, value);
 }
 
@@ -107,6 +112,7 @@ std::uint32_t BindlessTable::Retire(const std::function<bool(const Key&, const D
     });
     totals.retired += dropped;
     if (dropped != 0u) {
+        rings->mutation.fetch_add(1, std::memory_order_release);
         std::lock_guard ringLock(rings->mutex);
         rings->clearSeen = true;
     }
@@ -115,6 +121,7 @@ std::uint32_t BindlessTable::Retire(const std::function<bool(const Key&, const D
 
 void BindlessTable::Publish(Recorder& recorder) {
     std::lock_guard lock(mutex);
+    const auto epoch = rings->mutation.load(std::memory_order_acquire);
     heap.Collect(recorder.CompletedThrough());
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
     const auto batch = recorder.OpenSerial();
@@ -129,7 +136,11 @@ void BindlessTable::Publish(Recorder& recorder) {
         clear = std::exchange(rings->clearSeen, false);
     }
     ++totals.publications;
-    if (!assign && !rebuilt && changed.empty() && !clear) return;
+    if (!assign && !rebuilt && changed.empty() && !clear) {
+        publishedBatch.store(batch, std::memory_order_release);
+        publishedEpoch.store(epoch, std::memory_order_release);
+        return;
+    }
     republish = true;
     try {
         const auto commands = recorder.Commands(PassBreak::Upload);
@@ -138,6 +149,7 @@ void BindlessTable::Publish(Recorder& recorder) {
             recorder.OnDiscard([this] {
                 std::lock_guard discardLock(mutex);
                 republish = true;
+                rings->mutation.fetch_add(1, std::memory_order_release);
                 discardBatch = 0u;
                 if (std::exchange(batchClearedSeen, false)) {
                     std::lock_guard ringLock(rings->mutex);
@@ -212,7 +224,10 @@ void BindlessTable::Publish(Recorder& recorder) {
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         republish = false;
+        publishedBatch.store(batch, std::memory_order_release);
+        publishedEpoch.store(epoch, std::memory_order_release);
     } catch (...) {
+        rings->mutation.fetch_add(1, std::memory_order_release);
         if (clear) {
             std::lock_guard ringLock(rings->mutex);
             rings->clearSeen = true;
@@ -245,11 +260,16 @@ void BindlessTable::appendMisses(Rings& rings, const std::shared_ptr<Buffer>& dr
         rings.misses.insert(rings.misses.end(), decoded.misses.begin(), decoded.misses.end());
     } catch (...) {
         rings.clearSeen = true;
+        rings.mutation.fetch_add(1, std::memory_order_release);
         throw;
     }
     rings.free.push_back(drained);
     ++rings.drained;
-    if (decoded.dropped != 0u) rings.clearSeen = true;
+    if (!decoded.misses.empty()) rings.missSerial.fetch_add(1, std::memory_order_release);
+    if (decoded.dropped != 0u) {
+        rings.clearSeen = true;
+        rings.mutation.fetch_add(1, std::memory_order_release);
+    }
     rings.written += decoded.written;
     rings.dropped += decoded.dropped;
 }
@@ -274,6 +294,7 @@ std::shared_ptr<void> BindlessTable::HoldRing() {
 void BindlessTable::ForgetReportedMisses() {
     std::lock_guard lock(rings->mutex);
     rings->clearSeen = true;
+    rings->mutation.fetch_add(1, std::memory_order_release);
 }
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
