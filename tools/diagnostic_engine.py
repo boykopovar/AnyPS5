@@ -510,7 +510,7 @@ def analyze_capture(path, options):
     if path.is_dir():
         files = sorted(p for p in path.iterdir() if not p.is_symlink() and p.is_file() and
                        (p.name.lower().endswith((".json.gz", ".jsonl", ".json")) and p.name.lower() not in
-                        ("capture.json", "diagnostics-launch.json")))
+                        ("anyps5-recipe.json", "capture.json", "diagnostics-launch.json")))
     else:
         files = [path]
     if not files:

@@ -145,6 +145,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["artifacts"][0]["artifact"], self.trace.name)
         self.assertEqual(report["errors"][0]["artifact"], broken.name)
 
+    def test_run_directory_with_recipe(self):
+        directory = self.folder / "run"
+        directory.mkdir()
+        report = directory / "anyps5-report.json"
+        report.write_bytes((FIXTURES / "stop-none.json").read_bytes())
+        recipe = directory / "anyps5-recipe.json"
+        run_id = json.loads(report.read_bytes())["run"]["id"]
+        recipe.write_text(json.dumps({"format": "anyps5-recipe", "version": 1, "run": {"id": run_id}}), encoding="utf8")
+        self.assertEqual(self.cli("analyze", directory), self.cli("analyze", report))
+        self.cli("analyze", recipe, code=3)
+
     def test_worker_totals(self):
         threads = [{"thread": "worker", "busy_ms_per_frame": i, "wait_ms_per_frame": i + 1} for i in (1, 3)]
         for area in ("cpu", "gpu"):
