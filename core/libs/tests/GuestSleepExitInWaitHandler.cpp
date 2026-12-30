@@ -3,9 +3,11 @@
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -93,13 +95,19 @@ static void WakeSleepers() {
 }
 #endif
 
+static void SleepBesideAnother() {
+    static const std::atomic<std::uint64_t> completions{0};
+    constexpr std::uint64_t nanos = WakeableMicros * std::uint64_t{1000};
+    Check(!TimedWait::SleepNanosUnlessChanged(nanos, completions, 0, nanos), "a sleep beside one that has not ended was woken");
+}
+
 [[noreturn]] static void APS5_VABI JumpOutOfSleep() {
     __builtin_longjmp(beforeSleep, 1);
 }
 
 static void APS5_VABI ExitingHandler(int, [[maybe_unused]] void* opaque) {
     if (nesting.load()) {
-        Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "a sleep in a handler");
+        SleepBesideAnother();
         handled.store(true);
         return;
     }
@@ -143,7 +151,7 @@ template <bool Exits>
 static void* APS5_VABI JumpingSleeper(void* micros) {
     if (__builtin_setjmp(beforeSleep) == 0) Sleeper(micros);
     ReuseLeftFrames();
-    Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "a sleep after a jump out of a sleep");
+    SleepBesideAnother();
     if (Exits) scePthreadExit(nullptr);
     return nullptr;
 }
