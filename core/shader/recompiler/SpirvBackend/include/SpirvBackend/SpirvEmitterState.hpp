@@ -344,6 +344,7 @@ struct SpirvEmitterState {
     std::uint32_t loopGuardPc = 0;
     std::uint32_t srgbTableVariable = 0;
     std::uint32_t gcnBufferFormatFunction = 0;
+    std::uint32_t imageStoreChannelsFunction = 0;
     std::uint32_t gdsU64Variable = 0;
     std::uint32_t gdsVariable = 0;
     std::uint32_t gdsLength = 0;
@@ -354,6 +355,8 @@ struct SpirvEmitterState {
     std::uint32_t ldsVariable = 0;
     std::uint32_t ldsU64Variable = 0;
     std::uint32_t nextWorkgroupOffset = 0;
+    std::uint64_t workgroupArrayBytes = 0;
+    std::uint64_t meshWorkgroupBytes = 0;
     std::uint32_t ldsBufferVariable = 0;
     std::uint32_t ldsBufferU64Variable = 0;
     std::uint32_t ldsBufferBase = 0;
