@@ -536,7 +536,7 @@ public:
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
-        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+        return hostStoresOverlap({{address, address + bytes}}) || hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
 
     bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {

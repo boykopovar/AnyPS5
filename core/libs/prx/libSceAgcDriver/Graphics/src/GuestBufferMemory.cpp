@@ -556,6 +556,7 @@ struct HostImports {
     std::optional<std::uint64_t> trappedBuildsChecked;
     std::set<std::pair<std::uint64_t, std::uint64_t>> storedBuilds;
     std::optional<std::uint64_t> storedBuildsChecked;
+    std::optional<std::uint64_t> storedBuildsWoken;
     std::uint64_t heapBuilds = 0;
     std::uint64_t heapTriedAt = 0;
     std::uint64_t heapOwedBase = 0;
@@ -2746,9 +2747,9 @@ void deferToHostStores(HostImports& state, std::uint64_t base, std::uint64_t byt
 }
 #endif
 
-void wakeStoredBuilds([[maybe_unused]] HostImports& state) {
+void wakeStoredBuilds([[maybe_unused]] HostImports& state, [[maybe_unused]] bool rebuilding = false) {
 #ifdef _WIN32
-    if (state.storedBuilds.empty()) return;
+    if (state.storedBuilds.empty() || (!rebuilding && state.storedBuildsWoken == state.framesEnded)) return;
     const auto ended = GuestArena::GuestArenaHostStoresEnded_nid_no_patch();
     if (state.storedBuildsChecked == ended) return;
     state.storedBuildsChecked = ended;
@@ -2756,6 +2757,7 @@ void wakeStoredBuilds([[maybe_unused]] HostImports& state) {
         if (GuestArena::GuestArenaHostStoresOverlap_nid_no_patch(reinterpret_cast<const void*>(run.first), static_cast<std::size_t>(run.second))) return false;
         if (const auto grown = state.growth.find(run.first); grown != state.growth.end() && grown->second.end == run.first + run.second && grown->second.blocked == GrowthBlock::Failed) grown->second.blocked = GrowthBlock::Untried;
         state.growthDue = true;
+        if (!rebuilding) state.storedBuildsWoken = state.framesEnded;
         return true;
     });
 #endif
@@ -3786,6 +3788,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.growthDue = false;
         state.trappedBuilds.clear();
         state.storedBuilds.clear();
+        state.storedBuildsWoken.reset();
         state.heapOwedBytes = 0;
         state.heapOwedFired = false;
         state.refreshedGeneration = 0;
@@ -3893,7 +3896,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 }
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
-    wakeStoredBuilds(state);
+    wakeStoredBuilds(state, true);
     state.growthDue = false;
     state.trappedBuilds.clear();
     retiredPinnedReleased.store(false, std::memory_order_release);
@@ -5934,6 +5937,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.growthDue = false;
     state.trappedBuilds.clear();
     state.storedBuilds.clear();
+    state.storedBuildsWoken.reset();
     state.liveBytes = 0;
     state.labelBytes = 0;
     state.failed.clear();
