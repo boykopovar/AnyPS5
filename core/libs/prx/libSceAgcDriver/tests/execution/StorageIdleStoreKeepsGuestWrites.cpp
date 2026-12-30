@@ -545,6 +545,7 @@ struct PendingPair {
     bool innerSaved = false;
     bool guestWroteBefore = false;
     std::uint64_t guestAt = 0x2000;
+    bool guestWritesInCopy = false;
 };
 
 void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device, const PendingPair& pair, bool together) {
@@ -594,12 +595,16 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(surface.Address() + guestOffset, std::memory_order_relaxed);
         hookEnd.store(surface.Address() + guestOffset + 0x1000, std::memory_order_relaxed);
-        storeHookPoint.store(1, std::memory_order_relaxed);
+        storeHookPoint.store(pair.guestWritesInCopy ? 2 : 1, std::memory_order_relaxed);
         AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
     }
     const auto dropped = DroppedResults();
     storeRoundTrips.store(0, std::memory_order_relaxed);
-    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, [](std::uint64_t, std::size_t) { storeRoundTrips.fetch_add(1, std::memory_order_relaxed); });
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, [](std::uint64_t address, std::size_t bytes) {
+        storeRoundTrips.fetch_add(1, std::memory_order_relaxed);
+        auto inCopy = 2;
+        if (storeHookPoint.compare_exchange_strong(inCopy, -1, std::memory_order_relaxed)) GuestWritesDuringRoundTrip(address, bytes);
+    });
     if (together) StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
     else if (pair.evicted) outer->Evict("cache eviction");
     else outer->WriteBack();
@@ -620,6 +625,11 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         const auto kept = std::ranges::count(std::span<const std::byte>(stored).subspan(guestOffset, 0x1000), std::byte{GuestPattern});
         std::printf("overlapping pending images, %s, %s: %td of 4096 bytes hold the guest's write\n", pair.name, together ? "one flush of both" : "one of the two stored", kept);
         Require(kept == 0x1000, "overlapping pending images: the newer image replaced a guest write made during the older one's store");
+        if (!pair.guestWritesInCopy) return;
+        std::size_t missing = 0;
+        for (std::size_t at = 0; at < SurfaceBytes; ++at) missing += inside[at] && stored[at] != expected[at] ? 1u : 0u;
+        std::printf("overlapping pending images, %s, %s: %zu bytes of the newer image are missing beside the guest's page\n", pair.name, together ? "one flush of both" : "one of the two stored", missing);
+        Require(missing == 0, "overlapping pending images: a guest write during the older image's GPU copy cost the newer one results in other pages");
         return;
     }
     std::array<std::size_t, 2> wrong{};
@@ -1010,6 +1020,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"a newer image that leaves 4 KiB of its unit unused, over a guest write", UnitBytes, Width, whole, true, false, false, false, 8, false, true},
         PendingPair{"a newer image that leaves a part of two of its tile blocks unused, over a guest write", UnitBytes, 64, small, true, false, false, false, 8, false, true, 0},
         PendingPair{"a newer image that leaves 4 KiB of its unit unused and a guest write behind the older one's bytes", UnitBytes, Width, whole, true, false, false, true, 8},
+        PendingPair{"a newer image that leaves 4 KiB of its unit unused and a guest write during the older one's GPU copy", UnitBytes, Width, whole, true, false, false, true, 8, false, false, 0x2000, true},
         PendingPair{"an older image that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, false, false, false, false, 8},
         PendingPair{"an older image over a whole unit with a guest write behind the stored bytes", UnitBytes, Width, whole, false, false, false, true},
         PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
