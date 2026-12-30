@@ -1518,7 +1518,7 @@ std::uint32_t CachedFragmentOutputs(const Context& context, std::span<const Comp
     ++last.lookups.validated;
     std::uint32_t outputs = 0;
     try {
-        for (const auto location : ValidateShaders(shaders, state, context.subgroup, context.fragmentShaderBarycentric, context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading, context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer, context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader, context.shaderResourceMinLod, context.fmaFloat16)) {
+        for (const auto location : ValidateShaders(shaders, state, context.subgroup, context.fragmentShaderBarycentric, context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading, context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer, context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader, context.shaderResourceMinLod, context.fmaFloat16, context.fmaFloat32)) {
             Require(location < 32, "fragment output location exceeds the output mask");
             outputs |= 1u << location;
         }
@@ -2674,6 +2674,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     const auto* args = draw.indirect ? &*draw.indirect : nullptr;
     const auto& vertexAttributes = shaders.front().program->vertexAttributes;
     const bool needsResolvedVertexIndex = std::ranges::any_of(vertexAttributes, VertexFetchNeedsResolvedIndex);
+    const bool strideZeroIndexSensitive = std::ranges::any_of(vertexAttributes, ZeroStrideSelect1Fetch);
     const auto indexBytes = inputs.indexBytes;
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
@@ -2800,7 +2801,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             expand([](std::uint32_t idx) { return idx; });
         }
         inputs.maxIndex = draw.indexed ? maxIdx : maxIdx + draw.firstVertex;
-        if (draw.indexed && minIdx <= maxIdx) inputs.minIndex = minIdx;
+        inputs.minIndex = draw.indexed ? minIdx : minIdx + draw.firstVertex;
         Require(inputs.maxIndex <= context.limits.maxDrawIndexedIndexValue, "index exceeds the device's indexed draw limit");
         PerformanceTrace::Transferred(TransferReason::DrawInput, expandedIndexBytes);
         inputs.indexHandle = indexCopy->Handle();
@@ -2856,7 +2857,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const bool skipRestart = state.primitiveRestart && (!listTopology || context.primitiveListRestart || state.stages.mesh);
         const auto use = draw.indexSize == 2 ? (skipRestart ? Recorder::SnapshotUse::Index16Restart : Recorder::SnapshotUse::Index16) : (skipRestart ? Recorder::SnapshotUse::Index32Restart : Recorder::SnapshotUse::Index32);
         const bool restartTable = skipRestart && state.stages.mesh && (state.stages.mesh->inputPrimitive == 5 || state.stages.mesh->inputPrimitive == 6);
-        const auto* behindWriter = needsResolvedVertexIndex ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
+        const auto* behindWriter = needsResolvedVertexIndex || strideZeroIndexSensitive ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
         if (behindWriter == nullptr && !waitForIndices(static_cast<std::size_t>(indexBytes))) {
             inputs.result = DrawResult::RecorderLost;
             return inputs;
@@ -2970,12 +2971,18 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     fetchBindingEnd.reserve(attributes.size());
     fetchOf.assign(attributes.size(), 0);
     zeroed.resize(attributes.size());
+    const auto zeroIndex = args == nullptr ? inputs.minIndex : 0u;
+    ValidateVertexAddressesAt(attributes, zeroIndex);
+    if (VertexInputNeedsPerDrawLayout(attributes, zeroIndex)) {
+        inputs.retainedVertexInput = nullptr;
+        inputs.vertexInput = BuildVertexInputLayout(context, attributes, zeroIndex);
+    }
     const auto& layout = inputs.VertexLayout();
     for (std::size_t i = 0; i < attributes.size(); ++i) {
         const auto& attribute = attributes[i];
         const auto described = std::find_if(layout.attributes.begin(), layout.attributes.end(), [&](const auto& entry) { return entry.location == attribute.location; });
         Require(described != layout.attributes.end(), "vertex attribute missing from its input layout");
-        if (VertexFetchUsesZeroBuffer(attribute)) {
+        if (VertexFetchUsesZeroBuffer(attribute, zeroIndex)) {
             zeroed[i] = zeroVertexBuffer(context, ZeroVertexFormat(attribute).bytes);
             continue;
         }
@@ -2986,7 +2993,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             continue;
         }
         // An indirect draw's counts are unknown here: the descriptor's whole range is copied.
-        const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance)) + widened;
+        const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance, zeroIndex)) + widened;
         const auto& fields = attribute.resource.fields;
         const auto stride = (fields[1] >> 16u) & 0x3fffu;
         const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
@@ -4197,16 +4204,24 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         wholeDwordWrites.insert(wholeDwordWrites.end(), passWrites.begin(), passWrites.end());
         passWrites = wholeDwordWrites;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
-    const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const bool heap = serveBindlessTables(context, *recorder, shaders);
     if (heap) resources.RetainDrawBindings(*recorder, drawBindings, drawUse.get());
+    const auto ownImages = static_cast<std::ptrdiff_t>(passImages.size());
+    bool heapNeedsBarrier = heap && !context.textureService->AppendStorageImages(passImages);
+    const auto heapTargets = std::remove_if(passImages.begin() + ownImages, passImages.end(), [&](const auto& read) {
+        const auto attachments = passAttachments.Span();
+        return std::any_of(attachments.begin(), attachments.end(), [&](const PassAttachment& attachment) { return attachment.image == read.first; });
+    });
+    heapNeedsBarrier = heapNeedsBarrier || heapTargets != passImages.end();
+    passImages.erase(heapTargets, passImages.end());
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const bool fenced = state.depth.has_value() || !record.proxies.empty() || heapNeedsBarrier;
     const auto indirectArguments = gpuIndirect ? PlanIndirectArguments(recorder, *record.indirect) : IndirectArgumentsPlan{};
     const bool meshArgumentsGpu = meshIndirect && MeshArgumentsNeedGpuCommands(recorder, *record.indirect);
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heap || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
+    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heapNeedsBarrier || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -4455,7 +4470,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     timer.phase(PhaseRecord);
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get(), shaders);
     timer.phase(PhaseKeep);
-    if (heap || !record.staged.empty()) {
+    if (heapNeedsBarrier || !record.staged.empty()) {
         const auto merged = recorder->Commands(PassBreak::Draw);
         for (auto& write : record.staged) {
             RecordStagedMerge(context, merged, *write.temporary, write.target, write.mask, write.samples, write.area);
@@ -6797,6 +6812,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         result.recorded = true;
         return result;
     }
+    if (VertexInputNeedsPerDrawLayout(shaders.front().program->vertexAttributes, inputs.minIndex)) return miss(DrawRecipeMiss::Proof);
     // The resident-target proof on the stored images (design_cpu_final 3.7): while an image is
     // still the storage cache's for its surface (StorageImageCached: the cache entry, removed under
     // the cache mutex before an eviction's flush, and the LRU touch a lookup would make), it is
