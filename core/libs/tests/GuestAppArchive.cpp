@@ -39,6 +39,28 @@ bool GuardRefuses(const char* guestPath) {
     return false;
 }
 
+void WorkingDirectory(const std::filesystem::path& root) {
+    char cwd[128]{};
+    const auto at = [&](const char* path) {
+        return getcwd_nid_postfix(cwd, sizeof(cwd)) == cwd && std::strcmp(cwd, path) == 0;
+    };
+    Require(chdir_nid_postfix("/app0/Data/Sub/") == 0 && at("/app0/Data/Sub"), "chdir did not enter the archived directory");
+    Require(std::filesystem::current_path() == root && !std::filesystem::exists(root / "app0/Data"), "chdir changed the host directory tree");
+    Require(getcwd_nid_postfix(cwd, 3) == nullptr && errno == 34, "short getcwd buffer did not report ERANGE");
+    FileStream* stream = fopen_nid_postfix("Deep.txt", "rb");
+    Require(stream != nullptr, "relative fopen in the archive failed");
+    char bytes[4]{};
+    Require(fread_nid_postfix(bytes, 1, sizeof(bytes), stream) == sizeof(bytes) && std::memcmp(bytes, "deep", 4) == 0, "relative fopen read the wrong data");
+    Require(fclose_nid_postfix(stream) == 0, "relative stream did not close");
+    Require(chdir_nid_postfix("Deep.txt") == -1 && errno == 20 && at("/app0/Data/Sub"), "chdir accepted an archived file or changed cwd");
+    Require(chdir_nid_postfix("Deep.txt/child") == -1 && errno == 20 && at("/app0/Data/Sub"), "archived file prefix did not report ENOTDIR");
+    Require(chdir_nid_postfix("Missing") == -1 && errno == 2 && at("/app0/Data/Sub"), "missing directory changed cwd");
+    Require(chdir_nid_postfix("../Unused") == 0 && at("/app0/Data/Unused"), "chdir did not reach an empty archived sibling");
+    Require(chdir_nid_postfix("..") == 0 && at("/app0/Data"), "chdir did not reach the archived parent");
+    Require(chdir_nid_postfix("../sce_sys") == 0 && at("/app0/sce_sys"), "chdir did not return to a loose directory");
+    Require(chdir_nid_postfix("/") == 0 && at("/"), "chdir did not restore the guest root");
+}
+
 bool RealPathGives(const char* path, const char* expected, int error) {
     char resolved[1024] = {};
     errno = 0;
@@ -92,6 +114,7 @@ void Present(const std::filesystem::path& root) {
     Require(ResolvePath_nid_no_patch("/app0/Data/Missing.bin") == root / "app0" / "Data" / "Missing.bin", "a path missing everywhere was refused");
     Require(Lookup("/app0/sce_sys", node) == false && ResolvePath_nid_no_patch("/app0/sce_sys") == root / "app0" / "sce_sys", "a directory only on disk was not left to the disk");
 
+    WorkingDirectory(root);
     const auto expected = AppArchiveFixture::Pattern(BigSize);
     FileStream* stream = fopen_nid_postfix("/app0/data/big.bin", "rb");
     Require(stream != nullptr, "fopen did not open an archive-only file");
