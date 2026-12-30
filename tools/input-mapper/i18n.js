@@ -2079,17 +2079,20 @@ const diagnostics = {
 };
 
 export function diagnostic(locale, message) {
-    if (!Object.hasOwn(diagnostics, locale)) return message;
-    const format = text => diagnostics[locale].reduce((result, [find, replace]) => result.replace(find, replace), text);
+    const rtl = locales.some(item => item.code === locale && item.direction === 'rtl');
+    const rules = Object.hasOwn(diagnostics, locale) ? diagnostics[locale] : [];
+    if (!rtl && !rules.length) return message;
+    const literal = value => rtl ? `\u2066${value}\u2069` : value;
+    const format = text => rules.reduce((result, [find, replace]) => result.replace(find, replace), text);
     const quoted = /^(Unknown SDL controller (?:button|axis)|\w+: unknown action) '(.*)'\.$/su.exec(message);
     if (quoted) {
         const [, prefix, value] = quoted;
-        return format(`${prefix} '{value}'.`).replace('{value}', () => value);
+        return format(`${prefix} '{value}'.`).replace('{value}', () => literal(value));
     }
     const named = /^(.*): (unknown input setting|Unknown or empty action)\.$/su.exec(message);
     if (named && message !== 'Binding: Unknown or empty action.') {
         const [, name, reason] = named;
-        return format(`__name__: ${reason}.`).replace('__name__', () => name);
+        return format(`__name__: ${reason}.`).replace('__name__', () => literal(name));
     }
     return format(message);
 }

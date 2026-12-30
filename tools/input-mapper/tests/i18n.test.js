@@ -71,6 +71,20 @@ test('setting diagnostics keep the rejected name and action verbatim', () => {
     }
 });
 
+test('right-to-left diagnostics isolate rejected INI names including signs and punctuation', () => {
+    const {errors} = parseIni('ToggleActions = -1\nSDLButton:left_ = Cross\n-Circle = KEY:A');
+    const names = ['-1', 'left_', '-Circle'];
+    assert.equal(errors.length, names.length);
+    for (const {code, direction} of locales) {
+        for (const [index, {message}] of errors.entries()) {
+            const text = diagnostic(code, message);
+            const name = names[index];
+            assert.ok(text.includes(name), code);
+            assert.equal(text.includes(`\u2066${name}\u2069`), direction === 'rtl', code);
+        }
+    }
+});
+
 test('rejected inputs keep words that also occur in translated messages', () => {
     const [button, toggle, action] = parseIni([
         'SDLButton:left controls right (built-in) = None',
@@ -80,7 +94,7 @@ test('rejected inputs keep words that also occur in translated messages', () => 
     for (const code of controllerLocales) {
         assert.ok(diagnostic(code, button.message).includes('left controls right (built-in)'), code);
         assert.ok(diagnostic(code, toggle.message).includes('INI content must be text.'), code);
-        assert.ok(diagnostic(code, action.message).startsWith('Unknown or empty action.'), code);
+        assert.match(diagnostic(code, action.message), /^\u2066?Unknown or empty action\./u, code);
     }
 });
 
@@ -122,7 +136,7 @@ test('Swedish and Egyptian Arabic explain each ToggleActions error and keep the 
     ]);
     assert.deepEqual(errors.map(({message}) => diagnostic('ar-EG', message)), [
         'ToggleActions فيه اسم حركة فاضي.',
-        "ToggleActions: الحركة 'Cross and Circle' مش معروفة.",
+        "ToggleActions: الحركة '\u2066Cross and Circle\u2069' مش معروفة.",
         "ToggleActions بيقبل أزرار دراع التحكم بس، مش 'ToggleMouse'."
     ]);
 });
@@ -216,7 +230,7 @@ test('Egyptian diagnostics translate setting refusals with their names and range
     assert.equal(diagnostic('ar-EG', 'LeftStickDeadzone must be a whole percentage from 0 to 90.'), 'LeftStickDeadzone لازم يكون رقم صحيح من 0 لـ 90.');
     assert.equal(diagnostic('ar-EG', 'MouseSensitivity must be a number greater than 0 and at most 10.'), 'MouseSensitivity لازم يكون رقم أكبر من 0 وبحد أقصى 10.');
     assert.equal(diagnostic('ar-EG', 'MouseCurve must be a number from 0.2 to 5.'), 'MouseCurve لازم يكون رقم من 0.2 لـ 5.');
-    assert.equal(diagnostic('ar-EG', 'MadeUp: unknown input setting.'), 'الإعداد MadeUp مش معروف.');
+    assert.equal(diagnostic('ar-EG', 'MadeUp: unknown input setting.'), 'الإعداد \u2066MadeUp\u2069 مش معروف.');
 });
 
 test('TURBO and TurboRateHz diagnostics are translated in each locale that translates the native messages', () => {
@@ -253,7 +267,7 @@ test('Turbo errors keep the action, mode token and rate limits', () => {
         const translated = diagnostic(code, mode.message);
         assert.match(translated, /^Cross\b.*\bTURBO\b/u, code);
         assert.doesNotMatch(translated, /Mode must be/u, code);
-        assert.ok(diagnostic(code, rejected.message).startsWith('Mode must be TURBO.'), code);
+        assert.match(diagnostic(code, rejected.message), /^\u2066?Mode must be TURBO\./u, code);
     }
 });
 
