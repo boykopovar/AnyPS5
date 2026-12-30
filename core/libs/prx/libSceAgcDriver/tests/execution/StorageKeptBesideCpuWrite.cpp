@@ -493,6 +493,11 @@ bool ResultsSurviveNewImport(const Surface& image, const AgcDriver::Graphics::Co
     GuestSurface surface;
     Dispatch(surface.Data(), image);
     Require(std::all_of(surface.Data(), surface.Data() + bytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the new import, so none was pending");
+    if (!AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
+        Require(!requireImport, "storage kept beside a CPU write: the image left the write watch, so no page of it can be told apart");
+        std::cout << "storage kept beside a CPU write, " << image.name << ", " << name << ": not run, the image is outside the write watch\n";
+        return true;
+    }
     ProtectAndRestore(surface.Data());
     const auto made = ImportsMade();
     if (importer != nullptr) Require(AgcDriver::Graphics::HostImportFor(*importer, reinterpret_cast<std::uint64_t>(surface.Data()), bytes) != nullptr, "storage kept beside a CPU write: the surface was not imported again");
