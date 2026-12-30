@@ -220,6 +220,19 @@ class ReplayComparisonReportTests(unittest.TestCase):
         self.assertEqual(timing["change"], 0.001)
         self.assertEqual(timing["change_pct"], 100 / 1000001)
 
+    def test_nearby_measurements_keep_their_range(self):
+        text = comparison_report(comparison_trial("baseline", 1, replay_s=1000.001),
+                                 comparison_trial("baseline", 2, replay_s=1000.002), markdown=True)
+        self.assertIn("1000.0015 [1000.001, 1000.002]", text)
+
+    def test_nonzero_candidate_does_not_show_a_complete_drop(self):
+        text = comparison_report(comparison_trial("baseline", 1, fps=4000),
+                                 comparison_trial("candidate", 1, fps=1),
+                                 comparison_trial("baseline", 2, fps=1e15),
+                                 comparison_trial("candidate", 2, fps=0.001), markdown=True)
+        self.assertIn("| -99.975% |", text)
+        self.assertIn("| ≈-100% |", text)
+
 
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):

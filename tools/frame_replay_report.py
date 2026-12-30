@@ -551,6 +551,22 @@ def _comparison_delta(before, after):
         return change, None
 
 
+def _comparison_metric_cell(metric):
+    if metric["median"] is None:
+        return "unavailable"
+    median, low, high = (str(metric[key]).removesuffix(".0") for key in ("median", "min", "max"))
+    return f"{median} [{low}, {high}]"
+
+
+def _comparison_percent_cell(value):
+    if value is None:
+        return "unavailable"
+    if value == -100:
+        return "≈-100%"
+    rounded = f"{value:+.3g}"
+    return f"{value:+}%" if rounded == "-100" else f"{rounded}%"
+
+
 def replay_comparison_report(report, markdown=False):
     if not isinstance(report, dict) or report.get("format") != "aps5-frame-replay-comparison/1" or not isinstance(report.get("runs"), list):
         raise ValueError("expected aps5-frame-replay-comparison/1 with runs")
@@ -663,9 +679,7 @@ def replay_comparison_report(report, markdown=False):
              "| Arm | Completed healthy / attempted trials | Replay seconds median [min, max] | Replay throughput median [min, max] | Ready-frame p50 ms median [min, max] | Warm ms per frame median [min, max] | Warm GPU ms per frame median [min, max] |",
              "| --- | --- | --- | --- | --- | --- | --- |"]
     for arm, observation in observations.items():
-        cells = []
-        for metric in observation["metrics"].values():
-            cells.append("unavailable" if metric["median"] is None else f"{metric['median']:g} [{metric['min']:g}, {metric['max']:g}]")
+        cells = [_comparison_metric_cell(metric) for metric in observation["metrics"].values()]
         lines.append(f"| {arm} | {observation['healthy_trials']} / {observation['attempted_trials']} | " + " | ".join(cells) + " |")
     lines.extend(["", "| Run | Arm | Phase | Exit | Evidence issues |", "| --- | --- | --- | --- | --- |"])
     for index, row in enumerate(result["runs"], 1):
@@ -677,7 +691,7 @@ def replay_comparison_report(report, markdown=False):
         cells = []
         for key in METRICS:
             value = pair["metrics"].get(key, {}).get("change_pct")
-            cells.append("unavailable" if value is None else f"{value:+.3g}%")
+            cells.append(_comparison_percent_cell(value))
         lines.append(f"| {pair['iteration']} | " + " | ".join(cells) + " | " + escape("; ".join(pair["issues"]) or "none recorded") + " |")
     for label in ("issues", "unknowns", "notes"):
         lines.extend(["", f"{label.capitalize()}:", ""])
