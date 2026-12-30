@@ -235,9 +235,9 @@ static const auto ReleaseOpenOnThreadExit = [](void* argument) APS5_VABI {
 class OpenWaitGuard {
 public:
     explicit OpenWaitGuard(std::shared_ptr<Open>& open, PooledBuffer* scratch = nullptr) : context{&open, scratch} {
-        __pthread_cleanup_push_imp_nid_postfix(ReleaseOpenOnThreadExit, &context, &handler);
+        __pthread_cleanup_push_imp_nid_no_patch(ReleaseOpenOnThreadExit, &context, &handler);
     }
-    ~OpenWaitGuard() { __pthread_cleanup_pop_imp_nid_postfix(0); }
+    ~OpenWaitGuard() { __pthread_cleanup_pop_imp_nid_no_patch(0); }
     OpenWaitGuard(const OpenWaitGuard&) = delete;
     OpenWaitGuard& operator=(const OpenWaitGuard&) = delete;
 
