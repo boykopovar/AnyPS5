@@ -4207,7 +4207,7 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D gather has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
         if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D gather with unnormalized coordinates is not implemented");
-        if (rawImageType(descriptor) == ImageType::Color1D) {
+        if (const auto type = rawImageType(descriptor); type == ImageType::Color1D || type == ImageType::Color2D || type == ImageType::Color2DArray) {
             samplerState = 0u;
             continue;
         }
