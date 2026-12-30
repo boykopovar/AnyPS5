@@ -4256,7 +4256,8 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         surface.MarkStencilStale(false, (clearAspects & aspect) != 0 ? std::nullopt : std::optional(owner->stencilPosition));
         retireStencil(*owner);
     }
-    if (stored && created && !surface.AnyStale() && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
+    const bool retiled = compatible && !sameDepthPlaneLayout(surface.target, owner->target);
+    if (stored && created && !retiled && !surface.AnyStale() && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     entry = {&surface, ++planeBinds};
     return compatible;
 }

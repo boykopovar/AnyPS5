@@ -249,6 +249,15 @@ void TileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) == sampled, what + ": the sampled surface of the first tiling was not reused");
 }
 
+void RequireDrawAgainstPattern(std::span<const std::byte> pixels, VkExtent2D extent, const std::string& what) {
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) {
+            const bool passed = std::to_integer<std::uint8_t>(pixels[(static_cast<std::size_t>(y) * extent.width + x) * 4u]) == 255u;
+            if (passed != (Expected(extent, x, y) > 0.5f)) Require(false, what + ": a draw at depth 0.5 under LESS " + (passed ? "passed" : "failed") + " at " + std::to_string(x) + "," + std::to_string(y) + " against " + std::to_string(Expected(extent, x, y)) + ", the depth another surface drew");
+        }
+    }
+}
+
 void TileModeSwitchWithOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
     constexpr VkExtent2D extent{512, 256};
     const std::string what = "PS4 depth tile mode " + std::to_string(static_cast<int>(first)) + " then " + std::to_string(static_cast<int>(second)) + " with another stencil plane";
@@ -261,9 +270,11 @@ void TileModeSwitchWithOtherStencil(AgcDriver::VulkanDevice& device, const Depth
     secondDepth.gcnTileMode = second;
     DrawPattern(device, shaders, firstDepth, extent, pixels);
     Draw(device, shaders, secondDepth, {}, extent, pixels);
+    Draw(device, shaders, firstDepth, {}, extent, pixels);
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
     device.WaitIdle();
     RequirePattern(plane, Describe(first, extent), what + ": the plane drawn in the first tiling, after a draw that only tests depth in the second");
+    RequireDrawAgainstPattern(pixels, extent, what + ": back in the first tiling after that draw");
 }
 
 void TakenPlaneOverRetiredTiling(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
@@ -285,12 +296,7 @@ void TakenPlaneOverRetiredTiling(AgcDriver::VulkanDevice& device, const DepthFas
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
     device.WaitIdle();
     RequirePattern(plane, layout, what + ": the plane another surface drew, after a draw that only tests depth");
-    for (std::uint32_t y = 0; y < extent.height; ++y) {
-        for (std::uint32_t x = 0; x < extent.width; ++x) {
-            const bool passed = std::to_integer<std::uint8_t>(pixels[(static_cast<std::size_t>(y) * extent.width + x) * 4u]) == 255u;
-            if (passed != (Expected(extent, x, y) > 0.5f)) Require(false, what + ": a draw at depth 0.5 under LESS " + (passed ? "passed" : "failed") + " at " + std::to_string(x) + "," + std::to_string(y) + " against " + std::to_string(Expected(extent, x, y)) + ", the depth another surface drew");
-        }
-    }
+    RequireDrawAgainstPattern(pixels, extent, what);
 }
 
 struct PlaneStore {
