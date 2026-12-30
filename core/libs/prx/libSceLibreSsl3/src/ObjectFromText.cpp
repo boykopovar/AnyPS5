@@ -3,12 +3,14 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -168,14 +170,35 @@ bool EncodeRegisteredObjectText(std::string_view text, std::vector<unsigned char
     return true;
 }
 
+bool CopyGuestText(const char* source, std::string& out) {
+    out.clear();
+    if (!source) return false;
+    constexpr std::size_t PageSize = 4096;
+    char chunk[PageSize];
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    while (true) {
+        const std::size_t step = PageSize - address % PageSize;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), step)) return false;
+        if (const void* end = std::memchr(chunk, 0, step)) {
+            out.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+            return true;
+        }
+        out.append(chunk, step);
+        address += step;
+    }
+}
+
 Asn1Object_nid_no_patch* ObjectFromText(const char* text, int noName) {
     if (text == nullptr) return nullptr;
+    std::string localText;
+    if (!CopyGuestText(text, localText)) GuestFault_nid_no_patch(__func__);
+    const char* copy = localText.c_str();
     if (noName == 0) {
-        if (const int nid = OBJ_sn2nid_nid_disambig1_nid_postfix(text)) return NamedObject(nid);
-        if (const int nid = LongNameNid(text)) return NamedObject(nid);
+        if (const int nid = OBJ_sn2nid_nid_disambig1_nid_postfix(copy)) return NamedObject(nid);
+        if (const int nid = LongNameNid(copy)) return NamedObject(nid);
     }
     std::vector<unsigned char> content;
-    if (!EncodeText(text, content)) {
+    if (!EncodeText(copy, content)) {
         PutError(Asn1Library, InvalidObjectEncoding);
         return nullptr;
     }

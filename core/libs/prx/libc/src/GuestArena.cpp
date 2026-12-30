@@ -1677,6 +1677,10 @@ void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t by
 bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes) {
     return WindowsMappings::Get().HostStoresOverlap(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
+
+std::uint64_t GuestArenaHostStoresEnded_nid_no_patch() {
+    return WindowsMappings::Get().HostStoresEnded();
+}
 #endif
 
 #ifndef _WIN32

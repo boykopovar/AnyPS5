@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace ShaderRecompiler {
 struct BindlessInterface;
@@ -24,6 +25,7 @@ public:
     std::optional<std::array<std::uint64_t, 4>> CommittedLayout() override;
     std::uint64_t CollectCommitted(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) override;
     bool UnchangedCommitted(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t generation) override;
+    bool WritePending(std::uint64_t address, std::size_t bytes) override;
 };
 
 class DriverBindlessResolver final : public BindlessResolver {
@@ -35,6 +37,8 @@ public:
     bool Current(const BindlessResolution& resolution) override;
     void ScanProducers(std::span<BindlessProducerQuery> queries) override;
     std::optional<std::uint64_t> ProducerSerial() override;
+    std::optional<std::uint64_t> LookupSerial() override;
+    bool Reuse(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
 
 private:

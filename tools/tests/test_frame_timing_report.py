@@ -185,6 +185,18 @@ class FrameTimingReportTest(unittest.TestCase):
                         self.assertEqual(result.returncode, expected, result.stderr)
                         self.assertEqual(result.stderr, b'')
 
+    def test_utf8_bom_keeps_first_frame_and_time_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(OUTLIER_LOG), encoding='utf-8-sig')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([str(path), '--to', '0.016', '--outliers', '1', '--json'])
+            self.assertEqual(status, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['frames'], 2)
+            self.assertEqual(report['stages'][0]['ms_per_frame'], 1.5)
+            self.assertEqual(report['outliers'][0]['offset_s'], 0.016)
+
     def test_cli_window_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'

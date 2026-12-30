@@ -22,8 +22,11 @@
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WebSocketFrameExports.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -32,16 +35,26 @@ namespace {
 
 using NKWebKit::WebCoreAbi::LegacyWebSocketFrame;
 
-void Construct(LegacyWebSocketFrame* self, std::uint32_t opCode, bool final, bool compress, bool masked, const char* payload, std::size_t payloadLength) {
+void CopyOutFrame(LegacyWebSocketFrame* self, const LegacyWebSocketFrame& frame, const char* function) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(frame));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(frame)) && GuestCopyOut_nid_no_patch(self, &frame, sizeof(frame));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+void Construct(LegacyWebSocketFrame* self, std::uint32_t opCode, bool final, bool compress, bool masked, const char* payload, std::size_t payloadLength, const char* function) {
     if (!self) throw std::invalid_argument("WebCore::WebSocketFrame::WebSocketFrame: null this");
-    self->opCode = opCode;
-    self->final = final;
-    self->compress = compress;
-    self->reserved2 = false;
-    self->reserved3 = false;
-    self->masked = masked;
-    self->payload = payload;
-    self->payloadLength = payloadLength;
+    LegacyWebSocketFrame frame{};
+    frame.opCode = opCode;
+    frame.final = final;
+    frame.compress = compress;
+    frame.reserved2 = false;
+    frame.reserved3 = false;
+    frame.masked = masked;
+    frame.payload = payload;
+    frame.payloadLength = payloadLength;
+    CopyOutFrame(self, frame, function);
 }
 
 }  // namespace
@@ -50,12 +63,12 @@ extern "C" {
 
 void APS5_VABI _ZN7WebCore14WebSocketFrameC1ENS0_6OpCodeEbbbPKcm(
     LegacyWebSocketFrame* self, std::uint32_t opCode, bool final, bool compress, bool masked, const char* payload, std::size_t payloadLength) {
-    Construct(self, opCode, final, compress, masked, payload, payloadLength);
+    Construct(self, opCode, final, compress, masked, payload, payloadLength, __func__);
 }
 
 void APS5_VABI _ZN7WebCore14WebSocketFrameC2ENS0_6OpCodeEbbbPKcm(
     LegacyWebSocketFrame* self, std::uint32_t opCode, bool final, bool compress, bool masked, const char* payload, std::size_t payloadLength) {
-    Construct(self, opCode, final, compress, masked, payload, payloadLength);
+    Construct(self, opCode, final, compress, masked, payload, payloadLength, __func__);
 }
 
 }

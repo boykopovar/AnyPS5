@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -33,11 +35,18 @@ constexpr std::uint32_t CompareEqual = 2;
 alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
 alignas(4096) std::array<std::uint8_t, 32768> UnormTexels{};
 alignas(4096) std::array<std::uint8_t, 32768> FloatTexels{};
+alignas(4096) decltype(FloatTexels) UnitTexels{};
 
 alignas(256) constexpr std::array<std::uint32_t, 17> Code2D_Lz{
     0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301018, 0x80000801, 0xbf8c3f70,
     0x7e280308, 0x7e2a0302, 0x7e2c0303, 0xf0bc0108, 0x00610c14, 0xbf8c3f70, 0xe0701020, 0x80000c01,
     0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 21> Code2D_Two{
+    0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301018, 0x80000801, 0xbf8c3f70,
+    0x7e280308, 0x7e2a0302, 0x7e2c0303, 0xf0bc0108, 0x00610c14, 0xf0bc0108, 0x00640d14, 0xbf8c3f70,
+    0xe0701020, 0x80000c01, 0xe0701024, 0x80000d01, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 17> Code2D_ImplicitLod{
@@ -132,15 +141,15 @@ void FillUnorm() {
     }
 }
 
-void FillFloat() {
-    const auto descriptor = PlaneDescriptor(FloatTexels.data(), Format32Float);
+void FillFloat(decltype(FloatTexels)& texels, float divisor) {
+    const auto descriptor = PlaneDescriptor(texels.data(), Format32Float);
     const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(descriptor));
-    Require(geometry.guestBytes <= FloatTexels.size(), "32_FLOAT texture does not fit texel storage");
-    std::fill(FloatTexels.begin(), FloatTexels.end(), 0xeeu);
+    Require(geometry.guestBytes <= texels.size(), "32_FLOAT texture does not fit texel storage");
+    texels.fill(0xeeu);
     for (std::uint32_t y = 0; y < Size; ++y) {
         for (std::uint32_t x = 0; x < Size; ++x) {
-            const auto value = static_cast<float>((x & 1u) != 0u ? 32768u : 1u);
-            auto* texel = &FloatTexels[geometry.GuestLayerOffset(0) + geometry.mips.at(0).tiledOffset + static_cast<std::uint64_t>(y) * geometry.mips.at(0).pitchBytes + x * 4u];
+            const auto value = static_cast<float>((x & 1u) != 0u ? 32768u : 1u) / divisor;
+            auto* texel = &texels[geometry.GuestLayerOffset(0) + geometry.mips.at(0).tiledOffset + static_cast<std::uint64_t>(y) * geometry.mips.at(0).pitchBytes + x * 4u];
             std::copy_n(reinterpret_cast<const std::uint8_t*>(&value), 4u, texel);
         }
     }
@@ -167,25 +176,28 @@ std::array<std::uint32_t, 4> SamplerDescriptor(std::uint32_t compare) {
     return {compare << 12u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& textureDesc, std::uint32_t compare) {
+ShaderRecompiler::PipelineIdentity Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& textureDesc, std::uint32_t compare, std::uint32_t pushBytes = 128u, std::span<const std::uint32_t> second = {}, bool trace = false) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto sampler = SamplerDescriptor(compare);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(textureDesc.begin(), textureDesc.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
+    userData.insert(userData.end(), second.begin(), second.end());
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.Target(),
-        {0, 0, 0, 128}
+        {0, 0, 0, pushBytes}
     };
-    request.useCache = false;
+    request.useCache = trace;
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+    if (trace) AgcDriver::PerformanceTrace::Present(Size, Size, &device);
+    return result.Identity();
 }
 
 void Check(const std::string& op, bool unorm, bool equal) {
@@ -202,14 +214,63 @@ void Check(const std::string& op, bool unorm, bool equal) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool trace = argc == 2 && std::string_view(argv[1]) == "--trace";
+        Require(argc == 1 || trace, "expected no arguments or --trace");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillUnorm();
-        FillFloat();
+        FillFloat(FloatTexels, 1.0f);
+        FillFloat(UnitTexels, 65535.0f);
         const auto unorm = PlaneDescriptor(UnormTexels.data(), Format16UNorm);
         const auto floatTexture = PlaneDescriptor(FloatTexels.data(), Format32Float);
+        const auto unitTexture = PlaneDescriptor(UnitTexels.data(), Format32Float);
+
+        if (trace) AgcDriver::PerformanceTrace::Present(Size, Size, device.get());
+        ShaderRecompiler::PipelineIdentity previousSingle, previousPair;
+        for (const auto bytes : {128u, 0u}) {
+            const auto before = device->ComputePipelinesCreated();
+            FillInput(0.4, true);
+            const auto first = Run(*device, Code2D_Lz, unorm, CompareEqual, bytes, {}, trace);
+            Check("first 16_UNORM", true, true);
+            FillInput(0.4, true);
+            const auto second = Run(*device, Code2D_Lz, unitTexture, CompareEqual, bytes, {}, trace);
+            for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(Buffer[tid * Words + Result] == Bits(0.0f), "32_FLOAT reference was rounded as 16_UNORM");
+            FillInput(-0.4, true);
+            const auto third = Run(*device, Code2D_Lz, unorm, CompareEqual, bytes, {}, trace);
+            Check("last 16_UNORM", true, true);
+            const auto one = !first.Empty() && first == second && first == third;
+            const auto built = device->ComputePipelinesCreated() - before;
+            std::cout << "compare 16_UNORM/32_FLOAT/16_UNORM: 96 reads, push=" << bytes << ", one identity=" << one << ", pipelines=" << built << '\n';
+            Require(one && built == (first == previousSingle ? 0u : 1u), "unexpected pipeline count for direct comparison formats");
+            previousSingle = first;
+
+            const auto prior = device->ComputePipelinesCreated();
+            ShaderRecompiler::PipelineIdentity identity;
+            bool shared = true;
+            for (const auto mask : {1u, 3u, 2u, 0u, 1u}) {
+                FillInput(0.4, true);
+                const auto current = Run(*device, Code2D_Two, mask & 1u ? unorm : unitTexture, CompareEqual, bytes, mask & 2u ? unorm : unitTexture, trace);
+                if (identity.Empty()) identity = current;
+                shared &= !current.Empty() && current == identity;
+                for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+                    for (std::uint32_t image = 0; image < 2; ++image) {
+                        const auto expected = Bits((mask >> image) & 1u ? 1.0f : 0.0f);
+                        Require(Buffer[tid * Words + Result + image] == expected, "comparison reference used the wrong image format");
+                    }
+                }
+            }
+            const auto count = device->ComputePipelinesCreated() - prior;
+            std::cout << "two comparison images: 320 reads, push=" << bytes << ", one identity=" << shared << ", pipelines=" << count << '\n';
+            Require(shared && count == (identity == previousPair ? 0u : 1u), "unexpected pipeline count for paired comparison formats");
+            previousPair = identity;
+        }
+
+        if (trace) {
+            AgcDriver::PerformanceTrace::StopOutput();
+            return 0;
+        }
 
         for (const auto& entry : UnormCases) {
             for (const auto& code : {Code2D_Lz, Code2D_ImplicitLod}) {

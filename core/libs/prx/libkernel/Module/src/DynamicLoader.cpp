@@ -41,6 +41,7 @@
 
 #ifdef _WIN32
 extern "C" void ForgetUnloadedUnwindImages_nid_no_patch();
+extern "C" void RefreshRaiseImages_nid_no_patch();
 #endif
 
 namespace {
@@ -99,6 +100,7 @@ HMODULE LoadWithoutErrorDialog(const std::filesystem::path& path) {
     const auto loaded = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     const auto error = GetLastError();
     SetThreadErrorMode(mode, nullptr);
+    if (loaded != nullptr) RefreshRaiseImages_nid_no_patch();
     SetLastError(error);
     return loaded;
 }
@@ -125,6 +127,7 @@ struct Module {
 #ifdef _WIN32
             FreeLibrary(static_cast<HMODULE>(native));
             ForgetUnloadedUnwindImages_nid_no_patch();
+            RefreshRaiseImages_nid_no_patch();
 #else
             ::dlclose(native);
 #endif
