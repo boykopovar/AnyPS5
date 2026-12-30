@@ -216,15 +216,32 @@ bool testsForNan(const IrValue* condition, const IrValue* arm) {
 }
 
 bool isNanGuardSelect(const IrValue& user, std::size_t operand) {
-    if (operand != 1u || user.ArgumentCount() != 3u) return false;
-    const IrValue* condition = user.Argument(0)->Resolve();
-    return testsForNan(condition, user.Argument(1)) || testsForNan(condition, user.Argument(2));
+    return operand == 1u && user.ArgumentCount() == 3u && testsForNan(user.Argument(0), user.Argument(1));
+}
+
+bool isMagnitudeSpecialCheck(const IrValue& user) {
+    return user.Opcode() == IrOpcode::IEqual32 && user.ArgumentCount() == 2u &&
+           (maskedOperand(&user, IrOpcode::IEqual32, 0u) != nullptr ||
+            maskedOperand(&user, IrOpcode::IEqual32, 0x7f800000u) != nullptr);
+}
+
+bool isLog2RepairArm(const IrValue* arm, const IrValue* compared) {
+    arm = arm->Resolve();
+    if (arm->Opcode() == IrOpcode::SelectU32 && arm->ArgumentCount() == 3u &&
+        isMagnitudeSpecialCheck(*arm->Argument(0)->Resolve()) && bitsOf(arm->Argument(1)) == compared) {
+        arm = arm->Argument(2)->Resolve();
+    }
+    const IrValue* inner = bitsOf(arm);
+    return inner->Opcode() == IrOpcode::FPLog2 && inner->ArgumentCount() == 1u && bitsOf(inner->Argument(0)) == compared;
 }
 
 bool isLog2OneCheck(const IrValue& user) {
-    if (user.Opcode() != IrOpcode::IEqual32 || user.ArgumentCount() != 2u || maskedOperand(&user, IrOpcode::IEqual32, 0x3f800000u) == nullptr) return false;
-    return user.HasUses() && std::ranges::all_of(user.OperandUses(), [](const auto& use) {
-        return use.operand == 0u && use.user->Opcode() == IrOpcode::SelectU32 && use.user->ArgumentCount() == 3u && isImmediate(use.user->Argument(1)->Resolve(), 0u);
+    const IrValue* compared = maskedOperand(&user, IrOpcode::IEqual32, 0x3f800000u);
+    if (compared == nullptr) return false;
+    compared = bitsOf(compared);
+    return user.HasUses() && std::ranges::all_of(user.OperandUses(), [&](const auto& use) {
+        return use.operand == 0u && use.user->Opcode() == IrOpcode::SelectU32 && use.user->ArgumentCount() == 3u &&
+               isImmediate(use.user->Argument(1)->Resolve(), 0u) && isLog2RepairArm(use.user->Argument(2), compared);
     });
 }
 
@@ -290,7 +307,9 @@ bool reachesExactOperation(const IrValue& root) {
             } else if (maskedOperand(&user, IrOpcode::BitwiseAnd32, 0x7fffffffu) == current) {
                 for (const auto& absUse : user.OperandUses()) {
                     const IrValue& absUser = *absUse.user;
-                    if (absUser.Opcode() == IrOpcode::BitCastF32U32) {
+                    if (isExactOperation(absUser) && !isMagnitudeSpecialCheck(absUser)) return true;
+                    if (absUser.IsIdentity() || absUser.Opcode() == IrOpcode::BitCastF32U32 ||
+                        ((absUser.Opcode() == IrOpcode::ReadFirstLane || absUser.Opcode() == IrOpcode::ReadLane) && absUse.operand == 0u)) {
                         push(&absUser);
                     } else if (absUser.Opcode() == IrOpcode::SelectU32 && absUser.ArgumentCount() == 3u && absUse.operand == 2u) {
                         const IrValue* arm1 = absUser.Argument(1)->Resolve();

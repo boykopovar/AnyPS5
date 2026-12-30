@@ -13752,6 +13752,25 @@ void verifyHostInterpolationFirst() {
     requirePerVertexOnInexact(interpAddFloor, false, "v_add_f32(0.5)+v_floor_f32");
     requirePerVertexOnInexact(interpExp, false, "v_exp_f32");
     requirePerVertexOnInexact(interpLog, false, "v_log_f32");
+    static constexpr std::array<std::uint32_t, 13> interpScalarNanFallback{0xc8100000u, 0xc8110001u, 0x7e060504u, 0x8701ff00u, 0x7fffffffu, 0xbf08ff01u, 0x7f800000u, 0x85020003u, 0x7e080202u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 11> interpFakeLog2One{0xc8100000u, 0xc8110001u, 0x7e040504u, 0xbf06ff02u, 0x3f800000u, 0x8502ff80u, 0x40000000u, 0x7e080202u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 11> interpMaskedEq{0xc8100000u, 0xc8110001u, 0x360808ffu, 0x7fffffffu, 0x7d8408ffu, 0x40000000u, 0xd5010004u, 0x01a9e480u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    requirePerVertexOnInexact(interpScalarNanFallback, true, "select(isnan(y), x, y)+v_floor_f32");
+    requirePerVertexOnInexact(interpFakeLog2One, true, "s_cmp_eq_u32(1.0)+s_cselect_b32(0, 2.0)");
+    requirePerVertexOnInexact(interpMaskedEq, true, "v_and_b32(0x7fffffff)+v_cmp_eq_u32(2.0)");
+    {
+        auto request = slotRequest({0x3u}, interpFloor, true);
+        request.target.fragmentShaderBarycentricEnabled = false;
+        request.target.hostInterpolationInexactConstants = true;
+        const auto result = Recompile(request);
+        require(!result.barycentricEmulation.active, "inexact-constants guard emulated barycentrics when native barycentrics were unavailable");
+        const auto& words = result.spirv.Words();
+        bool perVertex = false;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+            if (static_cast<spv::Op>(words[at] & 0xffffu) == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) perVertex = true;
+        }
+        require(!perVertex, "inexact-constants guard emitted PerVertexKHR when native barycentrics were unavailable");
+    }
     std::vector<std::uint64_t> inexactKeys[2];
     for (const bool inexact : {false, true}) {
         auto request = slotRequest({0x3u}, interpFloor, true);

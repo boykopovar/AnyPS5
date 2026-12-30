@@ -544,8 +544,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         simplify();
     }
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) program.Metadata().barycentricBuiltinsUnnormalized = request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst;
-    const auto hostInputs = stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && (!hostInterpolationFirst || request.target.hostInterpolationInexactConstants) ? HostInterpolationChecker{}.HostInputs(program, *inputInfo.pixel, request.target.hostInterpolationInexactConstants) : 0u;
-    if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst, request.target.hostInterpolationInexactConstants)) {
+    const bool refuseExactUses = hostInterpolationFirst && request.target.hostInterpolationInexactConstants;
+    const auto hostInputs = stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && (!hostInterpolationFirst || refuseExactUses) ? HostInterpolationChecker{}.HostInputs(program, *inputInfo.pixel, refuseExactUses) : 0u;
+    if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst, refuseExactUses)) {
         translateOptions.fragmentShaderBarycentricEnabled = true;
         const auto translatePerVertex = [&](std::uint32_t inputs) {
             translateOptions.hostInterpolatedInputs = inputs;
