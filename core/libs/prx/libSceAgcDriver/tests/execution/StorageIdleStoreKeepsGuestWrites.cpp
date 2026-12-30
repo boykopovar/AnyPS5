@@ -148,6 +148,12 @@ void GuestReusesAsHeapAfterBytes(std::uint64_t address, std::size_t bytes, bool 
     if (stored && address <= page && page < address + bytes) GuestReusesAsHeap(address, bytes);
 }
 
+void GuestClearsPageBetweenBlocks(std::uint64_t address, std::size_t bytes, bool stored) {
+    const auto page = hookBegin.load(std::memory_order_relaxed);
+    if (!stored || address + bytes > page || hookCalls.fetch_add(1, std::memory_order_relaxed) != 0) return;
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(page)), 0, 0x1000);
+}
+
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
     refreshesUnchanged.fetch_add(1, std::memory_order_relaxed);
 }
@@ -321,6 +327,23 @@ void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, boo
     Require(lost[1] == 0, "idle store guest writes: the idle store replaced zeroes the guest wrote beside pointers into " + when);
     Require(!watched || &reuse == &BeforeBytes || &reuse == &BetweenBytes || lost[2] == 0, "idle store guest writes: the idle store replaced a page of zeroes the guest wrote over zeroes into " + when);
     RequireRefreshUploads(surface, "that reused its memory", ("idle store guest writes: the image counted as its own what the guest wrote into " + when).c_str());
+}
+
+void ClearZeroesBetweenBlocks(GuestSurface& surface, std::span<const std::byte> produced) {
+    Produce(surface);
+    const auto page = hookBegin.load(std::memory_order_relaxed);
+    Require(CountNot(produced.subspan(static_cast<std::size_t>(page - surface.Address()), 0x1000), 0) != 0, "idle store guest writes: the image has no results in the page the guest clears");
+    hookCalls.store(0, std::memory_order_relaxed);
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestClearsPageBetweenBlocks);
+    IdleStore();
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+    Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not store the 64 KiB block before the page the guest clears");
+    std::vector<std::byte> stored(0x1000);
+    AgcDriver::GuestMemory::Read(page, stored);
+    const auto lost = CountNot(stored, 0);
+    std::printf("idle store guest writes: %zu of 4096 zeroes the guest wrote over zeroes while the 64 KiB block before was stored were replaced\n", lost);
+    Require(lost == 0, "idle store guest writes: the idle store replaced zeroes the guest wrote over zeroes before their block was stored");
+    RequireRefreshUploads(surface, "of zeroes over zeroes", "idle store guest writes: the image counted a page the store left to the guest as already in it");
 }
 
 void WriteTwiceAroundSnapshot(GuestSurface& surface, std::span<const std::byte> produced) {
@@ -1213,6 +1236,7 @@ int main(int argc, char** argv) {
         ReuseAsHeap(surface, produced, true, BetweenBytes);
         hookBegin.store(surface.Address() + UnitBytes, std::memory_order_relaxed);
         ReuseAsHeap(surface, produced, true, BetweenBlocks);
+        ClearZeroesBetweenBlocks(surface, produced);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         WriteTwiceAroundSnapshot(surface, produced);
         WriteIntoUnchangedUnit(surface, produced);
