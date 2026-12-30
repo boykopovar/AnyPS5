@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -1686,6 +1687,34 @@ void importPiecesOverAllocationLimitTests(const Context& context) {
         leased.WriteBack();
     }
     SetHostImportMaxBytes(0);
+}
+
+void retireImportLookupTests(const Context& context) {
+    const bool before = RuntimeSwitches::Set(RuntimeSwitch::NoRetireImportLookup);
+    for (const bool lookup : {true, false}) {
+        RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, !lookup);
+        for (const std::size_t cell : {2u, 3u, 5u}) {
+            WindowedRange range(context, 2 * WindowedRange::piece, 6);
+            const auto first = range.First();
+            SetHostImportMaxBytes(2 * range.window);
+            {
+                GuestBufferMemory leased(range.importing);
+                leased.AcquireRegistered();
+                leased.Upload(true);
+                leased.WriteBack();
+            }
+            const auto* low = ExistingHostImportFor(range.importing, first, 16);
+            const auto* high = ExistingHostImportFor(range.importing, first + 5 * range.window, 16);
+            Require(low != nullptr && high != nullptr && low != high, "a range over the allocation limit was not imported in pieces");
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Unmap(reinterpret_cast<const void*>(first + cell * range.window), range.window, [](const void*, std::size_t, const void*, bool) {});
+            }
+            for (std::size_t at = 0; at < 6; ++at) Require(ExistingHostImportFor(range.importing, first + at * range.window, 16) == nullptr, std::string(lookup ? "the lookup" : "the walk over every import") + " left an import that holds a range being unmapped (cell " + std::to_string(cell) + ", import of cell " + std::to_string(at) + ")");
+            SetHostImportMaxBytes(0);
+        }
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, before);
 }
 
 // Two uses across neighbouring cell edges of one range, each in a build of its own, share one import: the second grows
@@ -3454,6 +3483,7 @@ void spaceUpdateTests(const Context& context) {
     constexpr std::size_t window = 4 * piece;
     if (!AddressSpaceCounters().enabled) return;
     const bool updates = std::getenv("APS5_NO_SPACE_UPDATE") == nullptr;
+    const bool splices = updates && !RuntimeSwitches::Set(RuntimeSwitch::NoSpaceSplice);
     void* block = ::operator new(pieces * piece, std::align_val_t{window});
     auto* guest = static_cast<std::uint8_t*>(block);
     const auto first = reinterpret_cast<std::uintptr_t>(block);
@@ -3515,9 +3545,65 @@ void spaceUpdateTests(const Context& context) {
         check("step " + std::to_string(step));
     }
     after = AddressSpaceCounters();
+    Require(splices ? after.spliced - before.spliced > 100 : after.spliced == before.spliced, std::to_string(after.spliced - before.spliced) + " of 200 builds after a change were put together from the last address space");
+    if (splices) {
+        for (std::uint32_t step = 0; step < 100; ++step) {
+            RuntimeSwitches::Assign(RuntimeSwitch::NoSpaceSplice, next(3) == 0);
+            set(next(pieces), static_cast<Access>(next(4)));
+            check("mixed step " + std::to_string(step));
+        }
+        RuntimeSwitches::Assign(RuntimeSwitch::NoSpaceSplice, false);
+    }
+    std::array<bool, pieces> wide{};
+    const auto straddles = [&](std::size_t index) { return wide[index] || (index != 0 && wide[index - 1]); };
+    const auto setWide = [&](std::size_t index, bool on) {
+        if (wide[index] == on) return;
+        if (on) {
+            set(index, Access::None);
+            set(index + 1, Access::None);
+        }
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (!on) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest + index * piece);
+        else GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest + index * piece, 2 * piece, true, true, true);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        wide[index] = on;
+        model[index] = model[index + 1] = on ? Access::Write : Access::None;
+    };
+    for (std::uint32_t step = 0; step < 80; ++step) {
+        const auto boundary = 4 * next(pieces / 4 - 1) + 3;
+        setWide(boundary, !wide[boundary]);
+        const auto single = next(pieces);
+        if (!straddles(single)) set(single, static_cast<Access>(next(4)));
+        check("range across two import windows, step " + std::to_string(step));
+    }
+    for (std::size_t index = 0; index + 1 < pieces; ++index) setWide(index, false);
+    const auto cover = [&](std::size_t index, std::size_t count, Access access, bool protect) {
+        auto* range = guest + index * piece;
+        const auto bytes = count * piece;
+        GuestAllocations::Mutation mutation;
+        const bool mapped = std::all_of(model.begin() + static_cast<std::ptrdiff_t>(index), model.begin() + static_cast<std::ptrdiff_t>(index + count), [](Access held) { return held != Access::None; });
+        if (protect && mapped && access != Access::None) {
+            mutation.Protect(range, bytes, true, access == Access::Write, access != Access::Cpu, [] {});
+        } else {
+            if (std::any_of(model.begin() + static_cast<std::ptrdiff_t>(index), model.begin() + static_cast<std::ptrdiff_t>(index + count), [](Access held) { return held != Access::None; })) mutation.Unmap(range, bytes, [](const void*, std::size_t, const void*, bool) {});
+            if (access != Access::None) mutation.Add(range, bytes, true, access == Access::Write, access != Access::Cpu);
+        }
+        std::fill_n(model.begin() + static_cast<std::ptrdiff_t>(index), count, access);
+    };
+    const bool looksUp = !RuntimeSwitches::Set(RuntimeSwitch::NoRetireImportLookup);
+    for (std::uint32_t step = 0; step < 200; ++step) {
+        if (looksUp && step >= 100) RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, next(3) == 0);
+        const auto changes = next(3) + 1u;
+        for (std::uint32_t change = 0; change < changes; ++change) {
+            const auto index = next(pieces);
+            cover(index, std::min<std::size_t>(next(9) + 1u, pieces - index), static_cast<Access>(next(4)), next(2) != 0);
+        }
+        check("range step " + std::to_string(step));
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoRetireImportLookup, !looksUp);
     Require(updates ? after.updated - before.updated > 100 : after.updated == before.updated, "only " + std::to_string(after.updated - before.updated) + " of 200 builds after a change took the address space from the change log");
     std::cout << "address space update tests passed: " << after.updated - before.updated << " of 200 builds updated, " << after.updateKeptRanges - before.updateKeptRanges << " of " << after.updateRanges - before.updateRanges << " ranges kept\n";
-    for (std::size_t index = 0; index < pieces; ++index) set(index, Access::None);
+    cover(0, pieces, Access::None, false);
     SetHostImportWindow(0);
     ::operator delete(block, std::align_val_t{window});
 }
@@ -3613,6 +3699,143 @@ void spaceReadsAcrossImportsMergedTests(const Context& context, const BdaTestAcc
     for (std::size_t index = 0; index < pieces; ++index) change(guest + index * piece, false);
     SetHostImportWindow(0);
     ::operator delete(block, std::align_val_t{window});
+}
+
+void spaceSpliceKeepsImportsTests(const Context& context) {
+    constexpr std::size_t bytes = 65536;
+    if (!AddressSpaceCounters().enabled) return;
+    const bool splices = std::getenv("APS5_NO_SPACE_UPDATE") == nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoSpaceSplice);
+    const bool patches = std::getenv("APS5_NO_SPACE_PATCH") == nullptr;
+    ClearHostImports(context.device);
+    auto importing = context;
+    importing.hostImportAlignment = bytes;
+    SetHostImportWindow(bytes);
+    std::array<void*, 7> blocks{};
+    auto* region = static_cast<std::uint8_t*>(::operator new(11 * bytes, std::align_val_t{bytes}));
+    std::array<std::uintptr_t, 7> at{};
+    std::array<bool, 7> mapped{};
+    const auto change = [&](std::size_t index, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, blocks[index], bytes, true, false, index < 2 || index == 6);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, blocks[index]);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        mapped[index] = add;
+    };
+    for (std::size_t index = 0; index < blocks.size(); ++index) {
+        blocks[index] = index == 6 ? region + bytes : region + 2 * index * bytes;
+        std::memset(blocks[index], static_cast<int>(0x50 + index), bytes);
+        at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
+    }
+    const auto use = [&](std::size_t index) {
+        GuestBufferMemory leased(importing);
+        leased.AddReadable(at[index], 32);
+        leased.Upload(false);
+        leased.WriteBack();
+    };
+    const auto build = [&](const std::string& what) {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        const auto ranges = leased.AddressRanges();
+        for (std::size_t index = 0; index < 2; ++index) {
+            const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= at[index] && at[index] + 64 <= range.end; });
+            Require(found != ranges.end(), what + ": a block is missing from the BDA table");
+            Require(HostImportCovers(importing, at[index], 64), what + ": a block of the address space has no import");
+        }
+        leased.WriteBack();
+    };
+    const auto reset = [&] {
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            if (mapped[index]) change(index, false);
+        }
+        ClearHostImports(importing.device);
+        SetHostImportBudget(0);
+        for (std::size_t index = 0; index < 5; ++index) change(index, true);
+    };
+    const auto splice = [&](const std::string& what) {
+        const auto before = AddressSpaceCounters();
+        change(5, !mapped[5]);
+        build(what);
+        const auto after = AddressSpaceCounters();
+        Require(after.spliced == before.spliced + (splices ? 1u : 0u), what + ": the build after a mapping change was not put together from the last address space");
+        NoteHostImportFrame();
+    };
+    const auto stays = [&](const std::string& what) {
+        Require(HostImportCovers(importing, at[0], 16) && HostImportCovers(importing, at[1], 16), what + ": an import of the current address space was retired for another range");
+    };
+    for (const int mode : {0, 1, 2}) {
+        const bool afterPatch = mode == 1;
+        const std::string name = mode == 0 ? "spliced with no hit" : mode == 1 ? "spliced after a patched hit" : "spliced after a join";
+        reset();
+        if (mode == 2) change(6, true);
+        NoteHostImportFrame();
+        NoteHostImportFrame();
+        if (afterPatch) use(2);
+        build(name + ", first build");
+        Require(HostImportCovers(importing, at[0], 16) && HostImportCovers(importing, at[1], 16), name + ": the first build did not import its blocks");
+        if (afterPatch) {
+            NoteHostImportFrame();
+            build(name + ", cached build");
+            NoteHostImportFrame();
+            NoteHostImportFrame();
+            SetHostImportBudget(HostImportLiveBytes());
+            use(3);
+            Require(HostImportCovers(importing, at[3], 16) && !HostImportCovers(importing, at[2], 16), name + ": a range over the budget did not evict the import outside the address space");
+            const auto before = AddressSpaceCounters();
+            build(name + ", patched build");
+            const auto after = AddressSpaceCounters();
+            if (patches) Require(after.hits == before.hits + 1 && after.patchedEpoch == before.patchedEpoch + 1, name + ": an import change outside the cached address space did not patch it");
+            NoteHostImportFrame();
+            use(3);
+            NoteHostImportFrame();
+            splice(name + ", first splice");
+        } else if (mode == 2) {
+            NoteHostImportFrame();
+            build(name + ", cached build");
+            const auto joinEpoch = HostImportEpoch();
+            {
+                GuestBufferMemory view(importing);
+                view.AddReadable(at[0] + bytes - 16, 32);
+                view.Upload(false);
+                view.WriteBack();
+            }
+            Require(HostImportEpoch() != joinEpoch, name + ": a view across a window edge did not join the imports");
+            const auto before = AddressSpaceCounters();
+            build(name + ", patched build");
+            const auto after = AddressSpaceCounters();
+            if (patches) Require(after.hits == before.hits + 1 && after.patchedEpoch == before.patchedEpoch + 1, name + ": a join of imports of the cached address space did not patch it");
+            use(2);
+            NoteHostImportFrame();
+            build(name + ", cached build after the join");
+            NoteHostImportFrame();
+            SetHostImportBudget(HostImportLiveBytes());
+        } else {
+            use(2);
+            NoteHostImportFrame();
+            for (std::size_t step = 0; step < 3; ++step) splice(name + ", splice " + std::to_string(step));
+            SetHostImportBudget(HostImportLiveBytes());
+        }
+        stays(name + ", before the range over the budget");
+        const auto epoch = HostImportEpoch();
+        use(afterPatch ? 4 : 3);
+        Require(HostImportCovers(importing, at[afterPatch ? 4 : 3], 16), name + ": a range over the budget was not imported");
+        if (mode == 2) Require(!HostImportCovers(importing, at[2], 16), name + ": a range over the budget did not evict the import outside the address space");
+        stays(name + ", after the range over the budget");
+        const auto settled = HostImportEpoch();
+        Require(settled != epoch, name + ": a range over the budget did not evict an import");
+        for (std::size_t step = 0; step < 3; ++step) {
+            splice(name + ", splice " + std::to_string(step) + " at the budget");
+            stays(name + ", splice " + std::to_string(step) + " at the budget");
+            Require(HostImportEpoch() == settled, name + ": a build at the budget retired an import of the current address space (splice " + std::to_string(step) + ")");
+        }
+    }
+    SetHostImportBudget(0);
+    SetHostImportWindow(0);
+    for (std::size_t index = 0; index < blocks.size(); ++index) {
+        if (mapped[index]) change(index, false);
+    }
+    ClearHostImports(importing.device);
+    ::operator delete(region, std::align_val_t{bytes});
 }
 
 void spacePatchedAfterImportChangeTests(const Context& context) {
@@ -7046,6 +7269,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceReadAcrossImportsWrittenTests(context);
     spaceReadsAcrossImportsMergedTests(context, access);
     spacePatchedAfterImportChangeTests(context);
+    spaceSpliceKeepsImportsTests(context);
     spaceWriteMergedPastImportTests(context, access);
     spaceReadOverWritableImportTableTests(context);
     importJoinTests(context);
@@ -7062,6 +7286,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     importRefusedWholeRangeTests(context);
     importPartlyCommittedWindowTests(context);
     importPiecesOverAllocationLimitTests(context);
+    retireImportLookupTests(context);
     importNeighbouringEdgesTests(context);
     importAtMapOverBudgetTests(context);
     importRequesterTests(context, access);
