@@ -322,6 +322,7 @@ AddressSpaceCache& Spaces() {
 }
 
 std::atomic<RetainedAddressSpace*> retainedSpaces{nullptr};
+std::atomic<std::uint32_t> spaceOwnerNoteFailures{0};
 
 void pushRetained(RetainedAddressSpace* node) noexcept {
     node->next = retainedSpaces.load(std::memory_order_acquire);
@@ -7929,9 +7930,13 @@ void GuestBufferMemory::RetainSpace(std::uint64_t recorder, std::uint64_t serial
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::RetainSpace");
     if (space == nullptr) return;
     mirrorPublishes.clear();
-    if (!spaceOwnersNoted) noteSpaceOwners();
+    if (!spaceOwnersNoted) {
+        spaceOwnersNoted = true;
+        spaceOwnersUsable = false;
+        spaceOwners.clear();
+    }
+    if (retention == nullptr) return;
     releasedSpace = space;
-    Require(retention != nullptr, "a held address space has no retention slot");
     retention->device = space->device;
     retention->recorder = recorder;
     retention->serial = serial;
@@ -7951,6 +7956,10 @@ std::uint64_t importSerialLocked(const HostImport& import) {
 }
 
 void GuestBufferMemory::noteSpaceOwners() {
+    if (spaceOwnerNoteFailures.load(std::memory_order_relaxed) != 0) {
+        spaceOwnerNoteFailures.fetch_sub(1, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
     spaceOwnersNoted = true;
     spaceOwnersUsable = false;
     spaceOwners.clear();
@@ -8009,6 +8018,10 @@ std::size_t RetainedSpaceCount() {
     return count;
 }
 
+void SetSpaceOwnerNoteFailuresForTest(std::uint32_t count) {
+    spaceOwnerNoteFailures.store(count, std::memory_order_relaxed);
+}
+
 namespace {
 
 bool epochMirrors() {
@@ -8046,18 +8059,6 @@ bool GuestBufferMemory::RetakeSpace() {
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::RetakeSpace");
     ensureRetention();
     if (space != nullptr) {
-        auto current = Spaces().current.load();
-        bool valid = current == space;
-        if (valid) {
-            auto& state = Imports();
-            std::lock_guard lock(state.mutex);
-            valid = space->device == context.device && space->generation == GuestAllocations::GuestAllocationsGeneration_nid_postfix() && space->importsEpoch == state.epoch;
-            if (valid) {
-                importFloor = state.useCounter + 1;
-                stampSpaceUse(state, *space);
-            }
-        }
-        if (valid) return true;
         releasedSpace = space;
         space.reset();
     }

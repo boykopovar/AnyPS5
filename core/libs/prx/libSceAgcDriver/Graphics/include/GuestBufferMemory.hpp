@@ -426,6 +426,7 @@ struct RetainedAddressSpace {
 void ClearRetainedSpaces(VkDevice device);
 void ClearUploadCopies(VkDevice device);
 std::size_t RetainedSpaceCount();
+void SetSpaceOwnerNoteFailuresForTest(std::uint32_t count);
 
 struct AddressCopy {
     std::uint64_t begin;

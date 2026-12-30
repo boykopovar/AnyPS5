@@ -1189,14 +1189,16 @@ void SampledTexture(Scene& scene) {
 
 class InjectedFailures {
 public:
-    InjectedFailures(std::uint32_t keeps, AgcDriver::Graphics::DrawStopForTest stop) {
+    InjectedFailures(std::uint32_t keeps, AgcDriver::Graphics::DrawStopForTest stop, std::uint32_t spaceOwnerNotes = 0) {
         AgcDriver::Graphics::SetSpaceKeepFailuresForTest(keeps);
         AgcDriver::Graphics::SetDrawStopAfterResolveForTest(stop);
+        AgcDriver::Graphics::SetSpaceOwnerNoteFailuresForTest(spaceOwnerNotes);
     }
 
     ~InjectedFailures() {
         AgcDriver::Graphics::SetSpaceKeepFailuresForTest(0);
         AgcDriver::Graphics::SetDrawStopAfterResolveForTest(AgcDriver::Graphics::DrawStopForTest::None);
+        AgcDriver::Graphics::SetSpaceOwnerNoteFailuresForTest(0);
     }
 
     InjectedFailures(const InjectedFailures&) = delete;
@@ -1298,14 +1300,41 @@ void HeldSpaceShared(Scene& scene) {
             const Outcomes outcomes;
             const auto built = Builds();
             scene.Draw();
-            Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built, std::string("address draw space reuse: a draw before the batch that held the space of ") + failure.what + " whose space keep failed completed counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected one reuse of the shared space");
-            Require(Retained() == held, std::string("address draw space reuse: the shared space of ") + failure.what + " was retained again or released while both batches held it (" + RetainedText(Retained(), held) + ")");
+            Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built, std::string("address draw space reuse: a draw in the same open batch after ") + failure.what + " whose space keep failed counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected one reuse of the shared space");
+            Require(Retained() == held, std::string("address draw space reuse: the shared space of ") + failure.what + " was retained again or released while the open batch held it (" + RetainedText(Retained(), held) + ")");
         }
         const auto color = scene.Color();
-        Require(color == 100, std::string("address draw space reuse: the concurrent draw after ") + failure.what + " whose space keep failed read " + std::to_string(color) + " instead of 100");
+        Require(color == 100, std::string("address draw space reuse: the draw in the open batch after ") + failure.what + " whose space keep failed read " + std::to_string(color) + " instead of 100");
         Require(scene.DrawnColor() == 100, std::string("address draw space reuse: the draw after the shared batch of ") + failure.what + " completed did not read the guest constant");
         Require(Retained() == retained, std::string("address draw space reuse: the shared space of ") + failure.what + " was not released once its batch completed (" + RetainedText(Retained(), retained) + ")");
     }
+}
+
+void HeldSpaceFresh(Scene& scene) {
+    using AgcDriver::Graphics::AddressDrawReuse;
+    Scene fresh(scene.device);
+    fresh.Store(fresh.constants, 0, 130);
+    const auto retained = Retained();
+    bool reported = false;
+    {
+        const InjectedFailures injected(KeepFailures[2].keeps, KeepFailures[2].stop, 1);
+        try {
+            fresh.Draw();
+        } catch (const std::bad_alloc&) {
+            reported = true;
+        }
+    }
+    Require(reported, "address draw space reuse: a fresh build whose space keep failed did not report the failure");
+    Require(Retained() == retained + 1, "address draw space reuse: the space of a fresh build whose space keep failed was not retained (" + RetainedText(Retained(), retained) + ")");
+    CompleteHeldBatch(fresh);
+    Pages mapped{BlockBytes};
+    mapped.Register(false);
+    const Outcomes outcomes;
+    const auto built = Builds();
+    const auto color = fresh.DrawnColor();
+    Require(color == 130, "address draw space reuse: the draw after a fresh build whose space keep failed read " + std::to_string(color) + " instead of 130");
+    Require(outcomes[AddressDrawReuse::SpaceChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1, "address draw space reuse: a fresh build whose space keep failed counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected one space change refusal and a build");
+    Require(Retained() == retained, "address draw space reuse: the retained space of a fresh build whose space keep failed was not released once its batch completed (" + RetainedText(Retained(), retained) + ")");
 }
 
 void Disabled(Scene& scene) {
@@ -1431,10 +1460,11 @@ constexpr std::array<NamedCase, 22> DefaultCases{{
     {"shadow-cpu-overwrite", ShadowCpuOverwrite},
 }};
 
-constexpr std::array<NamedCase, 3> HeldCases{{
+constexpr std::array<NamedCase, 4> HeldCases{{
     {"held-space-retaken", HeldSpaceRetaken},
     {"held-space-shared", HeldSpaceShared},
     {"held-space-invalid", HeldSpaceInvalid},
+    {"held-space-fresh", HeldSpaceFresh},
 }};
 
 constexpr std::array<NamedCase, 1> QueuedCases{{
