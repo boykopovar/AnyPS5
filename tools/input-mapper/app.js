@@ -44,6 +44,7 @@ let locale = initialLocale();
 let languageControl;
 const bindingControls = new WeakMap();
 const settingControls = new Map();
+const unfinishedSearches = new Map();
 let activeView = ['controls', 'configuration', 'help'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'controls';
 let currentStatus;
 let saveRequest = 0;
@@ -551,9 +552,10 @@ function filterActions() {
     const focused = document.activeElement;
     const focusedAction = focused?.closest('.action');
     const inputActions = actionsForInput(search, entries);
-    if (focused?.closest('.binding')?.querySelector('[aria-invalid="true"]') || focused?.closest('.chord-picker')?.open) {
-        inputActions.add(focusedAction.dataset.action);
+    if (search && focused?.closest('.binding')?.querySelector('[aria-invalid="true"]')) {
+        unfinishedSearches.set(focusedAction.dataset.action, search);
     }
+    if (focused?.closest('.chord-picker')?.open) inputActions.add(focusedAction.dataset.action);
     if (activeView === 'controls') byId('group-title').textContent = search ? t('search') : groupLabel(selectedGroup);
     for (const category of byId('categories').children) {
         category.setAttribute('aria-pressed', String(!search && category.dataset.group === selectedGroup));
@@ -562,8 +564,11 @@ function filterActions() {
     for (const section of document.querySelectorAll('.group')) {
         let matches = 0;
         for (const action of section.querySelectorAll('.action')) {
-            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${action.dataset.action}`.toLowerCase();
-            action.hidden = search ? !label.includes(search) && !inputActions.has(action.dataset.action) : section.dataset.group !== selectedGroup;
+            const name = action.dataset.action;
+            if (unfinishedSearches.get(name) === search && action.querySelector('[aria-invalid="true"]')) inputActions.add(name);
+            else unfinishedSearches.delete(name);
+            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${name}`.toLowerCase();
+            action.hidden = search ? !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
             if (!action.hidden) matches++;
         }
         section.hidden = matches === 0;

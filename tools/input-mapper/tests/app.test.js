@@ -602,6 +602,43 @@ test('replacing a built-in search result keeps the new binding reachable until i
     assert.equal(app.get('preview').value, 'Screenshot = KEY:K\n');
 });
 
+test('an unfinished search result stays editable after visiting Configuration', async t => {
+    const app = await setup(t, 'search-return');
+    const search = app.get('search');
+    const mappings = app.get('mappings');
+    changeValue(search, 'F12', 'input');
+    mappings.querySelector('[data-action="Screenshot"] .add-binding').click();
+    viewLink('configuration').dispatchEvent(viewClick());
+    changeValue(app.get('profile-title-id'), 'PPSA00042', 'input');
+    assert.equal(app.get('download').disabled, true);
+    app.get('back-controls').click();
+
+    const action = mappings.querySelector('[data-action="Screenshot"]');
+    assert.equal(search.value, 'F12');
+    assert.equal(action.hidden, false);
+    assert.equal(action.parentElement.hidden, false);
+    changeValue(action.querySelectorAll('select')[1], 'K');
+    assert.equal(action.hidden, true);
+    assert.equal(app.get('download').disabled, false);
+    assert.equal(app.get('preview').value, 'Screenshot = KEY:K\n');
+});
+
+test('a new input search ignores unfinished overrides from an earlier search', async t => {
+    const app = await setup(t, 'search-new-query');
+    const search = app.get('search');
+    const mappings = app.get('mappings');
+    changeValue(search, 'F12', 'input');
+    mappings.querySelector('[data-action="Screenshot"] .add-binding').click();
+    const action = mappings.querySelector('[data-action="Screenshot"]');
+    search.focus();
+    changeValue(search, 'Cross', 'input');
+    assert.equal(action.hidden, true);
+    changeValue(search, 'F12', 'input');
+    assert.equal(action.hidden, true);
+    changeValue(search, 'Screenshot', 'input');
+    assert.equal(action.hidden, false);
+});
+
 for (const result of ['success', 'failure']) {
     test(`a late clipboard ${result} leaves a newer import saved`, async t => {
         const app = await setup(t, `late-copy-${result}`);
