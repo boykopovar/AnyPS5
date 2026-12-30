@@ -1,0 +1,5 @@
+# shader
+
+## add Functional
+
+- [VOP3 integer compare source modifiers](../../../core/shader/recompiler/RdnaDecoder/src/RdnaVectorOpDecoder.cpp) - gfx1013 is not measured. `neg` on the integer `f` and `t` compares throws (`abs` there is dropped). VOPC SDWA on 64-bit integer compares throws (no source defines its selectors there), as do `neg` and `abs` on VOPC DPP integer compares but `f` and `t` (the ISA lists DPP for VOP1 and VOP2 only, §6.9). Rule on `v_cmp_*_e64` and `v_cmpx_*_e64`: `neg` flips, `abs` clears, both set the sign bit of the operand's width (15, 31 or 63), unsigned too; `op_sel` on the 16-bit ones is ignored. Measured on gfx1036 (driver 32.0.21045.29003, [hardware oracle](../HW_ORACLE.md)): every relation, width and `abs`/`neg` set on two VGPRs (wave32, `v_cmp_*` also wave64), and in wave32 an SGPR, inline constant or literal on either source. A literal is sign-extended for `i64`, zero-extended for `u64`. A float constant reads as its f64 bits for 64-bit, else its f32 bits (16-bit: their low half).

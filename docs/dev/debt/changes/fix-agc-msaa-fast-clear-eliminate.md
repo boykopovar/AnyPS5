@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Multisampled targets in CB passes]
+
+- [Multisampled targets in CB passes](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - the texels of a multisampled target are on the host, uncompressed, so a fast-clear eliminate (`CB_COLOR_CONTROL` mode 2), an FMASK decompress (mode 5) and a DCC decompress (mode 6) over one only apply its pending CMASK or DCC fast clear to the host image. The first two require a CMASK address and the DCC decompress a DCC address; the guest CMASK and DCC keys are left as they were (the console rewrites them as expanded or uncompressed; that a later read of them is not affected is assumed, not measured), and the target's FMASK contents are not interpreted. In those passes as elsewhere, multisampled DCC is accepted only as a native multisampled DCC fast clear or comp-to-single clear. A CB resolve into a fast-clear destination throws: the resolve writes the destination's texels but not its CMASK, which would still read as cleared.

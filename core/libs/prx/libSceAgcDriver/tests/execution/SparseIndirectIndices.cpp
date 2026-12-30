@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "TestEnvironment.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -8,8 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -168,7 +172,7 @@ void Target(std::vector<std::uint32_t>& words, void* pointer) {
     Append(words, 0x69, {0x390, static_cast<std::uint32_t>(address >> 40u)});
 }
 
-void Run(SparseIndices& indices, std::uint32_t size, bool multi, bool afterGap, bool unreadable) {
+void Run(SparseIndices& indices, std::uint32_t size, bool multi, bool afterGap, bool unreadable, bool sized = true, std::uint32_t second = DeclaredIndices, bool compareReference = true) {
     indices.Fill(size);
     Reference.fill(Kept);
     Actual.fill(Kept);
@@ -177,22 +181,24 @@ void Run(SparseIndices& indices, std::uint32_t size, bool multi, bool afterGap, 
     const auto first = unreadable ? 16u / size : afterGap ? indices.AfterGap(size) : 0u;
     Records[8] = 3;
     Records[9] = 1;
-    Records[10] = DeclaredIndices;
+    Records[10] = second;
     Records[16] = 3;
     Records[17] = 1;
     Records[18] = 16u / size;
     RecordDescriptor = {Low(Records.data()), High(Records.data()) & 0xffffu, sizeof(Records), 0x31016facu};
     CountDescriptor = {Low(Count.data()), High(Count.data()) & 0xffffu, sizeof(Count), 0x31016facu};
     auto words = State();
-    Target(words, Reference.data());
-    Append(words, 0x2a, {1});
-    Append(words, 0x2d, {3, 2});
+    if (compareReference) {
+        Target(words, Reference.data());
+        Append(words, 0x2a, {1});
+        Append(words, 0x2d, {3, 2});
+    }
     WriteArguments(words, RecordDescriptor.data(), {3, 1, first});
     if (multi) WriteArguments(words, CountDescriptor.data(), {2, 0, 0});
     Target(words, Actual.data());
     Append(words, 0x2a, {size == 2 ? 0u : 1u});
     Append(words, 0x26, {Low(indices.Base()), High(indices.Base())});
-    Append(words, 0x13, {DeclaredIndices});
+    if (sized) Append(words, 0x13, {DeclaredIndices});
     Append(words, 0x11, {1, Low(Records.data()), High(Records.data())});
     if (multi) Append(words, 0x38, {0, 0, 0, 0x40000280u, 3, Low(Count.data()), High(Count.data()), 32, 0});
     else Append(words, 0x25, {0, 0, 0, 0});
@@ -201,16 +207,32 @@ void Run(SparseIndices& indices, std::uint32_t size, bool multi, bool afterGap, 
     AgcDriverWaitIdle_nid_postfix();
     Require(Records[0] == 3 && Records[1] == 1 && Records[2] == first, "the GPU did not write the current indirect record");
     Require(!multi || Count[0] == 2, "the GPU did not write the indirect draw count");
-    const auto covered = std::count_if(Reference.begin(), Reference.end(), [](std::byte value) { return value != Kept; });
-    Require(covered != 0, "the reference triangle did not draw");
-    Require(Actual == Reference, "the sparse indexed indirect draw differs from the reference triangle");
-    std::cout << "sparse indices " << size << " bytes, " << (multi ? "counted multi" : "single") << ", " << (afterGap ? "after gap" : "before gap") << " passed\n";
+    const auto covered = std::count_if(Actual.begin(), Actual.end(), [](std::byte value) { return value != Kept; });
+    Require(covered != 0, "the indirect triangle did not draw");
+    if (compareReference) Require(Actual == Reference, "the sparse indexed indirect draw differs from the reference triangle");
+    std::cout << "sparse indices " << size << " bytes, " << (multi ? "counted multi" : "single") << ", " << (afterGap ? "after gap" : "before gap") << (sized ? "" : ", no index size") << " passed\n";
 }
 
 }
 
 int main(int argc, char** argv) {
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            if (directory.empty()) return;
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup;
     try {
+        const std::string mode = argc == 2 ? argv[1] : "";
+        if (mode == "--capture-no-size") {
+            cleanup.directory = std::filesystem::temp_directory_path() / ("anyps5-indirect-inputs-" + std::to_string(std::random_device{}()));
+            Require(std::filesystem::create_directory(cleanup.directory), "could not create the indirect input fixture");
+            Require(setenv("ANYPS5_SHADER_CACHE_DIR", cleanup.directory.string().c_str(), 1) == 0 &&
+                    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1) == 0 && setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1) == 0 &&
+                    setenv("APS5_PIPELINE_INPUTS", "1", 1) == 0, "could not enable pipeline input capture");
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -218,10 +240,28 @@ int main(int argc, char** argv) {
         Register(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
         SparseIndices indices;
-        if (argc == 2 && std::string(argv[1]) == "--unreadable") {
+        if (mode == "--capture-no-size") {
+            using namespace AgcDriver::Graphics;
+            Run(indices, 2, false, false, false, false, 0, false);
+            FlushPipelineInputs();
+            const auto store = ReadPipelineInputs(PipelineInputsPath());
+            Require(store.headerValid && store.graphics.size() == 1, "the CPU-expanded draw did not record its graphics inputs");
+            const auto& graphics = store.graphics.front();
+            Require(graphics.stages.size() == 2, "the CPU-expanded draw did not record both shader stages");
+            for (const auto& stage : graphics.stages) {
+                Require(std::ranges::any_of(store.requests, [&](const PipelineInputRequest& request) {
+                    return request.id == stage.request && request.stage == stage.stage && request.output == stage.output;
+                }), "the CPU-expanded draw lost its stage request identity");
+            }
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+        if (mode == "--unreadable" || mode == "--no-size-unreadable" || mode == "--no-size-unreadable-record") {
             bool refused = false;
             try {
-                Run(indices, 2, false, false, true);
+                if (mode == "--unreadable") Run(indices, 2, false, false, true);
+                else if (mode == "--no-size-unreadable") Run(indices, 2, false, false, true, false);
+                else Run(indices, 2, true, false, false, false);
             } catch (const std::runtime_error& error) {
                 const std::string message = error.what();
                 refused = message.find("guest memory is not readable") != std::string::npos && message.find("+0x6)") != std::string::npos;
@@ -232,10 +272,11 @@ int main(int argc, char** argv) {
             std::cout << "the unreadable indirect index range was refused\n";
             return 0;
         }
+        const bool sized = mode != "--no-size";
         for (const auto size : {2u, 4u}) {
             for (const auto multi : {false, true}) {
-                Run(indices, size, multi, false, false);
-                Run(indices, size, multi, true, false);
+                Run(indices, size, multi, false, false, sized, sized ? DeclaredIndices : 0u);
+                Run(indices, size, multi, true, false, sized, sized ? DeclaredIndices : 0u);
             }
         }
         AgcDriverShutdown_nid_postfix();

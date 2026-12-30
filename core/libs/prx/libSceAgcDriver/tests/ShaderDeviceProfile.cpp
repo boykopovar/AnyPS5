@@ -1,9 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderDeviceProfile.hpp"
 #include "BdaAbi.hpp"
+#include "CacheKey.hpp"
 #include "Optimization/BindingAllocator.hpp"
+#include "PipelineSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -83,6 +86,13 @@ void CheckProfile() {
     invalid([](auto& value) { value.core.shaderInt64 = VK_FALSE; }, "shaderInt64");
     invalid([](auto& value) { value.capabilities.push_back(spv::CapabilityGeometry); }, "geometryShader");
     invalid([](auto& value) { value.bytes.storageBuffer8BitAccess = VK_FALSE; }, "storageBuffer8BitAccess");
+    invalid([](auto& value) { value.extensions.pop_back(); }, "missing runtime extensions");
+    ProfileInput withoutBytes;
+    withoutBytes.capabilities.pop_back();
+    withoutBytes.extensions.pop_back();
+    withoutBytes.bda.pNext = &withoutBytes.indexing;
+    const AgcDriver::ShaderDeviceProfile wordAccess(withoutBytes.Target(), withoutBytes.device, withoutBytes.limits);
+    Require(std::ranges::find(wordAccess.Target().supportedCapabilities, spv::CapabilityStorageBuffer8BitAccess) == wordAccess.Target().supportedCapabilities.end(), "a device without storageBuffer8BitAccess was profiled with 8-bit storage");
     ProfileInput withoutNull;
     withoutNull.robustness.nullDescriptor = VK_FALSE;
     Require(!AgcDriver::ShaderDeviceProfile(withoutNull.Target(), withoutNull.device, withoutNull.limits).NullDescriptors(), "a device without nullDescriptor was profiled with it");
@@ -102,6 +112,8 @@ void CheckProfile() {
     invalid([](auto& value) { value.capabilities.push_back(spv::CapabilityFragmentBarycentricKHR); }, "fragmentShaderBarycentric");
     invalid([](auto& value) { value.capabilities.push_back(spv::CapabilityMeshShadingEXT); }, "meshShader");
     invalid([](auto& value) { value.capabilities.push_back(spv::CapabilityDrawParameters); }, "shaderDrawParameters");
+    invalid([](auto& value) { value.capabilities.push_back(spv::CapabilityComputeDerivativeGroupLinearKHR); }, "computeDerivativeGroupLinear");
+    invalid([](auto& value) { value.extensions.push_back("SPV_KHR_compute_shader_derivatives"); }, "computeDerivativeGroupLinear");
     invalid([](auto& value) { value.extensions.push_back("SPV_KHR_terminate_invocation"); }, "shaderTerminateInvocation");
     ProfileInput enabled;
     enabled.capabilities.push_back(spv::CapabilitySampledImageArrayDynamicIndexing);
@@ -116,6 +128,39 @@ void CheckProfile() {
     drawParameters.device.pNext = &drawFeatures;
     const AgcDriver::ShaderDeviceProfile drawParametersAccepted(drawParameters.Target(), drawParameters.device, drawParameters.limits);
     Require(std::ranges::find(drawParametersAccepted.Target().supportedCapabilities, spv::CapabilityDrawParameters) != drawParametersAccepted.Target().supportedCapabilities.end(), "enabled shaderDrawParameters was rejected");
+    ProfileInput derivativeInput;
+    derivativeInput.capabilities.push_back(spv::CapabilityComputeDerivativeGroupLinearKHR);
+    derivativeInput.extensions.push_back("SPV_KHR_compute_shader_derivatives");
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR, &derivativeInput.bda, VK_FALSE, VK_TRUE};
+    derivativeInput.device.pNext = &derivatives;
+    const std::array<const char*, 1> khrDerivativeExtensions{VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME};
+    derivativeInput.device.enabledExtensionCount = 1u;
+    derivativeInput.device.ppEnabledExtensionNames = khrDerivativeExtensions.data();
+    const AgcDriver::ShaderDeviceProfile derivativeProfile(derivativeInput.Target(), derivativeInput.device, derivativeInput.limits);
+    Require(std::ranges::find(derivativeProfile.Target().supportedCapabilities, spv::CapabilityComputeDerivativeGroupLinearKHR) != derivativeProfile.Target().supportedCapabilities.end(), "enabled linear compute derivatives were rejected");
+    derivatives.computeDerivativeGroupLinear = VK_FALSE;
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(derivativeInput.Target(), derivativeInput.device, derivativeInput.limits); }, "computeDerivativeGroupLinear");
+    derivatives.computeDerivativeGroupLinear = VK_TRUE;
+    derivativeInput.device.enabledExtensionCount = 0u;
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(derivativeInput.Target(), derivativeInput.device, derivativeInput.limits); }, "computeDerivativeGroupLinear");
+    const std::array<const char*, 1> nvDerivativeExtensions{VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME};
+    derivativeInput.device.enabledExtensionCount = 1u;
+    derivativeInput.device.ppEnabledExtensionNames = nvDerivativeExtensions.data();
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(derivativeInput.Target(), derivativeInput.device, derivativeInput.limits); }, "VK_KHR_compute_shader_derivatives");
+    derivativeInput.extensions.back() = "SPV_NV_compute_shader_derivatives";
+    const AgcDriver::ShaderDeviceProfile nvProfile(derivativeInput.Target(), derivativeInput.device, derivativeInput.limits);
+    Require(std::ranges::find(nvProfile.Target().supportedExtensions, "SPV_NV_compute_shader_derivatives") != nvProfile.Target().supportedExtensions.end(), "enabled NV compute derivatives were rejected");
+    derivativeInput.device.ppEnabledExtensionNames = khrDerivativeExtensions.data();
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(derivativeInput.Target(), derivativeInput.device, derivativeInput.limits); }, "VK_NV_compute_shader_derivatives");
+    std::array<VkExtensionProperties, 2> derivativeExtensions{};
+    Require(AgcDriver::ShaderDeviceProfile::ComputeDerivativeExtension(derivativeExtensions) == nullptr, "unadvertised compute derivatives were selected");
+    std::strcpy(derivativeExtensions[0].extensionName, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    Require(std::string_view(AgcDriver::ShaderDeviceProfile::ComputeDerivativeExtension(derivativeExtensions)) == VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, "KHR-only compute derivatives were not selected");
+    std::strcpy(derivativeExtensions[1].extensionName, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    Require(std::string_view(AgcDriver::ShaderDeviceProfile::ComputeDerivativeExtension(derivativeExtensions)) == VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, "compute-compatible NV spelling was not selected");
+    std::swap(derivativeExtensions[0], derivativeExtensions[1]);
+    derivativeExtensions[1] = {};
+    Require(std::string_view(AgcDriver::ShaderDeviceProfile::ComputeDerivativeExtension(derivativeExtensions)) == VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, "NV-only compute derivatives were not selected");
     ProfileInput terminating;
     VkPhysicalDeviceShaderTerminateInvocationFeaturesKHR terminate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES_KHR, &terminating.bda, VK_TRUE};
     terminating.device.pNext = &terminate;
@@ -134,6 +179,60 @@ void CheckProfile() {
     Require(std::ranges::find(geometryAccepted.Target().supportedCapabilities, spv::CapabilityGeometry) != geometryAccepted.Target().supportedCapabilities.end(), "enabled geometry shaders were rejected");
 }
 
+std::vector<std::uint64_t> CacheKeyFor(const ShaderRecompiler::SpirvTarget& target) {
+    static constexpr std::array<std::uint32_t, 1> code{0xbf810000u};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Compute, 0x10000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.target = target;
+    std::vector<std::uint64_t> key;
+    ShaderRecompiler::RecompileCacheKey::Build(request, key);
+    return key;
+}
+
+std::vector<std::uint64_t> PerKeyDigestKeyFor(ShaderRecompiler::SpirvTarget target) {
+    target.featureDigestSealed = false;
+    return CacheKeyFor(target);
+}
+
+void CheckFeatureDigest() {
+    ProfileInput input;
+    const AgcDriver::ShaderDeviceProfile profile(input.Target(), input.device, input.limits);
+    const auto sealed = profile.Target();
+    Require(sealed.featureDigestSealed, "the shader device profile did not seal its feature digest");
+    const auto key = CacheKeyFor(sealed);
+    Require(key == PerKeyDigestKeyFor(sealed), "the sealed feature digest differs from the per-key digest");
+    const std::vector<std::uint32_t> capabilityCopy(sealed.supportedCapabilities.begin(), sealed.supportedCapabilities.end());
+    const std::vector<std::string> extensionStorage(sealed.supportedExtensions.begin(), sealed.supportedExtensions.end());
+    const std::vector<std::string_view> extensionCopy(extensionStorage.begin(), extensionStorage.end());
+    auto copied = sealed;
+    copied.supportedCapabilities = capabilityCopy;
+    copied.supportedExtensions = extensionCopy;
+    Require(CacheKeyFor(copied) == key, "equal feature lists in other storage gave another key than the sealed digest");
+    auto fewerCapabilities = sealed;
+    fewerCapabilities.supportedCapabilities = sealed.supportedCapabilities.first(sealed.supportedCapabilities.size() - 1u);
+    Require(CacheKeyFor(fewerCapabilities) != key && CacheKeyFor(fewerCapabilities) == PerKeyDigestKeyFor(fewerCapabilities), "a sealed digest outlived the capability list it was computed from");
+    auto fewerExtensions = sealed;
+    fewerExtensions.supportedExtensions = sealed.supportedExtensions.first(1u);
+    Require(CacheKeyFor(fewerExtensions) != key && CacheKeyFor(fewerExtensions) == PerKeyDigestKeyFor(fewerExtensions), "a sealed digest outlived the extension list it was computed from");
+    ProfileInput reordered;
+    std::ranges::reverse(reordered.capabilities);
+    std::ranges::reverse(reordered.extensions);
+    const AgcDriver::ShaderDeviceProfile reorderedProfile(reordered.Target(), reordered.device, reordered.limits);
+    Require(CacheKeyFor(reorderedProfile.Target()) == key, "two profiles with the same features gave different keys");
+    ProfileInput geometry;
+    geometry.capabilities.push_back(spv::CapabilityGeometry);
+    geometry.core.geometryShader = VK_TRUE;
+    const AgcDriver::ShaderDeviceProfile geometryProfile(geometry.Target(), geometry.device, geometry.limits);
+    const auto geometryKey = CacheKeyFor(geometryProfile.Target());
+    Require(geometryKey != key && geometryKey == PerKeyDigestKeyFor(geometryProfile.Target()), "a profile capability did not change the feature digest");
+    ProfileInput indexing;
+    indexing.extensions.push_back("SPV_EXT_descriptor_indexing");
+    const AgcDriver::ShaderDeviceProfile indexingProfile(indexing.Target(), indexing.device, indexing.limits);
+    const auto indexingKey = CacheKeyFor(indexingProfile.Target());
+    Require(indexingKey != key && indexingKey != geometryKey && indexingKey == PerKeyDigestKeyFor(indexingProfile.Target()), "a profile extension did not change the feature digest");
+}
+
 void CheckAbi() {
     using ShaderRecompiler::RuntimeAbi::Binding;
     using ShaderRecompiler::RuntimeAbi::BindingNumber;
@@ -146,6 +245,13 @@ void CheckAbi() {
     }
     Require(BindingNumber(Stage::Main, Binding::ShaderData) == 62u && BindingNumber(Stage::Fragment, Binding::ShaderData) == 127u, "runtime ABI binding numbers changed");
     Require(BindingNumber(Stage::Main, Binding::ImageTable) == ShaderRecompiler::RuntimeAbi::ImageTableBinding && BindingNumber(Stage::TessellationEvaluation, Binding::ImageTable) == ShaderRecompiler::RuntimeAbi::ImageTableBinding && !bindings.contains(ShaderRecompiler::RuntimeAbi::ImageTableBinding), "the shared image table binding overlaps a stage binding");
+    for (std::uint32_t stage = 0u; stage < ShaderRecompiler::RuntimeAbi::StageCount; ++stage) {
+        for (std::uint32_t binding = 0u; binding < static_cast<std::uint32_t>(Binding::Count); ++binding) {
+            const bool uint = binding >= ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + 7u && binding < ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + 14u;
+            Require(ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(BindingNumber(static_cast<Stage>(stage), static_cast<Binding>(binding))) == uint, "stage " + std::to_string(stage) + " binding " + std::to_string(binding) + " is not classified by its stage-local uint storage image slot");
+        }
+    }
+    Require(!ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding) && !ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(ShaderRecompiler::RuntimeAbi::ImageTableBinding), "an image table binding is classified as a uint storage image slot");
     Reject([] { BindingNumber(static_cast<Stage>(4u), Binding::Buffers); }, "invalid stage or binding");
     Reject([] { BindingNumber(Stage::Main, Binding::Count); }, "invalid stage or binding");
     Reject([] { ShaderRecompiler::RuntimeAbi::RequireVersion(0u); }, "incompatible version");
@@ -179,7 +285,17 @@ void CheckHeaps() {
     Reject([&] { allocate(image, RuntimeAbi::SampledHeapCapacity + 1u); }, "heap capacity exceeded");
     Require(BindingAllocator{}.FindBinding(allocate(image, 40u).layout, DescriptorBindingForImage(image)).resources.size() == 40u, "a sampled heap does not hold 40 images of one class");
     Require(BindingAllocator{}.FindBinding(allocate(image, RuntimeAbi::SampledHeapCapacity).layout, DescriptorBindingForImage(image)).resources.size() == RuntimeAbi::SampledHeapCapacity, "a sampled heap does not hold a full class of images");
-    Reject([&] { allocate(image, 1u, RuntimeAbi::SamplerHeapCapacity + 1u); }, "metadata capacity");
+    Require(BindingAllocator{}.FindBinding(allocate(image, 65u).layout, DescriptorBindingForImage(image)).resources.size() == 65u, "a sampled heap does not hold 65 images of one class");
+    Reject([&] { allocate(image, 1u, RuntimeAbi::SamplerHeapCapacity + 1u); }, "sampler pairs");
+    {
+        IrProgram program;
+        program.Metadata().shaderInfoComplete = true;
+        program.Resources().info.images.assign(1u, image);
+        program.Resources().info.samplers.resize(ShaderInfo::MaxSamplers);
+        for (std::uint32_t sampler = 0u; sampler + RuntimeAbi::SamplerHeapCapacity / 2u < ShaderInfo::MaxSamplers; ++sampler) program.Resources().info.samplers[sampler].table = 0u;
+        const auto tableSamplers = BindingAllocator{}.Allocate(program, {0u, 0u, 0u, 128u});
+        Require(BindingAllocator{}.FindBinding(tableSamplers.layout, DescriptorBindingKind::Samplers).resources.size() == RuntimeAbi::SamplerHeapCapacity && tableSamplers.layout.ShaderDataDwords() == single.layout.ShaderDataDwords(), "a shader with 32 direct samplers among 128 did not fill the sampler heap with the same runtime layout");
+    }
     image.resourceClass = ImageResourceClass::Storage;
     image.mipMode = ImageMipMode::DynamicStorage;
     image.mipCount = RuntimeAbi::StorageMipSlots;
@@ -191,7 +307,17 @@ void CheckHeaps() {
     const auto filled = allocate(image, capacity);
     Require(BindingAllocator{}.FindBinding(filled.layout, DescriptorBindingForImage(image)).resources.size() == RuntimeAbi::StorageHeapCapacity, "a full storage heap was not allocated");
     Reject([&] { allocate(image, capacity + 1u); }, "heap capacity exceeded");
+    Require(BindingAllocator{}.FindBinding(allocate(image, 5u).layout, DescriptorBindingForImage(image)).resources.size() == 5u * image.mipCount, "a storage heap does not hold five dynamic-mip images");
     Reject([&] { allocate(image, 0u, RuntimeAbi::SamplerHeapCapacity / 2u + 1u); }, "sampler pairs");
+    std::set<std::uint32_t> indices;
+    for (const auto dimension : {RdnaImageDimension::Dim2DArray, RdnaImageDimension::Dim3D}) {
+        image.dimension = dimension;
+        const auto layout = allocate(image, 9u).layout;
+        const auto& heap = BindingAllocator{}.FindBinding(layout, DescriptorBindingForImage(image));
+        for (std::uint32_t element = 0u; element < heap.resources.size(); ++element) {
+            Require(indices.insert(PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(heap.kind), element)).second, "two storage heap elements share a specialization constant");
+        }
+    }
     const std::array dimensions{RdnaImageDimension::Dim1D, RdnaImageDimension::Dim1DArray, RdnaImageDimension::Dim2D, RdnaImageDimension::Dim2DArray, RdnaImageDimension::Dim3D, RdnaImageDimension::Dim2DMsaa, RdnaImageDimension::Dim2DMsaaArray};
     std::set<std::uint32_t> classes;
     for (std::uint32_t group = 0u; group < 8u; ++group) {
@@ -219,6 +345,7 @@ int main() {
         CheckAbi();
         CheckHeaps();
         CheckProfile();
+        CheckFeatureDigest();
         std::cout << "shader runtime ABI and device profile tests passed\n";
         return 0;
     } catch (const std::exception& error) {

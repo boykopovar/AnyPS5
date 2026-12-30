@@ -1,7 +1,9 @@
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrBuilderInternal.hpp"
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ShaderRecompiler {
 
@@ -110,25 +112,39 @@ void IrBuilder::SetScalarMaskTag(ScalarReg reg, IrValue& value) {
 IrValue* IrBuilder::vectorWindowIndex(VectorReg reg) {
     const auto& metadata = program.Metadata();
     const auto index = static_cast<std::uint32_t>(RegIndex(reg));
-    if (metadata.vectorWindowSize == 0u || index < metadata.vectorWindowBase) return nullptr;
+    if (!vectorWindowActive || metadata.vectorWindowSize == 0u || index < metadata.vectorWindowBase) return nullptr;
     if (index - metadata.vectorWindowBase >= metadata.vectorWindowSize) throw std::runtime_error("vector register " + std::to_string(index) + " lies past the relative-addressing window");
     return &Constant(index - metadata.vectorWindowBase);
 }
 
 IrValue& IrBuilder::GetVectorReg(VectorReg reg) {
     IrValue* index = vectorWindowIndex(reg);
-    if (index != nullptr && program.Metadata().vectorWindowIndexedWrites) return Emit(IrOpcode::LoadVectorWindow, IrType::U32, {index});
+    if (index != nullptr && index->ImmediateU32() >= program.Metadata().vectorWindowIndexedWriteSlot) return Emit(IrOpcode::LoadVectorWindow, IrType::U32, {index});
     IrValue& operand = createRegisterOperand(program, RegisterBank::Vector, RegIndex(reg), IrType::VectorReg);
     return Emit(IrOpcode::GetVectorRegister, IrType::U32, {&operand});
 }
 
 void IrBuilder::SetVectorReg(VectorReg reg, IrValue& value) {
     if (IrValue* index = vectorWindowIndex(reg)) {
-        (void)Emit(IrOpcode::StoreVectorWindow, IrType::Void, {index, &value});
-        if (program.Metadata().vectorWindowIndexedWrites) return;
+        const auto& metadata = program.Metadata();
+        const auto slot = index->ImmediateU32();
+        if (slot >= std::min(metadata.vectorWindowIndexedReadSlot, metadata.vectorWindowIndexedWriteSlot)) (void)Emit(IrOpcode::StoreVectorWindow, IrType::Void, {index, &value});
+        if (slot >= metadata.vectorWindowIndexedWriteSlot) return;
     }
     IrValue& operand = createRegisterOperand(program, RegisterBank::Vector, RegIndex(reg), IrType::VectorReg);
     (void)Emit(IrOpcode::SetVectorRegister, IrType::Void, {&operand, &value});
+}
+
+void IrBuilder::SyncVectorWindow(bool toWindow) {
+    const auto& metadata = program.Metadata();
+    const auto firstIndexedSlot = std::min(metadata.vectorWindowIndexedReadSlot, metadata.vectorWindowIndexedWriteSlot);
+    const bool active = std::exchange(vectorWindowActive, false);
+    for (std::uint32_t slot = firstIndexedSlot; slot < metadata.vectorWindowSize; ++slot) {
+        const auto reg = static_cast<VectorReg>(metadata.vectorWindowBase + slot);
+        if (toWindow) (void)Emit(IrOpcode::StoreVectorWindow, IrType::Void, {&Constant(slot), &GetVectorReg(reg)});
+        else SetVectorReg(reg, Emit(IrOpcode::LoadVectorWindow, IrType::U32, {&Constant(slot)}));
+    }
+    vectorWindowActive = active;
 }
 
 }

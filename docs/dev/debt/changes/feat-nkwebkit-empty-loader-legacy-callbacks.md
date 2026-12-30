@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Older callable exports
+
+- [EmptyFrameLoaderClient legacy callbacks](../../../core/libs/prx/libSceNKWebKit/src/EmptyLoaderLegacyCallbacks.cpp) (libSceNKWebKit) - not compared with a console module; argument conventions are unverified, and no argument is read. The signatures are not in the pinned 11.x source and follow [Safari-611.1.1 EmptyFrameLoaderClient.h](https://github.com/WebKit/WebKit/blob/Safari-611.1.1/Source/WebCore/loader/EmptyFrameLoaderClient.h), the first tag checked that declares all of them. `committedLoad` and `dispatchDidCommitLoad` do nothing, `dispatchCreatePage` returns null, `generatedMIMETypeForURLScheme` returns the empty string and `createJavaAppletWidget` a null `RefPtr` in memory. `pageID` and `frameID` return an empty `WTF::Optional` through a hidden pointer below 6.00 and an empty `std::optional` in RAX and DL later, as [613](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/loader/EmptyFrameLoaderClient.h#L36-L37) declares them.

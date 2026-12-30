@@ -1,6 +1,7 @@
 #ifndef CODEGEN_X86_X64OPCODECONSTANTS_HPP
 #define CODEGEN_X86_X64OPCODECONSTANTS_HPP
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Codegen::X64OpcodeConstants {
@@ -20,6 +21,7 @@ inline constexpr std::uint8_t PrefixAddressSize = 0x67;
 inline constexpr std::uint8_t RexMin = 0x40;
 inline constexpr std::uint8_t RexMax = 0x4F;
 inline constexpr std::uint8_t RexWBit = 0x08;
+inline constexpr std::uint8_t RexBBit = 0x01;
 
 inline constexpr std::uint8_t TwoByteOpcodeEscape = 0x0F;
 
@@ -43,6 +45,7 @@ inline constexpr std::uint8_t OneByteArpl = 0x62;
 inline constexpr std::uint8_t OneByteMovsxd = 0x63;
 inline constexpr std::uint8_t OneByteModRmRangeIMin = 0x84;
 inline constexpr std::uint8_t OneByteModRmRangeIMax = 0x8F;
+inline constexpr std::uint8_t OneByteLea = 0x8D;
 inline constexpr std::uint8_t OneByteGrp2Rm8Imm8 = 0xC0;
 inline constexpr std::uint8_t OneByteGrp2RmImm8 = 0xC1;
 inline constexpr std::uint8_t OneByteVex3 = 0xC4;
@@ -107,6 +110,8 @@ inline constexpr std::uint8_t OneByteLoopMax = 0xE2;
 inline constexpr std::uint8_t OneByteInOutImm8Min = 0xE4;
 inline constexpr std::uint8_t OneByteInOutImm8Max = 0xE7;
 inline constexpr std::uint8_t OneByteInt = 0xCD;
+inline constexpr std::uint8_t OneByteInt3 = 0xCC;
+inline constexpr std::uint8_t OneByteNop = 0x90;
 inline constexpr std::uint8_t OneByteRetImm16 = 0xC2;
 inline constexpr std::uint8_t OneByteRetFarImm16 = 0xCA;
 inline constexpr std::uint8_t OneByteEnter = 0xC8;
@@ -175,6 +180,7 @@ inline constexpr std::uint8_t TwoByte3DNow = 0x0F;
 inline constexpr std::uint8_t TwoByteMovCrDrMin = 0x20;
 inline constexpr std::uint8_t TwoByteMovCrDrMax = 0x23;
 inline constexpr std::uint8_t TwoBytePopcnt = 0xB8;
+inline constexpr std::uint8_t TwoByteUd0 = 0xFF;
 inline constexpr std::uint8_t TwoByteUd1 = 0xB9;
 inline constexpr std::uint8_t TwoByteBts = 0xAB;
 inline constexpr std::uint8_t TwoByteBtc = 0xBB;
@@ -213,6 +219,8 @@ inline constexpr std::uint8_t ModRmRmRipRelative = 0x05;
 inline constexpr std::uint8_t Grp3RegTestMax = 0x01;
 inline constexpr std::uint8_t SibBaseMask = 0x07;
 inline constexpr std::uint8_t SibBaseDisp32 = 0x05;
+inline constexpr std::uint8_t SibIndexMask = 0x38;
+inline constexpr std::uint8_t SibIndexNone = 0x20;
 
 inline constexpr std::size_t Disp8Size = 1;
 inline constexpr std::size_t Disp32Size = 4;

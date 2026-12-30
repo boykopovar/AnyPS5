@@ -1,18 +1,23 @@
+#include "prx/libSceOpusCeltDec/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
-
-extern "C" {
-int APS5_VABI sceOpusCeltDecInitialize(std::uint32_t*);
-int APS5_VABI sceOpusCeltDecTerminate(const std::uint32_t*);
-int APS5_VABI sceOpusCeltDecGetSize(int);
-int APS5_VABI sceOpusCeltDecCreateEx(const std::uint32_t*, void*, int, int);
-int APS5_VABI sceOpusCeltDecDecode(void*, const std::uint8_t*, int, std::int16_t*, int);
-int APS5_VABI sceOpusCeltDecDestroy(void*);
-}
+#include <opus.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -58,6 +63,103 @@ const std::uint8_t CELT_TONE[4][60] = {
      0x13, 0xD2, 0xDB, 0x17, 0x11, 0x2E, 0x36, 0x10, 0x03, 0x30, 0x20, 0x00, 0xF7, 0x42, 0xD8, 0x71, 0x7E, 0xB0, 0xF3, 0x3C},
 };
 
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+std::uint8_t* MapPages(std::size_t bytes, bool writable) {
+#ifdef _WIN32
+    const DWORD protection = writable ? PAGE_READWRITE : PAGE_READONLY;
+    return static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, protection));
+#else
+    const int protection = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void* memory = mmap(nullptr, bytes, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(memory);
+#endif
+}
+
+void UnmapPages(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, bytes);
+#endif
+}
+
+bool ProtectReadOnly(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    return VirtualProtect(memory, bytes, PAGE_READONLY, &previous) != 0;
+#else
+    return mprotect(memory, bytes, PROT_READ) == 0;
+#endif
+}
+
+bool UnmapSecondPage(std::uint8_t* memory, std::size_t page) {
+#ifdef _WIN32
+    return VirtualFree(memory + page, page, MEM_DECOMMIT) != 0;
+#else
+    return munmap(memory + page, page) == 0;
+#endif
+}
+
+void CheckCreateExContextPointers() {
+    std::uint32_t context = 0;
+    Require(sceOpusCeltDecInitialize(&context) == 0);
+    std::array<std::uint8_t, 640> state{};
+    Require(sceOpusCeltDecCreateEx(&context, state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    Require(sceOpusCeltDecCreateEx(nullptr, state.data(), 48000, 2) == static_cast<int>(0x81400000u));
+    RequireThrows([&] { sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(0x10), state.data(), 48000, 2); });
+
+    const std::size_t page = PageBytes();
+    Require(page >= sizeof(context));
+    std::uint8_t* mapped = MapPages(page, true);
+    Require(mapped != nullptr);
+    std::memcpy(mapped, &context, sizeof(context));
+    Require(sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(mapped), state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    UnmapPages(mapped, page);
+
+    std::uint8_t* readOnly = MapPages(page, true);
+    Require(readOnly != nullptr);
+    std::memcpy(readOnly, &context, sizeof(context));
+    Require(ProtectReadOnly(readOnly, page));
+    Require(sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(readOnly), state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    UnmapPages(readOnly, page);
+
+    std::uint8_t* mappedStraddlePages = MapPages(page * 2, true);
+    Require(mappedStraddlePages != nullptr);
+    auto* mappedStraddle = mappedStraddlePages + page - 2;
+    std::memcpy(mappedStraddle, &context, sizeof(context));
+    Require(sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(mappedStraddle), state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    UnmapPages(mappedStraddlePages, page * 2);
+
+    std::uint8_t* partial = MapPages(page * 2, true);
+    Require(partial != nullptr);
+    Require(UnmapSecondPage(partial, page));
+    auto* straddling = partial + page - 2;
+    std::memcpy(straddling, &context, 2);
+    RequireThrows([&] { sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(straddling), state.data(), 48000, 2); });
+#ifdef _WIN32
+    VirtualFree(partial, 0, MEM_RELEASE);
+#else
+    munmap(partial, page);
+#endif
+    Require(sceOpusCeltDecCreateEx(&context, state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    Require(sceOpusCeltDecTerminate(&context) == 0);
+}
+
 void RequireTone(const std::int16_t* pcm, int samples, int channels, int rate) {
     for (int channel = 0; channel < channels; ++channel) {
         int peak = 0, crossings = 0;
@@ -77,8 +179,17 @@ void RequireTone(const std::int16_t* pcm, int samples, int channels, int rate) {
 int main() {
     constexpr std::uint32_t errorBase = 0x81400000u;
     Require(sceOpusCeltDecInitialize(nullptr) == static_cast<int>(errorBase + 13));
+    errno = 71;
+    Require(sceOpusCeltDecInitialize(reinterpret_cast<std::uint32_t*>(0x10)) == static_cast<int>(errorBase + 13));
+    Require(errno == 71);
     Require(sceOpusCeltDecDestroy(nullptr) == static_cast<int>(errorBase));
     std::uint32_t context = 0;
+    std::array<std::uint8_t, 640> moduleState{};
+    Require(sceOpusCeltDecCreate(nullptr, 48000, 2) == static_cast<int>(errorBase));
+    Require(sceOpusCeltDecCreate(moduleState.data(), 0, 3) == static_cast<int>(errorBase + 3));
+    Require(sceOpusCeltDecCreate(moduleState.data(), 44100, 2) == static_cast<int>(errorBase + 2));
+    Require(sceOpusCeltDecCreate(moduleState.data(), 24000, 1) == 0);
+    Require(sceOpusCeltDecDestroy(moduleState.data()) == 0);
     Require(sceOpusCeltDecInitialize(&context) == 0);
     std::array<std::uint8_t, 640> invalidState{};
     std::int16_t output = 12345;
@@ -128,18 +239,36 @@ int main() {
     for (int rate : {0, 22050, 44100, 96000})
         Require(sceOpusCeltDecCreateEx(&context, unsupported.data(), rate, 2) == static_cast<int>(errorBase + 2));
     for (int rate : {8000, 12000, 16000, 24000, 48000}) {
-        std::array<std::uint8_t, 640> toneState{};
-        Require(sceOpusCeltDecCreateEx(&context, toneState.data(), rate, 2) == 0);
-        const int samples = 960 * rate / 48000;
-        std::array<std::int16_t, 1922> tone{};
-        for (int frame = 0; frame < 4; ++frame) {
-            tone.fill(12345);
-            RequireThrows([&] { sceOpusCeltDecDecode(toneState.data(), CELT_TONE[frame], 60, tone.data() + 1, samples * 4 - 1); });
-            Require(sceOpusCeltDecDecode(toneState.data(), CELT_TONE[frame], 60, tone.data() + 1, samples * 4) == samples * 4);
-            Require(tone[0] == 12345 && tone[samples * 2 + 1] == 12345);
-            if (frame == 1 || frame == 2) RequireTone(tone.data() + 1, samples, 2, rate);
+        for (int channels : {1, 2}) {
+            std::array<std::uint8_t, 640> toneState{};
+            Require(sceOpusCeltDecCreateEx(&context, toneState.data(), rate, channels) == 0);
+            int error = OPUS_OK;
+            auto* reference = opus_decoder_create(rate, channels, &error);
+            Require(reference && error == OPUS_OK);
+            const int samples = 960 * rate / 48000;
+            std::array<std::int16_t, 1922> tone{};
+            for (int frame = 0; frame < 4; ++frame) {
+                tone.fill(12345);
+                RequireThrows([&] { sceOpusCeltDecDecode(toneState.data(), CELT_TONE[frame], 60, tone.data() + 1, samples * channels * 2 - 1); });
+                Require(sceOpusCeltDecDecode(toneState.data(), CELT_TONE[frame], 60, tone.data() + 1, samples * channels * 2) == samples * channels * 2);
+                Require(tone[0] == 12345 && tone[samples * channels + 1] == 12345);
+                std::array<std::int16_t, 1920> expected{};
+                Require(opus_decode(reference, CELT_TONE[frame], 60, expected.data(), samples, 0) == samples);
+                if (!std::equal(expected.begin(), expected.begin() + samples * channels, tone.begin() + 1)) {
+                    std::fprintf(stderr, "CELT PCM differs from libopus at %d Hz, %d channels, frame %d\n", rate, channels, frame);
+                    std::abort();
+                }
+                std::array<std::int16_t, 1920> concealedExpected{};
+                Require(opus_decode(reference, nullptr, 0, concealedExpected.data(), samples, 0) == samples);
+                tone.fill(12345);
+                Require(sceOpusCeltDecDecode(toneState.data(), nullptr, 0, tone.data() + 1, samples * channels * 2 + 1) == samples * channels * 2);
+                Require(tone[0] == 12345 && tone[samples * channels + 1] == 12345);
+                Require(std::equal(concealedExpected.begin(), concealedExpected.begin() + samples * channels, tone.begin() + 1));
+                if (frame == 1 || frame == 2) RequireTone(tone.data() + 1, samples, channels, rate);
+            }
+            opus_decoder_destroy(reference);
+            Require(sceOpusCeltDecDestroy(toneState.data()) == 0);
         }
-        Require(sceOpusCeltDecDestroy(toneState.data()) == 0);
     }
 
     Require(sceOpusCeltDecDestroy(state.data()) == 0);
@@ -149,4 +278,5 @@ int main() {
     Require(sceOpusCeltDecTerminate(&context) == 0);
     RequireThrows([&] { sceOpusCeltDecTerminate(&context); });
     RequireThrows([&] { sceOpusCeltDecCreateEx(&context, state.data(), 48000, 2); });
+    CheckCreateExContextPointers();
 }

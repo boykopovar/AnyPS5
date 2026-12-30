@@ -1,11 +1,12 @@
+#include "prx/libSceAgc/Misc/include/Platform.hpp"
+#include "prx/libSceAgc/include/Agc.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
-
-extern "C" int APS5_VABI sceAgcGetIsTrinityMode(bool* isTrinityMode);
 
 namespace {
 
@@ -14,14 +15,15 @@ void check(bool condition, const char* message) {
 }
 
 template <typename TAction>
-void expectFailure(TAction action) {
+void expectFault(TAction action) {
+    constexpr const char* expected = "sceAgcGetIsTrinityMode called with an input the console module faults on";
     try {
         action();
     } catch (const std::runtime_error& error) {
-        check(error.what()[0] != '\0', "empty exception message");
+        check(std::strncmp(error.what(), expected, std::strlen(expected)) == 0, "exception was not a console fault");
         return;
     }
-    throw std::runtime_error("expected an exception");
+    throw std::runtime_error("expected a console-fault exception");
 }
 
 void testTrinityMode() {
@@ -32,7 +34,13 @@ void testTrinityMode() {
 }
 
 void testRejections() {
-    expectFailure([] { sceAgcGetIsTrinityMode(nullptr); });
+    expectFault([] { sceAgcGetIsTrinityMode(nullptr); });
+    expectFault([] { sceAgcGetIsTrinityMode(reinterpret_cast<bool*>(std::uintptr_t{0x10})); });
+}
+
+void testExportLinked() {
+    auto* volatile linked = &sceAgcSuspendPointAndCheckStatus;
+    check(linked != nullptr, "sceAgcSuspendPointAndCheckStatus is not linked");
 }
 
 }
@@ -41,6 +49,7 @@ int main() {
     try {
         testTrinityMode();
         testRejections();
+        testExportLinked();
         LibcRunShutdown_nid_postfix();
         std::puts("AGC platform tests passed");
         return 0;

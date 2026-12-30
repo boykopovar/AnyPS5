@@ -1,13 +1,17 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -41,6 +45,11 @@ alignas(256) constexpr std::array<std::uint32_t, 4> ConstantPixelCode{
 alignas(256) constexpr std::array<std::uint32_t, 13> SampledPixelCode{
     0xbe8c047e, 0xbefe0a7e, 0x100000ff, 0x3c800000, 0x100202ff, 0x3d000000, 0xf0800f08, 0x00400200,
     0xbf8c3f70, 0x87fe0c7e, 0xf800180f, 0x05040302, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 11> ReactivatedPixelCode{
+    0x7e0002f2, 0x7e020280, 0xf800000f, 0x00010100, 0xbefe0480, 0xf800100f, 0x00010001, 0xbefe04c1,
+    0xf8001890, 0x00000000, 0xbf810000,
 };
 
 std::array<std::uint8_t, 4> LevelColor(std::uint32_t level) {
@@ -78,7 +87,7 @@ void FillTexture() {
     }
 }
 
-void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint8_t quadPixelMask) {
+ShaderRecompiler::PipelineIdentity Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint8_t quadPixelMask, const AgcDriver::DriverDetail::ShaderSnapshot* registered = nullptr) {
     Pixels.fill(std::byte{0});
     const auto target = device.Target();
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -114,8 +123,14 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
         target,
         PixelPushLayout(vertexPush, target)
     };
-    fragment.useCache = false;
-    const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    fragment.useCache = registered != nullptr;
+    if (registered != nullptr) fragment.shader.code = registered->code;
+    const auto materialized = [&] {
+        if (registered == nullptr) return std::make_shared<const ShaderRecompiler::RecompileResult>(ShaderRecompiler::Recompile(fragment));
+        const auto invocation = AgcDriver::DriverDetail::InvocationFor(*registered, 0, fragment);
+        return invocation.Materialize(*invocation.Capture(ShaderRecompiler::SrtRuntime{pixelUserData}));
+    }();
+    const auto& pixelResult = *materialized;
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &vertexResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
@@ -139,6 +154,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
     device.WaitIdle();
+    return pixelResult.Identity();
 }
 
 void Check(const std::string& what, std::uint8_t quadPixelMask, std::array<std::uint8_t, 4> color) {
@@ -164,6 +180,8 @@ int main() {
         const auto capabilities = device->Target().supportedCapabilities;
         const bool demote = std::find(capabilities.begin(), capabilities.end(), DemoteToHelperInvocation) != capabilities.end();
         FillTexture();
+        Draw(*device, ReactivatedPixelCode, 0xf);
+        Check("an MRT export with EXEC clear before a later valid-mask export reactivates the lane", 0xf, {255u, 0u, 0u, 255u});
         for (const std::uint8_t mask : {std::uint8_t{0xf}, std::uint8_t{0x2}, std::uint8_t{0x9}}) {
             Draw(*device, ConstantPixelCode, mask);
             Check("constant color", mask, {255u, 255u, 255u, 255u});
@@ -180,6 +198,17 @@ int main() {
             }
             Require(false, "an implicit-LOD sample under quad pixel mask " + std::to_string(mask) + " was drawn without demote to helper invocation");
         }
+        const AgcDriver::DriverDetail::ShaderSnapshot registered{reinterpret_cast<std::uintptr_t>(ConstantPixelCode.data()), 0, 1, {ConstantPixelCode.begin(), ConstantPixelCode.end()}, {}};
+        std::optional<ShaderRecompiler::PipelineIdentity> shared;
+        for (const std::uint8_t mask : {std::uint8_t{0x1}, std::uint8_t{0x2}, std::uint8_t{0x6}, std::uint8_t{0x8}, std::uint8_t{0x9}, std::uint8_t{0x1}}) {
+            const auto identity = Draw(*device, ConstantPixelCode, mask, &registered);
+            Check("constant color through the shader cache", mask, {255u, 255u, 255u, 255u});
+            Require(!identity.Empty() && (!shared || *shared == identity), "quad pixel mask " + std::to_string(mask) + " built its own pixel shader");
+            shared = identity;
+        }
+        const auto full = Draw(*device, ConstantPixelCode, 0xf, &registered);
+        Check("constant color through the shader cache", 0xf, {255u, 255u, 255u, 255u});
+        Require(full != *shared, "a full quad pixel mask shares the masked pixel shader");
         std::printf("quad pixel mask tests passed (%s)\n", demote ? "demote to helper invocation" : "kill, derivatives refused");
         return 0;
     } catch (const std::exception& error) {

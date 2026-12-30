@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include "prx/libSceAvPlayer/include/AvPlayer.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 
 namespace AvPlayer {
 
@@ -15,6 +18,13 @@ namespace {
 
 bool EqualsIgnoreCase(std::string_view left, std::string_view right) {
     return std::ranges::equal(left, right, [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+}
+
+bool IsPs4Process() {
+    const int savedErrno = errno;
+    const bool ps4 = sceKernelIsPs4Process() != 0;
+    errno = savedErrno;
+    return ps4;
 }
 
 bool SameLanguage(const char* preferred, const char* code) {
@@ -33,6 +43,10 @@ void* APS5_VABI GuestAllocateTexture_nid_no_patch(void*, std::uint32_t alignment
     return GuestHeap::GuestHeapAlignForGpu_nid_postfix(std::max<std::uint32_t>(alignment, 16), size);
 }
 
+void SpanPitch(AvPlayerVideoEx& video) {
+    video.width = video.pitch;
+}
+
 AvPlayerMemAllocator WithGuestHeapFallback(AvPlayerMemAllocator memory) {
     if (!memory.allocate || !memory.deallocate) {
         memory.allocate = GuestAllocate_nid_no_patch;
@@ -49,20 +63,28 @@ AvPlayerMemAllocator WithGuestHeapFallback(AvPlayerMemAllocator memory) {
 
 std::uint32_t DetectSourceType(std::string_view path) {
     std::string_view name = path;
-    if (name.find("://") != std::string_view::npos) name = name.substr(0, name.find_first_of("?#"));
+    const auto scheme = name.find("://");
+    if (scheme != std::string_view::npos) {
+        name = name.substr(0, name.find_first_of("?#"));
+        const auto pathStart = name.find('/', scheme + 3);
+        if (pathStart == std::string_view::npos) return SourceTypeUnknown;
+        name.remove_prefix(pathStart + 1);
+    }
+    const auto slash = name.rfind('/');
+    if (slash != std::string_view::npos) name.remove_prefix(slash + 1);
     const auto dot = name.rfind('.');
     if (dot == std::string_view::npos) return SourceTypeUnknown;
-    auto extension = name.substr(dot);
-    extension = extension.substr(0, extension.find('/'));
-    for (const auto mp4 : {".mp4", ".m4v", ".m3d", ".m4a", ".mov"}) {
+    const auto extension = name.substr(dot);
+    for (const auto mp4 : {".mp4", ".m4v", ".m4a", ".mov"}) {
         if (EqualsIgnoreCase(extension, mp4)) return SourceTypeFileMp4;
     }
+    if (EqualsIgnoreCase(extension, ".webm")) return SourceTypeWebm;
     if (EqualsIgnoreCase(extension, ".m3u8")) return SourceTypeHls;
     return SourceTypeUnknown;
 }
 
-Player::Player(const AvPlayerInitData& init, std::uint32_t bufferCount, bool ps5Layout)
-    : memory(WithGuestHeapFallback(init.memory_replacement)), callback(init.event_replacement), ps5Layout(ps5Layout), videoBuffers(bufferCount) {
+Player::Player(const AvPlayerInitData& init, std::uint32_t bufferCount)
+    : memory(WithGuestHeapFallback(init.memory_replacement)), callback(init.event_replacement), ps4Process(IsPs4Process()), videoBuffers(bufferCount) {
     if (init.file_replacement.open && init.file_replacement.close && init.file_replacement.read_offset && init.file_replacement.size) {
         file = init.file_replacement;
     }
@@ -70,7 +92,7 @@ Player::Player(const AvPlayerInitData& init, std::uint32_t bufferCount, bool ps5
     if (init.default_language) {
         for (std::size_t index = 0; index < 3 && init.default_language[index] != '\0'; ++index) language[index] = init.default_language[index];
     }
-    controller = std::thread([this, closed = controllerClosed] { controllerLoop(*closed); });
+    controller = Libc::StartHostThread([this, closed = controllerClosed] { controllerLoop(*closed); });
 }
 
 Player::~Player() {
@@ -97,12 +119,23 @@ void Player::queue(const Event& event) {
     eventCondition.NotifyAll();
 }
 
-void Player::OnWarning(std::int32_t code) {
-    queue({EventWarningId, code, false, false});
+std::uint64_t Player::OnWarning(std::int32_t code) {
+    std::uint64_t ticket = 0;
+    {
+        std::lock_guard lock(eventMutex);
+        ticket = ++queuedWarnings;
+        events.push_back({EventWarningId, code, false, false, ticket});
+    }
+    eventCondition.NotifyAll();
+    return ticket;
+}
+
+bool Player::WarningDelivered(std::uint64_t ticket) {
+    return deliveredWarnings.load(std::memory_order_acquire) >= ticket;
 }
 
 void Player::OnError() {
-    queue({0, 0, false, true});
+    queue({0, 0, false, true, 0, playback});
 }
 
 void Player::controllerLoop(const bool& closed) {
@@ -131,7 +164,7 @@ void Player::controllerLoop(const bool& closed) {
 void Player::deliver(const Event& event) {
     if (event.error) {
         std::lock_guard lock(mutex);
-        if (source && state != State::Stop) {
+        if (source && event.playback == playback && state != State::Stop) {
             previous = state;
             state = State::Error;
         }
@@ -141,9 +174,12 @@ void Player::deliver(const Event& event) {
         autoStart();
         return;
     }
-    if (!callback.event_callback) return;
-    std::int32_t warning = event.warning;
-    callback.event_callback(callback.object_ptr, event.id, 0, event.id == EventWarningId ? &warning : nullptr);
+    const auto closed = controllerClosed;
+    if (callback.event_callback) {
+        std::int32_t warning = event.warning;
+        callback.event_callback(callback.object_ptr, event.id, 0, event.id == EventWarningId ? &warning : nullptr);
+    }
+    if (event.ticket != 0 && !*closed) deliveredWarnings.store(event.ticket, std::memory_order_release);
 }
 
 bool Player::readyLocked() const {
@@ -168,8 +204,8 @@ void Player::autoStart() {
             Stop();
             return;
         }
-        if (info.type == StreamTypeVideo && (video == -1 || SameLanguage(language, info.details.video.language_code))) video = index;
-        if (info.type == (ps5Layout ? Ps5StreamTypeAudio : StreamTypeAudio) && (audio == -1 || SameLanguage(language, info.details.audio.language_code))) audio = index;
+        if (info.type == guestStreamType(StreamTypeVideo) && (video == -1 || SameLanguage(language, info.details.video.language_code))) video = index;
+        if (info.type == guestStreamType(StreamTypeAudio) && (audio == -1 || SameLanguage(language, info.details.audio.language_code))) audio = index;
     }
     if (video != -1) EnableStream(static_cast<std::uint32_t>(video));
     if (audio != -1) EnableStream(static_cast<std::uint32_t>(audio));
@@ -181,8 +217,17 @@ void Player::checkEndOfFile() {
     {
         std::lock_guard lock(mutex);
         if (!source || state != State::Play || !source->Finished()) return;
+        std::lock_guard eventLock(eventMutex);
+        if (!events.empty()) return;
         previous = state;
         state = State::EndOfFile;
+    }
+    const auto closed = controllerClosed;
+    deliver({EventWarningId, SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK, false, false});
+    if (*closed) return;
+    {
+        std::lock_guard lock(mutex);
+        if (!source || state != State::EndOfFile) return;
     }
     deliver({EventStateStop, 0, false, false});
 }
@@ -200,12 +245,13 @@ int Player::AddSource(std::string_view path, std::uint32_t sourceType) {
     if (sourceType == SourceTypeHls) NotImplemented_nid_no_patch("sceAvPlayerAddSource (HLS)");
     std::lock_guard lock(mutex);
     if (source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    auto opened = OpenSource({memory, file, videoBuffers}, std::string(path), *this);
+    auto opened = OpenSource({memory, file, videoBuffers, ps4Process}, std::string(path), *this);
     if (!opened) {
         previous = state;
         state = State::Error;
         return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     }
+    activeSourceType = sourceType;
     if (opened->StreamCount() == 0) {
         source = std::move(opened);
         previous = state;
@@ -233,7 +279,7 @@ int Player::StreamCount() {
 int Player::GetStreamInfo(std::uint32_t index, AvPlayerStreamInfo& info) {
     std::lock_guard lock(mutex);
     if (!source || !source->GetStreamInfo(index, info)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    if (ps5Layout && info.type == StreamTypeAudio) info.type = Ps5StreamTypeAudio;
+    info.type = guestStreamType(info.type);
     return SCE_OK;
 }
 
@@ -241,10 +287,16 @@ int Player::GetStreamInfoEx(std::uint32_t index, AvPlayerStreamInfoEx& info) {
     std::lock_guard lock(mutex);
     AvPlayerStreamInfoEx described{};
     if (!source || !source->GetStreamInfoEx(index, described)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    if (ps5Layout && described.type == StreamTypeAudio) described.type = Ps5StreamTypeAudio;
+    if (described.type == StreamTypeVideo) SpanPitch(described.details.video);
+    described.type = guestStreamType(described.type);
     described.this_size = info.this_size;
     info = described;
     return SCE_OK;
+}
+
+std::uint32_t Player::guestStreamType(std::uint32_t type) const {
+    if (type == StreamTypeVideo) return ps4Process ? Ps4StreamTypeVideo : Ps5StreamTypeVideo;
+    return ps4Process ? Ps4StreamTypeAudio : Ps5StreamTypeAudio;
 }
 
 int Player::EnableStream(std::uint32_t index) {
@@ -271,8 +323,9 @@ int Player::Start(std::uint64_t startTime) {
 }
 
 int Player::startLocked(std::uint64_t startTime) {
-    if (!source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    ++playback;
     const int result = source->Start(startTime);
     if (result != SCE_OK) {
         previous = state;
@@ -334,12 +387,19 @@ int Player::SetLooping(bool enabled) {
 }
 
 int Player::SetTrickSpeed(std::int32_t trickSpeed) {
-    if (trickSpeed == 0) return SCE_AVPLAYER_ERROR_INVALID_PARAMS;
     std::lock_guard lock(mutex);
-    if (state == State::Stop || state == State::EndOfFile || state == State::Error) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    speed = trickSpeed;
-    if (source) source->SetSpeed(trickSpeed);
+    if (!source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (trickSpeed != NormalSpeed && trickSpeed > -400 && trickSpeed < 400) return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
+    if (activeSourceType != SourceTypeFileMp4 && activeSourceType != SourceTypeWebm) return SCE_AVPLAYER_ERROR_NOT_SUPPORTED;
+    const auto appliedSpeed = std::clamp(trickSpeed, -3200, 3200);
+    speed = appliedSpeed;
+    source->SetSpeed(appliedSpeed);
     return SCE_OK;
+}
+
+int Player::SetAvailableBandwidth() {
+    std::lock_guard lock(mutex);
+    return source ? SCE_AVPLAYER_ERROR_OPERATION_FAILED : SCE_OK;
 }
 
 int Player::SetAvSyncMode(std::uint32_t mode) {
@@ -350,15 +410,21 @@ int Player::SetAvSyncMode(std::uint32_t mode) {
     return SCE_OK;
 }
 
-bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+bool Player::takePicture(AvPlayerFrameInfoEx& info) {
     std::lock_guard lock(mutex);
     if (!source || (state != State::Play && state != State::Pause)) return false;
     return source->GetVideoData(info);
 }
 
+bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+    if (!takePicture(info)) return false;
+    SpanPitch(info.details.video);
+    return true;
+}
+
 bool Player::GetVideoData(AvPlayerFrameInfo& info) {
     AvPlayerFrameInfoEx extended{};
-    if (!GetVideoData(extended)) return false;
+    if (!takePicture(extended)) return false;
     info = {};
     info.p_data = static_cast<std::uint8_t*>(extended.p_data);
     info.timestamp = extended.timestamp;
@@ -386,9 +452,44 @@ std::uint64_t Player::CurrentTime() {
     return source ? source->CurrentTime() : 0;
 }
 
+std::int32_t Player::TrickSpeedForTest() {
+    std::lock_guard lock(mutex);
+    return speed;
+}
+
 void Player::SetClockTimeForTest(double milliseconds) {
     std::lock_guard lock(mutex);
     if (source) source->SetClockTimeForTest(milliseconds);
+}
+
+void Player::SetHoldAudioEofForTest(bool hold) {
+    std::lock_guard lock(mutex);
+    if (source) source->SetHoldAudioEofForTest(hold);
+}
+
+bool Player::AudioEofHeldForTest() {
+    std::lock_guard lock(mutex);
+    return source && source->AudioEofHeldForTest();
+}
+
+bool Player::AudioEndedForTest() {
+    std::lock_guard lock(mutex);
+    return source && source->AudioEndedForTest();
+}
+
+bool Player::HasDeferredLoopErrorForTest() {
+    std::lock_guard lock(mutex);
+    return source && source->HasDeferredLoopErrorForTest();
+}
+
+int Player::QueuedAudioForTest() {
+    std::lock_guard lock(mutex);
+    return source ? source->QueuedAudioForTest() : 0;
+}
+
+bool Player::NextQueuedAudioTimestampForTest(std::uint64_t& timestamp) {
+    std::lock_guard lock(mutex);
+    return source && source->NextQueuedAudioTimestampForTest(timestamp);
 }
 
 }

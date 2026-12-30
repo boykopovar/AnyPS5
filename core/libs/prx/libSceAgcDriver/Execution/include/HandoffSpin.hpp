@@ -2,22 +2,19 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_HANDOFFSPIN_HPP
 
 #include "prx/libc/include/CpuTopology.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include <algorithm>
 #include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <thread>
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
+#include "prx/libc/include/PreciseWait.hpp"
 
 namespace AgcDriver {
 
 inline void SpinPause() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#endif
+    PreciseSpinPause();
 }
 
 inline unsigned UsableProcessors() {
@@ -34,8 +31,11 @@ inline std::chrono::nanoseconds HandoffSpinWindowFor(const char* configured, uns
 }
 
 inline std::chrono::nanoseconds HandoffSpinWindow() {
-    static const std::chrono::nanoseconds window = HandoffSpinWindowFor(std::getenv("APS5_HANDOFF_SPIN_US"), UsableProcessors());
-    return window;
+    static const char* const environment = std::getenv("APS5_HANDOFF_SPIN_US");
+    static const std::chrono::nanoseconds unprofiled = HandoffSpinWindowFor(environment, UsableProcessors());
+    if (environment != nullptr || PublishedProfileSettings().load(std::memory_order_acquire) == nullptr) return unprofiled;
+    static const std::chrono::nanoseconds profiled = HandoffSpinWindowFor(ProfileOr("APS5_HANDOFF_SPIN_US", nullptr), UsableProcessors());
+    return profiled;
 }
 
 template<typename TReady>

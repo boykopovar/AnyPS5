@@ -1,3 +1,5 @@
+#include "BdaAbi.hpp"
+#include "ControlFlow/ControlFlowHelpers.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "ControlFlow/Structurizer.hpp"
@@ -174,6 +176,17 @@ ControlFlowGraph makeGraph(const std::vector<std::vector<std::uint32_t>>& succes
     return graph;
 }
 
+void verifyPredecessorRebuild() {
+    auto graph = makeGraph({{2, 1, 2}, {2, 2}, {2}, {}});
+    for (auto& block : graph.blocks) block.predecessors = {3u, 3u};
+    const std::vector<std::vector<std::uint32_t>> expected{{}, {0u}, {0u, 1u, 2u}, {}};
+    for (unsigned repeat = 0; repeat < 2u; ++repeat) {
+        rebuildPredecessors(graph);
+        require(graph.blocks[0].successors == std::vector<std::uint32_t>{1u, 2u} && graph.blocks[1].successors == std::vector<std::uint32_t>{2u}, "predecessor rebuild lost successor normalization");
+        for (std::size_t index = 0; index < expected.size(); ++index) require(graph.blocks[index].predecessors == expected[index], "predecessor rebuild changed the incoming edges");
+    }
+}
+
 void verifyLoopMergeDoesNotEnterNestedSelection() {
     auto graph = makeGraph({{1, 5}, {2, 3}, {5}, {5, 4}, {1}, {}});
     Structurizer{}.Structurize(graph);
@@ -283,7 +296,7 @@ std::size_t recompile(const std::string& name, std::span<const std::uint32_t> co
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = subgroupSize;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -445,6 +458,26 @@ void verifyProgram(const Program& program) {
     }
 }
 
+const std::vector<std::uint32_t> TestedHeaderLatchStore{
+    0xbe880380u, 0x7e020280u, 0xbf0a8408u, 0xbf840004u, 0xe0700000u, 0x80000100u, 0x80088108u, 0xbf82fffau, 0xbf810000u};
+const std::vector<std::uint32_t> SelfLoopLatchStore{
+    0xbe880380u, 0x7e020280u, 0xe0700000u, 0x80000100u, 0x80088108u, 0xbf0a8408u, 0xbf85fffbu, 0xbf810000u};
+
+void verifyEmptyLoopContinues() {
+    for (const auto& [name, code] : {std::pair{"a loop whose latch stores behind a tested header", &TestedHeaderLatchStore}, std::pair{"a single-block loop that stores", &SelfLoopLatchStore}}) {
+        auto graph = GraphBuilder{}.Build(RdnaInstructionDecoder{}.Decode(*code));
+        Structurizer{}.Structurize(graph);
+        bool loops = false;
+        for (const auto& block : graph.blocks) {
+            if (!block.terminator.loopHeader) continue;
+            loops = true;
+            const auto& continueTarget = graph.FindBlock(block.terminator.continueBlock);
+            require(continueTarget.instructionBegin == continueTarget.instructionEnd, std::string(name) + ": the continue block " + std::to_string(continueTarget.id) + " of the loop at block " + std::to_string(block.id) + " holds instructions");
+        }
+        require(loops, std::string(name) + ": no loop was structured");
+    }
+}
+
 const std::vector<std::uint32_t> DwordTableGetpcFirst{
     0xbe8c1f00u, 0x800cff0cu, 0x00000058u, 0x820d800du, 0x83928202u, 0xd4c40016u, 0x02000500u, 0x8f128212u, 0xf4000386u, 0x24000000u,
     0xbf8cc07fu, 0x7d820003u, 0x808c0e0cu, 0x828d800du, 0xbefd210cu, 0x7e020281u, 0xbf820003u, 0x7e020282u, 0xbf820001u, 0x7e020283u,
@@ -507,6 +540,41 @@ void verifyScheduledJumpTable() {
     verifyJumpTable("scheduled two-dword table through vcc", vcc, 0x20u, {0xcu, 0x14u, 0x1cu}, {0x3cu, 0x44u, 0x4cu});
     static_cast<void>(recompile("scheduled two-dword table through vcc", vcc, 32u));
     static_cast<void>(recompile("scheduled two-dword table through vcc", vcc, 64u));
+    auto interpolated = code;
+    interpolated.insert(interpolated.begin() + 8u, 0xc8100800u);
+    interpolated.insert(interpolated.begin() + 12u, 0xc8110801u);
+    interpolated[6] += 8u;
+    verifyJumpTable("interpolated two-dword table", interpolated, 0x24u, {0xcu, 0x14u, 0x1cu}, {0x44u, 0x4cu, 0x54u});
+    auto vectorScheduled = patched(interpolated, 8u, {0x7e020280u});
+    vectorScheduled = patched(std::move(vectorScheduled), 12u, {0x7e040280u});
+    verifyJumpTable("vector-scheduled two-dword table", vectorScheduled, 0x24u, {0xcu, 0x14u, 0x1cu}, {0x44u, 0x4cu, 0x54u});
+    static_cast<void>(recompile("vector-scheduled two-dword table", vectorScheduled, 32u));
+    static_cast<void>(recompile("vector-scheduled two-dword table", vectorScheduled, 64u));
+    auto interpolatedVcc = patched(interpolated, 0u, {0x83ea826au});
+    interpolatedVcc = patched(std::move(interpolatedVcc), 2u, {0x8f6a836au});
+    interpolatedVcc = patched(std::move(interpolatedVcc), 10u, {0xd4000000u});
+    verifyJumpTable("interpolated two-dword table through vcc", interpolatedVcc, 0x24u, {0xcu, 0x14u, 0x1cu}, {0x44u, 0x4cu, 0x54u});
+    require(refusal(patched(interpolatedVcc, 8u, {0xbeea0380u})).find("unsupported dynamic s_setpc_b64") != std::string::npos, "a scheduled table accepted an overwritten VCC index");
+    for (const auto index : {8u, 12u}) {
+        for (const auto word : {0xbe880380u, 0xbe8c0380u, 0xbe8d0380u}) {
+            const auto clobbered = patched(interpolated, index, {word});
+            require(refusal(clobbered).find("unsupported dynamic s_setpc_b64") != std::string::npos, "a scheduled table accepted a clobbered index or base");
+        }
+    }
+    auto baseFirst = code;
+    std::rotate(baseFirst.begin(), baseFirst.begin() + 4, baseFirst.begin() + 8);
+    baseFirst[2] += 16u;
+    verifyJumpTable("scheduled table with base before bound", baseFirst, 0x20u, {0xcu, 0x14u, 0x1cu}, {0x3cu, 0x44u, 0x4cu});
+    static_cast<void>(recompile("scheduled table with base before bound", baseFirst, 32u));
+    static_cast<void>(recompile("scheduled table with base before bound", baseFirst, 64u));
+    auto entersBase = baseFirst;
+    entersBase.insert(entersBase.begin(), 0xbf820000u);
+    verifyJumpTable("scheduled table entered at base setup", entersBase, 0x24u, {0xcu, 0x14u, 0x1cu}, {0x40u, 0x48u, 0x50u});
+    for (const auto entry : {0xbf820001u, 0xbf820004u, 0xbf820005u}) {
+        auto skipsBase = baseFirst;
+        skipsBase.insert(skipsBase.begin(), entry);
+        require(refusal(skipsBase).find("unsupported dynamic s_setpc_b64") != std::string::npos, "a scheduled table accepted a branch that skipped its base setup");
+    }
     const std::vector<std::vector<std::uint32_t>> refused{
         patched(code, 1, {0xbe880380u}),
         patched(code, 3, {0xbe880380u}),
@@ -615,6 +683,43 @@ void VerifyConstantHighTail() {
     require(!FindUserDataTail(decoder.Decode(accepted.front()), 0u, 4u), "tail low half outside user data was accepted");
 }
 
+void VerifyCopiedLowTail() {
+    const RdnaInstructionDecoder decoder;
+    const std::vector<std::uint32_t> code{0xbe800303u, 0xbe810382u, 0xbe802000u, 0xbf9f0000u};
+    const auto program = decoder.Decode(code);
+    const auto tail = FindUserDataTail(program, 2u, 4u);
+    require(tail && tail->programCounter == 8u && tail->userDataRegister == 3u && tail->constantHigh == 2u, "a tail through a copied user-data low half was not recognized");
+    const auto linked = LinkUserDataTail(program, *tail, decoder.Decode(std::vector<std::uint32_t>{0xbf810000u}));
+    require(linked == std::vector<std::uint32_t>({0xbe800303u, 0xbe810382u, 0xbf820000u, 0xbf810000u}), "linking a copied low half changed the preceding code");
+    const std::vector<std::vector<std::uint32_t>> refused{
+        {0xbe800303u, 0xbe802000u, 0xbf9f0000u},
+        {0xbe800308u, 0xbe810382u, 0xbe802000u, 0xbf9f0000u},
+        {0xbe830380u, 0xbe800303u, 0xbe810382u, 0xbe802000u, 0xbf9f0000u},
+        {0xbe800303u, 0xbe800304u, 0xbe810382u, 0xbe802000u, 0xbf9f0000u},
+        {0x80008003u, 0xbe810382u, 0xbe802000u, 0xbf9f0000u},
+    };
+    for (const auto& rejected : refused) require(!FindUserDataTail(decoder.Decode(rejected), 2u, 4u), "an unproven, overwritten or computed low half was accepted");
+}
+
+void VerifyBranchingBodyTail() {
+    const RdnaInstructionDecoder decoder;
+    const std::vector<std::uint32_t> code{0xbf880002u, 0xbe850382u, 0xbe802004u, 0xbf810000u};
+    const auto program = decoder.Decode(code);
+    const auto tail = FindUserDataTail(program, 4u, 2u);
+    require(tail && tail->programCounter == 8u && tail->userDataRegister == 4u && tail->constantHigh == 2u, "a tail whose body branches to its own exit was not recognized");
+    const auto linked = LinkUserDataTail(program, *tail, decoder.Decode(std::vector<std::uint32_t>{0xbf800000u, 0xbf810000u}));
+    require(linked == std::vector<std::uint32_t>({0xbf880002u, 0xbe850382u, 0xbf820001u, 0xbf810000u, 0xbf800000u, 0xbf810000u}), "linking did not keep the exit the body branches to");
+    static_cast<void>(GraphBuilder{}.Build(decoder.Decode(linked)));
+    const std::vector<std::vector<std::uint32_t>> refused{
+        {0xbf880000u, 0xbe850382u, 0xbe802004u, 0xbf810000u},
+        {0xbf880003u, 0xbe850382u, 0xbe802004u, 0xbf810000u, 0xbf9f0000u},
+        {0xbf880002u, 0xbe850382u, 0xbe802004u, 0xbf820000u, 0xbf810000u},
+        {0xbf880002u, 0xbe850382u, 0xbe802004u, 0xbf800000u, 0xbf9f0000u},
+        {0xbe850382u, 0xbe802004u, 0xbf800000u, 0xbf810000u},
+    };
+    for (const auto& rejected : refused) require(!FindUserDataTail(decoder.Decode(rejected), 4u, 2u), "a branch outside the tail's exit or an unended exit was accepted");
+}
+
 int main(int argc, char** argv) {
     try {
         verifyLoopMergeDoesNotEnterNestedSelection();
@@ -711,6 +816,18 @@ loop:
   s_cbranch_scc1 loop
   s_endpgm)",
          {0xbe880380u, 0x7e020280u, 0xe0700000u, 0x80000100u, 0x80088108u, 0xbf0a8408u, 0xbf85fffbu, 0xbf810000u}, Split::None},
+        {"memory access in a loop latch behind a tested header", R"(
+  s_mov_b32 s8, 0
+  v_mov_b32 v1, 0
+loop:
+  s_cmp_lt_u32 s8, 4
+  s_cbranch_scc0 done
+  buffer_store_dword v1, off, s[0:3], 0
+  s_add_u32 s8, s8, 1
+  s_branch loop
+done:
+  s_endpgm)",
+         TestedHeaderLatchStore, Split::None},
         {"shared tail in a loop", R"(
   s_mov_b32 s8, 0
   v_mov_b32 v1, 0
@@ -1413,14 +1530,18 @@ done:
         }
     }
     try {
+        verifyPredecessorRebuild();
         verifyNullSwappc();
         verifyScheduledJumpTable();
         VerifyUserDataTail();
         VerifyConstantHighTail();
+        VerifyCopiedLowTail();
+        VerifyBranchingBodyTail();
         verifyCallLinkOverwrittenByWave64Compare();
         verifyCallLinkMaskReadByScalarInstruction();
         verifyLargeLoopExitFallback();
         verifyNestedExitForwarders();
+        verifyEmptyLoopContinues();
         verifyIrreducibleLoopEntry();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

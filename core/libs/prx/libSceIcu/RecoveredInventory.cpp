@@ -1,0 +1,26 @@
+#include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+
+extern "C" {
+
+int APS5_VABI u_strToTitle_nid_postfix() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI ucol_getStrength_nid_postfix() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI ucol_setStrength_nid_postfix() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI ucol_strcoll_nid_postfix() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI ucol_strcollUTF8_nid_postfix() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+}

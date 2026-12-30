@@ -1,4 +1,3 @@
-#include "Translation/MemoryInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
 #include <algorithm>
 #include <array>
@@ -55,17 +54,17 @@ ResourceKind flatSegmentResourceKind(std::uint32_t segment) {
 }
 
 MemoryInfo flatMemoryInfoFromInstruction(const RdnaInstruction& inst) {
-    if (inst.family != RdnaInstructionFamily::FLAT) {
+    if (inst.family != RdnaInstructionFamily::FLAT && !inst.addr64) {
         throw std::runtime_error("flatMemoryInfoFromInstruction requires a FLAT instruction");
     }
     MemoryInfo memory;
-    memory.kind = flatSegmentResourceKind(inst.memorySegment);
+    memory.kind = inst.addr64 ? ResourceKind::Global : flatSegmentResourceKind(inst.memorySegment);
     memory.offset = inst.memoryOffset;
     memory.dataDwords = inst.dataDwordCount;
     memory.dataBits = inst.dataBits;
     memory.componentCount = inst.dataDwordCount;
     memory.dataSigned = inst.dataSigned;
-    memory.addressIsFull = memory.kind == ResourceKind::Flat || (memory.kind == ResourceKind::Global && inst.source1.kind == RdnaOperandKind::VectorRegister);
+    memory.addressIsFull = inst.addr64 || memory.kind == ResourceKind::Flat || (memory.kind == ResourceKind::Global && inst.source1.kind == RdnaOperandKind::VectorRegister);
     return memory;
 }
 
@@ -179,7 +178,8 @@ bool TranslationContext::flatStore(const RdnaInstruction& inst) {
 }
 
 bool TranslationContext::flatAtomic(const RdnaInstruction& inst, IrOpcode opcode) {
-    const MemoryInfo memory = flatMemoryInfoFromInstruction(inst);
+    MemoryInfo memory = flatMemoryInfoFromInstruction(inst);
+    memory.flushDenormals = floatAtomicFlush(opcode);
     const AddressOperands address = readAddressOperands(inst, 0u);
     const MemoryFlags flags = addMemoryInfo(memory, inst.programCounter);
     IrValue& active = ir.GetExec();

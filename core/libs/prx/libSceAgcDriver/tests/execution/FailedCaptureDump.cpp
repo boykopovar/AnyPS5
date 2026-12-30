@@ -82,13 +82,13 @@ std::vector<std::uint32_t> UserData(const std::string& text) {
     return {replay.request.context.userData.begin(), replay.request.context.userData.end()};
 }
 
-void Run() {
+void Run(bool failureOnly) {
     char prefix[64];
     std::snprintf(prefix, sizeof(prefix), "shader_%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(Code.data())));
     const std::string first = std::string(prefix) + ".req";
     const std::string failed = std::string(prefix) + "_failed.req";
     Valid = BufferDescriptor(0x00014204u);
-    Unsupported = BufferDescriptor(0xa1b00facu);
+    Unsupported = BufferDescriptor(0x61b00facu);
     Output.fill(Untouched);
     const auto valid = Pointer(Valid.data());
     Dispatch(valid);
@@ -101,22 +101,29 @@ void Run() {
     } catch (const std::exception& error) {
         message = error.what();
     }
-    Require(message.find("unsupported type") != std::string::npos, "the dispatch through a type 2 descriptor failed for another reason: " + message);
+    Require(message.find("unsupported type") != std::string::npos, "the dispatch through a type 1 descriptor failed for another reason: " + message);
     Require(message.find("(" + failed + ")") != std::string::npos, "the failure does not name the failing dispatch's request: " + message);
-    const auto firstText = Read(first);
+    if (failureOnly) {
+        Require(!std::filesystem::exists(first), "failure-only mode saved the successful dispatch");
+    } else {
+        const auto firstText = Read(first);
+        Require(UserData(firstText) == std::vector<std::uint32_t>(valid.begin(), valid.end()), "the first dispatch's request lost its user data");
+        Require(Replay(firstText).empty(), "the first dispatch's request does not replay: " + Replay(firstText));
+    }
     const auto failedText = Read(failed);
-    Require(UserData(firstText) == std::vector<std::uint32_t>(valid.begin(), valid.end()), "the first dispatch's request lost its user data");
     Require(UserData(failedText) == std::vector<std::uint32_t>(unsupported.begin(), unsupported.end()), "the failed request holds another dispatch's user data");
-    Require(Replay(firstText).empty(), "the first dispatch's request does not replay: " + Replay(firstText));
     const auto replayed = Replay(failedText);
     Require(replayed.find("unsupported type") != std::string::npos, "the failed request does not replay its failure: " + replayed);
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     const auto directory = std::filesystem::temp_directory_path() / ("agc_failed_capture_dump-" + std::to_string(std::random_device{}()));
     try {
+        Require(argc == 1 || (argc == 2 && std::string(argv[1]) == "--failed-only"), "invalid capture test arguments");
+        const bool failureOnly = argc == 2;
+        const char* policy = failureOnly ? "failed" : "1";
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -125,11 +132,11 @@ int main() {
         std::filesystem::create_directories(directory);
         std::filesystem::current_path(directory);
 #ifdef _WIN32
-        Require(_putenv_s("APS5_DUMP_SHADERS", "1") == 0, "cannot enable shader capture");
+        Require(_putenv_s("APS5_DUMP_SHADERS", policy) == 0, "cannot enable shader capture");
 #else
-        Require(setenv("APS5_DUMP_SHADERS", "1", 1) == 0, "cannot enable shader capture");
+        Require(setenv("APS5_DUMP_SHADERS", policy, 1) == 0, "cannot enable shader capture");
 #endif
-        Run();
+        Run(failureOnly);
         try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
         std::filesystem::current_path(directory.parent_path());
         std::filesystem::remove_all(directory);

@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
@@ -5,7 +6,6 @@
 #include "../include/Pthread.hpp"
 #include "../include/Rwlock.hpp"
 #include "Common.hpp"
-#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -23,25 +23,17 @@ int toPosix(int result) {
     return static_cast<int>(error & 0xffffu);
 }
 
-void initializeStatic(PthreadRwlock* rwlock, const char* funcName) {
-    if (!rwlock) throw std::runtime_error(std::string(funcName) + ": null rwlock");
-    std::atomic_ref<PthreadRwlock> slot(*rwlock);
-    PthreadRwlock current = slot.load(std::memory_order_acquire);
-    if (current != nullptr) return;
-    auto* created = new PthreadRwlockPrivate();
-    if (!slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
-        delete created;
+bool initializeStatic(PthreadRwlock* rwlock, const char* funcName) {
+    if (!rwlock) GuestFault_nid_no_patch(funcName);
+    return RwlockOperations::InitializeSlot(rwlock, funcName);
 }
 
 }
 
 extern "C" {
 
-int APS5_VABI pthread_rwlock_wrlock_nid_postfix(PthreadRwlock* rwlock);
-
 int APS5_VABI pthread_rwlock_destroy_nid_postfix(PthreadRwlock* rwlock) {
-    if (!rwlock) throw std::runtime_error("pthread_rwlock_destroy: null rwlock");
-    if (*rwlock == nullptr) return 0;
+    if (!rwlock) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadRwlockDestroy(rwlock));
 }
 
@@ -50,66 +42,117 @@ int APS5_VABI pthread_rwlock_init_nid_postfix(PthreadRwlock* rwlock, const Pthre
 }
 
 int APS5_VABI pthread_rwlockattr_destroy_nid_postfix(PthreadRwlockattr* attr) {
-    return toPosix(scePthreadRwlockattrDestroy(attr));
+    if (attr) {
+        PthreadRwlockattr handle = nullptr;
+        if (!RwlockOperations::LoadAttribute(attr, handle)) return PosixThread::GUEST_EFAULT;
+        if (handle == DESTROYED_RWLOCKATTR) throw std::runtime_error("pthread_rwlockattr_destroy: destroyed attr");
+    }
+    const int result = toPosix(scePthreadRwlockattrDestroy(attr));
+    if (result != 0) return result;
+    const PthreadRwlockattr destroyed = DESTROYED_RWLOCKATTR;
+    if (!GuestCopyOut_nid_no_patch(attr, &destroyed, sizeof(destroyed))) return PosixThread::GUEST_EFAULT;
+    return result;
 }
 
 int APS5_VABI pthread_rwlockattr_init_nid_postfix(PthreadRwlockattr* attr) {
     return toPosix(scePthreadRwlockattrInit(attr));
 }
 
+int APS5_VABI pthread_rwlockattr_settype_np_nid_postfix(PthreadRwlockattr* attr, int type) {
+    return toPosix(scePthreadRwlockattrSettype(attr, type));
+}
+
 int APS5_VABI pthread_rwlockattr_getpshared_nid_postfix(const PthreadRwlockattr* attr, int* pshared) {
-    if (!attr || !*attr) throw std::runtime_error("pthread_rwlockattr_getpshared: null attr");
-    if (!pshared) throw std::runtime_error("pthread_rwlockattr_getpshared: null pshared");
-    *pshared = PROCESS_PRIVATE;
+    if (!attr) throw std::runtime_error("pthread_rwlockattr_getpshared: null attr");
+    PthreadRwlockattr handle = nullptr;
+    if (!RwlockOperations::LoadAttribute(attr, handle)) return PosixThread::GUEST_EFAULT;
+    if (!handle) throw std::runtime_error("pthread_rwlockattr_getpshared: null attr");
+    const int value = PROCESS_PRIVATE;
+    if (!GuestCopyOut_nid_no_patch(pshared, &value, sizeof(value))) return PosixThread::GUEST_EFAULT;
     return 0;
 }
 
 int APS5_VABI pthread_rwlockattr_setpshared_nid_postfix(PthreadRwlockattr* attr, int pshared) {
     if (pshared != PROCESS_PRIVATE) return PosixThread::GUEST_EINVAL;
-    if (!attr || !*attr) throw std::runtime_error("pthread_rwlockattr_setpshared: null attr");
+    if (!attr) throw std::runtime_error("pthread_rwlockattr_setpshared: null attr");
+    PthreadRwlockattr handle = nullptr;
+    if (!RwlockOperations::LoadAttribute(attr, handle)) return PosixThread::GUEST_EFAULT;
+    if (!handle) throw std::runtime_error("pthread_rwlockattr_setpshared: null attr");
     return 0;
 }
 
+int APS5_VABI pthread_rwlockattr_gettype_np_nid_postfix(const PthreadRwlockattr* attr, int* type) {
+    if (!attr) throw std::runtime_error("pthread_rwlockattr_gettype_np: null attr");
+    PthreadRwlockattr handle = nullptr;
+    if (!RwlockOperations::LoadAttribute(attr, handle)) return PosixThread::GUEST_EFAULT;
+    if (!handle || handle == DESTROYED_RWLOCKATTR) throw std::runtime_error("pthread_rwlockattr_gettype_np: null attr");
+    const int value = handle->type;
+    if (!GuestCopyOut_nid_no_patch(type, &value, sizeof(value))) return PosixThread::GUEST_EFAULT;
+    return 0;
+}
+
+int APS5_VABI scePthreadRwlockattrGettype(const PthreadRwlockattr* attr, int* type) {
+    return PosixThread::ToSce(pthread_rwlockattr_gettype_np_nid_postfix(attr, type));
+}
+
+int APS5_VABI scePthreadRwlockattrSetpshared(PthreadRwlockattr* attr, int pshared) {
+    return PosixThread::ToSce(pthread_rwlockattr_setpshared_nid_postfix(attr, pshared));
+}
+
+int APS5_VABI scePthreadRwlockattrGetpshared(const PthreadRwlockattr* attr, int* pshared) {
+    return PosixThread::ToSce(pthread_rwlockattr_getpshared_nid_postfix(attr, pshared));
+}
+
 int APS5_VABI pthread_rwlock_rdlock_nid_postfix(PthreadRwlock* rwlock) {
-    initializeStatic(rwlock, __func__);
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     return toPosix(scePthreadRwlockRdlock(rwlock));
 }
 
 int APS5_VABI pthread_rwlock_timedrdlock_nid_postfix(PthreadRwlock* rwlock, const KernelTimespec* abstime) {
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     if (!abstime) return pthread_rwlock_rdlock_nid_postfix(rwlock);
-    initializeStatic(rwlock, __func__);
     if (scePthreadRwlockTryrdlock(rwlock) == 0) return 0;
-    KernelUseconds usec = 0;
-    if (!PosixThread::RelativeMicroseconds(GUEST_REALTIME_CLOCK, abstime, &usec)) return PosixThread::GUEST_EINVAL;
-    return toPosix(scePthreadRwlockTimedrdlock(rwlock, usec));
+    std::uint64_t deadlineNanos = 0;
+    if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return PosixThread::GUEST_EINVAL;
+    return toPosix(RwlockOperations::ReadLockUntil(rwlock, deadlineNanos));
 }
 
 int APS5_VABI pthread_rwlock_timedwrlock_nid_postfix(PthreadRwlock* rwlock, const KernelTimespec* abstime) {
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     if (!abstime) return pthread_rwlock_wrlock_nid_postfix(rwlock);
-    initializeStatic(rwlock, __func__);
     if (scePthreadRwlockTrywrlock(rwlock) == 0) return 0;
-    KernelUseconds usec = 0;
-    if (!PosixThread::RelativeMicroseconds(GUEST_REALTIME_CLOCK, abstime, &usec)) return PosixThread::GUEST_EINVAL;
+    std::uint64_t deadlineNanos = 0;
+    if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return PosixThread::GUEST_EINVAL;
+    return toPosix(RwlockOperations::WriteLockUntil(rwlock, deadlineNanos));
+}
+
+int APS5_VABI pthread_rwlock_reltimedrdlock_np_nid_postfix(PthreadRwlock* rwlock, KernelUseconds usec) {
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
+    return toPosix(scePthreadRwlockTimedrdlock(rwlock, usec));
+}
+
+int APS5_VABI pthread_rwlock_reltimedwrlock_np_nid_postfix(PthreadRwlock* rwlock, KernelUseconds usec) {
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     return toPosix(scePthreadRwlockTimedwrlock(rwlock, usec));
 }
 
 int APS5_VABI pthread_rwlock_tryrdlock_nid_postfix(PthreadRwlock* rwlock) {
-    initializeStatic(rwlock, __func__);
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     return toPosix(scePthreadRwlockTryrdlock(rwlock));
 }
 
 int APS5_VABI pthread_rwlock_trywrlock_nid_postfix(PthreadRwlock* rwlock) {
-    initializeStatic(rwlock, __func__);
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     return toPosix(scePthreadRwlockTrywrlock(rwlock));
 }
 
 int APS5_VABI pthread_rwlock_unlock_nid_postfix(PthreadRwlock* rwlock) {
-    initializeStatic(rwlock, __func__);
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     return toPosix(scePthreadRwlockUnlock(rwlock));
 }
 
 int APS5_VABI pthread_rwlock_wrlock_nid_postfix(PthreadRwlock* rwlock) {
-    initializeStatic(rwlock, __func__);
+    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
     return toPosix(scePthreadRwlockWrlock(rwlock));
 }
 

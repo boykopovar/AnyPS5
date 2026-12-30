@@ -1,0 +1,3 @@
+# libSceRtc
+## change [sceRtcTickAddTicks through sceRtcTickAddYears]
+- [sceRtcTickAddTicks through sceRtcTickAddYears](../../../core/libs/prx/libSceRtc/Export.cpp) (libSceRtc) - a destination `sceRtcTickAddTicks` cannot write calls `GuestFault_nid_no_patch`: a PS5 (firmware 11.60, payload process; a title process may differ) raised SIGSEGV for the destination `0x1` and for one on a read-only page, and returned `0x80B50002` for a null destination and for a null source, as here. Returning `0x80B50002` for a non-null source it cannot read, and for any inaccessible tick in the other functions of this entry, is a host-safety fallback; those cases were not run.

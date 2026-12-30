@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,7 +38,7 @@ class StderrCapture {
 public:
     StderrCapture() {
         std::fflush(stderr);
-        file = std::tmpfile();
+        file = TemporaryFile::Open();
         Require(file != nullptr, "cannot open a temporary file for stderr");
 #ifdef _WIN32
         saved = _dup(_fileno(stderr));
@@ -264,28 +266,57 @@ void Check(const char* name, std::uint64_t operations, std::uint32_t run) {
 std::uint64_t WorkgroupBytes(std::span<const std::uint32_t> words) {
     std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> types;
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_map<std::uint32_t, std::uint32_t> arrayStrides;
+    std::unordered_map<std::uint64_t, std::uint32_t> memberOffsets;
+    std::set<std::uint32_t> blocks;
     std::vector<std::uint32_t> pointers;
     for (std::size_t at = 5; at < words.size();) {
         const auto count = words[at] >> 16u;
         Require(count != 0u && count <= words.size() - at, "lds lock budget: malformed SPIR-V");
         const auto instruction = words.subspan(at, count);
         const auto opcode = instruction[0] & 0xffffu;
-        if (opcode == spv::OpTypeInt || opcode == spv::OpTypeArray || opcode == spv::OpTypePointer) types[instruction[1]] = instruction;
+        if (opcode == spv::OpTypeInt || opcode == spv::OpTypeArray || opcode == spv::OpTypeStruct || opcode == spv::OpTypePointer) types[instruction[1]] = instruction;
         if (opcode == spv::OpConstant) constants[instruction[2]] = instruction[3];
+        if (opcode == spv::OpDecorate && count >= 3u && instruction[2] == spv::DecorationBlock) blocks.insert(instruction[1]);
+        if (opcode == spv::OpDecorate && count >= 4u && instruction[2] == spv::DecorationArrayStride) arrayStrides[instruction[1]] = instruction[3];
+        if (opcode == spv::OpMemberDecorate && count >= 5u && instruction[3] == spv::DecorationOffset) {
+            memberOffsets[(static_cast<std::uint64_t>(instruction[1]) << 32u) | instruction[2]] = instruction[4];
+        }
         if (opcode == spv::OpVariable && instruction[3] == spv::StorageClassWorkgroup) pointers.push_back(instruction[1]);
         at += count;
     }
-    std::uint64_t total = 0;
+    const auto arraySize = [&](std::uint32_t id) -> std::uint64_t {
+        const auto array = types.at(id);
+        Require((array[0] & 0xffffu) == spv::OpTypeArray, "lds lock budget: unexpected Workgroup allocation shape");
+        const auto element = types.at(array[2]);
+        Require((element[0] & 0xffffu) == spv::OpTypeInt, "lds lock budget: Workgroup array element is not an integer");
+        const auto stride = arrayStrides.contains(id) ? static_cast<std::uint64_t>(arrayStrides.at(id)) : static_cast<std::uint64_t>(element[2] / 8u);
+        return static_cast<std::uint64_t>(constants.at(array[3])) * stride;
+    };
+    bool hasBlock = false;
+    std::uint64_t sum = 0;
+    std::uint64_t maxEnd = 0;
     for (const auto pointer : pointers) {
         const auto definition = types.at(pointer);
         Require((definition[0] & 0xffffu) == spv::OpTypePointer, "lds lock budget: Workgroup storage has no pointer type");
-        const auto array = types.at(definition[3]);
-        Require((array[0] & 0xffffu) == spv::OpTypeArray, "lds lock budget: unexpected Workgroup allocation shape");
-        const auto element = types.at(array[2]);
-        Require((element[0] & 0xffffu) == spv::OpTypeInt && element[2] == 32u, "lds lock budget: Workgroup array is not dwords");
-        total += static_cast<std::uint64_t>(constants.at(array[3])) * sizeof(std::uint32_t);
+        const auto pointeeId = definition[3];
+        const auto pointee = types.at(pointeeId);
+        if ((pointee[0] & 0xffffu) == spv::OpTypeStruct && blocks.contains(pointeeId)) {
+            hasBlock = true;
+            for (std::uint32_t member = 0; member < pointee.size() - 2u; ++member) {
+                const auto key = (static_cast<std::uint64_t>(pointeeId) << 32u) | member;
+                const auto offset = memberOffsets.contains(key) ? static_cast<std::uint64_t>(memberOffsets.at(key)) : std::uint64_t{0};
+                maxEnd = std::max(maxEnd, offset + arraySize(pointee[2u + member]));
+            }
+        } else {
+            const auto array = pointee;
+            Require((array[0] & 0xffffu) == spv::OpTypeArray, "lds lock budget: unexpected Workgroup allocation shape");
+            const auto element = types.at(array[2]);
+            Require((element[0] & 0xffffu) == spv::OpTypeInt && element[2] == 32u, "lds lock budget: Workgroup array is not dwords");
+            sum += static_cast<std::uint64_t>(constants.at(array[3])) * sizeof(std::uint32_t);
+        }
     }
-    return total;
+    return hasBlock ? maxEnd : sum;
 }
 
 ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t ldsDwords) {
@@ -325,8 +356,9 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, c
     if (expectedDeviceDwords) std::printf("lds lock budget: %s GPU readback verified across 256 lanes\n", name);
 }
 
-void Misaligned(AgcDriver::VulkanDevice& device, std::uint32_t ldsDwords) {
+void Misaligned(AgcDriver::VulkanDevice& device, std::uint32_t ldsDwords, const char* lds) {
     const auto result = Compile(device, MisalignedCode, ldsDwords);
+    Output.fill(0xdeadbeefu);
     StderrCapture capture;
     try {
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(MisalignedCode.data()));
@@ -336,8 +368,9 @@ void Misaligned(AgcDriver::VulkanDevice& device, std::uint32_t ldsDwords) {
         throw;
     }
     const auto log = capture.Finish();
-    Require(log.find("BDA access failed: address=0x4 instruction=0x2c bytes=8 ") != std::string::npos && log.find("reason=7") != std::string::npos, "lds lock budget: misaligned ds_add_u64 on device-backed LDS did not fault");
-    std::puts("lds lock budget: misaligned ds_add_u64 faulted");
+    Require(log.find("BDA access failed: address=0x4 instruction=0x2c bytes=8 ") != std::string::npos && log.find("reason=7") != std::string::npos, std::string("lds lock budget: misaligned ds_add_u64 on ") + lds + " LDS did not fault");
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(Output[tid * 2u] == 0u && Output[tid * 2u + 1u] == 0u, std::string("lds lock budget: misaligned ds_add_u64 on ") + lds + " LDS changed the slot: lane " + std::to_string(tid) + " read " + Hex(Output[tid * 2u] | (static_cast<std::uint64_t>(Output[tid * 2u + 1u]) << 32u)));
+    std::printf("lds lock budget: misaligned ds_add_u64 on %s LDS faulted\n", lds);
 }
 
 void LockBudget(AgcDriver::VulkanDevice& device) {
@@ -347,10 +380,13 @@ void LockBudget(AgcDriver::VulkanDevice& device) {
     if (std::getenv("ANYPS5_REQUIRE_ROBUST2") != nullptr) Require(target.robustBufferAccess2, "lds lock budget: robustBufferAccess2 was not enabled");
     Require(limit >= 32u && limit % 4u == 0u, "lds lock budget: unexpected device shared-memory limit");
     const auto operations = static_cast<std::uint64_t>(Threads) * Iterations;
-    Run(device, UniformCode, "limit", operations, 1, limit / 4u, (limit / 4u + 2u) & ~1u);
+    const auto spillDwords = target.sharedInt64Atomics ? limit / 4u + 1u : limit / 4u;
+    const auto exactDwords = target.sharedInt64Atomics ? limit / 4u : (limit - 4u) / 4u;
+    Run(device, UniformCode, target.sharedInt64Atomics ? "limit+4" : "limit", operations, 1, spillDwords, (spillDwords + 2u) & ~1u);
     const auto& capabilities = target.supportedCapabilities;
-    if (std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != capabilities.end()) Misaligned(device, limit / 4u);
-    Run(device, UniformCode, "limit-4", operations, 1, (limit - 4u) / 4u, 0u);
+    if (std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != capabilities.end()) Misaligned(device, spillDwords, "device-backed");
+    Misaligned(device, LdsDwords, "workgroup");
+    Run(device, UniformCode, target.sharedInt64Atomics ? "limit" : "limit-4", operations, 1, exactDwords, 0u);
     std::puts("lds lock budget tests passed");
 }
 

@@ -1,10 +1,11 @@
-#include "Translation/MemoryInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <stdexcept>
+#include <utility>
 
 namespace ShaderRecompiler {
 
@@ -32,13 +33,61 @@ MemoryFlags TranslationContext::addMemoryInfo(const MemoryInfo& memory, std::uin
     return MemoryFlags{index, pc};
 }
 
+bool TranslationContext::floatAtomicFlush(IrOpcode opcode) const {
+    switch (opcode) {
+    case IrOpcode::SharedAtomicFMin32:
+    case IrOpcode::SharedAtomicFMax32:
+    case IrOpcode::SharedAtomicCmpstF32:
+    case IrOpcode::SharedAtomicFAdd32:
+    case IrOpcode::BufferAtomicFMin32:
+    case IrOpcode::BufferAtomicFMax32:
+    case IrOpcode::BufferAtomicFCmpSwap32:
+    case IrOpcode::AddressAtomicFMin32:
+    case IrOpcode::AddressAtomicFMax32:
+    case IrOpcode::AddressAtomicFCmpSwap32:
+    case IrOpcode::ImageAtomicFMin32:
+    case IrOpcode::ImageAtomicFMax32:
+    case IrOpcode::ImageAtomicFCmpSwap32:
+        return !floatMode.has_value() || ((floatMode->floatMode >> 4u) & 1u) == 0u;
+    case IrOpcode::SharedAtomicFMin64:
+    case IrOpcode::SharedAtomicFMax64:
+    case IrOpcode::SharedAtomicCmpstF64:
+    case IrOpcode::BufferAtomicFMin64:
+    case IrOpcode::BufferAtomicFMax64:
+    case IrOpcode::BufferAtomicFCmpSwap64:
+    case IrOpcode::AddressAtomicFMin64:
+    case IrOpcode::AddressAtomicFMax64:
+    case IrOpcode::AddressAtomicFCmpSwap64:
+        return floatMode.has_value() && ((floatMode->floatMode >> 6u) & 1u) == 0u;
+    default:
+        return false;
+    }
+}
+
+TranslationContext::AddressOperands TranslationContext::readBufferAddr64(const RdnaInstruction& inst) {
+    constexpr std::uint32_t BaseHighMask = 0xfffu;
+    const auto add = [&](IrValue& low, IrValue& high, IrValue& addendLow, IrValue& addendHigh) {
+        IrValue& sum = ir.Emit(IrOpcode::IAddCarry32, IrType::U32x2, {&low, &addendLow});
+        return std::pair<IrValue*, IrValue*>{&ir.CompositeExtract(sum, 0u), &ir.IAdd(ir.IAdd(high, addendHigh), ir.CompositeExtract(sum, 1u))};
+    };
+    const IrU32 baseLow = readU32(inst.source1);
+    const IrU32 baseHigh = readU32(offsetOperand(inst.source1, 1u));
+    const IrU32 offsetLow = readU32(inst.source0);
+    const IrU32 offsetHigh = readU32(offsetOperand(inst.source0, 1u));
+    const IrU32 soffset = readU32(inst.source2);
+    const auto [vectorLow, vectorHigh] = add(baseLow.Value(), ir.BitwiseAnd(baseHigh.Value(), ir.Constant(BaseHighMask)), offsetLow.Value(), offsetHigh.Value());
+    const auto [low, high] = add(*vectorLow, *vectorHigh, soffset.Value(), ir.Constant(0u));
+    return AddressOperands{getAddressResource(low, high), low, high};
+}
+
 TranslationContext::AddressOperands TranslationContext::readAddressOperands(const RdnaInstruction& inst, std::uint32_t firstSource) {
+    if (inst.addr64) return readBufferAddr64(inst);
     const ResourceKind kind = flatSegmentResourceKind(inst);
     const IrU32 low = readU32(sourceAt(inst, firstSource));
     const RdnaOperand& highOrBase = sourceAt(inst, firstSource + 1u);
     if (kind == ResourceKind::Scratch) {
         IrValue& resource = ir.Emit(IrOpcode::GetScratchResource, IrOpcodeType(IrOpcode::GetScratchResource), {});
-        IrValue& offset = highOrBase.kind != RdnaOperandKind::VectorRegister ? readU32(highOrBase).Value() : low.Value();
+        IrValue& offset = ir.IAdd(low.Value(), readU32(highOrBase).Value());
         return AddressOperands{&resource, &offset, &ir.Constant(0u)};
     }
     if (kind == ResourceKind::Global && highOrBase.kind != RdnaOperandKind::VectorRegister) {
@@ -93,27 +142,32 @@ IrValue* TranslationContext::getSamplerResource(const MemoryInfo& memory) {
     return &ir.Emit(IrOpcode::GetSamplerResource, IrOpcodeType(IrOpcode::GetSamplerResource), {&dword0.Value(), &dword1.Value(), &dword2.Value(), &dword3.Value()});
 }
 
-IrValue* TranslationContext::makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t fragmentOffset) {
+IrValue* TranslationContext::makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t groupFragment) {
     std::array<IrValue*, 13> components{};
     IrValue& zero = ir.Constant(0u);
     components.fill(&zero);
-    const std::uint32_t count = GetRdnaImageAddressDwordCount(inst.imageSampleFlags, inst.imageAddressComponents);
+    std::uint32_t count = GetRdnaImageAddressDwordCount(inst.imageSampleFlags, inst.imageAddressComponents);
     if (count > components.size()) {
         throw std::runtime_error("image address component count exceeds the maximum supported");
     }
     const std::uint32_t nsaComponents = std::min(inst.imageNsaDwordCount * 4u, MaxRdnaImageNsaAddressComponents);
     const RdnaOperand plainBase = plainOperand(base);
+    if (GcnGuestShaders() && nsaComponents == 0u && plainBase.kind == RdnaOperandKind::VectorRegister) {
+        count = std::min({count + 3u, static_cast<std::uint32_t>(components.size()), 256u - plainBase.reg});
+    }
     for (std::uint32_t index = 0; index < count; ++index) {
         if (index != 0u && index - 1u < nsaComponents) {
+            vectorsRead.set(inst.imageNsaVectorRegisters[index - 1u] & 0xffu);
             components[index] = &ir.GetVectorReg(static_cast<VectorReg>(inst.imageNsaVectorRegisters[index - 1u]));
         } else {
             components[index] = &readRawU32(offsetOperand(plainBase, index)).Value();
         }
     }
-    if (fragmentOffset != 0u) {
+    if (inst.op == RdnaOpcode::ImageMsaaLoad) {
         const RdnaImageAddressComponent fragment = GetRdnaImageAddressComponentLayout(inst.imageSampleFlags, inst.imageAddressComponents - 1u);
         IrValue*& word = components[fragment.bitOffset / 32u];
-        word = &ir.IAdd(*word, ir.Constant(fragmentOffset << (fragment.bitOffset % 32u)));
+        const std::uint32_t shift = fragment.bitOffset % 32u;
+        word = &ir.BitwiseOr(ir.BitwiseAnd(*word, ir.Constant(~(3u << shift))), ir.Constant(groupFragment << shift));
     }
     if ((inst.imageSampleFlags & RdnaImageSampleFlagCd) != 0u) {
         const auto mask = ballotMask(IrU1(ir.GetExec()));

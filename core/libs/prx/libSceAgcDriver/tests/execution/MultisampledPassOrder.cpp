@@ -33,7 +33,7 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Samples = 4;
 
-alignas(4096) std::array<std::byte, Width * Height * 4 * Samples> Multisampled{};
+alignas(4096) std::array<std::byte, 65536> Multisampled{};
 alignas(4096) std::array<float, Width * Height> DepthA{};
 alignas(4096) std::array<float, Width * Height> DepthB{};
 
@@ -75,7 +75,7 @@ private:
 
 bool OrdersColorWrites(const std::vector<Barrier>& barriers) {
     return std::any_of(barriers.begin(), barriers.end(), [](const Barrier& barrier) {
-        return barrier.source == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && barrier.destination == VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT && barrier.images.empty() && barrier.memory.size() == 1 && (barrier.memory[0].srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 && (barrier.memory[0].dstAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0;
+        return (barrier.source & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 && (barrier.destination & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) != 0 && barrier.images.empty() && barrier.memory.size() == 1 && (barrier.memory[0].srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 && (barrier.memory[0].dstAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0;
     });
 }
 
@@ -87,6 +87,7 @@ void Draw(const Context& context, AgcDriver::VulkanDevice& device, const Shaders
     State state{};
     state.stages = {ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
     state.color = {reinterpret_cast<std::uintptr_t>(Multisampled.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, Multisampled.size(), 0xe4u};
+    state.color.tileMode = ColorTileMode::RenderTarget;
     state.color.samples = Samples;
     state.colors = {state.color};
     state.hasColorTarget = true;
@@ -117,7 +118,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto base = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         if ((base.limits.framebufferColorSampleCounts & Samples) == 0 || (base.limits.framebufferDepthSampleCounts & Samples) == 0) {
-            std::puts("skipped, the device cannot render four-sample color and depth");
+            std::puts("skipped, the device does not support four-sample color and depth targets");
             return VulkanTestSkipped;
         }
         if (!Recorder::MergeBarriers()) {

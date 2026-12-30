@@ -1,3 +1,7 @@
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libSceNet/include/Net.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
@@ -12,56 +16,7 @@
 #include <cstring>
 #include <thread>
 
-struct NetIovec {
-    void* base;
-    std::uint64_t length;
-};
-
-struct NetMsghdr {
-    void* name;
-    std::uint32_t nameLength;
-    NetIovec* iov;
-    int iovLength;
-    void* control;
-    std::uint32_t controlLength;
-    int flags;
-};
 static_assert(sizeof(NetMsghdr) == 48 && offsetof(NetMsghdr, iov) == 16 && offsetof(NetMsghdr, flags) == 44);
-
-extern "C" {
-int APS5_VABI socket_nid_postfix(int, int, int);
-int APS5_VABI bind_nid_postfix(int, const void*, std::uint32_t);
-int APS5_VABI getsockname_nid_postfix(int, void*, std::uint32_t*);
-int APS5_VABI listen_nid_postfix(int, int);
-int APS5_VABI connect_nid_postfix(int, const void*, std::uint32_t);
-int APS5_VABI accept_nid_postfix(int, void*, std::uint32_t*);
-int APS5_VABI fcntl_nid_postfix(int, int, ...);
-std::int64_t APS5_VABI sendto_nid_postfix(int, const void*, std::uint64_t, int, const void*, std::uint32_t);
-std::int64_t APS5_VABI recv_nid_postfix(int, void*, std::uint64_t, int);
-std::int64_t APS5_VABI recvfrom_nid_postfix(int, void*, std::uint64_t, int, void*, std::uint32_t*);
-std::int64_t APS5_VABI read_nid_postfix(int, void*, std::uint64_t);
-std::int64_t APS5_VABI sceKernelRead(int, void*, std::size_t);
-int APS5_VABI close_nid_postfix(int);
-int* APS5_VABI __error_nid_postfix();
-int APS5_VABI sceNetSocket(const char*, int, int, int);
-int APS5_VABI sceNetBind_nid_postfix(int, const void*, std::uint32_t);
-int APS5_VABI sceNetGetsockname(int, void*, std::uint32_t*);
-int APS5_VABI sceNetListen(int, int);
-int APS5_VABI sceNetConnect(int, const void*, std::uint32_t);
-int APS5_VABI sceNetAccept(int, void*, std::uint32_t*);
-int APS5_VABI sceNetSetsockopt(int, int, int, const void*, std::uint32_t);
-std::int64_t APS5_VABI sceNetSendto(int, const void*, std::size_t, int, const void*, std::uint32_t);
-std::int64_t APS5_VABI sceNetRecv(int, void*, std::size_t, int);
-std::int64_t APS5_VABI sceNetRecvfrom(int, void*, std::size_t, int, void*, std::uint32_t*);
-std::int64_t APS5_VABI sceNetRecvmsg(int, NetMsghdr*, int);
-int APS5_VABI sceNetSocketClose(int);
-int* APS5_VABI sceNetErrnoLoc();
-int APS5_VABI sceKernelAllocateDirectMemory(std::int64_t, std::int64_t, std::size_t, std::size_t, int, std::int64_t*);
-int APS5_VABI sceKernelMapDirectMemory(void**, std::size_t, int, int, std::int64_t, std::size_t);
-int APS5_VABI sceKernelMprotect(void*, std::size_t, int);
-int APS5_VABI sceKernelMunmap(void*, std::size_t);
-int APS5_VABI sceKernelReleaseDirectMemory(std::int64_t, std::size_t);
-}
 
 static void Require(bool value, const char* message) {
     if (!value) {
@@ -94,6 +49,7 @@ int main(int argc, char** argv) {
     const auto create = [&] {
         return net ? sceNetSocket(nullptr, 2, stream ? 1 : 2, stream ? 6 : 17) :
             socket_nid_postfix(2, stream ? 1 : 2, stream ? 6 : 17);
+
     };
     int receiver = create();
     const int sender = create();
@@ -156,6 +112,7 @@ int main(int argc, char** argv) {
         do {
             result = net ? sceNetRecv(receiver, buffer.data(), buffer.size(), 2) :
                 recv_nid_postfix(receiver, buffer.data(), buffer.size(), 2);
+
             if (result == sizeof(payload) || (result < 0 && *error != 35)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } while (std::chrono::steady_clock::now() < deadline);
@@ -312,8 +269,8 @@ int main(int argc, char** argv) {
             Require(sceKernelMprotect(static_cast<char*>(outputMapping) + page, page, 3) == 0,
                 "restore bytes beyond the sender address");
         }
-        Require(sceKernelMunmap(outputTwin, page * 2) == 0, "unmap the second sender output mapping");
-        Require(sceKernelMunmap(outputMapping, page * 2) == 0, "unmap sender outputs");
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(outputTwin), page * 2) == 0, "unmap the second sender output mapping");
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(outputMapping), page * 2) == 0, "unmap sender outputs");
         Require(sceKernelReleaseDirectMemory(outputPhysical, page * 2) == 0, "release sender output memory");
     }
     reset();
@@ -355,10 +312,83 @@ int main(int argc, char** argv) {
         waitForPacket();
         Require(sceNetRecvmsg(receiver, message, 0) == static_cast<int>(0x8041010eu) && *error == 14,
             "read-only message outputs fail with EFAULT");
-        Require(message->flags == -1 && message->controlLength == 123, "rejected message outputs unchanged");
+        Require(message->flags == -1 && message->control_length == 123, "rejected message outputs unchanged");
         Require(receive(recovery.data(), recovery.size(), 0, nullptr, nullptr) == sizeof(payload),
             "a rejected message preserves queued data");
         Require(sceKernelMprotect(twin, page, 3) == 0, "restore receive message write permission");
+        std::int64_t namePhysical = 0;
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &namePhysical) == 0,
+            "allocate receive name memory");
+        void* nameMapping = nullptr;
+        Require(sceKernelMapDirectMemory(&nameMapping, page, 3, 0, namePhysical, 0) == 0,
+            "map receive name memory");
+        auto* nameOutput = static_cast<unsigned char*>(nameMapping) + 16;
+        {
+            const GuestArena::HostWrite destination(nameOutput, 16);
+            Require(destination.Open(), "initialize the receive name");
+            std::memset(nameOutput, 0xa5, 16);
+        }
+        Require(sceKernelMprotect(nameMapping, page, 1) == 0, "make the receive name read-only");
+        const NetMsghdr named{static_cast<unsigned char*>(nameMapping) + 16, 16, vectors, 3, nullptr, 123, -1};
+        {
+            const GuestArena::HostWrite destination(message, sizeof(*message));
+            Require(destination.Open(), "initialize the named receive message");
+            std::memcpy(message, &named, sizeof(named));
+        }
+        reset();
+        collect();
+        send();
+        waitForPacket();
+        *error = 0;
+        const auto readOnlyName = sceNetRecvmsg(receiver, message, 0);
+        if (stream) {
+            Require(readOnlyName == static_cast<std::int64_t>(sizeof(payload)) && *error == 0,
+                "read-only stream receive name succeeds");
+            Require(message->flags == 0 && message->control_length == 0 && message->name_length == 0,
+                "stream receive leaves the read-only name empty");
+            Require(std::all_of(nameOutput, nameOutput + 16, [](unsigned char value) { return value == 0xa5; }),
+                "stream receive writes no read-only name bytes");
+            Require(std::memcmp(buffer, payload, sizeof(payload)) == 0, "stream receive writes the destination");
+        } else {
+            Require(readOnlyName == static_cast<int>(0x8041010eu) && *error == 14,
+                "read-only receive name fails with EFAULT");
+            Require(message->flags == -1 && message->control_length == 123 && message->name_length == 16,
+                "rejected receive name leaves the message unchanged");
+            Require(std::all_of(nameOutput, nameOutput + 16, [](unsigned char value) { return value == 0xa5; }),
+                "rejected receive name is unchanged");
+            Require(std::all_of(buffer - 1, buffer + capacity + 1, [](char value) { return value == '!'; }),
+                "a rejected receive name leaves every destination unchanged");
+            std::array<char, capacity> nameRecovery{};
+            Require(receive(nameRecovery.data(), nameRecovery.size(), 0, nullptr, nullptr) == sizeof(payload) &&
+                std::memcmp(nameRecovery.data(), payload, sizeof(payload)) == 0,
+                "a rejected receive name preserves queued data");
+        }
+        Require(sceKernelMprotect(nameMapping, page, 3) == 0, "restore receive name write permission");
+        {
+            const GuestArena::HostWrite destination(nameOutput, 16);
+            Require(destination.Open(), "arm the receive name for the success control");
+            std::memset(nameOutput, 0xa5, 16);
+        }
+        {
+            const GuestArena::HostWrite destination(message, sizeof(*message));
+            Require(destination.Open(), "initialize the success receive message");
+            std::memcpy(message, &named, sizeof(named));
+        }
+        reset();
+        collect();
+        send();
+        waitForPacket();
+        *error = 123;
+        Require(sceNetRecvmsg(receiver, message, 0) == static_cast<std::int64_t>(sizeof(payload)) && *error == 123,
+            "writable receive name succeeds and preserves errno");
+        Require(message->name_length == (stream ? 0u : senderAddress.size()) && message->flags == 0 &&
+            message->control_length == 0, "successful receive name updates the message");
+        Require(stream ? std::all_of(nameOutput, nameOutput + 16, [](unsigned char value) { return value == 0xa5; }) :
+            std::memcmp(nameOutput, senderAddress.data(), senderAddress.size()) == 0,
+            "datagram receive name receives the sender address, stream receive writes no name bytes");
+        Require(std::memcmp(buffer, payload, sizeof(payload)) == 0, "successful receive name writes the destination");
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(nameMapping), page) == 0, "unmap receive name memory");
+        Require(sceKernelReleaseDirectMemory(namePhysical, page) == 0, "release receive name memory");
         reset();
         collect();
     }
@@ -411,7 +441,7 @@ int main(int argc, char** argv) {
     Require(Protection(buffer) == PAGE_READONLY, "completed receive can be rearmed");
     Require((net ? sceNetSocketClose(sender) : close_nid_postfix(sender)) == 0, "close sender");
     Require((net ? sceNetSocketClose(receiver) : close_nid_postfix(receiver)) == 0, "close receiver");
-    Require(sceKernelMunmap(twin, page * 2) == 0, "unmap the second direct memory mapping");
-    Require(sceKernelMunmap(mapping, page * 2) == 0, "unmap direct memory");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(twin), page * 2) == 0, "unmap the second direct memory mapping");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), page * 2) == 0, "unmap direct memory");
     Require(sceKernelReleaseDirectMemory(physical, page * 2) == 0, "release direct memory");
 }

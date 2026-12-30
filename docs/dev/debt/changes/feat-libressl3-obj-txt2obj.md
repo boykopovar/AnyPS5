@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## add Functional
+
+- [OBJ_txt2obj](../../../core/libs/prx/libSceLibreSsl3/src/ObjectFromText.cpp) (libSceLibreSsl3) - not measured on a console. The two passes follow [LibreSSL 4.0.0 `obj_dat.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/objects/obj_dat.c) and [`a_object.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/asn1/a_object.c): with `no_name` clear, `OBJ_sn2nid` or `LongNameNid` (added then built-in) returns that object; otherwise dotted arcs combine `40 * first + second` and encode base 128 into allocated dynamic data so `ASN1_OBJECT_free` frees it. Arcs decode arbitrarily instead of via `BN`; invalid OIDs leave `ASN1_R_INVALID_OBJECT_ENCODING` (13, 216) instead of `a2d_ASN1_OBJECT` reasons, and allocation failure pushes `ERR_R_MALLOC_FAILURE` (65). Named results point into the table or registry (`flags` 0), so freeing is a no-op rather than undefined behaviour.

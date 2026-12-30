@@ -1,4 +1,7 @@
+#include "prx/libSceNpSessionSignaling/include/Api.hpp"
+#include "prx/libSceNpManager/include/Api.hpp"
 #include <cstdint>
+#include <cstring>
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -19,84 +22,15 @@ struct SessionSignalingContext {
     std::uint32_t id;
     std::int32_t userId;
     bool active;
+    std::uint32_t customProperty;
+    void* internalCallback;
+    void* internalCallbackUserData;
 };
 
 static std::mutex g_mutex;
 static bool g_initialized = false;
+static std::uint64_t g_poolSize = 0;
 static std::array<SessionSignalingContext, 10> g_contexts{};
-
-struct SessionSignalingInitParam {
-    std::int32_t userId;
-    std::uint64_t poolSize;
-    std::uint64_t affinityMask;
-    std::int32_t threadPriority;
-    std::uint64_t stackSize;
-};
-
-struct SessionSignalingMemoryInfo {
-    std::uint64_t poolSize;
-    std::uint64_t usedSize;
-    std::uint64_t peakUsedSize;
-};
-
-struct SessionSignalingPeerAddress {
-    std::uint64_t accountId;
-    std::uint32_t platform;
-};
-
-struct SessionSignalingSessionParam {
-    std::uint32_t mode;
-    std::uint32_t option;
-};
-
-struct SessionSignalingNetAddress {
-    std::uint32_t address;
-    std::uint16_t port;
-};
-
-union SessionSignalingConnectionInfo {
-    std::uint32_t value;
-    SessionSignalingNetAddress netAddress;
-    SessionSignalingPeerAddress peerAddress;
-};
-
-struct SessionSignalingLocalNetInfo {
-    std::uint32_t localAddress;
-    std::uint32_t mappedAddress;
-    std::uint32_t mappedPort;
-    std::uint32_t mappingStatus;
-};
-
-using SessionSignalingEventCallback = void (APS5_VABI *)(std::uint32_t, std::uint32_t, std::int32_t, const SessionSignalingPeerAddress*, std::int32_t, void*);
-using SessionSignalingConnectionCallback = void (APS5_VABI *)(std::uint32_t, std::uint32_t, std::int32_t, std::int32_t, void*);
-using SessionSignalingConnectionCallback2 = void (APS5_VABI *)(std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t, std::int32_t, void*);
-
-template<typename TConnectionCallback>
-struct SessionSignalingContextParam {
-    std::int32_t userId;
-    std::uint32_t serviceLabel;
-    SessionSignalingEventCallback prepareCallback;
-    void* prepareUserData;
-    SessionSignalingEventCallback sessionCallback;
-    void* sessionUserData;
-    TConnectionCallback connectionCallback;
-    void* connectionUserData;
-};
-
-using SessionSignalingContextParam1 = SessionSignalingContextParam<SessionSignalingConnectionCallback>;
-using SessionSignalingContextParam2 = SessionSignalingContextParam<SessionSignalingConnectionCallback2>;
-
-struct SessionSignalingConnectionStatistics {
-    std::uint32_t peakConnectionCount;
-    std::uint32_t connectionCount;
-    std::uint32_t connectingCount;
-    std::uint32_t connectedCount;
-};
-
-struct SessionSignalingGroupInfo {
-    std::uint32_t connectionIds[64];
-    std::uint64_t connectionCount;
-};
 
 static_assert(sizeof(SessionSignalingMemoryInfo) == 24);
 static_assert(sizeof(SessionSignalingInitParam) == 40);
@@ -131,6 +65,36 @@ static_assert(offsetof(SessionSignalingConnectionStatistics, connectedCount) == 
 static_assert(sizeof(SessionSignalingGroupInfo) == 264);
 static_assert(offsetof(SessionSignalingGroupInfo, connectionCount) == 256);
 
+template <typename T>
+static bool CopyOutGuest(T* dst, const T& src) {
+    return GuestCopyOut_nid_no_patch(dst, &src, sizeof(src));
+}
+
+static void ReleaseSlot(SessionSignalingContext& context, std::uint32_t slot) {
+    const auto nextId = context.id + static_cast<std::uint32_t>(g_contexts.size());
+    context.id = nextId < 100001 ? nextId : 1000 + slot;
+}
+
+static int OpenManualUdpContext(const void* param) {
+    std::uint32_t slot = 0;
+    while (slot < g_contexts.size() && g_contexts[slot].active) ++slot;
+    if (slot == g_contexts.size()) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT;
+    std::array<std::byte, 0x28> localParam{};
+    const bool copied = GuestCopyIn_nid_no_patch(localParam.data(), param, localParam.size());
+    if (!copied) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    std::int32_t userId = 0;
+    std::memcpy(&userId, localParam.data(), sizeof(userId));
+    NpId npId{};
+    std::uint64_t accountId = 0;
+    int status = sceNpManagerIntGetNpId(userId, &npId);
+    if (status >= 0) status = sceNpManagerIntGetAccountId(userId, &accountId);
+    if (status < 0) {
+        ReleaseSlot(g_contexts[slot], slot);
+        return status;
+    }
+    NotImplemented_nid_no_patch("sceNpSessionSignalingManualUdp registration with the signaling core");
+}
+
 static SessionSignalingContext* FindContext(std::uint32_t contextId) {
     auto& context = g_contexts[contextId % g_contexts.size()];
     return context.active && context.id == contextId ? &context : nullptr;
@@ -141,14 +105,21 @@ static int CreateContext(const SessionSignalingContextParam<TConnectionCallback>
     std::lock_guard lock(g_mutex);
     if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
     if (!param || !contextId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    SessionSignalingContextParam<TConnectionCallback> localParam{};
+    const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
+    if (!copied) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
     for (const auto& context : g_contexts) {
-        if (context.active && context.userId == param->userId) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT;
+        if (context.active && context.userId == localParam.userId) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_LIMIT;
     }
     for (auto& context : g_contexts) {
         if (!context.active) {
-            context.userId = param->userId;
+            const bool written = GuestCopyOut_nid_no_patch(contextId, &context.id, sizeof(context.id));
+            if (!written) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+            context.userId = localParam.userId;
+            context.customProperty = 0;
+            context.internalCallback = nullptr;
+            context.internalCallbackUserData = nullptr;
             context.active = true;
-            *contextId = context.id;
             return 0;
         }
     }
@@ -157,23 +128,40 @@ static int CreateContext(const SessionSignalingContextParam<TConnectionCallback>
 
 extern "C" {
 
-int APS5_VABI sceNpSessionSignalingInitialize(const SessionSignalingInitParam* param) {
+static int InitializePort(const SessionSignalingInitParam* param, std::uint32_t port) {
     std::lock_guard lock(g_mutex);
     if (g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_ALREADY_INITIALIZED;
-    if (!param || !param->poolSize) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!param) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    SessionSignalingInitParam localParam{};
+    const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
+    if (!copied || !localParam.poolSize) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
     for (std::uint32_t index = 0; index < g_contexts.size(); ++index) {
-        g_contexts[index] = {1000 + index, 0, false};
+        g_contexts[index] = {1000 + index, 0, false, 0, nullptr, nullptr};
     }
+    (void)port;
+    g_poolSize = localParam.poolSize;
     g_initialized = true;
     return 0;
+}
+
+int APS5_VABI sceNpSessionSignalingInitialize(const SessionSignalingInitParam* param) {
+    return InitializePort(param, 0x217b);
+}
+
+int APS5_VABI sceNpSessionSignalingInitializeWithPort(const SessionSignalingInitParam* param, std::uint32_t port, std::uint32_t reserved) {
+    (void)reserved;
+    return InitializePort(param, port);
 }
 
 int APS5_VABI sceNpSessionSignalingActivateSession(std::uint32_t contextId, const char* sessionId, std::uint32_t sessionType, const SessionSignalingSessionParam* param, std::uint32_t* groupId) {
     std::lock_guard lock(g_mutex);
     if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
     if (!sessionId || !param || !groupId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    SessionSignalingSessionParam localParam{};
+    const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
+    if (!copied) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
     if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
-    if ((param->mode == 1 && param->option != 0) || (param->mode == 2 && param->option == 0)) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if ((localParam.mode == 1 && localParam.option != 0) || (localParam.mode == 2 && localParam.option == 0)) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
     return SCE_NP_SESSION_SIGNALING_ERROR_UNAVAILABLE;
 }
 
@@ -197,9 +185,11 @@ int APS5_VABI sceNpSessionSignalingDestroyContext(std::uint32_t contextId) {
     if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
     auto* context = FindContext(contextId);
     if (!context) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    context->customProperty = 0;
+    context->internalCallback = nullptr;
+    context->internalCallbackUserData = nullptr;
     context->active = false;
-    const auto nextId = context->id + static_cast<std::uint32_t>(g_contexts.size());
-    context->id = nextId < 100001 ? nextId : 1000 + contextId % static_cast<std::uint32_t>(g_contexts.size());
+    ReleaseSlot(*context, contextId % static_cast<std::uint32_t>(g_contexts.size()));
     return 0;
 }
 
@@ -231,6 +221,7 @@ int APS5_VABI sceNpSessionSignalingTerminate(void) {
     std::lock_guard lock(g_mutex);
     if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
     g_initialized = false;
+    g_poolSize = 0;
     for (auto& context : g_contexts) context.active = false;
     return 0;
 }
@@ -263,67 +254,162 @@ int APS5_VABI sceNpSessionSignalingRequestPrepare(uint32_t contextId, uint32_t* 
 }
 
 int APS5_VABI sceNpSessionSignalingGetMemoryInfo(SessionSignalingMemoryInfo* memoryInfo) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!memoryInfo) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    const SessionSignalingMemoryInfo localInfo = {g_poolSize, 0, 0};
+    return CopyOutGuest(memoryInfo, localInfo) ? 0 : SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI sceNpSessionSignalingGetConnectionStatistics(SessionSignalingConnectionStatistics* statistics) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!statistics) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    const SessionSignalingConnectionStatistics localStats{};
+    return CopyOutGuest(statistics, localStats) ? 0 : SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI sceNpSessionSignalingGetConnectionFromPeerAddress(std::uint32_t contextId, const SessionSignalingPeerAddress* peerAddress, std::uint32_t* connectionId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!peerAddress || !connectionId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND;
 }
 
 int APS5_VABI sceNpSessionSignalingGetGroupFromSessionId(std::uint32_t contextId, const char* sessionId, std::uint32_t* groupId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!sessionId || !groupId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND;
 }
 
 int APS5_VABI sceNpSessionSignalingGetGroupInfo(std::uint32_t contextId, std::uint32_t groupId, SessionSignalingGroupInfo* groupInfo) {
-    NotImplemented_nid_no_patch(__func__);
+    (void)groupId;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!groupInfo) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND;
+}
+
+int APS5_VABI sceNpSessionSignalingGetConnectionFromNetAddress2(std::uint32_t contextId, std::uint32_t groupId, std::uint32_t address, std::uint16_t port, std::uint32_t* connectionId) {
+    (void)groupId;
+    (void)address;
+    (void)port;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!connectionId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND;
+}
+
+int APS5_VABI sceNpSessionSignalingCreateJoinActivate(const char* sessionId, std::uint32_t* groupId, std::uint32_t* connectionId) {
+    (void)connectionId;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!sessionId || !groupId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_SESSION_SIGNALING_ERROR_UNAVAILABLE;
+}
+
+int APS5_VABI sceNpSessionSignalingGetConnectionFromNetAddress(std::uint32_t contextId, std::uint32_t address, std::uint16_t port, std::uint32_t* connectionId) {
+    (void)address;
+    (void)port;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!connectionId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_CONN_NOT_FOUND;
+}
+
+int APS5_VABI sceNpSessionSignalingGetCustomProperty(std::uint32_t contextId, std::uint32_t* property) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    auto* context = FindContext(contextId);
+    if (!context) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    if (property) {
+        const std::uint32_t val = context->customProperty;
+        const bool copied = GuestCopyOut_nid_no_patch(property, &val, sizeof(val));
+        if (!copied) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    }
     return 0;
 }
 
-int APS5_VABI sceNpSessionSignalingGetConnectionFromNetAddress2(std::uint32_t contextId, std::uint32_t groupId, std::uint32_t address, std::uint16_t port, SessionSignalingGroupInfo* groupInfo) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpSessionSignalingGetGroupFromPeerAddress(std::uint32_t contextId, const SessionSignalingPeerAddress* peerAddress, std::uint32_t* groupId) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!peerAddress || !groupId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND;
+}
+
+int APS5_VABI sceNpSessionSignalingJoinActivate(const char* sessionId, const void* param, std::uint32_t* groupId, std::uint32_t* connectionId) {
+    (void)connectionId;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!sessionId || !param || !groupId) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    std::uint8_t mode = 0;
+    const bool copied = GuestCopyIn_nid_no_patch(&mode, param, sizeof(mode));
+    if (!copied || mode == 0) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return SCE_NP_SESSION_SIGNALING_ERROR_UNAVAILABLE;
+}
+
+int APS5_VABI sceNpSessionSignalingSetCustomProperty(std::uint32_t contextId, const std::uint32_t* property, std::uint32_t* previous) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!property) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    auto* context = FindContext(contextId);
+    if (!context) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    std::uint32_t value = 0;
+    const bool read = GuestCopyIn_nid_no_patch(&value, property, sizeof(value));
+    if (!read) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    if (previous && !CopyOutGuest(previous, context->customProperty)) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    context->customProperty = value;
     return 0;
 }
 
-int APS5_VABI sceNpSessionSignalingCreateJoinActivate() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpSessionSignalingManualUdpAbortConnection(std::uint32_t contextId) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND;
 }
 
-int APS5_VABI sceNpSessionSignalingGetConnectionFromNetAddress() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpSessionSignalingManualUdpCreateJoin(const void* param, std::uint32_t* id, std::uint32_t* extra) {
+    (void)extra;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!param || !id) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return OpenManualUdpContext(param);
 }
 
-int APS5_VABI sceNpSessionSignalingGetCustomProperty() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpSessionSignalingManualUdpEstablishConnection(std::uint32_t contextId, std::uint32_t value) {
+    (void)value;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!FindContext(contextId)) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    return SCE_NP_SESSION_SIGNALING_ERROR_GROUP_NOT_FOUND;
 }
 
-int APS5_VABI sceNpSessionSignalingGetGroupFromPeerAddress() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceNpSessionSignalingManualUdpJoin(const void* param, const char* name, std::uint32_t* id, std::uint32_t* extra) {
+    (void)extra;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    if (!param || !name || !id) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    char first = 0;
+    const bool copied = GuestCopyIn_nid_no_patch(&first, name, sizeof(first));
+    if (!copied || first == 0) return SCE_NP_SESSION_SIGNALING_ERROR_INVALID_ARGUMENT;
+    return OpenManualUdpContext(param);
 }
 
-int APS5_VABI sceNpSessionSignalingInitializeWithPort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceNpSessionSignalingJoinActivate() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceNpSessionSignalingSetCustomProperty() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpSessionSignalingRegisterInternalCallback(std::uint32_t contextId, void* callback, void* userData) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return SCE_NP_SESSION_SIGNALING_ERROR_NOT_INITIALIZED;
+    auto* context = FindContext(contextId);
+    if (!context) return SCE_NP_SESSION_SIGNALING_ERROR_CONTEXT_NOT_FOUND;
+    context->internalCallback = callback;
+    context->internalCallbackUserData = userData;
     return 0;
 }
 

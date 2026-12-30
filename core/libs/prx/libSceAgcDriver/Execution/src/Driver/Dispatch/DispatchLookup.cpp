@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -31,12 +32,13 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
 
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
-            if (!stampValidate()) {
+            if (!stampValidate() || variants.front()->linking != nullptr) {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
 
                 std::optional<SampledReadScope> sampling;
 
                 for (std::size_t i = 0; i < variants.size(); ++i) {
+                    if (variants[i]->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variants[i]->registeredViews)) continue;
                     regions.clear();
                     appendEntryRegions(*variants[i], regions);
                     ++compared;
@@ -58,16 +60,20 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 current = variant != nullptr;
             } else {
                 variant = variants.front();
-                compared = 1;
-                current = true;
-                for (const auto& [begin, bytes] : variant->spans) {
-                    GuestMemory::CollectWrites(begin, bytes);
-                    if (!GuestMemory::UnchangedSince(begin, bytes, generation)) {
-                        current = false;
-                        break;
+                current = variant->registeredViews == nullptr || CaptureRegisteredViewsCurrent(*variant->registeredViews);
+                if (!current) variant.reset();
+                if (variant != nullptr) {
+                    compared = 1;
+                    current = true;
+                    for (const auto& [begin, bytes] : variant->spans) {
+                        GuestMemory::CollectWrites(begin, bytes);
+                        if (!GuestMemory::UnchangedSince(begin, bytes, generation)) {
+                            current = false;
+                            break;
+                        }
                     }
                 }
-                if (!current) {
+                if (!current && variant != nullptr) {
 
                     std::uint64_t collected = 0;
                     for (const auto& [begin, bytes] : variant->spans) collected = std::max(collected, GuestMemory::CollectWrites(begin, bytes));
@@ -107,6 +113,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 case EntryOutcome::Equal: ++counters.equal; break;
                 case EntryOutcome::EqualData: ++counters.equal; break;
                 case EntryOutcome::Differing: ++counters.differing; break;
+                case EntryOutcome::QueuedStores: ++counters.queuedStores; break;
                 case EntryOutcome::Inaccessible: ++counters.inaccessible; break;
                 case EntryOutcome::QueuedLabel: ++counters.queuedLabel; break;
                 case EntryOutcome::FlushingImage: ++counters.flushingImage; break;
@@ -119,7 +126,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
-                    liveWords = variant->words;
+                    liveWords = CapturedWords(*variant);
                     for (const auto& [position, value] : liveData) liveWords[position] = value;
                     regions.clear();
                     appendEntryRegions(*variant, regions, &liveWords);
@@ -128,7 +135,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     counters.dataWordsRefreshed += liveData.size();
                     ++counters.dataHitsByRank[rank];
                 }
-                if (stampValidate()) {
+                if (stampValidate() && variant->linking == nullptr) {
                     captured = variant->captured;
                 } else {
 
@@ -155,14 +162,14 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                         again->second = std::move(rotated);
                     }
 
-                    if (dispatchCacheHits - again->second->touched > dispatchCacheEntries() / 8) {
+                    if (dispatchCacheHits - again->second->touched > dispatchCache.size() / 8) {
                         dispatchOrder.splice(dispatchOrder.begin(), dispatchOrder, again->second->order);
                         again->second->touched = dispatchCacheHits;
                         ++counters.touches;
                     }
                 }
             } else {
-                if (traceCache) std::fprintf(stderr, "[dispatch-cache] 0x%llx captured memory changed\n", static_cast<unsigned long long>(address));
+                if (traceCache) std::fprintf(stderr, "[dispatch-cache] 0x%llx %s\n", static_cast<unsigned long long>(address), outcome == EntryOutcome::QueuedStores ? "queued stores over the captured memory" : "captured memory changed");
 
                 missedEntry = entry;
                 missedDiffering = outcome == EntryOutcome::Differing;
@@ -171,6 +178,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             if (profile && std::chrono::steady_clock::now() - counters.lastReport > std::chrono::seconds(10)) {
                 counters.lastReport = std::chrono::steady_clock::now();
                 reportDispatchCache(counters);
+                if (dispatchRelocationEnabled()) reportDispatchRelocation();
             }
             phaseTiming.Phase(PhaseRelock);
         }

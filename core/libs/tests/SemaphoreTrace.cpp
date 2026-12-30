@@ -5,6 +5,8 @@
 #include <thread>
 
 extern "C" void KernelTraceWait_nid_postfix(const char*, const void*, std::uint64_t, bool) {}
+extern "C" Pthread APS5_VABI scePthreadSelf() { return nullptr; }
+extern "C" int APS5_VABI scePthreadGetprio(Pthread, int*) { return -1; }
 
 int main() {
     KernelSema sem = nullptr;
@@ -13,10 +15,12 @@ int main() {
     std::atomic<int> result{-1};
     std::thread waiter([&] { result.store(sceKernelWaitSema(sem, 1, nullptr)); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto object = KernelSemaObjectForTests_nid_no_patch(sem);
+    if (object == nullptr) return 4;
     for (;;) {
         {
-            std::lock_guard lock(sem->mutex);
-            if (sem->waiterCount != 0) break;
+            std::lock_guard lock(object->mutex);
+            if (object->waiterCount != 0) break;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             sceKernelSignalSema(sem, 1);

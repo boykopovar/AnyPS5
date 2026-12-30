@@ -1,15 +1,26 @@
+#include "prx/libSceJpegDec/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "Decoder/Jpeg.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <source_location>
 #include <stdexcept>
 #include <algorithm>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static_assert(sizeof(JpegDecCreateParam) == 0xC);
 static_assert(sizeof(JpegDecParseParam) == 0x10);
@@ -25,15 +36,24 @@ static_assert(offsetof(JpegDecImageInfo, component_id) == 0xC && offsetof(JpegDe
 static_assert(offsetof(JpegDecImageInfo, coefficient_mem_size) == 0x14 && offsetof(JpegDecImageInfo, suitable_csc_attribute) == 0x18);
 static_assert(offsetof(JpegDecImageInfo, output_image_width) == 0x1C && offsetof(JpegDecImageInfo, output_image_height) == 0x20);
 
-extern "C" {
-std::int32_t APS5_VABI sceJpegDecQueryMemorySize(const JpegDecCreateParam*);
-std::int32_t APS5_VABI sceJpegDecCreate(const JpegDecCreateParam*, void*, std::uint32_t, void**);
-std::int32_t APS5_VABI sceJpegDecDelete(void*);
-std::int32_t APS5_VABI sceJpegDecParseHeader(const JpegDecParseParam*, JpegDecImageInfo*);
-std::int32_t APS5_VABI sceJpegDecDecode(void*, const JpegDecDecodeParam*, JpegDecImageInfo*);
+static void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
+
+static void* gTamperContext = nullptr;
+static std::uintptr_t gWatchReadStart = 0;
+static std::uintptr_t gWatchReadEnd = 0;
+
+static void TamperContextOnRead(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if (gTamperContext && address >= gWatchReadStart && address < gWatchReadEnd) {
+        std::memset(static_cast<std::uint8_t*>(gTamperContext) + sizeof(void*), 0, 24);
+    }
 }
 
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, std::source_location location = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "%s:%u: JPEG decoder assertion failed\n", location.file_name(), location.line());
+    std::abort();
+}
 
 template<typename TFunction>
 static bool ThrowsRuntimeError(TFunction function) {
@@ -67,7 +87,323 @@ static JpegDecDecodeParam DecodeParam(const std::vector<std::uint8_t>& jpeg, std
     return param;
 }
 
+struct StreamFeed {
+    const std::uint8_t* data;
+    std::size_t remaining;
+};
+
+static std::int32_t APS5_VABI FeedStream(JpegDecInputChunk* chunk, void* arg) {
+    auto* feed = static_cast<StreamFeed*>(arg);
+    if (!chunk || !feed) return -1;
+    chunk->data = feed->data;
+    chunk->size = static_cast<std::uint32_t>(feed->remaining);
+    feed->remaining = 0;
+    return 0;
+}
+
+class GuardedPage {
+public:
+    explicit GuardedPage(std::size_t minBytes) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        pageCount = (minBytes + pageSize - 1) / pageSize;
+        data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageCount * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        pageCount = (minBytes + pageSize - 1) / pageSize;
+        data = static_cast<std::uint8_t*>(mmap(nullptr, pageCount * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(data != MAP_FAILED);
+#endif
+        std::memset(data, 0xA5, pageCount * pageSize);
+    }
+
+    ~GuardedPage() {
+#ifdef _WIN32
+        Require(VirtualFree(data, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(data, pageCount * pageSize) == 0);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    void ProtectPage(std::size_t index, bool readOnly) {
+        Require(index < pageCount);
+        std::uint8_t* const page = data + index * pageSize;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(page, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+    std::uint8_t* Data() const { return data; }
+    std::size_t PageSize() const { return pageSize; }
+
+private:
+    std::uint8_t* data = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t pageCount = 0;
+};
+
+struct RollbackHookState {
+    GuardedPage* handlePage = nullptr;
+    GuardedPage* workPage = nullptr;
+    std::uintptr_t targetAddress = 0;
+    std::uintptr_t contextAddress = 0;
+    bool protectWorkOnHandleWrite = false;
+    bool toggleWorkPage = false;
+    bool keepWorkReadOnly = false;
+    bool sawContextWrite = false;
+    std::size_t workWriteCount = 0;
+};
+
+static RollbackHookState gRollbackHook{};
+
+static void RollbackWriteHook(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if ((gRollbackHook.toggleWorkPage || gRollbackHook.keepWorkReadOnly) && gRollbackHook.workPage && address == gRollbackHook.targetAddress) {
+        const std::size_t count = gRollbackHook.workWriteCount++;
+        if (count == 0) gRollbackHook.workPage->ProtectPage(0, true);
+        else if (gRollbackHook.toggleWorkPage && count == 1) gRollbackHook.workPage->ProtectPage(0, false);
+        return;
+    }
+    if (gRollbackHook.contextAddress != 0 && address == gRollbackHook.contextAddress) {
+        gRollbackHook.sawContextWrite = true;
+        return;
+    }
+    if (gRollbackHook.handlePage && address == gRollbackHook.targetAddress && gRollbackHook.sawContextWrite) {
+        gRollbackHook.handlePage->ProtectPage(0, true);
+        if (gRollbackHook.protectWorkOnHandleWrite && gRollbackHook.workPage) {
+            gRollbackHook.workPage->ProtectPage(0, true);
+        }
+    }
+}
+
+static void CheckCreatePreservesLiveContext(const std::vector<std::uint8_t>& jpeg, const Decoder::Jpeg::Image& reference,
+                                            const JpegDecCreateParam& param, std::int32_t memorySize) {
+    constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80650001);
+    const JpegDecCreateParam replacementParam{sizeof(JpegDecCreateParam), 2, param.max_image_width * 2};
+    const std::int32_t replacementSize = sceJpegDecQueryMemorySize(&replacementParam);
+    Require(replacementSize > memorySize);
+    const std::size_t allocSize = static_cast<std::size_t>(replacementSize) + 16384;
+
+    GuardedPage handlePage(8192);
+    handlePage.ProtectPage(1, true);
+    auto* const handleSlot = handlePage.Data();
+    auto* const straddlingHandle = handlePage.Data() + handlePage.PageSize() - 4;
+
+    {
+        GuardedPage work(allocSize);
+        auto* const ctxAddr = work.Data();
+        Require(reinterpret_cast<std::uintptr_t>(ctxAddr) % 32 == 0);
+        Require(sceJpegDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* liveHandle = nullptr;
+        std::memcpy(&liveHandle, handleSlot, sizeof(liveHandle));
+        std::array<std::uint8_t, 24> expectedContext{};
+        std::memcpy(expectedContext.data(), ctxAddr, expectedContext.size());
+
+        StreamFeed feed{jpeg.data(), jpeg.size()};
+        JpegDecInputControlParam streamParam{};
+        streamParam.input = FeedStream;
+        streamParam.input_argument = &feed;
+        streamParam.operation = 0x10;
+        streamParam.down_scale = 1;
+        JpegDecImageInfo info{};
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+
+        errno = 71;
+        Require(sceJpegDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(straddlingHandle)) == invalidAddr);
+        Require(errno == 71);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        work.ProtectPage(0, true);
+        errno = 71;
+        Require(sceJpegDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        work.ProtectPage(0, false);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        std::vector<std::uint8_t> streamImage(7 * 5 * 4, 0xCC);
+        streamParam.operation = 0x20;
+        streamParam.image_mem_addr = streamImage.data();
+        streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+        streamParam.pixel_format = 0;
+        streamParam.alpha_value = 0xFF;
+        streamParam.image_pitch = 7 * 4;
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, nullptr) == static_cast<std::int32_t>(7 << 16 | 5));
+        for (std::size_t c = 0; c < 3; ++c) Require(streamImage[c] == reference.pixels[c]);
+        Require(streamImage[3] == 0xFF);
+        Require(sceJpegDecDelete(liveHandle) == 0);
+    }
+
+    {
+        GuardedPage work(allocSize);
+        auto* const ctxAddr = work.Data();
+        Require(sceJpegDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* liveHandle = nullptr;
+        std::memcpy(&liveHandle, handleSlot, sizeof(liveHandle));
+        std::array<std::uint8_t, 24> expectedContext{};
+        std::memcpy(expectedContext.data(), ctxAddr, expectedContext.size());
+
+        StreamFeed feed{jpeg.data(), jpeg.size()};
+        JpegDecInputControlParam streamParam{};
+        streamParam.input = FeedStream;
+        streamParam.input_argument = &feed;
+        streamParam.operation = 0x10;
+        streamParam.down_scale = 1;
+        JpegDecImageInfo info{};
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+
+        gRollbackHook = RollbackHookState{&handlePage, nullptr, reinterpret_cast<std::uintptr_t>(handleSlot), reinterpret_cast<std::uintptr_t>(ctxAddr), false, false, false, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(sceJpegDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        handlePage.ProtectPage(0, false);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        std::vector<std::uint8_t> streamImage(7 * 5 * 4, 0xCC);
+        streamParam.operation = 0x20;
+        streamParam.image_mem_addr = streamImage.data();
+        streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+        streamParam.pixel_format = 0;
+        streamParam.alpha_value = 0xFF;
+        streamParam.image_pitch = 7 * 4;
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, nullptr) == static_cast<std::int32_t>(7 << 16 | 5));
+        Require(sceJpegDecDelete(liveHandle) == 0);
+    }
+
+    {
+        GuardedPage work(allocSize);
+        auto* const ctxAddr = work.Data();
+        Require(sceJpegDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* liveHandle = nullptr;
+        std::memcpy(&liveHandle, handleSlot, sizeof(liveHandle));
+
+        StreamFeed feed{jpeg.data(), jpeg.size()};
+        JpegDecInputControlParam streamParam{};
+        streamParam.input = FeedStream;
+        streamParam.input_argument = &feed;
+        streamParam.operation = 0x10;
+        streamParam.down_scale = 1;
+        JpegDecImageInfo info{};
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+
+        gRollbackHook = RollbackHookState{&handlePage, &work, reinterpret_cast<std::uintptr_t>(handleSlot), reinterpret_cast<std::uintptr_t>(ctxAddr), true, false, false, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(sceJpegDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(0, false);
+        handlePage.ProtectPage(0, false);
+
+        std::vector<std::uint8_t> streamImage(7 * 5 * 4, 0xCC);
+        streamParam.operation = 0x20;
+        streamParam.image_mem_addr = streamImage.data();
+        streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+        streamParam.pixel_format = 0;
+        streamParam.alpha_value = 0xFF;
+        streamParam.image_pitch = 7 * 4;
+        Require(ThrowsRuntimeError([&] { static_cast<void>(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, nullptr)); }));
+        Require(sceJpegDecDelete(liveHandle) == 0);
+    }
+
+    {
+        GuardedPage work(allocSize);
+        auto* const ctxAddr = work.Data();
+        Require(sceJpegDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* liveHandle = nullptr;
+        std::memcpy(&liveHandle, handleSlot, sizeof(liveHandle));
+        std::array<std::uint8_t, 24> expectedContext{};
+        std::memcpy(expectedContext.data(), ctxAddr, expectedContext.size());
+
+        StreamFeed feed{jpeg.data(), jpeg.size()};
+        JpegDecInputControlParam streamParam{};
+        streamParam.input = FeedStream;
+        streamParam.input_argument = &feed;
+        streamParam.operation = 0x10;
+        streamParam.down_scale = 1;
+        JpegDecImageInfo info{};
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+
+        gRollbackHook = RollbackHookState{nullptr, &work, reinterpret_cast<std::uintptr_t>(ctxAddr), 0, false, true, false, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(sceJpegDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        const std::size_t writeAttempts = gRollbackHook.workWriteCount;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(0, false);
+        Require(writeAttempts == 2);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        std::vector<std::uint8_t> streamImage(7 * 5 * 4, 0xCC);
+        streamParam.operation = 0x20;
+        streamParam.image_mem_addr = streamImage.data();
+        streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+        streamParam.pixel_format = 0;
+        streamParam.alpha_value = 0xFF;
+        streamParam.image_pitch = 7 * 4;
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, nullptr) == static_cast<std::int32_t>(7 << 16 | 5));
+        Require(sceJpegDecDelete(liveHandle) == 0);
+    }
+
+    {
+        GuardedPage work(allocSize);
+        auto* const ctxAddr = work.Data();
+        Require(sceJpegDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* liveHandle = nullptr;
+        std::memcpy(&liveHandle, handleSlot, sizeof(liveHandle));
+        std::array<std::uint8_t, 24> expectedContext{};
+        std::memcpy(expectedContext.data(), ctxAddr, expectedContext.size());
+
+        StreamFeed feed{jpeg.data(), jpeg.size()};
+        JpegDecInputControlParam streamParam{};
+        streamParam.input = FeedStream;
+        streamParam.input_argument = &feed;
+        streamParam.operation = 0x10;
+        streamParam.down_scale = 1;
+        JpegDecImageInfo info{};
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+
+        gRollbackHook = RollbackHookState{nullptr, &work, reinterpret_cast<std::uintptr_t>(ctxAddr), 0, false, false, true, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(sceJpegDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(0, false);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        std::vector<std::uint8_t> streamImage(7 * 5 * 4, 0xCC);
+        streamParam.operation = 0x20;
+        streamParam.image_mem_addr = streamImage.data();
+        streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+        streamParam.pixel_format = 0;
+        streamParam.alpha_value = 0xFF;
+        streamParam.image_pitch = 7 * 4;
+        Require(sceJpegDecDecodeWithInputControl(liveHandle, &streamParam, nullptr) == static_cast<std::int32_t>(7 << 16 | 5));
+        Require(sceJpegDecDelete(liveHandle) == 0);
+    }
+}
+
 int main() {
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80650001);
     constexpr std::int32_t invalidSize = static_cast<std::int32_t>(0x80650002);
     constexpr std::int32_t invalidParam = static_cast<std::int32_t>(0x80650003);
@@ -78,9 +414,17 @@ int main() {
     JpegDecImageInfo info{};
     const JpegDecParseParam parseParam{jpeg.data(), static_cast<std::uint32_t>(jpeg.size()), 0, 1};
     Require(sceJpegDecParseHeader(nullptr, &info) == invalidAddr);
+    errno = 71;
+    Require(sceJpegDecParseHeader(reinterpret_cast<const JpegDecParseParam*>(0x10), &info) == invalidAddr);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceJpegDecParseHeader(&parseParam, reinterpret_cast<JpegDecImageInfo*>(0x10)) == invalidAddr);
+    Require(errno == 71);
     Require(sceJpegDecParseHeader(&parseParam, nullptr) == invalidAddr);
     const JpegDecParseParam emptyParam{nullptr, 0, 0, 1};
     Require(sceJpegDecParseHeader(&emptyParam, &info) == invalidAddr);
+    const JpegDecParseParam badParseJpeg{reinterpret_cast<const void*>(0x10), static_cast<std::uint32_t>(jpeg.size()), 0, 1};
+    Require(sceJpegDecParseHeader(&badParseJpeg, &info) == invalidAddr);
     for (const std::uint16_t downScale : {std::uint16_t{0}, std::uint16_t{3}, std::uint16_t{16}}) {
         const JpegDecParseParam unknownScaleParse{jpeg.data(), static_cast<std::uint32_t>(jpeg.size()), 0, downScale};
         Require(sceJpegDecParseHeader(&unknownScaleParse, &info) == invalidParam);
@@ -122,11 +466,24 @@ int main() {
     const JpegDecParseParam progressiveParse{progressiveHeader.data(), static_cast<std::uint32_t>(progressiveHeader.size()), 0, 1};
     Require(sceJpegDecParseHeader(&progressiveParse, &info) == 0);
     Require(info.coefficient_mem_size == 448);
+    std::vector<std::uint8_t> hugeProgressive = progressiveHeader;
+    for (std::size_t offset = 2; offset + 8 < hugeProgressive.size();) {
+        if (hugeProgressive[offset + 1] == 0xC2) {
+            hugeProgressive[offset + 5] = hugeProgressive[offset + 6] = hugeProgressive[offset + 7] = hugeProgressive[offset + 8] = 0xFF;
+            break;
+        }
+        offset += 2 + ((static_cast<std::size_t>(hugeProgressive[offset + 2]) << 8) | hugeProgressive[offset + 3]);
+    }
+    const JpegDecParseParam hugeParse{hugeProgressive.data(), static_cast<std::uint32_t>(hugeProgressive.size()), 0, 1};
+    info = {};
+    Require(sceJpegDecParseHeader(&hugeParse, &info) == static_cast<std::int32_t>(0x80650005));
     Require(sceJpegDecParseHeader(&parseParam, &info) == 0);
 
     const JpegDecCreateParam param{sizeof(JpegDecCreateParam), info.suitable_csc_attribute, info.image_width};
+    errno = 71;
     const std::int32_t memorySize = sceJpegDecQueryMemorySize(&param);
     Require(memorySize == 32128);
+    Require(errno == 71);
     const JpegDecCreateParam fullParam{sizeof(JpegDecCreateParam), 2, info.image_width};
     const std::int32_t fullMemorySize = sceJpegDecQueryMemorySize(&fullParam);
     Require(fullMemorySize == 37504);
@@ -137,6 +494,7 @@ int main() {
     const JpegDecCreateParam largestWidth{sizeof(JpegDecCreateParam), 1, 65535};
     Require(sceJpegDecQueryMemorySize(&largestWidth) == 3569344);
     Require(sceJpegDecQueryMemorySize(nullptr) == invalidAddr);
+    Require(sceJpegDecQueryMemorySize(reinterpret_cast<const JpegDecCreateParam*>(0x10)) == invalidAddr);
     const JpegDecCreateParam badSize{sizeof(JpegDecCreateParam) - 4, 1, 7};
     Require(sceJpegDecQueryMemorySize(&badSize) == invalidSize);
     for (const std::uint32_t attribute : {0u, 3u}) {
@@ -148,13 +506,31 @@ int main() {
     void* handle = nullptr;
     Require(sceJpegDecCreate(&param, memory.data(), 0, &handle) == invalidSize);
     Require(sceJpegDecCreate(&param, memory.data(), static_cast<std::uint32_t>(memorySize), nullptr) == invalidAddr);
+    Require(sceJpegDecCreate(reinterpret_cast<const JpegDecCreateParam*>(0x10), memory.data(), static_cast<std::uint32_t>(memorySize), &handle) == invalidAddr);
+    errno = 71;
+    Require(sceJpegDecCreate(&param, memory.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    Require(sceJpegDecCreate(&param, reinterpret_cast<void*>(0x10), static_cast<std::uint32_t>(memorySize), &handle) == invalidAddr);
+    std::vector<std::uint8_t> unalignedMemory(static_cast<std::size_t>(memorySize) + 64);
+    void* unalignedHandle = nullptr;
+    std::uint8_t* misalignedAddress = unalignedMemory.data();
+    if (reinterpret_cast<std::uintptr_t>(misalignedAddress) % 32 == 0) misalignedAddress += 1;
+    Require(sceJpegDecCreate(&param, misalignedAddress, static_cast<std::uint32_t>(memorySize), &unalignedHandle) == 0);
+    Require(unalignedHandle != nullptr && reinterpret_cast<std::uintptr_t>(unalignedHandle) % 32 == 0);
+    Require(sceJpegDecDelete(unalignedHandle) == 0);
+    unalignedHandle = reinterpret_cast<void*>(0x12345678);
+    Require(sceJpegDecCreate(&param, reinterpret_cast<void*>(UINTPTR_MAX - 16), static_cast<std::uint32_t>(memorySize), &unalignedHandle) == invalidAddr);
+    Require(unalignedHandle == reinterpret_cast<void*>(0x12345678));
     Require(sceJpegDecCreate(&fullParam, memory.data(), static_cast<std::uint32_t>(fullMemorySize), &handle) == 0);
     Require(handle != nullptr && reinterpret_cast<std::uintptr_t>(handle) % 32 == 0);
     Require(sceJpegDecCreate(&param, memory.data(), 0, nullptr) == invalidSize);
     Require(sceJpegDecDelete(nullptr) == invalidHandle);
+    Require(sceJpegDecDelete(reinterpret_cast<void*>(0x20)) == invalidHandle);
     Require(sceJpegDecDelete(handle) == 0);
 
+    errno = 71;
     Require(sceJpegDecCreate(&param, memory.data(), static_cast<std::uint32_t>(memorySize), &handle) == 0);
+    Require(errno == 71);
 
     const std::optional<Decoder::Jpeg::Image> reference = Decoder::Jpeg::Decode(jpeg);
     Require(reference && reference->width == 7 && reference->height == 5 && reference->channels == 3);
@@ -182,6 +558,15 @@ int main() {
     Require(sceJpegDecDecode(handle, &progressiveDecode, &info) == static_cast<std::int32_t>(0x80650005));
     Require(sceJpegDecDecode(nullptr, &decodeParam, &info) == invalidHandle);
     Require(sceJpegDecDecode(handle, nullptr, &info) == invalidAddr);
+    Require(sceJpegDecDecode(reinterpret_cast<void*>(0x20), &decodeParam, &info) == invalidHandle);
+    Require(sceJpegDecDecode(handle, reinterpret_cast<const JpegDecDecodeParam*>(0x10), &info) == invalidAddr);
+    Require(sceJpegDecDecode(handle, &decodeParam, reinterpret_cast<JpegDecImageInfo*>(0x10)) == invalidAddr);
+    JpegDecDecodeParam decodeBadJpeg = decodeParam;
+    decodeBadJpeg.jpeg_mem_addr = reinterpret_cast<const void*>(0x10);
+    Require(sceJpegDecDecode(handle, &decodeBadJpeg, &info) == invalidAddr);
+    JpegDecDecodeParam decodeBadImage = decodeParam;
+    decodeBadImage.image_mem_addr = reinterpret_cast<void*>(0x10);
+    Require(sceJpegDecDecode(handle, &decodeBadImage, &info) == invalidAddr);
     JpegDecDecodeParam badFormat = decodeParam;
     badFormat.pixel_format = 2;
     Require(sceJpegDecDecode(handle, &badFormat, &info) == invalidParam);
@@ -215,6 +600,33 @@ int main() {
     otherMode.decode_mode = 1;
     Require(ThrowsRuntimeError([&] { sceJpegDecDecode(handle, &otherMode, &info); }));
     info = {};
+    errno = 71;
+    Require(sceJpegDecDecode(handle, &decodeParam, &info) == static_cast<std::int32_t>(7 << 16 | 5));
+    Require(errno == 71);
+    void* savedHandle = handle;
+    Require(sceJpegDecCreate(&param, reinterpret_cast<void*>(0x20), static_cast<std::uint32_t>(memorySize), &savedHandle) == invalidAddr);
+    Require(savedHandle == handle);
+    StreamFeed feed{jpeg.data(), jpeg.size()};
+    JpegDecInputControlParam streamParam{};
+    streamParam.input = FeedStream;
+    streamParam.input_argument = &feed;
+    streamParam.operation = 0x10;
+    streamParam.down_scale = 1;
+    info = {};
+    Require(sceJpegDecDecodeWithInputControl(handle, &streamParam, &info) == 0);
+    Require(info.image_width == 7 && info.image_height == 5);
+    errno = 71;
+    Require(sceJpegDecCreate(&param, memory.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    std::vector<std::uint8_t> streamImage(7 * 5 * 4, 0xCC);
+    streamParam.operation = 0x20;
+    streamParam.image_mem_addr = streamImage.data();
+    streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+    streamParam.pixel_format = 0;
+    streamParam.alpha_value = 0xFF;
+    streamParam.image_pitch = 7 * 4;
+    Require(sceJpegDecDecodeWithInputControl(handle, &streamParam, nullptr) == static_cast<std::int32_t>(7 << 16 | 5));
+    Require(streamImage[0] == reference->pixels[0] && streamImage[1] == reference->pixels[1] && streamImage[2] == reference->pixels[2] && streamImage[3] == 0xFF);
     Require(sceJpegDecDecode(handle, &decodeParam, &info) == static_cast<std::int32_t>(7 << 16 | 5));
     Require(info.image_width == 7 && info.image_height == 5);
     Require(info.output_image_width == 7 && info.output_image_height == 5);
@@ -301,6 +713,34 @@ int main() {
     garbageScaled.down_scale = 2;
     Require(sceJpegDecDecode(handle, &garbageScaled, &info) == invalidData);
 
+    errno = 71;
+    Require(sceJpegDecDecodeWithInputControl(handle, reinterpret_cast<const JpegDecInputControlParam*>(0x10), &info) == invalidAddr);
+    Require(errno == 71);
+    {
+        std::vector<std::uint8_t> tamperedMemory(static_cast<std::size_t>(memorySize) + 32);
+        void* tamperedHandle = nullptr;
+        Require(sceJpegDecCreate(&param, tamperedMemory.data(), static_cast<std::uint32_t>(memorySize), &tamperedHandle) == 0);
+        std::vector<std::uint8_t> tamperedImage(7 * 5 * 4, 0xCC);
+        const JpegDecDecodeParam tamperedDecode = DecodeParam(jpeg, tamperedImage, 7 * 4);
+        gTamperContext = tamperedHandle;
+        gWatchReadStart = reinterpret_cast<std::uintptr_t>(jpeg.data());
+        gWatchReadEnd = gWatchReadStart + jpeg.size();
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(TamperContextOnRead);
+        info = {};
+        errno = 71;
+        Require(sceJpegDecDecode(tamperedHandle, &tamperedDecode, &info) == static_cast<std::int32_t>(7 << 16 | 5));
+        Require(errno == 71);
+        gTamperContext = nullptr;
+        gWatchReadStart = 0;
+        gWatchReadEnd = 0;
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+        Require(sceJpegDecDelete(tamperedHandle) == 0);
+    }
+    errno = 71;
     Require(sceJpegDecDelete(handle) == 0);
+    Require(errno == 71);
+    CheckCreatePreservesLiveContext(jpeg, *reference, param, memorySize);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;
 }

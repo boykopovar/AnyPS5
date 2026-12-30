@@ -1,7 +1,9 @@
 #include "Translation/ShaderInputInfoBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "IntermediateRepresentation/IrMetadata.hpp"
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstdint>
 #include <stdexcept>
 
@@ -64,7 +66,7 @@ void _detectVertexBuffers(ShaderVertexInputInfo& info) {
 void _validateTessellation(const TessellationConfiguration* tessellation) {
     if (tessellation == nullptr) throw std::runtime_error("ShaderInputInfoBuilder: tessellation configuration is missing");
     if (tessellation->inputControlPoints == 0u || tessellation->inputControlPoints > 32u || tessellation->outputControlPoints == 0u || tessellation->outputControlPoints > 32u) throw std::runtime_error("ShaderInputInfoBuilder: invalid tessellation control-point counts");
-    if ((tessellation->domain != 1u && tessellation->domain != 2u) || (tessellation->partitioning != 0u && tessellation->partitioning != 2u && tessellation->partitioning != 3u) || (tessellation->outputTopology != 2u && tessellation->outputTopology != 3u)) throw std::runtime_error("ShaderInputInfoBuilder: unsupported tessellation configuration");
+    if ((tessellation->domain != 1u && tessellation->domain != 2u) || (tessellation->partitioning > 3u) || (tessellation->outputTopology != 2u && tessellation->outputTopology != 3u)) throw std::runtime_error("ShaderInputInfoBuilder: unsupported tessellation configuration");
     if (tessellation->patchesPerGroup == 0u || tessellation->patchesPerGroup > 256u) throw std::runtime_error("ShaderInputInfoBuilder: invalid tessellation patches per group");
 }
 
@@ -112,9 +114,8 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         struct PixelStorage {};
         auto& pixelStorage = HostThreadLocal<ShaderPixelInputInfo, PixelStorage>();
         pixelStorage = ShaderPixelInputInfo{};
-        for (std::uint32_t i = 0; i < 32; ++i) {
-            pixelStorage.interpolatorSettings[i] = pixel.interpolatorSettings[i];
-        }
+        const auto programmed = std::min<std::size_t>(pixel.interpolatorCount, pixel.interpolatorSettings.size());
+        std::copy_n(pixel.interpolatorSettings.begin(), programmed, std::begin(pixelStorage.interpolatorSettings));
         pixelStorage.inputNum = pixel.interpolatorCount;
         const auto place = [&](PixelInput input, bool loaded) {
             if (!loaded) return;
@@ -140,6 +141,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         place(PixelInput::PositionFixedPoint, (pixel.inputAddr & PixelInputBit(PixelInput::PositionFixedPoint)) != 0u);
         for (std::uint32_t i = 0; i < 8; ++i) {
             pixelStorage.targetOutputMode[i] = pixel.targetOutputMode[i];
+            pixelStorage.targetExportPacking[i] = pixel.targetExportPacking[i];
         }
         pixelStorage.psPosX = pixel.posX;
         pixelStorage.psPosY = pixel.posY;
@@ -151,6 +153,8 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         pixelStorage.psNoPerspective = pixel.noPerspective;
         pixelStorage.psPixelKillEnable = pixel.pixelKillEnable;
         pixelStorage.psDepthExportEnable = pixel.depthExportEnable;
+        pixelStorage.psDepthExportMin = pixel.depthExportMin;
+        pixelStorage.psDepthExportMax = pixel.depthExportMax;
         pixelStorage.psSampleMaskExportEnable = pixel.sampleMaskExportEnable;
         pixelStorage.psStencilRefExportEnable = pixel.stencilRefExportEnable;
         pixelStorage.psStencilOperationValueExport = pixel.stencilOperationValueExport;
@@ -162,11 +166,43 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         if (pixel.ditheredAlphaToCoverage && !pixel.alphaToCoverage) throw std::runtime_error("dithered alpha-to-coverage requires enabled coverage");
         pixelStorage.psAlphaToCoverage = pixel.alphaToCoverage;
         pixelStorage.psDitheredAlphaToCoverage = pixel.ditheredAlphaToCoverage;
+        pixelStorage.psDitheredAlphaSamples = pixel.ditheredAlphaSamples;
+        pixelStorage.psSingleSampleDither = pixel.singleSampleDither;
+        if (pixel.singleSampleDither != SingleSampleDither::None && (!pixel.alphaToCoverage || !pixel.ditheredAlphaToCoverage || pixel.ditheredAlphaSamples != 1u)) throw std::runtime_error("single-sample dither requires enabled single-sample alpha-to-coverage");
+        if (pixel.singleSampleDither != SingleSampleDither::None && pixel.singleSampleDither != SingleSampleDither::E701 && pixel.singleSampleDither != SingleSampleDither::Rounded18701) throw std::runtime_error("unsupported single-sample alpha-to-coverage dither");
+        if (pixel.ditheredAlphaToCoverage && pixel.singleSampleDither == SingleSampleDither::None && pixel.ditheredAlphaSamples != 2u && pixel.ditheredAlphaSamples != 8u) throw std::runtime_error("unsupported dithered alpha-to-coverage sample count");
         pixelStorage.quadPixelMask = pixel.quadPixelMask;
         pixelStorage.quadSampleMask = pixel.quadSampleMask;
         pixelStorage.psIteratesSamples = pixel.iteratesSamples;
         pixelStorage.psPositionLocation = pixel.positionLocation;
         pixelStorage.sampleLocations = pixel.sampleLocations;
+        for (const auto& merge : pixel.targetMerges) {
+            const auto& first = pixel.targetMerges.front();
+            if (merge.mask == 0u || merge.target >= 8u || std::ranges::count(pixel.targetMerges, merge.target, &TargetMerge::target) != 1 || (merge.samples != 1u && merge.samples != 2u && merge.samples != 4u && merge.samples != 8u) || merge.samples != first.samples || merge.depthStencilWrites != first.depthStencilWrites || merge.depthStencilTests != first.depthStencilTests) throw std::runtime_error("ShaderInputInfoBuilder: invalid color target merge");
+            const bool nibbles = merge.packing == ColorExportPacking::Unorm4_4_4_4 || merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated;
+            const bool widePacked = merge.packing == ColorExportPacking::Float11_11_10 || merge.packing == ColorExportPacking::Unorm10_11_11;
+            if (merge.blend.enabled ? merge.packing != ColorExportPacking::None : !nibbles && !widePacked && merge.packing != ColorExportPacking::Unorm10_11_11Truncated && merge.packing != ColorExportPacking::Unorm10_10_10_2) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into an unsupported packing");
+            if (merge.blendControl != 0u && !widePacked) {
+                namespace Packing = Packed4444Blend;
+                const auto control = merge.blendControl;
+                const auto mapping = (control >> Packing::MappingShift) & 0xffu;
+                std::uint32_t components = 0;
+                for (std::uint32_t i = 0; i < 4u; ++i) components |= 1u << ((mapping >> (2u * i)) & 3u);
+                if (!nibbles || merge.samples != 1u || (merge.mask & ~0xffffu) != 0u ||
+                    (control & 0xc0000000u) != Packing::Enabled || components != 0xfu ||
+                    !Packing::ValidEquation(control & Packing::EquationMask) ||
+                    !Packing::ValidEquation((control >> Packing::AlphaShift) & Packing::EquationMask)) {
+                    throw std::runtime_error("ShaderInputInfoBuilder: invalid packed color target blend");
+                }
+            }
+            if ((merge.layered && (merge.samples != 1u || merge.lastSlice < merge.firstSlice)) || (!merge.layered && (merge.firstSlice != 0u || merge.lastSlice != 0u))) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into a multisampled array, a slice range that ends before it starts, or slices of an unlayered target");
+            const auto& blend = merge.blend;
+            if (blend.enabled && (merge.samples != 1u || blend.colorSource > 14u || blend.colorDestination > 14u || blend.alphaSource > 14u || blend.alphaDestination > 14u || blend.colorOperation > 4u || blend.alphaOperation > 4u || blend.writeMask > 0xfu)) throw std::runtime_error("ShaderInputInfoBuilder: invalid color target blend");
+            pixelStorage.merges.push_back(merge);
+            pixelStorage.mergeSamples = merge.samples;
+            pixelStorage.mergeDepthStencilWrites = merge.depthStencilWrites;
+            pixelStorage.mergeDepthStencilTests = merge.depthStencilTests;
+        }
         pixelStorage.sampleOrder = pixel.sampleOrder;
         ShaderStageInputInfo result;
         result.pixel = &pixelStorage;
@@ -190,6 +226,11 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         vertexStorage.fetchEmbedded = vertex.fetchEmbedded;
         vertexStorage.paClVsOutCntl = vertex.paClVsOutCntl;
         vertexStorage.depthRemap = {vertex.depthRemapMode};
+        vertexStorage.pointList = vertex.pointList;
+        vertexStorage.pointSize = vertex.pointSize;
+        vertexStorage.pointSizeMin = vertex.pointSizeMin;
+        vertexStorage.pointSizeMax = vertex.pointSizeMax;
+        vertexStorage.instanceStepRate = vertex.instanceStepRate;
         vertexStorage.fetchExternal = false;
         vertexStorage.fetchAttribReg = static_cast<int>(vertex.fetchAttribReg);
         vertexStorage.fetchBufferReg = static_cast<int>(vertex.fetchBufferReg);
@@ -217,6 +258,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
             target.instancePatches = tessellation->instancePatches;
             target.drawParameters = tessellation->drawParameters;
             target.mergedHull = tessellation->mergedHull;
+            target.geometryItemDwords = stage == ShaderStageKind::TessellationEvaluation && mesh != nullptr ? mesh->esgsItemSize : 0u;
         }
         if (stage == ShaderStageKind::Mesh) {
             _validateMesh(mesh);
@@ -235,6 +277,9 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
             target.provokingVertex = mesh->provokingVertex;
             target.esgsItemSize = mesh->esgsItemSize;
             target.outputPrimitiveSize = mesh->outputPrimitiveSize;
+            target.verticesPerPrimitive = mesh->verticesPerPrimitive != 0u ? mesh->verticesPerPrimitive : mesh->outputPrimitiveSize;
+            if (target.outputPrimitiveSize == 1u) vertexStorage.pointList = true;
+            target.capturedInput = tessellation != nullptr;
         }
         ShaderStageInputInfo result;
         result.vertex = &vertexStorage;

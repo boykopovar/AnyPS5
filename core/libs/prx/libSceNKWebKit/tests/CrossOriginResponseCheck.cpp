@@ -1,0 +1,439 @@
+#include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler;
+using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtable;
+using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
+using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
+using NKWebKit::WtfAbi::ExpectedVoidString;
+using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
+
+static void Check(bool value, int line) {
+    if (!value) {
+        std::fprintf(stderr, "passesAccessControlCheck check failed at line %d\n", line);
+        std::abort();
+    }
+}
+#define Require(value) Check((value), __LINE__)
+
+static const std::u16string wildcardMessage = u"Cannot use wildcard in Access-Control-Allow-Origin when credentials flag is true.";
+static const std::u16string severalOriginsMessage = u"Access-Control-Allow-Origin cannot contain more than one origin.";
+static const std::u16string credentialsMessage = u"Credentials flag is true, but Access-Control-Allow-Credentials is not \"true\".";
+
+static std::u16string OriginMessage(std::u16string_view origin, std::u16string_view statusCode) {
+    std::u16string message = u"Origin ";
+    message += origin;
+    message += u" is not allowed by Access-Control-Allow-Origin.";
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return message;
+    message += u" Status code: ";
+    message += statusCode;
+    return message;
+}
+
+static String Text(std::string_view text, bool wide = false) {
+    if (wide) {
+        std::u16string units(text.begin(), text.end());
+        return _ZN3WTF10StringImpl6createEPKDsj(units.data(), static_cast<unsigned>(units.size()));
+    }
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+}
+
+static std::u16string Contents(const StringImpl* impl) {
+    if (!impl) return {};
+    if (impl->hashAndFlags & 4) {
+        const auto* bytes = static_cast<const unsigned char*>(impl->data);
+        return {bytes, bytes + impl->length};
+    }
+    return {static_cast<const char16_t*>(impl->data), impl->length};
+}
+
+struct Response : ProgramResponse {
+    void Set(HTTPHeaderName name, std::string_view value, bool wide = false) {
+        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&Head(), name, Text(value, wide));
+    }
+
+    void AllowOrigin(std::string_view value, bool wide = false) {
+        Set(HTTPHeaderName::AccessControlAllowOrigin, value, wide);
+    }
+
+    void AllowCredentials(std::string_view value, bool wide = false) {
+        Set(HTTPHeaderName::AccessControlAllowCredentials, value, wide);
+    }
+};
+
+static ProgramOrigin Origin(std::string_view protocol, std::string_view host, std::optional<std::uint16_t> port = std::nullopt, bool wide = false) {
+    return ProgramOrigin(Text(protocol, wide), Text(host, wide), port);
+}
+
+static int enabledCalls = 0;
+static bool enabledAnswer = true;
+
+static void APS5_VABI IgnoreDestructor(CrossOriginAccessControlCheckDisabler*) {
+}
+
+static bool APS5_VABI CountingEnabled(const CrossOriginAccessControlCheckDisabler*) {
+    ++enabledCalls;
+    return enabledAnswer;
+}
+
+static const CrossOriginAccessControlCheckDisablerVtable countingVtable{&IgnoreDestructor, &IgnoreDestructor, &CountingEnabled};
+
+static CrossOriginAccessControlCheckDisabler Disabler(bool answer) {
+    enabledCalls = 0;
+    enabledAnswer = answer;
+    return CrossOriginAccessControlCheckDisabler{&countingVtable, !answer};
+}
+
+static ExpectedVoidString Run(const Response& response, StoredCredentialsPolicy policy, const ProgramOrigin& origin,
+                              const CrossOriginAccessControlCheckDisabler* disabler = nullptr) {
+    return _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
+        &response.Head(), policy, origin.Get(), disabler);
+}
+
+static bool Passes(const ExpectedVoidString& result) {
+    return result.hasValue;
+}
+
+static bool Fails(const ExpectedVoidString& result, std::u16string_view message) {
+    return !result.hasValue && result.error && result.error->refCount == 2 && Contents(result.error) == message;
+}
+
+static bool Is8Bit(const ExpectedVoidString& result) {
+    return result.error && (result.error->hashAndFlags & 4);
+}
+
+template<typename TFunction>
+static bool ThrowsInvalidArgument(TFunction&& function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+static constexpr auto doNotUse = StoredCredentialsPolicy::DoNotUse;
+static constexpr auto use = StoredCredentialsPolicy::Use;
+static constexpr auto ephemeralStateless = StoredCredentialsPolicy::EphemeralStateless;
+
+static void TestWildcard() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response response;
+    response.AllowOrigin("*");
+    Require(Passes(Run(response, doNotUse, origin)));
+    Require(Fails(Run(response, use, origin), wildcardMessage));
+    Require(Is8Bit(Run(response, use, origin)));
+    Require(Fails(Run(response, ephemeralStateless, origin), wildcardMessage));
+    Require(Fails(Run(response, static_cast<StoredCredentialsPolicy>(7), origin), wildcardMessage));
+
+    response.AllowCredentials("true");
+    Require(Fails(Run(response, use, origin), wildcardMessage));
+
+    Response wide;
+    wide.AllowOrigin("*", true);
+    Require(Passes(Run(wide, doNotUse, origin)));
+    Require(Fails(Run(wide, use, origin), wildcardMessage));
+
+    for (const char* almost : {" *", "* ", "**", ""}) {
+        Response other;
+        other.AllowOrigin(almost);
+        Require(Fails(Run(other, doNotUse, origin), OriginMessage(u"https://example.com", u"0")));
+    }
+}
+
+static void TestWildcardSkipsTheOrigin() {
+    Response response;
+    response.AllowOrigin("*");
+    StringImpl oversized{4, std::numeric_limits<std::int32_t>::max(), "a", 4};
+    const ProgramOrigin broken(Text("https"), String(&oversized));
+    Require(Passes(Run(response, doNotUse, broken)));
+    bool rejected = false;
+    try {
+        Run(response, use, broken);
+    } catch (const std::length_error&) {
+        rejected = true;
+    }
+    Require(rejected);
+}
+
+static void TestDisabler() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response response;
+    response.AllowOrigin("*");
+
+    auto enabled = Disabler(true);
+    Require(Fails(Run(response, use, origin, &enabled), wildcardMessage));
+    Require(enabledCalls == 1);
+
+    auto disabled = Disabler(false);
+    Require(Passes(Run(response, use, origin, &disabled)));
+    Require(enabledCalls == 1);
+
+    auto ephemeral = Disabler(false);
+    Require(Passes(Run(response, ephemeralStateless, origin, &ephemeral)));
+    Require(enabledCalls == 1);
+
+    auto unused = Disabler(true);
+    Require(Passes(Run(response, doNotUse, origin, &unused)));
+    Require(enabledCalls == 0);
+
+    Response mismatch;
+    mismatch.AllowOrigin("https://other.example");
+    auto ignored = Disabler(false);
+    Require(Fails(Run(mismatch, use, origin, &ignored), OriginMessage(u"https://example.com", u"0")));
+    Require(enabledCalls == 1);
+
+    Response match;
+    match.AllowOrigin("https://example.com");
+    auto credentials = Disabler(false);
+    Require(Fails(Run(match, use, origin, &credentials), credentialsMessage));
+    Require(enabledCalls == 1);
+
+    auto& singleton = _ZN7WebCore37CrossOriginAccessControlCheckDisabler9singletonEv();
+    Require(Fails(Run(response, use, origin, &singleton), wildcardMessage));
+    _ZN7WebCore37CrossOriginAccessControlCheckDisabler39setCrossOriginAccessControlCheckEnabledEb(&singleton, false);
+    Require(Passes(Run(response, use, origin, &singleton)));
+    _ZN7WebCore37CrossOriginAccessControlCheckDisabler39setCrossOriginAccessControlCheckEnabledEb(&singleton, true);
+    Require(Fails(Run(response, use, origin, &singleton), wildcardMessage));
+}
+
+static void TestOriginComparison() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response match;
+    match.AllowOrigin("https://example.com");
+    Require(Passes(Run(match, doNotUse, origin)));
+    Require(Passes(Run(match, ephemeralStateless, origin)));
+
+    Response wideHeader;
+    wideHeader.AllowOrigin("https://example.com", true);
+    Require(Passes(Run(wideHeader, doNotUse, origin)));
+
+    const ProgramOrigin wideOrigin = Origin("https", "example.com", std::nullopt, true);
+    Require(Passes(Run(match, doNotUse, wideOrigin)));
+
+    const ProgramOrigin withPort = Origin("http", "example.com", std::uint16_t{8080});
+    Response port;
+    port.AllowOrigin("http://example.com:8080");
+    Require(Passes(Run(port, doNotUse, withPort)));
+    Require(Fails(Run(port, doNotUse, origin), OriginMessage(u"https://example.com", u"0")));
+    Require(Fails(Run(match, doNotUse, withPort), OriginMessage(u"http://example.com:8080", u"0")));
+
+    for (const char* other : {"HTTPS://EXAMPLE.COM", "https://example.com/", " https://example.com", "https://example.com ", "https://example.co",
+                              "https://other.example", "null", ""}) {
+        Response response;
+        response.AllowOrigin(other);
+        Require(Fails(Run(response, doNotUse, origin), OriginMessage(u"https://example.com", u"0")));
+        Require(Fails(Run(response, use, origin), OriginMessage(u"https://example.com", u"0")));
+    }
+
+    Response absent;
+    Require(Fails(Run(absent, doNotUse, origin), OriginMessage(u"https://example.com", u"0")));
+    Require(Is8Bit(Run(absent, doNotUse, origin)));
+    const auto wideMessage = Run(absent, doNotUse, wideOrigin);
+    Require(Fails(wideMessage, OriginMessage(u"https://example.com", u"0")));
+    Require(!Is8Bit(wideMessage));
+}
+
+static void TestSeveralOrigins() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    for (const char* list : {"https://a.example, https://example.com", "https://example.com,https://example.com", ",", "*,*", "https://example.com,"}) {
+        Response response;
+        response.AllowOrigin(list);
+        Require(Fails(Run(response, doNotUse, origin), severalOriginsMessage));
+        Require(Fails(Run(response, use, origin), severalOriginsMessage));
+        Require(Is8Bit(Run(response, use, origin)));
+    }
+    Response wide;
+    wide.AllowOrigin("https://a.example,https://b.example", true);
+    Require(Fails(Run(wide, doNotUse, origin), severalOriginsMessage));
+}
+
+static void TestOpaqueAndFileOrigins() {
+    const ProgramOrigin opaque(OpaqueOriginIdentifier{1, 2});
+    Response null;
+    null.AllowOrigin("null");
+    Require(Passes(Run(null, doNotUse, opaque)));
+    Response other;
+    other.AllowOrigin("https://example.com");
+    Require(Fails(Run(other, doNotUse, opaque), OriginMessage(u"null", u"0")));
+
+    ProgramOrigin file = Origin("file", "");
+    Response fileHeader;
+    fileHeader.AllowOrigin("file://");
+    Require(Passes(Run(fileHeader, doNotUse, file)));
+    Require(Fails(Run(null, doNotUse, file), OriginMessage(u"file://", u"0")));
+    file.Edit([](auto& origin) { origin.enforcesFilePathSeparation = true; });
+    Require(Passes(Run(null, doNotUse, file)));
+    Require(Fails(Run(fileHeader, doNotUse, file), OriginMessage(u"null", u"0")));
+}
+
+static void TestEmptyOrigin() {
+    const ProgramOrigin empty = Origin("", "");
+    const bool isWebKit610 = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610;
+    const std::u16string_view text = isWebKit610 ? u"://" : u"";
+    Response absent;
+    Require(Passes(Run(absent, doNotUse, empty)) != isWebKit610);
+    Response same;
+    if (isWebKit610) same.AllowOrigin("://");
+    Require(Passes(Run(same, doNotUse, empty)));
+    Require(Fails(Run(same, use, empty), credentialsMessage));
+    Response present;
+    present.AllowOrigin("https://example.com");
+    const auto result = Run(present, doNotUse, empty);
+    Require(Fails(result, OriginMessage(text, u"0")));
+    Require(Is8Bit(result));
+    Response emptyHeader;
+    emptyHeader.AllowOrigin("");
+    Require(Fails(Run(emptyHeader, doNotUse, empty), OriginMessage(text, u"0")));
+}
+
+static void TestCredentials() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response response;
+    response.AllowOrigin("https://example.com");
+    Require(Fails(Run(response, use, origin), credentialsMessage));
+    Require(Is8Bit(Run(response, use, origin)));
+    Require(Passes(Run(response, doNotUse, origin)));
+
+    for (const char* value : {"True", "TRUE", "true ", " true", "1", "false", ""}) {
+        response.AllowCredentials(value);
+        Require(Fails(Run(response, use, origin), credentialsMessage));
+        Require(Passes(Run(response, doNotUse, origin)));
+        Require(Passes(Run(response, ephemeralStateless, origin)));
+    }
+
+    response.AllowCredentials("true");
+    Require(Passes(Run(response, use, origin)));
+    response.AllowCredentials("true", true);
+    Require(Passes(Run(response, use, origin)));
+}
+
+static void TestStatusCode() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response response;
+    response.AllowOrigin("https://other.example");
+    constexpr std::size_t headSize = sizeof(NKWebKit::WebCoreAbi::ResourceResponseBase);
+    std::memset(response.bytes.data() + headSize, 0xFF, response.bytes.size() - headSize);
+
+    struct Case {
+        short code;
+        const char16_t* text;
+    };
+    for (const Case& item : {Case{0, u"0"}, Case{200, u"200"}, Case{404, u"404"}, Case{258, u"258"}, Case{32767, u"32767"}, Case{-1, u"-1"},
+                             Case{-32768, u"-32768"}}) {
+        response.SetStatus(item.code);
+        Require(Fails(Run(response, doNotUse, origin), OriginMessage(u"https://example.com", item.text)));
+        Require(Fails(Run(response, use, origin), OriginMessage(u"https://example.com", item.text)));
+    }
+}
+
+static void TestReturnedObject() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response response;
+    response.AllowOrigin("*");
+
+    alignas(8) unsigned char storage[48];
+    std::memset(storage, 0xA5, sizeof(storage));
+    auto* passed = new (storage + 16) ExpectedVoidString(Run(response, doNotUse, origin));
+    Require(storage[16 + 8] == 1);
+    for (std::size_t index = 0; index < 16; ++index) Require(storage[index] == 0xA5);
+    for (std::size_t index = 32; index < 48; ++index) Require(storage[index] == 0xA5);
+    passed->~ExpectedVoidString();
+
+    std::memset(storage, 0xA5, sizeof(storage));
+    auto* failed = new (storage + 16) ExpectedVoidString(Run(response, use, origin));
+    Require(storage[16 + 8] == 0);
+    StringImpl* error = nullptr;
+    std::memcpy(&error, storage + 16, sizeof(error));
+    Require(error && error == failed->error);
+    Require(Contents(error) == wildcardMessage);
+    Require(error->refCount == 2);
+    for (std::size_t index = 0; index < 16; ++index) Require(storage[index] == 0xA5);
+    for (std::size_t index = 32; index < 48; ++index) Require(storage[index] == 0xA5);
+
+    {
+        ExpectedVoidString copy(*failed);
+        Require(!copy.hasValue && copy.error == error && error->refCount == 4);
+        ExpectedVoidString moved(std::move(copy));
+        Require(!moved.hasValue && moved.error == error && copy.error == nullptr && error->refCount == 4);
+    }
+    Require(error->refCount == 2);
+    failed->~ExpectedVoidString();
+}
+
+static void TestArgumentsAreLeftAlone() {
+    const String protocol = Text("https");
+    const ProgramOrigin origin(protocol, Text("example.com"));
+    Response response;
+    response.AllowOrigin("https://example.com");
+    response.AllowCredentials("true");
+    const auto& headers = response.Head().httpHeaderFields.common;
+    Require(headers.size == 2);
+    const unsigned originCount = headers.buffer[0].value.impl->refCount;
+    const unsigned credentialsCount = headers.buffer[1].value.impl->refCount;
+    const unsigned protocolCount = protocol.impl->refCount;
+    const auto before = origin.bytes;
+    Require(Passes(Run(response, use, origin)));
+    Require(Fails(Run(response, use, Origin("https", "other.example")), OriginMessage(u"https://other.example", u"0")));
+    Require(headers.size == 2);
+    Require(headers.buffer[0].value.impl->refCount == originCount);
+    Require(headers.buffer[1].value.impl->refCount == credentialsCount);
+    Require(protocol.impl->refCount == protocolCount);
+    Require(origin.bytes == before);
+}
+
+static void TestInvalidArguments() {
+    const ProgramOrigin origin = Origin("https", "example.com");
+    Response response;
+    response.AllowOrigin("*");
+    Require(ThrowsInvalidArgument([&] {
+        _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
+            nullptr, doNotUse, origin.Get(), nullptr);
+    }));
+    Require(ThrowsInvalidArgument([&] {
+        _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
+            &response.Head(), doNotUse, nullptr, nullptr);
+    }));
+    CrossOriginAccessControlCheckDisabler withoutTable{nullptr, false};
+    Require(ThrowsInvalidArgument([&] { Run(response, use, origin, &withoutTable); }));
+    Require(Passes(Run(response, doNotUse, origin, &withoutTable)));
+}
+
+int main() {
+    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestWildcard();
+        TestWildcardSkipsTheOrigin();
+        TestDisabler();
+        TestOriginComparison();
+        TestSeveralOrigins();
+        TestOpaqueAndFileOrigins();
+        TestEmptyOrigin();
+        TestCredentials();
+        TestStatusCode();
+        TestReturnedObject();
+        TestArgumentsAreLeftAlone();
+        TestInvalidArguments();
+    }
+    std::puts("passesAccessControlCheck tests passed");
+    return 0;
+}

@@ -2,9 +2,14 @@
 #define CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 
 #include "Recompiler.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include <algorithm>
+#include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -53,15 +58,28 @@ public:
         append(key, request.context.vertex);
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
+        append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
             hash *= 0x100000001b3ull;
         }
         return hash;
+    }
+
+    static void SealFeatureDigest(SpirvTarget& target) {
+        target.featureDigest = digestFeatures(target.supportedCapabilities, target.supportedExtensions);
+        target.featureDigestSpans = featureSpans(target);
+        target.featureDigestSealed = true;
+    }
+
+    static std::array<std::uint64_t, 2> FeatureDigest(const SpirvTarget& target) {
+        return target.featureDigestSealed && target.featureDigestSpans == featureSpans(target) ? target.featureDigest : digestFeatures(target.supportedCapabilities, target.supportedExtensions);
     }
 
     // A 64-bit hash of the code, two dwords per step; collisions are resolved by comparing the code.
@@ -79,6 +97,7 @@ public:
 
 private:
     static void appendInterface(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (NanSpeculationSuppressed(request.shader.codeAddress)) append(key, 0x6e616e73757070ull);
         append(key, request.context.waveSize);
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
@@ -87,9 +106,12 @@ private:
         append(key, request.context.vertex);
         append(key, request.context.floatMode);
         append(key, request.context.convertedSamples);
+        append(key, request.context.layerRowSamples);
+        append(key, request.gcnGuestShaders.value_or(GcnGuestShaders()));
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         append(key, request.target);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
@@ -99,18 +121,29 @@ private:
     static void appendFallbacks(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         append(key, request.context.linkedCallFallbacks.size());
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
+        append(key, request.context.splitState.size());
+        for (const auto word : request.context.splitState) append(key, word);
+        append(key, request.context.liftedOffsets.size());
+        for (const auto programCounter : request.context.liftedOffsets) append(key, programCounter);
     }
 
     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
         if (request.shader.stage == ShaderStage::Fragment) {
             append(key, request.graphics && request.graphics->mesh);
+            if (request.graphics && request.graphics->emulateBarycentrics) append(key, 0x62617279ull);
+            return;
+        }
+        const auto* mesh = request.graphics && request.graphics->mesh ? &*request.graphics->mesh : nullptr;
+        if (request.shader.stage == ShaderStage::TessellationEvaluation && mesh != nullptr) {
+            append(key, mesh->esgsItemSize);
             return;
         }
         if (request.shader.stage != ShaderStage::Mesh) return;
-        const auto* mesh = request.graphics && request.graphics->mesh ? &*request.graphics->mesh : nullptr;
         append(key, mesh != nullptr);
         if (mesh == nullptr) return;
-        for (const auto value : {mesh->inputPrimitive, mesh->primitivesPerGroup, mesh->verticesPerGroup, mesh->maxVertices, mesh->maxPrimitives, mesh->threadsPerGroup, mesh->ldsSizeDwords, mesh->provokingVertex, mesh->esgsItemSize, mesh->outputPrimitiveSize}) append(key, value);
+        for (const auto value : {mesh->inputPrimitive, mesh->primitivesPerGroup, mesh->verticesPerGroup, mesh->maxVertices, mesh->maxPrimitives, mesh->threadsPerGroup, mesh->ldsSizeDwords, mesh->provokingVertex, mesh->esgsItemSize, mesh->outputPrimitiveSize, mesh->verticesPerPrimitive}) append(key, value);
+        if (request.graphics->tessellation) append(key, 0x63617074ull);
+        append(key, request.graphics->meshLayerLocation);
         const auto& barycentrics = request.graphics->meshBarycentrics;
         append(key, barycentrics.has_value());
         if (!barycentrics.has_value()) return;
@@ -123,6 +156,10 @@ private:
             append(key, parameter.sourceLocation);
             append(key, parameter.perVertex);
         }
+    }
+
+    static void appendImageSelectors(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (request.graphics && request.graphics->specializedImageSelectors) append(key, 0x73656c6563746f72ull);
     }
 
     static void appendTessellation(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -180,6 +217,8 @@ private:
         append(key, value.threadIdComponentCount);
         append(key, value.PartialGroups());
         append(key, value.scratchDwords);
+        append(key, value.granulatedVgprCount);
+        append(key, value.sharedVgprBlocks);
     }
 
     static void append(std::vector<std::uint64_t>& key, const ShaderPixelStageInfo& value) {
@@ -202,6 +241,10 @@ private:
         append(key, value.linearCentroid);
         append(key, value.pixelKillEnable);
         append(key, value.depthExportEnable);
+        if (value.depthExportEnable) {
+            append(key, std::bit_cast<std::uint32_t>(value.depthExportMin));
+            append(key, std::bit_cast<std::uint32_t>(value.depthExportMax));
+        }
         append(key, value.sampleMaskExportEnable);
         append(key, value.earlyZ);
         append(key, value.executeOnNoop);
@@ -211,12 +254,38 @@ private:
         append(key, value.stencilRefExportEnable);
         append(key, value.stencilOperationValueExport);
         append(key, value.ditheredAlphaToCoverage);
-        append(key, value.quadPixelMask);
+        append(key, value.ditheredAlphaSamples);
+        append(key, static_cast<std::uint8_t>(value.singleSampleDither));
+        append(key, value.RuntimeQuadPixelMask() ? std::uint8_t{0} : value.quadPixelMask);
         append(key, value.quadSampleMask);
         append(key, value.iteratesSamples);
         append(key, value.positionLocation);
         append(key, value.sampleLocations);
         append(key, value.targetOutputMode);
+        append(key, value.targetMerges.size());
+        for (const auto& merge : value.targetMerges) {
+            append(key, merge.target);
+            append(key, merge.mask);
+            append(key, merge.samples);
+            append(key, merge.packing);
+            append(key, merge.blendControl);
+            append(key, merge.layered);
+            append(key, merge.firstSlice);
+            append(key, merge.lastSlice);
+            append(key, merge.depthStencilWrites);
+            append(key, merge.depthStencilTests);
+            if (!merge.blend.enabled) continue;
+            const auto& blend = merge.blend;
+            append(key, blend.snorm);
+            append(key, blend.colorSource);
+            append(key, blend.colorDestination);
+            append(key, blend.colorOperation);
+            append(key, blend.alphaSource);
+            append(key, blend.alphaDestination);
+            append(key, blend.alphaOperation);
+            append(key, blend.writeMask);
+            append(key, blend.constants);
+        }
         append(key, value.sampleOrder);
     }
 
@@ -233,6 +302,11 @@ private:
         append(key, value.fetchEmbedded);
         append(key, value.paClVsOutCntl);
         append(key, value.depthRemapMode);
+        append(key, value.pointList);
+        append(key, std::bit_cast<std::uint32_t>(value.pointSize));
+        append(key, std::bit_cast<std::uint32_t>(value.pointSizeMin));
+        append(key, std::bit_cast<std::uint32_t>(value.pointSizeMax));
+        append(key, value.instanceStepRate);
         if (value.resourcesNum > value.resources.size()) throw std::runtime_error("Shader cache: invalid vertex resource count");
         append(key, value.resourcesNum);
         for (std::uint32_t i = 0; i < value.resourcesNum; ++i) {
@@ -255,6 +329,12 @@ private:
         append(key, value.outputPerPrimitiveGranularity);
     }
 
+    static void append(std::vector<std::uint64_t>& key, const DescriptorTargetLimits& value) {
+        for (const auto limit : {value.stageResources, value.stageStorageBuffers, value.stageSampledImages, value.stageStorageImages, value.stageSamplers, value.setStorageBuffers, value.setSampledImages, value.setStorageImages, value.setSamplers, value.imageTable, value.storageTable, value.samplerTable}) append(key, limit);
+        for (const auto limit : {value.heapSamplers, value.heapSampledImages, value.heapStorageImages, value.afterBindStageResources, value.afterBindStageStorageBuffers, value.afterBindStageSampledImages, value.afterBindStageStorageImages, value.afterBindStageSamplers, value.afterBindSetStorageBuffers, value.afterBindSetSampledImages, value.afterBindSetStorageImages, value.afterBindSetSamplers}) append(key, limit);
+        append(key, value.missingPlaceholderHeaps);
+    }
+
     static void append(std::vector<std::uint64_t>& key, const TessellationTargetLimits& value) {
         append(key, value.maxPatchSize);
         append(key, value.maxControlPerVertexInputComponents);
@@ -265,13 +345,44 @@ private:
         append(key, value.maxEvaluationOutputComponents);
     }
 
+    static std::array<std::uintptr_t, 4> featureSpans(const SpirvTarget& target) {
+        return {reinterpret_cast<std::uintptr_t>(target.supportedCapabilities.data()), target.supportedCapabilities.size(), reinterpret_cast<std::uintptr_t>(target.supportedExtensions.data()), target.supportedExtensions.size()};
+    }
+
+    static std::array<std::uint64_t, 2> digestFeatures(std::span<const std::uint32_t> capabilities, std::span<const std::string_view> extensions) {
+        std::uint64_t low = 0xcbf29ce484222325ull;
+        std::uint64_t high = 0x6a09e667f3bcc909ull;
+        const auto mix = [&](std::uint64_t value) {
+            low = (low ^ value) * 0x100000001b3ull;
+            high = (high ^ (value * 0x9e3779b97f4a7c15ull)) * 0xff51afd7ed558ccdull;
+            high ^= high >> 29u;
+        };
+        mix(capabilities.size());
+        for (const auto capability : capabilities) mix(capability);
+        mix(extensions.size());
+        for (const auto extension : extensions) {
+            mix(extension.size());
+            for (std::size_t offset = 0; offset < extension.size(); offset += sizeof(std::uint64_t)) {
+                std::uint64_t chunk = 0;
+                std::memcpy(&chunk, extension.data() + offset, std::min(sizeof(std::uint64_t), extension.size() - offset));
+                mix(chunk);
+            }
+        }
+        return {low, high};
+    }
+
+    static void appendFeatureDigest(std::vector<std::uint64_t>& key, const SpirvTarget& target) {
+        const auto digest = FeatureDigest(target);
+        key.push_back(digest[0]);
+        key.push_back(digest[1]);
+    }
+
     static void append(std::vector<std::uint64_t>& key, const SpirvTarget& value) {
         append(key, value.vulkanVersion);
         append(key, value.spirvVersion);
         append(key, value.subgroupSize);
         append(key, value.bdaAbiVersion);
-        append(key, value.supportedCapabilities);
-        append(key, value.supportedExtensions);
+        appendFeatureDigest(key, value);
         append(key, value.fragmentShaderBarycentricEnabled);
         append(key, value.maxWorkgroupSize);
         append(key, value.maxWorkgroupInvocations);
@@ -279,19 +390,63 @@ private:
         append(key, value.mesh);
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
+        if (value.texelOffsetLimits != TexelOffsetLimits{}) {
+            for (const auto limit : {value.texelOffsetLimits.minSample, value.texelOffsetLimits.maxSample, value.texelOffsetLimits.minGather, value.texelOffsetLimits.maxGather}) append(key, static_cast<std::uint32_t>(limit));
+            append(key, std::bit_cast<std::uint32_t>(value.texelOffsetLimits.maxLodBias));
+        }
         append(key, value.srgbDecodeFormats);
+        append(key, value.storageReadFormats);
+        append(key, value.maxImageArrayLayers);
         append(key, value.narrowSubgroupClock);
+        append(key, value.fragmentBarycentricBuiltins);
+        append(key, value.barycentricBuiltinsReadFragCoord);
         append(key, value.float64DenormPreserve);
         append(key, value.depthRangeRemap);
         append(key, value.registrationModules);
         append(key, value.registrationWordLimit);
         append(key, value.vertexSubgroups);
+        append(key, value.tessellationEvaluationSubgroups);
+        append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
+        append(key, value.coupledF16F64Denorms);
         append(key, value.spannedWaves);
+        append(key, value.spannedAnySubgroup);
+        append(key, value.windowSelects);
+        append(key, value.splitWaveGroups);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
         append(key, value.waveLdsMemoryBarriers);
         append(key, value.float32DenormPreserve);
+        append(key, value.exactRobustLoads);
+        append(key, value.fusedExactArithmetic);
+        append(key, value.fmaFloat16);
+        append(key, value.fmaFloat32);
+        append(key, value.largePixelFunctionLdsBuffer);
+        append(key, value.pixelFunctionStorageDwords);
+        append(key, value.deviceScopeLdsMemoryBarriers);
+        append(key, value.ldsLockFences);
+        append(key, value.deviceAtomicWorkgroupMemoryBarriers);
+        append(key, value.meshWindowBuffer);
+        append(key, value.hostInterpolationFirst);
+        append(key, value.shaderImageMinLod);
+        append(key, value.nullDescriptor);
+        append(key, value.float16WidenNans);
+        append(key, value.float16NarrowNans);
+        append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
+        append(key, value.meshInlineFunctions);
+        append(key, value.spannedShuffleThroughMemory);
+        append(key, value.spannedUnreachableStays);
+        append(key, value.spannedUnreachableVerify);
+        append(key, value.bindlessImages);
+        append(key, value.bindlessFragmentSubgroups);
+        append(key, value.twoLaneSpanReadInline);
+        if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.laneReadShuffle);
+        if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
+        append(key, value.allowBdaLookupUnroll);
+        append(key, value.inlineNanRepairs);
+        append(key, value.sharedInt64Atomics);
     }
 };
 

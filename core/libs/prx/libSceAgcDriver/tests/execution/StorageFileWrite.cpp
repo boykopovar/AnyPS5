@@ -1,3 +1,6 @@
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -11,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -35,27 +39,6 @@
 #endif
 
 class FileStream;
-struct GuestIovec { void* base; std::size_t length; };
-
-extern "C" {
-int APS5_VABI sceKernelOpen(const char*, int, std::uint16_t);
-int APS5_VABI sceKernelClose(int);
-std::int64_t APS5_VABI sceKernelWrite(int, const void*, std::size_t);
-std::int64_t APS5_VABI sceKernelPwrite(int, const void*, std::size_t, std::int64_t);
-std::int64_t APS5_VABI sceKernelWritev(int, const GuestIovec*, int);
-std::int64_t APS5_VABI sceKernelPwritev(int, const GuestIovec*, int, std::int64_t);
-std::int64_t APS5_VABI write_nid_postfix(int, const char*, std::int64_t);
-std::int64_t APS5_VABI _write_nid_postfix(int, const void*, std::size_t);
-std::int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int, const void*, std::size_t, std::int64_t);
-std::int64_t APS5_VABI writev_nid_postfix(int, const GuestIovec*, int);
-std::int64_t APS5_VABI pwritev_nid_postfix(int, const GuestIovec*, int, std::int64_t);
-int APS5_VABI sceKernelAioSubmitWriteCommands(KernelAioRwRequest*, std::int32_t, std::int32_t, std::int32_t*);
-int APS5_VABI sceKernelAioSubmitWriteCommandsMultiple(KernelAioRwRequest*, std::int32_t, std::int32_t, std::int32_t*);
-int APS5_VABI sceKernelAioDeleteRequest(std::int32_t, std::int32_t*);
-FileStream* APS5_VABI fopen_nid_postfix(const char*, const char*);
-std::size_t APS5_VABI fwrite_nid_postfix(const void*, std::size_t, std::size_t, FileStream*);
-int APS5_VABI fclose_nid_postfix(FileStream*);
-}
 
 namespace {
 
@@ -192,17 +175,14 @@ bool CheckWrite(Api api, const char* name, GuestSurface& surface, GuestSurface& 
     const auto hold = ProduceHeld(surface, unrelated);
     OutputFile file;
     auto* source = surface.Data() + SourceOffset;
-    const std::array<GuestIovec, 4> vectors{{{source, 111}, {nullptr, 0}, {source + 111, 65537}, {source + 65648, TransferBytes - 65648}}};
+    const std::array<KernelIovec, 4> vectors{{{source, 111}, {nullptr, 0}, {source + 111, 65537}, {source + 65648, TransferBytes - 65648}}};
     const bool positioned = api == Api::Pwrite || api == Api::PosixPwrite || api == Api::Pwritev || api == Api::PosixPwritev || api == Api::Aio || api == Api::AioMultiple;
     if (api == Api::Fwrite) {
         auto* stream = fopen_nid_postfix(file.Name().c_str(), "wb");
         Require(stream != nullptr, "file write: cannot open the stdio output");
         Require(fwrite_nid_postfix(source, 0, 7, stream) == 0, "file write: zero-sized fwrite failed");
         Require(fwrite_nid_postfix(source, 5, 0, stream) == 0, "file write: zero-count fwrite failed");
-        bool overflow = false;
-        try { fwrite_nid_postfix(source, std::numeric_limits<std::size_t>::max(), 2, stream); }
-        catch (const std::overflow_error&) { overflow = true; }
-        Require(overflow, "file write: fwrite byte count overflow was accepted");
+        Require(fwrite_nid_postfix(source, std::numeric_limits<std::size_t>::max(), 2, stream) == 0, "file write: fwrite byte count overflow was accepted");
         Require(AgcDriver::Graphics::StorageTexture::FindPending(reinterpret_cast<std::uintptr_t>(surface.Data()), SurfaceBytes) != nullptr, "file write: an empty or overflowing fwrite flushed its source");
         const auto written = fwrite_nid_postfix(source, 5, TransferBytes / 5, stream);
         Require(fclose_nid_postfix(stream) == 0, "file write: cannot close the stdio output");
@@ -237,7 +217,7 @@ bool CheckWrite(Api api, const char* name, GuestSurface& surface, GuestSurface& 
             KernelAioResult result{};
             KernelAioRwRequest request{FileOffset, TransferBytes, source, &result, output};
             std::int32_t id = 0;
-            Require((api == Api::Aio ? sceKernelAioSubmitWriteCommands(&request, 1, 0, &id) : sceKernelAioSubmitWriteCommandsMultiple(&request, 1, 0, &id)) == 0, "file write: AIO submission failed");
+            Require((api == Api::Aio ? sceKernelAioSubmitWriteCommands(&request, 1, 1, &id) : sceKernelAioSubmitWriteCommandsMultiple(&request, 1, 1, &id)) == 0, "file write: AIO submission failed");
             std::int32_t removed = -1;
             Require(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0, "file write: AIO deletion failed");
             Require(result.state == 3, "file write: AIO did not complete");
@@ -287,38 +267,38 @@ void CheckConcurrentFlushWait(GuestSurface& surface) {
         try { AgcDriver::Graphics::StorageTexture::FlushPending(address, SurfaceBytes, nullptr, "concurrent flush test"); }
         catch (...) { flushFailure = std::current_exception(); }
     });
+    auto& gpu = AgcDriver::GuestMemory::GpuMutex();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) != nullptr && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-    const bool taken = AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) == nullptr;
+    while (gpu.Waiters() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool blocked = gpu.Waiters() != 0;
+    const bool keptPending = AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) != nullptr;
     std::vector<std::byte> seen(SurfaceBytes);
     std::atomic<bool> readDone = false;
     std::exception_ptr readFailure;
-    std::thread reader;
-    if (taken) {
-        reader = std::thread([&] {
-            try {
-                AgcDriver::Graphics::StorageTexture::FlushPending(address, SurfaceBytes, nullptr, "concurrent read test");
-                AgcDriver::GuestMemory::Read(address, seen);
-            } catch (...) {
-                readFailure = std::current_exception();
-            }
-            readDone.store(true, std::memory_order_release);
-            changed.notify_all();
-        });
+    std::thread reader([&] {
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(address, SurfaceBytes, nullptr, "concurrent read test");
+            AgcDriver::GuestMemory::Read(address, seen);
+        } catch (...) {
+            readFailure = std::current_exception();
+        }
+        readDone.store(true, std::memory_order_release);
+        changed.notify_all();
+    });
+    {
         std::unique_lock lock(mutex);
         changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return readDone.load(std::memory_order_acquire); });
-        releaseGpu = true;
-    } else {
-        std::lock_guard lock(mutex);
         releaseGpu = true;
     }
     changed.notify_all();
     holder.join();
     flusher.join();
-    if (reader.joinable()) reader.join();
-    Require(taken, "file write: concurrent flush did not take the pending image");
+    reader.join();
+    Require(blocked, "file write: the concurrent flush never waited for the GPU mutex");
+    Require(keptPending, "file write: a flush waiting for the GPU mutex took the image out of the pending registry");
     if (flushFailure != nullptr) std::rethrow_exception(flushFailure);
     if (readFailure != nullptr) std::rethrow_exception(readFailure);
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(address, SurfaceBytes) == nullptr, "file write: the image is still pending after both flushes");
     Require(std::any_of(seen.begin(), seen.end(), [](std::byte value) { return value != std::byte{}; }), "file write: concurrent guest read returned before an overlapping image was stored");
 }
 
@@ -326,8 +306,8 @@ void CheckShutdownAndGuard() {
     OutputFile file;
     std::vector<std::byte> source(TransferBytes, std::byte{0x5a});
     AgcDriver::GuestMemory::SetFlushHook(nullptr);
-    AgcDriver::GuestMemory::SetReadGuard([](std::uint64_t, std::size_t) { throw std::runtime_error("file source read guard"); });
     const auto descriptor = file.Open();
+    AgcDriver::GuestMemory::SetReadGuard([](std::uint64_t, std::size_t) { throw std::runtime_error("file source read guard"); });
     bool refused = false;
     try { sceKernelWrite(descriptor, source.data(), source.size()); }
     catch (const std::runtime_error& error) { refused = std::string(error.what()) == "file source read guard"; }
@@ -341,6 +321,11 @@ void CheckShutdownAndGuard() {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+    setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();

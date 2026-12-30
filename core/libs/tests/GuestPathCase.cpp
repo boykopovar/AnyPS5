@@ -1,3 +1,5 @@
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -7,21 +9,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
-
-extern "C" {
-int APS5_VABI sceKernelOpen(const char*, int, std::uint16_t);
-int APS5_VABI sceKernelClose(int);
-std::int64_t APS5_VABI sceKernelRead(int, void*, std::size_t);
-std::int64_t APS5_VABI sceKernelWrite(int, const void*, std::size_t);
-int APS5_VABI sceKernelStat(const char*, FileStat*);
-int APS5_VABI chdir_nid_postfix(const char*);
-int APS5_VABI access_nid_postfix(const char*, int);
-int APS5_VABI rename_nid_postfix(const char*, const char*);
-int APS5_VABI remove_nid_postfix(const char*);
-FileStream* APS5_VABI fopen_nid_postfix(const char*, const char*);
-std::size_t APS5_VABI fread_nid_postfix(void*, std::size_t, std::size_t, FileStream*);
-int APS5_VABI fclose_nid_postfix(FileStream*);
-}
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -63,6 +50,15 @@ int main() {
     Require(sceKernelOpen("data/nested/missing", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
     AddPathAlias_nid_no_patch("case-mount", (directory / "Data").string().c_str());
     CheckRead("/CASE-MOUNT/settings.INI", 'x');
+    const auto data = directory / "Data";
+    Require(ResolvePath_nid_no_patch("/case-mount/Absent.bin").native() == (data / "Absent.bin").native());
+    Require(ResolvePath_nid_no_patch("/case-mount/Absent/Deeper/File.bin").native() == (data / "Absent" / "Deeper" / "File.bin").native());
+    Require(ResolvePath_nid_no_patch("/case-mount/Nested/Absent.bin").native() == (data / "Nested" / "Absent.bin").native());
+    Require(ResolvePath_nid_no_patch("/case-mount/Absent/").native() == (data / "Absent" / "").native());
+    { std::ofstream file(data / "Absent.bin"); file << 'l'; }
+    CheckRead("/case-mount/ABSENT.BIN", 'l');
+    std::filesystem::remove(data / "Absent.bin");
+    Require(access_nid_postfix("/case-mount/absent.bin", 0) == -1);
     Require(access_nid_postfix("/case-mount-other/Settings.ini", 0) == -1);
     BlockPathAlias_nid_no_patch("CASE-MOUNT");
     Require(access_nid_postfix("/case-mount/settings.ini", 0) == -1);
@@ -73,13 +69,13 @@ int main() {
 #ifndef _WIN32
     std::filesystem::create_directory_symlink("Data", directory / "Linked");
     CheckRead("linked/SETTINGS.INI", 'x');
-    { std::ofstream file(directory / "Data" / "SETTINGS.INI"); file << 'z'; }
-    CheckRead("Data/Settings.ini", 'x');
-    CheckRead("Data/SETTINGS.INI", 'z');
-    bool ambiguous = false;
-    try { CheckRead("data/settings.ini", 'x'); } catch (const std::runtime_error&) { ambiguous = true; }
-    Require(ambiguous);
-    std::filesystem::remove(directory / "Data" / "SETTINGS.INI");
+    if (!std::filesystem::exists(directory / "Data" / "SETTINGS.INI")) {
+        { std::ofstream file(directory / "Data" / "SETTINGS.INI"); file << 'z'; }
+        CheckRead("Data/Settings.ini", 'x');
+        CheckRead("Data/SETTINGS.INI", 'z');
+        Require(sceKernelOpen("data/settings.ini", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
+        std::filesystem::remove(directory / "Data" / "SETTINGS.INI");
+    }
     std::filesystem::remove(directory / "Data" / "Settings.ini");
     { std::ofstream file(directory / "Data" / "SETTINGS.ini"); file << 'n'; }
     CheckRead("data/settings.ini", 'n');

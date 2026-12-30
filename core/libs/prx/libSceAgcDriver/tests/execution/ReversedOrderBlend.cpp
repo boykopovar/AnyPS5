@@ -41,6 +41,8 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 using Color = std::array<float, 4>;
 
+constexpr Color BlendConstants{0.5f, 0.25f, 0.75f, 0.625f};
+
 constexpr std::uint32_t Width = 256;
 constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
@@ -72,11 +74,17 @@ struct Format {
     std::uint32_t elementBytes;
     VkFormat vkFormat;
     bool normalized;
+    std::uint32_t components;
 };
 
 constexpr std::array<Format, 2> Formats{{
-    {"8_8_8_8 UNORM", 10u, 0u, 4u, VK_FORMAT_R8G8B8A8_UNORM, true},
-    {"16_16_16_16 FLOAT", 12u, 7u, 8u, VK_FORMAT_R16G16B16A16_SFLOAT, false},
+    {"8_8_8_8 UNORM", 10u, 0u, 4u, VK_FORMAT_R8G8B8A8_UNORM, true, 4u},
+    {"16_16_16_16 FLOAT", 12u, 7u, 8u, VK_FORMAT_R16G16B16A16_SFLOAT, false, 4u},
+}};
+
+constexpr std::array<Format, 2> OneChannelFormats{{
+    {"8 UNORM", 1u, 0u, 1u, VK_FORMAT_R8_UNORM, true, 1u},
+    {"16 FLOAT", 2u, 7u, 2u, VK_FORMAT_R16_SFLOAT, false, 1u},
 }};
 
 struct Swap {
@@ -91,6 +99,13 @@ constexpr Swap Standard{"SWAP_STD", 0u, 0xe4u, {0u, 1u, 2u, 3u}};
 constexpr std::array<Swap, 2> Swaps{{
     {"SWAP_STD_REV", 2u, 0x1bu, {3u, 2u, 1u, 0u}},
     {"SWAP_ALT_REV", 3u, 0x93u, {3u, 0u, 1u, 2u}},
+}};
+
+constexpr std::array<Swap, 4> OneChannelSwaps{{
+    {"SWAP_STD (red)", 0u, 0xe4u, {0u}},
+    {"SWAP_ALT (green)", 1u, 0xe5u, {1u}},
+    {"SWAP_STD_REV (blue)", 2u, 0xe6u, {2u}},
+    {"SWAP_ALT_REV (alpha)", 3u, 0xe7u, {3u}},
 }};
 
 alignas(256) std::array<std::array<std::uint32_t, 32>, 8> Programs{};
@@ -112,7 +127,7 @@ float FromHalf(std::uint16_t half) {
     return (half & 0x8000u) != 0 ? -magnitude : magnitude;
 }
 
-std::span<const std::uint32_t> Program(const Color& exported, bool compressed) {
+std::span<const std::uint32_t> Program(const Color& exported, bool compressed, bool unwritten = false) {
     Require(programCount < Programs.size(), "too many test programs");
     auto& code = Programs[programCount++];
     std::size_t at = 0;
@@ -127,6 +142,10 @@ std::span<const std::uint32_t> Program(const Color& exported, bool compressed) {
         code[at++] = 0x00000504u;
     } else {
         for (std::uint32_t channel = 0; channel < 4; ++channel) move(4 + channel, std::bit_cast<std::uint32_t>(exported[channel]));
+        if (unwritten) {
+            code[at++] = 0xf800001fu;
+            code[at++] = 0x04050607u;
+        }
         code[at++] = 0xf800180fu;
         code[at++] = 0x07060504u;
     }
@@ -201,12 +220,12 @@ AgcDriver::QueueState Queue(const Block& block, const Format& format, const Swap
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
-        {0x8e, targetMask}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x8e, targetMask}, {0x8f, exportFormat > 0xfu ? 0xffu : 0xfu}, {0x202, 0xcc0010},
         {0x1c4, 0}, {0x1c5, exportFormat}, {0x1c3, 4},
         {0x318, static_cast<std::uint32_t>(block.Address() >> 8u)}, {0x390, static_cast<std::uint32_t>(block.Address() >> 40u)},
         {0x31b, 0}, {0x31c, (format.format << 2u) | (format.number << 8u) | (swap.value << 11u) | (format.normalized ? 0x8000u : 0u)}, {0x31d, 0},
         {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b8, TiledAttrib3}, {0x1e0, control},
-        {0x105, 0}, {0x106, 0}, {0x107, 0}, {0x108, 0},
+        {0x105, std::bit_cast<std::uint32_t>(BlendConstants[0])}, {0x106, std::bit_cast<std::uint32_t>(BlendConstants[1])}, {0x107, std::bit_cast<std::uint32_t>(BlendConstants[2])}, {0x108, std::bit_cast<std::uint32_t>(BlendConstants[3])},
         {0xc, 0}, {0xd, (Height << 16u) | Width},
         {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
         {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
@@ -273,12 +292,14 @@ void Draw(Renderer& renderer, const AgcDriver::Graphics::State& decoded, std::ui
         target,
         PixelPushLayout(renderer.vertexPush, target)
     };
+    AgcDriver::Graphics::DropUnwrittenExports(state, *fragment.context.pixel);
     const auto handle = ShaderRecompiler::PrepareShader(fragment);
     AgcDriver::DriverDetail::ShaderSnapshot snapshot{codeAddress, 0, 1, {pixelCode.begin(), pixelCode.end()}, {}};
     snapshot.prepared->entries.push_back({0, handle});
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     fragment.context.pixel->reversedBlend = state.reversedBlend;
+    AgcDriver::Graphics::DropUnwrittenExports(state, *fragment.context.pixel);
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto materialize = [&](const ShaderRecompiler::RecompileRequest& request) {
         const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request);
@@ -300,10 +321,12 @@ void Draw(Renderer& renderer, const AgcDriver::Graphics::State& decoded, std::ui
     renderer.device.Draw(state, draw, shaders);
 }
 
-Color Destination(const Format& format, std::uint32_t pick) {
-    if (!format.normalized) return FloatDestinations[pick];
-    Color color{};
-    for (std::uint32_t channel = 0; channel < 4; ++channel) color[channel] = static_cast<float>(UnormDestinations[pick][channel]) / 255.0f;
+Color Destination(const Format& format, const Swap& swap, std::uint32_t pick) {
+    Color color = FloatDestinations[pick];
+    if (format.normalized) {
+        for (std::uint32_t channel = 0; channel < 4; ++channel) color[channel] = static_cast<float>(UnormDestinations[pick][channel]) / 255.0f;
+    }
+    if (format.components == 1u && swap.memoryChannels[0] != 3u) color[3] = 1.0f;
     return color;
 }
 
@@ -313,7 +336,7 @@ std::vector<std::uint8_t> Fill(Block& block, const ColorTargetLayout& layout, co
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto pick = (x + y) % 4u;
             const auto index = layout.Offset(x, y);
-            for (std::uint32_t component = 0; component < 4; ++component) {
+            for (std::uint32_t component = 0; component < format.components; ++component) {
                 const auto channel = swap.memoryChannels[component];
                 if (format.normalized) {
                     bytes[index + component] = UnormDestinations[pick][channel];
@@ -343,6 +366,10 @@ float Factor(std::uint32_t factor, std::uint32_t channel, const Color& source, c
         case 8: return destination[channel];
         case 9: return 1.0f - destination[channel];
         case 10: return alpha ? 1.0f : std::min(source[3], 1.0f - destination[3]);
+        case 13: return BlendConstants[channel];
+        case 14: return 1.0f - BlendConstants[channel];
+        case 19: return BlendConstants[3];
+        case 20: return 1.0f - BlendConstants[3];
         default: throw std::runtime_error("the reference blend has no factor " + std::to_string(factor));
     }
 }
@@ -381,8 +408,8 @@ void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTarge
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto pick = (x + y) % 4u;
             const auto index = layout.Offset(x, y);
-            const auto expected = Blend(control, exported, Destination(format, pick), format.normalized);
-            for (std::uint32_t component = 0; component < 4; ++component) {
+            const auto expected = Blend(control, exported, Destination(format, swap, pick), format.normalized);
+            for (std::uint32_t component = 0; component < format.components; ++component) {
                 const auto channel = swap.memoryChannels[component];
                 const bool written = x < ScissorWidth && ((targetMask >> channel) & 1u) != 0;
                 bool match = false;
@@ -419,7 +446,7 @@ std::vector<double> Stored(AgcDriver::VulkanDevice& device, const Block& block, 
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
             const auto index = layout.Offset(x, y);
-            for (std::uint32_t component = 0; component < 4; ++component) {
+            for (std::uint32_t component = 0; component < format.components; ++component) {
                 const auto at = (static_cast<std::size_t>(y) * Width + x) * 4u + swap.memoryChannels[component];
                 bits[at] = format.normalized ? stored[index + component] : static_cast<std::uint16_t>(stored[index + 2u * component] | (stored[index + 2u * component + 1u] << 8u));
                 values[at] = format.normalized ? static_cast<double>(bits[at]) : static_cast<double>(FromHalf(bits[at]));
@@ -429,11 +456,11 @@ std::vector<double> Stored(AgcDriver::VulkanDevice& device, const Block& block, 
     return values;
 }
 
-void CompareWithStandardOrder(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const Format& format, const Swap& swap, const std::vector<std::uint16_t>& standard, const std::string& what) {
+void CompareWithStandardOrder(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const Format& format, const Swap& swap, const std::vector<std::uint16_t>& standard, std::uint32_t tolerance, const std::string& what) {
     std::vector<std::uint16_t> reversed;
     const auto values = Stored(device, block, layout, format, swap, reversed);
     for (std::size_t at = 0; at < reversed.size(); ++at) {
-        if (reversed[at] == standard[at]) continue;
+        if (std::max(reversed[at], standard[at]) - std::min(reversed[at], standard[at]) <= static_cast<int>(tolerance)) continue;
         const auto pixel = at / 4u;
         char detail[224];
         std::snprintf(detail, sizeof(detail), ": channel %u of pixel (%u, %u) holds %.6g (bits 0x%04x), while the same draw into a SWAP_STD target, which Vulkan blends alone, holds bits 0x%04x", static_cast<unsigned>(at % 4u), static_cast<unsigned>(pixel % Width), static_cast<unsigned>(pixel / Width), values[at], reversed[at], standard[at]);
@@ -446,6 +473,7 @@ struct BlendCase {
     std::uint32_t control;
     std::uint32_t targetMask;
     bool shaded;
+    std::uint32_t standardTolerance = 0;
 };
 
 }
@@ -464,7 +492,8 @@ int main() {
         const auto compressed = Program(exported, true);
         const auto clamped = Program(outOfRange, false);
         const auto unclamped = Program(strongAlpha, false);
-        const std::array<BlendCase, 10> cases{{
+        const auto beside = Program(exported, false, true);
+        const std::array<BlendCase, 14> cases{{
             {"SRC_ALPHA + ONE_MINUS_SRC_ALPHA, alpha ONE + ONE_MINUS_SRC_ALPHA", 0x65010504u, 0xfu, true},
             {"SRC_ALPHA + ONE_MINUS_SRC_ALPHA, alpha ONE + ONE_MINUS_SRC_ALPHA, red, green and blue written", 0x65010504u, 0x7u, true},
             {"SRC_ALPHA reverse-subtract ONE_MINUS_SRC_ALPHA, alpha ONE reverse-subtract ONE_MINUS_SRC_ALPHA", 0x65810584u, 0xfu, true},
@@ -475,6 +504,10 @@ int main() {
             {"DST_COLOR + ZERO, alpha DST_ALPHA + ZERO", 0x60060008u, 0xfu, false},
             {"ONE + ONE", 0x40000101u, 0xfu, false},
             {"ONE MIN ONE", 0x40000141u, 0xfu, false},
+            {"ONE + ZERO, alpha CONSTANT_ALPHA + ZERO", 0x60130001u, 0xfu, false, 1u},
+            {"CONSTANT_COLOR + ONE_MINUS_CONSTANT_COLOR", 0x40000e0du, 0xfu, false, 1u},
+            {"CONSTANT_ALPHA + ONE_MINUS_CONSTANT_ALPHA", 0x40001413u, 0xfu, false, 1u},
+            {"ONE_MINUS_CONSTANT_COLOR + ONE", 0x4000010eu, 0xfu, false, 1u},
         }};
         bool skipped = false;
         for (const auto& format : Formats) {
@@ -499,10 +532,11 @@ int main() {
                     }
                     Draw(renderer, decoded, exportFormat, program);
                     Check(*device, block, layout, format, swap, test.targetMask, before, test.control, values, what);
-                    CompareWithStandardOrder(*device, block, layout, format, swap, standard, what);
+                    CompareWithStandardOrder(*device, block, layout, format, swap, standard, test.standardTolerance, what);
                 };
                 for (const auto& test : cases) run(test, Float32Export, wide, exported, "32_ABGR exports");
                 run(cases[0], Float16Export, compressed, exported, "FP16_ABGR exports");
+                run(cases[0], Float32Export | (Float32Export << 4u), beside, exported, "a second export that no target takes");
                 if (format.normalized) {
                     run(cases[0], Float32Export, clamped, outOfRange, "32_ABGR exports outside [0, 1]");
                     run(cases[5], Float32Export, clamped, outOfRange, "32_ABGR exports outside [0, 1]");
@@ -511,11 +545,32 @@ int main() {
                 }
             }
         }
+        const std::array<BlendCase, 2> destinationAlphaCases{{
+            {"SRC_ALPHA_SATURATE + ONE_MINUS_DST_ALPHA", 0x4000070au, 0xfu, false},
+            {"DST_ALPHA + ONE", 0x40000106u, 0xfu, false},
+        }};
+        for (const auto& format : OneChannelFormats) {
+            const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, format.elementBytes);
+            Block block(layout.Bytes());
+            for (const auto& swap : OneChannelSwaps) {
+                const auto run = [&](const BlendCase& test) {
+                    const auto what = std::string(format.name) + " " + swap.name + ", " + test.name;
+                    const auto before = Fill(block, layout, format, swap);
+                    const auto decoded = AgcDriver::Graphics::DecodeState(Queue(block, format, swap, test.control, test.targetMask, Float32Export));
+                    Require(decoded.colors.size() == 1 && decoded.colors[0].format == format.vkFormat && decoded.colors[0].componentMapping == swap.mapping && decoded.colors[0].bytes == block.bytes, what + ": the target did not decode as a one-channel 256x128 surface");
+                    Require(decoded.reversedBlend == 0u && !decoded.dualSourceBlend, what + ": the blend was not left to Vulkan alone");
+                    Draw(renderer, decoded, Float32Export, wide);
+                    Check(*device, block, layout, format, swap, test.targetMask, before, test.control, exported, what);
+                };
+                for (const auto& test : cases) run(test);
+                for (const auto& test : destinationAlphaCases) run(test);
+            }
+        }
         if (skipped) {
             std::puts("skipped, the device has no dual-source blending, so only the blends Vulkan applies alone ran");
             return VulkanTestSkipped;
         }
-        std::puts("reversed component order blend tests passed");
+        std::puts("reversed and one-channel component order blend tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

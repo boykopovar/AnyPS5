@@ -1,0 +1,9 @@
+# libc
+
+## change [_LExp]
+
+- [_LExp](../../../core/libs/prx/libc/src/MathExact.cpp) (libc) - Console results and unmasked exceptions remain unverified. Off-console, firmware 13.42 `libSceLibcInternal.sprx` ignores `offset` when `x` is outside ±29490. For `x > 29490` it stores `y*inf` and raises overflow. For `x < -29490` it stores `0*y` without a range error. It stores a NaN multiplier. Overflow gives signed infinity, underflow +0 with `ERANGE`, and subnormals `Finite` with inexact preserved. Its 64-bit offset matches PPSA10122 01.101.000 `libc.prx` (0x45be0), tested on Windows at 64-, 53- and 24-bit precision in all rounding modes on 300,000 calls each inside and outside 16 bits. Add the reduced exponent modulo 2^64 before bounding the signed scale to ±200,000. Linux comparisons with PPSA26344 and PPSA28050 cover the signed limits, signaling NaNs, subnormal multipliers, result kinds, MXCSR and x87 status.
+
+## change [_Exp and _FExp]
+
+- [_Exp and _FExp](../../../core/libs/prx/libc/src/DinkumwareInternals.cpp) (libc) - Console and unmasked exceptions remain unverified. On Linux, PPSA26344 and PPSA28050 multiply from a quarter epsilon, add the scale modulo 2^64 and use x87 rounding on subnormals. The masked tests still differ on some finite results and one MXCSR flag. As in PPSA02530, a NaN multiplier leaves `*px` unchanged here. Both tested titles store it. Signed zero, invalid infinity pairs and the x-only cutoffs at ±229/±1842 follow PPSA02530, using `0*y` below and `y*inf` with overflow above. Before this change, the non-FMA polynomial with a half-epsilon shortcut matched PPSA04158, PPSA05916, PPSA07923 and PPSA20423 over 300,000 Windows calls. FMA in PPSA13934 differed by one ulp in 889 `_FExp` and 15 `_Exp` cases. The 64-bit offset matched PPSA10122 in 300,000 nearest-mode calls outside 16 bits. Those older samples have not been rerun.

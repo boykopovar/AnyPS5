@@ -1,9 +1,11 @@
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-from test_symbol_versions import build_image, symbols, patch, HASH_OFFSET, SHOFF, read_dynsym, gnu_hash, sections
+from test_symbol_versions import build_image, symbols, patch, HASH_OFFSET, SHOFF, VERSYM_OFFSET, read_dynsym, gnu_hash, sections, PATCHER
 
 
 def sysv_hash(name):
@@ -31,6 +33,7 @@ def sysv_lookup(image, name):
     return None
 
 
+@unittest.skipUnless(PATCHER is not None and PATCHER.is_file(), "nid_patcher executable required")
 class GnuHashTests(unittest.TestCase):
     def image(self, buckets=4, bloom=1, shift=6, symoffset=3):
         image = build_image(symbols(False), False)
@@ -57,6 +60,11 @@ class GnuHashTests(unittest.TestCase):
                 image = self.image()
                 struct.pack_into("<Q", image, SHOFF + 3 * 64 + 32, size)
                 self.reject(image)
+
+    def test_symbol_table_link_is_checked(self):
+        image = self.image()
+        struct.pack_into("<I", image, SHOFF + 3 * 64 + 40, 2)
+        self.reject(image)
 
     def reject(self, image):
         result, after = patch(PATCHER, bytes(image), "geometry.so")
@@ -94,7 +102,53 @@ class GnuHashTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(struct.unpack_from("<I", after, HASH_OFFSET)[0], 0)
 
+    def test_gnu_ld_table_without_hashed_symbols_is_supported(self):
+        names = ("sceKernelUsleep", "sceKernelGetProcessTime", "puts")
+        entries = symbols(False)[:1] + [(name, 1, 0, 0, 0) for name in names]
+        image = build_image(entries, False)
+        table = struct.pack("<IIIIQI", 1, 1, 1, 0, 0, 0)
+        image[HASH_OFFSET:HASH_OFFSET + 0x40] = table + bytes(0x40 - len(table))
+        struct.pack_into("<Q", image, SHOFF + 3 * 64 + 32, len(table))
+        for name, arguments in (("exec", ["--exec", "--only-sce"]), ("library", ["libsymbols"])):
+            with self.subTest(mode=name), tempfile.TemporaryDirectory(prefix="anyps5-gnu-hash-") as directory:
+                path = Path(directory) / "imports.elf"
+                path.write_bytes(image)
+                result = subprocess.run([PATCHER, *arguments, str(path)], capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                after = path.read_bytes()
+                renamed = [entry[0] for entry in read_dynsym(after)[1:]]
+                self.assertRegex(renamed[0], r"^[A-Za-z0-9+-]{11}$")
+                self.assertRegex(renamed[1], r"^[A-Za-z0-9+-]{11}$")
+                self.assertEqual(renamed[2], "puts")
+                self.assertEqual(after[HASH_OFFSET:HASH_OFFSET + 0x40], image[HASH_OFFSET:HASH_OFFSET + 0x40])
 
+    def test_empty_buckets_do_not_hide_a_truncated_table(self):
+        image = self.image()
+        struct.pack_into("<4I", image, HASH_OFFSET + 24, 0, 0, 0, 0)
+        struct.pack_into("<Q", image, SHOFF + 3 * 64 + 32, 16 + 8 + 4 * 4)
+        self.reject(image)
+
+    def test_version_symbols_follow_reordered_symbols(self):
+        image = self.image()
+        count = len(symbols(False))
+        versions = [1, 1, 1] + [2 + index for index in range(count - 3)]
+        for index, version in enumerate(versions):
+            struct.pack_into("<H", image, VERSYM_OFFSET + index * 2, version)
+        struct.pack_into("<IIQQQQIIQQ", image, SHOFF + 4 * 64, 0, 0x6FFFFFFF, 2, 0, VERSYM_OFFSET, count * 2, 1, 0, 2, 2)
+        struct.pack_into("<H", image, 0x3C, 5)
+        before = read_dynsym(image)
+        result, after = patch(PATCHER, image, "versym.so")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        renamed = read_dynsym(after)
+        self.assertNotEqual([entry[2] for entry in renamed], [entry[2] for entry in before], "the symbols were not reordered")
+        version_of = {entry[2]: versions[index] for index, entry in enumerate(before) if entry[1] == 9}
+        after_versions = [struct.unpack_from("<H", after, VERSYM_OFFSET + index * 2)[0] for index in range(count)]
+        for index, (name, shndx, value) in enumerate(renamed):
+            if shndx == 9:
+                self.assertEqual(after_versions[index], version_of[value], (index, name))
+
+
+@unittest.skipUnless(PATCHER is not None and PATCHER.is_file(), "nid_patcher executable required")
 class SysvHashTests(unittest.TestCase):
     def image(self, both, buckets):
         entries = symbols(False)
@@ -153,5 +207,4 @@ class SysvHashTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    PATCHER = Path(sys.argv.pop(1)).resolve()
     unittest.main()

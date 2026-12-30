@@ -6,7 +6,7 @@
 namespace Elfpatcher::Windows {
 
 WindowsImports WindowsImportBuilder::Build(const std::uint32_t sectionRva) const {
-    const std::vector<std::string> names = {"CloseHandle", "CreateFileW", "ExitProcess", "FormatMessageA", "FreeLibrary", "GetCommandLineW", "GetEnvironmentVariableW", "GetFileAttributesW", "GetLastError", "GetModuleFileNameW", "GetModuleHandleA", "GetModuleHandleW", "GetProcAddress", "GetStdHandle", "GetSystemDirectoryW", "LoadLibraryExA", "LoadLibraryExW", "LocalFree", "MultiByteToWideChar", "RaiseException", "SetCurrentDirectoryW", "SetEnvironmentVariableW", "SetStdHandle", "VirtualAlloc", "WaitForSingleObject", "WideCharToMultiByte", "WriteFile", "lstrcatA", "lstrcmpA", "lstrcmpiA", "lstrcpyA", "lstrlenA"};
+    const std::vector<std::string> names = {"CloseHandle", "CreateFileW", "ExitProcess", "FormatMessageA", "FreeLibrary", "GetCommandLineW", "GetEnvironmentVariableW", "GetFileAttributesW", "GetLastError", "GetModuleFileNameW", "GetModuleHandleA", "GetModuleHandleW", "GetProcAddress", "GetStdHandle", "GetSystemDirectoryW", "LoadLibraryExA", "LoadLibraryExW", "LocalFree", "MultiByteToWideChar", "RaiseException", "SetCurrentDirectoryW", "SetEnvironmentVariableW", "SetStdHandle", "VirtualAlloc", "VirtualProtect", "WaitForSingleObject", "WideCharToMultiByte", "WriteFile", "lstrcatA", "lstrcmpA", "lstrcmpiA", "lstrcpyA", "lstrlenA"};
     WindowsImports result{{".idata", sectionRva, SectionRead | SectionWrite | 0x40u, std::vector<std::uint8_t>(40)}, {sectionRva, 40}, {}, {}};
     auto& bytes = result.Section.Data;
     const auto lookupOffset = bytes.size();
@@ -56,12 +56,13 @@ std::vector<std::string> WindowsImportBuilder::ReadLibraries(const Domain::SysVD
     const auto addIfMissing = [&](const char* library) {
         if (unique.insert(library).second) result.emplace_back(library);
     };
-    if (unique.contains("libSceLibcInternal.prx") || unique.contains("libkernel.prx"))
-        addIfMissing("libc.prx");
-    if (unique.contains("libkernel_sys.prx") || unique.contains("libkernel_web.prx")) {
+    if (unique.contains("libkernel.prx") || unique.contains("libkernel_sys.prx") || unique.contains("libkernel_web.prx")) {
         addIfMissing("libkernel.prx");
-        addIfMissing("libc.prx");
+        addIfMissing("libkernel_sys.prx");
+        addIfMissing("libkernel_web.prx");
     }
+    if (unique.contains("libSceLibcInternal.prx") || unique.contains("libkernel.prx") || unique.contains("libkernel_sys.prx") || unique.contains("libkernel_web.prx"))
+        addIfMissing("libc.prx");
     return result;
 }
 

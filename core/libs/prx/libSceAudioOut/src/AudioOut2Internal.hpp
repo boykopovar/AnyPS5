@@ -2,13 +2,17 @@
 #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_SRC_AUDIOOUT2INTERNAL_HPP
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <optional>
 #include <stop_token>
 #include <utility>
 #include <vector>
@@ -16,6 +20,8 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "AudioOut2PadMix.hpp"
+#include "AudioOut2Spatial.hpp"
+#include "prx/libSceAudioOut/include/HostGain.hpp"
 
 // Shared by the AudioOut2 context and port files.
 //
@@ -25,6 +31,11 @@
 bool AudioOut2TraceEnabled();
 // Seconds since the first AudioOut2 call, for the trace.
 double AudioOut2TraceSeconds();
+std::uint64_t AudioOut2TraceOccurrence(std::atomic<std::uint64_t>& occurrences);
+std::uint64_t AudioOutTraceOccurrence(std::atomic<std::uint64_t>& occurrences);
+bool AudioOut2IsInitialized_nid_no_patch();
+void AudioOut2MarkInitialized_nid_no_patch();
+bool AudioOut2TryInitialize_nid_no_patch();
 
 #define AUDIOOUT2_TRACE(...) \
     do { \
@@ -52,9 +63,16 @@ struct AudioOut2CapturedPort {
     const void* data = nullptr;
     std::vector<std::byte> pcm;
     std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> volume{};
+    AudioOut2StereoGain objectGain;
 };
 
 using AudioOut2Grain = std::vector<AudioOut2CapturedPort>;
+
+struct AudioOut2QueuedData {
+    const void* data = nullptr;
+    std::vector<std::byte> pcm;
+    bool reused = false;
+};
 
 struct AudioOut2Port {
     bool used = false;
@@ -68,10 +86,14 @@ struct AudioOut2Port {
     bool int16 = false;
     const AudioOut2StereoFold* fold = nullptr;
     const void* data = nullptr;
-    std::deque<const void*> queuedData;
+    std::deque<AudioOut2QueuedData> queuedData;
     const void* lastBuffer = nullptr;
     const void* repeatedData = nullptr;
+    std::vector<std::byte> repeatedPcm;
+    bool repeatedReused = false;
     float volume[AUDIO_OUT2_PORT_CHANNELS_MAX] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    AudioOut2ObjectPlacement placement;
+    AudioOut2StereoGain objectGain;
     std::uint64_t dataSets = 0;
     std::uint64_t attributeTraces = 0;
 };
@@ -79,24 +101,33 @@ struct AudioOut2Port {
 struct AudioOut2Context {
     std::mutex lock;
     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
-    std::uint32_t queueDepth = 1;
+    std::uint32_t queueCapacity = 2;
     // Fallback hardware queue model for a context without an SDL device: pushes that have not
     // finished playing, and the time the last of them finishes; playback is real time, so the queue
     // drains as the wall clock advances. With a device the unplayed grains are the hardware queue.
     std::uint32_t queued = 0;
     std::chrono::steady_clock::time_point playHead;
     SDL_AudioDeviceID device = 0;
+    std::mutex deviceLock;
+    std::string defaultOutput;
+    bool followsDefaultOutput = false;
+    std::chrono::steady_clock::time_point nextDefaultOutputCheck;
+    std::chrono::steady_clock::time_point nextDeviceRetry;
+    HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};
     // Stereo float mix of the ports for one grain.
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
     bool priming = true;
+    std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;
     std::condition_variable_any grainReady;
     std::deque<AudioOut2Grain> advancedGrains;
     std::deque<AudioOut2Grain> pendingGrains;
     std::deque<std::chrono::steady_clock::time_point> pendingSince;
     SDL_AudioDeviceID padDevice = 0;
+    std::atomic<bool> hasPadDevice{false};
+    float padSpeakerFallbackGain = 1.0f;
     std::chrono::steady_clock::time_point nextPadProbe;
     AudioOut2PadLayout padLayout;
     std::vector<float> padMix;
@@ -115,7 +146,14 @@ struct AudioOut2Context {
     // Largest sample magnitude of the grains mixed since the last summary: the mixed signal's level.
     float summaryPeak = 0.0f;
     std::chrono::steady_clock::time_point summaryStart;
+    bool deviceBacked = false;
+    bool destroyed = false;
+    std::atomic<std::uint32_t> publishedQueueLevel{0};
+    std::optional<std::chrono::steady_clock::time_point> clockForTest;
 };
+
+std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx);
+void AudioOut2DestroyAllContexts();
 
 // Mixes every port of the context that carries PCM data into out (stereo float, frames frames), summing
 // onto the zeroed buffer. Returns the number of ports mixed.

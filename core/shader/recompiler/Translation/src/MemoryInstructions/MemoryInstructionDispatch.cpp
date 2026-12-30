@@ -1,4 +1,3 @@
-#include "Translation/MemoryInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
 #include <stdexcept>
 #include <string>
@@ -21,14 +20,12 @@ const char* globalWaveSyncName(RdnaOpcode opcode) {
 
 }
 
-void TranslateMemoryInstruction(IrBuilder& builder, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateMemoryInstruction not implemented");
-}
-
 bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     switch (inst.op) {
     case RdnaOpcode::SGl1Inv:
     case RdnaOpcode::SDcacheInv:
+    case RdnaOpcode::SDcacheDiscard:
+    case RdnaOpcode::SDcacheDiscardX2:
     case RdnaOpcode::BufferGl0Inv:
     case RdnaOpcode::BufferGl1Inv:
         program.Metadata().invalidatesCaches = true;
@@ -37,8 +34,6 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::SDcacheWb:
     case RdnaOpcode::SAtcProbe:
     case RdnaOpcode::SAtcProbeBuffer:
-    case RdnaOpcode::SDcacheDiscard:
-    case RdnaOpcode::SDcacheDiscardX2:
         emitControlNop();
         return true;
     case RdnaOpcode::SMemtime:
@@ -63,6 +58,122 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::SScratchLoadDwordx2:
     case RdnaOpcode::SScratchLoadDwordx4:
         return sScratchLoad(inst);
+    case RdnaOpcode::SStoreDword:
+    case RdnaOpcode::SStoreDwordx2:
+    case RdnaOpcode::SStoreDwordx4:
+        return sStore(inst, true);
+    case RdnaOpcode::SBufferStoreDword:
+    case RdnaOpcode::SBufferStoreDwordx2:
+    case RdnaOpcode::SBufferStoreDwordx4:
+        return sStore(inst, false);
+    case RdnaOpcode::SScratchStoreDword:
+    case RdnaOpcode::SScratchStoreDwordx2:
+    case RdnaOpcode::SScratchStoreDwordx4:
+        return sScratchStore(inst);
+    case RdnaOpcode::SAtomicSwap:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicSwap32);
+    case RdnaOpcode::SAtomicSwapX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicSwap64);
+    case RdnaOpcode::SAtomicCmpswap:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicCmpSwap32);
+    case RdnaOpcode::SAtomicCmpswapX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicCmpSwap64);
+    case RdnaOpcode::SAtomicAdd:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicIAdd32);
+    case RdnaOpcode::SAtomicAddX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicIAdd64);
+    case RdnaOpcode::SAtomicSub:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicISub32);
+    case RdnaOpcode::SAtomicSubX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicISub64);
+    case RdnaOpcode::SAtomicSmin:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicSMin32);
+    case RdnaOpcode::SAtomicSminX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicSMin64);
+    case RdnaOpcode::SAtomicUmin:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicUMin32);
+    case RdnaOpcode::SAtomicUminX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicUMin64);
+    case RdnaOpcode::SAtomicSmax:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicSMax32);
+    case RdnaOpcode::SAtomicSmaxX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicSMax64);
+    case RdnaOpcode::SAtomicUmax:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicUMax32);
+    case RdnaOpcode::SAtomicUmaxX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicUMax64);
+    case RdnaOpcode::SAtomicAnd:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicAnd32);
+    case RdnaOpcode::SAtomicAndX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicAnd64);
+    case RdnaOpcode::SAtomicOr:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicOr32);
+    case RdnaOpcode::SAtomicOrX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicOr64);
+    case RdnaOpcode::SAtomicXor:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicXor32);
+    case RdnaOpcode::SAtomicXorX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicXor64);
+    case RdnaOpcode::SAtomicInc:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicInc32);
+    case RdnaOpcode::SAtomicIncX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicInc64);
+    case RdnaOpcode::SAtomicDec:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicDec32);
+    case RdnaOpcode::SAtomicDecX2:
+        return sAtomic(inst, true, IrOpcode::AddressAtomicDec64);
+    case RdnaOpcode::SBufferAtomicSwap:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicSwap32);
+    case RdnaOpcode::SBufferAtomicSwapX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicSwap64);
+    case RdnaOpcode::SBufferAtomicCmpswap:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicCmpSwap32);
+    case RdnaOpcode::SBufferAtomicCmpswapX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicCmpSwap64);
+    case RdnaOpcode::SBufferAtomicAdd:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicIAdd32);
+    case RdnaOpcode::SBufferAtomicAddX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicIAdd64);
+    case RdnaOpcode::SBufferAtomicSub:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicISub32);
+    case RdnaOpcode::SBufferAtomicSubX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicISub64);
+    case RdnaOpcode::SBufferAtomicSmin:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicSMin32);
+    case RdnaOpcode::SBufferAtomicSminX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicSMin64);
+    case RdnaOpcode::SBufferAtomicUmin:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicUMin32);
+    case RdnaOpcode::SBufferAtomicUminX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicUMin64);
+    case RdnaOpcode::SBufferAtomicSmax:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicSMax32);
+    case RdnaOpcode::SBufferAtomicSmaxX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicSMax64);
+    case RdnaOpcode::SBufferAtomicUmax:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicUMax32);
+    case RdnaOpcode::SBufferAtomicUmaxX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicUMax64);
+    case RdnaOpcode::SBufferAtomicAnd:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicAnd32);
+    case RdnaOpcode::SBufferAtomicAndX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicAnd64);
+    case RdnaOpcode::SBufferAtomicOr:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicOr32);
+    case RdnaOpcode::SBufferAtomicOrX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicOr64);
+    case RdnaOpcode::SBufferAtomicXor:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicXor32);
+    case RdnaOpcode::SBufferAtomicXorX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicXor64);
+    case RdnaOpcode::SBufferAtomicInc:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicInc32);
+    case RdnaOpcode::SBufferAtomicIncX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicInc64);
+    case RdnaOpcode::SBufferAtomicDec:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicDec32);
+    case RdnaOpcode::SBufferAtomicDecX2:
+        return sAtomic(inst, false, IrOpcode::BufferAtomicDec64);
     case RdnaOpcode::SGetWaveidInWorkgroup: {
         if (program.Resources().stage != IrShaderStage::Compute) {
             throw std::runtime_error("s_get_waveid_in_workgroup is supported only in compute shaders, at pc " + std::to_string(inst.programCounter));
@@ -145,9 +256,6 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::BufferAtomicSub:
         return bufferAtomic(inst, IrOpcode::BufferAtomicISub32);
     case RdnaOpcode::BufferAtomicCsub:
-        if (!inst.glc) {
-            throw std::runtime_error("buffer_atomic_csub without glc is not supported, at pc " + std::to_string(inst.programCounter));
-        }
         return bufferAtomic(inst, IrOpcode::BufferAtomicUSubSat32);
     case RdnaOpcode::BufferAtomicSmin:
         return bufferAtomic(inst, IrOpcode::BufferAtomicSMin32);
@@ -241,9 +349,6 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::FlatAtomicSub:
         return flatAtomic(inst, IrOpcode::AddressAtomicISub32);
     case RdnaOpcode::GlobalAtomicCsub:
-        if (!inst.glc) {
-            throw std::runtime_error("global_atomic_csub without glc is not supported, at pc " + std::to_string(inst.programCounter));
-        }
         return flatAtomic(inst, IrOpcode::AddressAtomicUSubSat32);
     case RdnaOpcode::FlatAtomicSmin:
         return flatAtomic(inst, IrOpcode::AddressAtomicSMin32);
@@ -369,9 +474,41 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::DsWriteSrc2B32:
         return dsSrc2(inst, IrOpcode::WriteSharedU32);
     case RdnaOpcode::DsMinSrc2F32:
+        return dsSrc2(inst, IrOpcode::SharedAtomicFMin32);
     case RdnaOpcode::DsMaxSrc2F32:
+        return dsSrc2(inst, IrOpcode::SharedAtomicFMax32);
     case RdnaOpcode::DsAddSrc2F32:
-        throw std::runtime_error("f32 DS src2 operations depend on the f32 denormal mode, which is not modelled for LDS float atomics");
+        return dsSrc2(inst, IrOpcode::SharedAtomicFAdd32);
+    case RdnaOpcode::DsAddSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicIAdd64);
+    case RdnaOpcode::DsSubSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicISub64);
+    case RdnaOpcode::DsRsubSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicRsub64);
+    case RdnaOpcode::DsIncSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicInc64);
+    case RdnaOpcode::DsDecSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicDec64);
+    case RdnaOpcode::DsMinSrc2I64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicSMin64);
+    case RdnaOpcode::DsMaxSrc2I64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicSMax64);
+    case RdnaOpcode::DsMinSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicUMin64);
+    case RdnaOpcode::DsMaxSrc2U64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicUMax64);
+    case RdnaOpcode::DsAndSrc2B64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicAnd64);
+    case RdnaOpcode::DsOrSrc2B64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicOr64);
+    case RdnaOpcode::DsXorSrc2B64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicXor64);
+    case RdnaOpcode::DsWriteSrc2B64:
+        return dsSrc264(inst, IrOpcode::WriteSharedU32x2);
+    case RdnaOpcode::DsMinSrc2F64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicFMin64);
+    case RdnaOpcode::DsMaxSrc2F64:
+        return dsSrc264(inst, IrOpcode::SharedAtomicFMax64);
     case RdnaOpcode::DsWrxchgRtnB32:
         return dsAtomic(inst, IrOpcode::SharedAtomicSwap32, true);
 
@@ -608,6 +745,7 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::ImageGather4CLzO:
     case RdnaOpcode::ImageGather4h:
     case RdnaOpcode::ImageGather4hPck:
+    case RdnaOpcode::ImageGather8hPck:
     case RdnaOpcode::ImageGather4:
     case RdnaOpcode::ImageGather4B:
     case RdnaOpcode::ImageGather4BCl:
@@ -701,10 +839,6 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     default:
         return false;
     }
-}
-
-void TranslateMemoryInstruction(TranslationContext& context, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateMemoryInstruction not implemented");
 }
 
 }

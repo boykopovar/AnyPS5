@@ -4,15 +4,28 @@ on:
   pull_request:
     paths:
       - 'core/libs/prx/**'
+      - 'core/shader/recompiler/RdnaDecoder/include/RdnaDecoder/RdnaOpcode.hpp'
+      - 'tools/nid_names.py'
       - 'tools/progress.py'
+      - 'tools/shader_scan.py'
+      - 'tools/isa_profiles.py'
+      - 'tools/rdna2_isa_forms.txt'
+      - 'tools/gfx1013_isa_forms.txt'
+      - 'core/shader/recompiler/**'
+      - 'tools/rdna_isa.txt'
       - '.github/workflows/progress-report.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   report:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,7 +42,8 @@ jobs:
           echo "$PR" > "$report/pr"
           body=$(python3 tools/progress.py --compare "$out/base/progress.json" "$out/head/progress.json")
           if [ -n "$body" ]; then
-            printf '### Progress report (%s → %s)\n\n%s\n' "$(git rev-parse --short HEAD^1)" "${HEAD_SHA::7}" "$body" > "$report/report.md"
+            printf '### Progress report (%s → %s; contributor head %s)\n\n%s\n' \
+              "$(git rev-parse --short HEAD^1)" "$(git rev-parse --short HEAD)" "${HEAD_SHA::7}" "$body" > "$report/report.md"
             cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v7

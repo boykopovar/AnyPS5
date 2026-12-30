@@ -5,24 +5,8 @@
 
 namespace ShaderRecompiler {
 
-IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id) : opcode(opcode), type(type), id(id), hasImmediate(false), parent(nullptr) {
+IrValue::IrValue(IrOpcode opcode, IrType type, std::uint32_t id, std::pmr::memory_resource* useArena) : opcode(opcode), type(type), id(id), hasImmediate(false), parent(nullptr), operandUses(IrUseAllocator<IrUse>(useArena)) {
     arguments.reserve(IrOpcodeOperandCount(opcode));
-}
-
-std::uint32_t IrValue::Id() const {
-    return id;
-}
-
-const std::vector<IrValue*>& IrValue::Arguments() const {
-    return arguments;
-}
-
-IrBlock* IrValue::Parent() const {
-    return parent;
-}
-
-std::uint32_t IrValue::ImmediateU32() const {
-    return static_cast<std::uint32_t>(immediateBits);
 }
 
 void IrValue::AddArgument(IrValue* argument) {
@@ -39,9 +23,11 @@ void IrValue::ReplaceArgument(std::size_t index, IrValue* argument) {
     }
     IrValue* previous = arguments[index];
     if (previous != nullptr) {
-        const auto operandIt = std::find_if(previous->operandUses.begin(), previous->operandUses.end(), [this, index](const IrUse& use) {
-            return use.user == this && use.operand == index;
-        });
+        const auto operandIt = !previous->operandUses.empty() && previous->operandUses.back() == IrUse{this, index}
+            ? previous->operandUses.end() - 1
+            : std::find_if(previous->operandUses.begin(), previous->operandUses.end(), [this, index](const IrUse& use) {
+                return use.user == this && use.operand == index;
+            });
         if (operandIt != previous->operandUses.end()) {
             previous->operandUses.erase(operandIt);
         }
@@ -92,20 +78,8 @@ bool IrValue::IsEmpty() const {
     return opcode == IrOpcode::Void;
 }
 
-bool IrValue::IsPhi() const {
-    return opcode == IrOpcode::Phi;
-}
-
 bool IrValue::MayHaveSideEffects() const {
     return IrOpcodeHasSideEffects(opcode);
-}
-
-bool IrValue::HasUses() const {
-    return !operandUses.empty();
-}
-
-std::size_t IrValue::UseCount() const {
-    return operandUses.size();
 }
 
 std::size_t IrValue::PhiBlockCount() const {
@@ -119,8 +93,12 @@ IrBlock* IrValue::PhiBlock(std::size_t index) const {
     return phiBlocks[index];
 }
 
-const std::vector<IrUse>& IrValue::OperandUses() const {
+const IrUseList& IrValue::OperandUses() const {
     return operandUses;
+}
+
+void IrValue::MoveUses(IrUseArena& arena) {
+    operandUses = IrUseList(operandUses.begin(), operandUses.end(), IrUseAllocator<IrUse>(arena.Resource()));
 }
 
 std::uint64_t IrValue::ImmediateU64() const {
@@ -218,6 +196,7 @@ void IrValue::Invalidate() {
     for (std::size_t index = 0; index < arguments.size(); index++) {
         ReplaceArgument(index, nullptr);
     }
+    phiBlocks.clear();
     opcode = IrOpcode::Unreachable;
 }
 
@@ -230,6 +209,7 @@ void IrValue::ReplaceUsesWith(IrValue* replacement, bool preserve) {
             ReplaceArgument(index, nullptr);
         }
         arguments.clear();
+        phiBlocks.clear();
         opcode = IrOpcode::Identity;
         AddArgument(replacement);
         return;
