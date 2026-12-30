@@ -377,7 +377,7 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
     return 0;
 }
 
-enum class Outcome { Pending, Failed, Answered };
+enum class Outcome { Pending, Failed, Answered, Threw };
 
 struct Request::State {
     const int id;
@@ -396,7 +396,7 @@ struct Request::State {
     int streamFailure = 0;
     bool started = false;
     std::vector<std::uint8_t> partialBody;
-    bool callbackActive = false;
+    std::atomic<bool> callbackActive{false};
     bool inParser = false;
     bool closeSession = false;
     std::unique_lock<std::mutex>* callbackLock = nullptr;
@@ -464,7 +464,7 @@ struct Request::State {
     void Acquire() {
         Require(capacity->maximum > 0, "sceHttp2: a context with a negative request maximum is not implemented");
         const auto deadline = Deadline(settings.connectionWaitTimeout, 0);
-        do Check(deadline); while (!capacity->Acquire(std::chrono::milliseconds(5)));
+        while (!capacity->Acquire(std::min(deadline.at, Clock::now() + std::chrono::milliseconds(5)))) Check(deadline);
         acquired = true;
     }
 
@@ -1247,12 +1247,11 @@ struct Request::State {
         return lock;
     }
 
-    std::unique_lock<std::mutex> Inspect() {
-        std::unique_lock lock(mutex, std::try_to_lock);
-        if (!lock.owns_lock()) return lock;
+    Outcome Inspect() const {
         Require(!callbackActive, "sceHttp2: operation during request callback is not implemented");
-        if (failure) std::rethrow_exception(failure);
-        return lock;
+        const auto current = outcome.load(std::memory_order_acquire);
+        if (current == Outcome::Threw) std::rethrow_exception(failure);
+        return current;
     }
 
     int Finish(int result) {
@@ -1265,6 +1264,7 @@ struct Request::State {
 
     void Fail() {
         failure = std::current_exception();
+        outcome.store(Outcome::Threw, std::memory_order_release);
         upload = nullptr;
         Close();
     }
@@ -1473,8 +1473,7 @@ int Request::Read(void* data, std::size_t size) {
 }
 
 int Request::Status(int* status) {
-    const auto lock = state->Inspect();
-    const auto outcome = state->outcome.load(std::memory_order_acquire);
+    const auto outcome = state->Inspect();
     if (outcome == Outcome::Failed) {
         Require(status, "sceHttp2GetStatusCode: null output");
         *status = 0;
@@ -1486,8 +1485,7 @@ int Request::Status(int* status) {
 }
 
 int Request::ContentLength(int* kind, std::uint64_t* length) {
-    const auto lock = state->Inspect();
-    const auto outcome = state->outcome.load(std::memory_order_acquire);
+    const auto outcome = state->Inspect();
     if (outcome == Outcome::Failed) return ResponseUnavailable;
     Require(kind && length, "sceHttp2GetResponseContentLength: null output");
     if (outcome == Outcome::Pending) return ResponseUnavailable;
@@ -1499,8 +1497,7 @@ int Request::ContentLength(int* kind, std::uint64_t* length) {
 }
 
 int Request::Headers(char** header, std::size_t* size) {
-    const auto lock = state->Inspect();
-    const auto outcome = state->outcome.load(std::memory_order_acquire);
+    const auto outcome = state->Inspect();
     if (outcome == Outcome::Failed) return state->networkResult;
     if (outcome == Outcome::Pending) return ResponseUnavailable;
     Require(header && size, "sceHttp2GetAllResponseHeaders: null output");

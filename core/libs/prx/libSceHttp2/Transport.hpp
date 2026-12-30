@@ -88,9 +88,9 @@ struct Settings {
 class Capacity {
 public:
     explicit Capacity(int maximum) : maximum(maximum) {}
-    bool Acquire(std::chrono::milliseconds patience) {
+    bool Acquire(std::chrono::steady_clock::time_point until) {
         std::unique_lock lock(mutex);
-        if (!changed.wait_for(lock, patience, [&] { return active < maximum; })) return false;
+        if (!changed.wait_until(lock, until, [&] { return active < maximum; })) return false;
         ++active;
         return true;
     }

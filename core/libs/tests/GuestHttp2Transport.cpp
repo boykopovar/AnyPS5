@@ -3434,8 +3434,31 @@ void ExpectNoResponse(int request) {
     Require(sceHttp2GetAllResponseHeaders(request, &header, &size) == unavailable && !header && size == 555, "headers without a response");
 }
 
+void ReadsWithGetters(int ssl, Mode mode) {
+    Server server(mode);
+    Client client(ssl);
+    client.Create(server.Url());
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "response for getters during reads");
+    std::atomic<bool> done{false};
+    std::vector<std::thread> getters;
+    for (int i = 0; i < 2; ++i) getters.emplace_back([&] { while (!done) ExpectResponse(client.request); });
+    std::string body;
+    for (int count = 1; count != 0;) {
+        char byte = 0;
+        Http2AsyncResult result{};
+        Require(sceHttp2ReadDataAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "read submission with getters running");
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0 && result.result >= 0 && result.result <= 1, "read with getters running");
+        count = result.result;
+        body.append(&byte, static_cast<std::size_t>(count));
+    }
+    done = true;
+    for (auto& getter : getters) getter.join();
+    Require(body == "response body", "body read with getters running");
+}
+
 void RunningRequests(int ssl) {
     std::fprintf(stderr, "HTTP2 running request scenarios\n");
+    for (const auto mode : {Mode::Normal, Mode::Http1Plain}) ReadsWithGetters(ssl, mode);
     for (const auto mode : {Mode::StallBody, Mode::Http11StallBody}) {
         Server server(mode);
         Client client(ssl);
