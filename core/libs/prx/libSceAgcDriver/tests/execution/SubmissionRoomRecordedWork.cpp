@@ -1,6 +1,7 @@
 #include "TestEnvironment.hpp"
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -42,6 +44,7 @@ struct Slot {
     alignas(256) std::array<std::uint32_t, 4> descriptor{};
     alignas(256) volatile std::uint32_t graphics = 0;
     alignas(256) volatile std::uint32_t label = 0;
+    alignas(256) volatile std::uint32_t relay = 0;
     alignas(256) volatile std::uint32_t after = 0;
     alignas(256) std::array<volatile std::uint32_t, Submissions> written{};
 };
@@ -176,6 +179,76 @@ void CheckRecordedWorkReleasesTitle(Slot& slot, Commands& commands, bool rewind)
     std::cout << "submission room: " << Submissions << " submissions passed a compute queue parked on " << park << " behind its own recorded dispatch in " << held.count() << " ms\n";
 }
 
+class RelayGate final : public AgcDriver::IPacketObserver {
+public:
+    void BeforePacket(const AgcDriver::ObservedPacket& packet) override {
+        if (packet.queue != 0x21 || ((packet.words[0] >> 8u) & 0xffu) != 0x3cu) return;
+        reached.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + WaitLimit;
+        while (!open.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    void AfterWork(std::uint32_t, AgcDriver::WorkOutcome) override {}
+    void EndSubmission(std::uint32_t, std::uint64_t) override {}
+
+    bool Reached() const { return reached.load(std::memory_order_acquire); }
+    void Open() { open.store(true, std::memory_order_release); }
+
+private:
+    std::atomic<bool> reached{false};
+    std::atomic<bool> open{false};
+};
+
+struct HeldCommands {
+    std::vector<std::uint32_t> graphics;
+    std::vector<std::uint32_t> relay;
+    std::vector<std::uint32_t> held;
+};
+
+void Observe(AgcDriver::IPacketObserver* observer) {
+    std::exception_ptr failure;
+    AgcDriverSetPacketObserver_nid_no_patch(observer, &failure);
+    if (failure) std::rethrow_exception(failure);
+}
+
+AgcDriver::UnsettledState State() {
+    AgcDriver::UnsettledState state;
+    AgcDriverUnsettledState_nid_postfix(&state);
+    return state;
+}
+
+void CheckRecordedWorkReleasesHeldQueue(Slot& slot, HeldCommands& commands, RelayGate& gate) {
+    slot = Slot{};
+    slot.descriptor = {Low(slot.output.data()), High(slot.output.data()) & 0xffffu, sizeof(slot.output), 0x31016facu};
+    auto& [graphics, relay, held] = commands;
+    Observe(&gate);
+    WaitEqual(graphics, &slot.label, 1);
+    WriteData(graphics, &slot.graphics, 1);
+    Submit(0, graphics);
+    WaitFor([&] { return Awaited(&slot.label); }, "submission room: queue 0 did not reach its wait on queue 0x21");
+    const std::array<std::uint32_t, 3> userData{Low(slot.descriptor.data()), High(slot.descriptor.data()), 1u};
+    Dispatch(relay, SpinCode.data(), userData);
+    WaitEqual(relay, &slot.relay, 1);
+    WriteData(relay, &slot.label, 1);
+    Submit(0x21, relay);
+    WaitFor([&] { return gate.Reached(); }, "submission room: queue 0x21 did not reach its wait on queue 0x20");
+    WriteData(held, &slot.relay, 1);
+    Submit(0x20, held);
+    WaitFor([] { return State().orderHolders == 1; }, "submission room: queue 0x20 was not held in order behind queue 0");
+    Require(State().completionsPending && slot.relay == 0, "submission room: the dispatch before the wait of queue 0x21 left no completion pending");
+    gate.Open();
+    const auto started = std::chrono::steady_clock::now();
+    while (slot.graphics != 1 && std::chrono::steady_clock::now() - started < WaitLimit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto parked = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    const bool released = slot.graphics == 1;
+    if (!released) slot.relay = 1;
+    AgcDriverWaitIdle_nid_postfix();
+    Observe(nullptr);
+    Require(released, "submission room: queues 0 and 0x21 stayed parked for " + std::to_string(parked.count()) + " ms behind queue 0x20, which was held in order for a recorded dispatch nobody submitted");
+    Require(slot.label == 1 && slot.output[0] != 0, "submission room: the dispatch recorded before the wait of queue 0x21 did not run");
+    std::cout << "submission room: a compute queue held in order behind parked queues ran " << parked.count() << " ms after the last of them parked behind its recorded dispatch\n";
+}
+
 }
 
 int main() {
@@ -187,9 +260,12 @@ int main() {
         probe.reset();
         GuestBlock block;
         std::array<Commands, 2> commands;
+        HeldCommands heldCommands;
+        RelayGate gate;
         bool passed = true;
         try {
             for (const bool rewind : {false, true}) CheckRecordedWorkReleasesTitle(block.Data(), commands[rewind ? 1u : 0u], rewind);
+            CheckRecordedWorkReleasesHeldQueue(block.Data(), heldCommands, gate);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             passed = false;

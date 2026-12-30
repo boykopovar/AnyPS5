@@ -161,7 +161,7 @@ bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
 }
 
 bool Driver::submitStrandedWork(VulkanDevice& localDevice) {
-    if (!localDevice.OpenCompletionPending() || runningWorkers.load(std::memory_order_acquire) != 0 || orderHolders.load(std::memory_order_acquire) != 0) return false;
+    if (!localDevice.OpenCompletionPending() || runningWorkers.load(std::memory_order_acquire) != 0) return false;
     if (DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || localDevice.SubmittedWorkRunning()) return false;
     const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
     localDevice.SubmitRecorded(false);
