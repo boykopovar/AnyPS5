@@ -40,6 +40,8 @@ constexpr std::size_t BlockBytes = 0x10000;
 constexpr std::size_t SurfaceBytes = 2 * BlockBytes;
 constexpr std::size_t RegionBytes = 4 * BlockBytes;
 constexpr std::size_t ReadBytes = 64;
+constexpr std::size_t CpuPage = 0x2000;
+constexpr std::size_t SecondBlockTexel = 0x19000;
 constexpr std::uint8_t ReusedByte = 0x5a;
 constexpr std::uint8_t GuestByte = 0xa5;
 constexpr std::uint32_t RawBuffer = 0x31016facu;
@@ -226,6 +228,65 @@ std::string CheckRefresh(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, co
     return {};
 }
 
+std::string CheckNamedBesidePage(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, bool inNamedBlock) {
+    const std::string name = std::string("a page written by the CPU in ") + (inNamedBlock ? "the block that a partial store stored" : "a block that a partial store left");
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    std::memset(blocks.output.Data(), ReusedByte, BlockBytes);
+    auto* texels = blocks.reused.Data();
+    const auto image = blocks.reused.Address();
+    const auto texelAt = [&](std::size_t offset) {
+        std::uint32_t texel = 0;
+        std::memcpy(&texel, texels + offset, sizeof(texel));
+        return texel;
+    };
+    StoreImage(device, image, Linear);
+    device.WaitIdle();
+    const std::size_t page = (inNamedBlock ? 0 : BlockBytes) + CpuPage;
+    if (!inNamedBlock) std::memset(texels + page, GuestByte, ReadBytes);
+    StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+    device.WaitIdle();
+    if (StorageTexture::FindPending(image, SurfaceBytes) == nullptr) return name + ": the partial store left nothing pending";
+    if (texelAt(SecondBlockTexel) != 0) return name + ": the partial store stored the other block too";
+    if (inNamedBlock) {
+        CopyBuffer(device, blocks.output.Address(), image);
+        device.WaitIdle();
+        AgcDriver::GuestMemory::FlushGpuWrites(image, ReadBytes);
+        std::memset(texels + page, GuestByte, ReadBytes);
+    }
+    StorageTexture::FlushPending(image, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    if (!std::all_of(texels + page, texels + page + ReadBytes, [](std::uint8_t byte) { return byte == GuestByte; })) return name + ": the CPU's bytes are gone";
+    if (texelAt(SecondBlockTexel) != WrittenTexel) return name + ": the other block lost its result";
+    std::uint32_t wanted = WrittenTexel;
+    if (inNamedBlock) std::memcpy(&wanted, blocks.output.Data(), sizeof(wanted));
+    if (texelAt(0) != wanted) return name + ": the first texel is " + std::to_string(texelAt(0)) + " instead of " + std::to_string(wanted);
+    return {};
+}
+
+std::string CheckBothBlocksNamed(AgcDriver::VulkanDevice& device, CaseBlocks& blocks) {
+    const std::string name = "a page written by the CPU in a stored block before a partial store takes the other one";
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    auto* texels = blocks.reused.Data();
+    const auto image = blocks.reused.Address();
+    StoreImage(device, image, Linear);
+    device.WaitIdle();
+    StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+    device.WaitIdle();
+    const auto texture = StorageTexture::FindPending(image, SurfaceBytes);
+    if (texture == nullptr) return name + ": the first partial store left nothing pending";
+    std::memset(texels + CpuPage, GuestByte, ReadBytes);
+    StorageTexture::FlushPendingForGpuAccess(image + BlockBytes, ReadBytes, "test");
+    device.WaitIdle();
+    if (texture->Dirty()) return name + ": both blocks are stored, but the image still has results pending";
+    if (!std::all_of(texels + CpuPage, texels + CpuPage + ReadBytes, [](std::uint8_t byte) { return byte == GuestByte; })) return name + ": the CPU's bytes are gone";
+    for (const std::size_t offset : {std::size_t{0}, SecondBlockTexel}) {
+        std::uint32_t texel = 0;
+        std::memcpy(&texel, texels + offset, sizeof(texel));
+        if (texel != WrittenTexel) return name + ": the result at byte " + std::to_string(offset) + " is lost";
+    }
+    return {};
+}
+
 std::size_t CheckRefreshes(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
     std::size_t failed = 0;
     StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
@@ -238,6 +299,16 @@ std::size_t CheckRefreshes(AgcDriver::VulkanDevice& device, std::vector<std::uni
         }
     }
     StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
+    for (const bool inNamedBlock : {false, true}) {
+        const auto failure = CheckNamedBesidePage(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), inNamedBlock);
+        if (failure.empty()) continue;
+        ++failed;
+        std::cerr << failure << "\n";
+    }
+    if (const auto failure = CheckBothBlocksNamed(device, *cases.emplace_back(std::make_unique<CaseBlocks>())); !failure.empty()) {
+        ++failed;
+        std::cerr << failure << "\n";
+    }
     return failed;
 }
 

@@ -8,4 +8,4 @@
 
 ## add Functional
 
-- [Runtime graphics descriptor limits](../../../core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp) use the assembled draw stages to decide whether to specialize their image selectors. The check includes the final pipeline descriptor sets. It still needs to run when an expanded indirect record rebuilds its stages.
+- [Runtime graphics descriptor limits](../../../core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp) are checked for the final draw layout and rechecked when expanded indirect records rebuild their stages. An over-limit rebuild uses specialized selectors and then follows the ordinary draw path with its resulting layout.

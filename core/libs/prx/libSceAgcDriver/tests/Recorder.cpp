@@ -106,6 +106,7 @@
 #include <iomanip>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -7898,6 +7899,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
             auto stored = std::make_shared<Buffer>(context, bound, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::ranges::fill(stored->Bytes(), std::byte{0x22});
             CopyBuffer(context, commands, stored->Handle(), 0, view.buffer, view.offset, staged ? bound : end);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
             recorder.Keep(stored);
             memory.RecordCopyBacks(recorder);
             recorder.Sync();
@@ -16815,7 +16817,7 @@ bool pendingKeyRefreshTests(const Device& device, Recorder& recorder) {
         std::cout << draws << " draws into the unchanged target over its pending key store: " << full << " full refreshes, " << draws - full << " proved\n";
         Require(storePending(), "the key store did not stay pending in the batch through the draws");
         Require(full == 1, std::to_string(full) + " of " + std::to_string(draws) + " refreshes of the unchanged target over its pending key store ran in full, not 1");
-        texels[0] = 0x11;
+        for (std::size_t page = 0; page < 65536; page += 4096) texels[page] = 0x11;
         const auto written = proved();
         image->Refresh();
         Require(proved() == written, "a CPU write of the target over its pending key store was answered from the proof");
@@ -21014,6 +21016,32 @@ void tiledResolveTests(const Device& device, Recorder& recorder) {
     recorder.Sync();
 }
 
+struct ArrayViewProbe {
+    Context& context;
+    std::map<VkImageView, VkImageViewCreateInfo> views;
+    static inline ArrayViewProbe* active = nullptr;
+    static inline PFN_vkGetDeviceProcAddr resolver = nullptr;
+    explicit ArrayViewProbe(Context& context) : context(context) {
+        Require(active == nullptr, "array view probe is already active");
+        active = this;
+        resolver = context.deviceProc;
+        context.deviceProc = resolve;
+    }
+    ~ArrayViewProbe() {
+        context.deviceProc = resolver;
+        active = nullptr;
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL createView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* callbacks, VkImageView* created) {
+        const auto result = reinterpret_cast<PFN_vkCreateImageView>(resolver(device, "vkCreateImageView"))(device, info, callbacks, created);
+        if (result == VK_SUCCESS && active != nullptr) active->views[*created] = *info;
+        return result;
+    }
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
+        if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(createView);
+        return resolver(device, name);
+    }
+};
+
 void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     if (!device.NullDescriptors()) {
@@ -21021,7 +21049,8 @@ void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
         return;
     }
     constexpr std::uint32_t side = 64;
-    constexpr std::size_t bytes = 65536;
+    constexpr std::size_t planeBytes = 65536;
+    constexpr std::size_t bytes = planeBytes * 4;
 #ifdef _WIN32
     void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
@@ -21062,8 +21091,34 @@ void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
     Require(targetView != VK_NULL_HANDLE, "the depth surface has no view");
     Require(RepeatDepthSurfaceView(context, target, false, false) == targetView, "the proved depth surface did not repeat its view");
     auto differentTarget = target;
-    differentTarget.address += bytes;
+    differentTarget.address += planeBytes;
     Require(RepeatDepthSurfaceView(context, differentTarget, false, false) == VK_NULL_HANDLE, "a different depth identity repeated the old view");
+    auto allLayers = target;
+    allLayers.address += planeBytes;
+    allLayers.lastSlice = 2;
+    allLayers.layers = 3;
+    auto lastLayers = allLayers;
+    lastLayers.address += planeBytes;
+    lastLayers.firstSlice = 1;
+    lastLayers.layers = 2;
+    VkImageView allLayersView = VK_NULL_HANDLE;
+    VkImageView lastLayersView = VK_NULL_HANDLE;
+    std::uint64_t serial = 0;
+    {
+        ArrayViewProbe probe(context);
+        allLayersView = DepthSurfaceView(context, allLayers);
+        serial = DepthSurfacesSerial();
+        lastLayersView = DepthSurfaceView(context, lastLayers);
+        const auto& all = probe.views.at(allLayersView);
+        const auto& last = probe.views.at(lastLayersView);
+        Require(all.image == last.image, "the last two of three depth layers are not in the image of all three");
+        Require(all.subresourceRange.baseArrayLayer == 0u && all.subresourceRange.layerCount == 3u, "the view of three depth layers does not select layers 0 to 2");
+        Require(last.subresourceRange.baseArrayLayer == 1u && last.subresourceRange.layerCount == 2u, "the view of the last two of three depth layers does not select layers 1 and 2");
+    }
+    Require(lastLayersView != allLayersView, "the last two of three depth layers were drawn through the view of all three");
+    Require(DepthSurfaceView(context, allLayers) == allLayersView && DepthSurfaceView(context, lastLayers) == lastLayersView, "layered depth targets over the same slices did not keep their views");
+    Require(DepthSurfacesSerial() == serial, "the last two of three depth layers were not drawn into the image of all three");
+    static_cast<void>(DepthSurfaceView(context, target));
     ShaderRecompiler::RecompileResult program;
     ShaderRecompiler::DescriptorBinding binding;
     binding.kind = ShaderRecompiler::DescriptorKind::SampledImage;
@@ -23658,7 +23713,6 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
         std::cout << "skipped, host imports unavailable: " << what << " not tested\n";
         return false;
     }
-    if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
     constexpr std::size_t surfaceA = 256 * 256 * 4;
     constexpr std::size_t surfaceB = 128 * 128 * 8;
     constexpr std::size_t keyCount = surfaceB / 256;
@@ -23805,6 +23859,24 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     constexpr std::array<std::uint8_t, 4> blue{0, 0, 255, 255};
     constexpr std::array<std::uint8_t, 8> green{0, 0, 0x00, 0x3c, 0, 0, 0x00, 0x3c};
     constexpr std::array<std::uint8_t, 8> cleared{};
+    if (watched) {
+        recorder.Sync();
+        std::memset(memory, 0x55, surfaceA);
+        std::memset(memory + surfaceA, 0x00, keyCount);
+        auto imageA = StorageTexture::Create(context, detiler, resourceA, 0);
+        draw(imageA, {{1.0f, 0.0f, 0.0f, 1.0f}});
+        imageA->Detach();
+        bool flushed = false;
+        auto handOver = StorageTexture::PrepareCreation(context, resourceB, surfaceB, std::move(imageA), flushed);
+        const auto imageB = StorageTexture::Create(context, detiler, resourceB, 0);
+        imageB->AdoptHandOver(std::move(handOver));
+        Require(!flushed, what + ": B's creation stored A's results although they were handed over");
+        Require(imageB->HasUnstoredResults(), what + ": B may leave the cache in the middle of a recorded pass although it has to store A's results then");
+        imageB->Flush();
+        recorder.Sync();
+        Require(!imageB->HasUnstoredResults(), what + ": B still holds results after they were stored");
+    }
+    if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
     enum class Order { Superseded, ReadFirst, Rewritten, CpuStore, SampledClear };
     enum class Path { Refresh, Creation, Detached };
     struct Outcome {
