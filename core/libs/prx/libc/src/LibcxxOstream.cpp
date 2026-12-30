@@ -9,9 +9,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <typeinfo>
 
@@ -20,8 +22,11 @@ namespace {
 using GuestLocale::LibcxxFacet;
 using GuestLocale::LibcxxIosBase;
 using GuestLocale::LibcxxLocale;
+using GuestLocale::LibcxxLocaleId;
+using GuestLocale::LibcxxBasicNumPutVtable;
+using GuestLocale::LibcxxBasicPutMethod;
 using GuestLocale::LibcxxNumPutVtable;
-using GuestLocale::LibcxxPutMethod;
+using GuestLocale::LibcxxWideNumPutVtable;
 
 constexpr std::uint32_t BadBit = 0x1;
 constexpr std::uint32_t FailBit = 0x4;
@@ -83,8 +88,8 @@ void Write(T* address, const T& value) {
     if (!GuestPtr<T>(address).CopyOut(value)) Inaccessible("libc++ ostream: unwritable guest object");
 }
 
-template <typename TMethod>
-TMethod Virtual(LibcxxStreambuf* buffer, TMethod LibcxxStreambufVtable::*slot) {
+template <typename TChar, typename TMethod>
+TMethod Virtual(LibcxxBasicStreambuf<TChar>* buffer, TMethod LibcxxBasicStreambufVtable<TChar>::*slot) {
     if (buffer == nullptr) Inaccessible("libc++ ostream: null stream buffer");
     const auto* vtable = Read(&buffer->vtable);
     if (vtable == nullptr) Inaccessible("libc++ ostream: null stream buffer vtable");
@@ -105,8 +110,9 @@ BasicIos* IosOf(void* stream) {
     return static_cast<BasicIos*>(AdjustVirtualBase(stream));
 }
 
-LibcxxStreambuf* BufferOf(BasicIos* ios) {
-    return static_cast<LibcxxStreambuf*>(Read(&ios->base.buffer));
+template <typename TChar = char>
+LibcxxBasicStreambuf<TChar>* BufferOf(BasicIos* ios) {
+    return static_cast<LibcxxBasicStreambuf<TChar>*>(Read(&ios->base.buffer));
 }
 
 [[noreturn]] void ThrowFailure(const char* what) {
@@ -161,38 +167,41 @@ void Suffix(BasicIos* ios) {
     }
 }
 
-int PutCharacter(LibcxxStreambuf* buffer, char value) {
+template <typename TChar>
+int PutCharacter(LibcxxBasicStreambuf<TChar>* buffer, TChar value) {
+    const int widened = static_cast<std::make_unsigned_t<TChar>>(value);
     auto* const current = Read(&buffer->putCurrent);
-    if (current == Read(&buffer->putEnd))
-        return Virtual(buffer, &LibcxxStreambufVtable::overflow)(buffer, static_cast<unsigned char>(value));
+    if (current == Read(&buffer->putEnd)) return Virtual(buffer, &LibcxxBasicStreambufVtable<TChar>::overflow)(buffer, widened);
     Write(current, value);
     Write(&buffer->putCurrent, current + 1);
-    return static_cast<unsigned char>(value);
+    return widened;
 }
 
+template <typename TChar>
 struct CtypeVtable {
     GuestLocale::LibcxxFacetVtable facet;
-    std::uintptr_t caseMethods[4];
-    char (APS5_VABI* widen)(const LibcxxFacet*, char);
-    const char* (APS5_VABI* widenRange)(const LibcxxFacet*, const char*, const char*, char*);
+    std::uintptr_t classMethods[std::is_same_v<TChar, char> ? 4 : 8];
+    TChar (APS5_VABI* widen)(const LibcxxFacet*, char);
+    const char* (APS5_VABI* widenRange)(const LibcxxFacet*, const char*, const char*, TChar*);
 };
 
-static_assert(offsetof(CtypeVtable, widen) == 0x38);
-static_assert(offsetof(CtypeVtable, widenRange) == 0x40);
+static_assert(offsetof(CtypeVtable<char>, widen) == 0x38 && offsetof(CtypeVtable<char>, widenRange) == 0x40);
+static_assert(offsetof(CtypeVtable<char16_t>, widen) == 0x58 && offsetof(CtypeVtable<char16_t>, widenRange) == 0x60);
 
 using StringMethod = void* (APS5_VABI*)(void*, const LibcxxFacet*);
 
+template <typename TChar>
 struct NumpunctVtable {
     GuestLocale::LibcxxFacetVtable facet;
-    char (APS5_VABI* decimalPoint)(const LibcxxFacet*);
-    char (APS5_VABI* thousandsSep)(const LibcxxFacet*);
+    TChar (APS5_VABI* decimalPoint)(const LibcxxFacet*);
+    TChar (APS5_VABI* thousandsSep)(const LibcxxFacet*);
     StringMethod grouping;
     StringMethod truename;
     StringMethod falsename;
 };
 
-static_assert(offsetof(NumpunctVtable, decimalPoint) == 0x18);
-static_assert(offsetof(NumpunctVtable, falsename) == 0x38);
+static_assert(offsetof(NumpunctVtable<char>, decimalPoint) == 0x18 && offsetof(NumpunctVtable<char>, falsename) == 0x38);
+static_assert(offsetof(NumpunctVtable<char16_t>, decimalPoint) == 0x18 && offsetof(NumpunctVtable<char16_t>, falsename) == 0x38);
 
 template <typename TVtable, typename TMethod>
 TMethod FacetVirtual(const LibcxxFacet* facet, TMethod TVtable::*slot) {
@@ -219,62 +228,75 @@ private:
     LibcxxLocale locale{};
 };
 
+template <typename TChar>
+LibcxxLocaleId* FacetId(LibcxxLocaleId& narrow, LibcxxLocaleId& wide) {
+    return std::is_same_v<TChar, char> ? &narrow : &wide;
+}
+
+template <typename TChar>
 const LibcxxFacet* Ctype(const LibcxxLocale& locale) {
-    return LibcxxProvidedFacet_nid_no_patch(&locale, &_ZNSt3__15ctypeIcE2idE_nid_postfix);
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, FacetId<TChar>(_ZNSt3__15ctypeIcE2idE_nid_postfix, _ZNSt3__15ctypeIwE2idE_nid_postfix));
 }
 
+template <typename TChar>
 const LibcxxFacet* Numpunct(const LibcxxLocale& locale) {
-    return LibcxxProvidedFacet_nid_no_patch(&locale, &_ZNSt3__18numpunctIcE2idE_nid_postfix);
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, FacetId<TChar>(_ZNSt3__18numpunctIcE2idE_nid_postfix, _ZNSt3__18numpunctIwE2idE_nid_postfix));
 }
 
-char Widen(const LibcxxFacet* ctype, char value) {
-    return ctype == nullptr ? value : FacetVirtual(ctype, &CtypeVtable::widen)(ctype, value);
+template <typename TChar>
+TChar Widen(const LibcxxFacet* ctype, char value) {
+    return FacetVirtual(ctype, &CtypeVtable<TChar>::widen)(ctype, value);
 }
 
-void Widen(const LibcxxFacet* ctype, const char* first, const char* last, char* destination) {
-    if (ctype == nullptr)
-        std::copy(first, last, destination);
-    else
-        FacetVirtual(ctype, &CtypeVtable::widenRange)(ctype, first, last, destination);
+template <typename TChar>
+void Widen(const LibcxxFacet* ctype, const char* first, const char* last, TChar* destination) {
+    FacetVirtual(ctype, &CtypeVtable<TChar>::widenRange)(ctype, first, last, destination);
 }
 
-std::string CallString(const LibcxxFacet* numpunct, StringMethod NumpunctVtable::*slot) {
+template <typename TResult, typename TChar>
+std::basic_string<TResult> CallString(const LibcxxFacet* numpunct, StringMethod NumpunctVtable<TChar>::*slot) {
     std::array<std::uint64_t, 3> result{};
     FacetVirtual(numpunct, slot)(result.data(), numpunct);
     const auto* bytes = reinterpret_cast<const unsigned char*>(result.data());
     if ((bytes[0] & 1) == 0) {
-        if (bytes[0] >> 1 >= sizeof(result) - 1) Inaccessible("libc++ numpunct: invalid short string");
-        return std::string(reinterpret_cast<const char*>(bytes) + 1, bytes[0] >> 1);
+        const std::size_t size = bytes[0] >> 1;
+        if (size >= (sizeof(result) - 1) / sizeof(TResult)) Inaccessible("libc++ numpunct: invalid short string");
+        std::basic_string<TResult> text(size, TResult{});
+        std::memcpy(text.data(), bytes + sizeof(TResult), size * sizeof(TResult));
+        return text;
     }
     auto* const data = reinterpret_cast<void*>(result[2]);
-    std::string text;
+    std::basic_string<TResult> text;
     try {
-        text.assign(result[1], char{});
+        text.assign(result[1], TResult{});
     } catch (...) {
         _ZdlPv_nid_postfix(data);
         throw;
     }
-    const bool copied = GuestCopyIn_nid_no_patch(text.data(), data, text.size());
+    const bool copied = GuestCopyIn_nid_no_patch(text.data(), data, text.size() * sizeof(TResult));
     _ZdlPv_nid_postfix(data);
     if (!copied) Inaccessible("libc++ numpunct: unreadable long string");
     return text;
 }
 
+template <typename TChar>
 std::string Grouping(const LibcxxFacet* numpunct) {
-    return numpunct == nullptr ? std::string() : CallString(numpunct, &NumpunctVtable::grouping);
+    return CallString<char>(numpunct, &NumpunctVtable<TChar>::grouping);
 }
 
-char ThousandsSeparator(const LibcxxFacet* numpunct) {
-    return numpunct == nullptr ? ',' : FacetVirtual(numpunct, &NumpunctVtable::thousandsSep)(numpunct);
+template <typename TChar>
+TChar ThousandsSeparator(const LibcxxFacet* numpunct) {
+    return FacetVirtual(numpunct, &NumpunctVtable<TChar>::thousandsSep)(numpunct);
 }
 
-char DecimalPoint(const LibcxxFacet* numpunct) {
-    return numpunct == nullptr ? '.' : FacetVirtual(numpunct, &NumpunctVtable::decimalPoint)(numpunct);
+template <typename TChar>
+TChar DecimalPoint(const LibcxxFacet* numpunct) {
+    return FacetVirtual(numpunct, &NumpunctVtable<TChar>::decimalPoint)(numpunct);
 }
 
-std::string BoolName(const LibcxxFacet* numpunct, bool value) {
-    if (numpunct == nullptr) return value ? "true" : "false";
-    return CallString(numpunct, value ? &NumpunctVtable::truename : &NumpunctVtable::falsename);
+template <typename TChar>
+std::basic_string<TChar> BoolName(const LibcxxFacet* numpunct, bool value) {
+    return CallString<TChar>(numpunct, value ? &NumpunctVtable<TChar>::truename : &NumpunctVtable<TChar>::falsename);
 }
 
 template <typename... TArguments>
@@ -311,17 +333,18 @@ std::size_t IdentifyPadding(const std::string& narrow, std::uint32_t flags) {
     }
 }
 
-void AppendWidened(std::string& wide, const LibcxxFacet* ctype, const std::string& narrow, std::size_t first, std::size_t last) {
+template <typename TChar>
+void AppendWidened(std::basic_string<TChar>& wide, const LibcxxFacet* ctype, const std::string& narrow, std::size_t first, std::size_t last) {
     const auto start = wide.size();
     wide.resize(start + (last - first));
     Widen(ctype, narrow.data() + first, narrow.data() + last, wide.data() + start);
 }
 
-template <typename TGroupStarts>
-void Group(std::string& wide, std::string& narrow, std::size_t first, std::size_t last, const LibcxxFacet* ctype,
+template <typename TChar, typename TGroupStarts>
+void Group(std::basic_string<TChar>& wide, std::string& narrow, std::size_t first, std::size_t last, const LibcxxFacet* ctype,
     const LibcxxFacet* numpunct, const std::string& grouping, TGroupStarts groupStarts) {
     std::reverse(narrow.begin() + static_cast<std::ptrdiff_t>(first), narrow.begin() + static_cast<std::ptrdiff_t>(last));
-    const char separator = ThousandsSeparator(numpunct);
+    const TChar separator = ThousandsSeparator<TChar>(numpunct);
     unsigned count = 0;
     std::size_t group = 0;
     const auto start = wide.size();
@@ -331,25 +354,26 @@ void Group(std::string& wide, std::string& narrow, std::size_t first, std::size_
             count = 0;
             if (group < grouping.size() - 1) ++group;
         }
-        wide += Widen(ctype, narrow[index]);
+        wide += Widen<TChar>(ctype, narrow[index]);
         ++count;
     }
     std::reverse(wide.begin() + static_cast<std::ptrdiff_t>(start), wide.end());
 }
 
-std::string WidenAndGroupInteger(std::string narrow, std::size_t& pad, const LibcxxLocale& locale) {
-    const auto* ctype = Ctype(locale);
-    const auto* numpunct = Numpunct(locale);
-    const auto grouping = Grouping(numpunct);
-    std::string wide;
+template <typename TChar>
+std::basic_string<TChar> WidenAndGroupInteger(std::string narrow, std::size_t& pad, const LibcxxLocale& locale) {
+    const auto* ctype = Ctype<TChar>(locale);
+    const auto* numpunct = Numpunct<TChar>(locale);
+    const auto grouping = Grouping<TChar>(numpunct);
+    std::basic_string<TChar> wide;
     if (grouping.empty()) {
         AppendWidened(wide, ctype, narrow, 0, narrow.size());
     } else {
         std::size_t first = 0;
-        if (HasSign(narrow, first)) wide += Widen(ctype, narrow[first++]);
+        if (HasSign(narrow, first)) wide += Widen<TChar>(ctype, narrow[first++]);
         if (HasHexPrefix(narrow, first)) {
-            wide += Widen(ctype, narrow[first++]);
-            wide += Widen(ctype, narrow[first++]);
+            wide += Widen<TChar>(ctype, narrow[first++]);
+            wide += Widen<TChar>(ctype, narrow[first++]);
         }
         Group(wide, narrow, first, narrow.size(), ctype, numpunct, grouping,
             [](char size, unsigned count) { return static_cast<unsigned>(size) > 0 && count == static_cast<unsigned>(size); });
@@ -362,17 +386,18 @@ bool IsDigit(char value, bool hex) {
     return (value >= '0' && value <= '9') || (hex && ((value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F')));
 }
 
-std::string WidenAndGroupFloating(std::string narrow, std::size_t& pad, const LibcxxLocale& locale) {
-    const auto* ctype = Ctype(locale);
-    const auto* numpunct = Numpunct(locale);
-    const auto grouping = Grouping(numpunct);
-    std::string wide;
+template <typename TChar>
+std::basic_string<TChar> WidenAndGroupFloating(std::string narrow, std::size_t& pad, const LibcxxLocale& locale) {
+    const auto* ctype = Ctype<TChar>(locale);
+    const auto* numpunct = Numpunct<TChar>(locale);
+    const auto grouping = Grouping<TChar>(numpunct);
+    std::basic_string<TChar> wide;
     std::size_t first = 0;
-    if (HasSign(narrow, first)) wide += Widen(ctype, narrow[first++]);
+    if (HasSign(narrow, first)) wide += Widen<TChar>(ctype, narrow[first++]);
     const bool hex = HasHexPrefix(narrow, first);
     if (hex) {
-        wide += Widen(ctype, narrow[first++]);
-        wide += Widen(ctype, narrow[first++]);
+        wide += Widen<TChar>(ctype, narrow[first++]);
+        wide += Widen<TChar>(ctype, narrow[first++]);
     }
     auto digitsEnd = first;
     while (digitsEnd < narrow.size() && IsDigit(narrow[digitsEnd], hex)) ++digitsEnd;
@@ -384,43 +409,45 @@ std::string WidenAndGroupFloating(std::string narrow, std::size_t& pad, const Li
     auto index = digitsEnd;
     for (; index < narrow.size(); ++index) {
         if (narrow[index] == '.') {
-            wide += DecimalPoint(numpunct);
+            wide += DecimalPoint<TChar>(numpunct);
             ++index;
             break;
         }
-        wide += Widen(ctype, narrow[index]);
+        wide += Widen<TChar>(ctype, narrow[index]);
     }
     AppendWidened(wide, ctype, narrow, index, narrow.size());
     pad = pad == narrow.size() ? wide.size() : pad;
     return wide;
 }
 
-bool PutRange(LibcxxStreambuf* buffer, const char* data, std::int64_t count) {
-    return count <= 0 || Virtual(buffer, &LibcxxStreambufVtable::xsputn)(buffer, data, count) == count;
+template <typename TChar>
+bool PutRange(LibcxxBasicStreambuf<TChar>* buffer, const TChar* data, std::int64_t count) {
+    return count <= 0 || Virtual(buffer, &LibcxxBasicStreambufVtable<TChar>::xsputn)(buffer, data, count) == count;
 }
 
-LibcxxStreambuf* PadAndOutput(LibcxxStreambuf* out, const std::string& wide, std::size_t pad, LibcxxIosBase* ios, char fill) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* PadAndOutput(LibcxxBasicStreambuf<TChar>* out, const std::basic_string<TChar>& wide, std::size_t pad, LibcxxIosBase* ios, TChar fill) {
     if (out == nullptr) return out;
     const auto size = static_cast<std::int64_t>(wide.size());
     const auto width = Read(&ios->width);
     const auto padding = width > size ? width - size : 0;
     const auto before = static_cast<std::int64_t>(pad);
     if (!PutRange(out, wide.data(), before)) return nullptr;
-    if (padding > 0 && !PutRange(out, std::string(static_cast<std::size_t>(padding), fill).data(), padding)) return nullptr;
+    if (padding > 0 && !PutRange(out, std::basic_string<TChar>(static_cast<std::size_t>(padding), fill).data(), padding)) return nullptr;
     if (!PutRange(out, wide.data() + before, size - before)) return nullptr;
     Write(&ios->width, std::int64_t{0});
     return out;
 }
 
-template <typename TWiden>
-LibcxxStreambuf* PutNarrow(LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, const std::string& narrow, TWiden widen) {
+template <typename TChar, typename TWiden>
+LibcxxBasicStreambuf<TChar>* PutNarrow(LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, const std::string& narrow, TWiden widen) {
     auto pad = IdentifyPadding(narrow, Read(&ios->flags));
     const auto wide = widen(narrow, pad, LocaleOf(ios));
     return PadAndOutput(out, wide, pad, ios, fill);
 }
 
-template <typename TValue>
-LibcxxStreambuf* PutIntegral(LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, TValue value, const char* length) {
+template <typename TChar, typename TValue>
+LibcxxBasicStreambuf<TChar>* PutIntegral(LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, TValue value, const char* length) {
     const auto flags = Read(&ios->flags);
     const auto base = flags & BaseField;
     std::string format = "%";
@@ -433,7 +460,7 @@ LibcxxStreambuf* PutIntegral(LibcxxStreambuf* out, LibcxxIosBase* ios, char fill
         format += (flags & Uppercase) != 0 ? 'X' : 'x';
     else
         format += std::is_signed_v<TValue> ? 'd' : 'u';
-    return PutNarrow(out, ios, fill, Format(format, value), WidenAndGroupInteger);
+    return PutNarrow(out, ios, fill, Format(format, value), WidenAndGroupInteger<TChar>);
 }
 
 char FloatConversion(std::uint32_t flags) {
@@ -450,8 +477,8 @@ char FloatConversion(std::uint32_t flags) {
     }
 }
 
-template <typename TValue>
-LibcxxStreambuf* PutFloating(LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, TValue value, const char* length) {
+template <typename TChar, typename TValue>
+LibcxxBasicStreambuf<TChar>* PutFloating(LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, TValue value, const char* length) {
     const auto flags = Read(&ios->flags);
     const bool precise = (flags & FloatField) != FloatField;
     std::string format = "%";
@@ -461,7 +488,7 @@ LibcxxStreambuf* PutFloating(LibcxxStreambuf* out, LibcxxIosBase* ios, char fill
     format += length;
     format += FloatConversion(flags);
     const auto narrow = precise ? Format(format, static_cast<int>(Read(&ios->precision)), value) : Format(format, value);
-    return PutNarrow(out, ios, fill, narrow, WidenAndGroupFloating);
+    return PutNarrow(out, ios, fill, narrow, WidenAndGroupFloating<TChar>);
 }
 
 void APS5_VABI DestroyNumPut(LibcxxFacet* self) {
@@ -469,59 +496,69 @@ void APS5_VABI DestroyNumPut(LibcxxFacet* self) {
 }
 
 void APS5_VABI DeleteNumPut(LibcxxFacet*) {
-    throw std::invalid_argument("libc++ num_put<char>: the libc facet is not heap allocated");
+    throw std::invalid_argument("libc++ num_put: the libc facet is not heap allocated");
 }
 
-LibcxxStreambuf* APS5_VABI PutBool(const LibcxxFacet* self, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, bool value) {
-    if ((Read(&ios->flags) & BoolAlpha) == 0) return FacetVirtual(self, &LibcxxNumPutVtable::putUnsignedLong)(self, out, ios, fill, value);
-    for (const char character : BoolName(Numpunct(LocaleOf(ios)), value))
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutBool(const LibcxxFacet* self, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, bool value) {
+    if ((Read(&ios->flags) & BoolAlpha) == 0) return FacetVirtual(self, &LibcxxBasicNumPutVtable<TChar>::putUnsignedLong)(self, out, ios, fill, value);
+    for (const TChar character : BoolName<TChar>(Numpunct<TChar>(LocaleOf(ios)), value))
         if (out != nullptr && PutCharacter(out, character) == Eof) out = nullptr;
     return out;
 }
 
-LibcxxStreambuf* APS5_VABI PutLong(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::int64_t value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutLong(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, std::int64_t value) {
     return PutIntegral(out, ios, fill, value, "l");
 }
 
-LibcxxStreambuf* APS5_VABI PutLongLong(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::int64_t value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutLongLong(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, std::int64_t value) {
     return PutIntegral(out, ios, fill, value, "ll");
 }
 
-LibcxxStreambuf* APS5_VABI PutUnsignedLong(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutUnsignedLong(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, std::uint64_t value) {
     return PutIntegral(out, ios, fill, value, "l");
 }
 
-LibcxxStreambuf* APS5_VABI PutUnsignedLongLong(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutUnsignedLongLong(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, std::uint64_t value) {
     return PutIntegral(out, ios, fill, value, "ll");
 }
 
-LibcxxStreambuf* APS5_VABI PutDouble(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, double value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutDouble(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, double value) {
     return PutFloating(out, ios, fill, value, "");
 }
 
-LibcxxStreambuf* APS5_VABI PutLongDouble(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, long double value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutLongDouble(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, long double value) {
     return PutFloating(out, ios, fill, value, "L");
 }
 
-LibcxxStreambuf* APS5_VABI PutPointer(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, const void* value) {
+template <typename TChar>
+LibcxxBasicStreambuf<TChar>* APS5_VABI PutPointer(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>* out, LibcxxIosBase* ios, TChar fill, const void* value) {
     return PutNarrow(out, ios, fill, Format("%p", value), [](const std::string& narrow, std::size_t& pad, const LibcxxLocale& locale) {
-        std::string wide;
-        AppendWidened(wide, Ctype(locale), narrow, 0, narrow.size());
+        std::basic_string<TChar> wide;
+        AppendWidened(wide, Ctype<TChar>(locale), narrow, 0, narrow.size());
         pad = pad == narrow.size() ? wide.size() : pad;
         return wide;
     });
 }
 
+template <typename TChar>
 LibcxxFacet& ClassicNumPut() {
     static const LibcException::TypeRecord type{
         _ZTINSt3__16locale5facetE_nid_postfix.vtable,
-        "NSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE",
+        std::is_same_v<TChar, char> ? "NSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE"
+                                    : "NSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEEE",
         &_ZTINSt3__16locale5facetE_nid_postfix,
     };
     struct Vtable {
         std::ptrdiff_t offsetToTop;
         const LibcException::TypeRecord* type;
-        LibcxxNumPutVtable methods;
+        LibcxxBasicNumPutVtable<TChar> methods;
     };
     static_assert(offsetof(Vtable, methods) == 2 * sizeof(void*));
 
@@ -529,14 +566,14 @@ LibcxxFacet& ClassicNumPut() {
         0, &type,
         {
             {DestroyNumPut, DeleteNumPut, _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix},
-            PutBool,
-            PutLong,
-            PutLongLong,
-            PutUnsignedLong,
-            PutUnsignedLongLong,
-            PutDouble,
-            PutLongDouble,
-            PutPointer,
+            PutBool<TChar>,
+            PutLong<TChar>,
+            PutLongLong<TChar>,
+            PutUnsignedLong<TChar>,
+            PutUnsignedLongLong<TChar>,
+            PutDouble<TChar>,
+            PutLongDouble<TChar>,
+            PutPointer<TChar>,
         },
     };
     static LibcxxFacet facet{&vtable.methods.facet, 0};
@@ -561,30 +598,33 @@ void* Flush(void* stream) {
     return stream;
 }
 
+template <typename TChar>
 const LibcxxFacet* NumPutOf(const LibcxxLocale& locale) {
-    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, FacetId<TChar>(_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
+        _ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix));
 }
 
-char Fill(BasicIos* ios, const LibcxxLocale& locale) {
+template <typename TChar>
+TChar Fill(BasicIos* ios, const LibcxxLocale& locale) {
     auto fill = Read(&ios->fill);
     if (fill == Eof) {
-        fill = Widen(Ctype(locale), ' ');
+        fill = Widen<TChar>(Ctype<TChar>(locale), ' ');
         Write(&ios->fill, fill);
     }
-    return static_cast<char>(fill);
+    return static_cast<TChar>(fill);
 }
 
-template <typename TValue, typename TConvert>
-void* Insert(void* stream, LibcxxPutMethod<TValue> LibcxxNumPutVtable::*slot, TConvert convert) {
+template <typename TChar, typename TValue, typename TConvert>
+void* Insert(void* stream, LibcxxBasicPutMethod<TChar, TValue> LibcxxBasicNumPutVtable<TChar>::*slot, TConvert convert) {
     auto* const ios = IosOf(stream);
     try {
         if (Prefix(ios)) {
             const TValue value = convert(Read(&ios->base.flags) & BaseField);
             const LocaleOf held(&ios->base);
-            const auto* const facet = NumPutOf(held);
+            const auto* const facet = NumPutOf<TChar>(held);
             const auto put = FacetVirtual(facet, slot);
-            const char fill = Fill(ios, held);
-            if (put(facet, BufferOf(ios), &ios->base, fill, value) == nullptr) SetState(ios, BadBit | FailBit);
+            const TChar fill = Fill<TChar>(ios, held);
+            if (put(facet, BufferOf<TChar>(ios), &ios->base, fill, value) == nullptr) SetState(ios, BadBit | FailBit);
         }
         Suffix(ios);
     } catch (const InaccessibleObject&) {
@@ -644,6 +684,33 @@ void InsertBuffer(BasicIos* ios, LibcxxStreambuf* source) {
     }
 }
 
+void OpenSentry(void* self, void* stream) {
+    auto* const sentry = static_cast<Sentry*>(self);
+    Write(sentry, Sentry{false, stream});
+    if (Prefix(IosOf(stream))) Write(&sentry->ok, true);
+}
+
+void CloseSentry(void* self) {
+    Suffix(IosOf(Read(&static_cast<const Sentry*>(self)->stream)));
+}
+
+template <typename TChar>
+void* InsertCharacter(void* self, TChar value) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios)) {
+            auto* const buffer = BufferOf<TChar>(ios);
+            if (buffer == nullptr || PutCharacter(buffer, value) == Eof) SetState(ios, BadBit);
+        }
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
+}
+
 void* WriteCharacters(void* self, const void* data, std::int64_t count) {
     auto* const ios = IosOf(self);
     try {
@@ -663,7 +730,11 @@ void* WriteCharacters(void* self, const void* data, std::int64_t count) {
 }
 
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch() {
-    return &ClassicNumPut();
+    return &ClassicNumPut<char>();
+}
+
+extern "C" GuestLocale::LibcxxFacet* LibcxxWideNumPutFacet_nid_no_patch() {
+    return &ClassicNumPut<char16_t>();
 }
 
 extern "C" {
@@ -687,29 +758,27 @@ void APS5_VABI _ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj_nid_po
 }
 
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryC1ERS3__nid_postfix(void* self, void* stream) {
-    auto* const sentry = static_cast<Sentry*>(self);
-    Write(sentry, Sentry{false, stream});
-    if (Prefix(IosOf(stream))) Write(&sentry->ok, true);
+    OpenSentry(self, stream);
 }
 
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryD1Ev_nid_postfix(void* self) {
-    Suffix(IosOf(Read(&static_cast<const Sentry*>(self)->stream)));
+    CloseSentry(self);
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc_nid_postfix(void* self, char value) {
-    auto* const ios = IosOf(self);
-    try {
-        if (Prefix(ios)) {
-            auto* const buffer = BufferOf(ios);
-            if (buffer == nullptr || PutCharacter(buffer, value) == Eof) SetState(ios, BadBit);
-        }
-        Suffix(ios);
-    } catch (const InaccessibleObject&) {
-        throw;
-    } catch (...) {
-        SetBadBitAndConsiderRethrow(ios);
-    }
-    return self;
+    return InsertCharacter(self, value);
+}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE6sentryC1ERS3__nid_postfix(void* self, void* stream) {
+    OpenSentry(self, stream);
+}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE6sentryD1Ev_nid_postfix(void* self) {
+    CloseSentry(self);
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE3putEw_nid_postfix(void* self, char16_t value) {
+    return InsertCharacter(self, value);
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl_nid_postfix(void* self, const char* data, std::int64_t count) {
@@ -776,6 +845,46 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(void* self, double value) {
     return Insert(self, &LibcxxNumPutVtable::putDouble, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEb_nid_postfix(void* self, bool value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putBool, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEPKv_nid_postfix(void* self, const void* value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putPointer, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEs_nid_postfix(void* self, short value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putLong, UnsignedInOctOrHex<unsigned short>(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEt_nid_postfix(void* self, unsigned short value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putUnsignedLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEi_nid_postfix(void* self, int value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putLong, UnsignedInOctOrHex<unsigned int>(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEj_nid_postfix(void* self, unsigned int value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putUnsignedLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEl_nid_postfix(void* self, std::int64_t value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEm_nid_postfix(void* self, std::uint64_t value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putUnsignedLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEx_nid_postfix(void* self, std::int64_t value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putLongLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEy_nid_postfix(void* self, std::uint64_t value) {
+    return Insert(self, &LibcxxWideNumPutVtable::putUnsignedLongLong, Unchanged(value));
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPNS_15basic_streambufIcS2_EE_nid_postfix(void* self, void* source) {

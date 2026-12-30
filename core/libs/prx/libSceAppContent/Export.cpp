@@ -166,6 +166,39 @@ static void ClearDirectory(const std::filesystem::path& directory) {
     RecordWrittenPath_nid_no_patch(directory);
 }
 
+static void RejectHostFailure(const std::filesystem::path& path, const std::error_code& error) {
+    bool vanished = !error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory ||
+        error == std::errc::is_a_directory || error == std::errc::not_supported;
+#ifdef _WIN32
+    vanished = vanished || error == std::errc::permission_denied || error == std::errc::invalid_argument;
+#endif
+    if (!vanished) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", path, error);
+}
+
+static std::uint64_t UsedKb(const std::filesystem::path& root) {
+    std::uint64_t used = 0;
+    std::vector<std::filesystem::path> pending{root};
+    while (!pending.empty()) {
+        const auto directory = std::move(pending.back());
+        pending.pop_back();
+        std::error_code error;
+        for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
+            std::error_code entryError;
+            const auto status = entry->symlink_status(entryError);
+            if (std::filesystem::is_directory(status)) {
+                pending.push_back(entry->path());
+                continue;
+            }
+            std::uintmax_t size = 0;
+            if (!entryError && entry->is_regular_file(entryError)) size = entry->file_size(entryError);
+            if (entryError) RejectHostFailure(entry->path(), entryError);
+            else used += (size + 1023u) / 1024u;
+        }
+        RejectHostFailure(directory, error);
+    }
+    return used;
+}
+
 extern "C" {
 
 int APS5_VABI sceAppContentCheckBundleLicenseOnDisc(uint32_t serviceLabel, const NpUnifiedEntitlementLabel* entitlementLabel) {
@@ -363,10 +396,7 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
     }
     const auto directory = ResolvePath_nid_no_patch(mount->data);
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t usedKb = 0;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
-        if (entry.is_regular_file()) usedKb += (entry.file_size() + 1023u) / 1024u;
-    }
+    const std::uint64_t usedKb = UsedKb(directory);
     const std::uint64_t hostKb = std::filesystem::space(directory).available / 1024u;
     const auto result = static_cast<size_t>(std::min(quotaKb - std::min(quotaKb, usedKb), hostKb));
     return writeOut(result) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;

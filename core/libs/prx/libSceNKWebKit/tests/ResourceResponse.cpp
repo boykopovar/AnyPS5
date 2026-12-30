@@ -265,7 +265,9 @@ static void TestNullTimes() {
     ProgramSdkVersion::Set(0);
 }
 
-static void TestDisposition() {
+static void TestDisposition(std::uint32_t sdk) {
+    ProgramSdkVersion::Set(sdk);
+    const bool isWebKit616 = sdk >= 0x09000000;
     ResponseFixture fixture;
     const auto* response = &fixture.response;
     Require(!_ZNK7WebCore20ResourceResponseBase12isAttachmentEv(response));
@@ -286,9 +288,16 @@ static void TestDisposition() {
     Require(_ZNK7WebCore20ResourceResponseBase24isAttachmentWithFilenameEv(response));
     Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)).empty());
     fixture.Set(HTTPHeaderName::ContentDisposition, Text("attachment; filename=\""));
-    Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == u"\"");
+    Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == (isWebKit616 ? u"\"" : u""));
+    fixture.Set(HTTPHeaderName::ContentDisposition, Text(u"attachment; filename=\""));
+    Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == (isWebKit616 ? u"\"" : u""));
     fixture.Set(HTTPHeaderName::ContentDisposition, Text(u"\u2003attachment; filename=x"));
-    Require(!_ZNK7WebCore20ResourceResponseBase12isAttachmentEv(response));
+    Require(_ZNK7WebCore20ResourceResponseBase12isAttachmentEv(response) != isWebKit616);
+    Require(_ZNK7WebCore20ResourceResponseBase24isAttachmentWithFilenameEv(response) != isWebKit616);
+    fixture.Set(HTTPHeaderName::ContentDisposition, Text(u"attachment; filename=\u3000\u4e00.txt\u2028"));
+    Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == (isWebKit616 ? u"\u3000\u4e00.txt\u2028" : u"\u4e00.txt"));
+    fixture.Set(HTTPHeaderName::ContentDisposition, Text(u"attachment; \u205ffilename\u1680=x"));
+    Require(_ZNK7WebCore20ResourceResponseBase24isAttachmentWithFilenameEv(response) != isWebKit616);
     fixture.Set(HTTPHeaderName::ContentDisposition, Text("\v\f attachment\t\v; \vfilename\v=\va.txt\v"));
     Require(_ZNK7WebCore20ResourceResponseBase12isAttachmentEv(response));
     Require(_ZNK7WebCore20ResourceResponseBase24isAttachmentWithFilenameEv(response));
@@ -303,15 +312,17 @@ static void TestDisposition() {
     Require(!_ZNK7WebCore20ResourceResponseBase12isAttachmentEv(response));
     Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == u"\u0085x");
     fixture.Set(HTTPHeaderName::ContentDisposition, Text("attachment; filename=caf\xc3\xa9.txt"));
-    Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == u"caf\u00e9.txt");
+    Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == (isWebKit616 ? u"caf\u00e9.txt" : u"caf\u00c3\u00a9.txt"));
     fixture.Set(HTTPHeaderName::ContentDisposition, Text("attachment; filename=caf\xe9.txt"));
     Require(Contents(_ZNK7WebCore20ResourceResponseBase17suggestedFilenameEv(response)) == u"caf\u00e9.txt");
 
     auto sanitize = _ZN7WebCore20ResourceResponseBase25sanitizeSuggestedFilenameERKN3WTF6StringE;
     Require(!sanitize(String()).impl);
     Require(Contents(sanitize(Text(u"caf\u00e9.txt"))) == u"caf\u00e9.txt");
+    Require(Contents(sanitize(Text("caf\xc3\xa9.txt"))) == (isWebKit616 ? u"caf\u00e9.txt" : u"caf\u00c3\u00a9.txt"));
     Require(Contents(sanitize(Text("a\\b\"c"))) == u"a\\\\b\\\"c");
     Require(Contents(sanitize(Text("name;rest"))) == u"nam");
+    ProgramSdkVersion::Set(0);
 }
 
 static void TestHTTP09() {
@@ -335,7 +346,7 @@ int main() {
     TestHeaderMutation();
     TestTimesOfPrograms();
     TestNullTimes();
-    TestDisposition();
+    for (const std::uint32_t sdk : {0x03200000u, 0x05500000u, 0x08600000u, 0u, 0x09000000u, 0x11000000u}) TestDisposition(sdk);
     TestHTTP09();
     TestNull();
     return 0;

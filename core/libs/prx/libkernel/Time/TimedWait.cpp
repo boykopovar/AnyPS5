@@ -1134,11 +1134,11 @@ extern "C" void TimedWait_SleepUntil_nid_no_patch(std::uint64_t deadlineNanos) {
 #endif
 }
 
-extern "C" bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nanos, const std::atomic<std::uint64_t>* counterPtr, std::uint64_t observed) {
+extern "C" bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nanos, const std::atomic<std::uint64_t>* counterPtr, std::uint64_t observed, [[maybe_unused]] std::uint64_t requestedNanos) {
     const auto& counter = *counterPtr;
     const std::uint64_t deadlineNanos = NowNanos() + nanos;
 #ifdef _WIN32
-    if (Coarse() || nanos < SHORT_SLEEP_NANOS) {
+    if (Coarse() || requestedNanos < SHORT_SLEEP_NANOS) {
         SleepNanos(nanos);
         return false;
     }

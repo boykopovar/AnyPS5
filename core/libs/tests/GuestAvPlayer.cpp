@@ -2387,6 +2387,40 @@ void TestLoopWarningWaitsForPlayback() {
     Check(sceAvPlayerClose(player) == 0, "loop warning close failed");
 }
 
+void TestCancelledLoopWithQueuedAudio() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "cancel video init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "cancel video source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "cancel video ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "cancel video stream failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "cancel video audio failed");
+    Check(sceAvPlayerSetLooping(player, true) == 0, "cancel video loop failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerStart(player) == 0, "cancel video start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "cancel video first frame missing");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 999.0);
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) && FrameIndex(frame.timestamp) == FrameCount - 1; }), "cancel video last frame missing");
+    static std::atomic<bool> prefetched;
+    prefetched.store(false);
+    AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch([](std::uint64_t, std::uint64_t) { prefetched.store(true); });
+    const bool ready = WaitFor([] { return prefetched.load(); });
+    AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch(nullptr);
+    Check(ready, "next video pass did not prefetch");
+    Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 0; }), "cancel video audio not queued");
+    Check(sceAvPlayerSetLooping(player, false) == 0, "cancel video loop disable failed");
+    Check(sceAvPlayerIsActive(player) && !events.Seen(EventStop), "cancel video stopped before duration");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 1000.0);
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "cancel video wrapped");
+    const bool stopped = WaitFor([&] { return events.Seen(EventStop); });
+    const bool active = sceAvPlayerIsActive(player);
+    Check(sceAvPlayerClose(player) == 0, "cancel video close failed");
+    Check(stopped && !active, "cancelled loop did not stop with unread audio at duration");
+    Check(events.Count(EventWarning, LoopingBack) == 1, "cancel video warning count");
+}
+
 void TestVideoEndWithQueuedAudio(bool takeAudio) {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -3252,6 +3286,68 @@ void TestBufferedAudioEof() {
     }
 }
 
+void TestUnsyncedAudioEnd() {
+    WriteShortAudioMovie();
+    enum class End { BeforePull, AfterPull, CancelLoop, Paused };
+    for (const auto end : {End::Paused, End::BeforePull, End::AfterPull, End::CancelLoop}) {
+        const bool hold = end != End::BeforePull;
+        Events events;
+        auto init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "unsynced audio end init failed");
+        const auto close = [](AvPlayerInternal* handle) { sceAvPlayerClose(handle); };
+        std::unique_ptr<AvPlayerInternal, decltype(close)> cleanup(player, close);
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "unsynced audio end mode failed");
+        Check(sceAvPlayerAddSource(player, "/app0/short-audio.mp4") == 0, "unsynced audio end source failed");
+        Check(WaitFor([&] { return events.Seen(EventReady); }), "unsynced audio end ready missing");
+        Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "unsynced audio end video failed");
+        Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "unsynced audio end audio failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, hold);
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+        Check(sceAvPlayerStart(player) == 0, "unsynced audio end start failed");
+        Check(WaitFor([&] { return events.Seen(EventPlay); }), "unsynced audio end play missing");
+        AvPlayerFrameInfo sound{};
+        Check(WaitFor([&] {
+            while (AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1) {
+                Check(sceAvPlayerGetAudioData(player, &sound) != 0, "unsynced audio drain failed");
+            }
+            const bool ready = hold ? AvPlayer::AvPlayerAudioEofHeldForTest_nid_no_patch(player) : AvPlayer::AvPlayerAudioEndedForTest_nid_no_patch(player);
+            return ready && AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) == 1;
+        }), "last unsynced audio frame missing");
+        Check(sceAvPlayerGetAudioData(player, &sound) && sound.timestamp > 100, "last unsynced audio timestamp missing");
+        AvPlayerFrameInfo frame{};
+        if (end == End::Paused) {
+            Check(WaitFor([&] { return sceAvPlayerGetVideoData(player, &frame) != 0; }) && frame.timestamp == 0, "picture missing before pause");
+            Check(sceAvPlayerSetAvSyncMode(player, 0) == 0, "switch before pause failed");
+            AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 300.0);
+            Check(sceAvPlayerPause(player) == 0 && WaitFor([&] { return events.Seen(EventPause); }), "pause before audio end failed");
+            AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, -1.0);
+            Check(sceAvPlayerCurrentTime(player) == 300, "pause did not capture video time");
+        }
+        if (end == End::AfterPull) Check(sceAvPlayerSetAvSyncMode(player, 0) == 0, "switch before audio end failed");
+        if (end == End::CancelLoop) Check(sceAvPlayerSetLooping(player, 1) == 0, "enable loop after audio failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        if (end == End::CancelLoop) {
+            std::uint64_t next = 0;
+            Check(WaitFor([&] { return AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &next); }) && next == 0, "next audio pass missing");
+            Check(sceAvPlayerSetLooping(player, 0) == 0, "cancel prefetched audio failed");
+        } else {
+            Check(WaitFor([&] { return AvPlayer::AvPlayerAudioEndedForTest_nid_no_patch(player); }), "unsynced audio never ended");
+        }
+        if (end == End::Paused) {
+            Check(sceAvPlayerCurrentTime(player) == 300, "late audio end rewound the paused video clock");
+        } else {
+            Check(sceAvPlayerCurrentTime(player) == 0, "early audio end advanced the video clock");
+            if (end != End::AfterPull) Check(sceAvPlayerSetAvSyncMode(player, 0) == 0, "switch after audio end failed");
+            Check(sceAvPlayerCurrentTime(player) == 0, "switching sync modes advanced the video clock");
+            Check(WaitFor([&] { return sceAvPlayerGetVideoData(player, &frame) != 0; }) && frame.timestamp == 0, "early audio end skipped the first picture");
+        }
+        Check(sceAvPlayerClose(cleanup.release()) == 0, "unsynced audio end close failed");
+        std::lock_guard lock(allocations.mutex);
+        Check(allocations.blocks.empty(), "unsynced audio end allocations leaked");
+    }
+}
+
 void TestAudioClockAdvancesAfterEof() {
     WriteShortAudioMovie();
     Events events;
@@ -3709,6 +3805,7 @@ int main(int argc, char** argv) {
         }
         Check(argc == 1, "unknown AvPlayer test arguments");
         WriteMovie();
+        TestCancelledLoopWithQueuedAudio();
         TestVideoEndWithQueuedAudio(false);
         TestVideoEndWithQueuedAudio(true);
         TestSourceTypePaths();
@@ -3748,6 +3845,7 @@ int main(int argc, char** argv) {
         TestVideoCatchesUpAfterSwitchToSyncedMode();
         TestAudioClockDriftGating();
         TestBufferedAudioEof();
+        TestUnsyncedAudioEnd();
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
         TestLoopKeepsBufferedAudioGapless();

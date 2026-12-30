@@ -16,6 +16,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Fios {
@@ -60,6 +61,7 @@ struct State {
     std::map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
     std::deque<SceFiosOp> pending;
     std::map<std::thread::id, std::vector<SceFiosOp>> callbackStackByThread;
+    std::map<std::thread::id, std::shared_ptr<Op>> endlessWaits;
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
     bool terminating = false;
@@ -68,6 +70,7 @@ struct State {
     bool terminationAbandoned = false;
     bool workerRunning = false;
     Pthread worker = nullptr;
+    std::thread::id workerThread{};
     std::exception_ptr retainedException;
     std::vector<std::uint8_t> parameters;
     std::uint32_t suspendCount = 0;
@@ -256,8 +259,58 @@ bool CancelQueuedLocked(std::unique_lock<std::mutex>& lock, const std::shared_pt
     return true;
 }
 
+void CompleteDetachedCancellationLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
+    if (!op->queued && op->cancelled) CancelQueuedLocked(lock, op);
+}
+
+void RequestCompletionLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
+    if (op->queued) {
+        op->syncRequested = true;
+        Global().workAvailable.notify_one();
+    }
+    CompleteDetachedCancellationLocked(lock, op);
+}
+
+std::thread::id FinishingThread(const State& state, const Op& op) {
+    if (op.callbackExecuting) return op.callbackThread;
+    if (op.queued) return state.workerThread;
+    if (!op.executing) return {};
+    return op.policy == Inline ? op.inlineOwner : state.workerThread;
+}
+
+bool WaitsForCaller(const State& state, const Op& op) {
+    const Op* awaited = &op;
+    for (std::size_t followed = 0; followed <= state.endlessWaits.size(); ++followed) {
+        const std::thread::id finisher = FinishingThread(state, *awaited);
+        if (finisher == std::this_thread::get_id()) return true;
+        const auto next = state.endlessWaits.find(finisher);
+        if (next == state.endlessWaits.end()) return false;
+        awaited = next->second.get();
+    }
+    return false;
+}
+
+void WaitUntilFinishedLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
+    auto& waits = Global().endlessWaits;
+    const auto thread = std::this_thread::get_id();
+    const auto outer = std::exchange(waits[thread], op);
+    const auto restore = [&] {
+        if (!lock.owns_lock()) lock.lock();
+        if (outer) waits[thread] = outer;
+        else waits.erase(thread);
+    };
+    try {
+        Global().finished.Wait(lock, [&] { return op->callbackFinished && !op->callbackExecuting; });
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+}
+
 void* APS5_VABI FiosWorkerEntry_nid_no_patch(void*) {
     std::unique_lock lock(Global().mutex);
+    Global().workerThread = std::this_thread::get_id();
     while (Global().workerRunning) {
         if (!Global().terminating && ReadyPending(Global()) == Global().pending.end()) {
             Global().workAvailable.wait(lock, [&] {
@@ -286,6 +339,7 @@ void* APS5_VABI FiosWorkerEntry_nid_no_patch(void*) {
         ExecuteOpLocked(lock, op);
     }
     Global().workerRunning = false;
+    Global().workerThread = {};
     Global().finished.NotifyAll();
     return nullptr;
 }
@@ -407,18 +461,14 @@ std::int32_t Wait(SceFiosOp op) {
     const auto found = FindOp(Global(), op);
     if (!found) return SCE_FIOS_ERROR_BAD_OP;
 
-    const std::thread::id threadId = std::this_thread::get_id();
-    if (IsInAnyCallback(Global(), threadId)) {
-        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-            if (found->exception) std::rethrow_exception(found->exception);
-            return found->error;
-        }
-        if (!found->done && !found->ioDone) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+    if (IsSelfOrAncestorCallback(Global(), std::this_thread::get_id(), op)) {
+        if (found->exception) std::rethrow_exception(found->exception);
+        return found->error;
     }
+    CompleteDetachedCancellationLocked(lock, found);
+    if (WaitsForCaller(Global(), *found)) NotImplemented_nid_no_patch(__func__);
 
-    Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
+    WaitUntilFinishedLocked(lock, found);
     if (found->exception) std::rethrow_exception(found->exception);
     return found->error;
 }
@@ -428,15 +478,9 @@ std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline) {
     const auto found = FindOp(Global(), op);
     if (!found) return SCE_FIOS_ERROR_BAD_OP;
 
-    const std::thread::id threadId = std::this_thread::get_id();
-    if (IsInAnyCallback(Global(), threadId)) {
-        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-            if (found->exception) std::rethrow_exception(found->exception);
-            return found->error;
-        }
-        if (!found->done && !found->ioDone) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+    if (IsSelfOrAncestorCallback(Global(), std::this_thread::get_id(), op)) {
+        if (found->exception) std::rethrow_exception(found->exception);
+        return found->error;
     }
 
     const SceFiosTime now = sceFiosTimeGetCurrent();
@@ -457,8 +501,17 @@ std::int32_t SyncStatus(SceFiosOp op) {
 std::int64_t SyncCount(SceFiosOp op) {
     if (op < 0) return op;
     Completion completion;
-    if (!SyncWait(op, completion)) return SCE_FIOS_ERROR_BAD_OP;
-    return completion.error != SCE_FIOS_OK ? completion.error : completion.result;
+    return SyncWait(op, completion) ? TransferCount(completion) : SCE_FIOS_ERROR_BAD_OP;
+}
+
+std::int64_t TransferCount(const Completion& completion) {
+    return completion.error == SCE_FIOS_OK || completion.error == SCE_FIOS_ERROR_EOF ? completion.result : completion.error;
+}
+
+void CompleteRead(Completion& completion, std::int64_t count, std::uint64_t length) {
+    if (count < 0) completion.error = static_cast<std::int32_t>(count);
+    else if (count == 0 && length != 0) completion.error = SCE_FIOS_ERROR_EOF;
+    else completion.result = count;
 }
 
 bool SyncWait(SceFiosOp op, Completion& completion) {
@@ -473,29 +526,19 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
     }
     if (!found) return false;
 
-    if (IsInAnyCallback(Global(), threadId)) {
-        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-            completion.error = found->error;
-            completion.result = found->result;
-            const auto ex = found->exception;
-            lock.unlock();
-            if (ex) std::rethrow_exception(ex);
-            DeleteOp(op);
-            return true;
-        }
-        if (!found->done && !found->ioDone) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+    if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
+        completion.error = found->error;
+        completion.result = found->result;
+        const auto ex = found->exception;
+        lock.unlock();
+        if (ex) std::rethrow_exception(ex);
+        DeleteOp(op);
+        return true;
     }
+    if (WaitsForCaller(Global(), *found)) NotImplemented_nid_no_patch(__func__);
+    RequestCompletionLocked(lock, found);
 
-    if (found->queued) {
-        found->syncRequested = true;
-        Global().workAvailable.notify_one();
-    } else if (found->cancelled) {
-        CancelQueuedLocked(lock, found);
-    }
-
-    Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
+    WaitUntilFinishedLocked(lock, found);
 
     completion.error = found->error;
     completion.result = found->result;
@@ -535,8 +578,7 @@ bool OpDoneLocked(const std::shared_ptr<Op>& found, SceFiosOp op) {
 bool OpDone(SceFiosOp op) {
     const std::lock_guard lock(Global().mutex);
     const auto found = FindOp(Global(), op);
-    if (!found) return false;
-    return OpDoneLocked(found, op);
+    return !found || OpDoneLocked(found, op);
 }
 
 bool DeleteOp(SceFiosOp op) {
@@ -549,27 +591,20 @@ bool DeleteOp(SceFiosOp op) {
         if (!found) return false;
 
         const std::thread::id threadId = std::this_thread::get_id();
-        if (IsInAnyCallback(Global(), threadId)) {
-            if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-                found->deleteDeferred = true;
-                return true;
-            }
-            if (!found->done && !found->ioDone) {
-                NotImplemented_nid_no_patch(__func__);
-            }
+        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
+            found->deleteDeferred = true;
+            return true;
         }
+        if (WaitsForCaller(Global(), *found)) NotImplemented_nid_no_patch(__func__);
 
         if (found->deleteFired) {
-            Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
+            WaitUntilFinishedLocked(lock, found);
             if (found->exception) std::rethrow_exception(found->exception);
             return false;
         }
 
-        CancelQueuedLocked(lock, found);
-
-        Global().finished.Wait(lock, [&] {
-            return found->callbackFinished && !found->callbackExecuting;
-        });
+        RequestCompletionLocked(lock, found);
+        WaitUntilFinishedLocked(lock, found);
 
         if (found->deleteFired) {
             if (found->exception) std::rethrow_exception(found->exception);

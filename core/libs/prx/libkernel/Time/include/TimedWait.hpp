@@ -32,7 +32,7 @@ std::uint64_t TimedWait_RemainingMicros_nid_no_patch(std::uint64_t deadlineNanos
 std::uint64_t TimedWait_WaitMicros_nid_no_patch(std::uint64_t deadlineNanos);
 void TimedWait_SleepNanos_nid_no_patch(std::uint64_t nanos);
 void TimedWait_SleepUntil_nid_no_patch(std::uint64_t deadlineNanos);
-bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nanos, const std::atomic<std::uint64_t>* counter, std::uint64_t observed);
+bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nanos, const std::atomic<std::uint64_t>* counter, std::uint64_t observed, std::uint64_t requestedNanos);
 void TimedWait_WakeChangeSleepers_nid_no_patch();
 void TimedWait_DeliveryDeferralEnter_nid_no_patch();
 void TimedWait_DeliveryDeferralLeave_nid_no_patch();
@@ -85,8 +85,8 @@ inline std::uint64_t RemainingMicros(std::uint64_t deadlineNanos) { return Timed
 inline std::uint64_t WaitMicros(std::uint64_t deadlineNanos) { return TimedWait_WaitMicros_nid_no_patch(deadlineNanos); }
 inline void SleepNanos(std::uint64_t nanos) { TimedWait_SleepNanos_nid_no_patch(nanos); }
 inline void SleepUntil(std::uint64_t deadlineNanos) { TimedWait_SleepUntil_nid_no_patch(deadlineNanos); }
-inline bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed) {
-    return TimedWait_SleepNanosUnlessChanged_nid_no_patch(nanos, &counter, observed);
+inline bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed, std::uint64_t requestedNanos) {
+    return TimedWait_SleepNanosUnlessChanged_nid_no_patch(nanos, &counter, observed, requestedNanos);
 }
 inline void WakeChangeSleepers() { TimedWait_WakeChangeSleepers_nid_no_patch(); }
 
