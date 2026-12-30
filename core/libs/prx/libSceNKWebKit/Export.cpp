@@ -285,10 +285,6 @@ int APS5_VABI _ZN7WebCore15VisiblePositionC2ERKNS_8PositionENS_9EAffinityE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement12willValidateEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore9FrameView37setScrollingPerformanceLoggingEnabledEb() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -6148,10 +6144,6 @@ int APS5_VABI _ZN7WebCore17FrameLoaderClientC2ERKS0_() {
 }
 
 int APS5_VABI _ZN7WebCore17LibWebRTCProvider19unregisterMDNSNamesEN3WTF16ObjectIdentifierINS_22DocumentIdentifierTypeEEE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement4sizeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -14105,10 +14097,6 @@ int APS5_VABI _ZN7WebCore17HTMLSelectElement20optionSelectedByUserEibb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore17HTMLSelectElement4itemEj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore17HTMLSelectElement6removeEi() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -14122,10 +14110,6 @@ int APS5_VABI _ZN7WebCore17HTMLSelectElement7setSizeEj() {
 }
 
 int APS5_VABI _ZN7WebCore17HTMLSelectElement8setValueERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore17HTMLSelectElement9namedItemERKN3WTF10AtomStringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20634,19 +20618,7 @@ int APS5_VABI _ZNK7WebCore15HTMLAreaElement12imageElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore15HTMLFormElement12autocompleteEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore15HTMLFormElement6actionEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore15HTMLFormElement6lengthEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore15HTMLFormElement6methodEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20791,62 +20763,6 @@ int APS5_VABI _ZNK7WebCore16HTMLImageElement8completeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore16HTMLInputElement10isURLFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement11isDateFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement11isTextFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement11isTimeFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement11isWeekFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement12defaultValueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement12isEmailFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement12isFileUploadEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement12isMonthFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement13isNumberFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement13isSearchFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement15isPasswordFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement15suggestedColorsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement16isTelephoneFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore16HTMLInputElement17validationMessageEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20855,31 +20771,11 @@ int APS5_VABI _ZNK7WebCore16HTMLInputElement18shouldAutocompleteEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore16HTMLInputElement20isDateTimeLocalFieldEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement3altEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore16HTMLInputElement5valueEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore16HTMLInputElement6isTextEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLInputElement8multipleEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore16HTMLLabelElement4formEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLLabelElement7controlEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21056,30 +20952,6 @@ int APS5_VABI _ZNK7WebCore17HTMLLegendElement4formEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement18ownerSelectElementEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement21isDisabledFormControlEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement4textEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement5indexEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement5labelEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement5valueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore17HTMLPlugInElement12pluginWidgetENS0_19PluginLoadingPolicyE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21093,10 +20965,6 @@ int APS5_VABI _ZNK7WebCore17HTMLSelectElement13selectedIndexEv() {
 }
 
 int APS5_VABI _ZNK7WebCore17HTMLSelectElement5valueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLSelectElement6lengthEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21239,18 +21107,6 @@ int APS5_VABI _ZNK7WebCore19DragCaretController40editableElementRectInRootViewCo
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore19HTMLOptGroupElement14groupLabelTextEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore19HTMLOptGroupElement18ownerSelectElementEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore19HTMLTextAreaElement12defaultValueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore19HTMLTextAreaElement5valueEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21372,22 +21228,6 @@ int APS5_VABI _ZNK7WebCore22EmptyFrameLoaderClient9userAgentERKN3WTF3URLE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement10formActionEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement10formMethodEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement11formEnctypeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement12autocompleteEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore22HTMLFormControlElement12autofillDataEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21480,10 +21320,6 @@ int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement21lastChangeWasUserEditEv(
 }
 
 int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement23visiblePositionForIndexEi() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement26isInnerTextElementEditableEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
