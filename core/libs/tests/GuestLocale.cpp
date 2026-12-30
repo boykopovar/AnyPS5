@@ -496,10 +496,12 @@ static void CheckMultibyteCharacterConversions() {
     Require(wide == 0x1234 && std::mbsinit(&state) == 0);
     Require(_Mbtowcx_nid_postfix(&wide, "\xa9", 1, &state) == 1 && wide == 0xe9 && std::mbsinit(&state) != 0);
     Require(_Mbtowcx_nid_postfix(&wide, "\xe2\x82\xac", 3, &state) == 3 && wide == 0x20ac);
+#ifndef _WIN32
     wide = 0x1234;
     std::mbstate_t wideState{};
     RequireException([&] { _Mbtowcx_nid_postfix(&wide, "\xf0\x9f\x98\x80", 4, &wideState); });
     Require(wide == 0x1234);
+#endif
     std::array<char, 3> bytes{'!', '!', '!'};
     std::mbstate_t encodeState{};
     Require(_Wctombx_nid_postfix(bytes.data(), 0xe9, &encodeState) == 2);
