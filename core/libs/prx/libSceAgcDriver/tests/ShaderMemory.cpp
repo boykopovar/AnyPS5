@@ -741,6 +741,74 @@ bool compileResultMemoBuffer(std::uint32_t address, std::uint32_t stride) {
     return hit;
 }
 
+void verifySharedListCopies() {
+    using namespace ShaderRecompiler;
+    using Values = SharedList<std::vector<std::uint32_t>>;
+    const bool shares = std::getenv("APS5_NO_SHARED_RESULT_BINDINGS") == nullptr;
+    Values source{{1u, 2u}, {3u}};
+    require(source.Bytes() >= source.size() * sizeof(std::vector<std::uint32_t>), "shared list: the bytes a list holds do not cover its items");
+    auto& held = source[0];
+    const Values early = source;
+    require(!early.SharesItem(source, 0) && !early.SharesItem(source, 1), "shared list: a list nobody shared gave its items to a copy");
+    held[0] = 9u;
+    require(early[0][0] == 1u && std::as_const(source)[0][0] == 9u, "shared list: a reference taken before the copy changed the copy");
+    source.Share();
+    Values changed = source;
+    const Values kept = source;
+    require(changed.SharesItem(source, 0) == shares && changed.SharesItem(source, 1) == shares, "shared list: a copy of a shared list does not follow the switch");
+    changed.at(1).push_back(4u);
+    require(std::as_const(changed)[1].size() == 2u && std::as_const(source)[1].size() == 1u && kept[1].size() == 1u, "shared list: changing a copy changed the source");
+    require(!changed.SharesItem(source, 1) && changed.SharesItem(source, 0) == shares, "shared list: changing one item replaced another one");
+    const Values unshared = changed;
+    require(!unshared.SharesItem(changed, 0) && !unshared.SharesItem(changed, 1), "shared list: a changed list was shared again without being asked");
+    source.front() = {7u};
+    require(kept[0][0] == 9u && std::as_const(changed)[0][0] == 9u, "shared list: changing the source changed its copies");
+    std::vector<std::uint32_t> seen;
+    for (const auto& item : kept) seen.insert(seen.end(), item.begin(), item.end());
+    require(seen == std::vector<std::uint32_t>{9u, 2u, 3u} && kept.end() - kept.begin() == 2, "shared list: iterating visits other items");
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> compileSharedResult(std::uint32_t address) {
+    using namespace ShaderRecompiler;
+    static const std::vector<std::uint32_t> code{0xe0700000u, 0x80000000u, 0xf0200f08u, 0x00010200u, 0xbf810000u};
+    const std::array<std::uint32_t, 12> userData{address, 16u << 16u, 0x40u, 0x00027facu, 0x00200000u, (56u << 20u) | 0xc0000000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u};
+    auto request = FrontendRequest(code, userData);
+    request.useCache = true;
+    AgcDriver::ShaderMemory memory({});
+    const auto capture = memory.Capture(request);
+    const auto regions = memory.Regions();
+    request.context.memory = regions;
+    return Recompile(request, *capture);
+}
+
+void verifySharedResultBindings() {
+    using namespace ShaderRecompiler;
+    verifySharedListCopies();
+    const bool switchedOn = std::getenv("APS5_NO_SHARED_RESULT_BINDINGS") == nullptr;
+    const auto first = compileSharedResult(0x10000000u);
+    const auto held = ResultMemoBytes();
+    const auto second = compileSharedResult(0x10000100u);
+    const auto third = compileSharedResult(0x10000200u);
+    require(first != second && ResultMemoBytes() == held, "shared result bindings: a result that differs in a buffer address was not made from the first one");
+    std::size_t buffers = 0;
+    std::size_t images = 0;
+    require(first->bindings.size() == second->bindings.size() && first->bindings.size() == third->bindings.size(), "shared result bindings: the binding count changed");
+    for (std::size_t index = 0; index < first->bindings.size(); ++index) {
+        const auto& binding = first->bindings[index];
+        if (binding.role == DescriptorRole::GuestBuffers) {
+            ++buffers;
+            require(!second->bindings.SharesItem(first->bindings, index) && !third->bindings.SharesItem(second->bindings, index), "shared result bindings: a changed buffer binding is shared");
+            require(binding.guestDescriptor.at(0) == 0x10000000u && second->bindings[index].guestDescriptor.at(0) == 0x10000100u && third->bindings[index].guestDescriptor.at(0) == 0x10000200u, "shared result bindings: a result holds another job's buffer address");
+        }
+        if (binding.role == DescriptorRole::GuestImages) {
+            ++images;
+            require(second->bindings.SharesItem(first->bindings, index) == switchedOn && third->bindings.SharesItem(first->bindings, index) == switchedOn, "shared result bindings: an unchanged image binding does not follow the switch");
+            require(binding.guestDescriptor == second->bindings[index].guestDescriptor && binding.imageShapes == second->bindings[index].imageShapes, "shared result bindings: an unchanged image binding differs");
+        }
+    }
+    require(buffers == 1u && images == 1u, "shared result bindings: the shader does not bind one buffer and one image list");
+}
+
 void verifyResultMemoTableSize() {
     using namespace ShaderRecompiler;
     const auto before = ResultMemoTableBytes();
@@ -4985,6 +5053,75 @@ void verifyNestedKeyShares() {
         require((column.codes.at(column.keys - 1u) & ImageTableAbi::PoisonFlag) == 0u, "nested key shares: the last held key was not captured");
     }
     require(tables[0].codes.at(3) == tables[0].codes.at(0), "nested key shares: a repeated V# was given a second child table");
+}
+
+void verifyUnalignedTableBase() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Leaves = 8u;
+    alignas(16) std::array<std::array<std::uint32_t, 8>, Leaves + 1u> leaves{};
+    for (std::uint32_t leaf = 0; leaf < leaves.size(); ++leaf) leaves[leaf] = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + leaf * 256ull)), TableFormat8888UNorm, TableType2D, 1u + leaf);
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        const auto child = TableV(reinterpret_cast<const std::byte*>(leaves.data()) + lowBits, 32u, Leaves);
+        auto unmappedChild = child;
+        unmappedChild[0] = 0xfffff000u | lowBits;
+        unmappedChild[1] |= 0xffffu;
+        alignas(16) const std::array<std::uint64_t, 2> parents{reinterpret_cast<std::uintptr_t>(child.data()), reinterpret_cast<std::uintptr_t>(unmappedChild.data())};
+        const auto root = TableV(reinterpret_cast<const std::byte*>(parents.data()) + lowBits, 8u, static_cast<std::uint32_t>(parents.size()));
+        std::vector<std::unique_ptr<IrValue>> values;
+        IrResourcePlan plan;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.userDataCount = 0u;
+        plan.materializationSources = {2u};
+        plan.descriptorSources.resize(3u);
+        for (std::uint32_t word = 0; word < 4u; ++word) {
+            auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, word);
+            value->SetImmediateU32(root[word]);
+            plan.descriptorSources[0].dwords[word] = value.get();
+            values.push_back(std::move(value));
+        }
+        plan.descriptorSources[0].dwordCount = 4u;
+        TableColumn parent;
+        parent.heapSource = 0u;
+        parent.stride = 8u;
+        parent.dwordCount = 4u;
+        parent.indirect = true;
+        parent.buffer = true;
+        plan.descriptorSources[1].tableColumn = parent;
+        TableColumn nested;
+        nested.heapSource = 1u;
+        nested.stride = 32u;
+        nested.dwordCount = 8u;
+        plan.descriptorSources[2].tableColumn = nested;
+        ImageResource image;
+        image.source = 2u;
+        image.table = 0u;
+        image.resourceClass = ImageResourceClass::Sampled;
+        image.dimension = RdnaImageDimension::Dim2D;
+        image.read = true;
+        plan.info.images.push_back(image);
+        plan.info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        SrtRuntime runtime{};
+        runtime.accessible = +[](void*, std::uint64_t address, std::uint64_t) { return address < 0xfffffffff000ull; };
+        runtime.readMemory = +[](void*, std::uint64_t address, std::uint32_t* value) {
+            require(address < 0xfffffffff000ull, "unaligned table base: unmapped guest memory was read");
+            require(address % sizeof(*value) == 0u, "unaligned table base: guest memory was read off a dword");
+            std::memcpy(value, reinterpret_cast<const void*>(address), sizeof(*value));
+            return true;
+        };
+        ResourceSnapshot snapshot;
+        ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+        require(snapshot.tables.nested.size() == 2u, "unaligned table base: the nested tables were not captured once each");
+        const auto& column = snapshot.tables.nested[0];
+        require(column.fault == 0u && column.keys == Leaves && column.base == reinterpret_cast<std::uintptr_t>(leaves.data()), "unaligned table base: the nested table does not start at the dword below its base");
+        for (std::uint32_t leaf = 0; leaf < Leaves; ++leaf) {
+            const auto code = column.codes.at(leaf);
+            require((code & ImageTableAbi::PoisonFlag) == 0u && std::ranges::equal(column.words.at(code).dwords, leaves[leaf]), "unaligned table base: a record does not hold the words of the dword below");
+        }
+        const auto& unmapped = snapshot.tables.nested[1];
+        const auto unmappedCodes = unmapped.codes.Copy();
+        require(unmapped.fault == 0u && unmapped.keys == Leaves && unmappedCodes.size() == Leaves && std::ranges::all_of(unmappedCodes, [](std::uint32_t code) { return code == ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(ImageTableAbi::PoisonReason::Unmapped)); }), "unaligned table base: the records of an unmapped table are not marked unmapped");
+    }
 }
 
 void verifyTableSnapshotReuse() {
@@ -19086,6 +19223,11 @@ int main(int argc, char** argv) {
             std::cout << "A result memo table starts at one set and grows with the results it holds\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-result-bindings") {
+            verifySharedResultBindings();
+            std::cout << "Results made from one another " << (std::getenv("APS5_NO_SHARED_RESULT_BINDINGS") == nullptr ? "share" : "copy") << " the bindings they do not change\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways") {
             verifyResultMemoWays();
             std::cout << "Each result memo set keeps 16 results and evicts the least recently used entry\n";
@@ -19191,6 +19333,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nested-parent-scan-budget") {
             verifyNestedParentScanBudget();
             std::cout << "Nested parent records are charged once per scan, other heaps still share the budget\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--unaligned-table-base") {
+            verifyUnalignedTableBase();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--nested-key-shares") {

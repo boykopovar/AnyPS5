@@ -340,6 +340,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
     resolution.state = prepared.state;
+    if (const auto* source = texture->StorageSource()) resolution.storageImage = source->Image();
+    resolution.externalImage = texture->ViewsExternalImage();
     resolution.dcc = state->resource.dccAddress != 0u;
     resolution.inputAddress = prepared.inputAddress;
     resolution.inputBytes = prepared.inputBytes;
