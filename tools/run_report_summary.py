@@ -48,6 +48,11 @@ def diagnostic_entries(report, section, key):
     return entries
 
 
+def counted_entries(report, section, key, counter):
+    entries = diagnostic_entries(report, section, key)
+    return [item if display_count(item.get(counter)) else {**item, counter: None} for item in entries]
+
+
 def total_count(items, key):
     counts = [item.get(key, 0) for item in items if isinstance(item, dict)]
     if all(type(count) is int and count >= 0 for count in counts):
@@ -236,9 +241,12 @@ def render(report, recipe=None):
     lines.append(f"Stop: {stop_summary}")
 
     if coverage.get("missing"):
-        functions = diagnostic_entries(report, "missing", "functions")
-        calls = total_count(functions, "calls")
-        lines.append(f"Missing functions: {count_text(calls, 'call')} across {count_text(len(functions), 'function')}")
+        functions = counted_entries(report, "missing", "functions", "calls")
+        if "functions" in report["missing"]:
+            calls = total_count(functions, "calls")
+            lines.append(f"Missing functions: {count_text(calls, 'call')} across {count_text(len(functions), 'function')}")
+        else:
+            lines.append("Missing functions: unavailable")
         for item in functions[:DIAGNOSTIC_PREVIEW_LIMIT]:
             library = text(item.get("library"))
             lines.append(f"  - {library}::{text(item.get('name'))} ({count_text(item.get('calls', 0), 'call')})")
@@ -251,13 +259,17 @@ def render(report, recipe=None):
         lines.append("Missing functions: not collected")
 
     if coverage.get("shaders"):
-        lines.append(f"Shaders: {number_text(shaders.get('compiled', 0))} compiled, {count_text(shaders.get('failed', 0), 'failure')}")
+        compiled = display_count(shaders.get("compiled"))
+        lines.append(f"Shaders: {number_text(compiled)} compiled, {count_text(shaders.get('failed'), 'failure')}")
     else:
         lines.append("Shaders: compilation data was not collected")
     if coverage.get("unsupported"):
-        unsupported = diagnostic_entries(report, "shaders", "unsupported")
-        total = total_count(unsupported, "count")
-        lines.append(f"Unsupported shader instructions: {count_text(total, 'occurrence')} across {count_text(len(unsupported), 'instruction')}")
+        unsupported = counted_entries(report, "shaders", "unsupported", "count")
+        if "unsupported" in shaders:
+            total = total_count(unsupported, "count")
+            lines.append(f"Unsupported shader instructions: {count_text(total, 'occurrence')} across {count_text(len(unsupported), 'instruction')}")
+        else:
+            lines.append("Unsupported shader instructions: unavailable")
         for item in unsupported[:DIAGNOSTIC_PREVIEW_LIMIT]:
             opcode_value = item.get("opcodeValue")
             instruction = item.get("opcode") or (opcode_value if opcode_value is not None else "unknown instruction")

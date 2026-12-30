@@ -300,6 +300,41 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Unsupported shader instructions: unknown occurrences across 2 instructions", summary)
         self.assertNotIn("\x1b", summary)
 
+    def test_unavailable_diagnostic_counts_are_not_zero(self):
+        report = self.report("stop-none.json")
+        for count in (None, 0, -1, True, 1.5):
+            with self.subTest(count=count):
+                function = {"library": "fixture", "name": "f"}
+                instruction = {"encoding": "fixture", "opcode": "op"}
+                if count is not None:
+                    function["calls"] = instruction["count"] = count
+                report["missing"]["functions"] = [{"calls": 2}, function]
+                report["shaders"]["unsupported"] = [{"count": 2}, instruction]
+                summary = render(report)
+                self.assertIn("Missing functions: unknown calls across 2 functions", summary)
+                self.assertIn("fixture::f (unknown calls)", summary)
+                self.assertIn("Unsupported shader instructions: unknown occurrences across 2 instructions", summary)
+                self.assertIn("fixture: op (unknown occurrences)", summary)
+
+    def test_missing_lists_do_not_report_zero_observations(self):
+        report = self.report("stop-none.json")
+        del report["missing"]["functions"], report["shaders"]["unsupported"]
+        summary = render(report)
+        self.assertIn("Missing functions: unavailable", summary)
+        self.assertIn("Unsupported shader instructions: unavailable", summary)
+        report["missing"]["functions"] = []
+        report["shaders"]["unsupported"] = []
+        summary = render(report)
+        self.assertIn("Missing functions: 0 calls across 0 functions", summary)
+        self.assertIn("Unsupported shader instructions: 0 occurrences across 0 instructions", summary)
+
+    def test_shader_counts_distinguish_missing_from_zero(self):
+        report = self.report("stop-none.json")
+        del report["shaders"]["compiled"], report["shaders"]["failed"]
+        self.assertIn("Shaders: unknown compiled, unknown failures", render(report))
+        report["shaders"].update(compiled=0.0, failed=0.0)
+        self.assertIn("Shaders: 0 compiled, 0 failures", render(report))
+
     def test_rejects_non_boolean_coverage_flags(self):
         for flag in ("milestones", "missing", "shaders", "unsupported"):
             for value in ("false", "true", 0, 1, None, []):
