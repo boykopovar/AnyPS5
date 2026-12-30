@@ -12093,15 +12093,7 @@ int APS5_VABI _ZN7WebCore13HitTestResultC1ERKNS_11LayoutPointE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore13HitTestResultC1ERKNS_15HitTestLocationE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore13HitTestResultC1ERKS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13HitTestResultC1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -12113,15 +12105,7 @@ int APS5_VABI _ZN7WebCore13HitTestResultC2ERKNS_11LayoutPointE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore13HitTestResultC2ERKNS_15HitTestLocationE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore13HitTestResultC2ERKS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13HitTestResultC2Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
