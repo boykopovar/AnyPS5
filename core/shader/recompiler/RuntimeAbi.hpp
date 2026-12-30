@@ -53,11 +53,13 @@ inline constexpr std::uint32_t StateVertexSelectors = 0u;
 inline constexpr std::uint32_t VertexSelectorsPerDword = 2u;
 inline constexpr std::uint32_t ImageModeMask = 0xffu;
 inline constexpr std::uint32_t CompareStateShift = 9u;
-inline constexpr std::uint32_t CompareStateMask = 0x1fffu;
-inline constexpr std::uint32_t LevelsPastViewShift = 22u;
+inline constexpr std::uint32_t CompareStateMask = 0x3ffffu;
+inline constexpr std::uint32_t LevelsPastViewShift = 27u;
 inline constexpr std::uint32_t LevelsPastViewMask = 0xfu;
+static_assert((CompareStateMask << CompareStateShift & LevelsPastViewMask << LevelsPastViewShift) == 0u);
 
 inline constexpr std::uint32_t SampledImageComponentShift = 12u;
+inline constexpr std::uint32_t SampledImageFormatShift = 22u;
 
 struct ResourceMetadata {
     std::uint32_t binding;

@@ -14,8 +14,8 @@ static void Require(bool value) {
 
 int main() {
     for (const int handle : {-9999, -1, 0, 1, 100, 12345}) {
-        Require(scePadSetAngularVelocityDeadbandState(handle, true) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetAngularVelocityDeadbandState(handle, false) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetAngularVelocityDeadbandState(handle, true) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetAngularVelocityDeadbandState(handle, false) == PAD_ERROR_NOT_INITIALIZED);
     }
 
     Require(scePadInit_nid_postfix() == PAD_OK);

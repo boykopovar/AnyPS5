@@ -1546,6 +1546,10 @@ std::array<std::uint8_t, 32> PixelSampleLocations(const State& state, const Shad
     return locations;
 }
 
+void ApplyInstanceStepRate(const State& state, ShaderRecompiler::ShaderVertexStageInfo& vertex) {
+    vertex.instanceStepRate = state.stages.legacyVertex ? state.stages.instanceStepRate : 1u;
+}
+
 void ApplyPointSize(const State& state, ShaderRecompiler::ShaderVertexStageInfo& vertex) {
     if (!state.vertexPoints && !(state.stages.mesh.has_value() && state.stages.mesh->outputPrimitiveSize == 1u)) return;
     vertex.paClVsOutCntl |= state.paClVsOutCntl & (1u << 16u);
@@ -1604,12 +1608,16 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
     };
     if (path == ShaderPath::Vertex && ShaderRecompiler::GcnGuestShaders() && (value & 0x2000u) == 0) {
         validate(value == 0, "GCN vertex routing other than a plain VS is unsupported");
-        const auto unitStepRate = [&](std::uint32_t offset) {
+        const auto stepRate = [&](std::uint32_t offset) {
             const auto rate = find(queue.context, offset);
-            return rate == queue.context.end() || rate->second == 1u;
+            return rate == queue.context.end() ? 1u : rate->second;
         };
         const auto components = (read(queue.shader, 0x4a, RegisterBank::Shader) >> 24u) & 3u;
-        validate(components == 0 || (unitStepRate(0x2a8) && (components == 1 || unitStepRate(0x2a9))), "GCN vertex instance step rates other than 1 are not implemented");
+        if (components != 0) {
+            result.instanceStepRate = stepRate(0x2a8);
+            validate(result.instanceStepRate != 0, "GCN vertex instance step rate 0 of VGT_INSTANCE_STEP_RATE_0 is not implemented");
+        }
+        validate(components < 2 || stepRate(0x2a9) == 1u, "GCN vertex instance step rates other than 1 in VGT_INSTANCE_STEP_RATE_1 are not implemented");
         result.legacyVertex = true;
     } else if (path == ShaderPath::Vertex) {
         validate((value & 0x2000u) != 0, "legacy vertex routing without PRIMGEN_EN is unsupported");
@@ -2661,24 +2669,20 @@ GuestTextureResource TargetMergeSurface(const ColorTarget& color) {
     return surface;
 }
 
-namespace {
-
-bool stencilWrites(const State& state) {
+bool StencilWrites(const State& state) {
     const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
     return state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack));
 }
 
-}
-
 bool DepthStencilWrites(const State& state) {
     if (!state.depth) return false;
-    return state.depthWrite || stencilWrites(state);
+    return state.depthWrite || StencilWrites(state);
 }
 
 std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
     if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityFragmentShaderPixelInterlockEXT)) == capabilities.end() || std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == capabilities.end()) return 0;
     if (const auto renderControl = find(context, 0x000); renderControl != context.end() && (renderControl->second & 1u) != 0) return 0;
-    if (!state.pixelKill || state.pixelEarlyZ || !state.depth || !state.depthWrite || stencilWrites(state) || (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) || state.depthBoundsTest || state.alphaToCoverage) return 0;
+    if (!state.pixelKill || state.pixelEarlyZ || !state.depth || !state.depthWrite || StencilWrites(state) || (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) || state.depthBoundsTest || state.alphaToCoverage) return 0;
     if (pixel.depthExportEnable || pixel.stencilRefExportEnable || pixel.sampleMaskExportEnable || pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; })) return 0;
     std::uint32_t targets = 0;
     for (const auto& color : state.colors) {
@@ -2987,6 +2991,12 @@ std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice) {
     return SwizzleSliceXor(*equation, slice);
 }
 
+std::uint64_t ColorSliceBytes(const ColorTarget& color) {
+    if (color.samples > 1u) return MultisampledColorBytes(color);
+    if (ColorTileModeIsGcn(color.tileMode)) return color.bytes;
+    return ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+}
+
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color) {
     Require(color.arrayLastSlice != 0, "the color target is not a view of a 2D array");
     auto surface = SurfaceForTarget(color);
@@ -3105,7 +3115,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     color.arrayAddress = color.arrayLastSlice != 0 ? color.surfaceAddress : 0;
     std::uint64_t sliceBytes = 0;
     if (slice != 0 && !volume) {
-        sliceBytes = color.samples > 1u ? MultisampledColorBytes(color) : ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+        sliceBytes = ColorSliceBytes(color);
         Require(sliceBytes != 0u, "a later slice of a multisampled color array in a tile mode without a known slice size is not implemented");
         color.surfaceAddress += slice * sliceBytes;
         if (color.arrayLastSlice == 0 && ColorTileModeIsXor(color.tileMode)) color.pipeBankXor ^= ColorSliceXor(color, slice);
@@ -3335,8 +3345,8 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
             Require(target.samples > 1, "CB metadata pass over a single-sample target");
             Require(target.cmaskAddress != 0, "FMASK decompress of a target without a CMASK address");
         } else if (target.samples != 1) {
-            Require(pass.mode == ColorMetadataPass::Mode::EliminateFastClear, "CB DCC decompress over a multisampled color target, whose texels are on the host, is unsupported");
-            Require(target.cmaskAddress != 0, "fast-clear eliminate of a multisampled target without a CMASK address");
+            if (pass.mode == ColorMetadataPass::Mode::DccDecompress) Require(target.dccAddress != 0, "DCC decompress of a multisampled target without a DCC address");
+            else Require(target.cmaskAddress != 0, "fast-clear eliminate of a multisampled target without a CMASK address");
         }
         Require((read(cx, 0x31c + slot * 0xfu) & 0x10000000u) == 0 || target.dccAddress != 0, "CB metadata pass over a mipmapped DCC color target, whose keys are not modeled");
         if (target.dccAddress != 0 || (target.cmaskAddress != 0 && pass.mode != ColorMetadataPass::Mode::EliminateFastClear)) requireCovered(target);

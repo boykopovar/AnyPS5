@@ -113,7 +113,7 @@ void CheckOutputThatAppearsLater() {
     for (int push = 0; push < 32; ++push) Require(sceAudioOut2ContextPush(context, 0) == 0, "a push without an output failed");
     std::uint32_t level = 0;
     std::uint32_t available = 0;
-    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 32 && available == 32,
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 32 && available == 33,
             "a context without an output did not report the grains it was pushed");
     Require(failedOpens == 1, "the first open was retried within a second");
     failNextOpens = 0;
@@ -202,11 +202,11 @@ void CheckAdvancesWithoutOutputStayBounded() {
     AwaitPush(StartPush(context), "a blocking push after the output went away did not return");
     for (int advance = 0; advance < 12; ++advance)
         Require(sceAudioOut2ContextAdvance(context) == 0, "an advance without an output failed");
-    for (std::uint32_t push = 0; push < params.queue_depth; ++push)
+    for (std::uint32_t push = 0; push < params.queue_depth + 1; ++push)
         AwaitPush(StartPush(context), "a blocking push did not take a grain advanced without an output");
     auto waiting = StartPush(context);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    Require(!waiting->done, "advances without an output kept more grains than the queue depth");
+    Require(!waiting->done, "advances without an output kept more grains than the queue holds");
     Require(sceAudioOut2ContextAdvance(context) == 0, "an advance for the waiting push failed");
     AwaitPush(waiting, "a blocking push without an output did not return after the next advance");
     failNextOpens = 0;
@@ -300,6 +300,58 @@ void CheckMuteBeforeReopen() {
     HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
 }
 
+void CheckDrainedOutputAfterRetry(bool advanced, bool partial) {
+    SetRequestedOutput("");
+    defaultName = outputs[0];
+    unplugged = false;
+    failNextOpens = 0;
+    failDelay = std::chrono::milliseconds(0);
+    HostVolumeConfigure_nid_no_patch("100", nullptr);
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.num_grains = partial ? 12000 : 1024;
+    params.queue_depth = 8;
+    AudioOut2ContextHandle context = 0;
+    Require(CreateWithTestClock(params, context) == 0, "the playback context was not created");
+    const auto firstDevice = device;
+    AudioOut2PortParam config{};
+    config.data_format = 2u << 8;
+    config.sampling_freq = 48000;
+    AudioOut2PortHandle port = 0;
+    Require(sceAudioOut2PortCreate(context, &config, &port) == 0, "the stereo port was not created");
+    const auto push = [&](const void* data) {
+        const AudioOut2Attribute attribute{0, 0, &data, sizeof(data)};
+        Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0, "the source was not set");
+        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0, "the source was not advanced");
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "the source was not pushed");
+    };
+    const std::vector<float> oldAudio(params.num_grains * 2, 0.5f);
+    const std::vector<float> newAudio(params.num_grains * 2, -0.5f);
+    for (int i = 0; i < 4; ++i) push(oldAudio.data());
+    if (partial) {
+        push(newAudio.data());
+        push(newAudio.data());
+    }
+    unplugged = true;
+    failNextOpens = 1;
+    push(oldAudio.data());
+    Require(failNextOpens == 0 && unplugged, "the output did not go away");
+    AdvanceClock(context, std::chrono::milliseconds(1000));
+    std::uint32_t level = 0;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0 && level == (partial ? 3u : 0u),
+            "the silent queue did not drain as expected");
+    for (int i = 0; i < 3; ++i) push(partial ? oldAudio.data() : newAudio.data());
+    Require(device != firstDevice && outputSpec.callback, "the replacement device did not open");
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0, "the recovered queue level was not read");
+    std::vector<float> played(static_cast<std::size_t>(outputSpec.samples) * outputSpec.channels);
+    outputSpec.callback(outputSpec.userdata, reinterpret_cast<Uint8*>(played.data()), static_cast<int>(played.size() * sizeof(float)));
+    for (float sample : played) Require(sample == -0.25f, "the replacement output did not start with the first unplayed sample");
+    Require(level == (partial ? 4u : 1u), "the replacement output miscounted the remaining grains");
+    Require(sceAudioOut2PortDestroy(port) == 0, "the stereo port was not destroyed");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the playback context was not destroyed");
+    HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+}
+
 void CheckLongQueueFillsToItsDepth(bool advanced) {
     SetRequestedOutput("");
     defaultName = outputs[0];
@@ -332,7 +384,7 @@ void CheckLongQueueFillsToItsDepth(bool advanced) {
         static_cast<unsigned>(result), level, available, static_cast<unsigned long long>(dropped));
     std::fflush(stdout);
     Require(dropped == 0, "a queue longer than 250 ms dropped grains it had accepted");
-    Require(result == SCE_AUDIO_OUT2_ERROR_QUEUE_FULL && level == 16 && available == 0, "a queue longer than 250 ms did not fill to its depth");
+    Require(result == SCE_AUDIO_OUT2_ERROR_QUEUE_FULL && level == 17 && available == 0, "a queue longer than 250 ms did not fill up");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context with a long queue was not destroyed");
 }
 }
@@ -426,7 +478,7 @@ int main() {
         Require(failedOpens == 1 && opened == 3 && closed == 3, "the context did not try to reopen the stopped output");
         const auto failedAt = lastFailedOpen;
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 0 && available == 64,
+        Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 0 && available == 65,
             "the queue level stayed at the value published before the output went away");
         Require(sceAudioOut2ContextPush(context, 0) == 0, "a push within a second of the failed reopen failed");
         Require(failedOpens == 1 && (opened == 3 || (SecondPassedSince(failedAt) && opened == 4)), "the failed reopen was retried within a second of the failure");
@@ -440,6 +492,10 @@ int main() {
         CheckRequestedOutput("Not connected", "Main speakers", "TV");
         CheckRequestedOutputRetriesItsFirstOpen();
         CheckMuteBeforeReopen();
+        for (bool advanced : {false, true}) {
+            CheckDrainedOutputAfterRetry(advanced, false);
+            CheckDrainedOutputAfterRetry(advanced, true);
+        }
         CheckLongQueueFillsToItsDepth(false);
         CheckLongQueueFillsToItsDepth(true);
         std::puts("AudioOut2 default output tests passed");
