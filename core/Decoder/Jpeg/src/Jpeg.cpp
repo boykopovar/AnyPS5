@@ -436,22 +436,62 @@ void failOnWarning(j_common_ptr info, int level) {
     if (level < 0) failDecode(info);
 }
 
-bool decodeInterleavedYuv(jpeg_decompress_struct& info, DecodeErrors& errors, std::span<const std::uint8_t> jpeg, std::uint32_t denominator,
-                          std::vector<std::uint8_t>& pixels) {
+std::uint8_t downsampleComponent(JSAMPARRAY rows, std::uint32_t x, std::uint32_t y, std::uint32_t factor) {
+    if (factor == 1) return rows[y][x];
+    std::uint32_t sum = 0;
+    for (std::uint32_t dy = 0; dy < factor; ++dy) {
+        for (std::uint32_t dx = 0; dx < factor; ++dx) sum += rows[y * factor + dy][x * factor + dx];
+    }
+    return static_cast<std::uint8_t>((sum + factor * factor / 2) / (factor * factor));
+}
+
+bool readScaledPlanes(jpeg_decompress_struct& info, DecodeErrors& errors, std::span<const std::uint8_t> jpeg,
+                      std::uint32_t denominator, PlanarImage& image) {
     if (setjmp(errors.failed)) return false;
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, jpeg.data(), static_cast<unsigned long>(jpeg.size()));
     if (jpeg_read_header(&info, TRUE) != JPEG_HEADER_OK) return false;
-    info.out_color_space = JCS_YCbCr;
-    info.do_fancy_upsampling = FALSE;
+    info.raw_data_out = TRUE;
     info.scale_num = 1;
     info.scale_denom = denominator;
     jpeg_start_decompress(&info);
-    const std::size_t stride = static_cast<std::size_t>(info.output_width) * 3;
-    pixels.resize(stride * info.output_height);
-    while (info.output_scanline < info.output_height) {
-        JSAMPROW row = pixels.data() + stride * info.output_scanline;
-        jpeg_read_scanlines(&info, &row, 1);
+    image.width = info.output_width;
+    image.height = info.output_height;
+    image.components = 3;
+    JSAMPARRAY planes[3]{};
+    for (std::uint32_t c = 0; c < image.components; ++c) {
+        const auto& component = info.comp_info[c];
+        const auto blockSize = component.DCT_scaled_size;
+        planes[c] = info.mem->alloc_sarray(reinterpret_cast<j_common_ptr>(&info), JPOOL_IMAGE,
+                                           component.width_in_blocks * blockSize, component.v_samp_factor * blockSize);
+        image.planeWidths[c] = image.width;
+        image.planeHeights[c] = image.height;
+        image.planes[c].resize(static_cast<std::size_t>(image.width) * image.height);
+    }
+
+    const std::uint32_t groupHeight = info.max_v_samp_factor * info.min_DCT_scaled_size;
+    while (info.output_scanline < image.height) {
+        const std::uint32_t top = info.output_scanline;
+        if (!jpeg_read_raw_data(&info, planes, groupHeight)) return false;
+        const std::uint32_t rows = std::min(groupHeight, image.height - top);
+        for (std::uint32_t c = 0; c < image.components; ++c) {
+            const auto& component = info.comp_info[c];
+            const std::uint32_t horizontal = info.max_h_samp_factor / component.h_samp_factor;
+            const std::uint32_t vertical = info.max_v_samp_factor / component.v_samp_factor;
+            const std::uint32_t factor = component.DCT_scaled_size / info.min_DCT_scaled_size;
+            for (std::uint32_t y = 0; y < rows; y += vertical) {
+                auto* row = image.planes[c].data() + static_cast<std::size_t>(top + y) * image.width;
+                if (horizontal == 1) {
+                    std::memcpy(row, planes[c][y / vertical], image.width);
+                } else {
+                    for (std::uint32_t x = 0, sample = 0; x < image.width; x += horizontal, ++sample) {
+                        const auto value = downsampleComponent(planes[c], sample, y / vertical, factor);
+                        std::fill_n(row + x, std::min(horizontal, image.width - x), value);
+                    }
+                }
+                for (std::uint32_t i = 1; i < vertical && y + i < rows; ++i) std::memcpy(row + i * image.width, row, image.width);
+            }
+        }
     }
     jpeg_finish_decompress(&info);
     return true;
@@ -463,20 +503,10 @@ std::optional<PlanarImage> decodeUpsampledYuv(std::span<const std::uint8_t> jpeg
     info.err = jpeg_std_error(&errors.manager);
     errors.manager.error_exit = failDecode;
     errors.manager.emit_message = failOnWarning;
-    std::vector<std::uint8_t> pixels;
-    const bool decoded = decodeInterleavedYuv(info, errors, jpeg, denominator, pixels);
-    const std::uint32_t width = info.output_width;
-    const std::uint32_t height = info.output_height;
+    PlanarImage image{};
+    const bool decoded = readScaledPlanes(info, errors, jpeg, denominator, image);
     jpeg_destroy_decompress(&info);
     if (!decoded) return std::nullopt;
-    PlanarImage image{width, height, 3};
-    const std::size_t count = static_cast<std::size_t>(width) * height;
-    for (std::uint32_t component = 0; component < image.components; ++component) {
-        image.planeWidths[component] = width;
-        image.planeHeights[component] = height;
-        image.planes[component].resize(count);
-        for (std::size_t pixel = 0; pixel < count; ++pixel) image.planes[component][pixel] = pixels[pixel * 3 + component];
-    }
     return image;
 }
 

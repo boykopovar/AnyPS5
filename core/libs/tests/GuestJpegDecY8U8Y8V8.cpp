@@ -402,6 +402,38 @@ void CheckMixedChromaEdge() {
     }
 }
 
+void CheckScaledMixedChroma() {
+    constexpr std::uint32_t width = 19;
+    constexpr std::uint32_t height = 23;
+    const auto check = [&](const Factors& factors, std::uint32_t component) {
+        const auto jpeg = SampledJpeg(width, height, factors, false);
+        for (const std::uint32_t scale : {2u, 4u, 8u}) {
+            const auto columns = (width + scale - 1) / scale;
+            const auto rows = (height + scale - 1) / scale;
+            const auto pitch = (columns + 1) / 2 * 4;
+            std::vector<std::uint8_t> packed(pitch * rows);
+            Require(DecodePacked(jpeg, scale, width, packed) == static_cast<std::int32_t>(columns << 16 | rows), "scaled mixed chroma decode");
+            for (std::uint32_t y = 0; y < rows; y += 2) {
+                for (std::uint32_t x = 0; x < columns; x += 2) {
+                    std::uint32_t sum = 0;
+                    for (std::uint32_t dy = 0; dy < scale; ++dy) {
+                        for (std::uint32_t dx = 0; dx < scale; ++dx) {
+                            const auto sourceX = std::min(x / 2 * scale + dx, (width - 1) / 2);
+                            const auto sourceY = std::min(y / 2 * scale + dy, (height - 1) / 2);
+                            sum += ChromaAt(component, sourceX, sourceY);
+                        }
+                    }
+                    const auto at = y * pitch + x * 2 + (component == 1 ? 1 : 3);
+                    Require(Difference(packed[at], (sum + scale * scale / 2) / (scale * scale)) <= 1, "scaled chroma sample");
+                    if (y + 1 < rows) Require(packed[at] == packed[at + pitch], "scaled chroma repeated across two rows");
+                }
+            }
+        }
+    };
+    check({{2, 1, 2}, {2, 1, 2}}, 1);
+    check({{2, 2, 1}, {2, 1, 1}}, 2);
+}
+
 void CheckUnusualSampling() {
     constexpr std::uint32_t Width = 24;
     constexpr std::uint32_t Height = 24;
@@ -448,6 +480,7 @@ void CheckUnusualSampling() {
 int main() {
     try {
         CheckMixedChromaEdge();
+        CheckScaledMixedChroma();
         CheckUnusualSampling();
         const Sampling samplings[] = {{TJSAMP_422, 2, 1}, {TJSAMP_444, 1, 1}, {TJSAMP_420, 2, 2}, {TJSAMP_440, 1, 2}, {TJSAMP_411, 4, 1}, {TJSAMP_441, 1, 4}};
         for (const auto& sampling : samplings) {
