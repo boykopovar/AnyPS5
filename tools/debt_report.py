@@ -51,7 +51,9 @@ NOT_CHECKED = (rf"(?:not|never|nor)(?: (?:yet|been|independently|separately|dire
                rf"|(?:unchecked|unverified|untested|unconfirmed) (?:on|against|with) (?:a |the |any )?{ON_CONSOLE}"
                rf"|(?:PS5|console)\b{CLAUSE}\b(?:is|are|remains?|has|have)(?: \w+)? (?:unverified|unchecked|unknown|unconfirmed|untested|not (?:been )?{_CHECKED})\b"
                r"|(?:no|without)(?: \w+)? (?:PS5|console)(?: \w+)? (?:check|comparison|verification|validation|execution|run|test)s?\b")
-SIGNATURE = r"(?:signatures?|prototypes?)(?:,? (?:and |or )?[\w-]+){0,5}? (?:are|is|remains?) (?:unknown|unverified)\b"
+SIGNATURE_LIST = r"(?=,| (?:and|or) )(?:,? (?:and |or )?(?!(?:is|are|remains?|but|while|whereas)\b)[\w-]+){1,5}"
+SIGNATURE = (rf"(?:signatures?|prototypes?)(?: (?:itself|themselves)|{SIGNATURE_LIST})?"
+             r" (?:are|is|remains?) (?:unknown|unverified)\b")
 GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeForce|RDNA ?\d?|GCN)"
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
