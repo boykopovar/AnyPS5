@@ -58,14 +58,19 @@ class Tests(unittest.TestCase):
     def test_compare_flag_with_value(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
         checks = "//Test FLAG\nFLAG:INTERNAL=1\n//Test FLAG=2\nFLAG=2:INTERNAL="
-        baseline.write_text(checks + "1\n", encoding="utf-8")
-        candidate.write_text(checks + "\n", encoding="utf-8")
+        probe = "//Result of TRY_COMPILE\nPROBE=2:INTERNAL="
+        baseline.write_text(checks + "1\n" + probe + "TRUE\n", encoding="utf-8")
+        candidate.write_text(checks + "\n" + probe + "FALSE\n", encoding="utf-8")
         result = self.run_tool(baseline, candidate)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)["changed"], [{
             "name": "FLAG=2",
             "before": {"value": "1", "help": "Test FLAG=2"},
             "after": {"value": "", "help": "Test FLAG=2"},
+        }, {
+            "name": "PROBE=2",
+            "before": {"value": "TRUE", "help": "Result of TRY_COMPILE"},
+            "after": {"value": "FALSE", "help": "Result of TRY_COMPILE"},
         }])
 
     def test_untyped_assignments_replace_checks(self):
