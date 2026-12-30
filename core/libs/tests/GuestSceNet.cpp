@@ -4844,13 +4844,88 @@ static void CheckPeerSocketTypes() {
     Require(sceNetGetsockname(receiver, loopback.data(), &loopbackSize) == 0 && loopbackSize == loopback.size());
     Require(Throws([&] { sceNetConnect(receiver, loopback.data(), loopback.size()); }));
     Require(Throws([&] { sceNetSend(receiver, &payload, 1, 0); }));
-    Require(Throws([&] { sceNetSendto(receiver, &payload, 1, 0, loopback.data(), loopback.size()); }));
+    Require(sceNetSendto(receiver, &payload, 1, 0, loopback.data(), loopback.size()) == 1);
     char incoming = 1;
     Require(sceNetSendto(sender, &payload, 1, 0, loopback.data(), loopback.size()) == 1);
     Require(Throws([&] { sceNetRecvfrom(receiver, &incoming, 1, 0, nullptr, nullptr); }));
     Require(sceNetSendto(sender, &payload, 1, 0, loopback.data(), loopback.size()) == 1);
     Require(Throws([&] { sceNetRecv(receiver, &incoming, 1, 0); }));
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+}
+
+static void CheckPeerSocketSendto() {
+    constexpr int Peek = 0x2;
+    constexpr int DontWait = 0x80;
+    constexpr int NoSignal = 0x20000;
+    const char payload[] = "peer-sendto";
+    const int peer = sceNetSocket("peer-sendto-datagram", 2, 6, 0);
+    Require(peer >= 0);
+    std::array<std::uint8_t, 16> local{16, 2, 0, 0, 127, 0, 0, 1, 0x1e, 0x61};
+    Require(sceNetBind_nid_postfix(peer, local.data(), local.size()) == 0);
+    std::uint32_t size = local.size();
+    Require(sceNetGetsockname(peer, local.data(), &size) == 0 && size == local.size());
+    Require(local[8] == 0x1e && local[9] == 0x61);
+    const int receiver = sceNetSocket("peer-sendto-receiver", 2, 2, 17);
+    Require(receiver >= 0);
+    std::array<std::uint8_t, 16> server{16, 2, 0, 0, 127, 0, 0, 1, 0x34, 0x56};
+    Require(sceNetBind_nid_postfix(receiver, server.data(), server.size()) == 0);
+    size = server.size();
+    Require(sceNetGetsockname(receiver, server.data(), &size) == 0 && size == server.size());
+    Require(server[2] != 0 || server[3] != 0);
+    server[8] = 0x34;
+    server[9] = 0x56;
+    std::array<std::uint8_t, 16> wrongFamily = server;
+    wrongFamily[1] = 28;
+    std::array<std::uint8_t, 16> zeroPort = server;
+    zeroPort[2] = 0;
+    zeroPort[3] = 0;
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), Peek, server.data(), server.size()), 45));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), NoSignal | Peek, server.data(), server.size()), 45));
+    Require(Failed(sceNetSendto(peer, nullptr, 1, 0, server.data(), server.size()), 22));
+    Require(Failed(sceNetSendto(peer, payload, static_cast<std::size_t>(INT_MAX) + 1, 0, server.data(), server.size()), 40));
+    Require(Failed(sceNetSendto(-1, payload, sizeof(payload), 0, server.data(), server.size()), 9));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, nullptr, 0), 39));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, nullptr, server.size()), 22));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, server.data(), 1), 22));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, server.data(), 256), 63));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, server.data(), 10), 22));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, wrongFamily.data(), wrongFamily.size()), 47));
+    Require(Failed(sceNetSendto(peer, payload, sizeof(payload), 0, reinterpret_cast<const void*>(0x10), server.size()), 14));
+    Require(Failed(sceNetSendto(peer, reinterpret_cast<const void*>(0x10), 1, 0, zeroPort.data(), zeroPort.size()), 14));
+    char received[sizeof(payload)]{};
+    Require(sceNetSendto(peer, payload, sizeof(payload), 0, server.data(), server.size()) == sizeof(payload));
+    Require(sceNetRecvfrom(receiver, received, sizeof(received), 0, nullptr, nullptr) == sizeof(payload));
+    Require(std::memcmp(received, payload, sizeof(payload)) == 0);
+    Require(sceNetSendto(peer, payload, sizeof(payload), NoSignal | DontWait, server.data(), server.size()) == sizeof(payload));
+    Require(sceNetRecvfrom(receiver, received, sizeof(received), 0, nullptr, nullptr) == sizeof(payload));
+    const int unbound = sceNetSocket("peer-sendto-unbound", 2, 6, 0);
+    Require(unbound >= 0);
+    Require(Failed(sceNetSendto(unbound, payload, sizeof(payload), 0, zeroPort.data(), zeroPort.size()), 49));
+    Require(Failed(sceNetSendto(unbound, reinterpret_cast<const void*>(0x10), 1, 0, zeroPort.data(), zeroPort.size()), 14));
+    Require(Failed(sceNetSendto(unbound, payload, sizeof(payload), 0, nullptr, 0), 39));
+    Require(sceNetSendto(unbound, payload, sizeof(payload), DontWait, server.data(), server.size()) == sizeof(payload));
+    Require(sceNetRecvfrom(receiver, received, sizeof(received), 0, nullptr, nullptr) == sizeof(payload));
+    const int stream = sceNetSocket("peer-sendto-stream", 2, 10, 0);
+    Require(stream >= 0);
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, nullptr, 0), 57));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), DontWait, nullptr, 0), 57));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), NoSignal, nullptr, 0), 57));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), NoSignal | DontWait, nullptr, 0), 57));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), Peek, nullptr, 0), 45));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), NoSignal | Peek, nullptr, 0), 45));
+    Require(Failed(sceNetSendto(stream, nullptr, 0, 0, nullptr, 0), 57));
+    Require(Failed(sceNetSendto(stream, nullptr, 1, 0, nullptr, 0), 22));
+    Require(Failed(sceNetSendto(stream, payload, static_cast<std::size_t>(INT_MAX) + 1, 0, nullptr, 0), 40));
+    Require(Failed(sceNetSendto(-1, payload, sizeof(payload), 0, nullptr, 0), 9));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, nullptr, server.size()), 22));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, server.data(), 1), 22));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, server.data(), 256), 63));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, server.data(), 10), 22));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, wrongFamily.data(), wrongFamily.size()), 47));
+    Require(Failed(sceNetSendto(stream, payload, sizeof(payload), 0, reinterpret_cast<const void*>(0x10), server.size()), 14));
+    Require(sceNetSocketClose(stream) == 0);
+    Require(sceNetSocketClose(unbound) == 0);
+    Require(sceNetSocketClose(receiver) == 0 && sceNetSocketClose(peer) == 0);
 }
 
 int main(int argc, char** argv) {
@@ -5689,6 +5764,7 @@ int main(int argc, char** argv) {
         Require(sceNetCtlUnregisterCallbackForNpToolkit(cid) == 0);
     }
     CheckPeerSocketTypes();
+    CheckPeerSocketSendto();
     if (ipv6Unavailable) {
         std::puts("skipped the IPv6 socket checks, the host has no usable IPv6 loopback");
         return 77;
