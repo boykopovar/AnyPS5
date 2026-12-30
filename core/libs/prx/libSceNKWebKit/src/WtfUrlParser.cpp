@@ -93,6 +93,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -714,10 +715,9 @@ inline Vector<std::uint8_t, 256> encodeForURLParsing(const URLTextEncoding& enco
         reinterpret_cast<WebCore::EncodeForURLParsing>(const_cast<void*>(slot))(&bytes, static_cast<const WebCore::TextEncoding*>(encoding.object), input);
     else
         reinterpret_cast<LegacyEncoder>(const_cast<void*>(slot))(&bytes, encoding.object, input);
+    const std::unique_ptr<std::uint8_t, decltype(&_ZN3WTF8fastFreeEPv)> buffer(bytes.buffer, &_ZN3WTF8fastFreeEPv);
     Vector<std::uint8_t, 256> result;
-    result.append(bytes.buffer, bytes.size);
-    if (bytes.buffer)
-        _ZN3WTF8fastFreeEPv(bytes.buffer);
+    result.append(buffer.get(), bytes.size);
     return result;
 }
 
