@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <source_location>
 
 static void Require(bool value, std::source_location location = std::source_location::current()) {
@@ -146,6 +147,28 @@ static void TestTwoDigitYearAndCentury() {
     rem = strptime_nid_postfix(in4, "%C %y", &tm);
     Require(rem != nullptr && *rem == '\0');
     Require(tm.tm_year == 85);
+
+    struct CenturyCase {
+        int initialYear;
+        int expectedYear;
+    };
+    constexpr CenturyCase cases[] = {
+        {std::numeric_limits<int>::min(), 152},
+        {-101, 199},
+        {-100, 100},
+        {-1, 199},
+        {0, 100},
+        {std::numeric_limits<int>::max(), 147},
+    };
+    const char century[] = "20!";
+    for (const auto& c : cases) {
+        GuestTm fields{1, 2, 3, 4, 5, c.initialYear, 6, 7, -1};
+        Require(strptime_nid_postfix(century, "%C", &fields) == century + 2);
+        Require(fields.tm_year == c.expectedYear);
+        Require(fields.tm_sec == 1 && fields.tm_min == 2 && fields.tm_hour == 3);
+        Require(fields.tm_mday == 4 && fields.tm_mon == 5);
+        Require(fields.tm_wday == 6 && fields.tm_yday == 7 && fields.tm_isdst == -1);
+    }
 
     const char in68[] = "68";
     rem = strptime_nid_postfix(in68, "%y", &tm);
