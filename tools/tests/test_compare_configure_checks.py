@@ -44,6 +44,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
 
+    def test_cache_record_boundaries(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_bytes(b" \t//Test PADDED\r\n// continuation\r\n PADDED:INTERNAL=1\r\n"
+                             b"//Test OLD\r\nOLD:INTERNAL=1\r\n\tOLD:STRING=manual\r\n")
+        candidate.write_bytes(b"")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["removed"], [
+            {"name": " PADDED", "value": "1", "help": "Test PADDED continuation"},
+        ])
+
     def test_empty_and_invalid_inputs(self):
         a,b=self.root/"a",self.root/"b"
         a.write_text("OPT:BOOL=ON\n",encoding="utf-8")

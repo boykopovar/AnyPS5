@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable|correct prototype) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
-ENTRY = re.compile(r"^([^#:][^:]*):([A-Z]+)=(.*)$")
+ENTRY = re.compile(r"^([^:]+):([A-Z]+)=(.*)$")
 QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
 
@@ -25,6 +25,10 @@ def checks(cache, *, for_seed=True):
             if "\0" in raw:
                 raise UnicodeError(f"{cache}:{line_number}: NUL byte in configure cache")
             line = raw.removesuffix("\n")
+            if not doc:
+                line = line.lstrip(" \t\r")
+                if line.startswith("#"):
+                    continue
             if line.startswith("//"):
                 doc.append(line)
                 continue

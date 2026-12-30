@@ -451,6 +451,13 @@ class ConfigureSeedTests(ConfigureSeedProject):
 
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
+    def test_check_names_starting_with_hash_round_trip(self):
+        cache = self.root / "hash-check.txt"
+        cache.write_text("//Result of TRY_COMPILE\n#PROBE:INTERNAL=TRUE\n#PROBE:INTERNAL=ignored\n", encoding="utf-8")
+        self.configure_cache_only("hash-check", "-C", str(self.seed(cache, "hash-check.cmake")))
+        seeded = self.root / "hash-check" / "CMakeCache.txt"
+        self.assertEqual(configure_seed.checks(seeded), {"#PROBE": ("TRUE", "Result of TRY_COMPILE")})
+
     def test_check_names_with_leading_slashes_round_trip_through_cmake(self):
         source = self.root / "slash-check-source"
         source.mkdir()
