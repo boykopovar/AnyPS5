@@ -498,7 +498,7 @@ void Oversized(std::span<std::uint32_t> output) {
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized" || mode == "--clock", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch|--oversized|--clock]");
+        Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized" || mode == "--clock" || mode == "--clock-capture", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch|--oversized|--clock|--clock-capture]");
 #ifdef _WIN32
         Require(_putenv_s("APS5_SPLIT_TABLE_CALLS", "1") == 0, "cannot set APS5_SPLIT_TABLE_CALLS");
 #else
@@ -518,6 +518,13 @@ int main(int argc, char** argv) {
         if (runDispatch) Dispatches(output, applies);
         if (mode == "--oversized") Oversized(output);
         if (mode == "--clock") CheckSplitTableCall128(true);
+        if (mode == "--clock-capture") {
+            Require(std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES") == nullptr && KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs only frame capture to enable clock holds");
+            const auto before = KernelGuestClockPausedNanos_nid_no_patch();
+            const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+            CheckSplitTableCall128();
+            Require(KernelGuestClockPauseGeneration_nid_no_patch() == generation && KernelGuestClockPausedNanos_nid_no_patch() == before, "frame capture alone paused a split table dispatch");
+        }
         AgcDriverShutdown_nid_postfix();
         std::puts("split wave group tests passed");
         return 0;
