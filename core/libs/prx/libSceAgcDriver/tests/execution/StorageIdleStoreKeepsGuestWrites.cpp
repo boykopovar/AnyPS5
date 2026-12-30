@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -844,6 +845,36 @@ void StoreDrawnRectangle(GuestSurface& surface, const AgcDriver::Graphics::Conte
     Require(!reused && refreshesUnchanged.load(std::memory_order_relaxed) == 0, "overlapping pending images: the drawn image counted the older results outside its rectangle as already in it");
 }
 
+void ClearLayerBesideOlderImage(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
+    constexpr float olderValue = 2.0f;
+    constexpr float clearedValue = 4.0f;
+    FillGuest(surface, 0, Texels(SurfaceBytes, 15));
+    auto layers = StorageSurface(surface.Address(), Width);
+    layers.dimension = TextureDimension::k2DArray;
+    layers.depthOrLastArray = 1;
+    const auto layered = StorageTexture::Create(context, *context.detiler, layers, 0);
+    const auto older = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address() + UnitBytes, Width), 0);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    static_cast<void>(WriteEveryTexel(context, *older, UnitBytes, olderValue));
+    layered->MarkDirty();
+    {
+        AgcDriver::Graphics::Recorder recorder(context);
+        recorder.Activate();
+        std::array<std::uint32_t, 4> pattern{};
+        for (auto& word : pattern) std::memcpy(&word, &clearedValue, sizeof(word));
+        const char* refusal = nullptr;
+        Require(layered->FillClear(pattern, 0, refusal), refusal != nullptr ? refusal : "a clear of one layer beside an older image was refused");
+        recorder.Sync();
+    }
+    StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
+    std::vector<float> stored(SurfaceBytes / sizeof(float));
+    AgcDriver::GuestMemory::Read(surface.Address(), std::as_writable_bytes(std::span(stored)));
+    const auto cleared = std::ranges::count(std::span<const float>(stored).first(UnitBytes / sizeof(float)), clearedValue);
+    const auto kept = std::ranges::count(std::span<const float>(stored).subspan(UnitBytes / sizeof(float)), olderValue);
+    std::printf("overlapping pending images, a clear of one layer beside an older image: %td cleared texels and %td of the older image's, of %zu each\n", cleared, kept, UnitBytes / sizeof(float));
+    Require(std::cmp_equal(cleared, UnitBytes / sizeof(float)) && std::cmp_equal(kept, UnitBytes / sizeof(float)), "overlapping pending images: a clear of one layer cost an older image its results under another layer");
+}
+
 int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     const auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
@@ -910,6 +941,8 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
             }
         }
         StoreDrawnRectangle(surface, device->graphicsContext());
+        device->WaitIdle();
+        ClearLayerBesideOlderImage(surface, device->graphicsContext());
         device->WaitIdle();
     }
     StoreBesideNeighbor(surface, *device);
