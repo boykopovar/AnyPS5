@@ -64,5 +64,5 @@ int APS5_VABI _ZNSt6locale7_LocimpC1Eb_nid_postfix();
 int APS5_VABI _ZNSt8numpunctIwE5_InitERKSt8_Locinfob_nid_postfix();
 int APS5_VABI _ZNSt6locale7_LocimpD0Ev_nid_postfix();
 int APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix();
-int APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix();
+std::size_t APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale);
 }
