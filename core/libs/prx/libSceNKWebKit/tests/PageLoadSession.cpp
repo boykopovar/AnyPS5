@@ -341,6 +341,24 @@ void TestRestoredEntryWithoutAnAddress() {
     scene.ExpectNumbersOfFirst(false);
 }
 
+void TestEntryWithoutAnAddressAsFirstPage() {
+    ShortListScene scene("");
+    scene.EndProcess();
+    const auto events = scene.Go(-1);
+    RequirePart(events, "\ncommit | about:blank - about:blank - 0.10\n");
+    Require(events.find("navigated") == std::string::npos && events.find("moved") == std::string::npos);
+}
+
+void TestEntriesWhosePageIsNotCached() {
+    server->Serve("gone", {Reply{}});
+    ShortListScene scene(server->root + "gone");
+    RequirePart(scene.Go(0), "\nfinish");
+    RequirePart(scene.Go(0), "\nfinish");
+    RequirePart(scene.Go(-1), "\nfail");
+    scene.Go(1);
+    scene.Expect("B", 1.5);
+}
+
 void TestRestoredEntriesWithBadAddresses() {
     const std::string title = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? "" : "Network Error";
     for (const std::string address : {"http://[", "x.html"}) {
@@ -386,5 +404,5 @@ void TestRestoredEntryWithAForm() {
 
 int main() {
     RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore,
-        &TestRestoredEntryWithoutAnAddress, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
+        &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
 }

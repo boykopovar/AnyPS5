@@ -2114,9 +2114,9 @@ void PageLoader::webPageCommitDocument(const Load& load) {
     }
     RequireEncoding(*load, kPageLoad);
     const bool showsOwnPage = link->document && !link->document->IsAlternate();
-    if (currentItem && showsOwnPage) currentItem->processWithCachedPage = process;
     const bool mayCachePage = showsOwnPage && (load->type == LoadType::Standard || (load->type == LoadType::BackForward && provisionalItem.Get() != currentItem.Get()));
     if (!mayCachePage) webPageSavePolicyOfItem();
+    else if (currentItem) currentItem->processWithCachedPage = process;
     provisionalLoad = nullptr;
     const bool isFirstPage = !link->document;
     link->Show(load);
@@ -2134,7 +2134,7 @@ void PageLoader::webPageCommitDocument(const Load& load) {
             static_cast<BackForwardList&>(*loader.page.backForwardList).AddItem(item);
         });
     }
-    if (load->AddsItem() || (load->type == LoadType::BackForward && isFirstPage)) {
+    if (load->AddsItem() || (load->type == LoadType::BackForward && isFirstPage && !load->url.empty())) {
         post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
         if (load->readsAddress && load->url != load->requestURL) post([load](PageLoader& loader) { loader.didPerformServerRedirect(load); });
     }
