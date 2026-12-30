@@ -1498,6 +1498,8 @@ int APS5_VABI iswupper_nid_postfix(std::uint32_t c);
 int APS5_VABI iswxdigit_nid_postfix(std::uint32_t c);
 int APS5_VABI iswascii_nid_postfix(std::uint32_t c);
 int APS5_VABI iswctype_nid_postfix(std::uint32_t c, std::uint64_t mask);
+std::uint64_t APS5_VABI ___runetype_nid_postfix(std::int32_t rune);
+const void* APS5_VABI __getCurrentRuneLocale_nid_postfix();
 int APS5_VABI _Iswctype_nid_postfix(std::uint32_t c, std::uint64_t type);
 int APS5_VABI _Iswctype_nid_no_patch(std::uint32_t c, std::uint64_t type);
 std::uint64_t APS5_VABI wctype_nid_postfix(const char* property);
@@ -2526,6 +2528,9 @@ void* APS5_VABI _ZNSt3__19to_stringEd_nid_postfix(void* result, double value);
 void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error);
 void* APS5_VABI _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error);
+void* APS5_VABI _ZNSt3__14__fs10filesystem16__symlink_statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error);
+__int128 APS5_VABI _ZNSt3__14__fs10filesystem17__last_write_timeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
+std::uint64_t APS5_VABI _ZNSt3__14__fs10filesystem12__remove_allERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
 void APS5_VABI _ZNSt3__14__fs10filesystem13__permissionsERKNS1_4pathENS1_5permsENS1_12perm_optionsEPNS_10error_codeE_nid_postfix(const void* path, std::uint32_t permissions, std::uint8_t options, void* error);
 std::uint64_t APS5_VABI _ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
 void* APS5_VABI _ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE_nid_postfix(void* result, void* error);

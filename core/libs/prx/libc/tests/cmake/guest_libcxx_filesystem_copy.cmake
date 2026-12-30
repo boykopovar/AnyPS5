@@ -1,10 +1,10 @@
 add_test_executable(guest_libcxx_filesystem_copy_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxFilesystemCopy.cpp)
 target_include_directories(guest_libcxx_filesystem_copy_tests PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(guest_libcxx_filesystem_copy_tests PRIVATE libc libkernel)
+target_link_libraries(guest_libcxx_filesystem_copy_tests PRIVATE libc libkernel libkernel_sys)
 configure_windows_unwind(guest_libcxx_filesystem_copy_tests)
 add_test(NAME guest_libcxx_filesystem_copy COMMAND guest_libcxx_filesystem_copy_tests)
 set_tests_properties(guest_libcxx_filesystem_copy PROPERTIES TIMEOUT 20)
 if(WIN32)
     set_tests_properties(guest_libcxx_filesystem_copy PROPERTIES ENVIRONMENT_MODIFICATION
-        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
 endif()

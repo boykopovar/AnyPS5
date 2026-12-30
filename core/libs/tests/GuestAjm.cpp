@@ -807,13 +807,13 @@ std::vector<std::uint8_t> SelfDelimited(const std::uint8_t* packet, std::size_t 
     return out;
 }
 
-void TestOpusMultistreamFamily255(std::uint32_t context) {
-    const bool stereo = (OPUS_STEREO[2] & 0x04u) != 0;
-    const std::uint32_t channels = stereo ? 4 : 2;
-    std::uint32_t mono = 0;
+void TestOpusMultistreamFamily255(std::uint32_t context, const std::uint8_t* packets, int packetCount) {
+    constexpr std::uint32_t streamChannels = 2;
+    constexpr std::uint32_t channels = 2 * streamChannels;
+    std::uint32_t reference = 0;
     std::uint32_t multi = 0;
-    const std::uint32_t parameters[2][3] = {{stereo ? 2u : 1u, 48000, 0}, {channels, 48000, 255}};
-    std::uint32_t* instances[2] = {&mono, &multi};
+    const std::uint32_t parameters[2][3] = {{streamChannels, 48000, 0}, {channels, 48000, 255}};
+    std::uint32_t* instances[2] = {&reference, &multi};
     for (std::size_t index = 0; index < 2; ++index) {
         Require(sceAjmInstanceCreate(context, 24, 0, instances[index]) == 0);
         std::vector<std::uint8_t> batch(4096);
@@ -824,22 +824,22 @@ void TestOpusMultistreamFamily255(std::uint32_t context) {
         Submit(context, info);
         Require(initResult[0] == 0);
     }
-    const std::uint32_t streamChannels = channels / 2;
     std::size_t offset = 0;
-    for (int packet = 0; packet < 3; ++packet) {
-        const std::size_t bytes = OPUS_STEREO[offset] | (std::size_t{OPUS_STEREO[offset + 1]} << 8u);
-        const std::uint8_t* data = OPUS_STEREO + offset + 2;
+    for (int packet = 0; packet < packetCount; ++packet) {
+        const std::size_t bytes = packets[offset] | (std::size_t{packets[offset + 1]} << 8u);
+        const std::uint8_t* data = packets + offset + 2;
         std::vector<std::uint8_t> joined = SelfDelimited(data, bytes);
         joined.insert(joined.end(), data, data + bytes);
         std::vector<std::uint8_t> framed{static_cast<std::uint8_t>(joined.size()), static_cast<std::uint8_t>(joined.size() >> 8u)};
         framed.insert(framed.end(), joined.begin(), joined.end());
-        std::vector<std::int16_t> single(960 * streamChannels, -12345);
+        std::vector<std::int16_t> single(960 * streamChannels, 12345);
         std::vector<std::int16_t> both(960 * channels, -12345);
         DecodeSideband sideband{};
-        RunDecode(context, mono, OPUS_STEREO + offset, 2 + bytes, single.data(), single.size() * sizeof(std::int16_t), sideband);
-        Require(sideband.result == 0);
+        RunDecode(context, reference, packets + offset, 2 + bytes, single.data(), single.size() * sizeof(std::int16_t), sideband);
+        Require(sideband.result == 0 && static_cast<std::size_t>(sideband.inputConsumed) == 2 + bytes && sideband.outputWritten == 960 * streamChannels * 2);
         RunDecode(context, multi, framed.data(), framed.size(), both.data(), both.size() * sizeof(std::int16_t), sideband);
         Require(sideband.result == 0 && static_cast<std::size_t>(sideband.inputConsumed) == framed.size() && sideband.outputWritten == 960 * channels * 2);
+        Require(sideband.totalDecodedSamples == static_cast<std::uint64_t>(packet + 1) * 960);
         for (std::size_t sample = 0; sample < 960; ++sample) {
             for (std::uint32_t channel = 0; channel < streamChannels; ++channel) {
                 Require(both[sample * channels + channel] == single[sample * streamChannels + channel]);
@@ -848,7 +848,7 @@ void TestOpusMultistreamFamily255(std::uint32_t context) {
         }
         offset += 2 + bytes;
     }
-    Require(sceAjmInstanceDestroy(context, mono) == 0);
+    Require(sceAjmInstanceDestroy(context, reference) == 0);
     Require(sceAjmInstanceDestroy(context, multi) == 0);
 }
 
@@ -1958,6 +1958,30 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     const auto accepted = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
     Require(accepted.result == 0 && accepted.inputConsumed == sizeof(mono) && accepted.outputWritten == sizeof(monoPcm) && accepted.totalDecodedSamples == AAC_FRAME_SAMPLES);
     Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
+
+    std::int32_t reset[2] = {-1, -1};
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    const auto tooSmall = RunAacFrames(context, replacement, 0, AAC_STEREO, sizeof(AAC_STEREO), monoPcm.data(), sizeof(monoPcm));
+    Require(tooSmall.result == 0x10 && tooSmall.inputConsumed == 0 && tooSmall.outputWritten == 0 && tooSmall.totalDecodedSamples == 0);
+    std::fill(retried.begin(), retried.end(), -1);
+    const auto restarted = RunAacFrames(context, replacement, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(restarted.result == 0 && restarted.numFrames == AAC_FRAMES && retried == whole);
+
+    reset[0] = -1;
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    std::fill(retried.begin(), retried.end(), -1);
+    const auto repeated = RunAacFrames(context, replacement, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(repeated.result == 0 && repeated.numFrames == AAC_FRAMES && retried == whole);
+
+    reset[0] = -1;
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    monoPcm.fill(-1);
+    const auto smaller = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
+    Require(smaller.result == 0 && smaller.inputConsumed == sizeof(mono) && smaller.outputWritten == sizeof(monoPcm) && smaller.totalDecodedSamples == AAC_FRAME_SAMPLES);
+    Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
     Require(sceAjmInstanceDestroy(context, replacement) == 0);
 
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
@@ -2498,6 +2522,12 @@ void TestResampleOpus(std::uint32_t context) {
     DecodeSideband first{};
     RunDecode(context, resumed, OPUS_STEREO, sizeof(OPUS_STEREO), pcm.data(), pcm.size() * sizeof(std::int16_t), first);
     Require(first.result == 0 && first.outputWritten == 512 * 2 * 2 && GetResampleInfo(context, resumed).samples == 960 - 512);
+    ResampleInfo pending{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, resumed, 2.0f, 0, result) == 0);
+    Require(sceAjmBatchJobGetResampleInfo(&info, resumed, &pending) == 0);
+    Submit(context, info);
+    Require(result[0] == 0 && pending.result == 0 && pending.ratio == 2.0f && pending.samples == 960 - 512);
     std::vector<std::int16_t> rest(pcm.begin(), pcm.end());
     const auto tail = Stream(context, resumed, OPUS_STEREO + first.inputConsumed, sizeof(OPUS_STEREO) - static_cast<std::size_t>(first.inputConsumed), 2, 512, 2.0f);
     const std::vector<std::int16_t> later(reference.pcm.begin() + 512 * 2, reference.pcm.end());
@@ -4366,7 +4396,9 @@ int main(int argc, char** argv) {
     TestOpus(context, 1);
     TestOpusWholeInput(context);
     TestOpusMonoFamily255(context);
-    TestOpusMultistreamFamily255(context);
+    TestOpusMultistreamFamily255(context, OPUS_STEREO, 3);
+    constexpr std::uint8_t monoCodedSilence[] = {7, 0, 0x08, 0x0b, 0xe4, 0xb9, 0xa0, 0xbc, 0x84};
+    TestOpusMultistreamFamily255(context, monoCodedSilence, 1);
     TestOpusFamilyZeroChannels(context);
     TestOpusSurround(context, 3, 0);
     for (std::size_t stream = 0; stream < 2; ++stream) {

@@ -113,6 +113,8 @@ def validate(summary):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
         for name, value in counters.items():
             unsigned_count(value, f"{field}.{name}")
+    if not summary["trace_dropped"] and unbound_counts(summary):
+        raise ValueError("unbound counts disagree with trace_dropped")
     return summary
 
 
@@ -299,7 +301,8 @@ def compare(baseline, candidate):
     return report
 
 
-FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
+FRAME_TIMING_INTERVAL_FIELD = re.compile(r"\bflip_interval_ms=(\S*)")
+INTERVAL_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def load_frame_intervals(path):
@@ -358,12 +361,15 @@ def load_frame_intervals(path):
                     raise ValueError(f"{path}:{line_number}: missing interval field")
                 continue
             if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                fields = FRAME_TIMING_INTERVAL_FIELD.findall(item)
+                if len(fields) > 1:
+                    raise ValueError(f"{path}:{line_number}: more than one flip_interval_ms field")
+                if fields:
+                    token = fields[0]
+                    value = float(token) if INTERVAL_TOKEN.fullmatch(token) else math.nan
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {token!r}")
+                    raw_values.append(value)
                 continue
             else:
                 for token in re.split(r"[\s,]+", item):

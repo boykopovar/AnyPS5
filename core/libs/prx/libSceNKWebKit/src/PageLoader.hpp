@@ -66,6 +66,7 @@
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <chrono>
 #include <atomic>
@@ -85,6 +86,7 @@
 namespace NKWebKit {
 
 class BackForwardListItem;
+struct SessionHistory;
 class FirstError;
 class Page;
 
@@ -99,6 +101,8 @@ struct WebProcess {
     bool launched = false;
     std::atomic<bool> running = false;
     std::int32_t identifier = 0;
+    std::uint64_t objectIdentifier = 0;
+    std::uint64_t lastItemIdentifier = 0;
     Retained<Object> context;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
@@ -125,6 +129,18 @@ private:
     std::uint64_t lastQuestion = 0;
 };
 
+class LaunchSettings {
+public:
+    using Change = std::function<void(WebCoreAbi::Settings&)>;
+
+    void SetStart(Change change) { start = std::move(change); }
+    WebCoreAbi::Settings& Started();
+
+private:
+    Change start;
+    std::shared_ptr<WebCoreAbi::Settings> settings;
+};
+
 struct DocumentLoad {
     Retained<Navigation> navigation;
     std::string url;
@@ -132,6 +148,7 @@ struct DocumentLoad {
     std::string mimeType;
     DocumentSource source;
     DocumentSettings settings;
+    std::shared_ptr<LaunchSettings> pageSettings;
     LoadedDocument content;
     bool usesNetwork = false;
     bool reloadsCurrentItem = false;
@@ -171,6 +188,7 @@ public:
     bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
     void LogBackNavigation(std::size_t delta);
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
+    void RestoreBackForwardList(SessionHistory history);
     void FocusMainFrame();
     void Close();
     void Terminate();
@@ -191,6 +209,10 @@ public:
     Object& Context() const;
     bool HidesScales() const;
 
+    void SetPreferences(Retained<Object> preferences);
+    void PreferencesDidChange();
+    void BackgroundExtendsBeyondPageDidChange();
+    void UseFixedLayoutDidChange();
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
     void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
@@ -214,6 +236,7 @@ private:
         std::uint64_t lastPresentationTimer = 0;
         std::atomic<std::size_t> waitingTasks = 0;
 
+        void Show(Load load);
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
         void ForgetDocuments();
@@ -240,10 +263,13 @@ private:
     };
 
     DocumentSettings documentSettings() const;
+    void startSettings();
+    void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
     std::shared_ptr<WebProcess> replaceProcess(std::shared_ptr<WebProcess> next);
     void dispatchInOrder(std::function<void()> message);
     void runInOrder(std::function<void()> task);
+    void updateCanGoBackAndForward();
     std::function<void()> deliveryOf(Message message) const;
     void post(Message message);
     void dispatchToWebPage(std::function<void()> message);
@@ -253,7 +279,8 @@ private:
     void endQuestions();
     void endQuestionsWithCommit();
     Load loadOfData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
-    static Message startOf(const Load& load, const std::string& address, const char* function);
+    void readBeforeStart(DocumentLoad& load, const std::string& address, const char* function);
+    Message startOf(const Load& load, const std::string& address, const char* function) const;
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
@@ -321,6 +348,8 @@ private:
     bool isHandlingFailedLoad = false;
     bool isLoadingAlternateHTMLForFailedLoad = false;
 
+    std::shared_ptr<LaunchSettings> settings;
+    bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;
     Load loadWithWaitingTitle;

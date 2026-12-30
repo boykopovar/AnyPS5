@@ -483,6 +483,7 @@ struct SpirvTarget {
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool fragmentBarycentricBuiltins = false;
     bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;
@@ -999,7 +1000,7 @@ public:
 
     SharedSpirv() = default;
     SharedSpirv(std::vector<std::uint32_t> words) : holder(std::make_shared<Holder>(std::move(words), nullptr, std::span<const std::uint32_t>{})) {}
-    SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : holder(std::make_shared<Holder>(std::vector<std::uint32_t>{}, std::move(owner), view)) {}
+    SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::uint32_t> view, bool mapped = false) : holder(std::make_shared<Holder>(std::vector<std::uint32_t>{}, std::move(owner), view, mapped)) {}
     SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::byte> bytes, std::size_t wordCount, SpirvContentHash hash, std::array<std::uint32_t, 2> header, bool mapped, Materialize materialize, Touch touch = nullptr) : holder(std::make_shared<Holder>(std::move(owner), bytes, wordCount, hash, header, mapped, std::move(materialize), touch)) {}
     SharedSpirv& operator=(std::vector<std::uint32_t> other) {
         holder = std::make_shared<Holder>(std::move(other), nullptr, std::span<const std::uint32_t>{});
@@ -1067,7 +1068,7 @@ public:
 
 private:
     struct Holder {
-        Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : words(std::move(words)), owner(std::move(owner)), view(view), mapped(this->owner != nullptr) {}
+        Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view, bool mapped = false) : words(std::move(words)), owner(std::move(owner)), view(view), mapped(mapped) {}
         Holder(std::shared_ptr<const void> owner, std::span<const std::byte> bytes, std::size_t wordCount, SpirvContentHash hash, std::array<std::uint32_t, 2> header, bool mapped, Materialize materialize, Touch touch) : owner(std::move(owner)), mapped(mapped), compressed(true), compressedBytes(bytes), wordCount(wordCount), header(header), materialize(std::move(materialize)), touch(touch) {
             hashLow.store(hash.low, std::memory_order_relaxed);
             hashHigh.store(hash.high, std::memory_order_relaxed);
@@ -1132,7 +1133,7 @@ private:
     std::shared_ptr<Holder> holder;
 };
 
-[[nodiscard]] SharedSpirv InternSpirv(std::vector<std::uint32_t> words);
+[[nodiscard]] SharedSpirv InternSpirv(SharedSpirv spirv);
 
 struct VertexInput {
     std::uint32_t location;
