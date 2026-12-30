@@ -272,6 +272,88 @@ void ReadablePin(const Region& region) {
     GuestAllocations::Mutation().Remove(region.base);
 }
 
+void Waiting(const Region& region) {
+    Spans spans;
+    Spans retiring;
+    std::uint64_t current = 0;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, 0x10000, true, true, false);
+    }
+    const auto before = Generation();
+    auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base + 0x30000, 0x8000, true, true, false);
+    }
+    const auto replacedSince = Generation();
+    std::atomic<bool> done{false};
+    std::thread changer([&] {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base + 0x20000, 0x8000, true, true, false);
+        mutation.Protect(region.base + 0x30000, 0x4000, true, false, false, [] {});
+        mutation.Protect(region.base + 0x4000, 0x4000, true, false, false, [] {});
+        done.store(true);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!Covers(retiring, region.At(0), region.At(0x10000)) && std::chrono::steady_clock::now() < deadline) {
+        retiring.clear();
+        spans.clear();
+        Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring), "changes are refused while a protection waits");
+        if (!Covers(retiring, region.At(0), region.At(0x10000))) std::this_thread::yield();
+    }
+    Require(!retiring.empty() && !done.load(), "a protection did not wait for the lease of its range");
+    Require(Covers(retiring, region.At(0), region.At(0x10000)), "a protection of a part does not report the whole range that leaves the leases");
+    const auto takenAt = Generation();
+    auto taken = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    const auto holds = [](const GuestAllocations::Lease& ranges, std::uint64_t address) {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range->address <= address && address < range->address + range->bytes; });
+    };
+    Require(!holds(taken, region.At(0)) && !holds(taken, region.At(0x8000)), "a lease taken while a part of a range waits holds the range");
+    Require(holds(taken, region.At(0x20000)), "a lease taken in the middle of a mutation misses the range it added");
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring) && Covers(spans, region.At(0x20000), region.At(0x28000)), "a change a lease already shows is not logged before its mutation ends");
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(replacedSince, spans, current, &retiring) && Covers(spans, region.At(0x34000), region.At(0x38000)), "the range a protection replaced is not logged before its mutation ends");
+    lease.clear();
+    changer.join();
+    retiring.clear();
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(takenAt, spans, current, &retiring) && retiring.empty() && Covers(spans, region.At(0), region.At(0x10000)) && Covers(spans, region.At(0x20000), region.At(0x28000)), "the changes after a lease taken in the middle of a mutation are not all logged");
+    const auto afterAt = Generation();
+    Require(afterAt > before && Since(afterAt, spans, current) && spans.empty(), "the current generation reports changes after a mutation that waited");
+    taken.clear();
+    GuestAllocations::Mutation().Remove(region.base);
+    GuestAllocations::Mutation().Remove(region.base + 0x20000);
+    GuestAllocations::Mutation().Remove(region.base + 0x30000);
+}
+
+void ReleasedPart(const Region& region) {
+    Spans spans;
+    Spans retiring;
+    std::uint64_t current = 0;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, 0x10000, true, true, false);
+    }
+    const auto before = Generation();
+    auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    {
+        GuestAllocations::Mutation mutation;
+        const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+        const GuestAllocations::Spans part{{region.At(0x4000), 0x4000}};
+        Require(mutation.WaitedForPins(part, deadline), "a mutation did not wait for the lease of a part of a range");
+        Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring) && Covers(retiring, region.At(0), region.At(0x10000)), "a part that waits does not report its whole range as retiring");
+        const GuestAllocations::Spans elsewhere{{region.At(0x30000), 0x1000}};
+        Require(!mutation.WaitedForPins(elsewhere, deadline), "a mutation waited for a range nothing leases");
+        retiring.clear();
+        spans.clear();
+        Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring) && retiring.empty(), "a part that stopped waiting is still reported as retiring");
+    }
+    lease.clear();
+    GuestAllocations::Mutation().Remove(region.base);
+}
+
 void Untracked() {
     Spans spans;
     std::uint64_t current = 0;
@@ -295,6 +377,8 @@ int main() {
     Retiring(region);
     MultiRangeRetiring(region);
     ChangedSpanRetiring(region);
+    Waiting(region);
+    ReleasedPart(region);
     Untracked();
     return 0;
 }

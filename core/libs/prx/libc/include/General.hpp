@@ -79,6 +79,7 @@ extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const 
 extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module = false);
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path);
+extern "C" bool HoldsApp0_nid_no_patch(const std::filesystem::path& directory);
 #ifndef _WIN32
 extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory);
 #endif

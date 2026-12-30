@@ -123,6 +123,7 @@
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -297,7 +298,7 @@ Document& TopDocumentOf(const Document& document) {
 Document& EnsureTemplateDocument(Document& document) {
     if (document.templateDocumentHost && document.templateDocumentHost->ptr) return document;
     if (document.templateDocument) return *document.templateDocument;
-    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}}, _ZN3WTF13aboutBlankURLEv()).Leak();
+    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}, {}, document.settings}, _ZN3WTF13aboutBlankURLEv()).Leak();
     document.templateDocument = &templateDocument;
     Node* contextDocument = document.contextDocument ? static_cast<Node*>(document.contextDocument->ptr) : nullptr;
     templateDocument.contextDocument = CreateWeakPointer(contextDocument ? *contextDocument : document);
@@ -331,6 +332,7 @@ void DestroyDocumentMembers(Document& document) {
     DestroySvgExtensions(std::exchange(document.svgExtensions, nullptr));
     ReleaseWeakImpl(std::exchange(document.contextDocument, nullptr));
     ReleasePolicy(std::exchange(document.context.securityOriginPolicy, nullptr));
+    WebCoreAbi::SettingsHandle(std::exchange(document.settings, nullptr)).reset();
 }
 
 void SetDocumentUrl(Document& document, const WtfAbi::URL& url) {
