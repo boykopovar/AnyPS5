@@ -177,6 +177,12 @@ struct Color {
     std::uint64_t m_colorAndFlags{0};
 };
 
+struct ColorSpaceAndComponents {
+    std::uint8_t colorSpace;
+    std::uint8_t padding[3];
+    std::array<float, 4> components;
+};
+
 template<typename T> struct SRGBA {
     T red;
     T green;
@@ -422,6 +428,9 @@ static_assert(sizeof(TransformationMatrix) == 128);
 static_assert(sizeof(MatrixTransformOperation) == 64);
 static_assert(offsetof(MatrixTransformOperation, m_a) == 16);
 static_assert(sizeof(Color) == 8);
+static_assert(sizeof(ColorSpaceAndComponents) == 20);
+static_assert(alignof(ColorSpaceAndComponents) == 4);
+static_assert(offsetof(ColorSpaceAndComponents, components) == 4);
 static_assert(sizeof(SRGBA<std::uint8_t>) == 4);
 static_assert(offsetof(SRGBA<std::uint8_t>, alpha) == 3);
 static_assert(sizeof(SRGBA<float>) == 16);

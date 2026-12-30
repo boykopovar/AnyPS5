@@ -54,7 +54,9 @@
 #include "prx/libSceNKWebKit/include/ColorSpaceExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramColor.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreColorConversion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <algorithm>
@@ -290,6 +292,14 @@ WebCore::Color* APS5_VABI _ZNK7WebCore5Color9lightenedEv(WebCore::Color* result,
     }
     const float multiplier = std::min(1.0f, v + 0.33f) / v;
     return WebCore::StoreColor(result, WebCore::ScaledSRGBA(srgb, multiplier), __func__);
+}
+
+WebCore::ColorSpaceAndComponents* APS5_VABI _ZNK7WebCore5Color23colorSpaceAndComponentsEv(WebCore::ColorSpaceAndComponents* result, const WebCore::Color* self) {
+    NKWebKit::RequireWebKitFrom610(__func__);
+    NKWebKit::RequireWebKit610(__func__);
+    const auto color = WebCore::Underlying(self, __func__);
+    NKWebKit::StoreGuest(result, WebCore::ColorSpaceAndComponents{color.colorSpace, {}, color.components}, __func__);
+    return result;
 }
 
 double APS5_VABI _ZNK7WebCore5Color9lightnessEv(const WebCore::Color* self) {

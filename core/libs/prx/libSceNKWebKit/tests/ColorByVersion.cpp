@@ -7,6 +7,7 @@
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -440,6 +441,43 @@ constexpr OldExtendedCase oldExtendedCases[] = {
     {Space::SRGB, {1.0f, 1.0f, 1.0f, 1.0f}, 0xFFFFFFFF, 0xABABABFF, 1.0, 1.0, "color(srgb 1 1 1)"},
 };
 
+void TestColorSpaceAndComponents() {
+    constexpr auto name = "_ZNK7WebCore5Color23colorSpaceAndComponentsEv";
+    const Color semantic = InlineColor(0x1380FF03, true);
+    WebCore::ColorSpaceAndComponents result{0xff, {}, {1, 2, 3, 4}};
+    const auto initial = result;
+    if (program.sdkVersion < 0x03000000 || program.sdkVersion >= 0x06000000) {
+        Require(Stops([&] { _ZNK7WebCore5Color23colorSpaceAndComponentsEv(&result, &semantic); }, name));
+        Require(result.colorSpace == initial.colorSpace && result.components == initial.components);
+        return;
+    }
+
+    const Color bad{0x10};
+    Require(Stops([&] { _ZNK7WebCore5Color23colorSpaceAndComponentsEv(&result, nullptr); }, name));
+    Require(Stops([&] { _ZNK7WebCore5Color23colorSpaceAndComponentsEv(&result, &bad); }, name));
+    Require(Stops([&] { _ZNK7WebCore5Color23colorSpaceAndComponentsEv(nullptr, &semantic); }, name));
+    Require(result.colorSpace == initial.colorSpace && result.components == initial.components);
+
+    Require(_ZNK7WebCore5Color23colorSpaceAndComponentsEv(&result, &semantic) == &result);
+    Require(result.colorSpace == SpaceNumber(Space::SRGB));
+    Require((result.components == std::array{19 / 255.0f, 128 / 255.0f, 1.0f, 3 / 255.0f}));
+    const Color invalid = InvalidColor();
+    Require(_ZNK7WebCore5Color23colorSpaceAndComponentsEv(&result, &invalid) == &result);
+    Require(result.colorSpace == SpaceNumber(Space::SRGB));
+    Require((result.components == std::array<float, 4>{}));
+
+    const auto checkExtended = [&](Space space, const float (&components)[4]) {
+        const Color color = NewColor(space, components);
+        Require(_ZNK7WebCore5Color23colorSpaceAndComponentsEv(&result, &color) == &result);
+        Require(result.colorSpace == SpaceNumber(space));
+        Require(std::memcmp(result.components.data(), components, sizeof(components)) == 0);
+        Require(Stored(color)->refCount == 1);
+        Destroy(color);
+    };
+    for (const auto& expected : oldExtendedCases) checkExtended(expected.space, expected.components);
+    checkExtended(Space::DisplayP3, missingComponents);
+}
+
 void TestOldExtendedResults() {
     Color result = InvalidColor();
     for (const auto& expected : oldExtendedCases) {
@@ -593,11 +631,17 @@ int main() {
         program = tested;
         ProgramSdkVersion::Set(program.sdkVersion);
         try {
+            TestColorSpaceAndComponents();
             TestProgram();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "Color check of a program for SDK %08x stopped: %s\n", static_cast<unsigned>(program.sdkVersion), error.what());
             return 1;
         }
+    }
+    for (auto sdk : {0u, 0x02ffffffu, 0x03000000u, 0x05ffffffu, 0x06000000u}) {
+        program = {sdk, sdk != 0 && sdk < 0x06000000, false};
+        ProgramSdkVersion::Set(sdk);
+        TestColorSpaceAndComponents();
     }
     return 0;
 }
