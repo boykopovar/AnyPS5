@@ -4847,9 +4847,105 @@ static void CheckPeerSocketTypes() {
     Require(Throws([&] { sceNetSendto(receiver, &payload, 1, 0, loopback.data(), loopback.size()); }));
     char incoming = 1;
     Require(sceNetSendto(sender, &payload, 1, 0, loopback.data(), loopback.size()) == 1);
-    Require(Throws([&] { sceNetRecvfrom(receiver, &incoming, 1, 0, nullptr, nullptr); }));
+    Require(sceNetRecvfrom(receiver, &incoming, 1, 0, nullptr, nullptr) == 1 && incoming == payload);
     Require(sceNetSendto(sender, &payload, 1, 0, loopback.data(), loopback.size()) == 1);
     Require(Throws([&] { sceNetRecv(receiver, &incoming, 1, 0); }));
+    Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+}
+
+static void CheckPeerSocketRecvfrom() {
+    constexpr int Peek = 0x2;
+    constexpr int WaitAll = 0x40;
+    constexpr int DontWait = 0x80;
+    const int receiver = sceNetSocket("peer-recvfrom", 2, 6, 0);
+    const int sender = sceNetSocket("peer-recvfrom-sender", 2, 2, 17);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<std::uint8_t, 16> destination{16, 2, 0, 0, 127, 0, 0, 1, 0x1e, 0x61};
+    std::array<std::uint8_t, 16> senderAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(receiver, destination.data(), destination.size()) == 0);
+    Require(sceNetBind_nid_postfix(sender, senderAddress.data(), senderAddress.size()) == 0);
+    std::uint32_t size = destination.size();
+    Require(sceNetGetsockname(receiver, destination.data(), &size) == 0 && size == destination.size());
+    Require(destination[8] == 0x1e && destination[9] == 0x61);
+    size = senderAddress.size();
+    Require(sceNetGetsockname(sender, senderAddress.data(), &size) == 0 && size == senderAddress.size());
+    char buffer[16]{};
+    std::array<std::uint8_t, 28> source{};
+    source.fill(0xa5);
+    std::uint32_t sourceSize = source.size();
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), 0x1, source.data(), &sourceSize), 45));
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, source.data(), &sourceSize), 35));
+    Require(sourceSize == source.size() && Untouched(source, 0));
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), 0, source.data(), nullptr), 22));
+    sourceSize = source.size();
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, source.data(), reinterpret_cast<std::uint32_t*>(0x10)), 14));
+    sourceSize = source.size();
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, reinterpret_cast<void*>(0x10), &sourceSize), 14));
+    Require(sourceSize == source.size() && Untouched(source, 0));
+    sourceSize = source.size();
+    Require(sceNetRecvfrom(receiver, buffer, 0, DontWait, source.data(), &sourceSize) == 0 && sourceSize == 0);
+    Require(Untouched(source, 0));
+    const int unbound = sceNetSocket("peer-recvfrom-unbound", 2, 6, 0);
+    Require(unbound >= 0);
+    Require(Failed(sceNetRecvfrom(unbound, buffer, sizeof(buffer), DontWait, nullptr, nullptr), 35));
+    Require(sceNetRecvfrom(unbound, buffer, 0, DontWait, nullptr, nullptr) == 0);
+    Require(sceNetSocketClose(unbound) == 0);
+    const char payload[] = "peer";
+    Require(sceNetSendto(sender, payload, sizeof(payload), 0, destination.data(), destination.size()) == sizeof(payload));
+    std::array<std::uint8_t, 16> expected{};
+    source.fill(0xa5);
+    sourceSize = source.size();
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), Peek | DontWait, source.data(), &sourceSize) == sizeof(payload));
+    Require(std::memcmp(buffer, payload, sizeof(payload)) == 0);
+    Require(sourceSize == expected.size() && source[0] == 16 && source[1] == 2 &&
+        std::memcmp(source.data() + 2, senderAddress.data() + 2, 6) == 0 && source[8] == 0 && source[9] == 0 &&
+        std::all_of(source.begin() + 10, source.begin() + 16, [](auto byte) { return byte == 0; }) && Untouched(source, 16));
+    std::memcpy(expected.data(), source.data(), expected.size());
+    for (const std::uint32_t capacity : {0u, 1u, 8u, 15u, 16u, 28u}) {
+        const auto copied = std::min(capacity, 16u);
+        source.fill(0xa5);
+        sourceSize = capacity;
+        Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), Peek | DontWait, source.data(), &sourceSize) == sizeof(payload));
+        Require(std::memcmp(buffer, payload, sizeof(payload)) == 0);
+        Require(sourceSize == copied && std::memcmp(source.data(), expected.data(), copied) == 0 && Untouched(source, copied));
+    }
+    source.fill(0xa5);
+    sourceSize = source.size();
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, source.data(), &sourceSize) == sizeof(payload));
+    Require(std::memcmp(buffer, payload, sizeof(payload)) == 0);
+    Require(sourceSize == 16 && std::memcmp(source.data(), expected.data(), expected.size()) == 0 && Untouched(source, 16));
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, nullptr, nullptr), 35));
+    const char waitPayload[] = "waitall";
+    Require(sceNetSendto(sender, waitPayload, sizeof(waitPayload), 0, destination.data(), destination.size()) == sizeof(waitPayload));
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), WaitAll | Peek | DontWait, source.data(), &sourceSize) == sizeof(waitPayload));
+    Require(std::memcmp(buffer, waitPayload, sizeof(waitPayload)) == 0);
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), Peek | DontWait, source.data(), &sourceSize) == sizeof(waitPayload));
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), WaitAll | DontWait, source.data(), &sourceSize) == sizeof(waitPayload));
+    Require(std::memcmp(buffer, waitPayload, sizeof(waitPayload)) == 0);
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, nullptr, nullptr), 35));
+    const char noAddress[] = "noaddr";
+    Require(sceNetSendto(sender, noAddress, sizeof(noAddress), 0, destination.data(), destination.size()) == sizeof(noAddress));
+    sourceSize = 123;
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, nullptr, &sourceSize) == sizeof(noAddress));
+    Require(std::memcmp(buffer, noAddress, sizeof(noAddress)) == 0 && sourceSize == 123);
+    const char zeroAddress[] = "zero";
+    Require(sceNetSendto(sender, zeroAddress, sizeof(zeroAddress), 0, destination.data(), destination.size()) == sizeof(zeroAddress));
+    source.fill(0xa5);
+    sourceSize = 0;
+    Require(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, source.data(), &sourceSize) == sizeof(zeroAddress));
+    Require(std::memcmp(buffer, zeroAddress, sizeof(zeroAddress)) == 0 && sourceSize == 0 && Untouched(source, 0));
+    const int stream = sceNetSocket("peer-recvfrom-stream", 2, 10, 0);
+    Require(stream >= 0);
+    source.fill(0xa5);
+    sourceSize = source.size();
+    Require(Failed(sceNetRecvfrom(stream, buffer, sizeof(buffer), 0x1, source.data(), &sourceSize), 45));
+    Require(Failed(sceNetRecvfrom(stream, buffer, sizeof(buffer), DontWait, source.data(), &sourceSize), 57));
+    Require(Failed(sceNetRecvfrom(stream, buffer, sizeof(buffer), WaitAll | DontWait, source.data(), &sourceSize), 57));
+    Require(Failed(sceNetRecvfrom(stream, buffer, sizeof(buffer), WaitAll | Peek | DontWait, source.data(), &sourceSize), 57));
+    Require(Failed(sceNetRecvfrom(stream, buffer, 0, DontWait, source.data(), &sourceSize), 57));
+    Require(Failed(sceNetRecvfrom(stream, buffer, sizeof(buffer), 0, source.data(), nullptr), 22));
+    Require(sourceSize == source.size() && Untouched(source, 0));
+    Require(sceNetSocketClose(stream) == 0);
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
@@ -5689,6 +5785,7 @@ int main(int argc, char** argv) {
         Require(sceNetCtlUnregisterCallbackForNpToolkit(cid) == 0);
     }
     CheckPeerSocketTypes();
+    CheckPeerSocketRecvfrom();
     if (ipv6Unavailable) {
         std::puts("skipped the IPv6 socket checks, the host has no usable IPv6 loopback");
         return 77;

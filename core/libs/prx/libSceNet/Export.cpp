@@ -2608,9 +2608,7 @@ static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, u
 }
 
 int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
-    const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, from, fromlen) : ReceiveFrom(s, buf, len, flags, from, fromlen);
-    if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
-    return result;
+    return (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, from, fromlen) : ReceiveFrom(s, buf, len, flags, from, fromlen);
 }
 
 static int send_error(const Sock& socket) {
