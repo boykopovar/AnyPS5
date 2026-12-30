@@ -1,5 +1,7 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports2.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -12,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -43,7 +46,15 @@ bool Throws(Function function) {
 }
 
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
-void APS5_VABI TestFree(void* pointer) { std::free(pointer); }
+std::array<std::uintptr_t, 2> freed{};
+std::size_t freeCount = 0;
+void* mappedImplementation = nullptr;
+
+void APS5_VABI TestFree(void* pointer) {
+    if (freeCount < freed.size()) freed[freeCount] = reinterpret_cast<std::uintptr_t>(pointer);
+    ++freeCount;
+    if (pointer != mappedImplementation) std::free(pointer);
+}
 void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
 void* APS5_VABI TestReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
 void* APS5_VABI TestAlign(std::size_t, std::size_t size) { return std::malloc(size); }
@@ -103,6 +114,21 @@ void CheckLocimpCopy() {
 
     Require(Throws([&] { sceLibcInternalLocimpBaseCopyConstructor_nid_no_patch(nullptr, &source); }), "a null object is rejected");
     Require(Throws([&] { sceLibcInternalLocimpBaseCopyConstructor_nid_no_patch(&emptyCopy, nullptr); }), "a null source is rejected");
+
+    const auto first = reinterpret_cast<std::uintptr_t>(expected.facets);
+    const auto second = reinterpret_cast<std::uintptr_t>(actual.facets);
+    freeCount = 0;
+    Require(LibcOwnsLocaleVtable_nid_no_patch(expected.base.vtable), "libc owns the copied locale table");
+    GuestLocaleFacade copied{&expected};
+    _ZNSt6localeD1Ev_nid_no_patch(&copied);
+    Require(expected.base.references == 0 && freeCount == 0 && expected.facets[0] == &facets[0],
+        "a copied locale counts down to zero without deleting its implementation or vector");
+    _ZNSt6locale7_LocimpD1Ev_nid_no_patch(&expected);
+    Require(freeCount == 1 && freed[0] == first, "D1 frees the first copy's vector only");
+    Require(actual.facets[0] == &facets[0] && actual.facets[2] == &facets[1], "the second copy remains usable");
+    _ZNSt6locale7_LocimpD2Ev_nid_no_patch(&actual);
+    _ZNSt6locale7_LocimpD2Ev_nid_no_patch(&emptyCopy);
+    Require(freeCount == 2 && freed[1] == second, "D2 frees the second copy's vector only");
 }
 
 
@@ -118,6 +144,123 @@ void APS5_VABI CountingRetain(GuestLocale::Facet* self) { ++self->references; }
 GuestLocale::Facet* APS5_VABI CountingRelease(GuestLocale::Facet* self) { return --self->references == 0 ? self : nullptr; }
 
 const GuestLocale::FacetVtable countingVtable{CountingDestroy, CountingDelete, CountingRetain, CountingRelease};
+
+void CheckLocimpLifetime() {
+    for (bool transparent : {false, true}) {
+        GuestLocale::Implementation base{};
+        GuestLocale::Implementation complete{};
+        _ZNSt6locale7_LocimpC2Eb_nid_postfix(&base, transparent);
+        _ZNSt6locale7_LocimpC1Eb_nid_postfix(&complete, transparent);
+        Require(complete.base.vtable == base.base.vtable && complete.base.references == 1, "C1 matches the C2 vtable and starts with one reference");
+        Require(complete.transparent == transparent && complete.category == 0 && std::strcmp(complete.name, "*") == 0,
+            "C1 records transparency and the unnamed locale");
+        Require(complete.facets == nullptr && complete.facetCount == 0, "C1 starts without a vector");
+        freeCount = 0;
+        _ZNSt6locale7_LocimpD1Ev_nid_no_patch(&complete);
+        _ZNSt6locale7_LocimpD2Ev_nid_no_patch(&base);
+        Require(freeCount == 0, "empty stack implementations own no heap storage");
+    }
+
+    GuestLocale::Facet borrowed{&countingVtable, 1, 0};
+    auto* owned = static_cast<GuestLocale::Implementation*>(_Znwm_nid_postfix(sizeof(GuestLocale::Implementation)));
+    _ZNSt6locale7_LocimpC1Eb_nid_postfix(owned, false);
+    _ZNSt6locale7_Locimp7_AddfacEPNS_5facetEm_nid_postfix(owned, &borrowed, 3);
+    const auto vector = reinterpret_cast<std::uintptr_t>(owned->facets);
+    const auto object = reinterpret_cast<std::uintptr_t>(owned);
+    freeCount = 0;
+    _ZNSt6locale7_LocimpD0Ev_nid_postfix(owned);
+    Require(freeCount == 2 && freed[0] == vector && freed[1] == object, "D0 frees the vector before the implementation");
+    Require(borrowed.references == 1 && deleteCalls == 0, "D0 leaves borrowed facets alone");
+}
+
+void CheckEmptyLocale() {
+    GuestLocaleFacade first{};
+    Require(_ZNSt6locale5emptyEv_nid_no_patch(&first) == &first, "empty returns its result storage");
+    auto* impl = first.implementation;
+    Require(impl && impl->base.references == 1 && impl->transparent && impl->category == 0, "empty creates one transparent implementation");
+    Require(impl->facets == nullptr && impl->facetCount == 0 && std::strcmp(impl->name, "*") == 0, "empty starts unnamed without facets");
+    GuestLocale::Facet borrowed{&countingVtable, 1, 0};
+    _ZNSt6locale7_Locimp7_AddfacEPNS_5facetEm_nid_postfix(impl, &borrowed, 2);
+    GuestLocaleFacade alias{impl};
+    impl->base.vtable->retain(&impl->base);
+    freeCount = 0;
+    _ZNSt6localeD1Ev_nid_no_patch(&first);
+    Require(freeCount == 0 && impl->base.references == 1 && alias.implementation->facets[2] == &borrowed,
+        "the retained alias keeps its facet vector alive");
+    const auto vector = reinterpret_cast<std::uintptr_t>(impl->facets);
+    const auto object = reinterpret_cast<std::uintptr_t>(impl);
+    _ZNSt6localeD1Ev_nid_no_patch(&alias);
+    Require(freeCount == 2 && freed[0] == vector && freed[1] == object, "the last alias releases the implementation and vector");
+    Require(borrowed.references == 1 && deleteCalls == 0, "locale destruction leaves borrowed facets alone");
+
+    GuestLocaleFacade none{};
+    _ZNSt6localeD1Ev_nid_no_patch(&none);
+    Require(freeCount == 2, "a null implementation releases nothing");
+
+    GuestLocale::Implementation custom{};
+    custom.base = {&countingVtable, 1, 0};
+    GuestLocaleFacade facade{&custom};
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && deleteCalls == 1 && deletedFacet == &custom.base,
+        "locale D1 uses the implementation's release and delete callbacks");
+    deleteCalls = 0;
+    deletedFacet = nullptr;
+}
+
+GuestLocale::Facet* releaseResult = nullptr;
+
+GuestLocale::Facet* APS5_VABI RedirectRelease(GuestLocale::Facet* self) {
+    --self->references;
+    return releaseResult;
+}
+
+void CheckLocaleDispatch() {
+    auto* classic = _ZNSt6locale7classicEv_nid_no_patch()->implementation;
+    const auto references = classic->base.references;
+    GuestLocaleFacade held{classic};
+    classic->base.vtable->retain(&classic->base);
+    freeCount = 0;
+    _ZNSt6localeD1Ev_nid_no_patch(&held);
+    Require(classic->base.references == references && freeCount == 0, "a classic locale drops its retained reference only");
+
+    const auto* nativeTable = LibcLocimpVtable_nid_no_patch();
+    Require(LibcOwnsLocaleVtable_nid_no_patch(classic->base.vtable) && LibcOwnsLocaleVtable_nid_no_patch(nativeTable),
+        "libc owns the classic and native locale tables");
+    auto callbacks = *nativeTable;
+    Require(!LibcOwnsLocaleVtable_nid_no_patch(&callbacks) && !LibcOwnsLocaleVtable_nid_no_patch(nullptr),
+        "a byte-identical clone and a null pointer are not owned tables");
+    callbacks.deleteObject = CountingDelete;
+    GuestLocale::Implementation custom{};
+    custom.base = {&callbacks, 1, 0};
+    GuestLocaleFacade facade{&custom};
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && deleteCalls == 1 && deletedFacet == &custom.base && freeCount == 0,
+        "native release honors a replacement delete callback");
+    deleteCalls = 0;
+    deletedFacet = nullptr;
+
+    callbacks = *LibcLocimpVtable_nid_no_patch();
+    callbacks.release = RedirectRelease;
+    custom.base.references = 1;
+    GuestLocale::Facet other{&countingVtable, 0, 0};
+    releaseResult = &other;
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && deleteCalls == 1 && deletedFacet == &other && freeCount == 0,
+        "a replacement release dispatches deletion through the returned facet");
+    deleteCalls = 0;
+    deletedFacet = nullptr;
+
+    GuestLocaleFacade native{};
+    _ZNSt6locale5emptyEv_nid_no_patch(&native);
+    const auto address = reinterpret_cast<std::uintptr_t>(native.implementation);
+    custom.base.references = 1;
+    releaseResult = &native.implementation->base;
+    releaseResult->references = 0;
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && freeCount == 1 && freed[0] == address && deleteCalls == 0,
+        "a replacement release can return a native implementation for deletion");
+    releaseResult = nullptr;
+}
 
 void CheckDeletegloballocale() {
     GuestLocale::Implementation locale{};
@@ -199,6 +342,17 @@ void CheckGuardedGuestPointers() {
 #endif
         }
 
+        void SetTailWritable(bool writable) {
+#ifdef _WIN32
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(ReadOnly(), pageSize, writable ? PAGE_READWRITE : PAGE_READONLY, &oldProtect) != 0,
+                "change split implementation protection");
+#else
+            Require(mprotect(ReadOnly(), pageSize, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0,
+                "change split implementation protection");
+#endif
+        }
+
         ~GuardedPages() {
             if (!base) return;
 #ifdef _WIN32
@@ -212,6 +366,31 @@ void CheckGuardedGuestPointers() {
         unsigned char* Guard() const { return base + pageSize * 2; }
     };
 
+    GuardedPages split;
+    auto* impl = reinterpret_cast<GuestLocale::Implementation*>(split.ReadOnly() - sizeof(GuestLocale::Facet));
+    mappedImplementation = impl;
+    _ZNSt6locale7_LocimpC1Eb_nid_postfix(impl, false);
+    GuestLocale::Facet borrowed{&countingVtable, 1, 0};
+    _ZNSt6locale7_Locimp7_AddfacEPNS_5facetEm_nid_postfix(impl, &borrowed, 1);
+    const auto vector = reinterpret_cast<std::uintptr_t>(impl->facets);
+    GuestLocaleFacade facade{impl};
+    split.SetTailWritable(false);
+    freeCount = 0;
+    bool rejected = false;
+    try {
+        _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    Require(rejected && freeCount == 0, "a protected implementation tail prevents the last release");
+    Require(facade.implementation == impl && impl->base.references == 1, "failed release preserves the last reference");
+    split.SetTailWritable(true);
+    Require(impl->facets[1] == &borrowed, "failed release keeps the facet vector intact");
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(freeCount == 2 && freed[0] == vector && freed[1] == reinterpret_cast<std::uintptr_t>(impl),
+        "retry releases the vector and implementation exactly once");
+    mappedImplementation = nullptr;
+
     GuardedPages pages;
     auto* roImpl = reinterpret_cast<GuestLocale::Implementation*>(pages.ReadOnly());
     _ZNSt6locale7_LocimpC2Eb_nid_postfix(roImpl, false);
@@ -221,6 +400,16 @@ void CheckGuardedGuestPointers() {
     _ZNSt6locale7_LocimpC2Eb_nid_postfix(&validImpl, false);
     GuestLocaleFacade validFacade{&validImpl};
     GuestLocaleFacade outFacade{};
+
+    auto* guarded = reinterpret_cast<GuestLocale::Implementation*>(pages.Guard());
+    Require(Throws([&] { _ZNSt6locale7_LocimpC1Eb_nid_postfix(roImpl, true); }), "C1 rejects read-only storage");
+    Require(Throws([&] { _ZNSt6locale7_LocimpD1Ev_nid_no_patch(guarded); }), "D1 rejects unreadable storage");
+    Require(Throws([&] { _ZNSt6locale7_LocimpD2Ev_nid_no_patch(guarded); }), "D2 rejects unreadable storage");
+    Require(Throws([&] { _ZNSt6locale7_LocimpD0Ev_nid_postfix(guarded); }), "D0 rejects unreadable storage");
+    Require(Throws([&] { _ZNSt6locale5emptyEv_nid_no_patch(reinterpret_cast<GuestLocaleFacade*>(pages.ReadOnly())); }),
+        "empty rejects read-only result storage");
+    Require(Throws([&] { _ZNSt6localeD1Ev_nid_no_patch(reinterpret_cast<GuestLocaleFacade*>(pages.Guard())); }),
+        "locale D1 rejects unreadable storage");
 
     errno = 53;
     Require(Throws([&] { _ZNSt6locale7_LocimpC2Eb_nid_postfix(reinterpret_cast<GuestLocale::Implementation*>(pages.Guard()), false); }),
@@ -257,6 +446,16 @@ void CheckGuardedGuestPointers() {
     Require(Throws([&] { _Deletegloballocale_nid_postfix(&badVtableRef); }),
         "_Deletegloballocale rejects guard vtable");
 
+    auto redirect = countingVtable;
+    redirect.release = RedirectRelease;
+    GuestLocale::Implementation source{};
+    source.base = {&redirect, 1, 0};
+    GuestLocaleFacade redirected{&source};
+    releaseResult = &badVtableLocale.base;
+    Require(Throws([&] { _ZNSt6localeD1Ev_nid_no_patch(&redirected); }) && source.base.references == 0 && deleteCalls == 0,
+        "locale D1 checks the returned facet's vtable after release");
+    releaseResult = nullptr;
+
     GuestLocale::FacetVtable nonExecVtable{CountingDestroy, CountingDelete, CountingRetain,
         reinterpret_cast<GuestLocale::Facet* (APS5_VABI*)(GuestLocale::Facet*)>(pages.ReadOnly())};
     GuestLocale::Implementation nonExecLocale{};
@@ -290,6 +489,9 @@ int main() {
     CheckGuardedGuestPointers();
     CheckLocinfo();
     CheckLocimpCopy();
+    CheckLocimpLifetime();
+    CheckEmptyLocale();
+    CheckLocaleDispatch();
     CheckDeletegloballocale();
     CheckGlobalLocale();
 

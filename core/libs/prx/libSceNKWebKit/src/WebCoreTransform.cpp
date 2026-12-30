@@ -1,6 +1,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -30,11 +31,11 @@ int ClampToInteger(float value) {
 }
 
 IntRect EnclosingIntRect(const FloatRect& rect) {
-    int x = ClampToInteger(std::floor(rect.m_location.m_x));
-    int y = ClampToInteger(std::floor(rect.m_location.m_y));
-    int maxX = ClampToInteger(std::ceil(rect.m_location.m_x + rect.m_size.m_width));
-    int maxY = ClampToInteger(std::ceil(rect.m_location.m_y + rect.m_size.m_height));
-    return IntRect{IntPoint{x, y}, IntSize{maxX - x, maxY - y}};
+    const int x = ClampToInteger(std::floor(rect.m_location.m_x));
+    const int y = ClampToInteger(std::floor(rect.m_location.m_y));
+    const float maxX = static_cast<float>(ClampToInteger(std::ceil(rect.m_location.m_x + rect.m_size.m_width)));
+    const float maxY = static_cast<float>(ClampToInteger(std::ceil(rect.m_location.m_y + rect.m_size.m_height)));
+    return IntRect{IntPoint{x, y}, IntSize{ClampToInteger(maxX - static_cast<float>(x)), ClampToInteger(maxY - static_cast<float>(y))}};
 }
 
 bool IsAffineIdentityOrTranslation(const AffineTransform& t) {
@@ -166,9 +167,19 @@ FloatPoint AffineMapPoint(const AffineTransform& t, const FloatPoint& point) {
     return FloatPoint{static_cast<float>(x2), static_cast<float>(y2)};
 }
 
-FloatRect AffineMapRect(const AffineTransform& t, const FloatRect& rect) {
+template <typename TRect>
+TRect BoundingBox(const FloatPoint& p1, const FloatPoint& p2, const FloatPoint& p3, const FloatPoint& p4) {
+    float left = std::min(std::min(p1.m_x, p2.m_x), std::min(p3.m_x, p4.m_x));
+    float top = std::min(std::min(p1.m_y, p2.m_y), std::min(p3.m_y, p4.m_y));
+    float right = std::max(std::max(p1.m_x, p2.m_x), std::max(p3.m_x, p4.m_x));
+    float bottom = std::max(std::max(p1.m_y, p2.m_y), std::max(p3.m_y, p4.m_y));
+    return TRect{FloatPoint{left, top}, {right - left, bottom - top}};
+}
+
+template <typename TRect>
+TRect AffineMapRect(const AffineTransform& t, const TRect& rect) {
     if (IsAffineIdentityOrTranslation(t)) {
-        return FloatRect{
+        return TRect{
             FloatPoint{rect.m_location.m_x + static_cast<float>(t.m_transform[4]),
                        rect.m_location.m_y + static_cast<float>(t.m_transform[5])},
             rect.m_size
@@ -178,17 +189,14 @@ FloatRect AffineMapRect(const AffineTransform& t, const FloatRect& rect) {
     FloatPoint p2 = AffineMapPoint(t, FloatPoint{rect.m_location.m_x + rect.m_size.m_width, rect.m_location.m_y});
     FloatPoint p3 = AffineMapPoint(t, FloatPoint{rect.m_location.m_x + rect.m_size.m_width, rect.m_location.m_y + rect.m_size.m_height});
     FloatPoint p4 = AffineMapPoint(t, FloatPoint{rect.m_location.m_x, rect.m_location.m_y + rect.m_size.m_height});
-    float left = std::min({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float top = std::min({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    float right = std::max({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float bottom = std::max({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    return FloatRect{FloatPoint{left, top}, FloatSize{right - left, bottom - top}};
+    return BoundingBox<TRect>(p1, p2, p3, p4);
 }
 
-FloatRect MatrixMapRect(const TransformationMatrix& m, const FloatRect& r) {
+template <typename TRect>
+TRect MatrixMapRect(const TransformationMatrix& m, const TRect& r) {
     auto type = GetMatrixType(m);
     if (type == MatrixType::IdentityOrTranslation) {
-        return FloatRect{
+        return TRect{
             FloatPoint{r.m_location.m_x + static_cast<float>(m.m_matrix[3][0]),
                        r.m_location.m_y + static_cast<float>(m.m_matrix[3][1])},
             r.m_size
@@ -227,11 +235,11 @@ FloatRect MatrixMapRect(const TransformationMatrix& m, const FloatRect& r) {
             minResultY += d * maxY;
         }
 
-        return FloatRect{
+        return TRect{
             FloatPoint{static_cast<float>(minResultX + m.m_matrix[3][0]),
                        static_cast<float>(minResultY + m.m_matrix[3][1])},
-            FloatSize{static_cast<float>(maxResultX - minResultX),
-                      static_cast<float>(maxResultY - minResultY)}
+            {static_cast<float>(maxResultX - minResultX),
+             static_cast<float>(maxResultY - minResultY)}
         };
     }
 
@@ -239,11 +247,7 @@ FloatRect MatrixMapRect(const TransformationMatrix& m, const FloatRect& r) {
     FloatPoint p2 = InternalMapPoint(m, FloatPoint{maxX, minY});
     FloatPoint p3 = InternalMapPoint(m, FloatPoint{maxX, maxY});
     FloatPoint p4 = InternalMapPoint(m, FloatPoint{minX, maxY});
-    float left = std::min({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float top = std::min({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    float right = std::max({p1.m_x, p2.m_x, p3.m_x, p4.m_x});
-    float bottom = std::max({p1.m_y, p2.m_y, p3.m_y, p4.m_y});
-    return FloatRect{FloatPoint{left, top}, FloatSize{right - left, bottom - top}};
+    return BoundingBox<TRect>(p1, p2, p3, p4);
 }
 
 FloatPoint InternalMapPoint(const TransformationMatrix& tm, const FloatPoint& p) {
@@ -251,6 +255,28 @@ FloatPoint InternalMapPoint(const TransformationMatrix& tm, const FloatPoint& p)
     double ry = 0.0;
     MultVecMatrix2D(tm, static_cast<double>(p.m_x), static_cast<double>(p.m_y), rx, ry);
     return FloatPoint{static_cast<float>(rx), static_cast<float>(ry)};
+}
+
+template <typename TRect>
+TRect APS5_VABI MapRectWithAffineTransform(const AffineTransform* self, const TRect& rect) {
+    constexpr const char* function = "_ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE";
+    return AffineMapRect(LoadGuest(self, function), LoadGuest(&rect, function));
+}
+
+template <typename TSize>
+TSize APS5_VABI MapSizeWithAffineTransform(const AffineTransform* self, const TSize& floatSize) {
+    constexpr const char* function = "_ZNK7WebCore15AffineTransform7mapSizeERKNS_9FloatSizeE";
+    const auto t = LoadGuest(self, function);
+    const auto size = LoadGuest(&floatSize, function);
+    double width2 = static_cast<double>(size.m_width) * std::hypot(t.m_transform[0], t.m_transform[1]);
+    double height2 = static_cast<double>(size.m_height) * std::hypot(t.m_transform[2], t.m_transform[3]);
+    return TSize{static_cast<float>(width2), static_cast<float>(height2)};
+}
+
+template <typename TRect>
+TRect APS5_VABI MapRectWithTransformationMatrix(const TransformationMatrix* self, const TRect& rect) {
+    constexpr const char* function = "_ZNK7WebCore20TransformationMatrix7mapRectERKNS_9FloatRectE";
+    return MatrixMapRect(LoadGuest(self, function), LoadGuest(&rect, function));
 }
 
 }  // namespace
@@ -305,7 +331,7 @@ WebCore::AffineTransform& APS5_VABI _ZN7WebCore15AffineTransform5flipYEv(WebCore
 
 WebCore::AffineTransform& APS5_VABI _ZN7WebCore15AffineTransform5scaleERKNS_9FloatSizeE(
     WebCore::AffineTransform* self, const WebCore::FloatSize& s) {
-    const auto size = WebCore::LoadGuest(&s, __func__);
+    const auto size = WebCore::LoadProgramFloats(&s, __func__);
     return _ZN7WebCore15AffineTransform15scaleNonUniformEdd(self, static_cast<double>(size.m_width), static_cast<double>(size.m_height));
 }
 
@@ -353,7 +379,7 @@ WebCore::AffineTransform& APS5_VABI _ZN7WebCore15AffineTransform9translateERKNS_
 
 WebCore::AffineTransform& APS5_VABI _ZN7WebCore15AffineTransform9translateERKNS_9FloatSizeE(
     WebCore::AffineTransform* self, const WebCore::FloatSize& s) {
-    const auto size = WebCore::LoadGuest(&s, __func__);
+    const auto size = WebCore::LoadProgramFloats(&s, __func__);
     return _ZN7WebCore15AffineTransform9translateEdd(self, static_cast<double>(size.m_width), static_cast<double>(size.m_height));
 }
 
@@ -423,14 +449,17 @@ WebCore::IntRect APS5_VABI _ZNK7WebCore15AffineTransform7mapRectERKNS_7IntRectE(
         WebCore::FloatPoint{static_cast<float>(r.m_location.m_x), static_cast<float>(r.m_location.m_y)},
         WebCore::FloatSize{static_cast<float>(r.m_size.m_width), static_cast<float>(r.m_size.m_height)}
     };
-    WebCore::FloatRect mapped = _ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE(self, fr);
+    WebCore::FloatRect mapped = WebCore::AffineMapRect(WebCore::LoadGuest(self, __func__), fr);
     return WebCore::EnclosingIntRect(mapped);
 }
 
-WebCore::FloatRect APS5_VABI _ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE(
-    const WebCore::AffineTransform* self, const WebCore::FloatRect& rect) {
-    return WebCore::AffineMapRect(WebCore::LoadGuest(self, __func__), WebCore::LoadGuest(&rect, __func__));
+[[gnu::used]] const void* APS5_VABI AffineTransformMapRect_nid_no_patch() {
+    return NKWebKit::ProgramForm(WebCore::MapRectWithAffineTransform<WebCore::FloatRect>, WebCore::MapRectWithAffineTransform<WebCore::FloatRect613>);
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("AffineTransformMapRect_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE"));
 
 WebCore::IntSize APS5_VABI _ZNK7WebCore15AffineTransform7mapSizeERKNS_7IntSizeE(
     const WebCore::AffineTransform* self, const WebCore::IntSize& intSize) {
@@ -439,19 +468,18 @@ WebCore::IntSize APS5_VABI _ZNK7WebCore15AffineTransform7mapSizeERKNS_7IntSizeE(
     double width2 = static_cast<double>(size.m_width) * std::hypot(t.m_transform[0], t.m_transform[1]);
     double height2 = static_cast<double>(size.m_height) * std::hypot(t.m_transform[2], t.m_transform[3]);
     return WebCore::IntSize{
-        static_cast<int>(std::lround(width2)),
-        static_cast<int>(std::lround(height2))
+        static_cast<int>(std::llround(width2)),
+        static_cast<int>(std::llround(height2))
     };
 }
 
-WebCore::FloatSize APS5_VABI _ZNK7WebCore15AffineTransform7mapSizeERKNS_9FloatSizeE(
-    const WebCore::AffineTransform* self, const WebCore::FloatSize& floatSize) {
-    const auto t = WebCore::LoadGuest(self, __func__);
-    const auto size = WebCore::LoadGuest(&floatSize, __func__);
-    double width2 = static_cast<double>(size.m_width) * std::hypot(t.m_transform[0], t.m_transform[1]);
-    double height2 = static_cast<double>(size.m_height) * std::hypot(t.m_transform[2], t.m_transform[3]);
-    return WebCore::FloatSize{static_cast<float>(width2), static_cast<float>(height2)};
+[[gnu::used]] const void* APS5_VABI AffineTransformMapSize_nid_no_patch() {
+    return NKWebKit::ProgramForm(WebCore::MapSizeWithAffineTransform<WebCore::FloatSize>, WebCore::MapSizeWithAffineTransform<WebCore::FloatSize613>);
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZNK7WebCore15AffineTransform7mapSizeERKNS_9FloatSizeE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("AffineTransformMapSize_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZNK7WebCore15AffineTransform7mapSizeERKNS_9FloatSizeE"));
 
 WebCore::FloatPoint APS5_VABI _ZNK7WebCore15AffineTransform8mapPointERKNS_10FloatPointE(
     const WebCore::AffineTransform* self, const WebCore::FloatPoint& point) {
@@ -467,8 +495,8 @@ WebCore::IntPoint APS5_VABI _ZNK7WebCore15AffineTransform8mapPointERKNS_8IntPoin
     double x2 = t.m_transform[0] * x + t.m_transform[2] * y + t.m_transform[4];
     double y2 = t.m_transform[1] * x + t.m_transform[3] * y + t.m_transform[5];
     return WebCore::IntPoint{
-        static_cast<int>(std::lround(x2)),
-        static_cast<int>(std::lround(y2))
+        static_cast<int>(std::llround(x2)),
+        static_cast<int>(std::llround(y2))
     };
 }
 
@@ -489,8 +517,8 @@ void APS5_VABI _ZN7WebCore20TransformationMatrix10makeAffineEv(WebCore::Transfor
 
 WebCore::TransformationMatrix APS5_VABI _ZN7WebCore20TransformationMatrix10rectToRectERKNS_9FloatRectES3_(
     const WebCore::FloatRect& fromRect, const WebCore::FloatRect& toRect) {
-    const auto from = WebCore::LoadGuest(&fromRect, __func__);
-    const auto to = WebCore::LoadGuest(&toRect, __func__);
+    const auto from = WebCore::LoadProgramFloats(&fromRect, __func__);
+    const auto to = WebCore::LoadProgramFloats(&toRect, __func__);
     WebCore::TransformationMatrix result;
     result.m_matrix[0][0] = static_cast<double>(to.m_size.m_width / from.m_size.m_width);
     result.m_matrix[0][1] = 0.0;
@@ -689,14 +717,17 @@ WebCore::IntRect APS5_VABI _ZNK7WebCore20TransformationMatrix7mapRectERKNS_7IntR
         WebCore::FloatPoint{static_cast<float>(r.m_location.m_x), static_cast<float>(r.m_location.m_y)},
         WebCore::FloatSize{static_cast<float>(r.m_size.m_width), static_cast<float>(r.m_size.m_height)}
     };
-    WebCore::FloatRect mapped = _ZNK7WebCore20TransformationMatrix7mapRectERKNS_9FloatRectE(self, fr);
+    WebCore::FloatRect mapped = WebCore::MatrixMapRect(WebCore::LoadGuest(self, __func__), fr);
     return WebCore::EnclosingIntRect(mapped);
 }
 
-WebCore::FloatRect APS5_VABI _ZNK7WebCore20TransformationMatrix7mapRectERKNS_9FloatRectE(
-    const WebCore::TransformationMatrix* self, const WebCore::FloatRect& r) {
-    return WebCore::MatrixMapRect(WebCore::LoadGuest(self, __func__), WebCore::LoadGuest(&r, __func__));
+[[gnu::used]] const void* APS5_VABI TransformationMatrixMapRect_nid_no_patch() {
+    return NKWebKit::ProgramForm(WebCore::MapRectWithTransformationMatrix<WebCore::FloatRect>, WebCore::MapRectWithTransformationMatrix<WebCore::FloatRect613>);
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZNK7WebCore20TransformationMatrix7mapRectERKNS_9FloatRectE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("TransformationMatrixMapRect_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZNK7WebCore20TransformationMatrix7mapRectERKNS_9FloatRectE"));
 
 WebCore::FloatPoint APS5_VABI _ZNK7WebCore20TransformationMatrix8mapPointERKNS_10FloatPointE(
     const WebCore::TransformationMatrix* self, const WebCore::FloatPoint& point) {

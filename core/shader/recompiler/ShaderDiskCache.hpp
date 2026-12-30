@@ -18,7 +18,7 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 128;
+inline constexpr std::uint32_t FormatVersion = 138;
 inline constexpr std::size_t MaxCachedSpirvWords = 16u * 1024u * 1024u;
 
 enum class LoadStatus {
@@ -74,7 +74,7 @@ void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out);
 [[nodiscard]] bool ValidateCachedSpirv(std::span<const std::uint32_t> words, bool nonConstantImageOffsets);
 
 [[nodiscard]] std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant);
-[[nodiscard]] LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner = nullptr);
+[[nodiscard]] LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner = nullptr, bool mapped = false);
 [[nodiscard]] LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets);
 
 void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
@@ -92,11 +92,25 @@ void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> va
 [[nodiscard]] bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan);
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan);
-[[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending = nullptr, std::size_t expectedWords = 0);
+[[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, SharedSpirv& words, bool* pending = nullptr, std::size_t expectedWords = 0);
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words);
 void Flush();
 void HoldWrites(bool held);
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
+[[nodiscard]] bool MapsSpecialized() noexcept;
+void ReleaseRead(const SharedSpirv& spirv) noexcept;
+
+class ReadScope {
+public:
+    explicit ReadScope(const SharedSpirv& spirv) noexcept : spirv(spirv) {}
+    ReadScope(const ReadScope&) = delete;
+    ReadScope& operator=(const ReadScope&) = delete;
+    ~ReadScope() { ReleaseRead(spirv); }
+
+private:
+    const SharedSpirv& spirv;
+};
+
 void Shutdown();
 [[nodiscard]] unsigned Writers();
 [[nodiscard]] std::uint64_t MappedBytes();

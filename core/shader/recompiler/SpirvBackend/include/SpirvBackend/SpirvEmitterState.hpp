@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "TexelOffsetLimits.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -169,6 +170,7 @@ struct SpirvEmitterState {
     bool spannedWave = false;
     bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
+    bool laneFromInvocationIndex = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
     bool spannedAnySubgroup = false;
@@ -181,6 +183,7 @@ struct SpirvEmitterState {
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
@@ -201,6 +204,8 @@ struct SpirvEmitterState {
     bool float32FlushToZero = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool meshBarycentricPixel = false;
     bool meshBarycentricVertex = false;
     std::uint32_t barycentricSmoothLocation = 0xffffffffu;
@@ -214,11 +219,14 @@ struct SpirvEmitterState {
     std::uint32_t meshClipLinear = 0;
     std::uint32_t meshFlatPositions = 0;
     std::uint32_t pixelFlatPositions = 0;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
+    std::uint32_t meshLayerVariable = 0;
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> solvedBarycentrics;
     bool waveLdsMemoryBarriers = false;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     std::unordered_set<const IrValue*> sharedLaneValues;
@@ -228,6 +236,7 @@ struct SpirvEmitterState {
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
+    TexelOffsetLimits texelOffsetLimits{};
     bool shaderImageMinLod = false;
     bool tableIndexNonUniform = true;
     std::uint32_t storageBufferVariable = 0;
@@ -235,8 +244,8 @@ struct SpirvEmitterState {
     std::uint32_t storageBufferCoherentVariable = 0;
     std::uint32_t storageBufferU8Variable = 0;
     std::vector<std::uint32_t> memoryByteOffsets;
-    std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedBufferFunctions;
-    std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedGpuBufferFunctions;
+    std::map<std::array<std::uint32_t, 8>, std::uint32_t> formattedBufferFunctions;
+    std::map<std::array<std::uint32_t, 8>, std::uint32_t> formattedGpuBufferFunctions;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
         std::uint32_t guard = 0;
@@ -291,6 +300,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, std::unordered_map<std::uint32_t, std::uint32_t>> flattenedSrtLoads;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
+    std::uint32_t pointSampleSnapFunction = 0;
     bool integerInterpolation = false;
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
@@ -301,8 +311,8 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 8> roundedFmaScaleF64Functions {};
     std::uint32_t integerF64FromF32Function = 0;
     std::uint32_t integerF32FromF64Function = 0;
-    std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
-    std::array<std::array<std::uint32_t, 2>, 2> bdaSpanReadFunctions {};
+    std::array<std::array<std::uint32_t, 3>, 2> bdaDwordReadFunctions {};
+    std::array<std::array<std::uint32_t, 3>, 2> bdaSpanReadFunctions {};
     std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaGroupedLoads;
     struct BdaAnchor {
         std::uint32_t lowRegister = 0;
@@ -334,15 +344,19 @@ struct SpirvEmitterState {
     std::uint32_t loopGuardPc = 0;
     std::uint32_t srgbTableVariable = 0;
     std::uint32_t gcnBufferFormatFunction = 0;
+    std::uint32_t imageStoreChannelsFunction = 0;
     std::uint32_t gdsU64Variable = 0;
     std::uint32_t gdsVariable = 0;
     std::uint32_t gdsLength = 0;
+    std::uint32_t gdsGuestLength = 0;
     std::uint32_t pushConstantVariable = 0;
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;
     std::uint32_t ldsVariable = 0;
     std::uint32_t ldsU64Variable = 0;
     std::uint32_t nextWorkgroupOffset = 0;
+    std::uint64_t workgroupArrayBytes = 0;
+    std::uint64_t meshWorkgroupBytes = 0;
     std::uint32_t ldsBufferVariable = 0;
     std::uint32_t ldsBufferU64Variable = 0;
     std::uint32_t ldsBufferBase = 0;
@@ -404,6 +418,7 @@ struct SpirvEmitterState {
     std::uint32_t f32NanSourceLabel = 0;
     std::unordered_map<std::uint32_t, F32NanSource> f32NanSources;
     const IrBlock* currentBlock = nullptr;
+    std::unordered_map<const IrBlock*, bool> loopBlocks;
     std::uint32_t pixelValidMaskVariable = 0;
     std::vector<std::uint32_t> mergeValueVariables;
     std::vector<std::uint32_t> mergePendingVariables;
@@ -435,6 +450,7 @@ struct SpirvEmitterState {
     std::uint32_t depthVariable = 0;
     std::uint32_t sampleMaskVariable = 0;
     std::uint32_t stencilRefVariable = 0;
+    std::uint32_t stencilAttachmentVariable = 0;
     bool stencilReplay = false;
     bool stencilReplayLateStore = false;
     std::vector<SpirvInputBinding> inputs;
