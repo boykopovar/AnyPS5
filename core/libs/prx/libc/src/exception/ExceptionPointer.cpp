@@ -152,6 +152,22 @@ void APS5_VABI _ZNSt13exception_ptrC1ERKS__nid_postfix(GuestLibcxxExceptionPoint
     __cxa_increment_exception_refcount_nid_postfix(self->object);
 }
 
+GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptraSERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) noexcept {
+    void* const previous = self->object;
+    void* const assigned = source->object;
+    if (previous == assigned) return self;
+    __cxa_increment_exception_refcount_nid_postfix(assigned);
+    __cxa_decrement_exception_refcount_nid_postfix(previous);
+    self->object = assigned;
+    return self;
+}
+
+GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(GuestLibcxxExceptionPointer* result, void* exception) noexcept {
+    result->object = exception;
+    __cxa_increment_exception_refcount_nid_postfix(exception);
+    return result;
+}
+
 void APS5_VABI _ZNSt13exception_ptrD1Ev_nid_postfix(GuestLibcxxExceptionPointer* self) noexcept {
     __cxa_decrement_exception_refcount_nid_postfix(self->object);
 }

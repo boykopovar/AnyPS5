@@ -1,6 +1,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/NetworkValueAbi.hpp"
+#include "ProgramSdkVersion.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -110,6 +113,123 @@ static void TestEmptyNormalization() {
     Require(_ZN7WebCore14CredentialBase7compareERKNS_10CredentialES3_(fresh, empty));
 }
 
+static bool Same(const NKWebKit::NetworkAbi::CredentialSdk400& a, const NKWebKit::NetworkAbi::CredentialSdk400& b) {
+    const auto* left = reinterpret_cast<const CredentialBase*>(&a);
+    const auto* right = reinterpret_cast<const CredentialBase*>(&b);
+    const bool same = _ZN7WebCore14CredentialBase7compareERKNS_10CredentialES3_(left, right);
+    Require(same == _ZN7WebCore14CredentialBase7compareERKNS_10CredentialES3_(right, left));
+    return same;
+}
+
+static void TestCertificate() {
+    using namespace NKWebKit::NetworkAbi;
+    const auto forEachProgram = [](const CredentialSdk400& a, const CredentialSdk400& b, bool sameForSdk400) {
+        for (const std::uint32_t sdk : {0x04000000u, 0x05500000u}) {
+            ProgramSdkVersion::Set(sdk);
+            Require(Same(a, b) == sameForSdk400);
+        }
+        for (const std::uint32_t sdk : {0x03000000u, 0x03ffffffu, 0x06000000u, 0x08600000u, 0x09000000u, 0u}) {
+            ProgramSdkVersion::Set(sdk);
+            Require(Same(a, b));
+        }
+    };
+    std::uint8_t firstBytes[] = {1, 2, 3};
+    std::uint8_t secondBytes[] = {4, 5};
+    std::uint8_t otherBytes[] = {4, 6};
+    struct Fixture {
+        LegacyCertificate chain[2];
+        CredentialSdk400 credential;
+
+        ~Fixture() {
+            auto& info = credential.certificateInfo.value;
+            info.certificateChain.buffer = nullptr;
+            info.certificateChain.capacity = info.certificateChain.size = 0;
+            for (auto* bytes : {&chain[0], &chain[1], &info.privateKey}) {
+                bytes->buffer = nullptr;
+                bytes->capacity = bytes->size = 0;
+            }
+            info.privateKeyPassword.impl = nullptr;
+        }
+        void Fill(std::uint8_t* first, std::uint8_t* second, StringImpl* password) {
+            const auto set = [](LegacyCertificate& bytes, std::uint8_t* data, unsigned size) {
+                bytes.buffer = data;
+                bytes.capacity = bytes.size = size;
+            };
+            set(chain[0], first, 3);
+            set(chain[1], second, 2);
+            credential.certificateInfo.EmplaceEmpty();
+            auto& info = credential.certificateInfo.value;
+            info.verificationError = 7;
+            info.certificateChain.buffer = chain;
+            info.certificateChain.capacity = info.certificateChain.size = 2;
+            set(info.privateKey, second, 2);
+            info.privateKeyPassword.impl = password;
+        }
+    };
+    auto password = Make("key");
+    auto samePassword = Make("key");
+    auto otherPassword = Make("kex");
+    CredentialSdk400 plain;
+    Fixture a;
+    Fixture b;
+    a.Fill(firstBytes, secondBytes, &password);
+    forEachProgram(plain, plain, true);
+    forEachProgram(plain, a.credential, false);
+    CredentialSdk400 withEmptyCertificate;
+    withEmptyCertificate.certificateInfo.EmplaceEmpty();
+    std::memset(static_cast<void*>(&plain.certificateInfo.value), 0, sizeof(plain.certificateInfo.value));
+    forEachProgram(plain, withEmptyCertificate, false);
+    forEachProgram(a.credential, a.credential, true);
+
+    b.Fill(firstBytes, secondBytes, &samePassword);
+    auto& info = b.credential.certificateInfo.value;
+    forEachProgram(a.credential, b.credential, true);
+    info.verificationErrorDescription.impl = &otherPassword;
+    forEachProgram(a.credential, b.credential, true);
+    info.verificationErrorDescription.impl = nullptr;
+    info.verificationError = 8;
+    forEachProgram(a.credential, b.credential, false);
+    info.verificationError = 7;
+    info.certificateChain.size = 1;
+    forEachProgram(a.credential, b.credential, false);
+    info.certificateChain.size = 2;
+    b.chain[1].buffer = otherBytes;
+    forEachProgram(a.credential, b.credential, false);
+    b.chain[1].buffer = secondBytes;
+    b.chain[0].size = 2;
+    forEachProgram(a.credential, b.credential, false);
+    b.chain[0].size = 3;
+    info.privateKey.buffer = otherBytes;
+    forEachProgram(a.credential, b.credential, false);
+    info.privateKey.buffer = secondBytes;
+    info.privateKey.size = 1;
+    forEachProgram(a.credential, b.credential, false);
+    info.privateKey.size = 2;
+    info.privateKeyPassword.impl = &otherPassword;
+    forEachProgram(a.credential, b.credential, false);
+    info.privateKeyPassword.impl = nullptr;
+    forEachProgram(a.credential, b.credential, false);
+    info.privateKeyPassword.impl = &samePassword;
+    forEachProgram(a.credential, b.credential, true);
+
+    b.credential.base.persistence = NKWebKit::WebCoreAbi::CredentialPersistencePermanent;
+    for (const std::uint32_t sdk : {0x03000000u, 0x05500000u, 0x08600000u}) {
+        ProgramSdkVersion::Set(sdk);
+        Require(!Same(a.credential, b.credential));
+    }
+    info.certificateChain.capacity = 1;
+    b.credential.base.persistence = NKWebKit::WebCoreAbi::CredentialPersistenceNone;
+    ProgramSdkVersion::Set(0x05500000);
+    bool threw = false;
+    try {
+        Same(a.credential, b.credential);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+    ProgramSdkVersion::Set(0);
+}
+
 static void TestNull() {
     bool threw = false;
     try {
@@ -139,9 +259,11 @@ static void TestNull() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0);
     TestDefault();
     TestValues();
     TestEmptyNormalization();
+    TestCertificate();
     TestNull();
     return 0;
 }

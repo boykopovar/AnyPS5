@@ -35,6 +35,22 @@ private:
     std::span<const Graphics::PipelineInputImageView> views;
 };
 
+std::optional<std::array<std::size_t, 2>> BarycentricTessellationStages(const Graphics::GraphicsPipelineRecipe& recipe) {
+    if (recipe.state.rectList || recipe.state.stages.tessellation || recipe.state.stages.path != Graphics::ShaderPath::Vertex) return std::nullopt;
+    using Stage = ShaderRecompiler::ShaderStage;
+    const auto control = std::ranges::find(recipe.stages, Stage::TessellationControl, &Graphics::GraphicsPipelineRecipe::Stage::stage);
+    const auto evaluation = std::ranges::find(recipe.stages, Stage::TessellationEvaluation, &Graphics::GraphicsPipelineRecipe::Stage::stage);
+    if (control == recipe.stages.end() || evaluation == recipe.stages.end() || control->generated != evaluation->generated) return std::nullopt;
+    return std::array{static_cast<std::size_t>(control - recipe.stages.begin()), static_cast<std::size_t>(evaluation - recipe.stages.begin())};
+}
+
+std::vector<std::byte> CoverageRecipeKey(Graphics::GraphicsPipelineRecipe recipe) {
+    if (const auto pair = BarycentricTessellationStages(recipe)) {
+        for (const auto index : *pair) recipe.stages[index].generated = true;
+    }
+    return Graphics::EncodePipelineInputRecipeKey(std::move(recipe));
+}
+
 }
 
 DecodedPipelineInput DecodePipelineInput(const Graphics::PipelineInputRequest& input) {
@@ -85,26 +101,6 @@ ShaderRecompiler::RecompileResult RetranslatePrepared(const ShaderRecompiler::Re
             if (retried) throw;
         }
     }
-}
-
-namespace {
-
-std::optional<std::array<std::size_t, 2>> BarycentricTessellationStages(const Graphics::GraphicsPipelineRecipe& recipe) {
-    if (recipe.state.rectList || recipe.state.stages.tessellation || recipe.state.stages.path != Graphics::ShaderPath::Vertex) return std::nullopt;
-    using Stage = ShaderRecompiler::ShaderStage;
-    const auto control = std::ranges::find(recipe.stages, Stage::TessellationControl, &Graphics::GraphicsPipelineRecipe::Stage::stage);
-    const auto evaluation = std::ranges::find(recipe.stages, Stage::TessellationEvaluation, &Graphics::GraphicsPipelineRecipe::Stage::stage);
-    if (control == recipe.stages.end() || evaluation == recipe.stages.end() || control->generated != evaluation->generated) return std::nullopt;
-    return std::array{static_cast<std::size_t>(control - recipe.stages.begin()), static_cast<std::size_t>(evaluation - recipe.stages.begin())};
-}
-
-std::vector<std::byte> CoverageRecipeKey(Graphics::GraphicsPipelineRecipe recipe) {
-    if (const auto pair = BarycentricTessellationStages(recipe)) {
-        for (const auto index : *pair) recipe.stages[index].generated = true;
-    }
-    return Graphics::EncodePipelineInputRecipeKey(std::move(recipe));
-}
-
 }
 
 PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options) {

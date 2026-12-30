@@ -36,10 +36,24 @@ constexpr std::array<NistCurve, 15> NistCurves = {{
     {"P-192", 409}, {"P-224", 713}, {"P-256", 415}, {"P-384", 715}, {"P-521", 716},
 }};
 
-LibreSslCtxInternal& Internal(LibreSslCtx* ctx, const char* function) {
-    if (!ctx) GuestFault_nid_no_patch(function);
-    if (!ctx->internal) GuestFault_nid_no_patch(function);
-    return *ctx->internal;
+template <typename TObject, typename TField>
+TField ReadField(const TObject* object, TField TObject::* field, const char* function) {
+    TField value{};
+    const auto* const source = reinterpret_cast<const std::byte*>(object) + (reinterpret_cast<const std::byte*>(&(static_cast<const TObject*>(nullptr)->*field)) - static_cast<const std::byte*>(nullptr));
+    if (!object || !GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+template <typename TObject, typename TField>
+void WriteField(TObject* object, TField TObject::* field, const std::type_identity_t<TField>& value, const char* function) {
+    auto* const destination = reinterpret_cast<std::byte*>(object) + (reinterpret_cast<const std::byte*>(&(static_cast<const TObject*>(nullptr)->*field)) - static_cast<const std::byte*>(nullptr));
+    if (!object || !GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+}
+
+LibreSslCtxInternal* Internal(LibreSslCtx* ctx, const char* function) {
+    auto* const internal = ReadField(ctx, &LibreSslCtx::internal, function);
+    if (!internal) GuestFault_nid_no_patch(function);
+    return internal;
 }
 
 int NistCurveNid(std::string_view name) {
@@ -80,27 +94,30 @@ std::string GuestText(const char* text, const char* function) {
 extern "C" {
 
 int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(LibreSslCtx* ctx, const unsigned char* protos, unsigned int length) {
-    LibreSslCtxInternal& internal = Internal(ctx, __func__);
+    LibreSslCtxInternal* const internal = Internal(ctx, __func__);
     if (!protos && length) GuestFault_nid_no_patch(__func__);
     unsigned char head[GuestChunk];
     const std::size_t first = std::min<std::size_t>(length, GuestChunk - reinterpret_cast<std::uintptr_t>(protos) % GuestChunk);
     if (!GuestCopyIn_nid_no_patch(head, protos, first)) GuestFault_nid_no_patch(__func__);
     std::unique_ptr<unsigned char, GuestFree> list(static_cast<unsigned char*>(malloc_nid_postfix(length)));
     if (!list) {
-        free_nid_postfix(internal.alpnClientProtoList);
-        internal.alpnClientProtoList = nullptr;
+        auto* const old = ReadField(internal, &LibreSslCtxInternal::alpnClientProtoList, __func__);
+        WriteField(internal, &LibreSslCtxInternal::alpnClientProtoList, static_cast<unsigned char*>(nullptr), __func__);
+        free_nid_postfix(old);
         return 1;
     }
     std::memcpy(list.get(), head, first);
     if (!GuestCopyIn_nid_no_patch(list.get() + first, protos + first, length - first)) GuestFault_nid_no_patch(__func__);
-    free_nid_postfix(internal.alpnClientProtoList);
-    internal.alpnClientProtoList = list.release();
-    internal.alpnClientProtoListLen = length;
+    auto* const old = ReadField(internal, &LibreSslCtxInternal::alpnClientProtoList, __func__);
+    WriteField(internal, &LibreSslCtxInternal::alpnClientProtoList, list.get(), __func__);
+    WriteField(internal, &LibreSslCtxInternal::alpnClientProtoListLen, static_cast<std::size_t>(length), __func__);
+    list.release();
+    free_nid_postfix(old);
     return 0;
 }
 
 int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx* ctx, const char* list) {
-    LibreSslCtxInternal& internal = Internal(ctx, __func__);
+    LibreSslCtxInternal* const internal = Internal(ctx, __func__);
     if (!list) GuestFault_nid_no_patch(__func__);
     std::vector<std::uint16_t> groups;
     std::size_t start = 0;
@@ -126,14 +143,15 @@ int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx* ctx, const char*
     auto* result = static_cast<std::uint16_t*>(malloc_nid_postfix(groups.size() * sizeof(std::uint16_t)));
     if (!result) return 0;
     std::memcpy(result, groups.data(), groups.size() * sizeof(std::uint16_t));
-    free_nid_postfix(internal.tlsextSupportedgroups);
-    internal.tlsextSupportedgroups = result;
-    internal.tlsextSupportedgroupsLength = groups.size();
+    auto* const old = ReadField(internal, &LibreSslCtxInternal::tlsextSupportedgroups, __func__);
+    WriteField(internal, &LibreSslCtxInternal::tlsextSupportedgroups, result, __func__);
+    WriteField(internal, &LibreSslCtxInternal::tlsextSupportedgroupsLength, groups.size(), __func__);
+    free_nid_postfix(old);
     return 1;
 }
 
 int LibreSslSetCtxGroups_nid_no_patch(LibreSslCtx* ctx, const int* groups, std::size_t count) {
-    LibreSslCtxInternal& internal = Internal(ctx, __func__);
+    LibreSslCtxInternal* const internal = Internal(ctx, __func__);
     auto* result = static_cast<std::uint16_t*>(calloc_nid_postfix(count, sizeof(std::uint16_t)));
     if (!result) return 0;
     if (count && !groups) {
@@ -141,15 +159,21 @@ int LibreSslSetCtxGroups_nid_no_patch(LibreSslCtx* ctx, const int* groups, std::
         GuestFault_nid_no_patch(__func__);
     }
     for (std::size_t i = 0; i < count; ++i) {
-        result[i] = CurveId(groups[i]);
+        int nid = 0;
+        if (!GuestCopyIn_nid_no_patch(&nid, groups + i, sizeof(nid))) {
+            free_nid_postfix(result);
+            GuestFault_nid_no_patch(__func__);
+        }
+        result[i] = CurveId(nid);
         if (!result[i]) {
             free_nid_postfix(result);
             return 0;
         }
     }
-    free_nid_postfix(internal.tlsextSupportedgroups);
-    internal.tlsextSupportedgroups = result;
-    internal.tlsextSupportedgroupsLength = count;
+    auto* const old = ReadField(internal, &LibreSslCtxInternal::tlsextSupportedgroups, __func__);
+    WriteField(internal, &LibreSslCtxInternal::tlsextSupportedgroups, result, __func__);
+    WriteField(internal, &LibreSslCtxInternal::tlsextSupportedgroupsLength, count, __func__);
+    free_nid_postfix(old);
     return 1;
 }
 

@@ -15,9 +15,18 @@ void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_Ini
 void APS5_VABI _thread_init_nid_postfix(void) {
 }
 
-int APS5_VABI _ZSt15_sceLibcLocinfoPKc_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI _ZSt15_sceLibcLocinfoPKc_nid_postfix(const char* localeName) {
+    if (localeName != nullptr) {
+        char first{};
+        if (!GuestCopyIn_nid_no_patch(&first, localeName, sizeof(first))) GuestFault_nid_no_patch(__func__);
+        if (first == '\0') return;
+        if (first == 'C') {
+            char second{};
+            if (!GuestCopyIn_nid_no_patch(&second, localeName + 1, sizeof(second))) GuestFault_nid_no_patch(__func__);
+            if (second == '\0') return;
+        }
+    }
+    _ZSt15_Xruntime_errorPKc_nid_postfix("bad locale name");
 }
 
 void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_postfix(void* self) {
