@@ -61,7 +61,7 @@ void parse() {
     Require(bySeconds.startSeconds == 90.0 && bySeconds.settleSeconds == 2 && bySeconds.startPresent == 0, "a start in seconds was not parsed");
     const auto byPresents = AbSchedule::Parse(" 10p :APS5_NO_BARRIER_BATCH", "20", "40");
     Require(byPresents.phasePresents == 10 && byPresents.startPresent == 20 && byPresents.settleSeconds == 40 && config.phasePresents == 0, "a phase length in presents was not parsed");
-    Require(!Refusal("0p:APS5_NO_BARRIER_BATCH").empty() && !Refusal("p:APS5_NO_BARRIER_BATCH").empty() && !Refusal("1.5p:APS5_NO_BARRIER_BATCH").empty(), "a bad phase length in presents was not refused");
+    Require(!Refusal("0p:APS5_NO_BARRIER_BATCH").empty() && Refusal("1p:APS5_NO_BARRIER_BATCH").find("at least 2 presents") != std::string::npos && !Refusal("p:APS5_NO_BARRIER_BATCH").empty() && !Refusal("1.5p:APS5_NO_BARRIER_BATCH").empty(), "a bad phase length in presents was not refused");
     Require(Refusal("60:APS5_FULL_BARRIERS").find("APS5_FULL_BARRIERS cannot change while the title runs; switches the A/B can change: APS5_NO_BARRIER_BATCH") != std::string::npos, "a startup-only variable was not refused with the list of switches");
     Require(Refusal("60:APS5_NO_BARRIER_BATCH+APS5_NO_BARRIER_BATCH").find("listed twice") != std::string::npos, "a duplicate switch was not refused");
     Require(Refusal("60:+APS5_NO_BARRIER_BATCH").find("empty switch name") != std::string::npos && Refusal("60:APS5_NO_BARRIER_BATCH+").find("empty switch name") != std::string::npos, "an empty switch name was not refused");

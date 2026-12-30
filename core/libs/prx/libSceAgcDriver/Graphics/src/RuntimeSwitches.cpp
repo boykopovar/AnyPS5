@@ -247,7 +247,7 @@ AbSchedule::Config AbSchedule::Parse(std::string_view ab, std::string_view start
     const auto length = Trim(ab.substr(0, colon));
     if (length.ends_with('p')) {
         config.phasePresents = ParsePresents(length.substr(0, length.size() - 1), "APS5_AB phase length");
-        if (config.phasePresents == 0) throw std::invalid_argument("APS5_AB: a phase must last at least 1 present");
+        if (config.phasePresents < 2) throw std::invalid_argument("APS5_AB: a phase in presents must last at least 2 presents, since it settles at its second flip at the earliest");
     } else {
         config.phaseSeconds = ParseSeconds(length, "APS5_AB phase length");
         if (config.phaseSeconds < 1) throw std::invalid_argument("APS5_AB: a phase must last at least 1 s");
