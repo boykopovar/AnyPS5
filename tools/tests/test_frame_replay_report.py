@@ -530,7 +530,7 @@ class FrameReplayReportTests(unittest.TestCase):
                 alias = root / "alias"
                 if os.name == "nt":
                     command = ["cmd", "/c", "mklink", "/J", str(alias), str(root / "sub")]
-                    completed = subprocess.run(command, capture_output=True, text=True)
+                    completed = subprocess.run(command, capture_output=True, encoding="oem", errors="replace")
                     self.assertEqual(completed.returncode, 0, completed.stderr)
                 else:
                     alias.symlink_to(root / "sub", target_is_directory=True)

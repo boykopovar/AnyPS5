@@ -506,6 +506,28 @@ class BenchmarkCompareTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
                             benchmark_compare.compare_benchmark_runs(manifest)
 
+    def test_reserialized_numeric_fields_cannot_count_as_an_independent_run(self):
+        runs = self.abba()[:2]
+        first, second = (self.root / attempt["capture"] for attempt in runs)
+        capture = json.loads(gzip.decompress(first.read_bytes()))
+        manifest = self.write_series(runs)
+        for field, value in (("start_s", -0.0), ("end_s", 1.0), ("gpu_busy_ms", 20.0)):
+            with self.subTest(field=field):
+                rewritten = copy.deepcopy(capture)
+                rewritten["intervals"][0][field] = value
+                second.write_text(json.dumps(rewritten), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
+                    benchmark_compare.compare_benchmark_runs(manifest)
+
+    def test_distinct_benchmark_numbers_remain_distinct(self):
+        runs = self.abba()[:2]
+        first, second = (self.root / attempt["capture"] for attempt in runs)
+        capture = json.loads(gzip.decompress(first.read_bytes()))
+        capture["intervals"][0]["gpu_busy_ms"] = 20.001
+        second.write_text(json.dumps(capture), encoding="utf-8")
+        report = benchmark_compare.compare_benchmark_runs(self.write_series(runs))
+        self.assertEqual(report["aggregate"]["complete_pairs"], 1)
+
     def test_series_run_manifest_and_total_frame_limits(self):
         path = self.write_series(self.abba())
         for constant, limit in (("MAX_RUNS", 3), ("MAX_MANIFEST_BYTES", 16), ("MAX_TOTAL_FRAMES", 1000)):

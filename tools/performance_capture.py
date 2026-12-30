@@ -54,6 +54,16 @@ def instrumentation_name(name):
     return folded.startswith(INSTRUMENTATION_PREFIXES) or folded in INSTRUMENTATION_NAMES
 
 
+def ab_schedule_warnings(environment):
+    warnings = []
+    for name, value in environment.items():
+        if name.upper() == "APS5_AB" and value.strip() not in ("", "0"):
+            warnings.append(f"A/B schedule APS5_AB={value} is active in this clean capture; the native scheduler "
+                            "can toggle rendering settings during the measurement. Remove it for a clean "
+                            "measurement, or run the A/B comparison outside the performance profile.")
+    return warnings
+
+
 def clean_environment(base_env, extra_env, trace_dir, window_kind, window):
     if window_kind not in ("frames", "seconds"):
         raise ValueError("window kind must be frames or seconds")
@@ -200,6 +210,12 @@ def validate_trace(raw, summary, process):
     events = document["traceEvents"]
     if len(events) > MAX_EVENTS:
         raise ValueError("native trace exceeds its event limit")
+    for index, event in enumerate(events):
+        if isinstance(event, dict) and event.get("ph") == "C":
+            args = event.get("args", {})
+            value = args.get("ms") if isinstance(args, dict) else None
+            if not isinstance(args, dict) or set(args) != {"ms"} or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"native trace event {index}: folded C event must carry exactly one finite nonnegative ms value")
     trace = trace_digest.Trace(document)
     process_names, presents = [], []
     window_end = None

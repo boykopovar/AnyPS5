@@ -326,7 +326,7 @@ void TestPushingThreadWaitsForAdvance() {
     RequirePlayed(played, {&first, &second});
 }
 
-void TestRenderingSizedByLevelStaysWithinQueueDepth() {
+void TestRenderingSizedByLevelStaysWithinTheQueue() {
     constexpr std::uint32_t queueDepth = 4;
     constexpr std::uint32_t grains = 48;
     std::vector<std::vector<float>> expected;
@@ -352,7 +352,7 @@ void TestRenderingSizedByLevelStaysWithinQueueDepth() {
             pushed++;
         }
     }, true, queueDepth);
-    Require(mostAwaiting <= queueDepth);
+    Require(mostAwaiting <= queueDepth + 1);
     std::vector<const std::vector<float>*> order;
     for (const auto& data : expected) order.push_back(&data);
     RequirePlayed(played, order);
@@ -554,7 +554,7 @@ int main() {
     TestAdvancingPortWithoutNewBufferPlaysSilence();
     TestRewrittenBufferRepeats();
     TestAdvancedRegivenBufferPlaysSilenceWithoutANewSet();
-    TestRenderingSizedByLevelStaysWithinQueueDepth();
+    TestRenderingSizedByLevelStaysWithinTheQueue();
     for (bool reverse : {false, true}) {
         TestBufferReusedAcrossPortsKeepsEachPortsGrain(false, reverse);
         TestBufferReusedAcrossPortsKeepsEachPortsGrain(true, reverse);

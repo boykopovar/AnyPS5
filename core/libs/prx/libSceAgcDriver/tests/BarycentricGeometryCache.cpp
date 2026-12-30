@@ -72,11 +72,10 @@ int main() {
     without.supportedCapabilities = std::span(capabilities).first(1u);
     Check(cache.Find(vertex, fragment, without, limits) == nullptr, "a target without geometry shaders found the stage");
 
-    for (const auto& unusable : {std::optional<GeometryStageLimits>(smaller), std::optional<GeometryStageLimits>()}) {
-        bool threw = false;
-        try { static_cast<void>(cache.Build(vertex, fragment, target, unusable)); } catch (const std::runtime_error&) { threw = true; }
-        Check(threw && cache.Size() == 1u, "a stage that cannot be built was accepted or stored");
-    }
+    Check(cache.Build(vertex, fragment, target, smaller) == nullptr && cache.Size() == 1u, "a stage beyond the device limits was built or stored");
+    bool threw = false;
+    try { static_cast<void>(cache.Build(vertex, fragment, target, std::nullopt)); } catch (const std::runtime_error&) { threw = true; }
+    Check(threw && cache.Size() == 1u, "a stage without geometry shader limits was accepted or stored");
 
     BarycentricGeometryCache small(2u);
     const auto held = small.Build(vertex, fragment, target, limits);

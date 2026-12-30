@@ -7,6 +7,14 @@
 #include <stdexcept>
 #include <string>
 
+namespace {
+
+bool HidesScales(const NKWebKit::View* view) {
+    return view->page && static_cast<const NKWebKit::Page&>(*view->page).loader->HidesScales();
+}
+
+}  // namespace
+
 extern "C" {
 
 void APS5_VABI WKViewDidEnterFullScreen(const void* viewRef) {
@@ -20,12 +28,13 @@ void APS5_VABI WKViewDidExitFullScreen(const void* viewRef) {
 
 double APS5_VABI WKViewGetPageScaleFactor(const void* viewRef) {
     const auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
-    return view->pageScaleFactor;
+    if (HidesScales(view)) return 1.0;
+    return view->page ? static_cast<const NKWebKit::Page&>(*view->page).pageScaleFactor : view->pageScaleFactor;
 }
 
 double APS5_VABI WKViewGetViewScaleFactor(const void* viewRef) {
     const auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
-    return view->viewScaleFactor;
+    return HidesScales(view) ? 1.0 : view->viewScaleFactor;
 }
 
 bool APS5_VABI WKViewIsFullScreen(const void* viewRef) {
@@ -56,7 +65,8 @@ void APS5_VABI WKViewSetFocus(const void* viewRef, bool focused) {
 void APS5_VABI WKViewSetPageScaleFactor(const void* viewRef, double scale) {
     auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
     if (!std::isfinite(scale) || scale <= 0.0) throw std::invalid_argument(std::string(__func__) + ": invalid scale factor");
-    view->pageScaleFactor = scale;
+    if (view->page) static_cast<NKWebKit::Page&>(*view->page).loader->SetPageScaleFactor(scale);
+    else view->pageScaleFactor = scale;
 }
 
 void APS5_VABI WKViewSetSize(const void* viewRef, NKWebKit::SizeValue size) {

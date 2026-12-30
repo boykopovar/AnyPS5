@@ -1289,6 +1289,7 @@ inline void panCoefficients(const float direction[3], float* out) {
     constexpr float HalfPi = 1.5707963705062866f;
     float angle = std::atan2(direction[0], -direction[2]);
     if (angle < 0.0f) angle += TwoPi;
+    if (angle >= TwoPi) angle = 0.0f;
     struct Speaker {
         float azimuth;
         int channel;

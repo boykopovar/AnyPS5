@@ -31,7 +31,9 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> BarycentricGeometryCach
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> BarycentricGeometryCache::Build(const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ShaderRecompiler::SpirvTarget& target, const std::optional<ShaderRecompiler::GeometryStageLimits>& limits) {
-    auto built = std::make_shared<const ShaderRecompiler::RecompileResult>(ShaderRecompiler::BuildBarycentricGeometryShader(vertex, fragment, target, limits));
+    auto stage = ShaderRecompiler::TryBuildBarycentricGeometryShader(vertex, fragment, target, limits);
+    if (!stage) return nullptr;
+    auto built = std::make_shared<const ShaderRecompiler::RecompileResult>(std::move(*stage));
     auto key = KeyOf(vertex, fragment, target, *limits);
     std::lock_guard lock(mutex);
     if (entries.size() >= maxEntries) entries.clear();

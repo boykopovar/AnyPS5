@@ -65,6 +65,8 @@ static void NTAPI LingerInThreadDetach(void*, DWORD reason, void*) {
 }
 
 [[gnu::section(".CRT$XLE"), gnu::used]] static PIMAGE_TLS_CALLBACK threadDetachCallback = LingerInThreadDetach;
+extern "C" const IMAGE_TLS_DIRECTORY _tls_used;
+[[gnu::used]] static const IMAGE_TLS_DIRECTORY* const tlsDirectory = &_tls_used;
 
 static LONG CALLBACK SkipLoad(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
