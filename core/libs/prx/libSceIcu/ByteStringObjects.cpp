@@ -245,6 +245,9 @@ public:
         else source.Reset();
     }
 
+    Icu::CharArray* const self;
+    const char* const function;
+
 private:
     void Check(std::int32_t start, std::int32_t count) const {
         if (start < 0 || count > Icu::CharStringStackCapacity - start) GuestFault_nid_no_patch(function);
@@ -255,8 +258,6 @@ private:
         object.needToRelease = release ? 1 : 0;
     }
 
-    Icu::CharArray* const self;
-    const char* const function;
     Icu::CharArray object;
 };
 
@@ -519,11 +520,11 @@ void APS5_VABI _ZN6icu_6810AppendableD2Ev_nid_postfix(Icu::GuestAppendable*) {}
 
 Icu::CharString* APS5_VABI _ZN6icu_6810CharString14appendPathPartENS_11StringPieceER10UErrorCode_nid_postfix(Icu::CharString* self, Icu::StringPiece text, std::int32_t* status) {
     return Modify(self, __func__, [&](String& string) {
-        if (Failed(status, __func__) || text.length == 0) return;
-        const auto bytes = text.length > 0 && text.data != nullptr ? Read(text.data, text.length, __func__) : std::string();
+        if (Failed(status, string.function) || text.length == 0) return;
+        const auto bytes = text.length > 0 && text.data != nullptr ? Read(text.data, text.length, string.function) : std::string();
         string.EndWithSeparator(status);
         if (bytes.empty()) string.Append(text.data, text.length, status);
-        else if (!Failed(status, __func__)) string.Append(bytes, status);
+        else if (!Failed(status, string.function)) string.Append(bytes, status);
     });
 }
 
@@ -776,7 +777,7 @@ void APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE8copyFromERKS1_R10UErrorCode_n
     const Array source(const_cast<Icu::CharArray*>(other), __func__);
     ModifyArray(self, __func__, [&](Array& array) {
         const auto content = source.Content(0, source.Capacity());
-        if (array.Resize(source.Capacity(), 0) == nullptr) return Put(status, static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR), __func__);
+        if (array.Resize(source.Capacity(), 0) == nullptr) return Put(status, static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR), array.function);
         array.Store(0, content);
     });
 }
