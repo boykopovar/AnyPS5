@@ -29,7 +29,8 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Levels = 5;
-constexpr std::uint32_t RowWords = 8;
+constexpr std::uint32_t RowWords = 16;
+constexpr std::uint32_t AliasOutput = 8;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t Type1D = 8;
 constexpr std::uint32_t IdentitySwizzle = 0xfacu;
@@ -44,31 +45,31 @@ constexpr std::array<std::uint32_t, 2> Waves{32u, 64u};
 alignas(256) std::array<std::uint32_t, 64 * RowWords> Buffer{};
 
 alignas(256) constexpr std::array<std::uint32_t, 12> ArrayLoadCode{
-    0x34020085u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
+    0x34020086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
     0xf0001f28u, 0x00011404u, 0xbf8c3f70u,
     0xe0781010u, 0x80001401u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 12> ArrayLoadMipCode{
-    0x34020085u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
+    0x34020086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
     0xf0041f28u, 0x00011404u, 0xbf8c3f70u,
     0xe0781010u, 0x80001401u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 19> Alias2DCode{
-    0x34020085u, 0xe0381000u, 0x80000401u, 0xe0381010u, 0x80001001u, 0xbf8c3f70u,
+    0x34020086u, 0xe0381000u, 0x80000401u, 0xe0381010u, 0x80001001u, 0xbf8c3f70u,
     0x7e100304u, 0x7e120281u, 0x7e140280u,
     0xf0201f08u, 0x00011008u, 0xbbfd0000u,
     0xf0001f08u, 0x00011404u, 0xbf8c3f70u,
-    0xe0781010u, 0x80001401u, 0xbf810000u, 0xbf810000u,
+    0xe0781020u, 0x80001401u, 0xbf810000u, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 19> Alias2DArrayCode{
-    0x34020085u, 0xe0381000u, 0x80000401u, 0xe0381010u, 0x80001001u, 0xbf8c3f70u,
+    0x34020086u, 0xe0381000u, 0x80000401u, 0xe0381010u, 0x80001001u, 0xbf8c3f70u,
     0x7e100304u, 0x7e120281u, 0x7e140280u,
     0xf0201f28u, 0x00011008u, 0xbbfd0000u,
     0xf0001f28u, 0x00011404u, 0xbf8c3f70u,
-    0xe0781010u, 0x80001401u, 0xbf810000u, 0xbf810000u,
+    0xe0781020u, 0x80001401u, 0xbf810000u, 0xbf810000u,
 };
 
 class GuestBlock {
@@ -210,6 +211,7 @@ void CheckAlias(AgcDriver::VulkanDevice& device, std::uint8_t* texels, bool arra
         Buffer[tid * RowWords + 5u] = 0u;
         Buffer[tid * RowWords + 6u] = 0u;
         Buffer[tid * RowWords + 7u] = 0u;
+        for (std::uint32_t word = 0; word < 4u; ++word) Buffer[tid * RowWords + AliasOutput + word] = Sentinel;
     }
     Dispatch(device, texels, arrayed ? std::span<const std::uint32_t>{Alias2DArrayCode} : std::span<const std::uint32_t>{Alias2DCode}, waveSize, 1u, extent);
     AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(texels), TexelBytes, nullptr, "test");
@@ -219,7 +221,7 @@ void CheckAlias(AgcDriver::VulkanDevice& device, std::uint8_t* texels, bool arra
         const std::uint32_t y = Buffer[tid * RowWords + 1u];
         const std::uint32_t slice = Buffer[tid * RowWords + 2u];
         const std::uint32_t wanted = (!arrayed || slice == 0u) ? AliasValue(x) : 0u;
-        const std::uint32_t actual = Buffer[tid * RowWords + 4u];
+        const std::uint32_t actual = Buffer[tid * RowWords + AliasOutput];
         Require(actual == wanted, std::string("store+load alias ") + (arrayed ? "2d_array" : "2d") + " on a 1D T# (wave " + std::to_string(waveSize) + ", extent " + std::to_string(extent) + ", tid " + std::to_string(tid) + ", x " + std::to_string(x) + ", y " + std::to_string(static_cast<std::int32_t>(y)) + ", slice " + std::to_string(static_cast<std::int32_t>(slice)) + "): got " + Hex(actual) + ", expected " + Hex(wanted));
     }
 }
