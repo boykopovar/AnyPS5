@@ -12,6 +12,7 @@ struct DocumentSettings {
     bool usesEncodingDetector = false;
     bool isScriptingEnabled = false;
     bool isHttpEquivEnabled = false;
+    Dom::OriginSettings origin{};
 
     bool operator==(const DocumentSettings&) const = default;
 };
