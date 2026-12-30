@@ -106,12 +106,14 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { unumsys_open_nid_postfix("en", &status); });
-        Require(status == incoming);
+        auto* english = unumsys_open_nid_postfix("en", &status);
+        Require(english != nullptr && status <= 0);
+        unumsys_close_nid_postfix(english);
 
         status = incoming;
-        RequireThrows([&] { unumsys_open_nid_postfix("en@numbers=hanidec", &status); });
-        Require(status == incoming);
+        auto* hanidec = unumsys_open_nid_postfix("en@numbers=hanidec", &status);
+        Require(hanidec != nullptr && status <= 0);
+        unumsys_close_nid_postfix(hanidec);
     }
 
     RequireThrows([&] { unumsys_open_nid_postfix("en", nullptr); });
@@ -144,12 +146,17 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { unumsys_openByName_nid_postfix("latn", &status); });
-        Require(status == incoming);
+        auto* latn = unumsys_openByName_nid_postfix("latn", &status);
+        Require(latn != nullptr && status <= 0);
+        unumsys_close_nid_postfix(latn);
 
         status = incoming;
-        RequireThrows([&] { unumsys_openByName_nid_postfix("", &status); });
-        Require(status == incoming);
+        Require(unumsys_openByName_nid_postfix("", &status) == nullptr);
+        Require(status == 16);
+
+        status = incoming;
+        Require(unumsys_openByName_nid_postfix(nullptr, &status) == nullptr);
+        Require(status == 16);
     }
 
     RequireThrows([&] { unumsys_openByName_nid_postfix("latn", nullptr); });
@@ -175,8 +182,9 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { unumsys_openAvailableNames_nid_postfix(&status); });
-        Require(status == incoming);
+        auto* names = unumsys_openAvailableNames_nid_postfix(&status);
+        Require(names != nullptr && status <= 0);
+        uenum_close_nid_postfix(names);
     }
 
     RequireThrows([&] { unumsys_openAvailableNames_nid_postfix(nullptr); });
@@ -184,11 +192,33 @@ void Run() {
 
 } // namespace UnumsysOpenAvailableNames
 
+namespace UnumsysHeap {
+
+void* APS5_VABI Allocate(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) {
+    return std::realloc(memory, size);
+}
+
+void APS5_VABI Release(const void*, void* memory) {
+    std::free(memory);
+}
+
+} // namespace UnumsysHeap
+
 void CheckIcuNumberingSystem() {
+    std::int32_t status = 0;
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(nullptr, UnumsysHeap::Allocate, UnumsysHeap::Reallocate,
+                                     UnumsysHeap::Release, &status);
+    IcuRecoveredTest::Require(status == 0, "install a guest allocator for numbering system enumerations");
     UnumsysClose::Run();
     UnumsysGetName::Run();
     UnumsysIsAlgorithmic::Run();
     UnumsysOpen::Run();
     UnumsysOpenAvailableNames::Run();
     UnumsysOpenByName::Run();
+    u_cleanup_nid_postfix();
 }
