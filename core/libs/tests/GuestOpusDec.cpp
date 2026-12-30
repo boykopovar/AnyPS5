@@ -139,11 +139,11 @@ void CheckDecoderContext(bool multistream) {
     const auto destroy = multistream ? sceOpusMultistreamDecDestroy : sceOpusDecDestroy;
     const auto terminate = multistream ? sceOpusMultistreamDecTerminate : sceOpusDecTerminate;
     const auto create = [&](const std::uint32_t* context, void* state) {
-        if (multistream) return sceOpusMultistreamDecCreateEx(context, state, 48000, 2, 0, 1, 1);
+        if (multistream) return sceOpusMultistreamDecCreateEx(context, state, 48000, 2, 0, 1, 1, nullptr);
         return sceOpusDecCreateEx(context, state, 48000, 2);
     };
     const auto createImplicit = [&](void* state) {
-        if (multistream) return sceOpusMultistreamDecCreate(state, 8000, 1, 0, 1, 0);
+        if (multistream) return sceOpusMultistreamDecCreate(state, 8000, 1, 0, 1, 0, nullptr);
         return sceOpusDecCreate(state, 8000, 1);
     };
 
