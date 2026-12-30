@@ -27,6 +27,7 @@ struct Push {
     std::uint64_t indices;
     std::uint64_t results;
     std::uint64_t slots;
+    std::uint64_t samplers;
     std::uint32_t interfaceLow;
     std::uint32_t interfaceHigh;
     std::uint32_t mode;
@@ -34,6 +35,8 @@ struct Push {
     std::uint32_t listMask;
     std::uint32_t pc;
 };
+
+inline constexpr std::uint32_t PairMode = 4u;
 
 struct BufferState {
     VkDeviceSize size = 0;
@@ -105,14 +108,14 @@ inline void Execute(VkFence until) {
     }
 }
 
-inline void Report(std::uint32_t* header, const ShaderRecompiler::DeviceImageTableAbi::Key& key, std::uint32_t pc) {
+inline void Report(std::uint32_t* header, std::uint32_t home, const ShaderRecompiler::DeviceImageTableAbi::Key& key, std::uint32_t pc) {
     namespace Table = ShaderRecompiler::DeviceImageTableAbi;
     const auto address = [&](std::uint32_t low) { return reinterpret_cast<std::uint32_t*>(static_cast<std::uint64_t>(header[low]) | (static_cast<std::uint64_t>(header[low + 1u]) << 32u)); };
     if (const auto slots = header[Table::HeaderSeenSlots]; slots != 0u) {
         auto* seen = address(Table::HeaderSeenLow);
         const auto tag = Table::SeenTag(key);
         for (std::uint32_t step = 0; step < Table::SeenProbeSteps; ++step) {
-            auto& word = seen[(Table::Hash(key) + step) & (slots - 1u)];
+            auto& word = seen[(home + step) & (slots - 1u)];
             if (word == tag) return;
             if (word != 0u) continue;
             word = tag;
@@ -127,6 +130,19 @@ inline void Report(std::uint32_t* header, const ShaderRecompiler::DeviceImageTab
     record[Table::RecordPcWord] = pc;
 }
 
+inline const std::uint32_t* Lookup(std::uint32_t* header, const Push& push, const ShaderRecompiler::DeviceImageTableAbi::Key& key, const ShaderRecompiler::DeviceImageTableAbi::Key& reported) {
+    namespace Table = ShaderRecompiler::DeviceImageTableAbi;
+    const auto* table = reinterpret_cast<const std::uint32_t*>(static_cast<std::uint64_t>(header[Table::HeaderTableLow]) | (static_cast<std::uint64_t>(header[Table::HeaderTableHigh]) << 32u));
+    const auto hash = Table::Hash(key);
+    for (std::uint32_t step = 0; step < Table::ProbeSteps; ++step) {
+        const auto* bucket = table + static_cast<std::size_t>((hash + step) & header[Table::HeaderMask]) * Table::BucketWords;
+        if (bucket[Table::StateWord] != Table::LiveState) break;
+        if (std::equal(key.begin(), key.end(), bucket)) return bucket;
+    }
+    Report(header, push.mode == PairMode ? hash ^ Table::SeenTag(reported) : hash, reported, push.pc);
+    return nullptr;
+}
+
 inline void Dispatch(VkDescriptorSet heap, const Push& push, std::uint32_t groups) {
     namespace Abi = ShaderRecompiler::BindlessImageAbi;
     namespace Table = ShaderRecompiler::DeviceImageTableAbi;
@@ -134,6 +150,7 @@ inline void Dispatch(VkDescriptorSet heap, const Push& push, std::uint32_t group
     auto* header = reinterpret_cast<std::uint32_t*>(push.header);
     const auto* order = reinterpret_cast<const std::uint32_t*>(push.indices);
     const auto* descriptors = reinterpret_cast<const std::uint32_t*>(push.descriptors);
+    const auto* samplers = reinterpret_cast<const std::uint32_t*>(push.samplers);
     auto* results = reinterpret_cast<std::uint32_t*>(push.results);
     const auto& slots = driver.descriptors[{heap, Abi::SampledImageBinding}];
     const auto interfaceId = static_cast<std::uint64_t>(push.interfaceLow) | (static_cast<std::uint64_t>(push.interfaceHigh) << 32u);
@@ -141,20 +158,23 @@ inline void Dispatch(VkDescriptorSet heap, const Push& push, std::uint32_t group
         const auto record = order[(id * 7u) & push.listMask];
         std::array<std::uint32_t, Table::DescriptorWords> words{};
         std::copy_n(descriptors + static_cast<std::size_t>(record) * Table::DescriptorWords, Table::DescriptorWords, words.begin());
-        const auto key = Abi::MakeKey(words, interfaceId, 0u);
-        const auto* table = reinterpret_cast<const std::uint32_t*>(static_cast<std::uint64_t>(header[Table::HeaderTableLow]) | (static_cast<std::uint64_t>(header[Table::HeaderTableHigh]) << 32u));
-        const std::uint32_t* found = nullptr;
-        for (std::uint32_t step = 0; step < Table::ProbeSteps && found == nullptr; ++step) {
-            const auto* bucket = table + static_cast<std::size_t>((Table::Hash(key) + step) & header[Table::HeaderMask]) * Table::BucketWords;
-            if (bucket[Table::StateWord] != Table::LiveState) break;
-            if (std::equal(key.begin(), key.end(), bucket)) found = bucket;
-        }
+        const bool pair = push.mode == PairMode;
+        const auto key = pair ? Abi::MakeImageKey(words, {interfaceId, Abi::TableSamplerClass, {}}) : Abi::MakeKey(words, interfaceId, 0u);
+        auto reported = key;
+        if (pair) std::copy_n(samplers + static_cast<std::size_t>(record) * Table::SamplerWords, Table::SamplerWords, reported.begin() + Table::SamplerWord);
         results[id] = 0u;
-        if (found == nullptr) {
-            Report(header, key, push.pc);
-            continue;
+        const auto* found = Lookup(header, push, key, reported);
+        if (found == nullptr || (pair && found[Table::FaultWord] != 0u)) continue;
+        auto mode = found[Table::ModeWord];
+        if (pair && (found[Table::SamplerSlotWord] & Abi::SamplerVariant::NoSampler) == 0u) {
+            std::array<std::uint32_t, Table::SamplerWords> sampler{};
+            std::copy_n(reported.begin() + Table::SamplerWord, Table::SamplerWords, sampler.begin());
+            const auto half = Abi::MakeSamplerKey(found[Table::SamplerSlotWord], sampler);
+            const auto* paired = Lookup(header, push, half, half);
+            if (paired == nullptr || paired[Table::FaultWord] != 0u) continue;
+            mode += (paired[Table::SamplerSlotWord] & Abi::SlotMask) << 16u;
         }
-        results[id] = found[Table::ModeWord];
+        results[id] = mode;
         const auto slot = found[Table::SlotWord] & Abi::SlotMask;
         if (slot == Abi::NullSlot) continue;
         const auto written = slots.find(slot);

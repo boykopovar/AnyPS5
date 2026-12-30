@@ -19,5 +19,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[1], "readable") == 0) _Assert_nid_postfix("count > 0", "Source.cpp:12");
     if (std::strcmp(argv[1], "unmapped") == 0) _Assert_nid_postfix(unmapped, unmapped);
     if (std::strcmp(argv[1], "null") == 0) _Assert_nid_postfix(nullptr, nullptr);
+    if (std::strcmp(argv[1], "function") == 0) __assert_nid_postfix("Run", "Source.c", 12, "count > 0");
+    if (std::strcmp(argv[1], "no-function") == 0) __assert_nid_postfix(nullptr, "Source.c", -1, "100% %s");
     return 3;
 }

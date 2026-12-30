@@ -37,7 +37,7 @@ std::size_t CapacityFor(const String* string, std::size_t size) {
     const std::size_t rounded = size | GuestLocale::StringCapacityMask;
     if (rounded < size || rounded > MaxSize) return size;
     if (string->capacity > GuestLocale::StringInlineCapacity && string->capacity / 2 > rounded / 3) {
-        if (string->capacity > MaxSize - string->capacity / 2) _ZSt11_Xbad_allocv_nid_postfix();
+        if (string->capacity > MaxSize - string->capacity / 2) _ZSt11_Xbad_allocv_nid_no_patch();
         return string->capacity + string->capacity / 2;
     }
     return rounded;
@@ -45,7 +45,7 @@ std::size_t CapacityFor(const String* string, std::size_t size) {
 
 std::size_t AllocationBytes(std::size_t capacity) {
     const std::size_t bytes = capacity + 1;
-    if (bytes >= GuestStringStorage::LargeAllocation && bytes > NoPosition - GuestStringStorage::AllocationPadding) _ZSt11_Xbad_allocv_nid_postfix();
+    if (bytes >= GuestStringStorage::LargeAllocation && bytes > NoPosition - GuestStringStorage::AllocationPadding) _ZSt11_Xbad_allocv_nid_no_patch();
     return bytes;
 }
 
@@ -112,7 +112,7 @@ std::size_t WideCapacityFor(const String* string, std::size_t size) {
     if (rounded < size || rounded > MaxWideSize) return size;
     std::size_t capacity = rounded;
     if (string->capacity > WideInlineCapacity && string->capacity / 2 > rounded / 3) {
-        if (string->capacity > MaxWideSize - string->capacity / 2) _ZSt11_Xbad_allocv_nid_postfix();
+        if (string->capacity > MaxWideSize - string->capacity / 2) _ZSt11_Xbad_allocv_nid_no_patch();
         capacity = string->capacity + string->capacity / 2;
     }
     return capacity;
@@ -121,7 +121,7 @@ std::size_t WideCapacityFor(const String* string, std::size_t size) {
 std::size_t WideAllocationBytes(const String* string, std::size_t capacity) {
     if (capacity > MaxWideSize) _ZNKSbIwSt11char_traitsIwESaIwEE5_XlenEv_nid_postfix(string);
     const std::size_t bytes = (capacity + 1) * sizeof(std::uint16_t);
-    if (bytes >= GuestStringStorage::LargeAllocation && bytes > NoPosition - GuestStringStorage::AllocationPadding) _ZSt11_Xbad_allocv_nid_postfix();
+    if (bytes >= GuestStringStorage::LargeAllocation && bytes > NoPosition - GuestStringStorage::AllocationPadding) _ZSt11_Xbad_allocv_nid_no_patch();
     return bytes;
 }
 
@@ -204,11 +204,11 @@ void ReserveForInsert(String* string, std::size_t size) {
     if (rounded < size || rounded > MaxSize) {
         capacity = size;
     } else if (string->capacity > GuestLocale::StringInlineCapacity && string->capacity / 2 > rounded / 3) {
-        if (string->capacity > MaxSize - string->capacity / 2) _ZSt11_Xbad_allocv_nid_postfix();
+        if (string->capacity > MaxSize - string->capacity / 2) _ZSt11_Xbad_allocv_nid_no_patch();
         capacity = string->capacity + string->capacity / 2;
     }
     const std::size_t bytes = capacity + 1;
-    if (bytes >= GuestStringStorage::LargeAllocation && bytes > NoPosition - GuestStringStorage::AllocationPadding) _ZSt11_Xbad_allocv_nid_postfix();
+    if (bytes >= GuestStringStorage::LargeAllocation && bytes > NoPosition - GuestStringStorage::AllocationPadding) _ZSt11_Xbad_allocv_nid_no_patch();
     auto* data = static_cast<char*>(GuestStringStorage::Allocate(bytes));
     char* old = Data(string);
     std::memcpy(data, old, string->size + 1);
@@ -231,11 +231,11 @@ void LibcInternalWideStringAssign_nid_no_patch(String* self, const std::uint16_t
 }
 
 [[noreturn]] void APS5_VABI _ZNKSs5_XranEv_nid_postfix(const String*) {
-    _ZSt14_Xout_of_rangePKc_nid_postfix("invalid string position");
+    _ZSt14_Xout_of_rangePKc_nid_no_patch("invalid string position");
 }
 
 [[noreturn]] void APS5_VABI _ZNKSs5_XlenEv_nid_postfix(const String*) {
-    _ZSt14_Xlength_errorPKc_nid_postfix("string too long");
+    _ZSt14_Xlength_errorPKc_nid_no_patch("string too long");
 }
 
 [[noreturn]] void APS5_VABI _ZNKSbIwSt11char_traitsIwESaIwEE5_XranEv_nid_postfix(const String* self) {

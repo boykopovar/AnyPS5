@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -8,7 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -76,30 +82,175 @@ bool Contains(const Vector<String>& vec, const char* str) {
     return false;
 }
 
-void TestFixedVectorLists() {
-    auto pdfTypes = _ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv();
+using ListFunction = const void*(APS5_VABI*)(void* result);
+
+constexpr std::uint32_t sdkVersionsWithSets[] = {0x03200000, 0x04000000, 0x05000000, 0x05ffffff};
+constexpr std::uint32_t sdkVersionsWithVectors[] = {0x06000000, 0x08600000, 0x09000000, 0x13400000, 0};
+
+class MimeTypeVector {
+public:
+    explicit MimeTypeVector(ListFunction function) {
+        const void* const returned = function(words);
+        Require(returned == words);
+        Require(words[1] == untouched);
+    }
+
+    ~MimeTypeVector() {
+        std::destroy_at(&List());
+    }
+
+    MimeTypeVector(const MimeTypeVector&) = delete;
+    MimeTypeVector& operator=(const MimeTypeVector&) = delete;
+
+    const FixedVector<ASCIILiteral>& List() const { return *std::launder(reinterpret_cast<const FixedVector<ASCIILiteral>*>(words)); }
+
+private:
+    static constexpr std::uint64_t untouched = 0x5a5a5a5a5a5a5a5a;
+    std::uint64_t words[2]{untouched, untouched};
+};
+
+unsigned CaseFoldedHash(std::string_view text) {
+    const auto lower = [](char character) { return static_cast<unsigned>(character >= 'A' && character <= 'Z' ? character | 0x20 : character); };
+    unsigned hash = 0x9e3779b9;
+    std::size_t index = 0;
+    for (; index + 1 < text.size(); index += 2) {
+        hash += lower(text[index]);
+        hash = (hash << 16) ^ ((lower(text[index + 1]) << 11) ^ hash);
+        hash += hash >> 11;
+    }
+    if (index < text.size()) {
+        hash += lower(text[index]);
+        hash ^= hash << 11;
+        hash += hash >> 17;
+    }
+    hash ^= hash << 3;
+    hash += hash >> 5;
+    hash ^= hash << 2;
+    hash += hash >> 15;
+    hash ^= hash << 10;
+    hash &= 0xffffff;
+    return hash ? hash : 0x800000;
+}
+
+unsigned SecondHash(unsigned key) {
+    key = ~key + (key >> 23);
+    key ^= key << 12;
+    key ^= key >> 7;
+    key ^= key << 2;
+    key ^= key >> 20;
+    return key;
+}
+
+struct MimeTypeSet {
+    const String* table;
+
+    explicit MimeTypeSet(ListFunction function) {
+        const auto* const returned = static_cast<const MimeTypeSet*>(function(nullptr));
+        Require(returned && returned == function(reinterpret_cast<void*>(std::uintptr_t{1})));
+        table = returned->table;
+        Require(table);
+    }
+
+    unsigned Metadata(int index) const { return reinterpret_cast<const unsigned*>(table)[index]; }
+
+    bool Contains(std::string_view text) const {
+        const unsigned mask = Metadata(-2);
+        const unsigned hash = CaseFoldedHash(text);
+        unsigned slot = hash & mask;
+        while (table[slot].impl) {
+            const auto* const impl = table[slot].impl;
+            const std::string_view entry(static_cast<const char*>(impl->data), impl->length);
+            if (entry.size() == text.size() && CaseFoldedHash(entry) == hash) return true;
+            slot = (slot + (1 | SecondHash(hash))) & mask;
+        }
+        return false;
+    }
+
+    void Expect(unsigned tableSize, std::initializer_list<const char*> namesInTableOrder) const {
+        Require(Metadata(-1) == tableSize);
+        Require(Metadata(-2) == tableSize - 1);
+        Require(Metadata(-3) == namesInTableOrder.size());
+        Require(Metadata(-4) == 0);
+        const auto* expected = namesInTableOrder.begin();
+        for (unsigned slot = 0; slot < tableSize; ++slot) {
+            const auto* const impl = table[slot].impl;
+            if (!impl) continue;
+            Require(impl->hashAndFlags & 4);
+            Require(expected != namesInTableOrder.end());
+            Require(std::string_view(static_cast<const char*>(impl->data), impl->length) == *expected++);
+        }
+        Require(expected == namesInTableOrder.end());
+        for (const std::string_view name : namesInTableOrder) {
+            std::string upper(name);
+            for (char& character : upper)
+                if (character >= 'a' && character <= 'z') character = static_cast<char>(character & ~0x20);
+            Require(Contains(name));
+            Require(Contains(upper));
+        }
+    }
+};
+
+void TestVectors(bool listsImageJpg) {
+    const MimeTypeVector pdfResult(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
+    const auto& pdfTypes = pdfResult.List();
     Require(pdfTypes.size() == 2);
     Require(std::strcmp(pdfTypes[0].characters, "application/pdf") == 0);
     Require(std::strcmp(pdfTypes[1].characters, "text/pdf") == 0);
 
-    auto imgTypes = _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv();
-    Require(imgTypes.size() == 10);
-    Require(std::strcmp(imgTypes[0].characters, "image/apng") == 0);
-    Require(std::strcmp(imgTypes[1].characters, "image/bmp") == 0);
-    Require(std::strcmp(imgTypes[2].characters, "image/gif") == 0);
-    Require(std::strcmp(imgTypes[3].characters, "image/jpeg") == 0);
-    Require(std::strcmp(imgTypes[4].characters, "image/jpg") == 0);
-    Require(std::strcmp(imgTypes[5].characters, "image/png") == 0);
-    Require(std::strcmp(imgTypes[6].characters, "image/vnd.microsoft.icon") == 0);
-    Require(std::strcmp(imgTypes[7].characters, "image/webp") == 0);
-    Require(std::strcmp(imgTypes[8].characters, "image/x-icon") == 0);
-    Require(std::strcmp(imgTypes[9].characters, "image/x-xbitmap") == 0);
+    const MimeTypeVector imageResult(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
+    const auto& imgTypes = imageResult.List();
+    unsigned index = 0;
+    for (const char* type : {"image/apng", "image/bmp", "image/gif", "image/jpeg", "image/jpg", "image/png", "image/vnd.microsoft.icon", "image/webp", "image/x-icon", "image/x-xbitmap"}) {
+        if (!listsImageJpg && std::strcmp(type, "image/jpg") == 0) continue;
+        Require(index < imgTypes.size());
+        Require(std::strcmp(imgTypes[index++].characters, type) == 0);
+    }
+    Require(index == imgTypes.size());
 
-    auto unsuppText = _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv();
+    const MimeTypeVector textResult(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
+    const auto& unsuppText = textResult.List();
     Require(unsuppText.size() == 13);
     Require(std::strcmp(unsuppText[0].characters, "text/calendar") == 0);
     Require(std::strcmp(unsuppText[4].characters, "text/rtf") == 0);
     Require(std::strcmp(unsuppText[12].characters, "text/x-vcf") == 0);
+}
+
+void TestSets(bool hasWebP) {
+    const MimeTypeSet pdfTypes(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
+    pdfTypes.Expect(8, {"application/pdf", "text/pdf"});
+    Require(!pdfTypes.Contains("application/postscript"));
+
+    const MimeTypeSet imageTypes(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
+    if (hasWebP)
+        imageTypes.Expect(16, {"image/webp", "image/x-icon", "image/gif", "image/x-xbitmap", "image/jpeg", "image/apng", "image/bmp", "image/png", "image/vnd.microsoft.icon"});
+    else
+        imageTypes.Expect(16, {"image/x-icon", "image/gif", "image/x-xbitmap", "image/jpeg", "image/apng", "image/bmp", "image/png", "image/vnd.microsoft.icon"});
+    Require(imageTypes.Contains("image/webp") == hasWebP);
+    Require(!imageTypes.Contains("image/svg+xml"));
+
+    const MimeTypeSet textTypes(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
+    textTypes.Expect(32, {"text/x-vcalendar", "text/x-calendar", "text/rtf", "text/qif", "text/vcard", "text/x-qif", "text/ldif", "text/x-vcard", "text/calendar", "text/x-csv", "text/vcalendar", "text/x-vcf", "text/directory"});
+    Require(!textTypes.Contains("text/plain"));
+}
+
+void TestLists() {
+    for (const auto sdkVersion : sdkVersionsWithSets) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestSets(sdkVersion >= 0x05000000);
+    }
+    for (const auto sdkVersion : sdkVersionsWithVectors) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestVectors(sdkVersion >= 0x09000000);
+        for (const ListFunction function : {_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv, _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv, _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv}) {
+            bool rejected = false;
+            try {
+                function(nullptr);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            Require(rejected);
+        }
+    }
 }
 
 void TestTypePredicates() {
@@ -140,7 +291,7 @@ void TestTypePredicates() {
 
     Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application/json")));
     Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("APPLICATION/JSON")));
-    Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("text/json")));
+    Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("text/json")));
     Require(_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application/problem+json")));
     Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("application/javascript")));
     Require(!_ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(MakeString("image/png")));
@@ -165,10 +316,10 @@ void TestTypePredicates() {
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/webp")));
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-icon")));
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/vnd.microsoft.icon")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("application/ico")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/ico")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/jpg")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-ms-bmp")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("application/ico")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/ico")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/jpg")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-ms-bmp")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/html")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("video/mp4")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("")));
@@ -520,7 +671,7 @@ void TestCanShowMIMEType() {
     auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
     Require(canShow(MakeString("image/png")));
     Require(canShow(MakeString("IMAGE/PNG")));
-    Require(canShow(MakeString("image/jpg")));
+    Require(!canShow(MakeString("image/jpg")));
     Require(canShow(MakeString("image/svg+xml")));
     Require(canShow(MakeString("text/html")));
     Require(canShow(MakeString("TEXT/PLAIN")));
@@ -623,7 +774,8 @@ void TestIsSupportedMediaMIMEType() {
 }  // namespace
 
 int main() {
-    TestFixedVectorLists();
+    ProgramSdkVersion::Set(0);
+    TestLists();
     TestTypePredicates();
     TestExtensions();
     TestAllowedAndEncoding();

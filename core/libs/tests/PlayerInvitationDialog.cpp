@@ -25,6 +25,25 @@ std::int32_t loggedInUser_nid_no_patch() {
     return users.user_id[0];
 }
 
+void checkCommonDialogOwnership_nid_no_patch() {
+    struct Case {
+        bool terminate;
+        std::int32_t used;
+        std::int32_t acquired;
+    };
+    const Case cases[] = {
+        {false, 1, 0},
+        {true, 0, 1},
+    };
+    expect_nid_no_patch(scePlayerInvitationDialogInitialize(), 0);
+    for (const Case& test : cases) {
+        if (test.terminate) expect_nid_no_patch(scePlayerInvitationDialogTerminate(), 0);
+        expect_nid_no_patch(sceCommonDialogIsUsed(), test.used);
+        expect_nid_no_patch(CommonDialogAcquire_nid_no_patch(), test.acquired);
+        if (test.acquired != 0) CommonDialogRelease_nid_no_patch();
+    }
+}
+
 void checkParam_nid_no_patch(const ScePlayerInvitationDialogParam& valid) {
     constexpr auto invalid = static_cast<std::int32_t>(0x80B8000Au);
     constexpr auto argNull = static_cast<std::int32_t>(0x80B8000Du);
@@ -91,7 +110,10 @@ int main() {
     CommonDialogRelease_nid_no_patch();
 
     expect_nid_no_patch(scePlayerInvitationDialogInitialize(), 0);
+    expect_nid_no_patch(sceCommonDialogIsUsed(), 1);
+    expect_nid_no_patch(CommonDialogAcquire_nid_no_patch(), 0);
     expect_nid_no_patch(scePlayerInvitationDialogInitialize(), alreadyInitialized);
+    expect_nid_no_patch(sceCommonDialogIsUsed(), 1);
     expect_nid_no_patch(scePlayerInvitationDialogGetStatus(), static_cast<std::int32_t>(Initialized));
     expect_nid_no_patch(scePlayerInvitationDialogUpdateStatus(), static_cast<std::int32_t>(Initialized));
     expect_nid_no_patch(scePlayerInvitationDialogGetResult(nullptr), argNull);
@@ -120,14 +142,18 @@ int main() {
     expect_nid_no_patch(scePlayerInvitationDialogClose(), 0);
     expect_nid_no_patch(scePlayerInvitationDialogGetStatus(), static_cast<std::int32_t>(Finished));
     expect_nid_no_patch(scePlayerInvitationDialogTerminate(), 0);
+    checkCommonDialogOwnership_nid_no_patch();
     expect_nid_no_patch(scePlayerInvitationDialogTerminate(), notInitialized);
+    expect_nid_no_patch(sceCommonDialogIsUsed(), 0);
     expect_nid_no_patch(scePlayerInvitationDialogGetStatus(), static_cast<std::int32_t>(None));
     expect_nid_no_patch(scePlayerInvitationDialogGetResult(&result), notInitialized);
 
     expect_nid_no_patch(scePlayerInvitationDialogOpen(&param), notInitialized);
     expect_nid_no_patch(scePlayerInvitationDialogInitialize(), 0);
+    expect_nid_no_patch(sceCommonDialogIsUsed(), 1);
     expect_nid_no_patch(scePlayerInvitationDialogOpen(&param), 0);
     expect_nid_no_patch(scePlayerInvitationDialogGetStatus(), static_cast<std::int32_t>(Running));
     expect_nid_no_patch(scePlayerInvitationDialogUpdateStatus(), static_cast<std::int32_t>(Finished));
     expect_nid_no_patch(scePlayerInvitationDialogTerminate(), 0);
+    expect_nid_no_patch(sceCommonDialogIsUsed(), 0);
 }

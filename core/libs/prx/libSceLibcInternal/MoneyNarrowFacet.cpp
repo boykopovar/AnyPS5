@@ -16,7 +16,7 @@ void APS5_VABI DestroyCharMoneyFacet(GuestLocale::Facet*) {}
 
 void APS5_VABI DeleteCharMoneyFacet(GuestLocale::Facet* self) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainCharMoneyFacet(GuestLocale::Facet* self) {
@@ -53,11 +53,11 @@ std::size_t GetCategory(GuestLocale::Facet** facet, const GuestLocale::FacetVtab
     GuestLocale::Facet* existing = nullptr;
     if (!GuestCopyIn_nid_no_patch(&existing, facet, sizeof(existing))) GuestFault_nid_no_patch(caller);
     if (existing != nullptr) return MonetaryCategory;
-    auto* const object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+    auto* const object = static_cast<GuestLocale::Facet*>(_Znwm_nid_no_patch(sizeof(GuestLocale::Facet)));
     *object = {vtable, 0, 0};
     const GuestArena::HostWrite write(facet, sizeof(*facet));
     if (!GuestCopyOut_nid_no_patch(facet, &object, sizeof(object))) {
-        _ZdlPv_nid_postfix(object);
+        _ZdlPv_nid_no_patch(object);
         GuestFault_nid_no_patch(caller);
     }
     return MonetaryCategory;

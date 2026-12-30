@@ -323,7 +323,7 @@ struct Ctype<char> {
             if (!CopyIn(facet, facetCopy)) GuestFault_nid_no_patch(caller);
             table = facetCopy.classification;
         }
-        if (table == nullptr) table = _Getpctype_nid_postfix();
+        if (table == nullptr) table = _Getpctype_nid_no_patch();
         std::int16_t mask = 0;
         if (!CopyIn(table + static_cast<unsigned char>(character), mask)) GuestFault_nid_no_patch(caller);
         return (mask & MoneySpaceMask) != 0;
@@ -363,7 +363,7 @@ struct Ctype<std::uint16_t> {
             return CtypeSlot<DoIs>(vtable.classificationMethods[0], caller)(facet, MoneySpaceMask, character);
         }
         const int narrowed = _Wctob_nid_postfix(character);
-        return narrowed != -1 && (_Getpctype_nid_postfix()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
+        return narrowed != -1 && (_Getpctype_nid_no_patch()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
     }
 
     void Widen(const char* text, std::size_t count, std::uint16_t* units, bool single, const char* caller) const {
@@ -425,7 +425,7 @@ std::string ParseMoneyField(InputIteratorState<TChar>& first, InputIteratorState
     const Ctype<TChar> ctype(streamCopy, hold, caller);
     ctype.Widen(MoneyAtoms, MoneyAtomCount, units, false, caller);
 
-    const SonyLconv* conventions = localeconv_nid_postfix();
+    const SonyLconv* conventions = localeconv_nid_no_patch();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
     const Text<TChar> currency = WidenAscii<TChar>(conventions->monetary[international ? 1 : 0]);
@@ -619,7 +619,7 @@ void Repeat(GuestLocale::OutputIterator& out, TChar element, std::size_t count, 
 
 template<typename TChar>
 GuestLocale::OutputIterator PutMoneyField(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, const GuestLocale::IosBase& streamCopy, TChar fill, bool negative, Text<TChar> value, TChar zero, const char* caller) {
-    const SonyLconv* conventions = localeconv_nid_postfix();
+    const SonyLconv* conventions = localeconv_nid_no_patch();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
     const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
     const TChar decimalPoint = conventions->monetary[2] != nullptr ? static_cast<TChar>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
@@ -847,7 +847,7 @@ GuestLocale::OutputIterator DoPutLongDouble(GuestLocale::OutputIterator out, boo
     std::size_t exponent = 0;
     for (; 1e35 <= value && exponent < 5000; exponent += 10) value /= 1e10;
     char buffer[40];
-    const int count = sprintf_s_nid_postfix(buffer, sizeof(buffer), "%.0Lf", value);
+    const int count = sprintf_s_nid_no_patch(buffer, sizeof(buffer), "%.0Lf", value);
     if (count < 0) return out;
     const TChar zero = WidenStreamText<TChar>(streamCopy, MoneyAtoms, 1, true, caller)[0];
     Text<TChar> digits = WidenStreamText<TChar>(streamCopy, buffer, static_cast<std::size_t>(count), false, caller);
