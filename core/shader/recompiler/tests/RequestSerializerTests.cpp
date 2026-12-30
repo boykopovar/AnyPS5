@@ -2366,10 +2366,30 @@ void VerifyTargetOptionsField() {
     }
 }
 
+void VerifyCoherentBufferAtomicsField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const auto plain = serializer.Serialize(RecompileRequest{});
+    for (const bool atomics : {false, true}) {
+        for (const bool wave32 : {false, true}) {
+            RecompileRequest request{};
+            request.target.coherentBufferAtomics = atomics;
+            request.target.pixelWave32Subgroups = wave32;
+            const auto encoded = serializer.Serialize(request);
+            Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (atomics || wave32));
+            Require((encoded == plain) == (!atomics && !wave32));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.coherentBufferAtomics == atomics && replay.request.target.pixelWave32Subgroups == wave32);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     VerifyTargetOptionsField();
+    VerifyCoherentBufferAtomicsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
