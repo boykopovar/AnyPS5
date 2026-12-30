@@ -138,7 +138,7 @@ private:
 bool ClearWorkMemory(void* workMemory, std::size_t size) {
     const auto address = reinterpret_cast<std::uintptr_t>(workMemory);
     if (address == 0 || size > UINTPTR_MAX - address) return false;
-    const std::array<std::byte, 0x10000> zeros{};
+    static constexpr std::array<std::byte, 0x10000> zeros{};
     for (std::size_t done = 0; done < size;) {
         const std::size_t step = std::min(zeros.size(), size - done);
         if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address + done), zeros.data(), step)) return false;
