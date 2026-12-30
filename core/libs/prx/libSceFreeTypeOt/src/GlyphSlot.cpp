@@ -8,6 +8,7 @@
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -41,18 +42,18 @@ GuestMemoryRec* FaceMemory(const GuestGlyphSlotRec& slot, const char* function) 
 }
 
 struct BitmapRelease {
-    static inline thread_local const BitmapRelease* active = nullptr;
+    using Active = HostThreadSlot<const BitmapRelease*, struct BitmapReleaseTag>;
     const GuestGlyphSlotRec* slot;
     const BitmapRelease* previous;
 
-    explicit BitmapRelease(const GuestGlyphSlotRec* target) : slot(target), previous(active) { active = this; }
-    ~BitmapRelease() { active = previous; }
+    explicit BitmapRelease(const GuestGlyphSlotRec* target) : slot(target), previous(Active::Get()) { Active::Set(this); }
+    ~BitmapRelease() { Active::Set(previous); }
     BitmapRelease(const BitmapRelease&) = delete;
     BitmapRelease& operator=(const BitmapRelease&) = delete;
 };
 
 bool FreeOwned(GuestMemoryRec* memory, GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& guestSlot, std::uint8_t* replacement) {
-    for (auto* release = BitmapRelease::active; release; release = release->previous) {
+    for (auto* release = BitmapRelease::Active::Get(); release; release = release->previous) {
         if (release->slot == slot) return false;
     }
     const int savedErrno = errno;
