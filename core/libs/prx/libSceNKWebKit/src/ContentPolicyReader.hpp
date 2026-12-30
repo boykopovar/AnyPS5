@@ -89,9 +89,11 @@ struct SourceList {
     std::vector<Digest> digests;
     bool allowsStar{};
     bool allowsSelf{};
-    bool allowsInline{};
+    bool hasUnsafeInline{};
     bool allowsUnsafeHashes{};
     bool isStrictDynamic{};
+
+    bool AllowsInline() const { return hasUnsafeInline && nonces.empty() && digests.empty(); }
 };
 
 struct Policy : WtfAbi::FastAllocated {

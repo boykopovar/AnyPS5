@@ -282,7 +282,7 @@ private:
         if (hasLaterKeywords && text.SkipWord("'strict-dynamic'") && mayBeStrictDynamic()) {
             m_list.isStrictDynamic = true;
             m_list.allowsSelf = false;
-            m_list.allowsInline = false;
+            m_list.hasUnsafeInline = false;
             return noHost;
         }
         if (text.SkipWord("'self'")) {
@@ -290,7 +290,7 @@ private:
             return noHost;
         }
         if (text.SkipWord("'unsafe-inline'")) {
-            m_list.allowsInline = !m_list.isStrictDynamic;
+            m_list.hasUnsafeInline = !m_list.isStrictDynamic;
             return noHost;
         }
         if (text.SkipWord("'unsafe-eval'")) return noHost;

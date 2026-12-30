@@ -219,7 +219,7 @@ Answer PolicySet::AllowsEarlyScript(const Address& address, std::u16string_view 
     const bool isBefore616 = ProgramWebKitVersion() != WebKitVersion::V616;
     return askEnforced(ScriptElementDirectives, [&](const SourceList& list) {
         if (HasDigestOf(list, content) || HasNonce(list, nonce)) return Answer::Allowed;
-        if (address.isEmpty) return AnswerOf(!isBefore616 && list.allowsInline);
+        if (address.isEmpty) return AnswerOf(!isBefore616 && list.AllowsInline());
         return isBefore616 || !list.isStrictDynamic ? match(list, address) : Answer::Blocked;
     });
 }
@@ -227,22 +227,22 @@ Answer PolicySet::AllowsEarlyScript(const Address& address, std::u16string_view 
 bool PolicySet::AllowsInlineScript(std::u16string_view nonce, std::string_view content) const {
     if (ProgramWebKitVersion() == WebKitVersion::V610) return allowsInlineBefore613(ScriptDirectives, nonce, content);
     if (ChecksScriptsEarly()) return true;
-    return askEnforced(ScriptElementDirectives, [&](const SourceList& list) { return AnswerOf(list.allowsInline || HasNonce(list, nonce) || HasDigestOf(list, content)); }) == Answer::Allowed;
+    return askEnforced(ScriptElementDirectives, [&](const SourceList& list) { return AnswerOf(list.AllowsInline() || HasNonce(list, nonce) || HasDigestOf(list, content)); }) == Answer::Allowed;
 }
 
 bool PolicySet::AllowsHandler(std::string_view content) const {
-    return askEnforced(ScriptAttributeDirectives, [&](const SourceList& list) { return AnswerOf(list.allowsInline || (list.allowsUnsafeHashes && HasDigestOf(list, content))); }) == Answer::Allowed;
+    return askEnforced(ScriptAttributeDirectives, [&](const SourceList& list) { return AnswerOf(list.AllowsInline() || (list.allowsUnsafeHashes && HasDigestOf(list, content))); }) == Answer::Allowed;
 }
 
 bool PolicySet::AllowsStyleElement(std::u16string_view nonce, std::string_view content) const {
     if (ProgramWebKitVersion() == WebKitVersion::V610) return allowsInlineBefore613(StyleDirectives, nonce, content);
-    return askEnforced(StyleElementDirectives, [&](const SourceList& list) { return AnswerOf(list.allowsInline || HasNonce(list, nonce) || HasDigestOf(list, content)); }) == Answer::Allowed;
+    return askEnforced(StyleElementDirectives, [&](const SourceList& list) { return AnswerOf(list.AllowsInline() || HasNonce(list, nonce) || HasDigestOf(list, content)); }) == Answer::Allowed;
 }
 
 bool PolicySet::AllowsStyleAttribute(std::u16string_view nonce, std::string_view content) const {
     const bool isBefore613 = ProgramWebKitVersion() == WebKitVersion::V610;
     return askEnforced(StyleAttributeDirectives, [&](const SourceList& list) {
-        if (list.allowsInline) return Answer::Allowed;
+        if (list.AllowsInline()) return Answer::Allowed;
         return AnswerOf(!isBefore613 && (HasNonce(list, nonce) || (list.allowsUnsafeHashes && HasDigestOf(list, content))));
     }) == Answer::Allowed;
 }
@@ -288,7 +288,7 @@ bool PolicySet::allowsInlineBefore613(Directives directives, std::u16string_view
     };
     constexpr std::array algorithms = {DigestAlgorithm::Sha256, DigestAlgorithm::Sha384, DigestAlgorithm::Sha512};
     if (allowsNonce(directives, nonce) || (!content.empty() && std::ranges::any_of(algorithms, allowsDigest))) return true;
-    return allows([](const SourceList& list) { return list.allowsInline; });
+    return allows([](const SourceList& list) { return list.AllowsInline(); });
 }
 
 bool PolicySet::allowsNonce(Directives directives, std::u16string_view nonce) const {
