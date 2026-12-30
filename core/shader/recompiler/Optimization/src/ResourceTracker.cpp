@@ -2080,7 +2080,7 @@ private:
         }
         const auto load = value->Opcode();
         const bool wide = load == IrOpcode::LoadBufferU32x2 || load == IrOpcode::LoadBufferU32x3 || load == IrOpcode::LoadBufferU32x4;
-        if ((wide != extracted) || (!wide && load != IrOpcode::LoadBufferU32) || value->ArgumentCount() != 5u) {
+        if ((wide != extracted) || (!wide && load != IrOpcode::LoadBufferU32) || value->ArgumentCount() != 6u) {
             return false;
         }
         read.load = value;
@@ -2235,7 +2235,7 @@ private:
         plan.loaded = &m_builder.Constant(1u);
         IrValue* enabled = reads[0].written;
         for (const auto& read : reads) {
-            IrValue* exec = read.load->Argument(4)->Resolve();
+            IrValue* exec = read.load->Argument(5)->Resolve();
             if (enabled == nullptr) {
                 enabled = exec;
             } else if (enabled != exec) {
