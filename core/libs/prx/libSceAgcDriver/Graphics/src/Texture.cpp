@@ -11070,6 +11070,43 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
         return storedPages(written, walked);
     };
+    const auto wordsAround = [&](const GuestRanges& ranges, std::size_t index) {
+        constexpr std::uint64_t word = sizeof(std::uint64_t);
+        const auto [from, to] = ranges[index];
+        const auto before = std::max(from / word * word, index == 0 ? descriptor.baseAddress : ranges[index - 1].second);
+        const auto after = std::min((to + word - 1) / word * word, index + 1 == ranges.size() ? descriptor.baseAddress + guestBytes : ranges[index + 1].first);
+        return std::pair{before, after};
+    };
+    const auto readWordsAround = [&] {
+        for (std::size_t index = 0; index < stores.size(); ++index) {
+            const auto [before, after] = wordsAround(stores, index);
+            for (const auto& [from, to] : {std::pair{before, stores[index].first}, std::pair{stores[index].second, after}}) {
+                if (from == to) continue;
+                std::array<std::byte, sizeof(std::uint64_t)> guest{};
+                const auto now = std::span(guest).first(static_cast<std::size_t>(to - from));
+                const auto held = std::span(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), now.size());
+                GuestMemory::ReadCommitted(from, now);
+                if (std::ranges::equal(now, held)) continue;
+                std::ranges::copy(now, held.begin());
+                skippedLayer[static_cast<std::size_t>((from - descriptor.baseAddress) / trackedLayerBytes)] = true;
+            }
+        }
+    };
+    const auto sharedPagesChanged = [&](const GuestRanges& ranges) {
+        constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+        GuestRanges changed;
+        for (std::size_t index = 0; index < ranges.size(); ++index) {
+            const auto [from, to] = wordsAround(ranges, index);
+            for (auto at = from; at < to;) {
+                const auto begin = at / page * page;
+                const auto stop = std::min(to, begin + page);
+                const auto held = std::span<const std::byte>(original).subspan(static_cast<std::size_t>(at - descriptor.baseAddress), static_cast<std::size_t>(stop - at));
+                if (stop - at < page && !GuestMemory::EqualsCommittedUnsynced(at, held)) appendRange(changed, begin, begin + page);
+                at = stop;
+            }
+        }
+        return changed;
+    };
     const auto storesLeft = [&] {
         const auto left = leaveWritten(writtenSinceWalk(firstStored, lastStored));
         leftToGuest.insert(leftToGuest.end(), left.begin(), left.end());
@@ -11095,6 +11132,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         return false;
     };
     if (!storesLeft()) return;
+    readWordsAround();
     DeviceBuffer linear(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     DeviceBuffer tiled(context, original.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     Buffer host(context, original.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -11185,7 +11223,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         const auto last = std::find_if(next, pieces.cend(), [&](const auto& piece) { return piece.first >= end; });
         const GuestRanges held(next, last);
         next = last;
-        const auto late = writtenSinceWalk(std::max(begin, firstStored), std::min(end, lastStored));
+        auto late = writtenSinceWalk(std::max(begin, firstStored), std::min(end, lastStored));
+        const auto changed = sharedPagesChanged(held);
+        late.insert(late.end(), changed.begin(), changed.end());
+        std::sort(late.begin(), late.end());
         written.insert(written.end(), late.begin(), late.end());
         for (const auto& [from, to] : outsideOf(held, late)) {
             const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);

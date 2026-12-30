@@ -28,6 +28,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -50,6 +51,7 @@ constexpr std::size_t TargetBytes = std::size_t{Width} * Height * 16u;
 constexpr std::size_t RowBytes = std::size_t{Width} * 16u;
 constexpr std::uint32_t Drawn = Width / 2u;
 constexpr std::uint32_t Rgba32FloatInfo = 0x8738u;
+constexpr std::uint32_t Rgba8UnormInfo = 0x28028u;
 constexpr std::uint32_t LinearAttrib3 = 0x09000000u;
 constexpr std::uint32_t Float32AbgrExport = 9;
 
@@ -146,23 +148,23 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::size_t offset = 0, std::uint32_t info = Rgba32FloatInfo, std::uint32_t height = Height) {
     AgcDriver::Registers cx;
-    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x318] = static_cast<std::uint32_t>((block.Address() + offset) >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Rgba32FloatInfo;
+    cx[0x31c] = info;
     cx[0x31d] = 0;
     cx[0x323] = 0;
     cx[0x324] = 0;
-    cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
+    cx[0x3b0] = ((Width - 1u) << 14u) | (height - 1u);
     cx[0x3b8] = LinearAttrib3;
-    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    cx[0x390] = static_cast<std::uint32_t>((block.Address() + offset) >> 40u);
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     color.exportIndex = 0;
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode, std::uint32_t scissorWidth) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode, VkRect2D scissor, std::uint32_t height = Height) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -206,11 +208,11 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.colors = {color};
     state.color = color;
     state.hasColorTarget = true;
-    state.renderExtent = {Width, Height};
+    state.renderExtent = {Width, height};
     state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
+    state.viewport = {0, static_cast<float>(height), static_cast<float>(Width), -static_cast<float>(height), 0, 1};
     state.negativeOneToOne = false;
-    state.scissor = {{0, 0}, {scissorWidth, Height}};
+    state.scissor = scissor;
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.blends = {blend};
@@ -236,7 +238,7 @@ Outcome Run(AgcDriver::VulkanDevice& device, bool watched, bool seeded, bool hoo
     if (AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes) == nullptr) return Outcome::Skipped;
     const auto color = DecodeTarget(block);
     Require(color.tileMode == AgcDriver::Graphics::ColorTileMode::Linear && color.bytes == TargetBytes, "the target is not a linear R32G32B32A32 target");
-    Draw(device, color, Program(0, false), Width);
+    Draw(device, color, Program(0, false), {{0, 0}, {Width, Height}});
     const auto* recorder = AgcDriver::Graphics::Recorder::Active();
     Require(recorder != nullptr && !recorder->Idle(), "the draw into an imported linear target waited for the GPU instead of being recorded");
     device.WaitIdle();
@@ -252,7 +254,7 @@ Outcome Run(AgcDriver::VulkanDevice& device, bool watched, bool seeded, bool hoo
     if (seeded) {
         for (std::uint32_t y = 0; y < Height; ++y) std::memset(block.data + y * RowBytes, 0x5a, Drawn * 16u);
     }
-    Draw(device, color, Program(1, true), Drawn);
+    Draw(device, color, Program(1, true), {{0, 0}, {Drawn, Height}});
     if (leaveWatch) {
         AgcDriver::GuestMemory::Unwatch(block.Address(), block.bytes);
         Require(!AgcDriver::GuestMemory::Watched(block.Address(), TargetBytes), name + ": the drawn target's memory is still write-watched");
@@ -283,6 +285,60 @@ Outcome Run(AgcDriver::VulkanDevice& device, bool watched, bool seeded, bool hoo
     return wrongGpu == 0 && wrongCpu == 0 ? Outcome::Kept : Outcome::Lost;
 }
 
+constexpr std::size_t PageBytes = 4096;
+constexpr std::size_t EdgeOffset = PageBytes / 2u;
+constexpr std::size_t EdgePitch = std::size_t{Width} * 4u;
+constexpr std::uint32_t EdgeHeight = 64;
+constexpr std::size_t EdgeBytes = EdgePitch * EdgeHeight;
+constexpr std::uint64_t OldPointer = 0x309764a70u;
+
+struct EdgeWrite {
+    const char* name;
+    std::size_t offset;
+    std::uint64_t value;
+};
+constexpr std::array<EdgeWrite, 3> EdgeWrites{{
+    {"a pointer across the left edge", 3 * EdgePitch, 0x309880010u},
+    {"a pointer across the right edge", 4 * EdgePitch - sizeof(std::uint64_t), 0x409764a70u},
+    {"a pointer in one row", (EdgeHeight - 5u) * EdgePitch + 64u, 0x309880010u},
+}};
+std::uint8_t* edgeWord = nullptr;
+std::uint64_t edgeValue = 0;
+
+void GuestWritesAtEdge(std::uint64_t, std::size_t) {
+    if (edgeWord != nullptr) *reinterpret_cast<volatile std::uint64_t*>(std::exchange(edgeWord, nullptr)) = edgeValue;
+}
+
+bool RunAtEdge(AgcDriver::VulkanDevice& device, const EdgeWrite& write) {
+    using AgcDriver::Graphics::StorageTexture;
+    Block block(std::size_t{16} * BlockBytes, true);
+    std::fill(block.data, block.data + block.bytes, std::uint8_t{0});
+    auto* target = block.data + EdgeOffset;
+    std::memcpy(target + write.offset, &OldPointer, sizeof(OldPointer));
+    if (AgcDriver::Graphics::HostImportFor(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), block.Address(), block.bytes) == nullptr) return true;
+    const auto color = DecodeTarget(block, EdgeOffset, Rgba8UnormInfo, EdgeHeight);
+    Require(color.tileMode == AgcDriver::Graphics::ColorTileMode::Linear && color.bytes == EdgeBytes, "the target is not a linear R8G8B8A8 target");
+    const auto page = (EdgeOffset + write.offset) / PageBytes;
+    std::vector<std::uint8_t> expected(block.data, block.data + block.bytes);
+    std::memcpy(expected.data() + EdgeOffset + write.offset, &write.value, sizeof(write.value));
+    for (std::size_t at = 0; at < EdgeBytes; ++at) {
+        const auto x = at % EdgePitch / 4u;
+        const bool green = at % 4u == 1u;
+        if ((EdgeOffset + at) / PageBytes != page && x >= 1u && x < Width - 1u && !(green && at < EdgePitch)) expected[EdgeOffset + at] = 0xff;
+    }
+    Draw(device, color, Program(0, true), {{1, 0}, {Width - 2u, EdgeHeight}}, EdgeHeight);
+    edgeWord = target + write.offset;
+    edgeValue = write.value;
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesAtEdge);
+    StorageTexture::FlushPending(color.address, EdgeBytes, nullptr, "idle");
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
+    Require(edgeWord == nullptr, "the drawn target was not stored from the CPU");
+    std::array<std::size_t, 2> wrong{};
+    for (std::size_t at = 0; at < expected.size(); ++at) wrong[at / PageBytes == page ? 0 : 1] += block.data[at] == expected[at] ? 0u : 1u;
+    std::printf("linear target CPU writes, %s during the GPU copy of a store: %zu wrong bytes in its page, %zu in the others\n", write.name, wrong[0], wrong[1]);
+    return wrong[0] == 0 && wrong[1] == 0;
+}
+
 }
 
 int main() {
@@ -310,6 +366,10 @@ int main() {
             return VulkanTestSkipped;
         }
         Require(kept, "a drawn linear target's store lost the drawn half or the CPU's later stores to the other half");
+        if (AgcDriver::GuestMemory::WriteWatched()) {
+            for (const auto& write : EdgeWrites) kept = RunAtEdge(*device, write) && kept;
+        }
+        Require(kept, "the store of a drawn rectangle kept image rows in a page the guest wrote during its GPU copy");
         std::puts("linear target CPU write tests passed");
         return 0;
     } catch (const std::exception& error) {
