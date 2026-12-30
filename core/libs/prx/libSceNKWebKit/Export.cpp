@@ -14049,10 +14049,6 @@ int APS5_VABI _ZN7WebCore17FullscreenManager27setFullscreenControlsHiddenEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore17HTMLAnchorElement4textEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore17HTMLAnchorElement7relListEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20638,10 +20634,6 @@ int APS5_VABI _ZNK7WebCore15HTMLAreaElement12imageElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore15HTMLBaseElement4hrefEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore15HTMLFormElement12autocompleteEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20658,15 +20650,7 @@ int APS5_VABI _ZNK7WebCore15HTMLFormElement6methodEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore15HTMLLinkElement11crossOriginEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore15HTMLLinkElement2asEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore15HTMLLinkElement3relEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20989,10 +20973,6 @@ int APS5_VABI _ZNK7WebCore16HTMLStyleElement8disabledEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore16HTMLTitleElement4textEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore16HTMLVideoElement10videoWidthEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21072,14 +21052,6 @@ int APS5_VABI _ZNK7WebCore17FullscreenManager27areFullscreenControlsHiddenEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore17HTMLAnchorElement4hrefEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLAnchorElement6originEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore17HTMLLegendElement4formEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21109,10 +21081,6 @@ int APS5_VABI _ZNK7WebCore17HTMLOptionElement5valueEv() {
 }
 
 int APS5_VABI _ZNK7WebCore17HTMLPlugInElement12pluginWidgetENS0_19PluginLoadingPolicyE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLScriptElement11crossOriginEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 

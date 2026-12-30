@@ -188,14 +188,16 @@ bool IsEmpty(const WtfAbi::URL& url) {
     return !url.impl || !url.impl->length;
 }
 
-bool IsValid(const WtfAbi::URL& url) {
-    return (url.bits & 1) != 0;
-}
-
 OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding = nullptr) {
     OwnedUrl result;
     _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
     return result;
+}
+
+const void* UrlEncodingOf(const Document& document) {
+    if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
+    const LoadedPage* page = LoadedPageOf(document);
+    return page ? QueryEncodingOf(UnitsOf(page->encoding.impl)) : nullptr;
 }
 
 bool IsBaseUrlSchemeAllowed(const WtfAbi::URL& url) {
@@ -366,10 +368,14 @@ void SetBaseElementUrl(Document& document, const String& href) {
 OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8Forced) {
     if (!url.impl) return OwnedUrl();
     RequireNoFrame(document, "WebCore::Document::parentDocument");
-    if (document.decoder && !isUtf8Forced) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
+    const void* encoding = isUtf8Forced ? nullptr : UrlEncodingOf(document);
     if (UnsupportedStateOf(document).isBaseUrlUnknown) NotImplemented_nid_no_patch("WebCore::ContentSecurityPolicy::allowBaseURI");
-    const LoadedPage* page = isUtf8Forced ? nullptr : LoadedPageOf(document);
-    return ParseUrl(document.baseURL, url, page ? QueryEncodingOf(UnitsOf(page->encoding.impl)) : nullptr);
+    return ParseUrl(document.baseURL, url, encoding);
+}
+
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url) {
+    RequireNoFrame(document, "WebCore::Document::fallbackBaseURL");
+    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, UrlEncodingOf(document));
 }
 
 SecurityOrigin& SecurityOriginOf(const Document& document) {
