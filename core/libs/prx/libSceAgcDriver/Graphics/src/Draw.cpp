@@ -5450,7 +5450,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (stencilAttachment) {
         Require(std::ranges::count_if(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->stencilAttachmentExport; }) == 1 && shaders.back().stage == ShaderRecompiler::ShaderStage::Fragment && shaders.back().program->stencilAttachmentExport, "stencil attachment export requires exactly one fragment stage");
         ValidateStencilAttachment(context, state);
-        Require(!state.stencilOperandExported || (!draw.indirect && draw.instanceCount == 1u && draw.indexCount == 3u && (state.rectList || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)), "a stencil add or subtract of an exported value needs a direct draw of one triangle or rectangle");
+        Require(!state.stencilOperandExported || (!draw.indirect && draw.instanceCount == 1u && draw.indexCount == 3u && state.polygonMode == VK_POLYGON_MODE_FILL && (state.rectList || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)), "a stencil add or subtract of an exported value needs a direct draw of one filled triangle or rectangle");
         prepared.passAttachments = false;
         recipeOut = nullptr;
     }

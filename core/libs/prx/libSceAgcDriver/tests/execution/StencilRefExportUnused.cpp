@@ -78,6 +78,7 @@ struct DrawOptions {
     std::uint32_t primitive = 4;
     std::uint32_t vertices = 3;
     std::uint32_t instances = 1;
+    std::uint32_t raster = 0x240u;
 };
 
 std::vector<std::uint32_t> Draw(std::span<const std::uint32_t> pixelCode = PixelCode, const DrawOptions& options = {}) {
@@ -90,7 +91,7 @@ std::vector<std::uint32_t> Draw(std::span<const std::uint32_t> pixelCode = Pixel
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
-        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, options.raster}, {0x280, 0x80008}, {0x281, 0x80008}, {0x282, 8},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, 9}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
@@ -271,7 +272,7 @@ constexpr std::uint32_t AddClamp(std::uint32_t value, std::uint32_t operand) { r
 constexpr std::uint32_t SubtractWrap(std::uint32_t value, std::uint32_t operand) { return (value - operand) & 0xffu; }
 constexpr std::uint32_t SubtractClamp(std::uint32_t value, std::uint32_t operand) { return value - std::min(value, operand); }
 
-constexpr std::array<CombineCase, 14> CombineCases{{
+constexpr std::array<CombineCase, 16> CombineCases{{
     {"combine-add-wrap", 0x80080u, 240u, AddWrap},
     {"combine-add-clamp", 0x50050u, 240u, AddClamp},
     {"combine-subtract-wrap", 0x90090u, 20u, SubtractWrap},
@@ -282,8 +283,10 @@ constexpr std::array<CombineCase, 14> CombineCases{{
     {"combine-rectangle", 0x80080u, 240u, AddWrap},
     {"combine-scissor", 0x80080u, 240u, AddWrap},
     {"combine-depth-fail", 0x80080u, 240u, AddWrap},
-    {"combine-two-instances", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one triangle or rectangle"},
-    {"combine-two-triangles", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one triangle or rectangle"},
+    {"combine-two-instances", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-two-triangles", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-line-polygon", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-point-polygon", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
     {"combine-partial-mask", 0x80080u, 240u, AddWrap, 1u, "the same full-byte pass operation"},
     {"combine-split-faces", 0x90080u, 240u, AddWrap, 1u, "the same full-byte pass operation"},
 }};
@@ -314,6 +317,8 @@ void StencilCombineExport(const CombineCase& selected) {
     if (selected.name == "combine-scissor") options.scissorRight = 32u;
     if (selected.name == "combine-two-instances") options.instances = 2u;
     if (selected.name == "combine-two-triangles") options.vertices = 6u;
+    if (selected.name == "combine-line-polygon") options.raster = 0x128u;
+    if (selected.name == "combine-point-polygon") options.raster = 0x8u;
     if (selected.name == "combine-partial-mask") options.front = options.back = 0x007fff25u;
     if (selected.name == "combine-split-faces") options.depthControl |= 0x700080u;
     if (afterReplace) {
