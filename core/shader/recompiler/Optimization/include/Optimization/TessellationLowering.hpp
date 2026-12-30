@@ -3,6 +3,7 @@
 
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "Optimization/TessellationRefusal.hpp"
 #include "Recompiler.hpp"
 
 namespace ShaderRecompiler {
