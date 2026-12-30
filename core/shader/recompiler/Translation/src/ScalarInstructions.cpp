@@ -135,6 +135,7 @@ bool TranslationContext::emitScalar(const RdnaInstruction& inst) {
         return true;
     }
     case RdnaOpcode::SWaitcnt:
+        if (coherentBufferAtomics && (inst.rawWords[0] >> 23u) == 0x177u) (void)ir.Emit(IrOpcode::GuestRelease, IrType::Void, {});
         emitWaitcnt((inst.rawWords[0] >> 23u) == 0x177u);
         return true;
     case RdnaOpcode::SAndSaveexecB32:

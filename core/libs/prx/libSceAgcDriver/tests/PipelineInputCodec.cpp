@@ -1259,6 +1259,7 @@ int main() try {
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckRecordedOptionalTarget("coherentBufferAtomics", &ShaderRecompiler::SpirvTarget::coherentBufferAtomics);
     CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);

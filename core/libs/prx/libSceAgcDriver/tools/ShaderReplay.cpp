@@ -180,6 +180,7 @@ bool g_spannedShuffleThroughMemory = false;
 bool g_twoLaneSpanReadInline = false;
 bool g_inlineNanRepairs = false;
 bool g_shaderInt16 = false;
+bool g_coherentBufferAtomics = false;
 bool g_code = false;
 bool g_float16WidenNans = false;
 bool g_float16NarrowNans = false;
@@ -250,6 +251,7 @@ bool Replay(const std::filesystem::path& path) {
     }
     if (g_float16WidenNans) request.request.target.float16WidenNans = true;
     if (g_float16NarrowNans) request.request.target.float16NarrowNans = true;
+    if (g_coherentBufferAtomics) request.request.target.coherentBufferAtomics = true;
     if (g_unpreservedF16F64Denorms || g_coupledF16F64Denorms) {
         request.request.target.float16DenormPreserve = g_coupledF16F64Denorms;
         request.request.target.float64DenormPreserve = g_coupledF16F64Denorms;
@@ -439,7 +441,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (field 32390 of request version 106); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] [--coherent-buffer-atomics] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (field 32390 of request version 106); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
         return 2;
     }
     int failures = 0;
@@ -519,6 +521,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--f16-host-nans") {
             g_f16HostNans = true;
+            continue;
+        }
+        if (arguments[i] == "--coherent-buffer-atomics") {
+            g_coherentBufferAtomics = true;
             continue;
         }
         if (arguments[i] == "--spanned-shuffle-memory") {

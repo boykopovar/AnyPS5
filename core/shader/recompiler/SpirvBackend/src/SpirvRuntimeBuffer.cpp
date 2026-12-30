@@ -592,12 +592,14 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     auto& state = context.state;
     auto access = directAccess(context, instruction, false, !context.Memory(instruction).coherent);
     const auto index = directWordIndex(state, access, address);
+    const bool atomic = state.coherentBufferAtomics && context.Memory(instruction).coherent;
+    const bool selectable = !atomic && LoadsSelectable(state, access);
     const bool aligned = AlignsRawDwordAddress(context, instruction) || context.Memory(instruction).kind == ResourceKind::ScalarBuffer;
     const auto load = [&](std::uint32_t word) {
         const auto value = state.module.AllocateId();
         const auto pointer = EmitMemoryElementPointer(state, access, word);
         static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
-        if (access.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
+        if (atomic || (access.memoryAccess != 0u && atomicLoads)) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
         else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access.memoryAccess);
         else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
         return value;
@@ -610,7 +612,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
         }
         return value;
     };
-    const bool exact = state.exactRobustLoads && LoadsSelectable(state, access);
+    const bool exact = state.exactRobustLoads && selectable;
     if (range != nullptr) {
         const auto word = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address, ConstantU32(state, 2u));
         if (exact) {
@@ -629,7 +631,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
         }
         const auto bounds = EmitMemoryElementInBounds(state, access, index);
         const auto inBounds = enable != 0u ? both(state, enable, bounds) : bounds;
-        if (!LoadsSelectable(state, access)) {
+        if (!selectable) {
             return EmitValueOrZeroIfCondition(state, inBounds, [&] { return extractBits(load(index)); });
         }
         const auto lowIndex = GuardedElementIndex(state, access, inBounds, index);
@@ -665,7 +667,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
         const auto high = EmitValueOrZero(state, spans, Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(highIndex), highShift));
         return combine(low, high);
     }
-    if (!LoadsSelectable(state, access)) {
+    if (!selectable) {
         return EmitValueOrZeroIfCondition(state, inBounds, [&] {
             const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(index), shift);
             const auto high = EmitValueOrZeroIfCondition(state, spans, [&] { return Binary(state, spv::OpShiftLeftLogical, TypeU32(state), load(next), highShift); });
@@ -725,7 +727,8 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
     const auto unaligned = nonzero(state, misalignment);
     const auto next = EmitAddU32(state, index, ConstantU32(state, 1u));
     const auto last = Select(state, u32, unaligned, next, index);
-    const auto bytes = bits != 32u ? byteBuffers(state) : 0u;
+    const bool atomic = state.coherentBufferAtomics && context.Memory(instruction).coherent;
+    const auto bytes = bits != 32u && !atomic ? byteBuffers(state) : 0u;
     if (bytes != 0u) {
         const auto element = state.bufferElementOverride != 0u ? state.bufferElementOverride : ConstantU32(state, ResourceForDescriptor(state, DescriptorBindingKind::Buffers, context.Memory(instruction).resource));
         const auto block = state.module.AllocateId();
@@ -777,14 +780,15 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
     }
     const auto store = [&](std::uint32_t word) {
         const auto pointer = EmitMemoryElementPointer(state, access, word);
-        if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, pointer, value, access.memoryAccess);
+        if (atomic) state.module.AddFunction(spv::OpAtomicStore, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), value);
+        else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, pointer, value, access.memoryAccess);
         else state.module.AddFunction(spv::OpStore, pointer, value);
     };
     const auto unalignedStore = [&] { split(index, next, Binary(state, spv::OpShiftLeftLogical, u32, misalignment, ConstantU32(state, 3u)), ConstantU32(state, 0xffffffffu), value); };
     if (enable != 0u) {
         const auto inBounds = both(state, enable, EmitMemoryElementInBounds(state, access, last));
         EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), [&] {
-            if (LoadsSelectable(state, access)) store(GuardedElementIndex(state, access, inBounds, index));
+            if (!atomic && LoadsSelectable(state, access)) store(GuardedElementIndex(state, access, inBounds, index));
             else EmitIfCondition(state, inBounds, [&] { store(index); });
         });
         EmitIfCondition(state, unaligned, [&] { EmitIfCondition(state, inBounds, unalignedStore); });
@@ -1582,7 +1586,7 @@ struct CoherentPair {
 std::optional<CoherentPair> coherentPair(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
-    if (components != 2u || !memory.coherent || memory.gpuDescriptor || memory.dataBits != 32u || state.storageBufferU64Variable == 0u) return std::nullopt;
+    if (components != 2u || !memory.coherent || memory.gpuDescriptor || memory.dataBits != 32u || state.storageBufferU64Variable == 0u || state.coherentBufferAtomics) return std::nullopt;
     const auto low = address(context, instruction, resource, 0u, 4u);
     const auto high = address(context, instruction, resource, 4u, 4u, true);
     const auto wide = directAccess(context, instruction, true);
