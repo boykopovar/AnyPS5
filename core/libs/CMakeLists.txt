@@ -706,8 +706,9 @@ if(BUILD_TESTING)
         endif()
         set(public_header_manifest "${CMAKE_CURRENT_BINARY_DIR}/public_headers.json")
         add_test(NAME public_headers COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --audit-only --manifest "${public_header_manifest}")
-        set_tests_properties(public_headers PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE FIXTURES_SETUP public_headers_manifest)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --audit-only
+            --compiler ${CMAKE_CXX_COMPILER} ${public_header_compiler_args} --manifest "${public_header_manifest}")
+        set_tests_properties(public_headers PROPERTIES TIMEOUT 300 FIXTURES_SETUP public_headers_manifest)
         set(public_header_batch_count 64)
         math(EXPR public_header_last_batch "${public_header_batch_count} - 1")
         foreach(batch RANGE 0 ${public_header_last_batch})
