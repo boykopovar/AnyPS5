@@ -72,6 +72,22 @@ static void ConstructsEmpty() {
     }
 }
 
+static void ReleasesAtoms() {
+    const auto* host = reinterpret_cast<const unsigned char*>("atom.example");
+    CustomHeaderFields fields;
+    fields.thirdPartyDomains.append(_ZN3WTF14AtomStringImpl3addEPKhj(host, 12));
+    Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(host, 12).impl);
+    const CustomHeaderFields none;
+    _ZN7WebCore18CustomHeaderFieldsaSERKS0_(&fields, &none);
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(host, 12).impl);
+
+    alignas(CustomHeaderFields) unsigned char storage[sizeof(CustomHeaderFields)];
+    auto* destroyed = new (storage) CustomHeaderFields;
+    destroyed->thirdPartyDomains.append(_ZN3WTF14AtomStringImpl3addEPKhj(host, 12));
+    _ZN7WebCore18CustomHeaderFieldsD2Ev(destroyed);
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(host, 12).impl);
+}
+
 static void CopiesIndependently() {
     CustomHeaderFields original;
     Fill(original);
@@ -333,7 +349,7 @@ static void GuestPointers() {
     Require(aliasedSubstring.header.refCount == 4);
     Require(std::memcmp(aliasedBefore, aliasedRaw, sizeof(aliasedRaw)) == 0);
 
-    NKWebKit::WtfAbi::StringImpl invalidFlagsImpl{2, 4, sampleChars, 4u | 16u};
+    NKWebKit::WtfAbi::StringImpl invalidFlagsImpl{2, 4, sampleChars, 4u | 32u};
     NKWebKit::WtfAbi::StringImpl* invalidFlagsBuf = &invalidFlagsImpl;
     alignas(CustomHeaderFields) unsigned char invalidFlagsRaw[sizeof(CustomHeaderFields)]{};
     void* invalidFlagsPtr = &invalidFlagsBuf;
@@ -343,6 +359,12 @@ static void GuestPointers() {
     Require(ThrowsNotImplemented([&] { _ZN7WebCore18CustomHeaderFieldsD2Ev(reinterpret_cast<CustomHeaderFields*>(invalidFlagsRaw)); },
         "_ZN7WebCore18CustomHeaderFieldsD2Ev"));
     Require(invalidFlagsImpl.refCount == 2);
+    invalidFlagsImpl.hashAndFlags = 4u | 16u;
+    invalidFlagsImpl.data = pages.Guard();
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore18CustomHeaderFieldsD2Ev(reinterpret_cast<CustomHeaderFields*>(invalidFlagsRaw)); },
+        "_ZN7WebCore18CustomHeaderFieldsD2Ev"));
+    Require(invalidFlagsImpl.refCount == 2);
+    invalidFlagsImpl.data = sampleChars;
     invalidFlagsImpl.hashAndFlags = 4u | 3u;
     Require(ThrowsNotImplemented([&] { _ZN7WebCore18CustomHeaderFieldsaSERKS0_(reinterpret_cast<CustomHeaderFields*>(invalidFlagsRaw), &validSource); },
         "_ZN7WebCore18CustomHeaderFieldsaSERKS0_"));
@@ -359,6 +381,7 @@ static void GuestPointers() {
 
 int main() {
     ConstructsEmpty();
+    ReleasesAtoms();
     CopiesIndependently();
     AssignsAndRefuses();
     MatchesThirdPartyDomains();

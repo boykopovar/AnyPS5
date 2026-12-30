@@ -448,6 +448,23 @@ class BisectReportTests(unittest.TestCase):
         self.assertEqual(report["first_bad"]["median_fps"], 54.0)
 
 
+    def test_measured_commits_carry_signed_change_and_verdict_against_good(self):
+        values = {commit: {"median_fps": fps, "identity": IDENTITY}
+                  for commit, fps in (("good", 100.0), ("slow", 90.0), ("fast", 105.0), ("flat", 100.0))}
+        report = performance_bisect.make_report(
+            "good", "flat", ["slow", "unmeasured", "fast", "flat"], "slow", "fast", values,
+            {"regression_pct": 10.0, "max_spread_pct": 3.0})
+        rows = {row["commit"]: row for row in report["measurements"]}
+        self.assertEqual(set(rows), {"slow", "fast", "flat"})
+        self.assertEqual((rows["slow"]["fps_change_pct_from_good"], rows["slow"]["verdict"]), (-10.0, "regression"))
+        self.assertEqual((rows["fast"]["fps_change_pct_from_good"], rows["fast"]["verdict"]), (5.0, "improvement"))
+        self.assertEqual((rows["flat"]["fps_change_pct_from_good"], rows["flat"]["verdict"]), (0.0, "unchanged"))
+        self.assertEqual(rows["slow"]["median_fps"], 90.0)
+        mild = performance_bisect.make_report(
+            "good", "flat", ["slow"], "slow", "good", values, {"regression_pct": 15.0, "max_spread_pct": 3.0})
+        self.assertEqual(mild["measurements"][0]["verdict"], "within_threshold")
+
+
 class EndToEndBisectTests(GitHistoryCase):
     def test_bisects_with_real_measurement_directories_and_build_commands(self):
         root = Path(self.directory.name)
@@ -969,6 +986,22 @@ class FocusedInputEdgeTests(unittest.TestCase):
                         path = self.write_summary(root, summary)
                         with self.assertRaisesRegex(ValueError, f"identity.*{field}"):
                             performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
+    def test_sample_rejects_missing_catalog_content_and_keeps_older_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = self.sample_fixture()
+            title = summary["titles"]["PPSA00000"]
+            self.assertEqual(performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)["fps"], 60.0)
+            title["missing_content"] = []
+            performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            title["missing_content"] = ["pak/pak0.pak", "data/level.bin"]
+            with self.assertRaisesRegex(ValueError, "did not load its catalog content: pak/pak0.pak, data/level.bin"):
+                performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            for malformed in ("pak0.pak", None, [""], [3], [" \t"], [["pak0.pak"]]):
+                with self.subTest(missing=malformed), self.assertRaisesRegex(ValueError, "missing_content must be a list"):
+                    title["missing_content"] = malformed
+                    performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
 
     def test_sample_requires_content_version(self):
         with tempfile.TemporaryDirectory() as directory:

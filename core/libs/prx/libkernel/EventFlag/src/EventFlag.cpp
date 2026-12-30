@@ -226,8 +226,13 @@ static bool WritableForWait(void* destination, std::size_t bytes) {
 
 static bool Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t waitMode, uint64_t* resultPattern) {
     if (resultPattern && !StoreGuest(resultPattern, flag->_pattern)) return false;
-    if (waitMode & EVF_WAITMODE_CLEAR_ALL) flag->_pattern = 0;
-    else if (waitMode & EVF_WAITMODE_CLEAR_PAT) flag->_pattern &= ~bitPattern;
+    if (waitMode & EVF_WAITMODE_CLEAR_ALL) {
+        flag->_pattern = 0;
+        flag->maskGrants(0);
+    } else if (waitMode & EVF_WAITMODE_CLEAR_PAT) {
+        flag->_pattern &= ~bitPattern;
+        flag->maskGrants(~bitPattern);
+    }
     return true;
 }
 

@@ -35,6 +35,7 @@ struct Worker {
     KernelSema sema = nullptr;
     int need = 1;
     KernelEventFlag flag = nullptr;
+    std::uint64_t bitPattern = 1;
     std::uint32_t waitMode = 2;
     std::uint64_t* address = nullptr;
     std::atomic<bool> started{false};
@@ -83,7 +84,7 @@ static void* APS5_VABI Waiter(void* opaque) {
     if (worker.kind == WaitKind::Sema) {
         Check(sceKernelWaitSema(worker.sema, worker.need, nullptr) == 0, "semaphore wait");
     } else if (worker.kind == WaitKind::EventFlag) {
-        Check(sceKernelWaitEventFlag(worker.flag, 1, worker.waitMode, nullptr, nullptr) == 0, "event flag wait");
+        Check(sceKernelWaitEventFlag(worker.flag, worker.bitPattern, worker.waitMode, nullptr, nullptr) == 0, "event flag wait");
     } else if (worker.kind == WaitKind::RwReader || worker.kind == WaitKind::RwWriter) {
         RwlockOp(worker.kind == WaitKind::RwReader ? UmtxRwRdlock : UmtxRwWrlock);
         RwlockOp(UmtxRwUnlock);
@@ -380,6 +381,167 @@ static void EventFlagCleared() {
     CheckEventFlagClear(0x22, 1, UINT64_MAX, 1);
 }
 
+static void CheckEventFlagPollConsume(std::uint64_t waitBits, std::uint32_t waitMode, std::uint64_t grantBits, std::uint64_t resetBits, std::uint64_t pollBits, std::uint32_t pollMode, std::uint64_t expected) {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting;
+    exiting.kind = WaitKind::EventFlag;
+    exiting.flag = flag;
+    exiting.bitPattern = waitBits;
+    exiting.waitMode = waitMode;
+    Start(exiting);
+    AwaitFlagWaiters(flag, 1);
+    EnterHandler(exiting);
+    Check(sceKernelSetEventFlag(flag, grantBits) == 0, "set event flag");
+    Check(sceKernelSetEventFlag(flag, resetBits) == 0, "set event flag again");
+    std::uint64_t polled = 0;
+    Check(sceKernelPollEventFlag(flag, pollBits, pollMode, &polled) == 0 && polled == resetBits, "poll event flag");
+    ExitFromHandler(exiting);
+    Join(exiting);
+    std::uint64_t remaining = 0;
+    const auto result = sceKernelPollEventFlag(flag, grantBits | resetBits, 2, &remaining);
+    Check(result == (expected ? 0 : SCE_KERNEL_ERROR_EBUSY) && remaining == expected, "unexpected bits after a consuming poll");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void CheckEventFlagConsumeFault(bool fastWait) {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting;
+    exiting.kind = WaitKind::EventFlag;
+    exiting.flag = flag;
+    exiting.bitPattern = 2;
+    exiting.waitMode = 0x22;
+    Start(exiting);
+    AwaitFlagWaiters(flag, 1);
+    EnterHandler(exiting);
+    Check(sceKernelSetEventFlag(flag, 2) == 0, "set event flag");
+    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag again");
+    auto* badResult = reinterpret_cast<std::uint64_t*>(0x10);
+    const int consumeResult = fastWait
+        ? sceKernelWaitEventFlag(flag, 1, 0x12, badResult, nullptr)
+        : sceKernelPollEventFlag(flag, 1, 0x12, badResult);
+    Check(consumeResult == SCE_KERNEL_ERROR_EFAULT, "consume with unwritable result did not fail");
+    ExitFromHandler(exiting);
+    Join(exiting);
+    std::uint64_t remaining = 0;
+    Check(sceKernelPollEventFlag(flag, 3, 2, &remaining) == 0 && remaining == 3, "failed consume masked exiting grant");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void PauseAnotherInHandler(Worker& worker) {
+    handlerEntered.store(false);
+    Check(sceKernelRaiseException(worker.thread, SigUsr1) == 0, "raise on second waiter");
+    Await(handlerEntered, "second handler did not run in the wait");
+    Check(!worker.woke.load(), "second wait ended before its handler ran");
+}
+
+static void CheckEventFlagMultipleGrantsMaskedByPoll() {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker first, second;
+    first.kind = second.kind = WaitKind::EventFlag;
+    first.flag = second.flag = flag;
+    first.bitPattern = 3;
+    first.waitMode = 0x21;
+    second.bitPattern = 5;
+    second.waitMode = 0x21;
+    Start(first);
+    AwaitFlagWaiters(flag, 1);
+    EnterHandler(first);
+    Check(sceKernelSetEventFlag(flag, 3) == 0, "set event flag for first waiter");
+    Start(second);
+    AwaitFlagWaiters(flag, 2);
+    PauseAnotherInHandler(second);
+    Check(sceKernelSetEventFlag(flag, 5) == 0, "set event flag for second waiter");
+    Check(sceKernelSetEventFlag(flag, 1) == 0, "set shared event bit");
+    std::uint64_t polled = 0;
+    Check(sceKernelPollEventFlag(flag, 1, 0x22, &polled) == 0 && polled == 1, "poll shared event bit");
+    handlerMayExit.store(true);
+    Join(second);
+    Join(first);
+    std::uint64_t remaining = 0;
+    Check(sceKernelPollEventFlag(flag, 7, 2, &remaining) == 0 && remaining == 6, "unexpected bits after masking multiple grants");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void EventFlagConsumedByPoll() {
+    CheckEventFlagPollConsume(3, 0x11, 3, 1, 1, 0x12, 0);
+    CheckEventFlagPollConsume(3, 0x21, 3, 1, 1, 0x12, 0);
+    CheckEventFlagPollConsume(3, 0x11, 3, 1, 1, 0x22, 2);
+    CheckEventFlagPollConsume(3, 0x21, 3, 1, 1, 0x22, 2);
+    CheckEventFlagPollConsume(1, 0x22, 1, 1, 1, 0x22, 0);
+    CheckEventFlagPollConsume(3, 0x21, 3, 1, 3, 0x22, 0);
+    CheckEventFlagPollConsume(1, 0x22, 1, 2, 2, 0x02, 3);
+    CheckEventFlagConsumeFault(false);
+    CheckEventFlagMultipleGrantsMaskedByPoll();
+}
+
+static void CheckEventFlagFastWaitConsume(std::uint64_t waitBits, std::uint32_t waitMode, std::uint64_t grantBits, std::uint64_t resetBits, std::uint64_t consumerBits, std::uint32_t consumerMode, std::uint64_t expected) {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting;
+    exiting.kind = WaitKind::EventFlag;
+    exiting.flag = flag;
+    exiting.bitPattern = waitBits;
+    exiting.waitMode = waitMode;
+    Start(exiting);
+    AwaitFlagWaiters(flag, 1);
+    EnterHandler(exiting);
+    Check(sceKernelSetEventFlag(flag, grantBits) == 0, "set event flag");
+    Check(sceKernelSetEventFlag(flag, resetBits) == 0, "set event flag again");
+    std::uint64_t received = 0;
+    Check(sceKernelWaitEventFlag(flag, consumerBits, consumerMode, &received, nullptr) == 0 && received == resetBits, "fast wait event flag");
+    ExitFromHandler(exiting);
+    Join(exiting);
+    std::uint64_t remaining = 0;
+    const auto result = sceKernelPollEventFlag(flag, grantBits | resetBits, 2, &remaining);
+    Check(result == (expected ? 0 : SCE_KERNEL_ERROR_EBUSY) && remaining == expected, "unexpected bits after a fast consuming wait");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void CheckEventFlagQueuedDualExitPreservesBits() {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker first, second, third;
+    first.kind = second.kind = third.kind = WaitKind::EventFlag;
+    first.flag = second.flag = third.flag = flag;
+    first.bitPattern = 1;
+    first.waitMode = 0x22;
+    second.bitPattern = 2;
+    second.waitMode = 0x12;
+    third.bitPattern = 1;
+    third.waitMode = 0x22;
+    Start(first);
+    AwaitFlagWaiters(flag, 1);
+    EnterHandler(first);
+    Start(second);
+    AwaitFlagWaiters(flag, 2);
+    PauseAnotherInHandler(second);
+    Check(sceKernelSetEventFlag(flag, 3) == 0, "set event flag for queued waiters");
+    Start(third);
+    AwaitFlagWaiters(flag, 3);
+    handlerMayExit.store(true);
+    Await(third.woke, "queued grant lost an earlier exiting waiter's bit");
+    Join(third);
+    Join(second);
+    Join(first);
+    std::uint64_t remaining = 0;
+    Check(sceKernelPollEventFlag(flag, 2, 2, &remaining) == 0 && remaining == 2, "second exiting waiter lost its bit");
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void EventFlagConsumedByWait() {
+    CheckEventFlagFastWaitConsume(3, 0x11, 3, 1, 1, 0x12, 0);
+    CheckEventFlagFastWaitConsume(3, 0x21, 3, 1, 1, 0x12, 0);
+    CheckEventFlagFastWaitConsume(3, 0x11, 3, 1, 1, 0x22, 2);
+    CheckEventFlagFastWaitConsume(3, 0x21, 3, 1, 1, 0x22, 2);
+    CheckEventFlagFastWaitConsume(3, 0x21, 3, 1, 3, 0x22, 0);
+    CheckEventFlagFastWaitConsume(1, 0x22, 1, 2, 2, 0x02, 3);
+    CheckEventFlagConsumeFault(true);
+    CheckEventFlagQueuedDualExitPreservesBits();
+}
+
 static void SyncOnAddressWoken() {
     syncWord = 0;
     Worker exiting, waiting;
@@ -413,6 +575,8 @@ int main(int argc, char** argv) {
     else if (name == "evf_canceled") EventFlagCanceled();
     else if (name == "evf_cleared_before_grant") EventFlagClearedBeforeGrant();
     else if (name == "evf_cleared") EventFlagCleared();
+    else if (name == "evf_consumed_by_poll") EventFlagConsumedByPoll();
+    else if (name == "evf_consumed_by_wait") EventFlagConsumedByWait();
     else if (name == "evf_signaled") EventFlagSignaled();
     else if (name == "sync_woken") SyncOnAddressWoken();
     else Check(false, "a known case name");

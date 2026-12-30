@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,87 @@ class BlobReadTests(unittest.TestCase):
             ("duplicate-export", "core/libs/prx/libSceMany/Export.cpp", 400,
              "sceMany0399" + "LongExportName" * 6 + " is also in libSceOther")
         ]))
+
+
+class PartialCloneTests(unittest.TestCase):
+    WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/conventions.yml"
+
+    def step_script(self, name):
+        steps = self.WORKFLOW.read_text(encoding="utf-8").split("\n      - ")
+        step = next(step for step in steps if step.startswith(f"name: {name}\n"))
+        lines = step.split("        run: |\n", 1)[1].split("\n")
+        return "\n".join(line[10:] for line in lines) + "\n"
+
+    def test_checkout_skips_blobs(self):
+        steps = self.WORKFLOW.read_text(encoding="utf-8").split("\n      - ")
+        checkout = next(step for step in steps if step.startswith("uses: actions/checkout@"))
+        self.assertIn("\n          filter: blob:none\n", checkout)
+
+    def findings(self, root, base, head):
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            check = Check(base, head)
+            for name in ("code", "build", "shaders", "assembly", "repository", "docs", "debt_entries",
+                         "debt_fragments", "workflows", "commits", "env_reference"):
+                getattr(check, name)()
+        finally:
+            os.chdir(previous)
+        return sorted(check.findings)
+
+    def partial_clone(self, directory, steps):
+        if os.name == "nt" or not shutil.which("bash"):
+            self.skipTest("the workflow steps run in bash on Linux")
+        source, server, client = (Path(directory) / name for name in ("source", "server.git", "client"))
+        source.mkdir()
+        repository(source, 2)
+
+        def git(*args, cwd=source):
+            return subprocess.run(["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
+                                   "-c", "commit.gpgsign=false", *args],
+                                  cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+        debt = source / "docs/dev/TechnicalDebt.md"
+        debt.write_text("# Project technical debt\n\nPull request line.\n", encoding="utf-8")
+        git("commit", "-qam", "docs: extend the debt index")
+        head = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-b", "target", "base")
+        debt.write_text("# Project technical debt\n\nMain line.\n", encoding="utf-8")
+        git("commit", "-qam", "docs: extend the debt index on main")
+        expected = self.findings(source, "target", head)
+        git("clone", "-q", "--bare", str(source), str(server))
+        for setting in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+            git("config", setting, "true", cwd=server)
+        git("update-ref", "refs/pull/1/head", head, cwd=server)
+        git("symbolic-ref", "HEAD", "refs/heads/target", cwd=server)
+        for ref in git("for-each-ref", "--format=%(refname)", "refs/tags", cwd=server).split():
+            git("update-ref", "-d", ref, cwd=server)
+        git("clone", "-q", "--filter=blob:none", "--branch", "target", server.as_uri(), str(client))
+        environment = dict(os.environ, HEAD_SHA=head)
+        for name in steps:
+            subprocess.run(["bash", "-e", "-c", self.step_script(name)], cwd=client, env=environment,
+                           capture_output=True, check=True)
+        server.rename(server.with_name("gone.git"))
+        return client, head, expected
+
+    def test_workflow_steps_download_every_blob_the_check_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client, head, expected = self.partial_clone(directory, (
+                "Fetch pull request objects without checking out its code",
+                "Download the files the check reads in one request"))
+            self.assertIn(EXPECTED[-1], expected)
+            self.assertEqual(self.findings(client, "HEAD", head), expected)
+
+    def test_a_search_that_cannot_read_a_blob_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client, head, _ = self.partial_clone(directory, ("Fetch pull request objects without checking out its code",))
+            previous = os.getcwd()
+            os.chdir(client)
+            try:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    check_conventions.grep("-n", "APS5_VABI", head, "--", ":(top)core/libs/prx")
+            finally:
+                os.chdir(previous)
 
 
 if __name__ == "__main__":
