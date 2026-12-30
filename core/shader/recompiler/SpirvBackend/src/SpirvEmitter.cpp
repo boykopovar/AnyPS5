@@ -340,6 +340,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.deviceScopeLdsMemoryBarriers = target.deviceScopeLdsMemoryBarriers;
     state.ldsLockFences = target.ldsLockFences;
     state.deviceAtomicWorkgroupMemoryBarriers = target.deviceAtomicWorkgroupMemoryBarriers;
+    state.coherentLoopLoadBarriers = target.coherentLoopLoadBarriers;
     state.float16WidenNans = target.float16WidenNans;
     state.float16NarrowNans = target.float16NarrowNans;
     state.hostSubgroupSize = target.subgroupSize;
@@ -407,10 +408,12 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         return size[0] * size[1] * size[2];
     }() : 0u;
     const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
+    const bool meshStage = program.Resources().stage == IrShaderStage::Mesh;
+    const bool workgroupStage = meshStage || program.Resources().stage == IrShaderStage::Compute;
     state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane &&
-        program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
+        workgroupStage && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
-    state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
+    state.narrowWave = workgroupStage && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
     if (program.Metadata().scalarMemoryAtomics && !state.spannedWave && !state.narrowWave) {
         std::uint32_t guestLanes = program.WaveSize();
         if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr) {
@@ -422,7 +425,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         }
     }
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
-    state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && !faults && workgroupThreads > state.hostSubgroupSize && workgroupThreads <= program.WaveSize();
+    state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && (meshStage || (!faults && workgroupThreads <= program.WaveSize())) && workgroupThreads > state.hostSubgroupSize;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
     state.laneReadShuffle = target.laneReadShuffle;
     state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
@@ -498,6 +501,14 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         if (auto reason = SpannedBarrierInDivergentFlow(words, {}, true, outlined)) throw NarrowWaveExchangeUnsupported(*reason);
     } else if (state.usedNarrowReadFirstLaneExchange) {
         if (auto reason = SpannedBarrierInDivergentFlow(words)) throw NarrowReadFirstLaneUnsupported(*reason);
+    }
+    if (meshStage && state.workgroupArrayBytes != 0u) {
+        const auto slots = (state.meshWindowSlotVariable != 0u ? 1u : 0u) + (state.scratchPoolSlotVariable != 0u ? 1u : 0u);
+        const auto besideBytes = state.meshWorkgroupBytes + 4ull * ((state.ldsVariable != 0u ? LdsStorageDwords(state) : 0u) + slots);
+        if (besideBytes + state.workgroupArrayBytes > target.maxWorkgroupSharedMemoryBytes) {
+            const auto reason = "a mesh workgroup needs " + std::to_string(state.workgroupArrayBytes) + " bytes to exchange lanes beside " + std::to_string(besideBytes) + " bytes for its outputs and LDS, more than the " + std::to_string(target.maxWorkgroupSharedMemoryBytes) + " bytes of shared memory the device has";
+            FailProgram(program, reason.c_str());
+        }
     }
     if (state.splitWaves > 1u && state.numWorkgroupsVariable != 0u) throw SpannedWaveUnsupported(std::string("a workgroup split into its waves reads the number of workgroups, which the split changes"));
     if (info != nullptr) {

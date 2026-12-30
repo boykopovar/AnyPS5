@@ -48,9 +48,10 @@ constexpr std::array<TargetFlag, 15> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
-constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
     {"nativeMinMaxF32", &ShaderRecompiler::SpirvTarget::nativeMinMaxF32},
 }};
 

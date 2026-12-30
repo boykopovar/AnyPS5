@@ -451,10 +451,6 @@ std::uint32_t APS5_VABI _ZNK7WebCore4Page20renderingUpdateCountEv(const void* se
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x348);
 }
 
-std::uint32_t APS5_VABI _ZNK7WebCore8Document16styleRecalcCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x898);
-}
-
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry4sizeEv(const void* self) {
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x14);
 }

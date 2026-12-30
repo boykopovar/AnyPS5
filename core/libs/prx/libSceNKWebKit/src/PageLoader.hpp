@@ -214,6 +214,7 @@ private:
         std::uint64_t lastPresentationTimer = 0;
         std::atomic<std::size_t> waitingTasks = 0;
 
+        void Show(Load load);
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
         void ForgetDocuments();

@@ -11,7 +11,7 @@
 extern "C" {
 
 bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestES3_RKNS_16ResourceResponseERKNS_17CacheQueryOptionsE(
-    const NKWebKit::WebCoreAbi::ResourceRequestBase* request, const NKWebKit::WebCoreAbi::ResourceRequestBase* cachedRequest,
+    const void* request, const void* cachedRequest,
     const NKWebKit::WebCoreAbi::ResourceResponseBase* cachedResponse, const NKWebKit::WebCoreAbi::CacheQueryOptions* options);
 bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestERKN3WTF3URLEbRKNS4_7HashMapINS4_6StringES9_NS4_11DefaultHashIS9_EENS4_10HashTraitsIS9_EESD_EERKNS_17CacheQueryOptionsE(
     const NKWebKit::WebCoreAbi::LegacyResourceRequestBase* request, const NKWebKit::WtfAbi::URL* url, bool hasVaryStar,
