@@ -107,6 +107,8 @@ int main(int argc, char** argv) {
         } else if (quotaMiB == 2) {
             Require(std::filesystem::space(backing).available > 4 * 1024 * 1024, "test needs 4 MiB of host space");
             Require(available == 2048, "empty two-MiB quota is incorrect");
+            Require(sceAppContentDownload0Shrink(0) == static_cast<int>(0x80D90002u), "zero-size shrink was accepted");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "zero-size shrink changed the metadata quota");
             Require(sceAppContentDownload0Shrink(3) == 0, "no-op metadata shrink failed");
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "no-op shrink changed metadata quota");
             Require(sceAppContentDownload0Shrink(1) == 0, "shrink below metadata quota failed");
@@ -115,6 +117,10 @@ int main(int argc, char** argv) {
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 3072, "expand after metadata shrink is incorrect");
             Require(sceAppContentDownload0Shrink(2) == 0, "shrink after expand failed");
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "shrink after expand is incorrect");
+            std::filesystem::remove_all(backing);
+            Require(sceAppContentDownload0Shrink(1) == 0, "shrink without storage failed");
+            Require(!std::filesystem::exists(backing), "shrink created storage");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 1024, "shrink without storage is incorrect");
         } else {
             Require(available > 0, "largest representable quota returned no space");
         }

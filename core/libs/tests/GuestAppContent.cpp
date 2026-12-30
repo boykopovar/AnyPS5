@@ -95,9 +95,12 @@ int main() {
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(nullptr, nullptr) == notInitialized);
     Require(sceAppContentDownload0Expand(1024) == notInitialized);
     Require(sceAppContentDownload0Shrink(1024) == notInitialized);
+    Require(sceAppContentDownload0Shrink(0) == notInitialized);
     Require(sceAppContentDownload1Expand(1024) == notInitialized);
     Require(sceAppContentDownload1Shrink(1024) == notInitialized);
+    Require(sceAppContentDownload1Shrink(0) == notInitialized);
     Require(sceAppContentDownload2Shrink(1024) == notInitialized);
+    Require(sceAppContentDownload2Shrink(0) == notInitialized);
     Require(sceAppContentDownload2Expand(1024) == notInitialized);
     Require(sceAppContentAddcontDelete(0, nullptr) == notInitialized);
     Require(sceAppContentAddcontEnqueueDownload(0, nullptr) == notInitialized);
@@ -257,6 +260,13 @@ int main() {
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
     Require(download2Space == 2048);
     QuerySpaceWhileFilesChange(download2Mount, download2Data);
+    Require(sceAppContentDownload2Shrink(0) == ErrorParameter);
+    Require(sceAppContentDownload2Shrink(3 * 1024 * 1024) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
+    Require(download2Space == 2048);
+    Require(sceAppContentDownload2Shrink(1024 * 1024) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
+    Require(download2Space == 1024);
     AppContentMountPoint download1Mount{};
     std::memcpy(download1Mount.data, "/download1", 11);
     const auto download1Data = ResolvePath_nid_no_patch("/download1");
@@ -279,9 +289,13 @@ int main() {
     { std::ofstream file(download1Data / "used.bin", std::ios::binary); file << std::string(1024, 'x'); }
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
     Require(download1Space == 2047);
-    Require(reachesService([&] { sceAppContentDownload1Shrink(1); }));
-    Require(sceAppContentDownload2Shrink(0) == ErrorParameter);
-    Require(reachesService([&] { sceAppContentDownload2Shrink(1); }));
+    Require(sceAppContentDownload1Shrink(0) == ErrorParameter);
+    Require(sceAppContentDownload1Shrink(3 * 1024 * 1024) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
+    Require(download1Space == 2047);
+    Require(sceAppContentDownload1Shrink(1024 * 1024) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
+    Require(download1Space == 1023);
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 0);
@@ -295,7 +309,9 @@ int main() {
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
-    Require(reachesService([&] { sceAppContentDownload0Shrink(0); }));
+    Require(sceAppContentDownload0Shrink(0) == ErrorParameter);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
+    Require(availableKb == 2047);
     Require(sceAppContentDownload0Shrink(3) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);

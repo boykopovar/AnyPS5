@@ -573,7 +573,7 @@ int APS5_VABI sceAppContentDownload0Expand(size_t size) {
 
 int APS5_VABI sceAppContentDownload0Shrink(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
-    if (size == 0) NotImplemented_nid_no_patch(__func__);
+    if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
     return UpdateDownloadQuota(DOWNLOAD_MOUNT_POINT, Download0QuotaMiB(), size, false);
 }
 
@@ -584,9 +584,9 @@ int APS5_VABI sceAppContentDownload1Expand(size_t size) {
 }
 
 int APS5_VABI sceAppContentDownload1Shrink(size_t size) {
-    (void)size;
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
+    if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    return UpdateDownloadQuota("/download1", download1QuotaBytes, size, false);
 }
 
 int APS5_VABI sceAppContentDownload2Expand(size_t size) {
@@ -598,7 +598,7 @@ int APS5_VABI sceAppContentDownload2Expand(size_t size) {
 int APS5_VABI sceAppContentDownload2Shrink(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    NotImplemented_nid_no_patch(__func__);
+    return UpdateDownloadQuota("/download2", download2QuotaBytes, size, false);
 }
 
 APS5_EXPORT("SWVxsi-ZBlw", sceAppContentUnknown_SWVxsi_ZBlw);
