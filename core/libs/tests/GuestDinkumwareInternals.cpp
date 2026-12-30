@@ -778,6 +778,23 @@ void TestConversionOutputsInaccessible() {
     }
 }
 
+void TestErrorOutputAliasesErrno() {
+    int& guestErrno = *__error_nid_postfix();
+    const auto left = [&](auto convert, const char* text, int base) {
+        guestErrno = 77;
+        convert(text, nullptr, base, &guestErrno);
+        return guestErrno;
+    };
+    const auto check = [&](auto convert, const char* message) {
+        Require(left(convert, "12", 10) == 0 && left(convert, "12", 37) == 0, message);
+        Require(left(convert, "99999999999999999999999", 10) == 1, message);
+    };
+    check(_ZNSt8__sce_v27_StollxEPKcPPciPi_nid_postfix, "sce v2 _Stollx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix, "sce v2 _Stoullx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix, "sce v2 _Stolx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix, "sce v2 _Stoulx leaves its status when the output is errno");
+}
+
 void TestFloatingRounds() {
     GuestFloatingPointEnvironment saved;
     Require(fegetenv_nid_postfix(&saved) == 0, "save floating environment");
@@ -1225,6 +1242,7 @@ int main() {
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
     TestConversionOutputsInaccessible();
+    TestErrorOutputAliasesErrno();
     TestArithmetic();
     TestDispatch();
     TestLongDoubleHelpers();

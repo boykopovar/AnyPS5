@@ -449,7 +449,7 @@ auto WithCheckedOutputs(char** end, int* error, TConvert convert) {
     guestErrno = saved;
     StoreError(error, status);
     StoreEnd(end, stop);
-    guestErrno = converted;
+    guestErrno = error == &guestErrno ? status : converted;
     return value;
 }
 
