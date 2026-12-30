@@ -1326,7 +1326,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
                 rebuilt = true;
             }
             if (rebuilt) {
-                std::lock_guard lock(prepared.mutex);
+                auto lock = LockPreparation(prepared.mutex);
                 const auto memo = std::find_if(prepared.userDataLinks.begin(), prepared.userDataLinks.end(), [&](const auto& kept) { return sameProgram(kept) && kept.linked == reused->linked; });
                 if (memo != prepared.userDataLinks.end()) memo->keptDependencies.assign(reused->dependencies.begin(), reused->dependencies.end());
             }
