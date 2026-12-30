@@ -200,11 +200,15 @@ struct UCharsFormat {
     }
 
     static void Reserve(Output* output, std::int32_t units, const char* function) {
-        MethodsOf(output, function).reserveAppendCapacity(output, units);
+        const auto reserveAppendCapacity = MethodsOf(output, function).reserveAppendCapacity;
+        if (reserveAppendCapacity == nullptr) GuestFault_nid_no_patch(function);
+        reserveAppendCapacity(output, units);
     }
 
     static void Append(Output* output, std::int32_t unit, const char* function) {
-        MethodsOf(output, function).appendCodeUnit(output, static_cast<char16_t>(unit));
+        const auto appendCodeUnit = MethodsOf(output, function).appendCodeUnit;
+        if (appendCodeUnit == nullptr) GuestFault_nid_no_patch(function);
+        appendCodeUnit(output, static_cast<char16_t>(unit));
     }
 };
 

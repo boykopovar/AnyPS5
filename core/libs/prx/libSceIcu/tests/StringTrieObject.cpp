@@ -401,6 +401,13 @@ void CheckFaults() {
     RequireFault([&] { static_cast<void>(_ZN6icu_6810UCharsTrie5firstEi_nid_postfix(&text, 'a')); });
     RequireFault([&] { static_cast<void>(_ZN6icu_6810UCharsTrie4nextENS_14ConstChar16PtrEi_nid_postfix(&text, nullptr, 1)); });
     RequireFault([] { _ZN6icu_6810UCharsTrieD1Ev_nid_postfix(nullptr); });
+    const std::array<const void*, 8> noMethods{};
+    GuestOutput output{noMethods.data(), {}};
+    const char16_t linear[]{0x30, u'a', 0x8000}, branch[]{0x01, u'a', 0x8000, u'b', 0x8000};
+    for (const auto* const trie : {linear, branch}) {
+        const Icu::UCharsTrieObject object{nullptr, trie, trie, -1};
+        RequireFault([&] { static_cast<void>(_ZNK6icu_6810UCharsTrie13getNextUCharsERNS_10AppendableE_nid_postfix(&object, reinterpret_cast<Icu::GuestAppendable*>(&output))); });
+    }
 }
 
 }
