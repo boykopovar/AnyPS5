@@ -1279,7 +1279,10 @@ test('reloading restores the draft without changing its bindings, settings, rema
         changeValue(app.get('controller-remaps').querySelectorAll('select')[0], 'Circle');
         changeValue(app.get('axis-remaps').querySelectorAll('select')[1], '-LeftStickY');
         changeValue(app.get('profile-title-id'), 'PPSA01234', 'input');
-        assert.deepEqual(JSON.parse(storage.getItem(draftKey)), JSON.parse(storedConfiguration()));
+        const {savedMapping, savedTitleId, ...draft} = JSON.parse(storage.getItem(draftKey));
+        assert.deepEqual(draft, JSON.parse(storedConfiguration()));
+        assert.equal(typeof savedMapping, 'string');
+        assert.equal(savedTitleId, 'PPSA00001');
     });
     await t.test('recover and download', async sub => {
         const before = storage.getItem(draftKey);
@@ -1303,6 +1306,35 @@ test('reloading restores the draft without changing its bindings, settings, rema
     await t.test('downloaded draft is not offered again', async sub => {
         const app = await setup(sub, 'draft-downloaded-reload', storage);
         assert.equal(app.get('draft-dialog').open, undefined);
+    });
+});
+
+test('undoing recovered edits clears the draft only after the mapping and title match the import', async t => {
+    const storage = draftStorage();
+    const original = 'Cross = KEY:J\nMouseSensitivity = 2\n';
+    await t.test('edit an imported profile', async sub => {
+        const app = await setup(sub, 'draft-undo-edit', storage);
+        await app.importFile('anyps5-input.PPSA00001.ini', original);
+        changeValue(mouseSensitivity(app), '3', 'input');
+        changeValue(app.get('profile-title-id'), 'PPSA00002', 'input');
+    });
+    await t.test('restore and undo the setting', async sub => {
+        const app = await setup(sub, 'draft-undo-setting', storage);
+        app.get('restore-draft').click();
+        changeValue(mouseSensitivity(app), '2', 'input');
+        assert.equal(app.get('preview').value, original);
+        assert.equal(JSON.parse(storage.getItem(draftKey)).mappingDirty, false);
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    });
+    await t.test('restore and undo the title ID', async sub => {
+        const app = await setup(sub, 'draft-undo-title', storage);
+        app.get('restore-draft').click();
+        changeValue(app.get('profile-title-id'), 'PPSA00001', 'input');
+        assert.equal(storage.getItem(draftKey), null);
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+        app.get('reset').click();
+        await setImmediate();
+        assert.equal(app.dialogOpens(), 0);
     });
 });
 
@@ -1477,6 +1509,23 @@ test('blocked storage keeps input edits and the unsaved-changes warning intact',
     assert.equal(app.get('draft-dialog').open, undefined);
     assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
     assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+});
+
+test('a draft still saves when storage only has room for the edits', async t => {
+    const storage = draftStorage();
+    const save = storage.setItem;
+    const limit = storedConfiguration().length;
+    storage.setItem = (name, value) => {
+        if (value.length > limit) throw new DOMException('Storage full', 'QuotaExceededError');
+        save(name, value);
+    };
+    const app = await setup(t, 'draft-limited-room', storage);
+    await app.importFile('anyps5-input.ini', 'MouseSensitivity = 2\n');
+    changeValue(mouseSensitivity(app), '3', 'input');
+    const draft = JSON.parse(storage.getItem(draftKey));
+    assert.ok(draft);
+    assert.equal(draft.settings[0].value, '3');
+    assert.equal(draft.mappingDirty, true);
 });
 
 test('a failed storage write leaves the last recoverable version intact', async t => {

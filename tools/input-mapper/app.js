@@ -186,18 +186,32 @@ function storeDraft() {
     const {mapping, titleId} = snapshot();
     const mappingDirty = mapping !== savedConfiguration.mapping;
     const titleDirty = titleId !== savedConfiguration.titleId;
-    try {
-        if (mappingDirty || titleDirty) {
-            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty});
-            if (raw !== storedDraft && raw.length <= maximumDraftLength) {
-                sessionStorage.setItem(recoveryKey, raw);
-                storedDraft = raw;
-            }
-        } else if (storedDraft !== undefined) {
+    if (!mappingDirty && !titleDirty) {
+        if (storedDraft === undefined) return;
+        try {
             sessionStorage.removeItem(recoveryKey);
             storedDraft = undefined;
+        } catch {}
+        return;
+    }
+    const draft = {version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty};
+    const withSavedValues = {
+        ...draft,
+        savedMapping: mappingDirty ? savedConfiguration.mapping : undefined,
+        savedTitleId: titleDirty ? savedConfiguration.titleId : undefined
+    };
+    for (const candidate of [withSavedValues, draft]) {
+        const raw = JSON.stringify(candidate);
+        if (raw === storedDraft) return;
+        if (raw.length > maximumDraftLength) continue;
+        try {
+            sessionStorage.setItem(recoveryKey, raw);
+            storedDraft = raw;
+            return;
+        } catch (error) {
+            if (error.name !== 'QuotaExceededError') return;
         }
-    } catch {}
+    }
 }
 
 function resolveDraft(restore) {
@@ -212,8 +226,8 @@ function resolveDraft(restore) {
         axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
         byId('profile-title-id').value = draft.titleId;
         savedConfiguration = {
-            mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
-            titleId: draft.titleDirty ? undefined : draft.titleId
+            mapping: draft.mappingDirty ? draft.savedMapping : mappingSnapshot(),
+            titleId: draft.titleDirty ? draft.savedTitleId : draft.titleId
         };
         renderControllerRemaps();
         renderInputSettings();
