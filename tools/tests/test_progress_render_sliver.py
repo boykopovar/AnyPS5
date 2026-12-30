@@ -89,6 +89,22 @@ class ProgressRenderSliverTests(unittest.TestCase):
                     self.assertTrue(name.startswith(start) and name.endswith(end), label)
         self.assertEqual(len(set(labels)), len(names))
 
+    def test_colliding_library_labels_keep_distinct_letters(self):
+        for names in (("AudioMixerAlpha", "AudioMixtureAlpha"), ("SaveData.native", "SaveDataDialog.native"),
+                      ("VideoCoreInterface", "VideoCoreServerInterface")):
+            with self.subTest(names=names):
+                groups = [{"name": "libSce" + name, "label": name, "done": count, "todo": 0}
+                          for name, count in zip(("Big", "Medium", *names), (1200, 40, 1, 1))]
+                peers = [{"name": f"lib{i}", "label": str(i), "done": 1, "todo": 0} for i in range(14)]
+                for layout in (groups, groups[2:] + peers):
+                    svg = progress.render(progress.summarize(layout), self.SHADERS)
+                    labels = re.findall(r'<title>libSce[^:]+:.*?font-size="12"[^>]*>([^<]*)<', svg, re.S)
+                    cuts = [label for label in labels if ".." in label]
+                    self.assertEqual(len(set(cuts)), 2)
+                    for name, label in zip(names, cuts):
+                        start, end = label.split("..")
+                        self.assertTrue(start and end and name.startswith(start) and name.endswith(end))
+
     def test_shader_maps_keep_their_label_rule(self):
         forms = [{"name": name, "label": name, "done": count, "todo": 0}
                  for name, count in (("VOPC", 300), ("VOP1 in VOP3", 60), ("SOPC", 8))]

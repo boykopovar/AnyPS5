@@ -25,7 +25,7 @@ For these wrappers, the JSON group adds `shared_sources` with the source library
 
 A library with no scanned definitions and no shared sources, such as one whose `Export.cpp` only has `APS5_DUMMY_FUN` because its functions are implemented in another library, is listed as having no exports instead of `0/0`. It is left out of the map.
 
-A library name that does not fit its map tile keeps its start and end around `..`. The tile's tooltip has the full name.
+A library name that does not fit its map tile keeps its start and end around `..`. If two labels in the same panel coincide, the map tries another split that shows a distinguishing letter. Very narrow tiles can still share a label. The standalone SVG shows the full name in the tile's tooltip. The HTML page lists full names in the table.
 
 ## History
 
