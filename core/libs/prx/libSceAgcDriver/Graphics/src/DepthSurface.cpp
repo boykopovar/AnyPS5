@@ -4354,16 +4354,17 @@ bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImag
 
 bool ownsPlane(const DepthSurface& surface);
 void retireStoringStale(DepthSurface& surface);
+bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint64_t end, PublishScope publish, bool retireIfClean);
+std::pair<std::uint64_t, std::uint64_t> stalePlaneRange(const DepthSurface& surface);
 
 bool storePendingDepth(const DepthSurface& surface, const DepthSurface* inherited) {
     if (!mirrorable(surface.target)) return false;
+    const auto [begin, end] = stalePlaneRange(surface);
     bool stored = false;
     for (const auto& other : surfaces()) {
         if (other.get() == &surface || other.get() == inherited || other->context.device != surface.context.device || other->target.address != surface.target.address) continue;
         if (!other->active->load(std::memory_order_acquire) || !other->AnyStale()) continue;
-        if (ownsPlane(*other)) storePlane(*other, VK_IMAGE_ASPECT_DEPTH_BIT);
-        else retireStoringStale(*other);
-        stored = true;
+        if (storeStaleDepthRange(*other, begin, end, PublishScope::Whole, !ownsPlane(*other))) stored = true;
     }
     return stored;
 }
@@ -5960,6 +5961,40 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
     if (storeMirror(*mirror, begin, end, "depth plane store")) surface.NoteStored(units, GuestMemory::TrackerGeneration());
+}
+
+bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint64_t end, PublishScope publish, bool retireIfClean) {
+    if (!surface.AnyStale() || !mirrorable(surface.target)) {
+        if (retireIfClean) {
+            if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
+            retire(surface);
+        }
+        return false;
+    }
+    const auto resource = mirrorResource(surface.target);
+    const auto planeBytes = surface.MirrorBytes();
+    auto overlap = surface.StaleUnitsIn(planeBytes, begin, end);
+    if (!anyUnit(overlap)) return false;
+    std::uint64_t generation = 0;
+    const auto [overlapBegin, overlapEnd] = surface.UnitHull(overlap, planeBytes);
+    GuestMemory::CollectWritesUncached(overlapBegin, static_cast<std::size_t>(overlapEnd - overlapBegin));
+    const auto written = surface.WrittenUnits(resource, generation);
+    auto units = storableUnits(surface, overlap, written);
+    std::shared_ptr<StorageTexture> mirror;
+    if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
+    surface.ClearStale(overlap);
+    if (!surface.AnyStale()) {
+        forgetStaleRange(stalePlaneRange(surface));
+        if (retireIfClean) {
+            if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
+            retire(surface);
+        }
+    }
+    if (mirror != nullptr) {
+        const auto [storeBegin, storeEnd] = surface.UnitHull(units, planeBytes);
+        if (storeMirror(*mirror, storeBegin, storeEnd, "depth plane store", publish)) surface.NoteStored(units, GuestMemory::TrackerGeneration());
+    }
+    return true;
 }
 
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
