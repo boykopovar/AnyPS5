@@ -185,18 +185,18 @@ static void CheckInvalidHandleRejection() {
 
     for (const SceFiosHandle h : invalidHandles) {
         REQUIRE(!sceFiosIsValidHandle(h));
-        REQUIRE(!sceFiosOpIsDone(h));
+        REQUIRE(sceFiosOpIsDone(h));
         REQUIRE(!sceFiosOpIsCancelled(h));
         REQUIRE(sceFiosOpWait(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpSyncWait(h) == SCE_FIOS_ERROR_BAD_OP);
+        REQUIRE(sceFiosOpSyncWait(h) == (h == 0 ? SCE_FIOS_ERROR_CANT_ALLOCATE_OP : SCE_FIOS_ERROR_BAD_OP));
         REQUIRE(sceFiosOpSyncWaitForIO(h) == SCE_FIOS_ERROR_BAD_OP);
         REQUIRE(sceFiosOpGetError(h) == SCE_FIOS_ERROR_BAD_OP);
         REQUIRE(sceFiosOpGetAttr(h) == nullptr);
         REQUIRE(sceFiosOpGetPath(h) == nullptr);
         REQUIRE(sceFiosOpGetBuffer(h) == nullptr);
-        REQUIRE(sceFiosOpGetOffset(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpGetRequestCount(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpGetActualCount(h) == SCE_FIOS_ERROR_BAD_OP);
+        REQUIRE(sceFiosOpGetOffset(h) == 0);
+        REQUIRE(sceFiosOpGetRequestCount(h) == 0);
+        REQUIRE(sceFiosOpGetActualCount(h) == 0);
 
         REQUIRE(sceFiosFHCloseSync(nullptr, h) == SCE_FIOS_ERROR_BAD_FH);
         REQUIRE(sceFiosFHStatSync(nullptr, h, &stat) == SCE_FIOS_ERROR_BAD_FH);

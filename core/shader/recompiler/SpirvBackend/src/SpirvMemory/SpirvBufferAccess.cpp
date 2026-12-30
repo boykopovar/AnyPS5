@@ -5,8 +5,11 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
 #include <spirv/unified1/spirv.hpp>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <vector>
 #include <SpirvBackend/SpirvEmitterInstructions.hpp>
 #include <SpirvBackend/SpirvMemory/SpirvConstants.hpp>
 
@@ -42,6 +45,25 @@ namespace {
         }
         state.ldsVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, LdsStorageDwords(state)), spv::StorageClassWorkgroup);
         state.module.AddName(state.ldsVariable, "lds_dwords");
+    }
+
+    bool InLoop(SpirvEmitterState& state) {
+        const auto* block = state.currentBlock;
+        if (block == nullptr) return true;
+        const auto [entry, added] = state.loopBlocks.try_emplace(block, false);
+        if (!added) return entry->second;
+        std::vector<const IrBlock*> pending(block->Successors().begin(), block->Successors().end());
+        std::unordered_set<const IrBlock*> seen;
+        while (!pending.empty()) {
+            const auto* next = pending.back();
+            pending.pop_back();
+            if (next == block) {
+                entry->second = true;
+                break;
+            }
+            if (seen.insert(next).second) pending.insert(pending.end(), next->Successors().begin(), next->Successors().end());
+        }
+        return entry->second;
     }
 
 }
@@ -330,6 +352,26 @@ bool LoadsSelectable(const SpirvEmitterState& state, const MemoryResourceAccess&
     if (access.kind == ResourceKind::Scratch) return true;
     if (access.kind == ResourceKind::Lds) return false;
     return state.robustBufferAccess2;
+}
+
+bool CoherentLoadNeedsBarrier(SpirvEmitterState& state) {
+    return state.coherentLoopLoadBarriers && InLoop(state);
+}
+
+void EmitCoherentLoadBarrier(SpirvEmitterState& state) {
+    if (!CoherentLoadNeedsBarrier(state)) return;
+    const auto semantics = static_cast<std::uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | static_cast<std::uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+    state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, semantics));
+}
+
+void EmitCoherentLoad(SpirvEmitterState& state, std::uint32_t value, std::uint32_t pointer, std::uint32_t memoryAccess) {
+    static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
+    if (atomicLoads) {
+        state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
+        return;
+    }
+    EmitCoherentLoadBarrier(state);
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, memoryAccess);
 }
 
 std::uint32_t GuardedElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t condition, std::uint32_t index) {

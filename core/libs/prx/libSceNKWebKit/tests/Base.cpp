@@ -10,6 +10,7 @@
 #include "prx/libSceNKWebKit/src/OpenPanelParameters.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/RenderTree.hpp"
+#include "prx/libSceNKWebKit/tests/ThreadRunLoop.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -3515,28 +3516,26 @@ static void TestFrame() {
     Require(WKGetTypeID(unreachUrlRef) == WKURLGetTypeID());
     WKRelease(unreachUrlRef);
 
-    Require(WKFrameGetMainResourceData(ref) == nullptr);
     Require(WKFrameGetPage(ref) == nullptr);
-    Require(WKFrameGetWebArchive(ref) == nullptr);
     WKFrameStopLoading(ref);
 
-    auto dummyData = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{1, 2, 3});
-    frame->mainResourceData = std::move(dummyData);
-    auto* mainData = WKFrameGetMainResourceData(ref);
-    Require(mainData != nullptr);
-    Require(WKGetTypeID(mainData) == WKDataGetTypeID());
+    auto* resourceUrl = WKURLCreateWithUTF8CString("https://example.test/a");
+    int emptyAnswers = 0;
+    const WKResultErrorFunction countEmpty = [](const void* result, const void* error, void* context) APS5_VABI {
+        Require(!result && !error);
+        ++*static_cast<int*>(context);
+    };
+    WKFrameGetMainResourceData(ref, countEmpty, &emptyAnswers);
+    WKFrameGetResourceData(ref, resourceUrl, countEmpty, &emptyAnswers);
+    WKFrameGetWebArchive(ref, countEmpty, &emptyAnswers);
+    Require(emptyAnswers == 3);
+    WKFrameGetMainResourceData(ref, nullptr, nullptr);
 
     auto dummyPage = NKWebKit::Make<NKWebKit::ObjectOf<NKWebKit::ObjectType::Page>>();
     frame->page = dummyPage.Get();
     auto* page = WKFrameGetPage(ref);
     Require(page != nullptr);
     Require(WKGetTypeID(page) == WKPageGetTypeID());
-
-    auto dummyArchive = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{4, 5, 6});
-    frame->webArchive = std::move(dummyArchive);
-    auto* archive = WKFrameGetWebArchive(ref);
-    Require(archive != nullptr);
-    Require(WKGetTypeID(archive) == WKDataGetTypeID());
 
     auto checkThrows = [](auto fn) {
         bool threw = false;
@@ -3602,9 +3601,12 @@ static void TestFrame() {
     }
     Require(threwMime);
 
-    checkThrows(WKFrameGetMainResourceData);
+    checkThrows([](const void* missing) { WKFrameGetMainResourceData(missing, nullptr, nullptr); });
+    checkThrows([&](const void* missing) { WKFrameGetResourceData(missing, resourceUrl, nullptr, nullptr); });
+    checkThrows([&](const void* missing) { WKFrameGetResourceData(ref, missing, nullptr, nullptr); });
+    checkThrows([](const void* missing) { WKFrameGetWebArchive(missing, nullptr, nullptr); });
+    WKRelease(resourceUrl);
     checkThrows(WKFrameGetPage);
-    checkThrows(WKFrameGetWebArchive);
     checkThrows(WKFrameStopLoading);
 }
 
@@ -3903,26 +3905,19 @@ static void TestRunLoopRounds() {
 
 static void TestRunLoopThreads() {
     std::string order;
-    std::string refusal;
     std::function<void()> task = [&] { order += 't'; };
     std::function<void()> stop = [&] {
         order += 's';
         WKRunLoopStopMain();
     };
-    const auto runOnAnotherThread = [&] {
-        refusal.clear();
-        std::thread([&] {
+    const auto runOnAnotherThread = [] {
+        std::thread([] {
             WKRunLoopInitializeMain();
-            try {
-                WKRunLoopRunMain();
-            } catch (const std::runtime_error& error) {
-                refusal = error.what();
-            }
+            NKWebKit::Tests::RunLoopOfThisThread();
         }).join();
-        Require(refusal == "WKRunLoopRunMain: the run loop of another thread than the main thread not implemented");
     };
     WKRunLoopCallOnMainThread(RunLoopStep, &task);
-    ExpectReturn("another thread asks for the run loop of the main thread");
+    ExpectReturn("another thread runs its own run loop");
     runOnAnotherThread();
     Require(order.empty());
     std::function<void()> during = [&] {

@@ -1,13 +1,17 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 using NKWebKit::WebCoreAbi::LegacyHitTestLocation;
 
@@ -91,6 +95,83 @@ int main() {
             thrown = true;
         }
         Require(thrown && location.boundingBox.m_size.m_width == 0);
+    }
+    static const char* names[] = {
+        "_ZN7WebCore15HitTestLocationC1ERKNS_10FloatPointE",
+        "_ZN7WebCore15HitTestLocationC2ERKNS_10FloatPointE"};
+    using Construct = void (APS5_VABI *)(LegacyHitTestLocation*, const WebCore::FloatPoint*);
+    const Construct constructFns[] = {&_ZN7WebCore15HitTestLocationC1ERKNS_10FloatPointE, &_ZN7WebCore15HitTestLocationC2ERKNS_10FloatPointE};
+    const WebCore::FloatPoint validPoint{1.0f, 2.0f};
+    auto* unmappedLocation = reinterpret_cast<LegacyHitTestLocation*>(std::uintptr_t{0x10});
+    auto* unmappedPoint = reinterpret_cast<const WebCore::FloatPoint*>(std::uintptr_t{0x10});
+    for (std::size_t index = 0; index < 2; ++index) {
+        const auto construct = constructFns[index];
+        bool faulted = false;
+        try {
+            construct(unmappedLocation, &validPoint);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+
+        GuardedBuffer validStorage;
+        auto* validLocation = validStorage.Front<LegacyHitTestLocation>();
+        faulted = false;
+        try {
+            construct(validLocation, unmappedPoint);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+
+        GuardedBuffer readOnlySelf;
+        auto* readOnlyLocation = readOnlySelf.Front<LegacyHitTestLocation>();
+        unsigned char beforeSelf[sizeof(LegacyHitTestLocation)];
+        std::memcpy(beforeSelf, readOnlyLocation, sizeof(beforeSelf));
+        readOnlySelf.ReadOnly();
+        faulted = false;
+        try {
+            construct(readOnlyLocation, &validPoint);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+        Require(std::memcmp(beforeSelf, readOnlyLocation, sizeof(beforeSelf)) == 0);
+
+        GuardedBuffer readOnlyPoint;
+        auto* pointBytes = readOnlyPoint.Front<WebCore::FloatPoint>();
+        std::memcpy(pointBytes, &validPoint, sizeof(validPoint));
+        readOnlyPoint.ReadOnly();
+        construct(validLocation, pointBytes);
+        Require(validLocation->boundingBox.m_size.m_width == 1);
+
+        GuardedBuffer straddlingSelf;
+        auto* straddlingLocation = reinterpret_cast<LegacyHitTestLocation*>(straddlingSelf.Front<unsigned char>() + 4096 - 4);
+        alignas(LegacyHitTestLocation) unsigned char seedSelf[sizeof(LegacyHitTestLocation)];
+        std::memset(seedSelf, 0x5a, sizeof(seedSelf));
+        std::memcpy(straddlingLocation, seedSelf, 4);
+        faulted = false;
+        try {
+            construct(straddlingLocation, &validPoint);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+        Require(std::memcmp(straddlingLocation, seedSelf, 4) == 0);
+
+        GuardedBuffer straddlingPoint;
+        auto* straddlingPointValue = reinterpret_cast<WebCore::FloatPoint*>(straddlingPoint.Front<unsigned char>() + 4096 - 4);
+        std::memcpy(straddlingPointValue, &validPoint, 4);
+        faulted = false;
+        try {
+            construct(validLocation, straddlingPointValue);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+
+        construct(validLocation, &validPoint);
+        Require(validLocation->point.m_x.m_value == 64 && validLocation->point.m_y.m_value == 128);
     }
     std::puts("libSceNKWebKit hit test location tests passed");
     return 0;

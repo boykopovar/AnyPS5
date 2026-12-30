@@ -4,6 +4,7 @@
 #include "prx/libSceIcu/include/StringPiece.hpp"
 #include "prx/libSceIcu/include/Normalizer2ImplStatic.hpp"
 #include "prx/libSceIcu/HashtableObject.hpp"
+#include "prx/libSceIcu/VectorObject.hpp"
 #include "prx/libSceIcu/include/StringPieceInline.hpp"
 #include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
@@ -23,6 +24,7 @@
 #include "Numeric.hpp"
 #include "Set.hpp"
 #include "UnicodeSetObject.hpp"
+#include "UnicodeStringSearch.hpp"
 #include "HashTable.hpp"
 #include "Version.hpp"
 #include "RecoveredInventory.hpp"
@@ -81,6 +83,7 @@
 #include "Search.hpp"
 #include "Character.hpp"
 #include "Configuration.hpp"
+#include "Trace.hpp"
 #include "DataInfo.hpp"
 #include "DataSwapper.hpp"
 
