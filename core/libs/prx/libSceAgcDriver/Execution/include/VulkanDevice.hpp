@@ -216,7 +216,6 @@ public:
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
-    void SyncRecordedWrites(std::uint64_t address, std::size_t bytes);
     bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
@@ -365,6 +364,7 @@ public:
     bool PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane = nullptr);
     void PresentPixels(std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels);
     bool PresentDisplayBuffer(const DisplayBuffer& buffer, const DisplayBuffer* plane = nullptr);
+    bool HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents);
     double FinishPresent();
     void QueuePresent();
     bool TakePresentTrace(std::uint32_t& width, std::uint32_t& height, std::uint64_t& serial);
@@ -460,7 +460,16 @@ public:
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
     bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    struct DescriptorLimitsForTest {
+        std::uint32_t stageStorageBuffers = 0;
+        std::uint32_t stageResources = 0;
+        std::uint32_t setStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageResources = 0;
+        bool storageBufferUpdateAfterBind = true;
+    };
     static void ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers);
+    static void ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits);
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after
@@ -528,6 +537,7 @@ private:
     Graphics::ComputePipelineReplayStatus warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop);
     friend struct VulkanDeviceTestAccess;
     void setWorkGroupCountLimitX(std::uint32_t limit);
+    void setWorkGroupCountLimitY(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;

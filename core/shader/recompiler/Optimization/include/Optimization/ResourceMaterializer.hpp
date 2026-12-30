@@ -98,10 +98,12 @@ class ResourceMaterializer {
 public:
     static std::uint32_t EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index);
     static std::uint32_t VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index);
+    static std::uint32_t VolumeCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index);
     void ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets = true) const;
     static void MarkNarrowImageAtomics(IrProgram& program, bool enabled);
     static std::vector<ImageResource> RuntimeImageModes(const ImageResource& image);
     static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
+    static std::string RuntimeImageModeName(const ImageResource& mode);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers = 0, bool asBound = false);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers = 0);
     static bool DescriptorOnlyQuery(const ImageResource& image);
@@ -120,6 +122,7 @@ public:
     static bool BindlessCandidate(const ImageResource& image, IrShaderStage stage);
     static bool BindlessImage(const ShaderInfo& info, IrShaderStage stage, std::uint32_t resource);
     static bool UsesBindlessImages(const ShaderInfo& info, IrShaderStage stage);
+    static bool AllBindlessImageTables(const ShaderInfo& info, IrShaderStage stage);
     static bool RequiresPointSampler(const ImageResource& mode);
     static std::uint64_t BindlessInterfaceId(const ImageResource& image, std::span<const ImageResource> modes);
     static std::uint64_t RegisterBindlessInterface(const ImageResource& image, std::span<const ImageResource> modes);

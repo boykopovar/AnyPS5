@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "TexelOffsetLimits.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -169,6 +170,7 @@ struct SpirvEmitterState {
     bool spannedWave = false;
     bool wholeWaveWorkgroup = false;
     bool narrowWave = false;
+    bool laneFromInvocationIndex = false;
     bool narrowWaveExchange = false;
     bool usedNarrowWaveExchange = false;
     bool spannedAnySubgroup = false;
@@ -202,6 +204,8 @@ struct SpirvEmitterState {
     bool float32FlushToZero = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool meshBarycentricPixel = false;
     bool meshBarycentricVertex = false;
     std::uint32_t barycentricSmoothLocation = 0xffffffffu;
@@ -215,6 +219,8 @@ struct SpirvEmitterState {
     std::uint32_t meshClipLinear = 0;
     std::uint32_t meshFlatPositions = 0;
     std::uint32_t pixelFlatPositions = 0;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
+    std::uint32_t meshLayerVariable = 0;
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> solvedBarycentrics;
     bool waveLdsMemoryBarriers = false;
     bool deviceScopeLdsMemoryBarriers = false;
@@ -229,6 +235,7 @@ struct SpirvEmitterState {
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
+    TexelOffsetLimits texelOffsetLimits{};
     bool shaderImageMinLod = false;
     bool tableIndexNonUniform = true;
     std::uint32_t storageBufferVariable = 0;
@@ -292,6 +299,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, std::unordered_map<std::uint32_t, std::uint32_t>> flattenedSrtLoads;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
+    std::uint32_t pointSampleSnapFunction = 0;
     bool integerInterpolation = false;
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
@@ -338,6 +346,7 @@ struct SpirvEmitterState {
     std::uint32_t gdsU64Variable = 0;
     std::uint32_t gdsVariable = 0;
     std::uint32_t gdsLength = 0;
+    std::uint32_t gdsGuestLength = 0;
     std::uint32_t pushConstantVariable = 0;
     std::uint32_t shaderDataStorageVariable = 0;
     std::uint32_t flattenedSrtVariable = 0;
@@ -436,6 +445,7 @@ struct SpirvEmitterState {
     std::uint32_t depthVariable = 0;
     std::uint32_t sampleMaskVariable = 0;
     std::uint32_t stencilRefVariable = 0;
+    std::uint32_t stencilAttachmentVariable = 0;
     bool stencilReplay = false;
     bool stencilReplayLateStore = false;
     std::vector<SpirvInputBinding> inputs;

@@ -670,5 +670,45 @@ int main() {
     }
     DecodeCStrings();
     DecodeStrings();
+    {
+        auto* unmappedSha1 = reinterpret_cast<SHA1*>(std::uintptr_t{0x10});
+        auto* unmappedDigest = reinterpret_cast<SHA1Digest*>(std::uintptr_t{0x10});
+        auto* unmappedDecoder = reinterpret_cast<PersistenceDecoder*>(std::uintptr_t{0x10});
+        auto* unmappedEncoder = reinterpret_cast<PersistenceEncoder*>(std::uintptr_t{0x10});
+        auto* unmappedCString = reinterpret_cast<OptionalCString*>(std::uintptr_t{0x10});
+        auto* unmappedString = reinterpret_cast<OptionalString*>(std::uintptr_t{0x10});
+        SHA1 validSha1 = Make(cases[0]);
+        SHA1Digest validDigest{};
+        const std::vector<std::uint8_t> payload(32, 0x22);
+        auto validDecoder = Decoder(payload);
+        PersistenceEncoder validEncoder{};
+        validEncoder.buffer = validEncoder.inlineBuffer;
+        validEncoder.capacity = sizeof(validEncoder.inlineBuffer);
+        OptionalCString validCString{};
+        OptionalString validString{};
+
+        Check(ThrowsInvalidArgument([&] { _ZN3WTF4SHA111computeHashERSt5arrayIhLm20EE(unmappedSha1, &validDigest); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { _ZN3WTF4SHA111computeHashERSt5arrayIhLm20EE(&validSha1, unmappedDigest); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(unmappedDecoder); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(unmappedEncoder, &validDigest); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(&validEncoder, unmappedDigest); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(unmappedCString, &validDecoder); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(&validCString, unmappedDecoder); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(unmappedString, &validDecoder); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(&validString, unmappedDecoder); }), __LINE__);
+
+        PersistenceEncoder oversizedEncoder{};
+        oversizedEncoder.buffer = oversizedEncoder.inlineBuffer;
+        oversizedEncoder.capacity = 2 * sizeof(oversizedEncoder.inlineBuffer);
+        oversizedEncoder.size = sizeof(oversizedEncoder) + 64;
+        Check(ThrowsInvalidArgument([&] { _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(&oversizedEncoder, &validDigest); }), __LINE__);
+
+        auto badBufDecoder = validDecoder;
+        badBufDecoder.bufferPosition = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x10});
+        badBufDecoder.bufferEnd = badBufDecoder.bufferPosition + 32;
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(&badBufDecoder); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(&validCString, &badBufDecoder); }), __LINE__);
+        Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(&validString, &badBufDecoder); }), __LINE__);
+    }
     return 0;
 }
