@@ -12,6 +12,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <io.h>
@@ -269,6 +270,55 @@ bool Clean(const std::string& log) {
     return log.find("BDA access failed") == std::string::npos && log.find("write-back failed") == std::string::npos;
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 29> LaneReadBesidePhiCode{
+    0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0xbf078010u,
+    0xbf840001u, 0x7daa0080u, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e021cu, 0xbefe0324u, 0xbf078010u, 0xbf840001u, 0xbe89031du, 0x7e100507u, 0xf09c0f08u,
+    0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 29> LaneSelectBesidePhiCode{
+    0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0xbf078010u,
+    0xbf840001u, 0x7daa0080u, 0xbf078010u, 0xbf840001u, 0xbe89031du, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e021cu, 0xbefe0324u, 0x7e100507u, 0xf09c0f08u,
+    0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 33> NestedReadBesideScalarPhiCode{
+    0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0xbf078010u,
+    0xbf840001u, 0x7daa0080u, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e021cu, 0xbefe0324u, 0xbf078010u, 0xbf840001u, 0xbe89031du, 0xbea43c6au, 0x7e4c0507u,
+    0xbefe0324u, 0x7e060226u, 0x7e100503u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 32> NestedReadSameExecCode{
+    0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
+    0x7e16021du, 0x020e1609u, 0x7d8a0080u, 0x7e14021cu, 0x02041408u, 0xbf068010u, 0xbf850001u, 0x7e04021cu, 0xbea43c6au, 0xbefe0324u, 0x7e4c0507u, 0x7e060226u,
+    0x7e100502u, 0x7e120503u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 32> NestedReadOtherExecCode{
+    0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
+    0x7e16021du, 0x020e1609u, 0x7d8a0080u, 0x7e14021cu, 0x02041408u, 0xbf068010u, 0xbf850001u, 0x7e04021cu, 0xbea43c6au, 0x7e4c0507u, 0xbefe0324u, 0x7e060226u,
+    0x7e100502u, 0x7e120503u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 35> NestedReadOtherExecLaterBlockCode{
+    0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
+    0x7e16021du, 0x020e1609u, 0x7d8a0080u, 0x7e14021cu, 0x02041408u, 0xbf068010u, 0xbf850001u, 0x7e04021cu, 0xbf068010u, 0xbf850001u, 0xbf800000u, 0xbea43c6au,
+    0x7e4c0507u, 0xbefe0324u, 0x7e060226u, 0x7e100502u, 0x7e120503u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+template <std::size_t CodeWords>
+void RequireTexels(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t first, std::uint32_t second, const std::string& name) {
+    for (const auto& [selector, texel] : {std::pair{0u, first}, std::pair{1u, second}}) {
+        const auto outcome = Run(device, code, Format8888UNorm, selector);
+        Require(Clean(outcome.log) && Reads(outcome.word, texel), "descriptor web lanes: " + name + " with selector " + std::to_string(selector) + " faulted or did not read the first lane's texture:\n" + outcome.log);
+    }
+}
+
+template <std::size_t CodeWords>
+void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, const std::string& name) {
+    std::string failure;
+    try {
+        static_cast<void>(Run(device, code, Format8888UNorm, 0u));
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    Require(failure.find("a per-lane descriptor selection mixes dwords selected differently") != std::string::npos, "descriptor web lanes: " + name + " was not refused: " + failure);
+}
+
 void RunTests(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t SamplePc = 0x48u;
     const auto valid = Run(device, WebCode, Format8888UNorm, ValidSelector);
@@ -338,6 +388,13 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(laneFolded.log, LaneIndexSamplePc), "descriptor web faults: a lane on the lane-index path did not fault at the read:\n" + laneFolded.log);
     const auto laneFoldedNoLanes = Run(device, NoLaneLaneIndexWebCode, Format8888UNorm, FoldedSelector);
     Require(Clean(laneFoldedNoLanes.log) && laneFoldedNoLanes.word == Untouched, "descriptor web faults: the lane-index path faulted or wrote with no lane enabled:\n" + laneFoldedNoLanes.log);
+
+    RequireTexels(device, LaneReadBesidePhiCode, FirstTexel, SecondTexel, "a T# dword read from a lane where another dword's paths join");
+    RequireTexels(device, LaneSelectBesidePhiCode, FirstTexel, SecondTexel, "a T# dword selected per lane where another dword's paths join");
+    RequireTexels(device, NestedReadBesideScalarPhiCode, SecondTexel, SecondTexel, "a lane read of a lane read under another EXEC beside a scalar dword");
+    RequireTexels(device, NestedReadSameExecCode, FirstTexel, SecondTexel, "a lane read of a per-lane dword beside a lane read under the same EXEC");
+    RequireRefused(device, NestedReadOtherExecCode, "a lane read of a per-lane dword beside a lane read under another EXEC");
+    RequireRefused(device, NestedReadOtherExecLaterBlockCode, "a lane read of a per-lane dword of an earlier block beside a lane read under another EXEC");
 }
 
 }
