@@ -811,6 +811,7 @@ void PageLoader::LoadURL(const std::string& address, const char* function) {
         NotImplemented_nid_no_patch((std::string(function) + ": an address with the scheme \"" + request.scheme + "\"").c_str());
     const MessageHold hold({link});
     if (!hasRunningProcess()) launchProcess(function);
+    load->pageSettings = settings;
     load->navigation = Make<Navigation>(++lastNavigationID);
     if (load->readsFile) assumeReadAccessForFile(load->url);
 
@@ -831,6 +832,7 @@ void PageLoader::LoadFile(const std::string& address, const std::optional<std::s
     if (!IsLocalFile(file.url) || !IsLocalFile(directory.url)) return;
 
     const auto load = LoadOf(file);
+    load->pageSettings = settings;
     load->navigation = Make<Navigation>(++lastNavigationID);
     assumeReadAccess(directory.text);
 
@@ -1883,11 +1885,12 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     load->transfer = nullptr;
     if (load->usesNetwork && !isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
-    if (reason.ShowsPage()) webPageLoadErrorPage(reason.address.value_or(load->requestURL), reason);
+    if (reason.ShowsPage()) webPageLoadErrorPage(*load, reason);
     else post(&PageLoader::didFinishProgress);
 }
 
-void PageLoader::webPageLoadErrorPage(const std::string& address, const LoadError& reason) {
+void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason) {
+    const auto& address = reason.address ? *reason.address : failed.requestURL;
     const auto request = ParseURL(address.empty() ? "about:blank" : address);
     const auto load = MakeLoad();
     load->url = request.text;
@@ -1895,6 +1898,7 @@ void PageLoader::webPageLoadErrorPage(const std::string& address, const LoadErro
     load->unreachableURL = request.text;
     load->source = ErrorPageOf(reason, request);
     load->settings = documentSettings();
+    load->pageSettings = failed.pageSettings;
     ReadContent(*load, kPageLoad);
     load->usesNetwork = IsOfNetwork(request);
     load->isErrorPage = true;
