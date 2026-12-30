@@ -87,14 +87,16 @@ class SceErrorQueryTests(unittest.TestCase):
                 results = json.loads(self.run_lookup(*prefix, "--json", "--", *literals))
                 self.assertEqual([row["query"] for row in results], prefix + literals)
 
-    def test_unknown_option(self):
+    def test_rejected_options_between_queries(self):
         from contextlib import redirect_stderr
 
-        errors = io.StringIO()
-        with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
-            self.run_lookup("kErrorRetry", "--unknown", "kErrorBusy")
-        self.assertEqual(raised.exception.code, 2)
-        self.assertIn("--unknown", errors.getvalue())
+        for option, rejected in (("--unknown", "--unknown"), ("--facilities", "kErrorBusy"), ("--conflicts", "kErrorBusy")):
+            with self.subTest(option=option):
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    self.run_lookup("kErrorRetry", option, "kErrorBusy")
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(rejected, errors.getvalue())
 
     def test_explicit_positive_decimal_queries(self):
         results = json.loads(self.run_lookup("--json", "0x81230041", "-2128412607", "2166554689",

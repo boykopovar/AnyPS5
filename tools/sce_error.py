@@ -433,8 +433,11 @@ def main(argv=None):
     parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively; write hex codes with 0x")
     argv = sys.argv[1:] if argv is None else list(argv)
     end_of_options = argv.index("--") if "--" in argv else len(argv)
-    args = parser.parse_intermixed_args(argv[:end_of_options])
-    args.queries.extend(argv[end_of_options + 1:])
+    args, unknown = parser.parse_known_intermixed_args(argv[:end_of_options])
+    if unknown or args.facilities or args.conflicts:
+        args = parser.parse_args(argv)
+    else:
+        args.queries.extend(argv[end_of_options + 1:])
 
     facility_filter = None
     if args.facility is not None:
