@@ -3594,9 +3594,12 @@ void verifyDescriptorWebFirstLane() {
             require(info.images.size() == images && info.samplers.size() == samplers.size() && info.usesFaultBuffer == faultBuffer, message);
             AgcDriver::ShaderMemory memory({});
             const auto capture = memory.Capture(request);
-            require(std::ranges::all_of(samplers, [&](const Sampler& words) {
-                return std::ranges::any_of(capture->snapshot.samplers, [&](const DescriptorValue& value) { return std::equal(words.begin(), words.end(), value.dwords.begin()); });
-            }), message);
+            const auto words = [](const DescriptorValue& value) {
+                Sampler sampler{};
+                std::copy_n(value.dwords.begin(), sampler.size(), sampler.begin());
+                return sampler;
+            };
+            require(std::ranges::is_permutation(samplers, capture->snapshot.samplers, {}, {}, words), message);
             const auto memoryRegions = memory.Regions();
             request.context.memory = memoryRegions;
             static_cast<void>(Recompile(request, *capture));
