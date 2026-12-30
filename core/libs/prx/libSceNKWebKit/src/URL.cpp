@@ -1,8 +1,10 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
+#include "prx/libSceNKWebKit/include/SecurityOriginFromStringExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include <string>
 #include <string_view>
@@ -130,6 +132,18 @@ const void* APS5_VABI WKSecurityOriginCreate(const void* protocol, const void* h
         *NKWebKit::Cast<NKWebKit::String>(protocol, __func__), *NKWebKit::Cast<NKWebKit::String>(host, __func__), validPort));
 }
 
+const void* APS5_VABI WKSecurityOriginCreateFromString(const void* string) {
+    const auto& characters = NKWebKit::Cast<NKWebKit::String>(string, __func__)->characters;
+    const Wtf::String text = _ZN3WTF10StringImpl6createEPKDsj(characters.data(), static_cast<unsigned>(characters.size()));
+    const auto parsedOrigin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&text);
+    const auto view = NKWebKit::WebCoreAbi::ViewSecurityOrigin(*parsedOrigin);
+    const auto port = view.data.port.hasValue ? std::optional<std::uint16_t>(view.data.port.value) : std::nullopt;
+    auto origin = NKWebKit::Make<SecurityOrigin>(
+        NKWebKit::String(Units(Wtf::ViewOf(view.data.protocol.impl))), NKWebKit::String(Units(Wtf::ViewOf(view.data.host.impl))), port);
+    origin->isUnique = view.isUnique;
+    return NKWebKit::ToRef(std::move(origin));
+}
+
 const void* APS5_VABI WKSecurityOriginCopyProtocol(const void* origin) {
     const auto* value = NKWebKit::Cast<SecurityOrigin>(origin, __func__);
     return CopyOriginString(value->protocolNull ? std::u16string() : value->protocol);
@@ -146,6 +160,7 @@ std::uint16_t APS5_VABI WKSecurityOriginGetPort(const void* origin) {
 
 const void* APS5_VABI WKSecurityOriginCopyToString(const void* origin) {
     const auto* value = NKWebKit::Cast<SecurityOrigin>(origin, __func__);
+    if (value->isUnique && NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return CopyOriginString(u"null");
     if (value->protocol == u"file") return CopyOriginString(u"file://");
     if (value->protocol.empty() && value->host.empty()) return CopyOriginString(std::u16string());
     auto text = value->protocol + u"://" + value->host;
