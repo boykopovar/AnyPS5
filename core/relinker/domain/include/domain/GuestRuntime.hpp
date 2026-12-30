@@ -19,6 +19,11 @@ struct GuestImport {
     bool LegacyQualified = false;
 };
 
+struct GuestRelroRange {
+    std::uint32_t Rva = 0;
+    std::uint32_t Size = 0;
+};
+
 struct GuestRuntime {
     std::string Path;
     std::vector<GuestImport> Imports;
@@ -34,6 +39,7 @@ struct GuestRuntime {
     std::vector<std::string> DeferredDependencies;
     std::vector<std::string> DeferredSweep;
     std::vector<std::string> ImportScope;
+    std::vector<GuestRelroRange> RelroRanges;
 };
 
 }

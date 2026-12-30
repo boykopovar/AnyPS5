@@ -151,7 +151,7 @@ void RequireFirstPacketLossAt24KhzMono() {
 void RequireTimeoutVariants() {
     std::uint32_t context = 0;
     Require(sceOpusDecInitialize(&context) == 0);
-    std::array<std::array<std::uint8_t, 640>, 2> states{};
+    std::array<std::array<std::uint8_t, 640>, 3> states{};
     for (auto& state : states) Require(sceOpusDecCreateEx(&context, state.data(), 48000, 2) == 0);
     std::array<std::uint8_t, 640> invalidState{};
     std::int16_t output = 12345;
@@ -161,33 +161,25 @@ void RequireTimeoutVariants() {
     Require(sceOpusDecDecodeWithPriorityAndTimeout(invalidState.data(), &packet, 1, &output, 2, 20, 0xFFFFFFFFu, &batch) == static_cast<int>(0x81740001u));
     Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(nullptr, &packet, 1, nullptr, 2, 20, 0, &batch) == static_cast<int>(0x81740000u));
     Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(invalidState.data(), &packet, -1, nullptr, 2, 20, 1000, &batch) == static_cast<int>(0x81740007u));
-    std::array<std::int16_t, 1920> reference{}, pcm{};
-    std::array<float, 1920> floats{};
-    for (int frame = 0; frame < 2; ++frame) {
-        Require(sceOpusDecDecode(states[0].data(), CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 3840) == 3840);
-        Require(sceOpusDecDecodeWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), pcm.data(), 3840, 40, 0xFFFFFFFFu, &batch) == 3840);
-        Require(pcm == reference);
-    }
-    pcm.fill(12345);
-    floats.fill(2.0f);
-    for (std::uint32_t timeout : {0u, 1u, 1000u, 0xFFFFFFFEu}) {
-        RequireThrows([&] { sceOpusDecDecodeWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), pcm.data(), 3840, 40, timeout, &batch); });
-        RequireThrows([&] { sceOpusDecDecodeFloatWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data(), 7680, 40, timeout, &batch); });
-    }
-    Require(batch == 0xA5A5A5A5u);
-    Require(std::all_of(pcm.begin(), pcm.end(), [](auto value) { return value == 12345; }));
-    Require(std::all_of(floats.begin(), floats.end(), [](auto value) { return value == 2.0f; }));
-    Require(sceOpusDecDecode(states[0].data(), CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 3840) == 3840);
-    Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data(), 7680, 40, 0xFFFFFFFFu, nullptr) == 7680);
     int opusError = 0;
     auto* opus = opus_decoder_create(48000, 2, &opusError);
     Require(opus != nullptr && opusError == OPUS_OK);
-    for (int frame = 0; frame < 2; ++frame) {
-        Require(opus_decode(opus, CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 960, 0) == 960);
+    std::array<std::int16_t, 1920> reference{}, pcm{};
+    std::array<float, 1920> expected{}, floats{};
+    for (const std::uint32_t timeout : {0u, 1u, 1000u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+        for (const int bytes : {static_cast<int>(sizeof(CELT_PACKET)), 0, static_cast<int>(sizeof(CELT_PACKET))}) {
+            const auto* data = bytes != 0 ? CELT_PACKET : nullptr;
+            pcm.fill(12345);
+            floats.fill(2.0f);
+            Require(sceOpusDecDecode(states[0].data(), data, bytes, reference.data(), 3840) == 3840);
+            Require(sceOpusDecDecodeWithPriorityAndTimeout(states[1].data(), data, bytes, pcm.data(), 3840, 40, timeout, &batch) == 3840);
+            Require(pcm == reference);
+            Require(opus_decode_float(opus, data, bytes, expected.data(), 960, 0) == 960);
+            Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(states[2].data(), data, bytes, floats.data(), 7680, 40, timeout, timeout == 0 ? nullptr : &batch) == 7680);
+            Require(floats == expected);
+        }
     }
-    std::array<float, 1920> expected{};
-    Require(opus_decode_float(opus, CELT_PACKET, sizeof(CELT_PACKET), expected.data(), 960, 0) == 960);
-    Require(floats == expected);
+    Require(batch == 0xA5A5A5A5u);
     opus_decoder_destroy(opus);
     for (auto& state : states) Require(sceOpusDecDestroy(state.data()) == 0);
     Require(sceOpusDecTerminate(&context) == 0);

@@ -297,7 +297,7 @@ void RequireMultistreamCreate(int callerApplication) {
         {48000, 8, 4, identity, true},
     }};
 
-    std::uint32_t context = 0;
+    static std::uint32_t context = 0;
     Require(sceOpusCeltEncInitialize(&context) == 0);
 
     for (const auto& testCase : cases) {
@@ -358,7 +358,7 @@ void RequireCrossKindReuse(int callerApplication) {
     std::array<std::uint8_t, 1500> packet{};
 
     std::uint32_t singleContext = 0;
-    std::uint32_t multistreamContext = 0;
+    static std::uint32_t multistreamContext = 0;
     Require(sceOpusCeltEncInitialize(&singleContext) == 0);
     Require(sceOpusCeltEncInitialize(&multistreamContext) == 0);
 
@@ -405,8 +405,8 @@ void RequireCrossKindReuse(int callerApplication) {
     Require(sceOpusCeltEncTerminate(&faultSingleContext) == 0);
     Require(sceOpusCeltEncTerminate(&faultMultistreamContext) == 0);
 
-    std::uint32_t faultReuseSingleContext = 0;
-    std::uint32_t faultReuseMultistreamContext = 0;
+    static std::uint32_t faultReuseSingleContext = 0;
+    static std::uint32_t faultReuseMultistreamContext = 0;
     Require(sceOpusCeltEncInitialize(&faultReuseSingleContext) == 0);
     Require(sceOpusCeltEncInitialize(&faultReuseMultistreamContext) == 0);
     std::uint8_t* liveMultistream = MapPages(page, true);

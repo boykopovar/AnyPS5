@@ -361,7 +361,7 @@ void CheckUndefinedArmSource(bool undefinedFirst) {
     memory.kind = ResourceKind::Buffer;
     const auto index = static_cast<std::uint32_t>(fixture.program.Resources().memoryInfo.size());
     fixture.program.Resources().memoryInfo.push_back(memory);
-    auto& load = fixture.At(3u, IrOpcode::LoadBufferU32, IrType::U32, {&buffer, &zero, &zero, &zero, &fixture.builder.ConstantBool(true)});
+    auto& load = fixture.At(3u, IrOpcode::LoadBufferU32, IrType::U32, {&buffer, &zero, &zero, &zero, &zero, &fixture.builder.ConstantBool(true)});
     load.SetFlags(MemoryFlags{index, 0u});
     fixture.At(3u, IrOpcode::ReferenceU32, IrType::Void, {&load});
     ResourceTracker{}.Track(fixture.program);
