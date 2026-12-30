@@ -8,6 +8,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "StoreGap.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -397,6 +398,36 @@ void DrawDuringReload(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     Require(lost == 0u, "PS4 depth tile mode " + std::to_string(static_cast<int>(second)) + ": " + std::to_string(lost) + " of " + std::to_string(extent.width * extent.height) + " texels lost the draw of a bind that reloaded the plane while the guest stored into it" + (leavesWatch ? ", once the plane left the write watch" : ""));
 }
 
+void DrawBetweenStoresIntoOneBlock(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode) {
+    const auto geometry = AgcDriver::Graphics::GcnTiling(mode, 4u);
+    const VkExtent2D extent{geometry.blockWidth, geometry.blockHeight};
+    const auto layout = Describe(mode, extent);
+    const auto bytes = static_cast<std::size_t>(layout.mip.tiledSize);
+    const std::string what = "PS4 depth tile mode " + std::to_string(static_cast<int>(mode)) + ", two planes in one 64 KiB block";
+    Require(2u * bytes <= 65536u, what + ": the planes do not fit");
+    auto* plane = static_cast<std::byte*>(AllocateWatched(Block));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) return;
+    std::memset(plane, 0, 65536);
+    AgcDriver::GuestMemory::CollectWritesUncached(address, 65536);
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    Surface first{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    first.gcnTileMode = mode;
+    Surface second = first;
+    second.depth = address + bytes;
+    const auto draw = [&](const Surface& surface, float depth) { Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, extent, pixels); };
+    draw(first, 0.75f);
+    draw(second, 0.25f);
+    StoreGap::Around(second.depth, [&] { draw(first, 0.5f); }, [&] { static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, 2u * bytes)); });
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, 2u * bytes));
+    device.WaitIdle();
+    std::size_t lost = 0;
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) lost += TexelAt(plane, layout, x, y) != 0.5f || TexelAt(plane + bytes, layout, x, y) != 0.25f ? 1u : 0u;
+    }
+    Require(lost == 0u, what + ": " + std::to_string(lost) + " of " + std::to_string(extent.width * extent.height) + " texels lost a draw made between the two stores");
+}
+
 void UnwatchedTileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
     constexpr VkExtent2D extent{512, 256};
     const auto firstLayout = Describe(first, extent);
@@ -443,6 +474,7 @@ int main() {
             DrawDuringReload(*device, shaders, Modes[0], Modes[1], leavesWatch);
             DrawDuringReload(*device, shaders, Modes[1], Modes[0], leavesWatch);
         }
+        DrawBetweenStoresIntoOneBlock(*device, shaders, TextureTileMode::kGcnDepth2D256);
         UnwatchedTileModeSwitch(*device, shaders, Modes[0], Modes[1]);
         if (!AgcDriver::GuestMemory::WriteWatched()) std::puts("guest memory is not write-watched here: a guest write into a PS4 depth plane is not exercised");
         std::puts("GCN depth plane buffer memory tests passed");
