@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/HeldCall.hpp"
 #include "prx/libSceNKWebKit/tests/LibraryHeap.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1113,6 +1114,9 @@ void TestNeedsThatDifferByVersion() {
         {"<link rel=modulepreload as=IMAGE href=x>", webKit616, "the element link"},
         {"<link rel=modulepreload as=font href=x><link rel=modulepreload as=image href=x><link rel=modulepreload as=style href=x><link rel=modulepreload as=track href=x><link rel=modulepreload as=Fetch href=x>", none, nullptr},
         {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
+        {"<video src></video>", webKit613, "the element video"},
+        {"<audio src=' '></audio>", webKit613, "the element audio"},
+        {"<template><video src=''></video></template><svg><audio src=''/></svg>", none, nullptr},
         {"<p style='background: url(#a)'>", webKit610, "the style text url("},
         {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
@@ -1987,6 +1991,260 @@ void TestLoadsOfAClosedPage() {
         scene.Turn();
         Require(countDocuments() == before);
     }
+}
+
+std::vector<NKWebKit::WebCoreAbi::Document*> AllDocuments() {
+    using Traits = NKWebKit::Dom::DocumentsMapTraits;
+    const auto range = _ZN7WebCore8Document12allDocumentsEv();
+    std::vector<NKWebKit::WebCoreAbi::Document*> documents;
+    for (const auto* entry = range.begin.position; entry != range.end.position; ++entry)
+        if (!Traits::IsEmpty(*entry) && !Traits::IsDeleted(*entry)) documents.push_back(entry->document);
+    return documents;
+}
+
+std::string TitleElementOf(const NKWebKit::WebCoreAbi::Document& document) {
+    namespace Dom = NKWebKit::Dom;
+    for (const Dom::Node* node = document.firstChild; node; node = Dom::NextInTree(*node, nullptr))
+        if (Dom::HasElementName(*node, Dom::ElementName::HTML_title)) return NKWebKit::EncodeUtf8(Dom::UnitsOf(Dom::TextContent(*node, false).impl));
+    return "no title";
+}
+
+void TestDocumentsAProgramCanFind() {
+    const auto textOf = [](const NKWebKit::WtfAbi::String& string) { return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(string.impl)); };
+    const ProgramOf program(0x06000000);
+    Require(AllDocuments().empty());
+    {
+        Scene scene("the documents that a program can find");
+        Require(AllDocuments().empty());
+        LoadBytes(scene, "<title>caf\xe9</title><input autofocus>", "text/html", "latin1");
+        scene.Turn();
+        Require(AllDocuments().size() == 1);
+        auto* document = AllDocuments().front();
+        Require(TitleElementOf(*document) == "caf\xc3\xa9");
+        Require(textOf(_ZNK7WebCore8Document6domainEv(document)) == "example.test");
+        Require(textOf(_ZNK7WebCore8Document29originIdentifierForPasteboardEv(document)) == "https://example.test");
+        Require(textOf(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document)) == "windows-1252");
+        Require(textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/html");
+        const auto relative = NKWebKit::WtfAbi::MakeString(u"/x?\u00e9");
+        const auto url = _ZNK7WebCore8Document11completeURLERKN3WTF6StringENS_22ScriptExecutionContext9ForceUTF8E(document, &relative, false);
+        Require(NKWebKit::WtfAbi::EqualsLiteral(url.impl, "https://example.test/x?%E9"));
+        Require(Stopped([&] { _ZN7WebCore8Document13activeElementEv(document); }) == "WebCore::TreeScope::focusedElementInScope not implemented");
+        Require(Stopped([&] { _ZN7WebCore8Document19accessSVGExtensionsEv(document); }) == "WebCore::Page::isVisible not implemented");
+
+        LoadBytes(scene, "hello", "text/plain", nullptr);
+        scene.Turn();
+        Require(AllDocuments().size() == 1);
+        document = AllDocuments().front();
+        Require(TitleElementOf(*document) == "no title" && textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/plain");
+    }
+    RunUntilIdle();
+    Require(AllDocuments().empty());
+
+    const auto typeOf = [&](const NKWebKit::Dom::Ref<NKWebKit::Dom::Document>& document) { return textOf(_ZNK7WebCore8Document11contentTypeEv(document.Get())); };
+    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> last;
+    {
+        Scene scene("the content type of a document that the page no longer shows");
+        const auto load = [&](const std::function<void()>& beforeCommit = [] {}) {
+            const auto before = AllDocuments();
+            LoadBytes(scene, "hello", "text/plain", nullptr);
+            auto after = AllDocuments();
+            std::erase_if(after, [&](const auto* document) { return std::find(before.begin(), before.end(), document) != before.end(); });
+            Require(after.size() == 1);
+            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading(after.front());
+            beforeCommit();
+            scene.Turn();
+            return loading;
+        };
+        const auto first = load();
+        Require(typeOf(first) == "text/plain");
+        const auto second = load();
+        Require(typeOf(first) == "text/html" && typeOf(second) == "text/plain");
+        const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/html");
+        Require(typeOf(load([&] { WKPageStopLoading(scene.page); })) == "text/html");
+        WKPreferencesSetWebSecurityEnabled(preferences, true);
+        const auto third = load();
+        Require(typeOf(third) == "text/plain");
+        WKPageTerminate(scene.page);
+        Require(typeOf(third) == "text/html");
+        scene.hooks[Commit] = [&](Scene&) {
+            const auto plain = [&] { return std::ranges::count_if(AllDocuments(), [&](const auto* document) { return textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/plain"; }); };
+            Require(plain() == 1);
+            WKPageTerminate(scene.page);
+            Require(plain() == 0);
+        };
+        Require(typeOf(load()) == "text/html");
+        last = load();
+        Require(typeOf(last) == "text/plain");
+    }
+    RunUntilIdle();
+    Require(typeOf(last) == "text/html");
+
+    const Scene::Hook drops[] = {
+        [](Scene& scene) { WKPageStopLoading(scene.page); },
+        [](Scene& scene) { LoadBytes(scene, "other", "text/plain", nullptr); },
+        [](Scene& scene) { WKPageTerminate(scene.page); },
+        [](Scene& scene) { WKPageClose(scene.page); },
+        [](Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); },
+    };
+    for (const bool isFirstLoad : {true, false}) {
+        for (const auto& drop : drops) {
+            Scene scene("the content type of a document that waits for a policy answer");
+            if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
+            scene.Turn();
+            const auto before = AllDocuments();
+            scene.ListenToNavigation(true);
+            const void* listener = nullptr;
+            scene.hooks[Policy] = [&](Scene& at) { listener = WKRetain(at.listener); };
+            LoadBytes(scene, "hello", "text/plain", nullptr);
+            scene.Turn();
+            const Owned kept(listener);
+            auto waiting = AllDocuments();
+            std::erase_if(waiting, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
+            Require(waiting.size() == 1 && kept.Get());
+            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> document(waiting.front());
+            Require(typeOf(document) == "text/plain");
+            drop(scene);
+            scene.Turn();
+            Require(typeOf(document) == "text/html");
+        }
+    }
+
+    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading;
+    int moments = 0;
+    const auto load = [&](Scene& scene, const char* text) {
+        const auto before = AllDocuments();
+        LoadBytes(scene, text, "text/plain", nullptr);
+        auto after = AllDocuments();
+        std::erase_if(after, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
+        Require(after.size() == 1);
+        loading = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(after.front());
+        scene.Turn();
+    };
+    const Scene::Hook isGivenUp = [&](Scene&) {
+        Require(typeOf(loading) == "text/html");
+        ++moments;
+    };
+    for (const Event event : {Policy, Start}) {
+        Scene scene("the content type of a document while its load ends with the process");
+        scene.ListenToNavigation(event == Policy);
+        scene.hooks[event] = [&](Scene& at) {
+            Require(typeOf(loading) == "text/plain");
+            WKPageTerminate(at.page);
+            isGivenUp(at);
+        };
+        load(scene, "ended");
+    }
+    Require(moments == 2);
+    {
+        Scene scene("the content type of a document while its load fails");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKPageStopLoading(at.page);
+        };
+        scene.hooks[Fail] = isGivenUp;
+        load(scene, "stopped");
+        Require(moments == 3);
+    }
+    {
+        Scene scene("the content type of a document while the program decides about the next one");
+        scene.ListenToNavigation(true);
+        load(scene, "waits for an answer");
+        Require(typeOf(loading) == "text/plain");
+        const auto waiting = loading;
+        scene.hooks[Policy] = [&](Scene& at) {
+            Require(typeOf(waiting) == "text/html");
+            ++moments;
+            WKFramePolicyListenerUse(at.listener);
+        };
+        load(scene, "the next one");
+        Require(moments == 4 && typeOf(loading) == "text/plain");
+    }
+    loading = {};
+    RunUntilIdle();
+
+    const auto encodingOf = [&](const char* defaultEncoding) {
+        Scene scene("the encoding that a document gets by default");
+        WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(defaultEncoding).Get());
+        LoadBytes(scene, "x", "text/plain", nullptr);
+        scene.Turn();
+        for (auto* document : AllDocuments()) if (document != last.Get()) return textOf(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document));
+        return std::string();
+    };
+    Require(encodingOf("utf-8") == "UTF-8" && encodingOf("latin1") == "windows-1252");
+}
+
+void TestOriginOfALocalPage() {
+    using Change = void (*)(const void* preferences, bool isOn);
+    const auto originAfter = [](Change change) {
+        Scene scene("the origin of a local page");
+        const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        if (change) change(preferences, true);
+        scene.Load("x", "file:///app0/x.html");
+        scene.Turn();
+        if (change) change(preferences, false);
+        const auto& object = NKWebKit::Dom::SecurityOriginOf(*AllDocuments().front());
+        const auto& origin = reinterpret_cast<const NKWebKit::WebCoreAbi::SecurityOrigin613&>(object);
+        return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(_ZNK7WebCore14SecurityOrigin8toStringEv(&object).impl)) + (origin.universalAccess ? " universal" : "")
+            + (origin.enforcesFilePathSeparation ? " separate" : "") + (origin.needsStorageAccessFromFileURLsQuirk ? " quirk " : " ") + std::to_string(static_cast<int>(origin.storageBlockingPolicy));
+    };
+    const ProgramOf program(0x06000000);
+    Require(originAfter(nullptr) == "null separate quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetFileAccessFromFileURLsAllowed(preferences, isOn); }) == "file:// quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetUniversalAccessFromFileURLsAllowed(preferences, isOn); }) == "file:// universal quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetWebSecurityEnabled(preferences, !isOn); }) == "file:// universal quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetNeedsStorageAccessFromFileURLsQuirk(preferences, !isOn); }) == "null separate 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetStorageBlockingPolicy(preferences, isOn ? kWKBlockAllStorage : kWKBlockThirdPartyStorage); }) == "null separate quirk 2");
+}
+
+void FillFreedMemory() {
+    std::vector<void*> blocks;
+    for (std::size_t size = 16; size <= 1536; size += 8)
+        for (int index = 0; index < 128; ++index) blocks.push_back(std::memset(_ZN3WTF10fastMallocEm(size), 0xaa, size));
+    for (void* block : blocks) _ZN3WTF8fastFreeEPv(block);
+}
+
+void TestElementsThatExportsRead() {
+    struct Export {
+        std::string name;
+        void* function;
+    };
+#define NamedExport(function) {#function, reinterpret_cast<void*>(&function)}
+    const Export inputExports[] = {
+        NamedExport(_ZN7WebCore16HTMLInputElement5filesEv),
+        NamedExport(_ZN7WebCore16HTMLInputElement11selectColorEN3WTF10StringViewE),
+        NamedExport(_ZNK7WebCore16HTMLInputElement5widthEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement6heightEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement11valueAsDateEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement13valueAsNumberEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement21autoFillButtonElementEv),
+    };
+#undef NamedExport
+    const auto answerOf = [](const Export& input, NKWebKit::WebCoreAbi::Node* element) -> std::string {
+        try {
+            reinterpret_cast<std::uint64_t (APS5_VABI*)(void*)>(input.function)(element);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "no error";
+    };
+    const ProgramOf program(0x06000000);
+    FillFreedMemory();
+    std::vector<std::size_t> sizes;
+    {
+        Scene scene("the elements that exports read");
+        LoadBytes(scene, "<video></video><audio controls></audio><input><input type=image><p></p><svg><video/></svg>", "text/html", "latin1");
+        scene.Turn();
+        const auto* body = _ZNK7WebCore8Document4bodyEv(AllDocuments().front());
+        for (auto* element = _ZNK7WebCore13ContainerNode17firstElementChildEv(body); element; element = _ZNK7WebCore4Node18nextElementSiblingEv(element)) {
+            sizes.push_back(_ZN3WTF14fastMallocSizeEPKv(element));
+            if (sizes.size() <= 2) Require(_ZNK7WebCore16HTMLMediaElement12networkStateEv(element) == 0 && _ZNK7WebCore16HTMLMediaElement5errorEv(element) == 0);
+            if (sizes.size() == 3 || sizes.size() == 4)
+                for (const auto& input : inputExports) ExpectEvents(answerOf(input, element), input.name + " requires an object with a delegate", __LINE__);
+        }
+    }
+    Require(sizes == std::vector<std::size_t>({1416, 1344, 264, 264, 120, 120}));
 }
 
 void TestContentsOfPlainText() {
@@ -6096,7 +6354,10 @@ int main() {
     TestSourceBeforeTheFirstCommit();
     TestDocumentOfAClosedPage();
     TestLoadsOfAClosedPage();
+    TestDocumentsAProgramCanFind();
+    TestOriginOfALocalPage();
     TestContentsOfPlainText();
+    TestElementsThatExportsRead();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();

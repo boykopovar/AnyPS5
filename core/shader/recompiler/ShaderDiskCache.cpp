@@ -595,7 +595,7 @@ constexpr bool validEnum(std::uint32_t raw, RuntimeAbi::Binding) {
 
 class Reader {
 public:
-    explicit Reader(std::span<const std::byte> bytes, std::shared_ptr<const void> owner = nullptr) : bytes(bytes), owner(std::move(owner)) {}
+    explicit Reader(std::span<const std::byte> bytes, std::shared_ptr<const void> owner = nullptr, bool mapped = false) : bytes(bytes), owner(std::move(owner)), mapped(mapped) {}
 
     [[nodiscard]] bool Ok() const { return ok; }
     [[nodiscard]] bool Done() const { return ok && position == bytes.size(); }
@@ -648,6 +648,16 @@ public:
         }
     }
 
+    SharedSpirv Words() {
+        const auto count = Count(sizeof(std::uint32_t));
+        const auto stored = bytes.subspan(position, count * sizeof(std::uint32_t));
+        position += stored.size();
+        if (owner != nullptr && count != 0 && reinterpret_cast<std::uintptr_t>(stored.data()) % alignof(std::uint32_t) == 0) return SharedSpirv(owner, std::span(reinterpret_cast<const std::uint32_t*>(stored.data()), count), mapped);
+        std::vector<std::uint32_t> words(count);
+        if (count != 0) std::memcpy(words.data(), stored.data(), stored.size());
+        return SharedSpirv(std::move(words));
+    }
+
     SharedSpirv Spirv() {
         const auto codec = Get<SpirvCodec>();
         const auto encodedCount = Get<std::uint64_t>();
@@ -672,7 +682,7 @@ public:
                 return {};
             }
             const auto* first = payload.data();
-            if (owner != nullptr && reinterpret_cast<std::uintptr_t>(first) % alignof(std::uint32_t) == 0) return SharedSpirv(owner, std::span(reinterpret_cast<const std::uint32_t*>(first), wordCount));
+            if (owner != nullptr && reinterpret_cast<std::uintptr_t>(first) % alignof(std::uint32_t) == 0) return SharedSpirv(owner, std::span(reinterpret_cast<const std::uint32_t*>(first), wordCount), mapped);
             std::vector<std::uint32_t> words(wordCount);
             if (wordCount != 0) std::memcpy(words.data(), first, expectedBytes);
             return SharedSpirv(std::move(words));
@@ -693,7 +703,7 @@ public:
             payload = std::span<const std::byte>(*copy);
             storage = std::move(copy);
         }
-        return SharedSpirv(std::move(storage), payload, wordCount, hash, header, owner != nullptr, MaterializeZstd, TouchMaterializedSpirv);
+        return SharedSpirv(std::move(storage), payload, wordCount, hash, header, mapped && owner != nullptr, MaterializeZstd, TouchMaterializedSpirv);
     }
 
     void Flags(ElementFlags& flags) {
@@ -742,6 +752,7 @@ private:
 
     std::span<const std::byte> bytes;
     std::shared_ptr<const void> owner;
+    bool mapped = false;
     std::size_t position = 0;
     bool ok = true;
 };
@@ -2055,6 +2066,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_KEEP_SPECIALIZED_MIB",
     "APS5_NO_CODE_HASH_KEY",
     "APS5_NO_FAILURE_MEMO",
+    "APS5_NO_MAPPED_SPECIALIZED",
     "APS5_NO_SHADER_CACHE_ZSTD",
     "APS5_NO_PERF_FRONTEND_PAIR",
     "APS5_NO_PERF_DISK_PLANS",
@@ -2163,7 +2175,7 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
 }
 
 std::vector<std::byte> encodeFixedPart(const SpirvContentHash& input, std::span<const std::uint32_t> words);
-bool decodeFixedPart(std::span<const std::byte> fixed, SpirvContentHash& input, std::vector<std::uint32_t>& words, bool checkSeal);
+bool decodeFixedPart(std::span<const std::byte> fixed, SpirvContentHash& input, SharedSpirv& words, bool checkSeal, std::shared_ptr<const void> mappedOwner);
 
 LoadStatus missWhenStale(LoadStatus status) {
     return status == LoadStatus::Stale ? LoadStatus::KeyMismatch : status;
@@ -2186,14 +2198,16 @@ std::vector<std::byte> encodeFixedPart(const SpirvContentHash& input, std::span<
     return fixed;
 }
 
-bool decodeFixedPart(std::span<const std::byte> fixed, SpirvContentHash& input, std::vector<std::uint32_t>& words, bool checkSeal) {
-    Reader reader(fixed);
+bool decodeFixedPart(std::span<const std::byte> fixed, SpirvContentHash& input, SharedSpirv& words, bool checkSeal, std::shared_ptr<const void> mappedOwner) {
+    Reader reader(fixed, std::move(mappedOwner), true);
     reader.Value(input.low);
     reader.Value(input.high);
     const auto seal = reader.Get<std::uint64_t>();
-    reader.Values(words);
+    words = reader.Words();
     if (!reader.Done()) return false;
-    return !checkSeal || seal == finalStepSeal(input, {HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)});
+    if (!checkSeal) return true;
+    const auto stored = words.Words();
+    return seal == finalStepSeal(input, {HashSpirvWords(stored, 0x5eed5a1d00000001ull), HashSpirvWords(stored, 0x5eed5a1d00000002ull)});
 }
 
 bool completeSpirvModule(std::span<const std::uint32_t> words) {
@@ -2482,7 +2496,10 @@ public:
 
     LoadStatus Find(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
         if (loadPrebuilt(key, variant, nonConstantImageOffsets)) return LoadStatus::Loaded;
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) { return DecodeEntry(file, key, variant, std::move(owner)); }, hits, misses, loadFailures);
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) {
+            const bool mapped = owner != nullptr;
+            return DecodeEntry(file, key, variant, std::move(owner), mapped);
+        }, hits, misses, loadFailures);
     }
 
     bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan) {
@@ -2518,7 +2535,7 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input, bool* pending, std::size_t expectedWords) {
+    LoadStatus FindSpecialized(std::span<const std::byte> key, SharedSpirv& words, SpirvContentHash& input, bool* pending, std::size_t expectedWords) {
         if (pending != nullptr) *pending = false;
         std::shared_ptr<const SpecializedWords> queued;
         {
@@ -2532,12 +2549,12 @@ public:
             if (pending != nullptr) *pending = true;
             return LoadStatus::Loaded;
         }
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) {
             std::span<const std::byte> fixed;
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, fixed, payload);
             if (status != LoadStatus::Loaded && status != LoadStatus::Stale) return status;
-            if (!payload.empty() || !decodeFixedPart(fixed, input, words, status == LoadStatus::Stale) || words.size() < 5u) return LoadStatus::Rejected;
+            if (!payload.empty() || !decodeFixedPart(fixed, input, words, status == LoadStatus::Stale, MapsSpecialized() ? std::move(owner) : nullptr) || words.size() < 5u) return LoadStatus::Rejected;
             if (expectedWords != 0 && words.size() != expectedWords) return LoadStatus::Rejected;
             return status;
         }, specializedHits, specializedMisses, specializedLoadFailures, expectedWords != 0 ? SpecializedEntryBytes(key.size(), expectedWords) : 0);
@@ -2571,7 +2588,7 @@ public:
         if (mapped == nullptr) return nullptr;
         auto persisted = std::make_shared<CompiledVariant>();
         const auto bytes = mapped->Bytes();
-        if (DecodeEntry(bytes, key, *persisted, std::move(mapped)) != LoadStatus::Loaded) return nullptr;
+        if (DecodeEntry(bytes, key, *persisted, std::move(mapped), true) != LoadStatus::Loaded) return nullptr;
         ReleaseMapped(persisted->artifact.spirv);
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
@@ -2601,7 +2618,7 @@ public:
         if (mapped == nullptr) return nullptr;
         auto persisted = std::make_shared<CompiledVariant>();
         const auto bytes = mapped->Bytes();
-        if (DecodeEntry(bytes, key, *persisted, std::move(mapped)) != LoadStatus::Loaded) return nullptr;
+        if (DecodeEntry(bytes, key, *persisted, std::move(mapped), true) != LoadStatus::Loaded) return nullptr;
         ReleaseMapped(persisted->artifact.spirv);
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
@@ -3371,13 +3388,13 @@ std::vector<std::byte> EncodeEntryAt(std::span<const std::byte> key, const Compi
     return wrapEntry(key, encodeVariantFixedPart(variant), encodeMetadata(variant), frontVersion, format);
 }
 
-LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner) {
+LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner, bool mapped) {
     std::span<const std::byte> fixed;
     std::span<const std::byte> payload;
     std::vector<std::byte> stablePayload;
     const auto status = unwrapEntry(file, key, fixed, payload, &stablePayload);
     if (status != LoadStatus::Loaded && status != LoadStatus::Stale) return status;
-    Reader fixedReader(fixed, owner);
+    Reader fixedReader(fixed, std::move(owner), mapped);
     CompiledVariant decoded;
     fixedReader.Value(decoded.finalStepInput.low);
     fixedReader.Value(decoded.finalStepInput.high);
@@ -3500,14 +3517,14 @@ std::vector<std::byte> StoredSpecializedKey(std::span<const std::byte> key) {
     return full;
 }
 
-LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input, bool* pending, std::size_t expectedWords) {
+LoadStatus FindSpecialized(std::span<const std::byte> key, SharedSpirv& words, SpirvContentHash& input, bool* pending, std::size_t expectedWords) {
     auto& instance = store();
     if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return LoadStatus::Absent;
     return instance.FindSpecialized(StoredSpecializedKey(key), words, input, pending, expectedWords);
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
+bool LoadSpecialized(std::span<const std::byte> key, SharedSpirv& words, bool* pending, std::size_t expectedWords) {
     SpirvContentHash input;
     return FindSpecialized(key, words, input, pending, expectedWords) == LoadStatus::Loaded;
 }
@@ -3566,6 +3583,15 @@ void ReleaseMapped(const SharedSpirv& spirv) noexcept {
     const auto begin = first / page * page;
     madvise(reinterpret_cast<void*>(begin), first + bytes.size() - begin, MADV_DONTNEED);
 #endif
+}
+
+bool MapsSpecialized() noexcept {
+    static const bool maps = std::getenv("APS5_NO_MAPPED_SPECIALIZED") == nullptr;
+    return maps;
+}
+
+void ReleaseRead(const SharedSpirv& spirv) noexcept {
+    if (MapsSpecialized()) ReleaseMapped(spirv);
 }
 
 void Shutdown() {

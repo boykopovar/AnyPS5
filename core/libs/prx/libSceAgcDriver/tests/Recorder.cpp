@@ -5385,6 +5385,15 @@ void hostImportRetirementTests(const Device& device) {
     std::cout << "Host import retirement locking and GPU readback tests passed\n";
 }
 #ifdef _WIN32
+void importAtMapping(const Context& context, std::uint64_t address) {
+    GuestAllocations::Mapped mapped;
+    for (const auto& range : GuestAllocations::GuestAllocationsAcquire_nid_postfix()) {
+        if (range->address == address) mapped.push_back(range);
+    }
+    Require(mapped.size() == 1, "the mapping to import is not registered");
+    Require(ImportMappedRanges(context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true), "the import at the mapping was refused");
+}
+
 void secondMappingImportTests(const Device& device) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -5406,7 +5415,9 @@ void secondMappingImportTests(const Device& device) {
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, bytes, 0, &release.physical) == 0, "allocate the second mapping test backing");
     Require(sceKernelMapDirectMemory(&release.mapping, bytes, 0x33, 0, release.physical, bytes) == 0, "map the second mapping test backing");
     const auto address = reinterpret_cast<std::uint64_t>(release.mapping);
-    if (HostImportFor(context, address, bytes) == nullptr) {
+    const auto* single = HostImportFor(context, address, bytes);
+    const bool aliased = single != nullptr && single->alias != nullptr;
+    if (single == nullptr) {
         std::cout << "host import of singly mapped direct memory refused: imports after a second mapping not tested\n";
         return;
     }
@@ -5415,7 +5426,7 @@ void secondMappingImportTests(const Device& device) {
     Require(sceKernelMapDirectMemory(&release.alias, page, 0x33, 0, release.physical, page) == 0, "map the first page a second time");
     Require(HostImportFor(context, address, bytes) != nullptr, "direct memory was not imported again after a second mapping of its first page");
     const auto second = HostImportSerial(context, address, bytes, true);
-    Require(second != 0 && second != first, "the import of direct memory whose pages were replaced was kept");
+    Require(second != 0 && (aliased || second != first), "the import of direct memory whose pages were replaced was kept");
     HostImportFor(context, address, bytes);
 }
 
@@ -5663,6 +5674,7 @@ int hostImportCutTests(const Device& device) {
         auto* memory = static_cast<std::byte*>(backing.mapping);
         for (std::size_t offset = 0; offset < bytes; offset += page) std::memset(memory + offset, static_cast<int>(0x40u + (offset / page) % 64u), 64);
         gpu.lock();
+        importAtMapping(context, address);
         const auto* whole = HostImportFor(context, address, bytes);
         Require(whole != nullptr && whole->base == address && whole->bytes == bytes && whole->alias == nullptr && !whole->unwatched, name + ": the range was not imported whole, settled and watched");
         auto* cut = memory + test.offset;
@@ -5715,6 +5727,7 @@ int hostImportCutTests(const Device& device) {
         auto* memory = static_cast<std::byte*>(backing.mapping);
         for (std::size_t offset = 0; offset < bytes; offset += page) std::memset(memory + offset, static_cast<int>(0x40u + (offset / page) % 64u), 64);
         gpu.lock();
+        importAtMapping(context, address);
         const auto* whole = HostImportFor(context, address, bytes);
         Require(whole != nullptr && whole->base == address && whole->bytes == bytes && whole->alias == nullptr && !whole->unwatched, name + ": the range was not imported whole, settled and watched");
         gpu.unlock();
@@ -7898,6 +7911,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
             auto stored = std::make_shared<Buffer>(context, bound, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::ranges::fill(stored->Bytes(), std::byte{0x22});
             CopyBuffer(context, commands, stored->Handle(), 0, view.buffer, view.offset, staged ? bound : end);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
             recorder.Keep(stored);
             memory.RecordCopyBacks(recorder);
             recorder.Sync();

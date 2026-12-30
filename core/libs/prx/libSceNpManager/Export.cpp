@@ -1488,17 +1488,14 @@ int APS5_VABI sceNpGetSandboxInfo(void* sandbox_info) {
     return 0;
 }
 
-APS5_EXPORT("8weiQyIdI3A", sceNpUnknown_8weiQyIdI3A);
-int APS5_VABI sceNpUnknown_8weiQyIdI3A(int userId, const NpOnlineId* buffer) {
-    (void)userId;
-    (void)buffer;
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpSetNotifyPremiumAddcontEntitlement(int userId, const NpUnifiedEntitlementLabel* entitlementLabel) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !entitlementLabel) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpUnifiedEntitlementLabel label{};
+    if (!CopyGuestIn(&label, entitlementLabel, sizeof(label)) || label.data[0] == '\0') return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
-APS5_EXPORT("WxLcN76q19o", sceNpUnknown_WxLcN76q19o);
-int APS5_VABI sceNpUnknown_WxLcN76q19o(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpClearNotifyPremiumAddcontEntitlement(void) {
     return 0;
 }
 

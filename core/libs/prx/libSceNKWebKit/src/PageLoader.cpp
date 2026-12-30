@@ -450,8 +450,22 @@ void RunOnMainRunLoop(std::function<void()> task) {
     else DispatchOnMainRunLoop(std::move(task));
 }
 
+void LeavePage(const DocumentLoad& load) {
+    if (load.content.document) Dom::LeavePage(*load.content.document);
+}
+
+void Drop(std::shared_ptr<DocumentLoad>& load) {
+    if (load) LeavePage(*load);
+    load = nullptr;
+}
+
 std::shared_ptr<DocumentLoad> MakeLoad() {
-    return {new DocumentLoad, [](DocumentLoad* load) { RunOnMainRunLoop([load] { delete load; }); }};
+    return {new DocumentLoad, [](DocumentLoad* load) {
+        RunOnMainRunLoop([load] {
+            LeavePage(*load);
+            delete load;
+        });
+    }};
 }
 
 template <typename TAccess>
@@ -509,11 +523,16 @@ void WebProcess::AnswerOpenQuestions() {
     error.Throw();
 }
 
+void PageLoader::Link::Show(Load load) {
+    if (document) LeavePage(*document);
+    document = std::move(load);
+}
+
 void PageLoader::Link::ForgetDocuments() {
-    document = nullptr;
+    Show(nullptr);
     if (!page) return;
-    page->loader->policyLoad = nullptr;
-    page->loader->provisionalLoad = nullptr;
+    Drop(page->loader->policyLoad);
+    Drop(page->loader->provisionalLoad);
     page->loader->loadWithWaitingTitle = nullptr;
 }
 
@@ -685,7 +704,7 @@ PageLoader::Load PageLoader::loadOfData(const std::vector<std::uint8_t>& data, c
     auto load = MakeLoad();
     load->url = request.text;
     load->mimeType = mimeType;
-    load->source = {data, encoding ? *encoding : std::u16string(), {}, isMarkup};
+    load->source = {data, encoding ? *encoding : std::u16string(), {}, isMarkup, std::u16string(mimeType.begin(), mimeType.end())};
     load->settings = documentSettings();
     load->usesNetwork = IsOfNetwork(request);
     return load;
@@ -826,7 +845,9 @@ void PageLoader::Terminate() {
 DocumentSettings PageLoader::documentSettings() const {
     const auto& preferences = static_cast<const Preferences&>(*page.preferences);
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
-        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled")};
+        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
+        {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
+            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))}};
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -1415,7 +1436,9 @@ void PageLoader::webPageLoadData(const Load& load) {
         const bool reloadsItemOfQuestion = policyLoad && policyLoad->targetItem && load->unreachableURL == policyLoad->url;
         if (reloadsItemOfQuestion || (webPageReloads && !load->reloadsCurrentItem && isOfCurrentItem(load->unreachableURL))) load->targetItem = nextItem;
     }
-    if (std::exchange(policyLoad, load)) webPageReloads = false;
+    if (policyLoad) webPageReloads = false;
+    Drop(policyLoad);
+    policyLoad = load;
     webPageCancelProvisionalLoad();
     if (load->IsAlternate()) {
         webPageTellWaitingTitle();
@@ -1455,13 +1478,15 @@ void PageLoader::webPageLoadItem(const Load& load) {
     load->isFirstPageOfProcess = !link->document;
     if (load->isFirstPageOfProcess && ParseURL(load->url).scheme == "about")
         NotImplemented_nid_no_patch("NKWebKit page load: an item with an about address as the first page of a process");
+    Drop(policyLoad);
     policyLoad = load;
     webPageCancelProvisionalLoad();
     post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
 }
 
 void PageLoader::webPageIgnorePolicyLoad(Message next) {
-    const auto ignored = std::exchange(policyLoad, nullptr);
+    const auto ignored = policyLoad;
+    Drop(policyLoad);
     if (ignored) webPageReloads = false;
     if (ignored && ignored->targetItem && currentItem) webPageMoveList(currentItem, std::move(next));
     else next(*this);
@@ -1475,8 +1500,9 @@ void PageLoader::webPageStopLoading(Message next) {
 }
 
 void PageLoader::webPageCancelProvisionalLoad() {
-    const auto load = std::exchange(provisionalLoad, nullptr);
+    const auto load = provisionalLoad;
     if (!load) return;
+    Drop(provisionalLoad);
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFailProvisionalLoad(load); });
     post(&PageLoader::didFinishProgress);
@@ -1502,12 +1528,13 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
     if (auto settings = documentSettings(); settings != load->settings) {
         load->settings = std::move(settings);
+        LeavePage(*load);
         load->content = ReadDocument(load->source, load->settings, "NKWebKit page load");
     }
     RequireEncoding(*load, "NKWebKit page load");
     if (currentItem && link->document && !link->document->IsAlternate()) currentItem->processWithCachedPage = process;
     provisionalLoad = nullptr;
-    link->document = load;
+    link->Show(load);
     if (load->targetItem) {
         currentItem = load->targetItem;
     } else if (load->IsAlternate() && !load->reloadsCurrentItem) {

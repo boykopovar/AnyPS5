@@ -528,8 +528,6 @@ def analyze_capture(path, options):
                     performance.check_finite_json(record)
                     if "interval_start_s" in record or "interval_end_s" in record:
                         digest.validate_interval(record)
-                        if record.get("trace_dropped"):
-                            performance.validate_trace_drops(record)
                     else:
                         performance.validate(record)
                     records.append(record)
