@@ -705,6 +705,16 @@ void SetValue(Value& value, const Value& source) {
     }
 }
 
+template <typename Source>
+void ConstructFrom(Value* self, const Source* source, void (*set)(Value&, const Source&), const char* function) {
+    Value value {};
+    if (!self || !GuestCopyOut_nid_no_patch(self, &value, offsetof(Value, reserved))) GuestFault_nid_no_patch(function);
+    Source copy {};
+    if (!source || !GuestCopyIn_nid_no_patch(&copy, source, sizeof(copy))) GuestFault_nid_no_patch(function);
+    set(value, copy);
+    if (!GuestCopyOut_nid_no_patch(self, &value, offsetof(Value, reserved))) GuestFault_nid_no_patch(function);
+}
+
 void ConstructRootParam(RootParam* root) {
     if (!GuestWritable_nid_no_patch(root, sizeof(RootParam))) GuestFault_nid_no_patch(__func__);
     const RootParam prefix {};
@@ -1678,48 +1688,42 @@ void APS5_VABI _ZN3sce4Json5ValueC2Ed_nid_no_patch(Value* self, double value) {
 APS5_EXPORT("23nm4oXHlfI", _ZN3sce4Json5ValueC2Ed_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(Value* self, const String* value) {
-    InitValue(*self);
-    SetString(*self, *value);
+    ConstructFrom(self, value, SetString, __func__);
 }
 APS5_EXPORT("geskGcdamVE", _ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(Value* self, const String* value) {
-    InitValue(*self);
-    SetString(*self, *value);
+    ConstructFrom(self, value, SetString, __func__);
 }
 APS5_EXPORT("QaLXUjWq5uw", _ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(Value* self, const Array* value) {
-    InitValue(*self);
-    SetArray(*self, *value);
+    ConstructFrom(self, value, SetArray, __func__);
 }
 APS5_EXPORT("JGF+59cTHl0", _ZN3sce4Json5ValueC1ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(Value* self, const Array* value) {
-    InitValue(*self);
-    SetArray(*self, *value);
+    ConstructFrom(self, value, SetArray, __func__);
 }
 APS5_EXPORT("qwP9U9HsZ6k", _ZN3sce4Json5ValueC2ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(Value* self, const Object* value) {
-    InitValue(*self);
-    SetObject(*self, *value);
+    ConstructFrom(self, value, SetObject, __func__);
 }
 APS5_EXPORT("xxZjYrZssiI", _ZN3sce4Json5ValueC1ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(Value* self, const Object* value) {
-    InitValue(*self);
-    SetObject(*self, *value);
+    ConstructFrom(self, value, SetObject, __func__);
 }
 APS5_EXPORT("iATcGLFMLw4", _ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKS1__nid_no_patch(Value* self, const Value* value) {
-    CopyValue(*self, *value);
+    ConstructFrom(self, value, CopyValue, __func__);
 }
 APS5_EXPORT("fSb2oQTNrgA", _ZN3sce4Json5ValueC1ERKS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKS1__nid_no_patch(Value* self, const Value* value) {
-    CopyValue(*self, *value);
+    ConstructFrom(self, value, CopyValue, __func__);
 }
 APS5_EXPORT("TZyuFeGuw9Y", _ZN3sce4Json5ValueC2ERKS1__nid_no_patch);
 
