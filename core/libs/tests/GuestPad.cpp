@@ -197,6 +197,16 @@ static float SettleOrientationW(int port = 0) {
     return w;
 }
 
+static void CheckTiltCorrectionStartsOff(int port, int handle) {
+    PadInputState tilted;
+    tilted.hasMotion = true;
+    tilted.accel = {9.80665f, 0.0f, 0.0f};
+    PadPublishInputForPort_nid_postfix(port, tilted);
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    Require(SettleOrientationW(port) == 1.0f);
+    PadPublishInputForPort_nid_postfix(port, PadInputState{});
+}
+
 static void CheckTiltCorrection(int handle) {
     PadInputState tilted;
     tilted.hasMotion = true;
@@ -2299,6 +2309,7 @@ int main() {
     Require(scePadGetHandle(user, 0, 0) == handle);
     for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
     CheckSpecialPort(user, handle);
+    CheckTiltCorrectionStartsOff(0, handle);
     CheckTiltCorrection(handle);
     CheckAngularVelocityDeadband(handle);
     CheckResetOrientationStartsFromReset(handle);
@@ -2524,6 +2535,8 @@ int main() {
 
     PadPublishInputForPort_nid_postfix(0, PadInputState{});
     PadPublishInputForPort_nid_postfix(1, PadInputState{});
+
+    CheckTiltCorrectionStartsOff(1, handle2);
 
     PadInputState tilted2;
     tilted2.hasMotion = true;
