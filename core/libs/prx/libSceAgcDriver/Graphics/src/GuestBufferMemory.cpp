@@ -11653,6 +11653,10 @@ std::vector<GuestBufferMemory::Region*> GuestBufferMemory::joinPassShadows(Recor
     return rest;
 }
 
+bool GuestBufferMemory::ArmsResidentShadows() const {
+    return RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging) && std::any_of(regions.begin(), regions.end(), [](const Region& region) { return region.gpuCopy && region.deviceLocal && region.sharedShadow; });
+}
+
 void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
     if (!uploaded || committed || !passStaging) return;
     const bool resident = RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging);

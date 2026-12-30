@@ -660,6 +660,7 @@ public:
         for (const auto& region : regions) if (region.gpuCopy && !region.deviceLocal) return true;
         return false;
     }
+    bool ArmsResidentShadows() const;
     bool HasJoinedShadows() const {
         for (const auto& region : regions) if (region.passShadow != nullptr) return true;
         return false;
