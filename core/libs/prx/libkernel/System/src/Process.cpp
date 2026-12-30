@@ -680,12 +680,10 @@ int APS5_VABI getppid_nid_postfix(void) {
 int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
     const int savedErrno = errno;
     const int self = getpid_nid_postfix();
-    const bool own = pid == self || pid == -1;
-    if (!own && pid != 0) {
-        if (!GuestProcessAbiType(pid)) {
-            *__error_nid_postfix() = errnoNoSuchProcess;
-            return SCE_KERNEL_ERROR_ESRCH;
-        }
+    const bool own = pid == self;
+    if (pid < 0 || !GuestProcessAbiType(pid)) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
     }
     if (info == nullptr) {
         errno = savedErrno;

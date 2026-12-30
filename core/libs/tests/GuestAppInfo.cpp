@@ -126,12 +126,6 @@ int main(int argc, char** argv) {
     std::memset(expected + 0x50, 0xff, 4);
     Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
     std::memset(wide, 0xff, sizeof(wide));
-    *__error_nid_postfix() = 71;
-    Require(sceKernelGetAppInfo(-1, wide) == 0);
-    Require(*__error_nid_postfix() == 71);
-    Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
-    Require(sceKernelGetAppInfo(-1, nullptr) == 0);
-    std::memset(wide, 0xff, sizeof(wide));
     Require(sceKernelGetAppInfo(0, wide) == 0);
     std::memset(expected, 0xff, sizeof(expected));
     std::memset(expected, 0, 0x58);
@@ -139,7 +133,7 @@ int main(int argc, char** argv) {
     Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
     const int parent = getppid_nid_postfix();
     const auto modeled = [&](int pid) {
-        if (pid == self || pid == parent || pid == 0 || pid == -1) return true;
+        if (pid == self || pid == parent || pid == 0) return true;
         for (const int known : {1, 50, 2, 3, 4, 5, 10}) {
             if (pid == known) return true;
         }
@@ -168,7 +162,7 @@ int main(int argc, char** argv) {
         Require(errno == 71);
     }
     int nonexistentChecked = 0;
-    std::vector<int> nonexistent{77777, 999999, INT_MAX, INT_MIN, -2, -7};
+    std::vector<int> nonexistent{77777, 999999, INT_MAX, INT_MIN, -1, -2, -7};
     if (self < INT_MAX - 1) nonexistent.push_back(self + 1);
     if (self < INT_MAX - 2) nonexistent.push_back(self + 2);
     for (const int pid : nonexistent) {
