@@ -1246,7 +1246,8 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
                 const auto previous = voice->renderedMasteringGain.value_or(gain);
                 scratch.mapped.resize(grain);
                 float* mapped = scratch.mapped.data();
-                for (std::uint32_t dest = 0; dest < outputChannels; dest++) {
+                const auto mappedChannels = std::min(voice->channels, outputChannels);
+                for (std::uint32_t dest = 0; dest < mappedChannels; dest++) {
                     std::fill(mapped, mapped + grain, 0.0f);
                     for (std::uint32_t channel = 0; channel < voice->channels; channel++) {
                         const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest, false);
@@ -1254,7 +1255,7 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
                         const float* src = voice->samples.data() + static_cast<std::size_t>(channel) * grain;
                         for (std::uint32_t i = 0; i < grain; i++) mapped[i] += src[i] * map;
                     }
-                    const bool lfe = dest == 3 && voice->channels >= 4 && outputChannels >= 4;
+                    const bool lfe = dest == 3;
                     const float before = lfe ? previous.lfe : previous.fbw;
                     const float now = lfe ? gain.lfe : gain.fbw;
                     if (before == now) {

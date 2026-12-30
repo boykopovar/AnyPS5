@@ -3172,6 +3172,19 @@ static void TestMasteringGainAfterRemap() {
     const float mapped = 1023.0f / 32768.0f * HalfPower + 2045.0f / 32768.0f * HalfPower +
         4091.0f / 32768.0f + 8191.0f / 65536.0f + 16381.0f / 65536.0f;
     Require(MasterFrame(6, 0, 1, 0.7f, &levels)[0] == mapped * 0.7f);
+
+    GainRig surround(Grain, 6, 8192, Grain);
+    const auto stereo = Mastering(surround.system, 2);
+    Control(stereo, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, NAN, 1.0f});
+    const std::vector<std::int16_t> pcm(Grain, 16384);
+    const auto source = Sampler(surround.system, pcm, 0);
+    Patch(source, stereo);
+    Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+    const auto out = surround.Render();
+    for (std::uint32_t i = 0; i < Grain; ++i) {
+        Require(std::isnan(out[i * 6]) && std::isnan(out[i * 6 + 1]));
+        for (std::uint32_t dest = 2; dest < 6; ++dest) Require(out[i * 6 + dest] == (i < 3 ? 0.0f : 0.25f));
+    }
 }
 
 static void TestDefaultMapLikePs5() {
