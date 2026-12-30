@@ -506,10 +506,10 @@ int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, cons
     const std::uint32_t align = 4;
     const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
     if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
-    auto* const destination = reinterpret_cast<unsigned char*>(dst);
-    if (!GuestCopyOut_nid_no_patch(destination + offsetof(SizeAlign, m_size), &size, sizeof(size)) ||
-        !GuestCopyOut_nid_no_patch(destination + offsetof(SizeAlign, m_align), &align, sizeof(align)))
-        APS5_INVALID_ARG_EX;
+    std::array<unsigned char, offsetof(SizeAlign, m_align) + sizeof(align)> staged{};
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_size), &size, sizeof(size));
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_align), &align, sizeof(align));
+    if (!GuestCopyOut_nid_no_patch(dst, staged.data(), staged.size())) APS5_INVALID_ARG_EX;
     return 0;
 }
 
