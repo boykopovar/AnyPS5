@@ -229,7 +229,7 @@ std::uint32_t TitleButtons(bool useRead) {
 void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& window, const std::filesystem::path& commandPath, std::uint64_t sequence, bool useRead) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t Intercepted = 0x80000000;
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    PadAdvanceClockForTests_nid_postfix(500000);
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogSetPresenter_nid_postfix(true);
@@ -241,6 +241,13 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(TitleButtons(useRead) == Intercepted);
     std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 1500 16384\n2000 1000 16384\n";
     const auto written = std::chrono::steady_clock::now();
+    std::chrono::microseconds advanced{0};
+    const auto advanceTo = [&](std::chrono::microseconds target) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - written) + advanced;
+        if (elapsed >= target) return;
+        PadAdvanceClockForTests_nid_postfix(static_cast<std::uint64_t>((target - elapsed).count()));
+        advanced += target - elapsed;
+    };
     std::size_t chosen = 9;
     ModalDialogState state = ModalDialogState::Showing;
     for (int frame = 0; frame < 30 && state == ModalDialogState::Showing; ++frame) {
@@ -252,10 +259,10 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(1500));
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(2500));
+    advanceTo(std::chrono::milliseconds(2500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Cross);
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(3500));
+    advanceTo(std::chrono::milliseconds(3500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogReset_nid_postfix();
