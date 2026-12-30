@@ -7,6 +7,8 @@
 
 namespace Jsc::WtfAbi {
 
+struct String;
+
 struct CStringBuffer {
     unsigned refCount;
     std::size_t length;
@@ -38,5 +40,8 @@ extern "C" {
 
 int APS5_VABI _ZN3WTF14FileSystemImpl12readFromFileEiPci(int handle, char* data, int length);
 Jsc::WtfAbi::OptionalInt32 APS5_VABI _ZN3WTF14FileSystemImpl15getFileDeviceIdERKNS_7CStringE(const Jsc::WtfAbi::CString* fsFile);
+
+Jsc::WtfAbi::String APS5_VABI _ZN3WTF14FileSystemImpl24pathByAppendingComponentERKNS_6StringES3_(
+    const Jsc::WtfAbi::String* path, const Jsc::WtfAbi::String* component);
 
 }

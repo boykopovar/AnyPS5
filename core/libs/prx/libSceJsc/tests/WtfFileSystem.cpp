@@ -4,6 +4,8 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -11,7 +13,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -135,6 +139,123 @@ std::int32_t GuestDevice(const std::string& path) {
     return static_cast<std::int32_t>(status.st_dev);
 }
 
+using Jsc::WtfAbi::String;
+
+String Narrow(std::string_view text) {
+    return _ZN3WTF10StringImpl20createWithoutCopyingEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+}
+
+String Wide(const char16_t* text) {
+    String result;
+    _ZN3WTF6StringC1EPKDs(&result, text);
+    return result;
+}
+
+void CheckPath(const String& path, const String& component, std::u16string_view expected, bool is8Bit, int line) {
+    const String result = _ZN3WTF14FileSystemImpl24pathByAppendingComponentERKNS_6StringES3_(&path, &component);
+    Check(result.impl && result.impl->length == expected.size(), line);
+    Check(((result.impl->hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) != 0) == is8Bit, line);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const char16_t unit = is8Bit ? static_cast<const unsigned char*>(result.impl->data)[i] : static_cast<const char16_t*>(result.impl->data)[i];
+        Check(unit == expected[i], line);
+    }
+}
+
+void TestPathByAppendingComponent() {
+    ProgramSdkVersion::Set(0x06000000u);
+    const String path = Narrow("/app0");
+    const String component = Narrow("dir");
+    constexpr char16_t isolated[] = {0xd800, 0};
+    const auto baseWithNul = Narrow({"a\0b", 3});
+    const auto componentWithNul = Narrow({"d\0e", 3});
+    CheckPath(path, component, u"/app0/dir", true, __LINE__);
+    CheckPath(Narrow("/app0/"), component, u"/app0/dir", true, __LINE__);
+    CheckPath(Narrow("/app0//"), component, u"/app0//dir", true, __LINE__);
+    CheckPath(Narrow("a\\"), Narrow("../b"), u"a\\/../b", true, __LINE__);
+    CheckPath(Narrow("root"), Narrow("C:/dir"), u"root/C:/dir", true, __LINE__);
+    CheckPath(path, Narrow(""), u"/app0/", true, __LINE__);
+    CheckPath(Narrow("root/"), String{}, u"root/", true, __LINE__);
+    CheckPath(Narrow("caf\xe9"), Wide(u"\u96ea"), u"caf\u00e9/\u96ea", false, __LINE__);
+    CheckPath(Wide(u"\u96ea/"), Narrow("caf\xe9"), u"\u96ea/caf\u00e9", false, __LINE__);
+    CheckPath(Wide(u"\U0001f600"), Narrow("dir"), u"\U0001f600/dir", false, __LINE__);
+
+    for (auto sdk : {0x02000000u, 0x05ffffffu}) {
+        ProgramSdkVersion::Set(sdk);
+        CheckPath(path, path, u"/app0//app0", true, __LINE__);
+        CheckPath(Narrow("/app0//"), Narrow("/dir"), u"/app0///dir", true, __LINE__);
+        CheckPath(Narrow(""), component, u"/dir", true, __LINE__);
+        CheckPath(String{}, String{}, u"/", true, __LINE__);
+        CheckPath(String{}, component, u"/dir", true, __LINE__);
+        CheckPath(Wide(u"root"), Wide(u"leaf"), u"root/leaf", false, __LINE__);
+        CheckPath(Narrow("caf\xe9"), component, u"caf\u00e9/dir", true, __LINE__);
+        CheckPath(baseWithNul, componentWithNul, {u"a\0b/d\0e", 7}, true, __LINE__);
+        CheckPath(path, Wide(isolated), {u"/app0/\xd800", 7}, false, __LINE__);
+    }
+
+    for (auto sdk : {0x06000000u, 0x09000000u, 0u}) {
+        ProgramSdkVersion::Set(sdk);
+        CheckPath(path, path, u"/app0", true, __LINE__);
+        CheckPath(Narrow("/app0//"), Narrow("/dir"), u"/dir", true, __LINE__);
+        CheckPath(Narrow(""), component, u"dir", true, __LINE__);
+        CheckPath(String{}, String{}, u"", true, __LINE__);
+        CheckPath(String{}, component, u"dir", true, __LINE__);
+        CheckPath(Wide(u"root"), Wide(u"leaf"), u"root/leaf", true, __LINE__);
+        CheckPath(Narrow("caf\xe9"), component, u"caf\u00e9/dir", false, __LINE__);
+        CheckPath(baseWithNul, componentWithNul, u"a/d", true, __LINE__);
+        const auto invalid = Wide(isolated);
+        Check(!_ZN3WTF14FileSystemImpl24pathByAppendingComponentERKNS_6StringES3_(&path, &invalid).impl, __LINE__);
+    }
+    Check(path.impl->refCount == 2 && component.impl->refCount == 2, __LINE__);
+}
+
+void TestPathGuestReads() {
+    const auto append = _ZN3WTF14FileSystemImpl24pathByAppendingComponentERKNS_6StringES3_;
+    const String valid = Narrow("base");
+    const auto* unreadable = reinterpret_cast<const String*>(std::uintptr_t{0x10});
+    const auto faults = [&](const String* path, const String* component) {
+        try {
+            append(path, component);
+        } catch (const GuestFaultError&) {
+            return true;
+        }
+        return false;
+    };
+    Check(faults(nullptr, &valid) && faults(&valid, nullptr), __LINE__);
+    Check(faults(unreadable, &valid) && faults(&valid, unreadable), __LINE__);
+    String badHeader{reinterpret_cast<Jsc::WtfAbi::StringImpl*>(std::uintptr_t{0x10})};
+    Check(faults(&badHeader, &valid) && faults(&valid, &badHeader), __LINE__);
+    badHeader.impl = nullptr;
+    auto badData = Narrow("bad");
+    const void* saved = badData.impl->data;
+    badData.impl->data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    Check(faults(&badData, &valid) && faults(&valid, &badData), __LINE__);
+    const auto exceedsLimit = [&](const String& path, const String& component) {
+        try {
+            append(&path, &component);
+        } catch (const std::length_error&) {
+            return true;
+        }
+        return false;
+    };
+    const auto savedLength = badData.impl->length;
+    const auto savedFlags = badData.impl->hashAndFlags;
+    for (auto sdk : {0u, 0x06000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdk);
+        for (bool narrow : {false, true}) {
+            badData.impl->hashAndFlags = narrow ? savedFlags : savedFlags & ~Jsc::WtfAbi::StringImplFlag8Bit;
+            badData.impl->length = sdk == 0x09000000u && narrow ? 0x3fffffffu : 0x2aaaaaaau;
+            Check(faults(&badData, &valid), __LINE__);
+            ++badData.impl->length;
+            Check(exceedsLimit(badData, valid) && exceedsLimit(valid, badData), __LINE__);
+        }
+    }
+    ProgramSdkVersion::Set(0x05000000u);
+    Check(faults(&badData, &valid), __LINE__);
+    badData.impl->hashAndFlags = savedFlags;
+    badData.impl->length = savedLength;
+    badData.impl->data = saved;
+}
+
 void TestDeviceId(const std::string& directory) {
     const std::string file = directory + "/digits.bin";
     const std::string nested = directory + "/nested/other.bin";
@@ -176,5 +297,7 @@ int main() {
     TestDuplicateOffset(path);
     TestDeviceId("/jsc-read-from-file");
     std::filesystem::remove_all(root);
+    TestPathByAppendingComponent();
+    TestPathGuestReads();
     return 0;
 }
