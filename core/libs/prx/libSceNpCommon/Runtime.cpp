@@ -224,14 +224,20 @@ int OnlyFailure(int result) {
 
 int StoreTitleId(NpTitleIdObject* out, const char* text, std::size_t length, std::size_t expected) {
     if (length != expected) return NP_ERROR_TITLE_ID_INVALID;
-    if (!std::all_of(text, text + 4, IsTitleIdLetter) || !std::all_of(text + 4, text + NP_TITLE_ID_CODE_LENGTH, IsTitleIdDigit))
+    std::string localText(length, '\0');
+    if (length != 0 && !GuestCopyIn_nid_no_patch(localText.data(), text, length)) return NP_ERROR_INVALID_ARGUMENT;
+    if (!std::all_of(localText.begin(), localText.begin() + 4, IsTitleIdLetter) ||
+        !std::all_of(localText.begin() + 4, localText.begin() + NP_TITLE_ID_CODE_LENGTH, IsTitleIdDigit))
         return NP_ERROR_TITLE_ID_INVALID;
-    if (expected == NP_TITLE_ID_LENGTH && (text[9] != '_' || !IsTitleIdDigit(text[10]) || !IsTitleIdDigit(text[11])))
+    if (expected == NP_TITLE_ID_LENGTH &&
+        (localText[9] != '_' || !IsTitleIdDigit(localText[10]) || !IsTitleIdDigit(localText[11])))
         return NP_ERROR_TITLE_ID_INVALID;
-    out->titleId = {};
-    std::memcpy(out->titleId.data, text, NP_TITLE_ID_CODE_LENGTH);
-    std::memcpy(out->titleId.data + NP_TITLE_ID_CODE_LENGTH, "_00", 3);
-    return 0;
+    decltype(out->titleId) titleId{};
+    std::memcpy(titleId.data, localText.data(), NP_TITLE_ID_CODE_LENGTH);
+    std::memcpy(titleId.data + NP_TITLE_ID_CODE_LENGTH, "_00", 3);
+    return GuestCopyOut_nid_no_patch(
+        reinterpret_cast<std::uint8_t*>(out) + offsetof(NpTitleIdObject, titleId), &titleId, sizeof(titleId))
+        ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 void* const NpCommIdVtable[] = {
