@@ -130,6 +130,17 @@ static void CheckComponents(const FontMemory* memory, FontLibrary library, FontR
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
 
+static void CheckTypographicLineMetrics(FontLibrary library, int selection, float maxAdvance) {
+    const std::vector<unsigned char> data = BuildFont(1, {{"OS/2", Words({4, 500, 400, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        selection, 0x20, 0x7E, 700, -300, 200, 900, 250, 0, 0, 0, 0, 0, 0, 0, 0, 0})}});
+    const FontHandle font = Open(library, data, 100.0f);
+    FontMetrics metrics{};
+    Require(sceFontGetFontMetrics(font, 4, &metrics) == SCE_FONT_OK);
+    Require(metrics.maxAdvance == maxAdvance && metrics.verticalAscender == 70.0f);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+}
+
 int main() {
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
     FontMemory memory{};
@@ -144,6 +155,8 @@ int main() {
     CheckKerning(library, renderer, 0, -6.0f);
     CheckKerning(library, renderer, 8, -7.0f);
     CheckComponents(&memory, library, renderer);
+    CheckTypographicLineMetrics(library, 0, 100.0f);
+    CheckTypographicLineMetrics(library, 0x80, 100.0f);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
