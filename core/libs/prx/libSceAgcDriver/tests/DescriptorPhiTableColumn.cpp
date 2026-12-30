@@ -339,6 +339,96 @@ void CheckSelectorPhiCycle() {
     RunDescriptorPhiCycle(true);
 }
 
+struct MaskedLoop {
+    static constexpr std::uint32_t Header = 1u;
+    static constexpr std::uint32_t Body = 2u;
+    static constexpr std::uint32_t Latch = 3u;
+    Fixture fixture{5u};
+    IrValue* entry = nullptr;
+    IrValue* mask = nullptr;
+
+    MaskedLoop() {
+        fixture.Branch(0u, Header);
+        fixture.Branch(Header, Body);
+        fixture.Branch(Body, Latch);
+        fixture.BranchIf(Latch, fixture.Condition(7u), Header, 4u);
+        auto& loop = fixture.program.Metadata().blockInfo[Header].terminator;
+        loop.loopHeader = true;
+        loop.mergeBlock = 4u;
+        loop.continueBlock = Latch;
+        auto& lane = fixture.At(0u, IrOpcode::GetBuiltin, IrType::U32, {&fixture.builder.Constant(static_cast<std::uint32_t>(StageInputKind::LocalInvocationIndex)), &fixture.builder.Constant(0u)});
+        entry = &fixture.At(0u, IrOpcode::ULessThan32, IrType::Bool, {&lane, fixture.user[5]});
+        auto& inner = fixture.At(Body, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(Body), &fixture.builder.Constant(0u)});
+        mask = &fixture.At(Body, IrOpcode::LogicalAnd, IrType::Bool, {entry, &inner});
+    }
+
+    IrValue& Scaled(std::uint32_t reg, std::uint32_t bits, std::uint32_t shift) {
+        auto& low = fixture.At(0u, IrOpcode::BitwiseAnd32, IrType::U32, {fixture.user[reg], &fixture.builder.Constant(bits)});
+        return fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {&low, &fixture.builder.Constant(shift)});
+    }
+
+    IrValue& FirstLane(IrValue& before, IrValue& guard, IrValue& written, IrValue& kept) {
+        auto& carried = fixture.Phi(Header, {{0u, &before}});
+        carried.AddPhiOperand(fixture.blocks[Latch], &fixture.At(Latch, IrOpcode::SelectU32, IrType::U32, {&guard, &written, &kept}));
+        return fixture.At(Body, IrOpcode::ReadFirstLane, IrType::U32, {&carried, mask});
+    }
+};
+
+bool CarriedWordKeepsSelect(bool entryGuard) {
+    MaskedLoop loop;
+    auto& fixture = loop.fixture;
+    auto& guard = entryGuard ? *loop.entry : *loop.mask;
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    dwords.fill(fixture.user[3]);
+    dwords[0] = &loop.FirstLane(*fixture.user[0], guard, *fixture.user[1], *fixture.user[2]);
+    fixture.Sample(MaskedLoop::Body, dwords);
+    ResourceTracker{}.Track(fixture.program);
+    DeadCodeEliminator{}.Eliminate(fixture.program);
+    bool split = false;
+    bool kept = false;
+    for (const IrBlock* block : fixture.program.BlockOrder()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->IsPhi() && block == fixture.blocks[MaskedLoop::Header]) split = true;
+            if (inst->Opcode() != IrOpcode::SelectU32 || inst->Argument(0)->Resolve() != &guard) continue;
+            kept = kept || (inst->Argument(1)->Resolve()->HasImmediate() && inst->Argument(2)->Resolve()->HasImmediate());
+        }
+    }
+    require(split, "a T# word carried around a loop was not selected by a Phi in the loop header");
+    return kept;
+}
+
+void CheckLoopMaskSelector() {
+    require(CarriedWordKeepsSelect(false), "a T# word a lane kept because the previous iteration's mask excluded it was dropped, so the lane reads the word other lanes wrote");
+}
+
+void CheckLoopEntryGuardSelector() {
+    require(!CarriedWordKeepsSelect(true), "a T# word written under the entry mask in the previous iteration still selects the word of lanes the entry mask excludes");
+}
+
+std::optional<TableColumn> PlanLoopOffset(std::uint32_t keptBits, std::uint32_t keptShift) {
+    MaskedLoop loop;
+    auto& fixture = loop.fixture;
+    auto& offset = loop.FirstLane(loop.Scaled(5u, 1u, StrideShift), *loop.mask, loop.Scaled(6u, 1u, StrideShift), loop.Scaled(7u, keptBits, keptShift));
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) dwords[dword] = &fixture.Read(MaskedLoop::Body, *fixture.heap, fixture.Offset(MaskedLoop::Body, offset, dword));
+    fixture.Sample(MaskedLoop::Body, dwords);
+    return fixture.Track();
+}
+
+void CheckLoopMaskBound() {
+    constexpr std::uint32_t KeptRecord = 15u;
+    const auto column = PlanLoopOffset(KeptRecord, StrideShift);
+    require(column.has_value() && column->stride == 1u << StrideShift, "a T# read at a first-lane offset carried around a loop was not planned as a table");
+    require(column->maxKey >= KeptRecord << StrideShift, "a table ends before the record of a lane the previous iteration's mask excluded");
+}
+
+void CheckLoopMaskStride() {
+    constexpr std::uint32_t KeptShift = 2u;
+    const auto column = PlanLoopOffset(3u, KeptShift);
+    require(column.has_value(), "a T# read at a dword-aligned first-lane offset carried around a loop was not planned as a table");
+    require(column->stride == 1u << KeptShift, "a table's stride skips the offset of a lane the previous iteration's mask excluded");
+}
+
 constexpr std::uint32_t PointerSlot = 0x10u;
 constexpr std::uint32_t PointerWord = 0x00345600u;
 
@@ -440,7 +530,7 @@ void CheckInvariantPhiVersionsAgree() {
 }
 
 int main() {
-    const std::array<std::pair<const char*, std::function<void()>>, 10> checks{{
+    const std::array<std::pair<const char*, std::function<void()>>, 14> checks{{
         {"second key on a live Phi arm", CheckLiveArmKeys},
         {"first-lane select guard", CheckSelectGuard},
         {"carried first-lane select guards", CheckCarriedSelectGuards},
@@ -448,6 +538,10 @@ int main() {
         {"first-lane lane guard", CheckLaneGuard},
         {"dead descriptor Phi cycle", CheckDeadPhiCycle},
         {"descriptor Phi read as a branch selector", CheckSelectorPhiCycle},
+        {"loop mask on a carried T# word", CheckLoopMaskSelector},
+        {"entry guard on a carried T# word", CheckLoopEntryGuardSelector},
+        {"loop mask on a carried table offset", CheckLoopMaskBound},
+        {"loop mask on a carried table stride", CheckLoopMaskStride},
         {"V# word with an undefined last arm", [] { CheckUndefinedArmSource(false); }},
         {"V# word with an undefined first arm", [] { CheckUndefinedArmSource(true); }},
         {"invariant Phi versions", CheckInvariantPhiVersionsAgree},

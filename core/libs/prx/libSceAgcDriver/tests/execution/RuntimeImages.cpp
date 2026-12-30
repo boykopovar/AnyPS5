@@ -47,7 +47,7 @@ void Run(AgcDriver::VulkanDevice& device) {
     }
 }
 
-void RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
+bool RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes, bool bufferPipelineExists) {
     auto alphaCode = code;
     alphaCode[4] = 0xf0800808u;
     struct Case {
@@ -63,6 +63,7 @@ void RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
     std::shared_ptr<const ShaderRecompiler::SourceHandle> prepared;
     ShaderRecompiler::PipelineIdentity floatIdentity{};
     ShaderRecompiler::SharedSpirv floatWords;
+    bool push = false;
     const auto before = device.ComputePipelineCounts().created;
     for (std::size_t i = 0; i < cases.size(); ++i) {
         const auto& test = cases[i];
@@ -82,13 +83,14 @@ void RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
         runtime.shaderBase = request.shader.codeAddress;
         const auto captured = invocation->Capture(runtime);
         const auto shader = invocation->Materialize(*captured);
+        push = !shader->pushConstants.empty();
         device.Dispatch(*shader, 1u, 1u, 1u);
         device.WaitIdle();
         for (std::uint32_t lane = 0u; lane < 32u; ++lane) Require(output[lane] == test.expected, "prepared constant alpha result is stale or has the wrong numeric type");
         if (i == 1u) {
             const auto created = device.ComputePipelineCounts().created - before;
             std::cout << "sampled component pair: push budget " << pushBytes << ", native pipelines created " << created << '\n';
-            Require(created == 1u, "two selector-only dispatches did not share one native pipeline");
+            Require(created == (bufferPipelineExists && !push ? 0u : 1u), "two selector-only dispatches did not share one native pipeline");
         }
         if (test.format == 22u) {
             const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*shader);
@@ -99,6 +101,7 @@ void RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
             Require(identity == floatIdentity && shader->spirv == floatWords, "changing the sampled alpha source created another compute pipeline");
         }
     }
+    return push;
 }
 
 
@@ -198,8 +201,8 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Run(*device);
-        RunMixedAlpha(*device, 128u);
-        RunMixedAlpha(*device, 0u);
+        const bool mixedPush = RunMixedAlpha(*device, 128u, false);
+        static_cast<void>(RunMixedAlpha(*device, 0u, !mixedPush));
         const auto pushed = RunTwoImageSelectors(*device, 128u, nullptr);
         static_cast<void>(RunTwoImageSelectors(*device, 0u, &pushed));
         std::cout << "runtime image and sampler tests passed\n";

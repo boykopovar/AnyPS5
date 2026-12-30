@@ -177,6 +177,33 @@ public:
         if (predicate->Opcode() == IrOpcode::LogicalAnd && predicate->ArgumentCount() == 2) {
             return Collect(predicate->Argument(0), atoms) && Collect(predicate->Argument(1), atoms);
         }
+        if (predicate->Opcode() == IrOpcode::LogicalOr && predicate->ArgumentCount() == 2) {
+            const auto isFullGroups = [](const IrValue* value) {
+                if (value->Opcode() != IrOpcode::IEqual32 || value->ArgumentCount() != 2) return false;
+                for (std::size_t side = 0; side < 2; ++side) {
+                    std::uint32_t immediate = 0;
+                    std::uint32_t kind = 0;
+                    std::uint32_t component = 0;
+                    const auto* other = value->Argument(1 - side)->Resolve();
+                    if (ImmediateOperand(value->Argument(side), immediate) && immediate == 0u && other->Opcode() == IrOpcode::GetBuiltin && other->ArgumentCount() == 2
+                        && ImmediateOperand(other->Argument(0), kind) && ImmediateOperand(other->Argument(1), component)
+                        && static_cast<StageInputKind>(kind) == StageInputKind::PartialGroups && component == 0u) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const auto* left = predicate->Argument(0)->Resolve();
+            const auto* right = predicate->Argument(1)->Resolve();
+            const IrValue* guarded = isFullGroups(left) ? right : isFullGroups(right) ? left : nullptr;
+            if (guarded != nullptr) {
+                Atoms branch;
+                if (Collect(guarded, branch) && branch.bounds.empty() && (branch.allActive || std::all_of(branch.active.begin(), branch.active.end(), [](std::uint8_t lane) { return lane != 0u; }))) {
+                    atoms.fullGroups |= branch.fullGroups;
+                    return true;
+                }
+            }
+        }
         if ((predicate->Opcode() == IrOpcode::ULessThan32 || predicate->Opcode() == IrOpcode::UGreaterThan32) && predicate->ArgumentCount() == 2) {
             const bool less = predicate->Opcode() == IrOpcode::ULessThan32;
             if (less32(predicate->Argument(less ? 0 : 1), predicate->Argument(less ? 1 : 0), atoms)) return true;
