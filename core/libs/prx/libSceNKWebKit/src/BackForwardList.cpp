@@ -110,6 +110,10 @@ std::optional<std::string> BackForwardListItem::OriginalAddress() const {
     return AddressOfText(state.mainFrame.originalURL);
 }
 
+void BackForwardListItem::SendPolicy() {
+    if (unsentPolicy) state.externalURLsPolicy = *std::exchange(unsentPolicy, std::nullopt);
+}
+
 std::size_t BackForwardList::BackCount() const {
     return attached && currentIndex ? std::min(*currentIndex, entries.size()) : 0;
 }

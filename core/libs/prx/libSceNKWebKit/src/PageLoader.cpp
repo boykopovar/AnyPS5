@@ -452,7 +452,11 @@ void StartItem(SessionItem& item, const DocumentLoad& load) {
     item.mainFrame.url = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.requestURL);
     item.mainFrame.originalURL = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.url.empty() ? load.requestURL : load.url);
     item.mainFrame.target = {};
+    item.mainFrame.documentState.clear();
     item.mainFrame.stateObject.reset();
+    item.mainFrame.children.clear();
+    item.stateObject.reset();
+    item.stateObjectBuffers.clear();
     item.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
     item.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
 }
@@ -1405,6 +1409,7 @@ void PageLoader::resetStateAfterProcessExited() {
         link->ForgetDocuments();
         if (!link->page) return;
         auto& loader = *link->page->loader;
+        if (loader.currentItem) loader.currentItem->unsentPolicy.reset();
         loader.currentItem = nullptr;
         loader.provisionalItem = nullptr;
         loader.askedLoadType = LoadType::Standard;
@@ -2142,7 +2147,10 @@ void PageLoader::webPageCommitDocument(const Load& load) {
         if (load->type != LoadType::BackForward) currentItem->processWithCachedPage.reset();
         if (load->SavesScaleOfItem()) webPageSaveScaleOfItem();
         if (!load->IsAlternate()) post([item = currentItem, load](PageLoader&) {
-            if (item->Address() != load->requestURL) StartItem(item->state, *load);
+            if (item->Address() == load->requestURL) return;
+            const auto policy = item->state.externalURLsPolicy;
+            StartItem(item->state, *load);
+            item->unsentPolicy = std::exchange(item->state.externalURLsPolicy, policy);
         });
     }
     if (load->usesNetwork && !load->readsAddress && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
@@ -2160,7 +2168,10 @@ void PageLoader::webPageSavePolicyOfItem() {
 
 void PageLoader::webPageSaveScaleOfItem() {
     currentItem->pageScaleFactor = webPageScaleFactor;
-    post([item = currentItem, scale = webPageScaleFactor](PageLoader&) { item->state.mainFrame.pageScaleFactor = scale; });
+    post([item = currentItem, scale = webPageScaleFactor](PageLoader&) {
+        item->state.mainFrame.pageScaleFactor = scale;
+        item->SendPolicy();
+    });
 }
 
 void PageLoader::webPageShowDocument(const Load& load) {
@@ -2216,7 +2227,10 @@ void PageLoader::webPageTellWaitingTitle() {
 void PageLoader::webPageUpdateTitle(const Load& load) {
     if (link->document != load) return;
     const auto itemTitleLength = ProgramWebKitVersion() == WebKitVersion::V616 ? kMaximumTitleLength : load->content.title->size();
-    if (currentItem) post([item = currentItem, title = load->content.title->substr(0, itemTitleLength)](PageLoader&) { item->state.title = ToSessionText(title); });
+    if (currentItem) post([item = currentItem, title = load->content.title->substr(0, itemTitleLength)](PageLoader&) {
+        item->state.title = ToSessionText(title);
+        item->SendPolicy();
+    });
     post([load](PageLoader& loader) { loader.didUpdateHistoryTitle(load); });
     post([load](PageLoader& loader) { loader.didReceiveTitle(load->content.title->substr(0, kMaximumTitleLength)); });
 }

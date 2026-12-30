@@ -26,8 +26,10 @@ public:
 
     std::optional<std::string> Address() const;
     std::optional<std::string> OriginalAddress() const;
+    void SendPolicy();
 
     SessionItem state;
+    std::optional<std::uint8_t> unsentPolicy;
     std::weak_ptr<WebProcess> lastProcess;
     std::weak_ptr<WebProcess> processWithCachedPage;
     std::optional<std::string> resourceDirectory;

@@ -99,19 +99,23 @@ void TestExternalAddresses() {
     RequireText(policies, "010102");
 }
 
+void LoadWithPolicy(NetworkScene& scene, const std::string& path, bool allowsExternal) {
+    WKPageLoadURLWithShouldOpenExternalURLsPolicy(scene.page, Owned(WKURLCreateWithUTF8CString((server->root + path).c_str())).Get(), allowsExternal);
+    scene.RunUntil({"\nfinish"});
+    scene.Take();
+}
+
 void TestSameAddressWithAnotherTarget() {
     server->Serve("untitled.html", {PageOf("<p>a")});
     server->Serve("turn", {RedirectTo("/a.html"), RedirectTo("/a.html"), RedirectTo("/b.html"), RedirectTo("/untitled.html")});
     const auto load = [](NetworkScene& scene, bool allowsExternal) {
-        WKPageLoadURLWithShouldOpenExternalURLsPolicy(scene.page, Owned(WKURLCreateWithUTF8CString((server->root + "turn").c_str())).Get(), allowsExternal);
-        scene.RunUntil({"\nfinish"});
-        scene.Take();
+        LoadWithPolicy(scene, "turn", allowsExternal);
         auto history = SavedListOf(scene);
         Require(history.items.size() == 1);
         return std::move(history.items.front());
     };
     NetworkScene scene;
-    const auto first = load(scene, true), same = load(scene, false), other = load(scene, false), untitled = load(scene, false);
+    const auto first = load(scene, true), same = load(scene, false), other = load(scene, false), untitled = load(scene, true);
     RequireText(TextOf(first), "A: a.html from turn 0.00 2");
     RequireText(TextOf(same), "A: a.html from turn 0.00 2");
     RequireText(TextOf(other), "B: b.html from turn 0.00 0");
@@ -119,6 +123,8 @@ void TestSameAddressWithAnotherTarget() {
     Require(same.mainFrame.itemSequenceNumber == first.mainFrame.itemSequenceNumber && same.mainFrame.documentSequenceNumber == first.mainFrame.documentSequenceNumber);
     Require(other.mainFrame.itemSequenceNumber > first.mainFrame.documentSequenceNumber && other.mainFrame.documentSequenceNumber > other.mainFrame.itemSequenceNumber);
     Require(other.itemIdentifier == first.itemIdentifier && other.processIdentifier == first.processIdentifier);
+    scene.RunURL("b.html");
+    RequireText(TextOf(SavedListOf(scene)), ": untitled.html from turn 1.00 2\nB: b.html from b.html 0.00 1\n");
 }
 
 void ShowText(NetworkScene& scene, const std::string& address) {
@@ -303,6 +309,26 @@ void TestReloadAfterARestore() {
     scene.Expect("A", 1);
 }
 
+void TestPolicyOfAReload() {
+    server->Serve("away", {PageOf("<title>One</title>"), RedirectTo("/b.html")});
+    RestoredScene scene;
+    LoadWithPolicy(scene, "away", true);
+    scene.Reload();
+    RequireText(TextOf(SavedListOf(scene)), "B: b.html from away 1.00 2\n");
+}
+
+void TestPolicyThatAnEndedProcessDidNotSend() {
+    server->Serve("untitled.html", {PageOf("<p>a")});
+    server->Serve("turn", {RedirectTo("/a.html"), RedirectTo("/untitled.html")});
+    RestoredScene scene;
+    LoadWithPolicy(scene, "turn", false);
+    LoadWithPolicy(scene, "turn", true);
+    scene.EndProcess();
+    scene.Reload();
+    scene.RunURL("b.html");
+    RequireText(TextOf(SavedListOf(scene)), ": untitled.html from turn 1.00 0\nB: b.html from b.html 0.00 1\n");
+}
+
 struct ShortListScene : RestoredScene {
     ShortListScene(const std::string& address, SessionItem entry = {}) {
         SessionHistory history{{std::move(entry), {}}, 1};
@@ -377,7 +403,9 @@ void TestSavedValuesOfRestoredEntries() {
     SessionItem entry;
     entry.mainFrame.referrer = ShortListScene::TextFrom("http://from.test/");
     entry.mainFrame.target = ShortListScene::TextFrom("t");
-    entry.mainFrame.stateObject = NKWebKit::SessionBytes{1, 2};
+    entry.mainFrame.documentState = {ShortListScene::TextFrom("f")};
+    entry.mainFrame.stateObject = entry.stateObject = NKWebKit::SessionBytes{1, 2};
+    entry.mainFrame.children.resize(1);
     for (const bool isRedirected : {false, true}) {
         const std::string address = isRedirected ? "moved" : "a.html";
         ShortListScene scene(server->root + address, entry);
@@ -387,7 +415,8 @@ void TestSavedValuesOfRestoredEntries() {
         RequireText(TextOf(first), "A: a.html from " + address + " 1.50 1");
         RequireText(TextOf(first.mainFrame.referrer), "http://from.test/");
         RequireText(TextOf(first.mainFrame.target), isRedirected ? "" : "t");
-        Require(first.mainFrame.stateObject.has_value() != isRedirected);
+        Require(first.mainFrame.stateObject.has_value() != isRedirected && first.stateObject.has_value() != isRedirected);
+        Require(first.mainFrame.documentState.empty() == isRedirected && first.mainFrame.children.empty() == isRedirected);
         scene.ExpectNumbersOfFirst(!isRedirected);
     }
 }
@@ -404,5 +433,5 @@ void TestRestoredEntryWithAForm() {
 
 int main() {
     RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore,
-        &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
+        &TestPolicyOfAReload, &TestPolicyThatAnEndedProcessDidNotSend, &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
 }
