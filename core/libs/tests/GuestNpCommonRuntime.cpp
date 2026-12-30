@@ -2325,6 +2325,31 @@ void TestNumberParserGuestPointers() {
     GuardedPage unterminated;
     std::memcpy(unterminated.End() - 3, "42,", 3);
     check(unterminated.End() - 3, "a number ending at a readable page end parses without reading the guard page");
+    const auto rejected = [](const char* source) {
+        errno = 71;
+        std::int32_t value32 = 0;
+        std::size_t parsed = 99;
+        Require(sceNpStrToInt32(source, &value32, 10, &parsed) == NpInvalidArgument && value32 == 0 && parsed == 99 && errno == 71,
+            "a number truncated by a read-only page is refused without touching outputs or errno");
+        std::int64_t value64 = 0;
+        parsed = 99;
+        errno = 71;
+        Require(sceNpStrToInt64(source, &value64, 10, &parsed) == NpInvalidArgument && value64 == 0 && parsed == 99 && errno == 71,
+            "a truncated 64-bit number is refused without touching outputs or errno");
+        std::uint32_t unsigned32 = 0;
+        parsed = 99;
+        errno = 71;
+        Require(sceNpStrToUInt32(source, &unsigned32, 10, &parsed) == NpInvalidArgument && unsigned32 == 0 && parsed == 99 && errno == 71,
+            "a truncated unsigned 32-bit number is refused without touching outputs or errno");
+        std::uint64_t unsigned64 = 0;
+        parsed = 99;
+        errno = 71;
+        Require(sceNpStrToUInt64(source, &unsigned64, 10, &parsed) == NpInvalidArgument && unsigned64 == 0 && parsed == 99 && errno == 71,
+            "a truncated unsigned 64-bit number is refused without touching outputs or errno");
+    };
+    GuardedPage truncated;
+    std::memcpy(truncated.End() - 2, "42", 2);
+    rejected(truncated.End() - 2);
 }
 
 void TestRingBufMemoryReadOnlyBoundary() {
