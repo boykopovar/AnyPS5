@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include <array>
+#include <span>
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
@@ -269,11 +270,11 @@ std::vector<std::uint32_t> MakeBdaAnchoredWriteTestShader(std::uint32_t lanes, b
     const std::array<std::uint32_t, 5> capabilities{
         spv::CapabilityInt64,
         spv::CapabilityPhysicalStorageBufferAddresses,
-        spv::CapabilityStorageBuffer8BitAccess,
         spv::CapabilityGroupNonUniform,
         spv::CapabilityGroupNonUniformBallot,
+        spv::CapabilityStorageBuffer8BitAccess,
     };
-    state.supportedCapabilities = capabilities;
+    state.supportedCapabilities = std::span(capabilities).first(capabilities.size() - (bytePointers ? 0u : 1u));
     EmitBaseHeader(state.module, program);
     if (elect) {
         state.module.EmitCapability(spv::CapabilityGroupNonUniform);
