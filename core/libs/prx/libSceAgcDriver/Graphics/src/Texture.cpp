@@ -7482,6 +7482,18 @@ void StorageTexture::releaseUnheldOriginal() {
     comparedRanges = {};
 }
 
+void StorageTexture::forgetOriginal(std::uint32_t first, std::uint32_t count) {
+    if (uploadedKeys != DccKeys::Uncompressed) {
+        first = 0;
+        count = trackedLayers;
+    }
+    for (auto unit = first; unit < first + count; ++unit) {
+        layerOriginal[unit] = false;
+        cancelStoredSave(unit);
+    }
+    releaseUnheldOriginal();
+}
+
 void StorageTexture::awaitStoredSave(const std::vector<bool>* layers) {
     std::uint64_t first = descriptor.baseAddress + guestBytes;
     std::uint64_t last = descriptor.baseAddress;
@@ -9237,17 +9249,14 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // walk, the write-back's own walk would stamp them above this generation and keep their
     // blocks, and the fill's pattern would be lost in them.
     const bool watched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (watched) {
-        layerOriginal.assign(trackedLayers, false);
-        cancelStoredSaves();
-        releaseUnheldOriginal();
-    }
+    const bool ofUnits = layer != WholeImage && trackedLayers > 1;
+    const auto first = !ofUnits ? 0u : blockUnits ? static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes) : layer;
+    const auto count = !ofUnits ? trackedLayers : blockUnits ? static_cast<std::uint32_t>(bytes / trackedLayerBytes) : 1u;
+    if (watched) forgetOriginal(first, count);
     uploadedKeys = DccKeys::Uncompressed;
-    if (layer != WholeImage && trackedLayers > 1) {
+    if (ofUnits) {
         // The cleared layer's units alone: their stamps above lie below this generation, the other
         // units keep theirs (their pages are consumed by their own collects).
-        const auto first = blockUnits ? static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes) : layer;
-        const auto count = blockUnits ? static_cast<std::uint32_t>(bytes / trackedLayerBytes) : 1u;
         if (!watched) {
             std::vector<bool> filled(trackedLayers, false);
             std::fill_n(filled.begin() + first, count, true);
@@ -9343,14 +9352,10 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
     recorder->EndGpuTiming(timing, bytes);
     const bool watched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (watched) {
-        layerOriginal.assign(trackedLayers, false);
-        cancelStoredSaves();
-        releaseUnheldOriginal();
-    }
+    const auto first = blockUnits ? static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes) : 0u;
+    const auto count = blockUnits ? static_cast<std::uint32_t>((bytes + trackedLayerBytes - 1) / trackedLayerBytes) : trackedLayers;
+    if (watched) forgetOriginal(first, count);
     if (blockUnits) {
-        const auto first = static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes);
-        const auto count = static_cast<std::uint32_t>((bytes + trackedLayerBytes - 1) / trackedLayerBytes);
         if (!watched) {
             std::vector<bool> filled(trackedLayers, false);
             std::fill_n(filled.begin() + first, count, true);

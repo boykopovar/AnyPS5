@@ -828,6 +828,7 @@ private:
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
+    void forgetOriginal(std::uint32_t first, std::uint32_t count);
     // Lets the batches holding the saves of the units `layers` selects (every unit for none) complete.
     void awaitStoredSave(const std::vector<bool>* layers);
     bool unitSettled(std::uint32_t unit) const;
