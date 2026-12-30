@@ -57,6 +57,7 @@ struct HostImport {
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
+    bool carried = false;
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -74,6 +75,10 @@ struct HostImportStart {
 
 inline HostImportStart HostImportBufferStart(const HostImport& import) {
     return {import.base - import.lead, import.address - import.lead};
+}
+
+inline VkDeviceAddress HostImportDeviceAddress(const HostImport& import, std::uint64_t address) {
+    return HostImportBufferStart(import).device + HostImportOffset(import, address);
 }
 
 enum class ImportWatch : std::uint8_t { Watch, Unwatch };
@@ -173,6 +178,7 @@ void SetHostImportBudget(std::uint64_t bytes);
 std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes);
 bool HostImportsInHeapUsage(VkDriverId driver);
 VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT reported, std::uint64_t liveBytes, bool importsInUsage);
+std::uint64_t GrownHostImportBudget(std::uint64_t configured, std::uint64_t granted, std::uint64_t usage, std::uint64_t liveBytes);
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling);
 void SetAddressCopyLimit(std::uint64_t bytes);
 void SetHostImportDeferredSettles(bool enabled);
@@ -182,6 +188,8 @@ void SetImportRetireCredit(bool enabled);
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
 std::uint64_t HostImportBudget(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t physicalBytes);
 void SetHostImportMaxBytes(std::uint64_t bytes);
+void SetHostImportPieceBytes(std::uint64_t bytes);
+std::uint64_t CarriedHostImports();
 std::uint64_t HostImportLiveBytes();
 // A flip ends a frame: an import used in the current or the previous frame is never evicted for another one.
 void NoteHostImportFrame();
@@ -345,6 +353,9 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryRetakes = 0;
     std::uint64_t releasesWithoutRoom = 0;
     std::uint64_t rebuiltGrowthRelease = 0;
+    std::uint64_t updated = 0;
+    std::uint64_t updateKeptRanges = 0;
+    std::uint64_t updateRanges = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -384,7 +395,16 @@ struct HeapMirrorHold {
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
-std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
+struct AddressTableRegion {
+    ShaderRecompiler::BdaAbi::Range range;
+    bool overlay = false;
+};
+struct AddressTableInputs {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::vector<ShaderRecompiler::BdaAbi::Range> regions;
+};
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions);
+std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
 void ClearResidentRanges(VkDevice device);
@@ -459,6 +479,7 @@ public:
     // element the shader updates atomically (DescriptorBinding::bufferAtomic), staged in device
     // memory whatever its size (see AllowDeviceStaging).
     void AddWritable(std::uint64_t address, std::size_t bytes, bool atomic = false, bool swept = false);
+    void AddFillTarget(std::uint64_t address, std::size_t bytes);
     void AddReadable(std::uint64_t address, std::size_t bytes);
     // Device-local staging of written and atomic elements inside host imports (see
     // GuestBufferMemory.cpp): allowed only for a build whose every use records its work and then
@@ -508,7 +529,10 @@ public:
     void Upload(bool addressable);
     void UploadPrepare(bool addressable);
     void UploadFinish(bool addressable, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt);
-    VkDescriptorBufferInfo Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment) const;
+    static constexpr std::uint32_t DwordBytes = 4;
+    static constexpr std::uint32_t WidestAtomicBytes = 8;
+    VkDescriptorBufferInfo Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment, std::uint32_t elementBytes = DwordBytes) const;
+    VkDescriptorBufferInfo FillTarget(std::uint64_t address, std::size_t bytes) const;
     static std::uint64_t ViewBytes(std::uint64_t bytes, std::uint32_t adjustment);
     std::vector<ShaderRecompiler::BdaAbi::Range> AddressRanges() const;
     // The BDA table of the cached address space when it serves this upload alone (an address-based
@@ -535,7 +559,8 @@ public:
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
-    void MarkDirectWrites(const Recorder& recorder) const;
+    void MarkDirectWrites(const Recorder& recorder, bool copyBacksOwed = false) const;
+    void PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, std::span<const std::pair<std::uint64_t, std::uint64_t>> except = {}) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
@@ -567,7 +592,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}, bool copyBacksOwed = false) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
@@ -639,6 +664,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> backed {};
         std::uint64_t lastView = 0;
         std::uint64_t bufferEnd = 0;
+        std::uint32_t alignmentLead = 0;
         // Set when the region is served by an image mirror: nothing is copied; writable mirrors are
         // written back by comparing with the mirror's shadow. Kept alive here for recorded work.
         std::shared_ptr<ImageMirror> mirror {};
@@ -710,6 +736,7 @@ private:
     // range inside a base region of the space adds nothing: the region serves it, as today's merge
     // of the two did.
     void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly);
+    void alignRegionsForAtomics();
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
@@ -799,6 +826,7 @@ private:
     bool regionsOverlap = false;
     bool offLockSpace = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> fillTargets;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;

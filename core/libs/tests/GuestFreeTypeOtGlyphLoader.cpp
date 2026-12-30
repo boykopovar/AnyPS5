@@ -602,6 +602,34 @@ void NullLoaders() {
     Require(recorder.live == 0, "Done releases the loader");
 }
 
+void UnmappedAndReadOnlyLoaders() {
+    Recorder recorder;
+    recorder.memory.user = &recorder;
+    recorder.memory.alloc = RecordAlloc;
+    recorder.memory.free = RecordFree;
+    recorder.memory.realloc = RecordRealloc;
+    GuestGlyphLoaderRec* loader = nullptr;
+    Require(FT_GlyphLoader_New_nid_postfix(&recorder.memory, &loader) == 0 && loader, "New creates a loader");
+    auto* unmapped = reinterpret_cast<GuestGlyphLoaderRec*>(std::uintptr_t{0x10});
+    static const GuestGlyphLoaderRec readOnly{};
+    auto* roLoader = const_cast<GuestGlyphLoaderRec*>(&readOnly);
+    for (GuestGlyphLoaderRec* bad : {unmapped, roLoader}) {
+        RequireFault([&] { FT_GlyphLoader_Rewind_nid_postfix(bad); }, "Rewind faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_Reset_nid_postfix(bad); }, "Reset faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_Done_nid_postfix(bad); }, "Done faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_CreateExtra_nid_postfix(bad); }, "CreateExtra faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_CheckPoints_nid_postfix(bad, 1, 1); }, "CheckPoints faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_CheckSubGlyphs_nid_postfix(bad, 1); }, "CheckSubGlyphs faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_Prepare_nid_postfix(bad); }, "Prepare faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_Add_nid_postfix(bad); }, "Add faults on an invalid loader");
+        RequireFault([&] { FT_GlyphLoader_CopyPoints_nid_postfix(bad, loader); }, "CopyPoints faults on an invalid target");
+    }
+    RequireFault([&] { FT_GlyphLoader_CopyPoints_nid_postfix(loader, unmapped); }, "CopyPoints faults on an unmapped source");
+    Require(recorder.allocs == 1 && recorder.frees == 0, "invalid loader faults allocate and free nothing");
+    FT_GlyphLoader_Done_nid_postfix(loader);
+    Require(recorder.live == 0, "Done releases the loader");
+}
+
 int main() {
     Creation();
     CreationGuestOutput();
@@ -612,6 +640,7 @@ int main() {
     SelfCopy();
     Subglyphs();
     NullLoaders();
+    UnmappedAndReadOnlyLoaders();
     std::puts("Guest FreeType Ot glyph loader tests passed");
     return 0;
 }

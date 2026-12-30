@@ -37,15 +37,15 @@ The full build requires Python 3, which builds ICU's data and runs glslang's scr
 
 Every push to `main`, including a merged pull request, automatically runs full Linux and Windows builds and tests, which include the relinker tests, using the pushed commit without contributor checks. The relinker-only build and tests run separately on macOS, for arm64 and x86_64, and the relinker-only build with the address sanitizer runs on Linux, only when the push changes a file the relinker-only build uses.
 
-For pull requests, full Linux and Windows builds and tests run only when a collaborator with write access selects Actions > Build > Run workflow on `main` and enters up to 40 numbers of open pull requests targeting `main`, separated by spaces or commas; they are merged in that order and built together. A collaborator can start the same manual run from the command line, replacing `1234` with the pull request numbers:
+For pull requests, full Linux and Windows builds and tests run only when a collaborator with write access selects Actions > Manual build > Run workflow on `main` and enters up to 40 numbers of open pull requests targeting `main`, separated by spaces or commas; they are merged in that order and built together. A collaborator can start the same manual run from the command line, replacing `1234` with the pull request numbers:
 
 ```
-gh workflow run build.yml --repo boykopovar/AnyPS5 --ref main --field pr=1234
+gh workflow run build-manual.yml --repo boykopovar/AnyPS5 --ref main --field pr=1234
 ```
 
 When a selected pull request changes a file the relinker-only build uses, the manual run also tests the relinker on macOS arm64 and x86_64 and runs the Linux address-sanitizer tests labeled `tls_function_coverage`, regardless of the author's previous contributions. The full Linux and Windows jobs run the relinker tests registered in their builds. The separate relinker-only matrix adds Linux or Windows when the corresponding full build is disabled.
 
-When a pull request targeting `main` is opened, updated or reopened, a change to relinker inputs runs the relinker-only matrix on Linux, Windows and macOS arm64 and the Linux address-sanitizer tests if the author already has a commit or a merged pull request in `main`. Changes to `core/libs/` or other inputs to the Windows build can also trigger the Windows job. On pull requests it links selected host-only test executables and builds and runs selected `core/libs` tests, regardless of the author's previous contributions. Its full build and test steps run on pushes and manual runs.
+When a pull request targeting `main` is opened, updated or reopened, a change to relinker inputs runs the relinker-only matrix on Linux, Windows and macOS arm64 and the Linux address-sanitizer tests if the author already has a commit or a merged pull request in `main`. Changes to `core/libs/` or other inputs to the Windows build can also trigger the Windows job. On pull requests it links selected host-only test executables, builds and runs selected `core/libs` tests and checks the libraries it built with `tools/check_emutls_imports.py`, regardless of the author's previous contributions. Its full build and test steps run on pushes and manual runs.
 
 The file-gated register context tests run on macOS Intel in Release only and the write watch tests on macOS arm64 only on pull requests. Both also run under Rosetta on arm64 when selected on manual runs and pushes to `main`. The file-gated pipe write and edge watch tests run on macOS Intel and arm64.
 
@@ -87,7 +87,7 @@ A change to a library below also replays the results measured on a PS5 for it. [
 | libc | `libc` |
 | libkernel | `kernel kernelx posix` |
 | libSceRtc | `rtc` |
-| libSceAgc packet builders | `agc agcbuild` |
+| libSceAgc packet builders | `agc agcargs agcbuild agccmd` |
 | libSceNet, libSceHttp, libSceSystemService | `nethttp` |
 | libSceUserService | `userservice` |
 
@@ -96,7 +96,7 @@ cmake --build build --target library_oracle_replay libs
 python3 tools/library-oracle/library_oracle.py kernel kernelx posix
 ```
 
-It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. A listed case also passes when its wrong result changes, so check those by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
+It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. For a listed `diff`, the reported fields and values must match the last column in order. A `*` is a wildcard within a value. Check listed cases by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
 
 ## Branches and pull requests
 

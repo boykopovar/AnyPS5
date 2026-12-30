@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -13,6 +14,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PipelineVariantTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "BdaAbi.hpp"
 #include "SplitStateAbi.hpp"
@@ -24,10 +26,17 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXr.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16ConversionProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Float16FmaProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FloatFlushProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ImageViewMinLodProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/LaneOperationProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/StartupProbeCache.hpp"
+#include "CacheKey.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FragmentBarycentricProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -44,6 +53,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Float32FlushControl.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineLinkOptimization.hpp"
 #include "prx/libSceAgcDriver/Execution/include/InterlockEpilog.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubgroupBarrier.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineCacheSnapshotLock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TessellationPipelineCache.hpp"
@@ -58,12 +68,18 @@
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
+#include "prx/libSceAgcDriver/BootFeatureSwitches.hpp"
+#include "ShaderCacheDirectory.hpp"
+#include "ShaderCacheSourceVersion.hpp"
+#include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -73,6 +89,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
@@ -89,6 +106,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
@@ -119,6 +137,7 @@ extern char** environ;
 #include <array>
 #include <optional>
 #include <algorithm>
+#include <sstream>
 #include <bit>
 #include <cstring>
 #include <deque>
@@ -193,11 +212,13 @@ std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigi
     return text;
 }
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents) {
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool headset) {
     DeviceQueuePlan plan;
     const auto count = static_cast<std::uint32_t>(families.size());
+    plan.headset = headset && family < count && families[family].queueCount >= 2;
+    const auto familyQueues = family < count ? families[family].queueCount - (plan.headset ? 1u : 0u) : 0u;
     if (settles) {
-        if (family < count && families[family].queueCount >= 2) {
+        if (familyQueues >= 2) {
             plan.mainCount = 2;
             plan.settle = true;
             plan.settleFamily = family;
@@ -213,12 +234,13 @@ DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> famili
         }
     }
     if (presents && family < count) {
-        if (const auto index = SelectPresentQueue(families[family].queueCount, plan.mainCount)) {
+        if (const auto index = SelectPresentQueue(familyQueues, plan.mainCount)) {
             plan.present = true;
             plan.presentIndex = *index;
             plan.mainCount = *index + 1;
         }
     }
+    if (plan.headset) plan.headsetIndex = plan.mainCount++;
     if (!sparseBinding) return plan;
     const auto taken = [&](std::uint32_t index) { return plan.settle && index == plan.settleFamily ? plan.settleIndex + 1 : 0u; };
     const auto binds = [&](std::uint32_t index) { return index != family && families[index].queueCount > taken(index) && (families[index].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0; };
@@ -282,6 +304,7 @@ void DumpDeviceFaultVendorBinary(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fa
         const auto result = faultInfo(device, &counts, &info);
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
         const auto bytes = static_cast<std::size_t>(std::min<VkDeviceSize>(counts.vendorBinarySize, binary.size()));
+        if (bytes == 0) return;
         if (!WriteDeviceFaultVendorBinary(path, binary.data(), bytes)) {
             std::fprintf(stderr, "[device-fault] vendor binary dump to %s failed\n", path);
             return;
@@ -335,12 +358,13 @@ public:
         static LostDeviceCheckedDispatchArguments instance;
         return instance;
     }
-    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer) noexcept {
+    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer, VkDeviceSize offset) noexcept {
         try {
             const std::scoped_lock lock(mutex);
             auto& slot = slots[static_cast<std::size_t>(token) % slots.size()];
             slot.token = token;
             slot.buffer = std::move(buffer);
+            slot.offset = offset;
             slot.checked = true;
         } catch (...) {
         }
@@ -364,8 +388,8 @@ public:
             static auto* keptPastDeviceLoss = new std::vector<std::shared_ptr<Graphics::Buffer>>();
             keptPastDeviceLoss->push_back(buffer);
             const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
-            if (!buffer->Mapped() || buffer->Size() < bytes) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
-            std::memcpy(words, buffer->Bytes().data(), bytes);
+            if (!buffer->Mapped() || slot.offset > buffer->Size() || bytes > buffer->Size() - slot.offset) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
+            std::memcpy(words, buffer->Bytes().data() + slot.offset, bytes);
             return AgcDriver::DeviceFaultCheckedWords::read;
         } catch (...) {
             return AgcDriver::DeviceFaultCheckedWords::none;
@@ -376,6 +400,7 @@ private:
     struct Slot {
         AgcDriver::FaultToken token = 0;
         std::weak_ptr<Graphics::Buffer> buffer;
+        VkDeviceSize offset = 0;
         bool checked = false;
     };
     std::mutex mutex;
@@ -393,6 +418,27 @@ bool DeviceFaultGuestWordsNow(std::uint64_t address, std::uint32_t* words, std::
 AgcDriver::DeviceFaultCheckedWords DeviceFaultCheckedWordsNow(AgcDriver::FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept {
     return LostDeviceCheckedDispatchArguments::Instance().Read(token, words, count);
 }
+
+#if !defined(_WIN32) && !defined(__linux__)
+struct BootFeatureCapture {
+    std::vector<std::string> environment;
+    std::vector<std::string> redactions;
+    std::string failure;
+};
+
+const BootFeatureCapture bootFeatureCapture = [] {
+    BootFeatureCapture capture;
+    try {
+        capture.environment = BootFeatureEnvironment();
+        capture.redactions = SystemHostSources().redactions();
+    } catch (const std::exception& error) {
+        capture.failure = error.what();
+    } catch (...) {
+        capture.failure = "unknown error";
+    }
+    return capture;
+}();
+#endif
 
 std::atomic<unsigned long long> descriptorUse[7 * 4];
 
@@ -476,6 +522,99 @@ bool CoreVulkanCapability(std::uint32_t capability) {
         default:
             return false;
     }
+}
+
+bool SharedOnlyInt64Atomics(std::span<const std::uint32_t> words) {
+    struct PointerType {
+        std::uint32_t storageClass;
+        std::uint32_t pointee;
+    };
+    if (words.size() < 5u) return false;
+    std::unordered_set<std::uint32_t> scalar64Types;
+    std::unordered_map<std::uint32_t, PointerType> pointerTypes;
+    std::unordered_map<std::uint32_t, std::uint32_t> resultTypes;
+    for (std::size_t cursor = 5u; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = words[cursor] & 0xffffu;
+        if (count == 0u || count > words.size() - cursor) return false;
+        switch (op) {
+            case spv::OpTypeInt:
+            case spv::OpTypeFloat:
+                if (count >= 3u && words[cursor + 2u] == 64u) scalar64Types.insert(words[cursor + 1u]);
+                break;
+            case spv::OpTypePointer:
+                if (count >= 4u) pointerTypes[words[cursor + 1u]] = PointerType{words[cursor + 2u], words[cursor + 3u]};
+                break;
+            case spv::OpVariable:
+            case spv::OpAccessChain:
+            case spv::OpInBoundsAccessChain:
+            case spv::OpPtrAccessChain:
+            case spv::OpInBoundsPtrAccessChain:
+            case spv::OpBitcast:
+            case spv::OpPhi:
+            case spv::OpSelect:
+            case spv::OpFunctionParameter:
+            case spv::OpLoad:
+            case spv::OpCopyObject:
+            case spv::OpConvertUToPtr:
+            case spv::OpFunctionCall:
+            case spv::OpCompositeExtract:
+            case spv::OpUndef:
+            case spv::OpImageTexelPointer:
+                if (count >= 3u) resultTypes[words[cursor + 2u]] = words[cursor + 1u];
+                break;
+            default:
+                break;
+        }
+        cursor += count;
+    }
+    const auto resolvePointer = [&](std::uint32_t id) -> const PointerType* {
+        const auto typeIt = resultTypes.find(id);
+        if (typeIt == resultTypes.end()) return nullptr;
+        const auto ptrIt = pointerTypes.find(typeIt->second);
+        if (ptrIt == pointerTypes.end()) return nullptr;
+        return &ptrIt->second;
+    };
+    for (std::size_t cursor = 5u; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        const auto op = words[cursor] & 0xffffu;
+        if (count == 0u || count > words.size() - cursor) return false;
+        switch (op) {
+            case spv::OpAtomicStore: {
+                if (count < 5u) return false;
+                const auto* ptr = resolvePointer(words[cursor + 1u]);
+                if (ptr == nullptr) return false;
+                if (scalar64Types.contains(ptr->pointee) && ptr->storageClass != spv::StorageClassWorkgroup) return false;
+                break;
+            }
+            case spv::OpAtomicLoad:
+            case spv::OpAtomicExchange:
+            case spv::OpAtomicCompareExchange:
+            case spv::OpAtomicCompareExchangeWeak:
+            case spv::OpAtomicIIncrement:
+            case spv::OpAtomicIDecrement:
+            case spv::OpAtomicIAdd:
+            case spv::OpAtomicISub:
+            case spv::OpAtomicSMin:
+            case spv::OpAtomicUMin:
+            case spv::OpAtomicSMax:
+            case spv::OpAtomicUMax:
+            case spv::OpAtomicAnd:
+            case spv::OpAtomicOr:
+            case spv::OpAtomicXor: {
+                if (count < 6u) return false;
+                if (scalar64Types.contains(words[cursor + 1u])) {
+                    const auto* ptr = resolvePointer(words[cursor + 3u]);
+                    if (ptr == nullptr || ptr->storageClass != spv::StorageClassWorkgroup) return false;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        cursor += count;
+    }
+    return true;
 }
 
 bool CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, std::uint64_t spirvBytes, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
@@ -580,8 +719,16 @@ private:
                     batch.swap(pending);
                 }
                 for (const auto& frame : batch) {
-                    if (frame.screenshot) std::fprintf(stderr, "[gpu] screenshot saved: %s\n", Screenshot::Write(GetAppTitleId_nid_postfix().value, frame.width, frame.height, frame.pixels, frame.format).string().c_str());
-                    else WriteFrameBmp(frame.index, frame.width, frame.height, frame.pixels);
+                    if (frame.screenshot) {
+                        try {
+                            const auto path = Screenshot::Write(GetAppTitleId_nid_postfix().value, frame.width, frame.height, frame.pixels, frame.format);
+                            std::fprintf(stderr, "[gpu] screenshot saved: %s\n", path.string().c_str());
+                        } catch (const Screenshot::WriteError& error) {
+                            std::fprintf(stderr, "[gpu] screenshot could not be saved: %s\n", error.what());
+                        }
+                    } else {
+                        WriteFrameBmp(frame.index, frame.width, frame.height, frame.pixels);
+                    }
                     std::lock_guard lock(mutex);
                     queuedBytes -= frame.pixels.size();
                     changed.notify_all();
@@ -617,6 +764,7 @@ struct ComputePipelineObjects {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resourcesLayout = VK_NULL_HANDLE;
     bool storePages = false;
+    bool pushConstants = false;
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
     ~ComputePipelineObjects() {
@@ -633,6 +781,86 @@ struct ComputePipelineKey {
     auto operator<=>(const ComputePipelineKey&) const = default;
     static ComputePipelineKey Of(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return {Graphics::DescribedPipelineIdentity(shader), pushConstants}; }
 };
+
+namespace {
+
+thread_local bool buildingAhead = false;
+
+const char* ComputeBuilderName(ComputeBuildOrigin origin) noexcept {
+    switch (origin) {
+        case ComputeBuildOrigin::JournalReplay: return "boot replay";
+        case ComputeBuildOrigin::Ahead: return "in game, ahead";
+        case ComputeBuildOrigin::AtUse: return "in game";
+    }
+    return "in game";
+}
+
+Graphics::PipelineIdText ComputePipelineIdOf(const ComputePipelineKey& key) noexcept {
+    return Graphics::ComputePipelineId(key.identity.high, key.identity.low, key.pushConstants);
+}
+
+constexpr std::size_t TracedComputeFirstUses = 65536;
+constexpr char ComputeFirstUsesFull[] = "untracked";
+
+struct ComputeFirstUses {
+    std::set<ComputePipelineKey> keys;
+    bool full = false;
+};
+
+const char* ComputeFirstUse(ComputeFirstUses& used, bool probing, const ComputePipelineKey& key, const char* outcome) noexcept {
+    if (probing || !Graphics::PipelineIdsTraced() || key.identity.Empty() || buildingAhead) return nullptr;
+    if (used.keys.size() >= TracedComputeFirstUses) {
+        if (used.full) return nullptr;
+        used.full = true;
+        return ComputeFirstUsesFull;
+    }
+    try {
+        return used.keys.insert(key).second ? outcome : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void TraceComputeFirstUse(const ComputePipelineKey& key, const char* outcome) noexcept {
+    if (outcome == nullptr) return;
+    if (outcome == ComputeFirstUsesFull) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "(%zu compute IDs tracked on this device; later first uses are not traced)", TracedComputeFirstUses);
+        Graphics::TracePipelineId("first-use", "unknown", "untracked", detail);
+        return;
+    }
+    Graphics::TracePipelineId("first-use", ComputePipelineIdOf(key).data(), outcome);
+}
+
+void TraceComputeLoad(const ComputePipelineKey& key, const char* outcome, const char* detail) noexcept {
+    if (Graphics::PipelineIdsTraced() && !key.identity.Empty()) Graphics::TracePipelineId("load", ComputePipelineIdOf(key).data(), outcome, detail);
+}
+
+void JoinComputeBuild(std::set<ComputePipelineKey>& joins, const ComputePipelineKey& key) noexcept {
+    if (!Graphics::PipelineIdsTraced()) return;
+    try {
+        joins.insert(key);
+    } catch (...) {
+        return;
+    }
+    TraceComputeLoad(key, "pending", "(another thread is building it)");
+}
+
+void TraceComputeJoinEnd(const ComputePipelineKey& key, bool joined, bool built, const char* builder) noexcept {
+    if (!joined) return;
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "(joined the %s build)", builder);
+    TraceComputeLoad(key, built ? "built" : "failed", detail);
+}
+
+void TraceComputeCreate(const ComputePipelineKey& key, const char* builder, std::chrono::steady_clock::time_point start, std::size_t words, std::uint64_t programAddress) noexcept {
+    if (!Graphics::PipelineIdsTraced() || key.identity.Empty()) return;
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "(%s, %.0f ms, %zu SPIR-V words, program 0x%llx)", builder, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), words, static_cast<unsigned long long>(programAddress));
+    Graphics::TracePipelineId("create", ComputePipelineIdOf(key).data(), "built", detail);
+}
+
+}
 
 constexpr std::uint64_t WorkgroupMemoryGranule = 1u << 20u;
 
@@ -718,6 +946,9 @@ struct VulkanDevice::State {
     VkExtent2D extent{};
     std::vector<VkImage> images;
     VkFence acquireFence = VK_NULL_HANDLE;
+    VkCommandBuffer hmdCommands = VK_NULL_HANDLE;
+    std::unique_ptr<PresentationScaler> hmdScaler;
+    VkFence hmdFence = VK_NULL_HANDLE;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     std::uint64_t presentedAddress = 0;
     struct RetiredSwapchain {
@@ -755,6 +986,7 @@ struct VulkanDevice::State {
     std::vector<std::string_view> spirvExtensions;
     std::unique_ptr<const ShaderDeviceProfile> shaderProfile;
     bool tessellationShader = false;
+    bool spirv14 = false;
     bool meshShader = false;
     bool fragmentShaderBarycentric = false;
     bool shaderTerminateInvocation = false;
@@ -775,6 +1007,7 @@ struct VulkanDevice::State {
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool float32FlushToZeroCandidate = false;
     bool float32FlushToZero = false;
     bool float32FlushComputeOnly = false;
@@ -783,6 +1016,8 @@ struct VulkanDevice::State {
     bool float32DenormPreserve = false;
     bool float16HostNanCandidate = false;
     bool float16HostNans = false;
+    bool float16FusedFmaCandidate = false;
+    bool float16FusedFma = false;
     bool probingFloatControls = false;
     bool demoteToHelperInvocation = false;
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
@@ -809,10 +1044,12 @@ struct VulkanDevice::State {
     bool recordsAfterBindLimits = false;
     bool imageInt64Atomics = false;
     bool bufferInt64Atomics = false;
+    bool sharedInt64Atomics = false;
     bool viewportIndexLayer = false;
     bool imageFormatList = false;
     bool imageViewFormatReinterpretation = true;
     bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool primitiveListRestart = false;
     bool depthClipControl = false;
     bool depthClipEnable = false;
@@ -820,7 +1057,12 @@ struct VulkanDevice::State {
     bool pipelineLinkTimeOptimization = true;
     bool dynamicColorWriteMask = false;
     bool dynamicDepthBiasEnable = false;
+    bool depthBiasControl = false;
+    bool depthBiasForceUnorm = false;
+    bool depthBiasFloat = false;
+    bool depthBiasExact = false;
     bool imageViewMinLod = false;
+    bool imageViewMinLodExtension = false;
     bool shaderResourceMinLod = false;
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;
@@ -845,6 +1087,7 @@ struct VulkanDevice::State {
     bool depthBiasClamp = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool occlusionQueryPrecise = false;
     VkDeviceSize hostImportAlignment = 0;
     Graphics::MemoryPolicy memoryPolicy{};
@@ -856,6 +1099,7 @@ struct VulkanDevice::State {
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
     std::uint32_t queueFamily = 0;
+    bool queueTimestamps = false;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     std::uint32_t sparseIndex = 0;
     VkQueue sparseQueue = VK_NULL_HANDLE;
@@ -904,6 +1148,7 @@ struct VulkanDevice::State {
     Graphics::StorageImageFormatCache storageImageFormats;
     Graphics::Context context;
     bool contextReady = false;
+    std::atomic<bool> handoverClosed{false};
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     std::unique_ptr<Graphics::Recorder> recorder;
     std::vector<std::pair<std::array<std::uint32_t, 4>, std::shared_ptr<Graphics::DeviceBuffer>>> patternBuffers;
@@ -939,6 +1184,8 @@ struct VulkanDevice::State {
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesAdmitting;
     std::set<ComputePipelineKey> computePipelinesFailed;
+    ComputeFirstUses computeFirstUses;
+    std::set<ComputePipelineKey> computeReplayJoins;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
     std::unordered_set<std::uint64_t> queuedGraphicsKeys;
@@ -953,6 +1200,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> emptyBuffer;
     std::unique_ptr<Graphics::Buffer> oversizedBuffer;
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
+    std::unique_ptr<Graphics::Buffer> shaderSampleCounter;
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
@@ -1104,8 +1352,7 @@ struct VulkanDevice::State {
         write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         write.pBufferInfo = &described;
         DeviceFunction<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(device, 1, &write, 0, nullptr);
-        workgroupMemory = std::move(memory);
-        return workgroupMemory;
+        return memory;
     }
 
     std::shared_ptr<ScratchPool> ScratchPoolFor(const Graphics::Context& context, const ShaderRecompiler::PipelineIdentity& identity, std::uint32_t slotDwords, std::uint64_t groups) {
@@ -1188,7 +1435,7 @@ struct VulkanDevice::State {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memoryType;
-        check(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(device, &allocation, nullptr, &markerMemory), "vkAllocateMemory buffer markers");
+        check(Graphics::MemoryAccounting::Allocate(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory"), device, 0, allocation, &markerMemory), "vkAllocateMemory buffer markers");
         Graphics::MemoryAccounting::Record(device, markerMemory, allocation, memoryProperties, "buffer markers");
         check(DeviceFunction<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, markerBuffer, markerMemory, 0), "vkBindBufferMemory buffer markers");
         check(DeviceFunction<PFN_vkMapMemory>("vkMapMemory")(device, markerMemory, 0, buffer.size, 0, &markerMapping), "vkMapMemory buffer markers");
@@ -1223,7 +1470,7 @@ struct VulkanDevice::State {
             VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             allocation.allocationSize = requirements.size;
             allocation.memoryTypeIndex = memoryType;
-            check(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(device, &allocation, nullptr, &uploadMemory), "vkAllocateMemory display upload");
+            check(Graphics::MemoryAccounting::Allocate(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory"), device, 0, allocation, &uploadMemory), "vkAllocateMemory display upload");
             Graphics::MemoryAccounting::Record(device, uploadMemory, allocation, memoryProperties, "display upload");
             check(DeviceFunction<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, uploadBuffer, uploadMemory, 0), "vkBindBufferMemory display upload");
             check(DeviceFunction<PFN_vkMapMemory>("vkMapMemory")(device, uploadMemory, 0, pixels.size(), 0, &uploadMapping), "vkMapMemory display upload");
@@ -1364,6 +1611,7 @@ struct VulkanDevice::State {
     }
 
     ~State() {
+        OpenXr::EndSession(device);
         if (textureService != nullptr) textureService->StopAndJoinWorker();
         if (journalReplay != nullptr) {
             journalReplay->Cancel();
@@ -1391,10 +1639,12 @@ struct VulkanDevice::State {
             context.bufferPool.reset();
             bufferPool.reset();
             pipelineCache.reset();
+            Graphics::MemoryAccounting::ForgetDevice(device);
             reinterpret_cast<PFN_vkDestroyDevice>(deviceProc(device, "vkDestroyDevice"))(device, nullptr);
             device = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
+            Graphics::QueueSubmitter::RetireDevice(device);
             GuestMemory::RetireFlushHook();
             const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -1419,6 +1669,7 @@ struct VulkanDevice::State {
             }
             Graphics::DestroyShadows(device);
             recorder.reset();
+            Graphics::QueueSubmitter::RetireDevice(device);
             textureService.reset();
             Graphics::ClearCachedPipelines(device);
             bindlessTable.reset();
@@ -1426,6 +1677,7 @@ struct VulkanDevice::State {
             Graphics::ClearMultisampleTargets(device);
             Graphics::ClearSampleOrders(device);
             Graphics::ClearStagedMerges(device);
+            Graphics::ClearSampleZeroColors(device);
             {
                 std::lock_guard pipelines(computePipelinesMutex);
                 computePipelines.clear();
@@ -1457,6 +1709,7 @@ struct VulkanDevice::State {
             emptyBuffer.reset();
             oversizedBuffer.reset();
             atomicLockTable.reset();
+            shaderSampleCounter.reset();
             placeholderImages.reset();
             samplerCache.reset();
             textureCache.reset();
@@ -1470,11 +1723,13 @@ struct VulkanDevice::State {
             presentation.reset();
             scaler.reset();
             hdrScaler.reset();
+            hmdScaler.reset();
             pipelineCache.reset();
             context.bufferPool.reset();
             bufferPool.reset();
             const auto destroyFence = reinterpret_cast<PFN_vkDestroyFence>(deviceProc(device, "vkDestroyFence"));
             if (acquireFence) destroyFence(device, acquireFence, nullptr);
+            if (hmdFence) destroyFence(device, hmdFence, nullptr);
             const auto destroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(deviceProc(device, "vkDestroyQueryPool"));
             for (const auto& slot : presentSlots) {
                 if (slot.fence) destroyFence(device, slot.fence, nullptr);
@@ -1501,8 +1756,8 @@ struct VulkanDevice::State {
             if (settlePool != VK_NULL_HANDLE) destroyPool(device, settlePool, nullptr);
             Graphics::DestroyRecordingPools(context);
             Graphics::DestroyDeferredObjects(device);
-            destroyDevice(device, nullptr);
             Graphics::MemoryAccounting::ForgetDevice(device);
+            destroyDevice(device, nullptr);
         }
         if (instance != VK_NULL_HANDLE) {
             if (surface) reinterpret_cast<PFN_vkDestroySurfaceKHR>(instanceProc(instance, "vkDestroySurfaceKHR"))(instance, surface, nullptr);
@@ -1544,7 +1799,9 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
     for (std::size_t cursor = 5; cursor < capture.spirv.size(); cursor += capture.spirv[cursor] >> 16u) {
         const auto count = capture.spirv[cursor] >> 16u;
         if ((capture.spirv[cursor] & 0xffffu) == spv::OpCapability) {
-            require(count == 2 && (CoreVulkanCapability(capture.spirv[cursor + 1]) || std::ranges::find(target.supportedCapabilities, capture.spirv[cursor + 1]) != target.supportedCapabilities.end()), "captured SPIR-V capability is not enabled");
+            require(count == 2, "captured SPIR-V capability is not enabled");
+            const bool supported = CoreVulkanCapability(capture.spirv[cursor + 1]) || (target.sharedInt64Atomics && capture.spirv[cursor + 1] == spv::CapabilityInt64Atomics && SharedOnlyInt64Atomics(capture.spirv)) || std::ranges::find(target.supportedCapabilities, capture.spirv[cursor + 1]) != target.supportedCapabilities.end();
+            require(supported, "captured SPIR-V capability is not enabled");
         }
     }
     if (validateSpirv) {
@@ -1723,6 +1980,30 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->swapchainColorSpaces = true;
         }
     }
+    std::vector<std::string> headsetExtensions;
+    if (OpenXr::Requested() && OpenXr::Prepare()) {
+        std::uint32_t xrAvailableCount = 0;
+        const auto xrEnumerateExtensions = state->InstanceFunction<PFN_vkEnumerateInstanceExtensionProperties>("vkEnumerateInstanceExtensionProperties");
+        check(xrEnumerateExtensions(nullptr, &xrAvailableCount, nullptr), "vkEnumerateInstanceExtensionProperties");
+        std::vector<VkExtensionProperties> xrAvailable(xrAvailableCount);
+        check(xrEnumerateExtensions(nullptr, &xrAvailableCount, xrAvailable.data()), "vkEnumerateInstanceExtensionProperties");
+        const auto minimumVersion = OpenXr::MinimumVulkanVersion();
+        const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(state->instanceProc(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+        std::uint32_t loaderVersion = VK_API_VERSION_1_0;
+        if (enumerateVersion != nullptr) check(enumerateVersion(&loaderVersion), "vkEnumerateInstanceVersion");
+        headsetExtensions = OpenXr::InstanceExtensions();
+        const auto missing = std::find_if(headsetExtensions.begin(), headsetExtensions.end(), [&](const auto& name) { return std::none_of(xrAvailable.begin(), xrAvailable.end(), [&](const auto& item) { return name == item.extensionName; }); });
+        if (missing != headsetExtensions.end()) {
+            OpenXr::Disable(("the Vulkan loader does not offer the instance extension " + *missing).c_str());
+        } else if (minimumVersion > loaderVersion) {
+            OpenXr::Disable("the runtime needs a newer Vulkan loader");
+        } else {
+            application.apiVersion = std::max(application.apiVersion, minimumVersion);
+            for (const auto& name : headsetExtensions) {
+                if (std::none_of(instanceExtensions.begin(), instanceExtensions.end(), [&](const char* item) { return name == item; })) instanceExtensions.push_back(name.c_str());
+            }
+        }
+    }
 #ifdef __APPLE__
     instanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     create.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
@@ -1747,6 +2028,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     std::vector<VkPhysicalDevice> devices(count);
     check(enumerate(state->instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
     devices.resize(count);
+    const VkPhysicalDevice openXrDevice = OpenXr::PreferredPhysicalDevice(state->instance);
+    if (openXrDevice != VK_NULL_HANDLE) APS5_LOG_OUT("[openxr] the runtime wants physical device %p", reinterpret_cast<void*>(openXrDevice));
     VkPhysicalDevice selected = VK_NULL_HANDLE;
     std::uint32_t family = 0;
     int selectedRank = -1;
@@ -1792,7 +2075,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         }
         if (requestedIndex.has_value() && deviceIndex != *requestedIndex) continue;
         if (requestedName != nullptr && !matchesRequest(properties.deviceName)) continue;
-        const int rank = explicitRequest ? 4 : rankDeviceType(properties.deviceType);
+        const bool headsetDevice = physical == openXrDevice && properties.apiVersion >= application.apiVersion;
+        const int rank = headsetDevice ? 5 : explicitRequest ? 4 : rankDeviceType(properties.deviceType);
         if (rank <= selectedRank) {
             continue;
         }
@@ -1847,6 +2131,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (selected == VK_NULL_HANDLE) {
         throw VulkanUnavailable(window ? "Vulkan: no Vulkan 1.1 device with graphics, compute and swapchain presentation" : "Vulkan: no Vulkan 1.1 graphics and compute queue");
     }
+    if (selectedRank != 5) OpenXr::Disable("the GPU the runtime needs is not usable for this device");
     APS5_LOG_OUT("Physical device selected physical=%p queueFamily=%u", reinterpret_cast<void*>(selected), family);
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     properties.pNext = &state->subgroup;
@@ -1936,9 +2221,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     VkPhysicalDeviceProperties2 floatProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &floatControls};
     state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &floatProperties);
     require(floatControls.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE, "shaderSignedZeroInfNanPreserveFloat32 is unavailable");
-    const std::array<const char*, 2> meshExtensions{VK_EXT_MESH_SHADER_EXTENSION_NAME, VK_KHR_SPIRV_1_4_EXTENSION_NAME};
+    const bool spirv14 = hasExtension(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
+    state->spirv14 = spirv14;
     if (hasExtension(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME)) state->storageReadFormats = Graphics::StorageReadFormats(state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties2>("vkGetPhysicalDeviceFormatProperties2"), selected);
-    const bool meshAvailable = std::all_of(meshExtensions.begin(), meshExtensions.end(), hasExtension);
+    const bool meshAvailable = spirv14 && hasExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME);
     VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     if (meshAvailable) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &meshFeatures};
@@ -1950,6 +2236,13 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     meshFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     meshFeatures.meshShader = state->meshShader;
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivativeFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+    const auto* derivativeExtension = ShaderDeviceProfile::ComputeDerivativeExtension(availableExtensions);
+    if (derivativeExtension != nullptr) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &derivativeFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+    }
+    derivativeFeatures.computeDerivativeGroupQuads = VK_FALSE;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentricFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     if (hasExtension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &barycentricFeatures};
@@ -2029,17 +2322,38 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->capabilities.push_back(spv::CapabilityShaderClockKHR);
         state->spirvExtensions.push_back("SPV_KHR_shader_clock");
     }
+    if (derivativeFeatures.computeDerivativeGroupLinear == VK_TRUE) {
+        deviceExtensions.push_back(derivativeExtension);
+        state->capabilities.push_back(spv::CapabilityComputeDerivativeGroupLinearKHR);
+        state->spirvExtensions.push_back(std::string_view(derivativeExtension) == VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME ? "SPV_NV_compute_shader_derivatives" : "SPV_KHR_compute_shader_derivatives");
+    }
     VkPhysicalDeviceShaderAtomicInt64FeaturesKHR atomicInt64Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES_KHR};
     if (hasExtension(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &atomicInt64Features};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
     }
     const bool bufferInt64Atomics = atomicInt64Features.shaderBufferInt64Atomics == VK_TRUE;
+    const bool rawSharedInt64Atomics = atomicInt64Features.shaderSharedInt64Atomics == VK_TRUE;
     if (bufferInt64Atomics) state->capabilities.push_back(spv::CapabilityInt64Atomics);
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR explicitLayoutFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+    if (hasExtension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &explicitLayoutFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+    }
+    const bool sharedInt64Atomics = spirv14 && rawSharedInt64Atomics && explicitLayoutFeatures.workgroupMemoryExplicitLayout == VK_TRUE && driverId != VK_DRIVER_ID_AMD_PROPRIETARY;
     atomicInt64Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES_KHR};
-    atomicInt64Features.shaderBufferInt64Atomics = VK_TRUE;
-    if (bufferInt64Atomics) deviceExtensions.push_back(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
+    if (bufferInt64Atomics) atomicInt64Features.shaderBufferInt64Atomics = VK_TRUE;
+    if (sharedInt64Atomics) atomicInt64Features.shaderSharedInt64Atomics = VK_TRUE;
+    if (bufferInt64Atomics || sharedInt64Atomics) deviceExtensions.push_back(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
     state->bufferInt64Atomics = bufferInt64Atomics;
+    explicitLayoutFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+    if (sharedInt64Atomics) {
+        explicitLayoutFeatures.workgroupMemoryExplicitLayout = VK_TRUE;
+        deviceExtensions.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+        state->capabilities.push_back(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
+        state->spirvExtensions.push_back("SPV_KHR_workgroup_memory_explicit_layout");
+    }
+    state->sharedInt64Atomics = sharedInt64Atomics;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT imageAtomicInt64Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     if (hasExtension(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &imageAtomicInt64Features};
@@ -2097,23 +2411,29 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     state->float32DenormPreserve = floatControls.shaderDenormPreserveFloat32 == VK_TRUE && floatControls.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE && std::getenv("APS5_NO_HW_F32_PRESERVE") == nullptr;
     if ((state->float16DenormPreserve || state->float32DenormPreserve) && std::find(state->capabilities.begin(), state->capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityDenormPreserve)) == state->capabilities.end()) state->capabilities.push_back(spv::CapabilityDenormPreserve);
     VkPhysicalDeviceShaderFmaFeaturesKHR fmaFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
-    if (float16Rte && hasExtension(VK_KHR_SHADER_FMA_EXTENSION_NAME)) {
+    if (hasExtension(VK_KHR_SHADER_FMA_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fmaFeatures};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
     }
     const bool float16Fma = float16Rte && fmaFeatures.shaderFmaFloat16 == VK_TRUE;
+    const bool float32Fma = hasExtension(VK_KHR_SHADER_FMA_EXTENSION_NAME) && fmaFeatures.shaderFmaFloat32 == VK_TRUE && driverId == VK_DRIVER_ID_MESA_RADV;
     fmaFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
-    fmaFeatures.shaderFmaFloat16 = VK_TRUE;
+    fmaFeatures.shaderFmaFloat16 = float16Fma ? VK_TRUE : VK_FALSE;
+    fmaFeatures.shaderFmaFloat32 = float32Fma ? VK_TRUE : VK_FALSE;
     state->fmaFloat16 = float16Fma;
-    if (float16Fma) {
+    state->fmaFloat32 = float32Fma;
+    state->float16FusedFmaCandidate = float16Rte && !float16Fma && std::getenv("APS5_NO_NATIVE_F16_FMA") == nullptr;
+    if (float16Fma || float32Fma) {
         deviceExtensions.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
         state->capabilities.push_back(spv::CapabilityFMAKHR);
         state->spirvExtensions.push_back("SPV_KHR_fma");
     }
     deviceExtensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-    deviceExtensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
-    state->capabilities.push_back(4448);
-    state->spirvExtensions.push_back("SPV_KHR_8bit_storage");
+    if (byteFeatures.storageBuffer8BitAccess == VK_TRUE) {
+        deviceExtensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+        state->capabilities.push_back(4448);
+        state->spirvExtensions.push_back("SPV_KHR_8bit_storage");
+    }
     state->capabilities.push_back(11);
     state->capabilities.push_back(5347);
     state->spirvExtensions.push_back("SPV_KHR_physical_storage_buffer");
@@ -2190,7 +2510,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     constexpr bool windows = false;
 #endif
     state->memoryPolicy = Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .type = state->properties.deviceType, .windows = windows, .hostPointerImport = state->hostPointerImport, .dmaBufImport = state->dmaBufImport, .memory = state->memoryProperties}, ProfiledVariable);
-    APS5_LOG_OUT("Memory policy: class=%s draw inputs in place=%d below=%zu read traps over host pointer imports=%d written staging max=%llu KiB swept max=%llu KiB strided writes swept=%d staging pool in system memory=%d importable GDS=%d", Graphics::Name(state->memoryPolicy.deviceClass), static_cast<int>(state->memoryPolicy.drawInputsInPlace), state->memoryPolicy.drawInputsInPlaceBelow, static_cast<int>(state->memoryPolicy.readTrapsOverHostPointerImports), static_cast<unsigned long long>(state->memoryPolicy.writtenShadowMax >> 10u), static_cast<unsigned long long>(state->memoryPolicy.sweptShadowMax >> 10u), static_cast<int>(state->memoryPolicy.stridedWritesSwept), static_cast<int>(state->memoryPolicy.stagingPoolInSystemMemory), static_cast<int>(state->memoryPolicy.importableGds));
+    APS5_LOG_OUT("Memory policy: class=%s draw inputs in place=%d below=%zu read traps over host pointer imports=%d written staging max=%llu KiB swept max=%llu KiB resident budget=%llu MiB strided writes swept=%d staging pool in system memory=%d importable GDS=%d", Graphics::Name(state->memoryPolicy.deviceClass), static_cast<int>(state->memoryPolicy.drawInputsInPlace), state->memoryPolicy.drawInputsInPlaceBelow, static_cast<int>(state->memoryPolicy.readTrapsOverHostPointerImports), static_cast<unsigned long long>(state->memoryPolicy.writtenShadowMax >> 10u), static_cast<unsigned long long>(state->memoryPolicy.sweptShadowMax >> 10u), static_cast<unsigned long long>(state->memoryPolicy.residentBudget >> 20u), static_cast<int>(state->memoryPolicy.stridedWritesSwept), static_cast<int>(state->memoryPolicy.stagingPoolInSystemMemory), static_cast<int>(state->memoryPolicy.importableGds));
     if (state->hostPointerImport || state->dmaBufImport) {
 #ifdef _WIN32
         state->hostImportAlignment = hostProperties.minImportedHostPointerAlignment;
@@ -2199,6 +2519,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
 #endif
         if (!compileOnly) Graphics::SetHostImportWindow(8ull << 20u);
         if (!compileOnly) Graphics::SetHostImportMaxBytes(maintenance3.maxMemoryAllocationSize);
+        if (!compileOnly) {
+            const char* pieceMib = std::getenv("APS5_HOST_IMPORT_PIECE_MIB");
+            Graphics::SetHostImportPieceBytes((pieceMib != nullptr ? std::strtoull(pieceMib, nullptr, 10) : 256ull) << 20u);
+        }
         if (!compileOnly) Pm4::RequestImportableGds(state->memoryPolicy.importableGds);
 #ifdef _WIN32
         if (const char* value = std::getenv("APS5_WORKING_SET_MIB"); value != nullptr && !compileOnly) {
@@ -2242,8 +2566,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (hasExtension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &minLodFeatures};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
-        state->imageViewMinLod = minLodFeatures.minLod == VK_TRUE && std::getenv("APS5_NO_IMAGE_VIEW_MIN_LOD") == nullptr;
-        if (state->imageViewMinLod) deviceExtensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+        state->imageViewMinLodExtension = minLodFeatures.minLod == VK_TRUE;
+        state->imageViewMinLod = state->imageViewMinLodExtension && std::getenv("APS5_NO_IMAGE_VIEW_MIN_LOD") == nullptr;
+        if (state->imageViewMinLodExtension) deviceExtensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     }
     minLodFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
     minLodFeatures.minLod = VK_TRUE;
@@ -2401,11 +2726,27 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     dynamicState2Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     dynamicState2Features.extendedDynamicState2 = VK_TRUE;
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT depthBiasControlFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    if (hasExtension(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME) && std::getenv("APS5_NO_DEPTH_BIAS_CONTROL") == nullptr) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &depthBiasControlFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+        state->depthBiasControl = depthBiasControlFeatures.depthBiasControl == VK_TRUE;
+        state->depthBiasExact = state->depthBiasControl && depthBiasControlFeatures.depthBiasExact == VK_TRUE;
+        state->depthBiasForceUnorm = state->depthBiasExact && depthBiasControlFeatures.leastRepresentableValueForceUnormRepresentation == VK_TRUE && std::getenv("APS5_NO_DEPTH_BIAS_FORCE_UNORM") == nullptr;
+        state->depthBiasFloat = state->depthBiasControl && depthBiasControlFeatures.floatRepresentation == VK_TRUE;
+        if (state->depthBiasControl) deviceExtensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+    }
+    depthBiasControlFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    depthBiasControlFeatures.depthBiasControl = VK_TRUE;
+    depthBiasControlFeatures.leastRepresentableValueForceUnormRepresentation = state->depthBiasForceUnorm ? VK_TRUE : VK_FALSE;
+    depthBiasControlFeatures.floatRepresentation = state->depthBiasFloat ? VK_TRUE : VK_FALSE;
+    depthBiasControlFeatures.depthBiasExact = state->depthBiasExact ? VK_TRUE : VK_FALSE;
     renderingFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, nullptr, VK_TRUE};
     libraryFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, &dynamicStateFeatures, VK_TRUE};
     dynamicStateFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &renderingFeatures, VK_TRUE};
+    if (state->spirv14) deviceExtensions.push_back(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
     if (state->meshShader) {
-        deviceExtensions.insert(deviceExtensions.end(), meshExtensions.begin(), meshExtensions.end());
+        deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         state->capabilities.push_back(5283);
         state->spirvExtensions.push_back("SPV_EXT_mesh_shader");
     }
@@ -2414,7 +2755,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     queueInfo.queueFamilyIndex = family;
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &priority;
-    const float priorities[3]{1.0f, 1.0f, 1.0f};
+    const float priorities[4]{1.0f, 1.0f, 1.0f, 1.0f};
 #ifdef _WIN32
     const bool settles = true;
 #else
@@ -2440,8 +2781,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (enabled.shaderInt16) state->capabilities.push_back(spv::CapabilityInt16);
     enabled.shaderFloat64 = available.shaderFloat64 && floatControls.shaderSignedZeroInfNanPreserveFloat64;
     if (enabled.shaderFloat64) state->capabilities.push_back(spv::CapabilityFloat64);
+    state->coupledF16F64Denorms = enabled.shaderFloat64 && floatControls.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY &&
+        floatControls.shaderDenormPreserveFloat16 == VK_TRUE && floatControls.shaderDenormPreserveFloat64 == VK_TRUE;
+    if (state->coupledF16F64Denorms) {
+        state->float16DenormPreserve = true;
+        std::fprintf(stderr, "[float-controls] f16 and f64 denormals share one mode on this device: DenormPreserve 16 and 64 are declared together\n");
+    }
     state->float64DenormPreserve = enabled.shaderFloat64 && floatControls.shaderDenormPreserveFloat64 == VK_TRUE &&
-        floatControls.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+        (floatControls.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL || state->coupledF16F64Denorms);
     if (state->float64DenormPreserve && std::find(state->capabilities.begin(), state->capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityDenormPreserve)) == state->capabilities.end()) state->capabilities.push_back(spv::CapabilityDenormPreserve);
     enabled.vertexPipelineStoresAndAtomics = VK_TRUE;
     enabled.fragmentStoresAndAtomics = VK_TRUE;
@@ -2463,7 +2810,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     require(available.independentBlend, "device lacks independentBlend, required for color targets with different blend states");
     enabled.independentBlend = VK_TRUE;
     enabled.robustBufferAccess = available.robustBufferAccess;
-    const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr);
+    const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr, window != nullptr && OpenXr::Prepared());
+    if (window != nullptr && !plan.headset) OpenXr::Disable("the graphics queue family has no second queue");
     const bool settleQueue = plan.settle;
     const auto settleFamily = plan.settleFamily;
     const auto settleIndex = plan.settleIndex;
@@ -2515,6 +2863,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.logicOp = available.logicOp;
     state->logicOp = enabled.logicOp == VK_TRUE;
     state->dualSrcBlend = enabled.dualSrcBlend == VK_TRUE;
+    state->independentBlend = enabled.independentBlend == VK_TRUE;
     enabled.occlusionQueryPrecise = available.occlusionQueryPrecise;
     state->occlusionQueryPrecise = enabled.occlusionQueryPrecise == VK_TRUE;
     enabled.shaderStorageImageMultisample = available.shaderStorageImageMultisample;
@@ -2531,7 +2880,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.shaderResourceMinLod = available.shaderResourceMinLod;
     if (enabled.shaderResourceMinLod) state->capabilities.push_back(spv::CapabilityMinLod);
     state->shaderResourceMinLod = enabled.shaderResourceMinLod == VK_TRUE;
-    state->shaderImageMinLod = state->shaderResourceMinLod && !state->imageViewMinLod && !state->graphicsPipelineLibrary;
+    state->shaderImageMinLod = state->shaderResourceMinLod && !state->imageViewMinLod;
     enabled.sampleRateShading = available.sampleRateShading;
     enabled.geometryShader = available.geometryShader;
     state->geometryShader = enabled.geometryShader == VK_TRUE;
@@ -2556,6 +2905,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.shaderStorageImageArrayDynamicIndexing = available.shaderStorageImageArrayDynamicIndexing;
     if (enabled.shaderSampledImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilitySampledImageArrayDynamicIndexing);
     if (enabled.shaderStorageImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageImageArrayDynamicIndexing);
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
+        enabled.shaderStorageBufferArrayDynamicIndexing = available.shaderStorageBufferArrayDynamicIndexing;
+        if (enabled.shaderStorageBufferArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageBufferArrayDynamicIndexing);
+    }
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptorIndexingFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
     if (hasExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &descriptorIndexingFeatures};
@@ -2604,6 +2957,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     deviceInfo.pEnabledFeatures = &enabled;
     const char* calibratedTimestamps = !PerformanceTrace::Configured() ? nullptr : hasExtension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : hasExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : nullptr;
     if (calibratedTimestamps != nullptr) deviceExtensions.push_back(calibratedTimestamps);
+    headsetExtensions = OpenXr::DeviceExtensions();
+    if (const auto missing = std::find_if(headsetExtensions.begin(), headsetExtensions.end(), [&](const auto& name) { return !hasExtension(name.c_str()); }); missing != headsetExtensions.end()) {
+        OpenXr::Disable(("the GPU does not offer the device extension " + *missing).c_str());
+        headsetExtensions.clear();
+    }
+    for (const auto& name : headsetExtensions) {
+        if (std::none_of(deviceExtensions.begin(), deviceExtensions.end(), [&](const char* item) { return name == item; })) deviceExtensions.push_back(name.c_str());
+    }
     deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
     deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     if (state->meshShader) {
@@ -2634,7 +2995,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         provokingFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &provokingFeatures;
     }
-    if (state->imageViewMinLod) {
+    if (state->imageViewMinLodExtension) {
         minLodFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &minLodFeatures;
     }
@@ -2655,6 +3016,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (state->dynamicDepthBiasEnable) {
         dynamicState2Features.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &dynamicState2Features;
+    }
+    if (state->depthBiasControl) {
+        depthBiasControlFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &depthBiasControlFeatures;
     }
     if (state->maintenance8) {
         maintenance8Features.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -2698,17 +3063,25 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         clockFeatures.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &clockFeatures;
     }
+    if (derivativeFeatures.computeDerivativeGroupLinear == VK_TRUE) {
+        derivativeFeatures.pNext = byteFeatures.pNext;
+        byteFeatures.pNext = &derivativeFeatures;
+    }
     if (float16Rte) {
         float16Features.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &float16Features;
     }
-    if (float16Fma) {
+    if (float16Fma || float32Fma) {
         fmaFeatures.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &fmaFeatures;
     }
-    if (bufferInt64Atomics) {
+    if (bufferInt64Atomics || sharedInt64Atomics) {
         atomicInt64Features.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &atomicInt64Features;
+    }
+    if (sharedInt64Atomics) {
+        explicitLayoutFeatures.pNext = byteFeatures.pNext;
+        byteFeatures.pNext = &explicitLayoutFeatures;
     }
     if (imageInt64Atomics) {
         imageAtomicInt64Features.pNext = byteFeatures.pNext;
@@ -2849,7 +3222,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         std::fprintf(stderr, "[gpu] APS5_NV_DIAGNOSTICS: the device does not support VK_NV_device_diagnostics_config\n");
     }
     const bool diagnosticCheckpoints = diagnostics.config && diagnostics.checkpoints;
-    bdaFeatures.pNext = &byteFeatures;
+    bdaFeatures.pNext = byteFeatures.storageBuffer8BitAccess == VK_TRUE ? &byteFeatures : byteFeatures.pNext;
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     if (hasExtension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &robustness2};
@@ -2938,7 +3311,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
             return;
         }
-        state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, true, state->warm == CompileOnly::Warm::DryRun);
+        state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, true, state->warm == CompileOnly::Warm::DryRun, state->maintenance8);
         state->descriptorCache = std::make_unique<Graphics::DescriptorCache>(graphicsContext());
         state->CreateWorkgroupMemoryLayout();
         state->context = buildContext();
@@ -2969,6 +3342,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, family, 0, &state->queue);
     state->queueFamily = family;
+    state->queueTimestamps = queues.at(family).timestampValidBits != 0u;
+    if (!state->queueTimestamps) APS5_LOG_OUT("Queue family %u has no timestamps, GPU times are not measured", family);
     if (plan.present && std::getenv("APS5_NO_PRESENT_QUEUE") == nullptr) {
         state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, family, plan.presentIndex, &state->presentQueue);
         APS5_LOG_OUT("Presentation queue family=%u index=%u", family, plan.presentIndex);
@@ -3111,14 +3486,44 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     std::ranges::fill(state->emptyBuffer->Bytes(), std::byte{0});
     state->oversizedBuffer = std::make_unique<Graphics::Buffer>(graphicsContext(), Graphics::EmptyBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     std::ranges::fill(state->oversizedBuffer->Bytes(), std::byte{0});
-    if (!compileOnly && Pm4::GdsImportable() && Graphics::HostImportFor(graphicsContext(), Pm4::GdsAddress(), Pm4::GdsBytes, Graphics::ImportRequester::Map) == nullptr) Pm4::RejectGdsImport();
+    if (!compileOnly && Pm4::GdsImportable() && Graphics::HostImportFor(graphicsContext(), Pm4::GdsAddress(), Pm4::GdsAllocationBytes, Graphics::ImportRequester::Map) == nullptr) Pm4::RejectGdsImport();
     if (!state->imageInt64Atomics || !state->bufferInt64Atomics || state->storageImageWithoutFormat) {
         state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         const auto words = state->atomicLockTable->Bytes();
         std::memset(words.data(), 0, words.size());
     }
+    if (graphicsContext().bufferDeviceAddress) {
+        state->shaderSampleCounter = std::make_unique<Graphics::Buffer>(graphicsContext(), sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto words = state->shaderSampleCounter->Bytes();
+        std::memset(words.data(), 0, words.size());
+    }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
-    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
+    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache, false, state->maintenance8);
+    static std::once_flag bootFeatures;
+    std::call_once(bootFeatures, [] {
+        try {
+#ifdef _WIN32
+            const auto environment = BootFeatureEnvironment();
+            const auto redactions = SystemHostSources().redactions();
+#elif defined(__linux__)
+            std::vector<std::string> redactions;
+            const auto environment = BootFeatureEnvironment(&redactions);
+#else
+            if (!bootFeatureCapture.failure.empty()) throw std::runtime_error(bootFeatureCapture.failure);
+            const auto& environment = bootFeatureCapture.environment;
+            const auto& redactions = bootFeatureCapture.redactions;
+#endif
+            const bool cached = !ShaderRecompiler::ShaderCacheDirectory().empty();
+            const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions,
+                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion,
+                     cached ? std::optional(ShaderRecompiler::ShaderDiskCache::SourceVersion()) : std::nullopt});
+            std::fwrite(manifest.data(), 1, manifest.size(), stderr);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[features] manifest failed: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[features] manifest failed: unknown error\n");
+        }
+    });
     if (!compileOnly && state->presentQueue != VK_NULL_HANDLE) {
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
@@ -3150,15 +3555,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     state->context = buildContext();
     state->contextReady = true;
-    if (state->bindlessTable) {
-        auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
-        const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
-        if (liveBudget) options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
-        state->textureService = std::make_unique<Graphics::TextureService>(*state->bindlessTable, std::make_shared<Graphics::DriverBindlessResolver>(state->context), std::make_shared<Graphics::GuestBindlessMemory>(), options);
-        state->context.textureService = state->textureService.get();
-        const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
-        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
-    }
     if (window != nullptr) {
         require(window->getDrawableSize != nullptr, "missing window drawable size query");
         std::uint32_t drawableWidth = 0;
@@ -3232,27 +3628,135 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             std::fprintf(stderr, "[present] ANYPS5_UPSCALE=fsr: FSR 1 EASU and RCAS when the window is larger than the display buffer, the normal scaler otherwise; RCAS sharpness %.2f\n", static_cast<double>(upscale.sharpness));
         }
     }
+    const auto probeCacheDirectory = StartupProbeCacheDirectory();
+    const auto probeSwitchKey = probeCacheDirectory.empty() ? std::vector<std::byte>{} : ShaderRecompiler::ShaderDiskCache::SwitchKey([](const char* name) -> const char* { return std::getenv(name); });
+    static_assert(VK_UUID_SIZE == 16u);
+    StartupProbeDeviceKey probeDevice;
+    if (!probeCacheDirectory.empty()) {
+        probeDevice.vendorId = state->properties.vendorID;
+        probeDevice.deviceId = state->properties.deviceID;
+        probeDevice.driverVersion = state->properties.driverVersion;
+        probeDevice.driverId = static_cast<std::uint32_t>(state->driverId);
+        probeDevice.subgroupSize = state->subgroup.subgroupSize;
+        probeDevice.subgroupControlBarriers = state->subgroupControlBarriers;
+        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        probeDevice.probeSourceVersion = StartupProbeSourceVersion();
+        std::copy_n(state->properties.pipelineCacheUUID, probeDevice.pipelineCacheUuid.size(), probeDevice.pipelineCacheUuid.begin());
+        probeDevice.deviceName = state->properties.deviceName;
+        probeDevice.driverInfo = state->driverInfo;
+        probeDevice.switchKey = probeSwitchKey;
+    }
+    const auto targetKeyWords = [&](const ShaderRecompiler::SpirvTarget& target) {
+        std::vector<std::uint64_t> words;
+        if (probeCacheDirectory.empty()) return words;
+        ShaderRecompiler::RecompileRequest request{
+            {ShaderRecompiler::ShaderStage::Compute, 0u, {}, 0u, {}},
+            {target.subgroupSize, 0u, {}, std::nullopt, std::nullopt, std::nullopt, {}},
+            target,
+            {}
+        };
+        request.gcnGuestShaders = false;
+        ShaderRecompiler::RecompileCacheKey::Build(request, words);
+        return words;
+    };
+    const auto formatPair = [](std::uint32_t a, std::uint32_t b) {
+        return std::to_string(a) + " " + std::to_string(b);
+    };
+    const auto parseU32s = [](std::string_view text, std::span<std::uint32_t> values) {
+        std::istringstream stream{std::string(text)};
+        for (auto& value : values) {
+            if (!(stream >> value)) return false;
+        }
+        char trailing = '\0';
+        return !(stream >> trailing);
+    };
     if (state->float32FlushToZeroCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat32FlushToZero(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        auto extra = targetKeyWords(target);
+        if (!probeCacheDirectory.empty()) extra.push_back(state->float32FlushComputeOnly ? 1u : 0u);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f32-flush", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f32-flush", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat32FlushToZero(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const FloatFlushProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<FloatFlushProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return FloatFlushProbeResult{values[0], values[1]};
+            });
         state->float32FlushToZero = probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f32 denormal flush: %s (%u of %u probe results differ from the emulated flush, %.0f ms)\n", state->float32FlushToZero ? "hardware" : "emulated", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f32 denormal flush: %s (%u of %u probe results differ from the emulated flush, %s)\n", state->float32FlushToZero ? "hardware" : "emulated", probe.mismatches, probe.compared, timing.c_str());
     }
     if (state->float32DenormPreserve) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat32DenormPreserve(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f32-preserve", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f32-preserve", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat32DenormPreserve(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const FloatFlushProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<FloatFlushProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return FloatFlushProbeResult{values[0], values[1]};
+            });
         state->float32DenormPreserve = probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f32 denormal preserve: %s (%u of %u probe results on normal values differ from the default mode by more than the Vulkan precision bounds, %.0f ms)\n", state->float32DenormPreserve ? "requested" : "not requested", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f32 denormal preserve: %s (%u of %u probe results on normal values differ from the default mode by more than the Vulkan precision bounds, %s)\n", state->float32DenormPreserve ? "requested" : "not requested", probe.mismatches, probe.compared, timing.c_str());
     }
     if (std::getenv("APS5_NO_NATIVE_F16_NANS") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat16Conversions(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f16-conv", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f16-conv", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat16Conversions(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [](const Float16ConversionProbeResult& result) -> std::optional<std::string> {
+                const auto encode = [](const Float16ConversionProbeDirection& direction) {
+                    const auto first = direction.first.value_or(Float16ConversionMismatch{});
+                    return std::to_string(direction.probed ? 1u : 0u) + " " + std::to_string(direction.mismatches) + " " + std::to_string(direction.compared) + " " + std::to_string(direction.first.has_value() ? 1u : 0u) + " " + std::to_string(first.input) + " " + std::to_string(first.emulated) + " " + std::to_string(first.native);
+                };
+                return encode(result.widen) + " " + encode(result.narrow);
+            },
+            [&](std::string_view text) -> std::optional<Float16ConversionProbeResult> {
+                std::array<std::uint32_t, 14> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                if (values[0] > 1u || values[3] > 1u || values[7] > 1u || values[10] > 1u) return std::nullopt;
+                Float16ConversionProbeResult result;
+                const auto decode = [&](std::size_t offset) {
+                    Float16ConversionProbeDirection direction;
+                    direction.probed = values[offset] != 0u;
+                    direction.mismatches = values[offset + 1u];
+                    direction.compared = values[offset + 2u];
+                    if (values[offset + 3u] != 0u) direction.first = Float16ConversionMismatch{values[offset + 4u], values[offset + 5u], values[offset + 6u]};
+                    return direction;
+                };
+                result.widen = decode(0u);
+                result.narrow = decode(7u);
+                return result;
+            });
         state->float16WidenNans = probe.widen.probed && probe.widen.mismatches == 0u;
         state->float16NarrowNans = probe.narrow.probed && probe.narrow.mismatches == 0u;
         const auto describe = [](const Float16ConversionProbeDirection& direction, bool native) {
@@ -3265,30 +3769,201 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             }
             return text + ")";
         };
-        std::fprintf(stderr, "[float-controls] f16 to f32 NaN results: %s; f32 to f16 NaN results: %s (%.0f ms)\n", describe(probe.widen, state->float16WidenNans).c_str(), describe(probe.narrow, state->float16NarrowNans).c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f16 to f32 NaN results: %s; f32 to f16 NaN results: %s (%s)\n", describe(probe.widen, state->float16WidenNans).c_str(), describe(probe.narrow, state->float16NarrowNans).c_str(), timing.c_str());
+    }
+    if (state->float16FusedFmaCandidate) {
+        const auto probeStart = std::chrono::steady_clock::now();
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f16-fma", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f16-fma", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat16FusedFma(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const Float16FmaProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<Float16FmaProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return Float16FmaProbeResult{values[0], values[1]};
+            });
+        state->float16FusedFma = probe.compared != 0u && probe.mismatches == 0u;
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f16 fma: %s (%u of %u probe results differ from the fused result, %s)\n", state->float16FusedFma ? "native" : "emulated", probe.mismatches, probe.compared, timing.c_str());
     }
     if (state->float16HostNanCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat16HostNans(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f16-nan", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f16-nan", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat16HostNans(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const Float16NanProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<Float16NanProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return Float16NanProbeResult{values[0], values[1]};
+            });
         state->float16HostNans = probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %.0f ms)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %s)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, timing.c_str());
     }
     if (state->fragmentBarycentricBuiltins) {
         const auto probeStart = std::chrono::steady_clock::now();
-        const auto plain = ProbeFragmentBarycentricBuiltins(graphicsContext(), false);
+        const auto runBarycentric = [&](std::string_view name, bool readFragCoord, bool& cached) {
+            const std::array<std::uint64_t, 3> extra{readFragCoord ? 1u : 0u, state->fragmentShaderBarycentric ? 1u : 0u, state->fragmentBarycentricBuiltins ? 1u : 0u};
+            const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, name, extra);
+            return CachedStartupProbe(
+                probeCacheDirectory, name, key, cached,
+                [&] { return ProbeFragmentBarycentricBuiltins(graphicsContext(), readFragCoord); },
+                [](const FragmentBarycentricProbeResult& result) -> std::optional<std::string> {
+                    return std::to_string(result.perspective.mismatches) + " " + std::to_string(result.perspective.compared) + " " + std::to_string(result.linear.mismatches) + " " + std::to_string(result.linear.compared);
+                },
+                [&](std::string_view text) -> std::optional<FragmentBarycentricProbeResult> {
+                    std::array<std::uint32_t, 4> values{};
+                    if (!parseU32s(text, values)) return std::nullopt;
+                    return FragmentBarycentricProbeResult{{values[0], values[1]}, {values[2], values[3]}};
+                });
+        };
+        bool plainCached = false;
+        const auto plain = runBarycentric("barycentric-plain", false, plainCached);
+        bool cached = plainCached;
         std::string verdict = "native";
         if (!plain.Correct()) {
-            const auto guarded = ProbeFragmentBarycentricBuiltins(graphicsContext(), true);
+            bool guardedCached = false;
+            const auto guarded = runBarycentric("barycentric-guarded", true, guardedCached);
+            cached = cached && guardedCached;
             state->barycentricBuiltinsReadFragCoord = guarded.Correct();
             state->barycentricBuiltinsWrong = !guarded.Correct();
             verdict = (state->barycentricBuiltinsWrong ? "emulated, " : "native beside gl_FragCoord, ") + std::to_string(guarded.perspective.mismatches + guarded.linear.mismatches) + " of " + std::to_string(guarded.perspective.compared + guarded.linear.compared) + " probe results differ beside it";
         }
-        std::fprintf(stderr, "[barycentrics] fragment barycentric built-ins: %s (alone, %u of %u perspective and %u of %u linear probe results differ, %.0f ms)\n", verdict.c_str(), plain.perspective.mismatches, plain.perspective.compared, plain.linear.mismatches, plain.linear.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[barycentrics] fragment barycentric built-ins: %s (alone, %u of %u perspective and %u of %u linear probe results differ, %s)\n", verdict.c_str(), plain.perspective.mismatches, plain.perspective.compared, plain.linear.mismatches, plain.linear.compared, timing.c_str());
+    }
+    if (state->imageViewMinLod && state->shaderResourceMinLod && std::getenv("APS5_NO_IMAGE_VIEW_MIN_LOD_PROBE") == nullptr) {
+        const auto probeStart = std::chrono::steady_clock::now();
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "image-min-lod", extra);
+        bool cached = false;
+        std::string failure;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "image-min-lod", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                ImageViewMinLodProbeResult result;
+                try {
+                    result = ProbeImageViewMinLod(*this, target);
+                } catch (const std::exception& error) {
+                    failure = error.what();
+                }
+                state->probingFloatControls = false;
+                Graphics::ClearCachedTextures(state->device);
+                return result;
+            },
+            [&](const ImageViewMinLodProbeResult& result) -> std::optional<std::string> {
+                if (!failure.empty()) return std::nullopt;
+                return std::to_string(result.mismatches) + " " + std::to_string(result.compared) + " " + std::to_string(result.controlMismatches) + " " + std::to_string(result.controlCompared);
+            },
+            [&](std::string_view text) -> std::optional<ImageViewMinLodProbeResult> {
+                std::array<std::uint32_t, 4> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return ImageViewMinLodProbeResult{values[0], values[1], values[2], values[3]};
+            });
+        const bool conclusive = failure.empty() && probe.controlCompared != 0u && probe.controlMismatches == 0u;
+        const bool shaderLane = conclusive && probe.mismatches != 0u;
+        if (shaderLane) {
+            state->imageViewMinLod = false;
+            state->shaderImageMinLod = true;
+            state->textureCache.reset();
+            state->textureCache = std::make_unique<Graphics::TextureCache>(buildContext());
+            state->context = buildContext();
+        }
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        if (!conclusive) std::fprintf(stderr, "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: %s (%s)\n", failure.empty() ? "its control without a clamp differs from the Vulkan levels" : failure.c_str(), timing.c_str());
+        else std::fprintf(stderr, "[image-lod] T# MIN_LOD in the %s (%u of %u image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, %s)\n", shaderLane ? "shader" : "image view", probe.mismatches, probe.compared, timing.c_str());
+    }
+    if (std::getenv("APS5_NO_LANE_OPERATION_PROBE") == nullptr) {
+        if (state->subgroup.subgroupSize < 32u) {
+            std::fprintf(stderr, "[lane-operations] not checked: subgroups of %u lanes do not hold half a wave64\n", state->subgroup.subgroupSize);
+        } else {
+            const auto probeStart = std::chrono::steady_clock::now();
+            const auto wave32 = ComputeTarget(32u);
+            const auto wave64 = ComputeTarget(64u);
+            auto extra = targetKeyWords(wave32);
+            const auto extra64 = targetKeyWords(wave64);
+            extra.insert(extra.end(), extra64.begin(), extra64.end());
+            const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "lane-ops", extra);
+            bool cached = false;
+            const auto description = CachedStartupProbe(
+                probeCacheDirectory, "lane-ops", key, cached,
+                [&] {
+                    state->probingFloatControls = true;
+                    const auto probe = ProbeLaneOperations(*this, wave32, wave64);
+                    state->probingFloatControls = false;
+                    return std::pair<std::string, bool>{DescribeLaneOperations(probe), !probe.incomplete};
+                },
+                [](const std::pair<std::string, bool>& result) -> std::optional<std::string> {
+                    if (!result.second || result.first.empty()) return std::nullopt;
+                    return result.first;
+                },
+                [](std::string_view text) -> std::optional<std::pair<std::string, bool>> {
+                    if (text.empty()) return std::nullopt;
+                    return std::pair<std::string, bool>{std::string(text), true};
+                });
+            const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+            std::fprintf(stderr, "[lane-operations] %s (%s)\n", description.first.c_str(), timing.c_str());
+        }
+    }
+    if (state->bindlessTable) {
+        auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
+        const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
+        if (liveBudget) {
+            options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
+            options.deviceRoomSource = [context = &state->context] {
+                Graphics::TextureService::DeviceRoom room;
+                if (context->memoryProperties2 == nullptr || context->physical == VK_NULL_HANDLE) return room;
+                const auto heap = Graphics::LargestDeviceLocalHeap(context->BudgetMemory());
+                if (!heap) return room;
+                auto reported = Graphics::ReadMemoryBudget(context->memoryProperties2, context->physical, context->memory, 0u);
+                if (reported.heapBudget[*heap] == 0u) return room;
+                Graphics::CapDeviceLocalBudget(context->memory, reported, Graphics::DeviceLocalBudgetCapBytes());
+                const auto owned = Graphics::UsageWithoutHostImports(context->memory, reported, Graphics::HostImportLiveBytes(), context->hostImportsInHeapUsage);
+                room.budget = owned.heapBudget[*heap];
+                room.free = owned.heapBudget[*heap] - std::min(owned.heapBudget[*heap], owned.heapUsage[*heap]);
+                return room;
+            };
+        }
+        state->textureService = std::make_unique<Graphics::TextureService>(*state->bindlessTable, std::make_shared<Graphics::DriverBindlessResolver>(state->context), std::make_shared<Graphics::GuestBindlessMemory>(), options);
+        state->context.textureService = state->textureService.get();
+        const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
+        const auto room = options.deviceRoomSource ? options.deviceRoomSource() : Graphics::TextureService::DeviceRoom{};
+        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, device memory %llu of %llu MiB free, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present: the limit while free device memory is low and without a memory budget report, and the floor of the drop after a failed allocation)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
     }
     state->journalReplayPending.store(!compileOnly, std::memory_order_release);
     if (window != nullptr) startJournalReplay();
+    if (plan.headset) {
+        OpenXr::SessionVulkan headset;
+        headset.instance = state->instance;
+        headset.physicalDevice = selected;
+        headset.device = state->device;
+        headset.queueFamily = family;
+        headset.queueIndex = plan.headsetIndex;
+        headset.instanceProc = state->instanceProc;
+        if (!OpenXr::StartSession(headset)) OpenXr::Disable("the session did not start");
+    }
 }
 
 void VulkanDevice::startJournalReplay() {
@@ -3434,10 +4109,18 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
     if (stop.stop_requested()) return Cancelled;
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     const auto key = ComputePipelineKey::Of(shader, pushConstants);
-    if (key.identity.Empty()) return Present;
+    if (key.identity.Empty()) return Empty;
+    const auto resident = [&] {
+        if (state->computePipelines.contains(key)) return Present;
+        if (state->computePipelinesBuilding.contains(key)) return Building;
+        return Built;
+    };
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return Present;
+        if (const auto found = resident(); found != Built) {
+            if (found == Building) JoinComputeBuild(state->computeReplayJoins, key);
+            return found;
+        }
     }
     const auto bytes = shader.spirv.size() * sizeof(std::uint32_t);
     const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), bytes, stop);
@@ -3452,7 +4135,10 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (stop.stop_requested()) return Cancelled;
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return Present;
+        if (const auto found = resident(); found != Built) {
+            if (found == Building) JoinComputeBuild(state->computeReplayJoins, key);
+            return found;
+        }
         state->computePipelinesBuilding.emplace(key, State::PendingComputeBuild{building.get_future().share(), true});
     }
     std::shared_ptr<ComputePipelineObjects> objects;
@@ -3462,6 +4148,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
     } catch (...) {
         error = std::current_exception();
     }
+    bool joined = false;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (objects != nullptr) {
@@ -3472,7 +4159,9 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
             }
         }
         state->computePipelinesBuilding.erase(key);
+        joined = state->computeReplayJoins.erase(key) != 0;
     }
+    TraceComputeJoinEnd(key, joined, objects != nullptr, "boot replay");
     if (error != nullptr) {
         building.set_exception(error);
         std::rethrow_exception(error);
@@ -3503,8 +4192,6 @@ bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult&
 }
 
 namespace {
-thread_local bool buildingAhead = false;
-
 bool PauseClockForPipelines() {
     static const bool enabled = [] {
         const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
@@ -3534,7 +4221,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
         const auto pushStages = Graphics::PushConstantStages(shaders);
         key = ComputePipelineKey::Of(shader, pushStages != 0);
-        if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) {
+        if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) {
             settle(true);
             return;
         }
@@ -3603,6 +4290,14 @@ void VulkanDevice::AbandonComputePipelineAhead(const ShaderRecompiler::Recompile
     state->computePipelinesFailed.insert(key);
 }
 
+void VulkanDevice::ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    if (key.identity.Empty()) return;
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    state->computePipelinesQueued.erase(key);
+}
+
 bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline) {
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
@@ -3629,20 +4324,26 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
     }
 }
 
-VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
-    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return PipelineAhead::Unavailable;
+VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand) {
+    if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) return PipelineAhead::Unavailable;
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto pushStages = Graphics::PushConstantStages(shaders);
     if (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes) return PipelineAhead::Unavailable;
     if (graphicsContext().descriptorCache == nullptr) return PipelineAhead::Unavailable;
     const auto key = ComputePipelineKey::Of(shader, pushStages != 0);
     if (key.identity.Empty()) return PipelineAhead::Unavailable;
-    std::lock_guard pipelines(state->computePipelinesMutex);
-    if (state->computePipelines.contains(key)) return PipelineAhead::Built;
-    if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
-    if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) return PipelineAhead::Building;
-    state->computePipelinesQueued.insert(key);
-    return PipelineAhead::Start;
+    auto ahead = PipelineAhead::Start;
+    const char* firstUse = nullptr;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        if (state->computePipelines.contains(key)) ahead = PipelineAhead::Built;
+        else if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
+        else if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) ahead = PipelineAhead::Building;
+        else state->computePipelinesQueued.insert(key);
+        if (demand == AheadDemand::Dispatch) firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
+    }
+    TraceComputeFirstUse(key, firstUse);
+    return ahead;
 }
 
 bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
@@ -3659,7 +4360,7 @@ void VulkanDevice::PrepareForReplacement() {
         state->journalReplay->Wait();
         state->journalReplay.reset();
     }
-    state->prebuildStop.request_stop();
+    CloseHandoverRequests();
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
@@ -3669,6 +4370,15 @@ void VulkanDevice::PrepareForReplacement() {
     Graphics::ClearCachedPipelines(state->device);
     std::lock_guard pipelines(state->computePipelinesMutex);
     state->computePipelines.clear();
+    state->computeFirstUses.keys.clear();
+    state->computeFirstUses.full = false;
+    state->computeReplayJoins.clear();
+}
+
+void VulkanDevice::CloseHandoverRequests() {
+    state->handoverClosed.store(true, std::memory_order_release);
+    state->prebuildStop.request_stop();
+    if (state->device != VK_NULL_HANDLE) Graphics::RetireHandoverRequests(state->device);
 }
 
 void VulkanDevice::DropGraphicsPipelines() {
@@ -3681,6 +4391,8 @@ void VulkanDevice::DropGraphicsPipelines() {
     WaitIdle();
     Graphics::ClearCachedPipelines(state->device);
 }
+
+void VulkanDevice::EndHeadsetSession() { OpenXr::EndSession(state->device); }
 
 void VulkanDevice::WaitIdle() {
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle begin");
@@ -3696,7 +4408,11 @@ void VulkanDevice::WaitIdle() {
     if (state->settleQueue != VK_NULL_HANDLE) settleQueueLock.lock();
     std::unique_lock sparseQueueLock(state->sparseQueueMutex, std::defer_lock);
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
-    check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
+    {
+        const Graphics::QueueAccess access(state->queue);
+        std::lock_guard headsetLock(Graphics::HeadsetQueueMutex());
+        check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
+    }
     Graphics::CheckPixelFunctionLds(graphicsContext());
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle complete");
 }
@@ -3806,6 +4522,14 @@ bool VulkanDevice::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) c
     return state->recorder && state->recorder->OpenWriteOverlaps(address, bytes);
 }
 
+bool VulkanDevice::PendingLabelIn(std::uint64_t address, std::size_t bytes) const {
+    return state->recorder && state->recorder->PendingLabelIn(address, bytes);
+}
+
+bool VulkanDevice::OpenCompletionPending() const {
+    return state->recorder && state->recorder->OpenCompletionPending();
+}
+
 void VulkanDevice::SealPassWriteOnly() {
     if (state->recorder) state->recorder->SealPassWriteOnly();
 }
@@ -3815,11 +4539,6 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
     const auto& recorder = *state->recorder;
     if (!recorder.PendingWriteSettled(address, bytes)) return false;
     return Graphics::Recorder::PendingCompletionLabels() == 0 || !recorder.CompletionLabelIn(address, bytes);
-}
-
-void VulkanDevice::SyncRecordedWrites(std::uint64_t address, std::size_t bytes) {
-    std::lock_guard gpu(GuestMemory::GpuMutex());
-    if (state->recorder && state->recorder->PendingWriteOverlaps(address, bytes)) state->recorder->SyncThrough(address, bytes, true);
 }
 
 bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) const {
@@ -3928,7 +4647,9 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         return 5;
     }
     recordStore();
-    recorder.NoteLabel(address, bytes, stamp, queue);
+    const bool covered = Graphics::LabelDemand::Arm(context, address, bytes.size());
+    recorder.NoteLabel(address, bytes, stamp, queue, covered);
+    if (covered) Graphics::LabelDemand::ConfirmCovered(address);
     GuestMemory::MarkWritten(address, bytes.size());
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
     if (submitNow) recorder.Submit();
@@ -3991,13 +4712,14 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::uint64_t fills = 0, synced = 0, ordered = 0;
     static double syncedMs = 0;
-    static double decideMs = 0, recordMs = 0, notesMs = 0;
-    static std::uint64_t uniformFills = 0, patternFills = 0, doublingSteps = 0, patternBuffersReused = 0, patternBuffersMade = 0, elidedFills = 0, elidedBytes = 0;
+    static double decideMs = 0, recordMs = 0, deferMs = 0, notesMs = 0, deferredRecordMs = 0;
+    static std::uint64_t deferredFills = 0, uniformFills = 0, patternFills = 0, doublingSteps = 0, patternBuffersReused = 0, patternBuffersMade = 0, elidedFills = 0, elidedBytes = 0;
     static auto lastReport = std::chrono::steady_clock::now();
     static const bool chainInPlace = std::getenv("APS5_FILL_CHAIN") != nullptr;
-    constexpr std::size_t PatternBufferBytes = 16u << 20u;
+    static constexpr std::size_t PatternBufferBytes = 16u << 20u;
     constexpr std::size_t PatternBuffersKept = 8;
     const auto fillStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto fillDeferredRecordMs = deferredRecordMs;
     ++fills;
     if (recorder.PendingWriteOverlaps(address, bytes)) {
         bool sync = alwaysSync || state->CopiedWriterOverlaps(address, bytes);
@@ -4022,15 +4744,17 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
         const auto now = std::chrono::steady_clock::now();
         if (now - lastReport > std::chrono::seconds(10)) {
             lastReport = now;
-            AgcDriver::ProfilePrint_nid_no_patch("[fill-sync] fills (cumulative): %llu synced (%llu with a completion label pending) waited %.0f ms, %llu ordered by barrier, %llu with no pending write; phases ms: decide %.0f record %.0f notes %.0f; %llu uniform, %llu pattern (%llu doubling steps in place; pattern buffers reused %llu, made %llu); %llu repeated fills elided (%.0f MiB)\n", static_cast<unsigned long long>(synced), static_cast<unsigned long long>(fillCompletionSyncs), syncedMs, static_cast<unsigned long long>(ordered), static_cast<unsigned long long>(fills - synced - ordered), decideMs, recordMs, notesMs, static_cast<unsigned long long>(uniformFills), static_cast<unsigned long long>(patternFills), static_cast<unsigned long long>(doublingSteps), static_cast<unsigned long long>(patternBuffersReused), static_cast<unsigned long long>(patternBuffersMade), static_cast<unsigned long long>(elidedFills), static_cast<double>(elidedBytes) / 1048576.0);
+            AgcDriver::ProfilePrint_nid_no_patch("[fill-sync] fills (cumulative): %llu synced (%llu with a completion label pending) waited %.0f ms, %llu ordered by barrier, %llu with no pending write; phases ms: decide %.0f record %.0f defer %.0f notes %.0f; %llu deferred past the open pass; %llu uniform, %llu pattern (%llu doubling steps in place; pattern buffers reused %llu, made %llu); %llu repeated fills elided (%.0f MiB)\n", static_cast<unsigned long long>(synced), static_cast<unsigned long long>(fillCompletionSyncs), syncedMs, static_cast<unsigned long long>(ordered), static_cast<unsigned long long>(fills - synced - ordered), decideMs, recordMs, deferMs, notesMs, static_cast<unsigned long long>(deferredFills), static_cast<unsigned long long>(uniformFills), static_cast<unsigned long long>(patternFills), static_cast<unsigned long long>(doublingSteps), static_cast<unsigned long long>(patternBuffersReused), static_cast<unsigned long long>(patternBuffersMade), static_cast<unsigned long long>(elidedFills), static_cast<double>(elidedBytes) / 1048576.0);
         }
     }
     auto phaseStart = fillStart;
+    auto phaseDeferredRecordMs = fillDeferredRecordMs;
     const auto phase = [&](double& total) {
         if (!profile) return;
         const auto now = std::chrono::steady_clock::now();
-        total += std::chrono::duration<double, std::milli>(now - phaseStart).count();
+        total += std::chrono::duration<double, std::milli>(now - phaseStart).count() - (deferredRecordMs - phaseDeferredRecordMs);
         phaseStart = now;
+        phaseDeferredRecordMs = deferredRecordMs;
     };
     phase(decideMs);
     using CommandClass = Graphics::Recorder::CommandClass;
@@ -4080,54 +4804,71 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
         recorder.Keep(patternBuffer);
     }
     recorder.FlushStoresOverlapping(address, bytes);
-    VkAccessFlags covered = 0;
-    VkPipelineStageFlags coveredStages = 0;
-    const auto commands = recorder.Commands(Graphics::PassBreak::Fill, &covered, &coveredStages);
-    const auto timing = recorder.BeginGpuTiming(CommandClass::Fill);
-    if (Graphics::Recorder::BarrierValidate()) {
-        const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
-        recorder.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
-    }
-    const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
-    if (transferStageCovered && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
-        Graphics::Recorder::CountMerged(CommandClass::Fill);
-    } else {
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        Graphics::Recorder::CountBarriers(CommandClass::Fill);
-    }
     const auto offset = Graphics::HostImportOffset(*import, address);
-    if (uniform) {
-        ++uniformFills;
-        context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, import->buffer, offset, bytes, pattern[0]);
-    } else if (patternBuffer != nullptr) {
-        ++patternFills;
-        std::vector<VkBufferCopy> copies;
-        for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) copies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
-    } else {
-        ++patternFills;
-        auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(seed->Bytes().data(), pattern.data(), 16);
-        recorder.Keep(seed);
-        const VkBufferCopy first{0, offset, 16};
-        const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
-        copyBuffer(commands, seed->Handle(), import->buffer, 1, &first);
-        for (std::size_t done = 16; done < bytes;) {
-            const auto chunk = std::min(done, bytes - done);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            Graphics::Recorder::CountBarriers(CommandClass::Fill);
-            const VkBufferCopy copy{offset, offset + done, chunk};
-            copyBuffer(commands, import->buffer, import->buffer, 1, &copy);
-            done += chunk;
-            ++doublingSteps;
-        }
+    const auto target = import->buffer;
+    std::vector<VkBufferCopy> patternCopies;
+    if (!uniform && patternBuffer != nullptr) {
+        for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) patternCopies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
     }
-    constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
-    Graphics::Recorder::CountBarriers(CommandClass::Fill);
-    recorder.EndGpuTiming(timing, bytes);
-    recorder.MarkCovered(filledAccess);
-    phase(recordMs);
+    const auto record = [address, bytes, offset, target, uniform, patternWords, patternBuffer, patternCopies](const Graphics::Context& context, Graphics::Recorder& on) {
+        VkAccessFlags covered = 0;
+        VkPipelineStageFlags coveredStages = 0;
+        const auto commands = on.Commands(Graphics::PassBreak::Fill, &covered, &coveredStages);
+        const auto timing = on.BeginGpuTiming(CommandClass::Fill);
+        if (Graphics::Recorder::BarrierValidate()) {
+            const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
+            on.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
+        }
+        const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
+        if (transferStageCovered && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
+            Graphics::Recorder::CountMerged(CommandClass::Fill);
+        } else {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            Graphics::Recorder::CountBarriers(CommandClass::Fill);
+        }
+        if (uniform) {
+            ++uniformFills;
+            context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, target, offset, bytes, patternWords[0]);
+        } else if (patternBuffer != nullptr) {
+            ++patternFills;
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), target, static_cast<std::uint32_t>(patternCopies.size()), patternCopies.data());
+        } else {
+            ++patternFills;
+            auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(seed->Bytes().data(), patternWords.data(), 16);
+            on.Keep(seed);
+            const VkBufferCopy first{0, offset, 16};
+            const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+            copyBuffer(commands, seed->Handle(), target, 1, &first);
+            for (std::size_t done = 16; done < bytes;) {
+                const auto chunk = std::min(done, bytes - done);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                Graphics::Recorder::CountBarriers(CommandClass::Fill);
+                const VkBufferCopy copy{offset, offset + done, chunk};
+                copyBuffer(commands, target, target, 1, &copy);
+                done += chunk;
+                ++doublingSteps;
+            }
+        }
+        constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
+        Graphics::Recorder::CountBarriers(CommandClass::Fill);
+        on.EndGpuTiming(timing, bytes);
+        on.MarkCovered(filledAccess);
+    };
+    static const bool deferFills = std::getenv("APS5_PASS_DEFER_FILLS") != nullptr;
+    const std::pair<std::uint64_t, std::uint64_t> filled{address, address + bytes};
+    const bool deferred = deferFills && (uniform || patternBuffer != nullptr) && recorder.RenderPassOpen() && !Graphics::Recorder::BarrierValidate() && !Graphics::Recorder::GpuTimingEnabled() && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes) && !Graphics::StorageTexture::AnyLiveOverlaps(std::span(&filled, 1)) && recorder.DeferPastPass(filled, [context, record](Graphics::Recorder& after) {
+        const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        record(context, after);
+        if (!profile) return;
+        const auto spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        recordMs += spent;
+        deferredRecordMs += spent;
+    });
+    if (!deferred) record(context, recorder);
+    if (deferred) ++deferredFills;
+    phase(deferred ? deferMs : recordMs);
     if (uniform) recorder.NotePendingWordFill(address, bytes, pattern[0]);
     else recorder.NotePendingWrite(address, bytes);
     const auto generation = GuestMemory::MarkWritten(address, bytes);
@@ -4975,6 +5716,121 @@ bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const Displ
     return true;
 }
 
+bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents) {
+    require(eyes.size() == 2 && extents.size() == 2, "the headset needs one image per eye");
+    if (buffer.width < 2) return false;
+    VkFilter filter = VK_FILTER_LINEAR;
+    bool pending = false;
+    bool convert = false;
+    std::uint32_t layer = 0;
+    auto resident = PresentableResident(graphicsContext(), buffer, filter, pending, convert, layer);
+    if (resident != nullptr && buffer.dccAddress != 0 && !ResidentServesDisplay(*resident, buffer)) {
+        resident.reset();
+        convert = false;
+    }
+    const bool fromGuest = resident == nullptr;
+    if (!fromGuest) static_cast<void>(RefreshPresented(*resident, buffer, layer));
+    if (fromGuest && (buffer.tilingMode != 0 || DisplayHalfFloat(buffer.pixelFormat) || buffer.dccAddress != 0)) return false;
+    if ((fromGuest || convert) && state->SharedSlotInFlight()) RetirePresents(0);
+    if (fromGuest) {
+        static_cast<void>(DisplayBufferSize(buffer));
+        state->colorTransfer->Upload(buffer.address, buffer.width, buffer.height, Graphics::ColorTileMode::RenderTarget, DisplayTexelBytes(buffer.pixelFormat));
+    }
+    if (fromGuest || convert) {
+        if (!state->hmdScaler) state->hmdScaler = std::make_unique<PresentationScaler>(graphicsContext(), VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM);
+        state->hmdScaler->EnsureSourceImage(buffer.width, buffer.height);
+    }
+    SubmitRecorded(false);
+    auto device = state->device;
+    if (state->hmdCommands == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = state->pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        check(state->DeviceFunction<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &allocate, &state->hmdCommands), "vkAllocateCommandBuffers headset");
+    }
+    if (state->hmdFence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(state->DeviceFunction<PFN_vkCreateFence>("vkCreateFence")(device, &fence, nullptr, &state->hmdFence), "vkCreateFence headset");
+    }
+    auto commands = state->hmdCommands;
+    check(state->DeviceFunction<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(commands, 0), "vkResetCommandBuffer headset");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(state->DeviceFunction<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer headset");
+    auto pipelineBarrier = state->DeviceFunction<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    const auto imageBarrier = [](VkImage image, VkAccessFlags from, VkAccessFlags to, VkImageLayout oldLayout, VkImageLayout newLayout) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = from;
+        barrier.dstAccessMask = to;
+        barrier.oldLayout = oldLayout;
+        barrier.newLayout = newLayout;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        return barrier;
+    };
+    const VkImage residentImage = resident != nullptr ? resident->Image() : VK_NULL_HANDLE;
+    std::array<VkImageMemoryBarrier, 3> before{
+        imageBarrier(eyes[0], 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+        imageBarrier(eyes[1], 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+        resident != nullptr ? imageBarrier(residentImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL) : VkImageMemoryBarrier{}};
+    const std::uint32_t beforeCount = resident != nullptr ? 3u : 2u;
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, beforeCount, before.data());
+    VkImage source = residentImage;
+    VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_GENERAL;
+    std::uint32_t sourceLayer = layer;
+    const bool pq = DisplayPq(buffer.pixelFormat);
+    const auto pqWhiteNits = pq ? std::optional<float>(PqToSdrWhiteNits(AgcDriver::CurrentHostHdr())) : std::nullopt;
+    if (fromGuest) {
+        state->colorTransfer->Detile(commands, DisplayRedLow(buffer.pixelFormat), DisplayTenBit(buffer.pixelFormat) && !pq, false, pqWhiteNits);
+    } else if (convert) {
+        state->colorTransfer->DetileImage(commands, residentImage, VK_IMAGE_LAYOUT_GENERAL, buffer.width, buffer.height, Graphics::ColorTileMode::RenderTarget, DisplayRedLow(buffer.pixelFormat), DisplayTenBit(buffer.pixelFormat) && !pq, DisplayHalfFloat(buffer.pixelFormat), layer, pqWhiteNits);
+    }
+    if (fromGuest || convert) {
+        state->hmdScaler->RecordUpload(commands, state->colorTransfer->LinearBuffer());
+        source = state->hmdScaler->SourceImage();
+        sourceLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        sourceLayer = 0;
+    }
+    auto blit = state->DeviceFunction<PFN_vkCmdBlitImage>("vkCmdBlitImage");
+    const bool monoscopic = Hmd::Monoscopic();
+    if (monoscopic) {
+        const VkClearColorValue black{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        state->DeviceFunction<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, eyes[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        const auto cleared = imageBarrier(eyes[1], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cleared);
+    }
+    for (std::uint32_t eye = 0; eye < 2; ++eye) {
+        const auto area = Hmd::RegionOf(eye, monoscopic, buffer.width, extents[eye].width);
+        VkImageBlit region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sourceLayer, 1};
+        region.srcOffsets[0] = {area.sourceLeft, 0, 0};
+        region.srcOffsets[1] = {area.sourceRight, static_cast<std::int32_t>(buffer.height), 1};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstOffsets[1] = {area.targetWidth, static_cast<std::int32_t>(extents[eye].height), 1};
+        blit(commands, source, sourceLayout, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
+    }
+    std::array<VkImageMemoryBarrier, 3> after{
+        imageBarrier(eyes[0], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        imageBarrier(eyes[1], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        resident != nullptr ? imageBarrier(residentImage, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL) : VkImageMemoryBarrier{}};
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, beforeCount, after.data());
+    check(state->DeviceFunction<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(commands), "vkEndCommandBuffer headset");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &commands;
+    check(state->DeviceFunction<PFN_vkResetFences>("vkResetFences")(device, 1, &state->hmdFence), "vkResetFences headset");
+    {
+        const Graphics::QueueAccess access(state->queue);
+        check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, state->hmdFence), "vkQueueSubmit headset");
+    }
+    check(state->DeviceFunction<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &state->hmdFence, VK_TRUE, std::numeric_limits<std::uint64_t>::max()), "vkWaitForFences headset");
+    return true;
+}
+
 bool VulkanDevice::takeScreenshot(bool dumpFrame) {
     state->nextDumpScreenshot = !dumpFrame && state->dumpWriter.Idle() && Screenshot::Take();
     return state->nextDumpScreenshot;
@@ -5082,7 +5938,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     check(state->DeviceFunction<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer");
     APS5_LOG_OUT_DEBUG("Presentation command buffer begin commands=%p image=%p", reinterpret_cast<void*>(commands), reinterpret_cast<void*>(state->images[index]));
     using CommandClass = Graphics::Recorder::CommandClass;
-    slot.blitTimed = Graphics::Recorder::ClassTimingSampled();
+    slot.blitTimed = state->queueTimestamps && Graphics::Recorder::ClassTimingSampled();
     Graphics::Recorder::CountPresent();
     if (slot.blitTimed) {
         if (slot.queries == VK_NULL_HANDLE) {
@@ -5238,7 +6094,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     }
     if (plane != nullptr) {
         bindPlane();
-        state->planePass->RecordOverlay(commands, planeSlot, barrier.image, state->surfaceFormat, state->surfaceColorSpace, state->extent, drawn || upscaled ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay || keyboard || padStatusShown ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false);
+        state->planePass->RecordOverlay(commands, planeSlot, barrier.image, state->surfaceFormat, state->surfaceColorSpace, state->extent, drawn || upscaled ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay || keyboard || padStatusShown ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false, clearOnly ? AspectFitSize{} : AspectFitSize{width, height});
         if (planeSource.resident != nullptr) {
             planeBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
             planeBarrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -5276,7 +6132,10 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     submit.pSignalSemaphores = &rendered;
     timing.Mark("command_record_scale");
     check(state->DeviceFunction<PFN_vkResetFences>("vkResetFences")(state->device, 1, &slot.fence), "vkResetFences present");
-    check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, slot.fence), "vkQueueSubmit clear");
+    {
+        const Graphics::QueueAccess access(state->queue);
+        check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, slot.fence), "vkQueueSubmit clear");
+    }
     const auto submittedAt = std::chrono::steady_clock::now();
     timing.Mark("queue_submit");
     APS5_LOG_CHARS_OUT_DEBUG("Presentation vkQueueSubmit OK");
@@ -5408,7 +6267,11 @@ void VulkanDevice::QueuePresent() {
     present.pImageIndices = &index;
     std::unique_lock presentQueueLock(state->presentQueueMutex, std::defer_lock);
     if (state->presentQueue != VK_NULL_HANDLE) presentQueueLock.lock();
-    const auto presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
+    VkResult presented;
+    {
+        const Graphics::QueueAccess access(state->presentQueue != VK_NULL_HANDLE ? VK_NULL_HANDLE : state->queue);
+        presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
+    }
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) state->extent = {0, 0};
     else if (presented != VK_SUBOPTIMAL_KHR) check(presented, "vkQueuePresentKHR");
     if (state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) {
@@ -5552,6 +6415,11 @@ void VulkanDevice::setWorkGroupCountLimitX(std::uint32_t limit) {
     if (state->contextReady) state->context.limits.maxComputeWorkGroupCount[0] = limit;
 }
 
+void VulkanDevice::setWorkGroupCountLimitY(std::uint32_t limit) {
+    state->properties.limits.maxComputeWorkGroupCount[1] = limit;
+    if (state->contextReady) state->context.limits.maxComputeWorkGroupCount[1] = limit;
+}
+
 std::uint64_t VulkanDevice::StorageBufferRangeLimit() const {
     return state->properties.limits.maxStorageBufferRange;
 }
@@ -5584,11 +6452,15 @@ ShaderRecompiler::SpirvTarget VulkanDevice::Target() const {
     auto target = state->shaderProfile->Target();
     target.float32FlushToZero = state->float32FlushToZero && !state->float32FlushComputeOnly;
     target.float16HostNans = state->float16HostNans;
+    target.float16FusedFma = state->float16FusedFma;
     target.fusedExactArithmetic = state->fusedExactArithmetic;
     target.hostInterpolationFirst = state->hostInterpolationFirst;
     target.float32DenormPreserve = state->float32DenormPreserve;
     target.float16WidenNans = state->float16WidenNans;
     target.float16NarrowNans = state->float16NarrowNans;
+    target.fmaFloat16 = state->fmaFloat16;
+    target.fmaFloat32 = state->fmaFloat32;
+    target.shaderImageMinLod = state->shaderImageMinLod;
     target.barycentricBuiltinsReadFragCoord = state->barycentricBuiltinsReadFragCoord;
     if (state->barycentricBuiltinsWrong) {
         target.fragmentShaderBarycentricEnabled = false;
@@ -5604,14 +6476,18 @@ Graphics::SampleOrder VulkanDevice::HostSampleOrder(const Graphics::State& graph
 
 ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     const auto& limits = state->properties.limits;
-    ShaderRecompiler::SpirvTarget target{VK_API_VERSION_1_1, state->meshShader ? 0x00010400u : 0x00010300u, state->subgroup.subgroupSize, ShaderRecompiler::BdaAbi::Version, state->capabilities, state->spirvExtensions, false, {limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupSize[1], limits.maxComputeWorkGroupSize[2]}, limits.maxComputeWorkGroupInvocations, limits.maxComputeSharedMemorySize, {}, {}};
+    ShaderRecompiler::SpirvTarget target{VK_API_VERSION_1_1, state->spirv14 ? 0x00010400u : 0x00010300u, state->subgroup.subgroupSize, ShaderRecompiler::BdaAbi::Version, state->capabilities, state->spirvExtensions, false, {limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupSize[1], limits.maxComputeWorkGroupSize[2]}, limits.maxComputeWorkGroupInvocations, limits.maxComputeSharedMemorySize, {}, {}};
     target.fragmentShaderBarycentricEnabled = state->fragmentShaderBarycentric;
     target.fragmentBarycentricBuiltins = state->fragmentBarycentricBuiltins;
     target.nonConstantImageOffsets = state->maintenance8;
+    const ShaderRecompiler::TexelOffsetLimits guest{};
+    target.texelOffsetLimits = {std::max(limits.minTexelOffset, guest.minSample), std::min(static_cast<std::int32_t>(limits.maxTexelOffset), guest.maxSample), std::max(limits.minTexelGatherOffset, guest.minGather), std::min(static_cast<std::int32_t>(limits.maxTexelGatherOffset), guest.maxGather)};
+    if (target.texelOffsetLimits != guest) target.texelOffsetLimits.maxLodBias = limits.maxSamplerLodBias;
     target.shaderImageMinLod = state->shaderImageMinLod;
     target.narrowSubgroupClock = state->narrowSubgroupClock;
     target.float64DenormPreserve = state->float64DenormPreserve;
     target.float16DenormPreserve = state->float16DenormPreserve;
+    target.coupledF16F64Denorms = state->coupledF16F64Denorms;
     target.spannedWaves = state->spannedWaves;
     target.spannedAnySubgroup = state->spannedAnySubgroup;
     target.bindlessImages = state->bindlessImages;
@@ -5633,12 +6509,17 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
+#ifdef _WIN32
+    target.laneReadShuffle = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_LANE_READ_SHUFFLE") == nullptr;
+#endif
     target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
-    target.inlineNanRepairs = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
+    target.inlineNanRepairs = (state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY || state->driverId == VK_DRIVER_ID_AMD_PROPRIETARY) && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
+    target.sharedInt64Atomics = state->sharedInt64Atomics;
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
-    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ||
+        ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
         Graphics::Context tables{};
         tables.physical = state->physical;
         tables.formatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
@@ -5716,10 +6597,63 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
     return {found->second->buffer->Handle(), found->second->headerBytes};
 }
 
+namespace {
+
+VulkanDevice::DescriptorLimitsForTest& descriptorLimitClamp() {
+    static VulkanDevice::DescriptorLimitsForTest clamp;
+    return clamp;
+}
+
+std::mutex& descriptorLimitClampMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::atomic<bool> descriptorLimitsClamped{false};
+
+void clampDescriptorLimits(Graphics::Context& context) {
+    if (!descriptorLimitsClamped.load(std::memory_order_acquire)) return;
+    VulkanDevice::DescriptorLimitsForTest clamp;
+    {
+        std::lock_guard lock(descriptorLimitClampMutex());
+        clamp = descriptorLimitClamp();
+    }
+    const auto apply = [](std::uint32_t value, auto&... limits) {
+        if (value == 0u) return;
+        ((limits = std::min<std::uint32_t>(limits, value)), ...);
+    };
+    auto& indexed = context.descriptorIndexingLimits;
+    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers);
+    apply(clamp.updateAfterBindStageStorageBuffers != 0u ? clamp.updateAfterBindStageStorageBuffers : clamp.stageStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    apply(clamp.stageResources, context.limits.maxPerStageResources);
+    apply(clamp.updateAfterBindStageResources != 0u ? clamp.updateAfterBindStageResources : clamp.stageResources, indexed.maxPerStageUpdateAfterBindResources);
+    apply(clamp.setStorageBuffers, context.limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+    if (!clamp.storageBufferUpdateAfterBind) context.storageBufferUpdateAfterBind = false;
+}
+
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers) {
+    ClampDescriptorLimitsForTest({stageStorageBuffers, stageResources, setStorageBuffers});
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits) {
+    std::lock_guard lock(descriptorLimitClampMutex());
+    descriptorLimitClamp() = limits;
+    descriptorLimitsClamped.store(true, std::memory_order_release);
+}
+
 Graphics::Context VulkanDevice::graphicsContext() const {
     static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
-    if (state->contextReady && !noCache) return state->context;
-    return buildContext();
+    if (state->contextReady && !noCache) {
+        if (!descriptorLimitsClamped.load(std::memory_order_acquire)) return state->context;
+        auto context = state->context;
+        clampDescriptorLimits(context);
+        return context;
+    }
+    auto context = buildContext();
+    clampDescriptorLimits(context);
+    return context;
 }
 
 void VulkanDevice::describeDescriptorIndexing(Graphics::Context& context) const {
@@ -5778,9 +6712,11 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sparseResidencyBuffer = state->sparseResidencyBuffer;
     context.sparseResidencyAliased = state->sparseResidencyAliased;
     context.sparseResidencyImage2D = state->sparseResidencyImage2D;
+    context.residencyNonResidentStrict = state->properties.sparseProperties.residencyNonResidentStrict == VK_TRUE;
     context.sparseImageFormatProperties = state->sparseResidencyImage2D ? state->InstanceFunction<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>("vkGetPhysicalDeviceSparseImageFormatProperties") : nullptr;
     context.depthClipEnable = state->depthClipEnable;
     context.queueFamily = state->queueFamily;
+    context.queueTimestamps = state->queueTimestamps;
     context.sparseFamily = state->sparseFamily;
     context.sparseQueue = state->sparseQueue;
     context.sparseQueueMutex = &state->sparseQueueMutex;
@@ -5797,6 +6733,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.multiDrawIndirect = state->multiDrawIndirect;
     context.dualSrcBlend = state->dualSrcBlend;
     context.logicOp = state->logicOp;
+    context.independentBlend = state->independentBlend;
     context.depthBounds = state->depthBounds;
     context.depthBiasClamp = state->depthBiasClamp;
     context.samplerFilterMinmax = state->samplerFilterMinmax;
@@ -5819,6 +6756,10 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.pipelineLinkTimeOptimization = state->pipelineLinkTimeOptimization;
     context.dynamicColorWriteMask = state->dynamicColorWriteMask;
     context.dynamicDepthBiasEnable = state->dynamicDepthBiasEnable;
+    context.depthBiasControl = state->depthBiasControl;
+    context.depthBiasForceUnorm = state->depthBiasForceUnorm;
+    context.depthBiasFloat = state->depthBiasFloat;
+    context.depthBiasExact = state->depthBiasExact;
     context.memoryPolicy = state->memoryPolicy;
     context.provokingVertexModePerPipeline = state->provokingVertexModePerPipeline;
     context.drawIndirectCount = state->drawIndirectCount;
@@ -5845,6 +6786,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.nullDescriptors = state->shaderProfile != nullptr && state->shaderProfile->NullDescriptors();
     context.bufferInt64Atomics = state->bufferInt64Atomics;
     context.atomicLockTable = state->atomicLockTable ? state->atomicLockTable->DeviceAddress() : 0;
+    context.shaderSampleCounter = state->shaderSampleCounter.get();
     context.placeholderImages = state->placeholderImages.get();
     context.bindlessTable = state->bindlessTable.get();
     context.textureService = state->textureService.get();
@@ -5857,8 +6799,10 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.earlyFragmentSampleMaskTestBeforeSampleCounting = state->earlyFragmentSampleMaskTestBeforeSampleCounting;
     context.staticSampleMaskStopsShading = state->driverId != VK_DRIVER_ID_MOLTENVK;
     context.fmaFloat16 = state->fmaFloat16;
+    context.fmaFloat32 = state->fmaFloat32;
     context.primitiveListRestart = state->primitiveListRestart;
     context.imageViewMinLod = state->imageViewMinLod;
+    context.imageViewMinLodExtension = state->imageViewMinLodExtension;
     context.shaderResourceMinLod = state->shaderResourceMinLod;
     context.shaderImageMinLod = state->shaderImageMinLod;
     context.pipelineExecutableInfo = state->pipelineExecutableInfo;
@@ -5886,6 +6830,12 @@ VulkanDevice::IndirectDrawSupport VulkanDevice::DrawIndirectSupport() const {
 
 std::optional<std::string> VulkanDevice::KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
     return Graphics::KnownValidationFailure(graphicsContext(), shaders, graphics);
+}
+
+bool VulkanDevice::DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
+    static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
+    if (state->contextReady && !noCache && !descriptorLimitsClamped.load(std::memory_order_acquire)) return Graphics::DrawDescriptorsFit(state->context, graphics, shaders);
+    return Graphics::DrawDescriptorsFit(graphicsContext(), graphics, shaders);
 }
 
 void VulkanDevice::ColorMetadataPass(const Graphics::ColorMetadataPass& pass) {
@@ -5937,7 +6887,7 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
 namespace {
 std::uint64_t GraphicsLibrariesKey(std::span<const Graphics::CompiledShader> shaders) {
     std::uint64_t key = 0xcbf29ce484222325ull;
-    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->variantId : 0ull)) * 0x100000001b3ull;
+    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->PipelineVariantId() : 0ull)) * 0x100000001b3ull;
     return key;
 }
 }
@@ -5971,7 +6921,11 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
             if (state->queuedGraphicsKeys.erase(key) == 0) return false;
             graphicsLibrariesBuiltAhead.fetch_add(1, std::memory_order_relaxed);
         } else {
-            state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return state->prebuildingGraphicsKeys.count(key) == 0; });
+            if (state->prebuildingGraphicsKeys.contains(key)) {
+                std::optional<PipelineWaitClockPause> pause;
+                if (HostStall::guestBlocking) pause.emplace();
+                state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return !state->prebuildingGraphicsKeys.contains(key); });
+            }
             if (state->prebuiltGraphicsKeys.count(key) != 0) return false;
             if (state->queuedGraphicsKeys.erase(key) != 0) graphicsLibrariesTakenOver.fetch_add(1, std::memory_order_relaxed);
         }
@@ -5996,6 +6950,20 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     }
     settle();
     return built;
+}
+
+bool VulkanDevice::RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
+    static const bool enabled = [] { const char* text = std::getenv("APS5_HANDOVER_PIPELINES"); return text != nullptr && std::strcmp(text, "1") == 0; }();
+    if (!enabled) return false;
+    if (state->handoverClosed.load(std::memory_order_acquire)) {
+        Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Retired);
+        return false;
+    }
+    if (!state->contextReady) {
+        Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Unready);
+        return false;
+    }
+    return Graphics::RequestDrawPipeline(graphicsContext(), graphics, shaders, &DriverDetail::SubmitPipelinePrebuild);
 }
 
 std::shared_ptr<Graphics::Pipeline> VulkanDevice::PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
@@ -6292,13 +7260,17 @@ void reportDispatchMove() {
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     auto last = moves.lastReport.load();
     if (nowMs - last < 10000 || !moves.lastReport.compare_exchange_strong(last, nowMs)) return;
-    const auto take = [](std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed)); };
-    const auto list = [&](std::array<std::atomic<std::uint64_t>, MoveRefusals>& counters) {
+    static DispatchMoveCounters previous;
+    const auto take = [](const std::atomic<std::uint64_t>& counter, std::atomic<std::uint64_t>& prior) {
+        const auto current = counter.load(std::memory_order_relaxed);
+        return static_cast<unsigned long long>(current - prior.exchange(current, std::memory_order_relaxed));
+    };
+    const auto list = [&](const std::array<std::atomic<std::uint64_t>, MoveRefusals>& counters, std::array<std::atomic<std::uint64_t>, MoveRefusals>& priors) {
         std::string text;
         unsigned long long total = 0;
         char item[80];
         for (std::size_t i = 1; i < MoveRefusals; ++i) {
-            const auto count = take(counters[i]);
+            const auto count = take(counters[i], priors[i]);
             total += count;
             if (count == 0) continue;
             std::snprintf(item, sizeof(item), "%s %s %llu", text.empty() ? "" : ",", Graphics::ShaderResources::MoveRefusalName(static_cast<Graphics::ShaderResources::MoveRefusal>(i)), count);
@@ -6307,25 +7279,25 @@ void reportDispatchMove() {
         std::snprintf(item, sizeof(item), "%llu (", total);
         return std::string(item) + text + ")";
     };
-    const auto checked = take(moves.checked);
-    const auto exact = take(moves.exact);
-    const auto moved = take(moves.moved);
-    const auto buffers = take(moves.buffers);
-    const auto bytes = take(moves.bytes);
-    const auto inPlace = take(moves.inPlace);
-    const auto rebuilt = take(moves.rebuilt);
-    const auto kept = take(moves.kept);
-    const auto served = take(moves.served);
-    const auto recipeChecked = take(moves.recipeChecked);
-    const auto recipeMoved = take(moves.recipeMoved);
-    const auto recipeBuffers = take(moves.recipeBuffers);
-    const auto recipeInPlace = take(moves.recipeInPlace);
-    const auto recipeBytes = take(moves.recipeBytes);
-    const auto recipeRefused = take(moves.recipeRefused);
+    const auto checked = take(moves.checked, previous.checked);
+    const auto exact = take(moves.exact, previous.exact);
+    const auto moved = take(moves.moved, previous.moved);
+    const auto buffers = take(moves.buffers, previous.buffers);
+    const auto bytes = take(moves.bytes, previous.bytes);
+    const auto inPlace = take(moves.inPlace, previous.inPlace);
+    const auto rebuilt = take(moves.rebuilt, previous.rebuilt);
+    const auto kept = take(moves.kept, previous.kept);
+    const auto served = take(moves.served, previous.served);
+    const auto recipeChecked = take(moves.recipeChecked, previous.recipeChecked);
+    const auto recipeMoved = take(moves.recipeMoved, previous.recipeMoved);
+    const auto recipeBuffers = take(moves.recipeBuffers, previous.recipeBuffers);
+    const auto recipeInPlace = take(moves.recipeInPlace, previous.recipeInPlace);
+    const auto recipeBytes = take(moves.recipeBytes, previous.recipeBytes);
+    const auto recipeRefused = take(moves.recipeRefused, previous.recipeRefused);
     unsigned long long sizes[5];
-    for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i]);
-    const auto refused = list(moves.refused);
-    const auto filtered = list(moves.filtered);
+    for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i], previous.sizes[i]);
+    const auto refused = list(moves.refused, previous.refused);
+    const auto filtered = list(moves.filtered, previous.filtered);
     AgcDriver::ProfilePrint_nid_no_patch("[dispmove] (10 s) %llu template hits checked: %llu with every read-only buffer where it was built, %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted; per dispatch up to 1 KiB %llu, 16 KiB %llu, 256 KiB %llu, 4 MiB %llu, more %llu); refused %s at stage A (the hit was dropped before the record), %s at record; after a refusal: %llu rebuilt, %llu inserted beside the movable template (kept), %llu served by an exact entry; moved-buffer recipe hits %llu: %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted), %llu rebuilt\n", checked, exact, moved, buffers, inPlace, static_cast<double>(bytes) / 1048576.0, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], filtered.c_str(), refused.c_str(), rebuilt, kept, served, recipeChecked, recipeMoved, recipeBuffers, recipeInPlace, static_cast<double>(recipeBytes) / 1048576.0, recipeRefused);
 }
 
@@ -6508,7 +7480,7 @@ bool VulkanDevice::DmaBufImportSelected() const {
 
 VulkanDevice::DispatchMoveCount VulkanDevice::DispatchMoveCounts() {
     auto& moves = DispatchMoves();
-    DispatchMoveCount count{moves.checked.load(), moves.exact.load(), moves.moved.load(), 0, 0, moves.rebuilt.load(), moves.kept.load(), moves.served.load(), moves.inPlace.load()};
+    DispatchMoveCount count{moves.checked.load(), moves.exact.load(), moves.moved.load(), 0, 0, moves.rebuilt.load(), moves.kept.load(), moves.served.load(), moves.inPlace.load(), moves.recipeMoved.load()};
     for (std::size_t i = 1; i < MoveRefusals; ++i) {
         count.refused += moves.refused[i].load();
         count.filtered += moves.filtered[i].load();
@@ -6633,7 +7605,7 @@ VulkanDevice::PresyncStatistics VulkanDevice::PresyncCounts() {
 std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderRecompiler::RecompileResult& shader, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t dispatchThreads, std::uint64_t programAddress, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     static const bool lockedBuild = std::getenv("APS5_LOCKED_BUILD") != nullptr;
-    if (lockedBuild || shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return nullptr;
+    if (lockedBuild || shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) return nullptr;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = std::chrono::steady_clock::now();
     const Graphics::CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &shader, 0, registeredImageViews};
@@ -6929,7 +7901,13 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
-    std::vector<Graphics::Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    struct RunAccessesLoan {
+        std::vector<Graphics::Recorder::RunAccess>& kept;
+        std::vector<Graphics::Recorder::RunAccess> taken = std::move(kept);
+        ~RunAccessesLoan() { kept = std::move(taken); }
+    } runAccessesLoan{HostThreadLocal<std::vector<Graphics::Recorder::RunAccess>, RunAccessesStorage>()};
+    auto& runAccesses = runAccessesLoan.taken;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None, record.shader->program->bindlessHeap);
     if (overlapCapable && record.bindings != nullptr) resources.MovedRunAccesses(*record.bindings, runAccesses);
     VkAccessFlags covered = 0;
@@ -6980,6 +7958,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     const Graphics::Recorder::IndirectSite indirectSite{record.programAddress, record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0, arguments, GuestMemory::GpuLockThreadTag()};
     std::shared_ptr<Graphics::Buffer> threadArguments;
+    VkDeviceSize threadArgumentsOffset = 0;
     if (record.threadGroup != std::array<std::uint32_t, 3>{}) {
         const bool readsLimit = record.shader->program->dispatchThreadLimit;
         const auto bound = readsLimit ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
@@ -6989,9 +7968,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const VkDeviceSize limitByte = readsLimit ? bound->offset + static_cast<VkDeviceSize>(limitDword - 3) * sizeof(std::uint32_t) : 0;
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         if (argumentImport != nullptr) {
-            threadArguments = std::make_shared<Graphics::Buffer>(context, 24, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), threadArguments->DeviceAddress(), &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
-            const VkBufferCopy limit{12, limitByte, 12};
+            const auto slice = recorder.DispatchArguments(24);
+            threadArguments = slice.buffer;
+            threadArgumentsOffset = slice.offset;
+            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
+            const VkBufferCopy limit{threadArgumentsOffset + 12, limitByte, 12};
             if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
             threadArgsComputed = true;
         } else if (readsLimit) {
@@ -7009,7 +7990,9 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         }
         const auto reads = resources.InPlaceReads();
         const auto images = resources.StorageImages();
-        recorder.NoteAccess(CommandClass::DispatchLeading, Graphics::Recorder::Access{reads, resources.GpuWrites(), images, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.HoldsLease()});
+        auto writes = resources.GpuWrites();
+        resources.PartialDwordStores(writes);
+        recorder.NoteAccess(CommandClass::DispatchLeading, Graphics::Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.HoldsLease()});
     }
     if (argumentImport != nullptr) {
         const auto timing = recorder.BeginGpuTiming(CommandClass::IndirectArguments);
@@ -7050,18 +8033,19 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     std::weak_ptr<Graphics::Buffer> checkedArguments;
+    VkDeviceSize checkedArgumentsOffset = 0;
     if (threadArguments != nullptr) {
         indirectBuffer = threadArguments->Handle();
-        indirectOffset = 0;
+        indirectOffset = threadArgumentsOffset;
         checkedArguments = threadArguments;
-        recorder.Keep(std::move(threadArguments));
-    } else if (argumentImport != nullptr && argumentImport->address != 0) {
-        auto checked = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress(), nullptr, &indirectSite)) {
-            indirectBuffer = checked->Handle();
-            indirectOffset = 0;
-            checkedArguments = checked;
-            recorder.Keep(std::move(checked));
+        checkedArgumentsOffset = threadArgumentsOffset;
+    } else if (argumentImport != nullptr && argumentImport->address != 0 && recorder.DispatchArgumentsReady()) {
+        const auto slice = recorder.DispatchArguments(12);
+        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, nullptr, &indirectSite)) {
+            indirectBuffer = slice.buffer->Handle();
+            indirectOffset = slice.offset;
+            checkedArguments = slice.buffer;
+            checkedArgumentsOffset = slice.offset;
         }
     }
     std::uint32_t splitGroups = 0;
@@ -7108,8 +8092,15 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (record.pushStages != 0) {
         context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, record.objects->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, Graphics::ComputePushConstantBytes, record.pushBytes->data());
     }
-    static const bool reportingDispatch = LibcRunReportEnabled_nid_no_patch();
-    if (reportingDispatch) recorder.NoteGuestWork(commands);
+    const auto orderedTurn = record.shader->program->orderedAppend ? std::optional(resources.guestFillTarget(Pm4::GdsAddress() + Pm4::GdsOrderedTurnOffset, sizeof(std::uint32_t))) : std::nullopt;
+    const auto resetOrderedTurn = [&] {
+        if (!orderedTurn.has_value()) return;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, orderedTurn->buffer, orderedTurn->offset, orderedTurn->range, 0u);
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    };
+    resetOrderedTurn();
+    recorder.NoteGuestWork(commands);
     const auto gpuTiming = recorder.BeginGpuTiming(record.programAddress != 0 ? record.programAddress : record.shader->program->variantId);
     AgcDriver::FaultToken faultToken = 0;
     static const bool dispatchFaultTokens = std::getenv("APS5_GPU_CHECKPOINTS") != nullptr;
@@ -7117,13 +8108,13 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken != 0) {
             if (checkedArguments.expired()) LostDeviceCheckedDispatchArguments::Instance().Clear(faultToken);
-            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments));
+            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments), checkedArgumentsOffset);
             AgcDriver::FaultTokenEntry entry;
             entry.submitSerial = recorder.OpenSerial();
             entry.programAddress = record.programAddress;
             entry.variantId = record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0;
             entry.stage = static_cast<std::uint32_t>(AgcDriver::FaultStage::compute);
-            entry.queue = GuestMemory::GpuLockThreadTag();
+            entry.queue = GuestMemory::CurrentPacket().queue;
             entry.recorderId = recorder.Id();
             entry.argBuffer = 0;
             entry.argOffset = 0;
@@ -7209,17 +8200,20 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             }
             const std::uint32_t stepX = limit[0] / groupMultiplier;
             Graphics::Require(stepX != 0u, "Vulkan dispatch: maxComputeWorkGroupCount[0] holds fewer workgroups than one split guest workgroup needs");
+            const std::uint32_t stepY = orderedTurn.has_value() && record.x > stepX ? 1u : limit[1];
+            const std::uint32_t stepZ = orderedTurn.has_value() && (record.x > stepX || record.y > limit[1]) ? 1u : limit[2];
             const auto dispatchChunk = context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch");
             bool firstChunk = true;
-            for (std::uint32_t zBase = 0; zBase < record.z; zBase += limit[2]) {
-                for (std::uint32_t yBase = 0; yBase < record.y; yBase += limit[1]) {
+            for (std::uint32_t zBase = 0; zBase < record.z; zBase += stepZ) {
+                for (std::uint32_t yBase = 0; yBase < record.y; yBase += stepY) {
                     for (std::uint64_t xBase = 0; xBase < record.x; xBase += stepX) {
                         if (!firstChunk) {
                             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                             context.BindComputePipeline(commands, specializedComputePipeline(context, *record.shader->program, *record.objects, {static_cast<std::uint32_t>(xBase), yBase, zBase}, storePages, record.programAddress));
+                            resetOrderedTurn();
                         }
                         firstChunk = false;
-                        dispatchChunk(commands, static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier, std::min(limit[1], record.y - yBase), std::min(limit[2], record.z - zBase));
+                        dispatchChunk(commands, static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier, std::min(stepY, record.y - yBase), std::min(stepZ, record.z - zBase));
                     }
                 }
             }
@@ -7345,9 +8339,12 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyModule = state->DeviceFunction<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
     objects->destroyLayout = state->DeviceFunction<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
-    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const auto lease = shader.spirv.Words();
+    const std::span<const std::uint32_t> words = lease;
+    if (words.size() < 5 || words[0] != 0x07230203u) throw std::runtime_error("Vulkan compute pipeline: invalid SPIR-V");
+    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, words.data(), words.size_bytes(), "vkCreateShaderModule");
     objects->resourcesLayout = setLayout;
-    const auto words = shader.spirv.Words();
+    objects->pushConstants = pushStages != 0;
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) objects->storePages = true;
     }
@@ -7386,6 +8383,31 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         }
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
+    if (shader.specializationTrace != nullptr && programAddress != 0 && !state->probingFloatControls) {
+        static const std::size_t minimumWords = [] {
+            const char* text = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS");
+            const auto words = PipelineVariantTrace::MinimumWords(text);
+            if (!words) std::fprintf(stderr, "[specialization-variant] APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS=%s is not a whole number of SPIR-V words, using %zu\n", text, PipelineVariantTrace::DefaultMinimumWords);
+            return words.value_or(PipelineVariantTrace::DefaultMinimumWords);
+        }();
+        static PipelineVariantTrace trace;
+        static const bool boots = [] {
+            const char* path = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS_FILE");
+            if (path == nullptr || *path == '\0') return false;
+            std::fprintf(stderr, "[specialization-variant] %s\n", trace.OpenBootFile(path).c_str());
+            return true;
+        }();
+        try {
+            const auto& kept = *shader.specializationTrace;
+            const PipelineVariantTrace::Module traced{shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images, shader.spirv.ContentHash(), kept.descriptors};
+            if (const auto line = trace.Next(programAddress, traced, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+            if (boots) {
+                for (const auto& line : trace.NextBoot(programAddress, traced, minimumWords)) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[specialization-variant] program 0x%llx was not traced: %s\n", static_cast<unsigned long long>(programAddress), error.what());
+        }
+    }
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
     if (!CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, shader.spirv.size() * sizeof(std::uint32_t), objects->layout, pipelineFlags | (probe ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT : 0u), stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization)) return nullptr;
     objects->destroyModule(objects->device, objects->module, nullptr);
@@ -7398,7 +8420,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
-    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(shader.spirv.Words())).c_str());
+    if (!state->probingFloatControls) TraceComputeCreate(ComputePipelineKey::Of(shader, pushStages != 0), ComputeBuilderName(origin), start, shader.spirv.size(), programAddress);
+    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(words)).c_str());
     return objects;
 }
 
@@ -7414,7 +8437,10 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     const bool reported = profile && shader.spirv.size() > 100000;
     const auto start = std::chrono::steady_clock::now();
     if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), base[0], base[1], base[2], storePages ? ", store pages" : "");
-    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const auto lease = shader.spirv.Words();
+    const std::span<const std::uint32_t> words = lease;
+    if (words.size() < 5 || words[0] != 0x07230203u) throw std::runtime_error("Vulkan compute pipeline: invalid SPIR-V");
+    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, words.data(), words.size_bytes(), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
         if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
@@ -7427,8 +8453,13 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     state->computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
-    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(shader.spirv.Words())).c_str());
+    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(words)).c_str());
     objects.splitPipelines.emplace(key, pipeline);
+    if (Graphics::PipelineIdsTraced()) {
+        char builder[128];
+        std::snprintf(builder, sizeof(builder), "in game, variant: workgroup offset %u %u %u, store pages %u", base[0], base[1], base[2], storePages ? 1u : 0u);
+        TraceComputeCreate(ComputePipelineKey::Of(shader, objects.pushConstants), builder, start, shader.spirv.size(), programAddress);
+    }
     return pipeline;
 }
 
@@ -7437,16 +8468,22 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     while (!pipelineKey.identity.Empty()) {
         State::PendingComputeBuild other;
+        std::shared_ptr<ComputePipelineObjects> resident;
+        bool create = false;
+        const char* firstUse = nullptr;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
-            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
-            const auto pending = state->computePipelinesBuilding.find(pipelineKey);
-            if (pending == state->computePipelinesBuilding.end()) {
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) resident = found->second;
+            else if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
+            else {
                 state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead, programAddress, shader.spirv.size(), std::chrono::steady_clock::now()});
-                break;
+                create = true;
             }
-            other = pending->second;
+            firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
         }
+        TraceComputeFirstUse(pipelineKey, firstUse);
+        if (resident != nullptr) return resident;
+        if (create) break;
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
         const PipelineWaitClockPause pause;
         const CompileBudget::Idle slot;
@@ -7466,6 +8503,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             if (error != nullptr) std::rethrow_exception(error);
             return built;
         }
+        bool joined = false;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
             if (built != nullptr) {
@@ -7476,7 +8514,9 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
                 }
             }
             state->computePipelinesBuilding.erase(pipelineKey);
+            joined = state->computeReplayJoins.erase(pipelineKey) != 0;
         }
+        TraceComputeJoinEnd(pipelineKey, joined, error == nullptr && built != nullptr, ComputeBuilderName(buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse));
         if (error != nullptr) {
             building.set_exception(error);
             std::rethrow_exception(error);
@@ -7506,7 +8546,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
     if (arguments != 0) std::snprintf(groupsText, sizeof(groupsText), "indirect");
     else std::snprintf(groupsText, sizeof(groupsText), "%ux%ux%u", x, y, z);
     APS5_LOG_OUT_DEBUG("Dispatch groups=%s spirvWords=%zu bindings=%zu pushConstants=%zu", groupsText, shader.spirv.size(), shader.bindings.size(), shader.pushConstants.size());
-    if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) {
+    if (shader.spirv.size() < 5 || shader.spirv.Magic() != 0x07230203u) {
         throw std::runtime_error("Vulkan dispatch: invalid SPIR-V");
     }
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0, registeredImageViews}}};
@@ -7519,8 +8559,15 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::shared_ptr<ComputePipelineObjects> objects = prepared != nullptr ? prepared->objects : nullptr;
     if (objects == nullptr && !pipelineKey.identity.Empty()) {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) objects = found->second;
+        const char* firstUse = nullptr;
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) {
+                objects = found->second;
+                firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, "hit");
+            }
+        }
+        TraceComputeFirstUse(pipelineKey, firstUse);
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& d = Dispatches();
@@ -7643,6 +8690,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                     else if (cached != nullptr) {
                         state->resourceCache.Remove(contentKey, cached.get());
                         ++d.cacheInvalidated;
+                        cached->KeepStorageImageBytes(*state->recorder);
                         state->recorder->Keep(std::move(cached));
                     }
                 }

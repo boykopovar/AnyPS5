@@ -178,7 +178,7 @@ private:
     IrValue* getScalarAddressResource(std::uint32_t base);
     IrValue* getImageResource(const MemoryInfo& memory);
     IrValue* getSamplerResource(const MemoryInfo& memory);
-    IrValue* makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t fragmentOffset = 0u);
+    IrValue* makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t groupFragment = 0u);
     IrValue* constructU32x4(const RdnaOperand& base, std::uint32_t count);
     void writeImageComponents(const RdnaOperand& dst, IrValue* value, const MemoryInfo& memory, std::uint32_t componentLimit);
     BufferAddress readBufferAddress(const RdnaInstruction& inst);
@@ -193,6 +193,7 @@ private:
     bool bufferLoad(const RdnaInstruction& inst);
     void bufferLoadToLds(const RdnaInstruction& inst, const MemoryInfo& memory, IrOpcode opcode, IrValue* resource, const BufferAddress& address);
     bool bufferLoadFormatD16(const RdnaInstruction& inst);
+    IrValue* bufferPreviousValue(const RdnaInstruction& inst, const MemoryInfo& memory);
     bool bufferStoreFormatD16(const RdnaInstruction& inst);
     bool bufferStore(const RdnaInstruction& inst);
     bool bufferAtomic(const RdnaInstruction& inst, IrOpcode opcode);
@@ -290,9 +291,14 @@ private:
     IrF32 floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnary(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
+    bool floatUnaryZeroInfinity(const RdnaInstruction& inst, IrOpcode opcode);
+    bool legacyMinMaxF32(const RdnaInstruction& inst, IrOpcode compare);
     bool floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
     IrValue* directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign = false);
+    IrValue& mulF32(IrValue& lhs, IrValue& rhs);
+    void interpolateF32(const RdnaInstruction& inst, std::uint32_t deltaParameter, IrValue& addend);
+    void writeInterpolatedF32(const RdnaInstruction& inst, IrValue& result);
     bool ieeeMinMaxF32(const RdnaInstruction& inst, IrOpcode opcode);
     bool minMaxF16(const RdnaInstruction& inst, IrOpcode opcode);
     bool vDivScaleF32(const RdnaInstruction& inst);
@@ -408,7 +414,7 @@ private:
     void sLshlAddU32(const RdnaInstruction& inst, std::uint32_t shiftAmount);
     void scalarMinMax32(const RdnaInstruction& inst, IrOpcode valueOpcode, IrOpcode compareOpcode);
     void emitControlNop();
-    void emitWaitcnt();
+    void emitWaitcnt(bool stores = false);
     void sBarrier();
     void sSendmsg(const RdnaInstruction& inst);
     void sTtracedata();

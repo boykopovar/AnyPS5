@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -76,7 +78,38 @@ static void* APS5_VABI Count(void*) {
 
 static Pthread Sentinel() { return reinterpret_cast<Pthread>(static_cast<std::uintptr_t>(1)); }
 
+static void CheckLongNames() {
+    const int saved = *__error_nid_postfix();
+    for (const std::size_t length : {32u, 33u}) {
+        const std::string name(length, 'n');
+        Pthread thread = Sentinel();
+        *__error_nid_postfix() = 77;
+        Require(scePthreadCreate(&thread, nullptr, Count, nullptr, name.c_str()) == SCE_KERNEL_ERROR_ENAMETOOLONG);
+        Require(thread == nullptr);
+        Require(*__error_nid_postfix() == 63);
+        thread = Sentinel();
+        *__error_nid_postfix() = 77;
+        Require(pthread_create_name_np_nid_postfix(&thread, nullptr, Count, nullptr, name.c_str()) == 63);
+        Require(thread == nullptr);
+        Require(*__error_nid_postfix() == 77);
+    }
+    Pthread thread = nullptr;
+    *__error_nid_postfix() = 77;
+    Require(scePthreadCreate(&thread, nullptr, Count, nullptr, reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(*__error_nid_postfix() == 77);
+    Require(started.load() == 0);
+    for (const std::size_t length : {0u, 31u}) {
+        const std::string name(length, 'n');
+        Require(scePthreadCreate(&thread, nullptr, Count, nullptr, name.c_str()) == 0);
+        Require(*__error_nid_postfix() == 77);
+        Require(scePthreadJoin(thread, nullptr) == 0);
+    }
+    started = 0;
+    *__error_nid_postfix() = saved;
+}
+
 int main() {
+    CheckLongNames();
     Pages pages;
     PthreadAttr attr = nullptr;
     Require(scePthreadAttrInit(&attr) == 0);

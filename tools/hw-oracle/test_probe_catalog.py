@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -54,6 +55,15 @@ class CatalogLoadingTests(unittest.TestCase):
         for invalid in ("9", None, [True], [-1], [0x100000000]):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "extra_words"):
                 probe_catalog.validate_probe({**original, "extra_words": invalid}, 1)
+
+    def test_zero_padded_decimal_words_match_integers_in_probe_catalogs(self):
+        original = self.catalog["probes"][0]
+        padded = probe_catalog.validate_probe({**original, "extra_words": ["008", "010", "0x0a"]}, 1)
+        integers = probe_catalog.validate_probe({**original, "extra_words": [8, 10, 10]}, 1)
+        self.assertEqual(padded["extra_words"], [8, 10, 10])
+        self.assertEqual(probe_catalog.probe_digest(padded), probe_catalog.probe_digest(integers))
+        with self.assertRaisesRegex(ValueError, "extra_words"):
+            probe_catalog.validate_probe({**original, "extra_words": ["04294967296"]}, 1)
 
     def test_catalog_reader_reports_invalid_json_and_missing_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -164,7 +174,7 @@ class CatalogLoadingTests(unittest.TestCase):
     def test_probe_word_strings_accept_only_decimal_or_hexadecimal(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "catalog"
-            for value in ("0b101", "0o17", "+1", "-1", "08", ""):
+            for value in ("0b101", "0o17", "+1", "-1", "0x", ""):
                 with self.subTest(value=value):
                     malformed = copy.deepcopy(self.catalog)
                     malformed["probes"][0]["rows"][0]["input"][0] = value
@@ -681,6 +691,20 @@ class ProbeCatalogCliTests(unittest.TestCase):
                 ])
             self.assertEqual(result, 0)
             self.assertTrue((Path(temporary) / "v-add-f32-edge-values" / "body.s").is_file())
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        command = [sys.executable, probe_catalog.__file__, "list"]
+        plain = subprocess.run(command, capture_output=True, timeout=30)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(command, stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, plain.returncode, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        self.assertNotIn(b"Traceback", result.stderr)
 
     def test_generate_reports_a_non_ascii_output_directory_as_utf8(self):
         with tempfile.TemporaryDirectory() as temporary:

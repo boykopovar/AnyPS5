@@ -1,7 +1,10 @@
 #include "Decoder/Jpeg.hpp"
 
+#include <algorithm>
 #include <climits>
+#include <csetjmp>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -13,6 +16,9 @@
 #define STBI_NO_STDIO
 #include "stb_image.h"
 #include "turbojpeg.h"
+extern "C" {
+#include "jpeglib.h"
+}
 
 namespace Decoder::Jpeg {
 
@@ -169,16 +175,36 @@ bool readTurboHeader(Handle& handle, std::span<const std::uint8_t> jpeg, const c
     return true;
 }
 
-std::optional<Image> decodeHalfWidthChroma(std::span<const std::uint8_t> jpeg) {
+bool needsAvi1Tables(std::span<const std::uint8_t> jpeg) {
+    if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return false;
+    std::size_t offset = 2;
+    while (offset < jpeg.size()) {
+        const bool first = offset == 2;
+        if (jpeg[offset++] != 0xFF) return false;
+        while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+        if (offset == jpeg.size()) return false;
+        const auto marker = jpeg[offset++];
+        if (first && marker != 0xE0) return false;
+        if (marker == 0xC4 || marker == 0xD9) return false;
+        if (marker == 0xDA) return true;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        if (jpeg.size() - offset < 2) return false;
+        const std::size_t length = (static_cast<std::size_t>(jpeg[offset]) << 8) | jpeg[offset + 1];
+        if (length < 2 || length > jpeg.size() - offset) return false;
+        if (first && (length < 6 || std::memcmp(jpeg.data() + offset + 2, "AVI1", 4) != 0)) return false;
+        offset += length;
+    }
+    return false;
+}
+
+std::optional<Image> decodeFullSizeTurbo(std::span<const std::uint8_t> jpeg, bool needsTables) {
     try {
         Handle handle(TJINIT_DECOMPRESS);
         int colorspace = 0;
         int width = 0;
         int height = 0;
-        if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height) || colorspace != TJCS_YCbCr ||
-            tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422) {
-            return std::nullopt;
-        }
+        if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height)) return std::nullopt;
+        if (!needsTables && (colorspace != TJCS_YCbCr || tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422)) return std::nullopt;
         if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
         return DecodeScaled(jpeg, 1);
     } catch (const std::bad_alloc&) {
@@ -254,10 +280,12 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
     }
     if (jpeg.empty() || jpeg.size() > INT_MAX) return false;
     if (denominator == 1) {
-        if (const auto image = decodeHalfWidthChroma(jpeg)) {
+        const bool needsTables = needsAvi1Tables(jpeg);
+        if (const auto image = decodeFullSizeTurbo(jpeg, needsTables)) {
             return convertInto(image->pixels.data(), static_cast<int>(image->width), static_cast<int>(image->height),
                                static_cast<int>(image->channels), format, output, pitch, outWidth, outHeight, outSourceChannels);
         }
+        if (needsTables) return false;
         return decodeStbiInto(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
     }
 
@@ -274,18 +302,22 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
         throw std::runtime_error("Jpeg::DecodeScaled: the decoder refused the scaling factor");
     }
 
-    outWidth = ScaledDimension(static_cast<std::uint32_t>(width), denominator);
-    outHeight = ScaledDimension(static_cast<std::uint32_t>(height), denominator);
-    outSourceChannels = colorspace == TJCS_GRAY ? 1u : 3u;
+    const std::uint32_t decodedWidth = ScaledDimension(static_cast<std::uint32_t>(width), denominator);
+    const std::uint32_t decodedHeight = ScaledDimension(static_cast<std::uint32_t>(height), denominator);
+    const std::uint32_t decodedSourceChannels = colorspace == TJCS_GRAY ? 1u : 3u;
 
     int pixelFormat = TJPF_RGB;
     std::size_t bpp = 3;
     toTurboFormat(format, pixelFormat, bpp);
-    const std::size_t rowBytes = static_cast<std::size_t>(outWidth) * bpp;
+    const std::size_t rowBytes = static_cast<std::size_t>(decodedWidth) * bpp;
     const std::size_t effectivePitch = pitch == 0 ? rowBytes : pitch;
-    if (effectivePitch < rowBytes || effectivePitch > INT_MAX || output.size() < effectivePitch * outHeight) return false;
+    if (effectivePitch < rowBytes || effectivePitch > INT_MAX || output.size() < effectivePitch * decodedHeight) return false;
 
-    return tj3Decompress8(handle, jpeg.data(), jpeg.size(), output.data(), static_cast<int>(pitch), pixelFormat) == 0;
+    if (tj3Decompress8(handle, jpeg.data(), jpeg.size(), output.data(), static_cast<int>(pitch), pixelFormat) != 0) return false;
+    outWidth = decodedWidth;
+    outHeight = decodedHeight;
+    outSourceChannels = decodedSourceChannels;
+    return true;
 }
 
 std::optional<Image> DecodeScaled(std::span<const std::uint8_t> jpeg, std::uint32_t denominator) {
@@ -361,7 +393,8 @@ std::optional<Header> ParseHeader(std::span<const std::uint8_t> jpeg) {
 
 std::optional<Image> Decode(std::span<const std::uint8_t> jpeg) {
     if (jpeg.empty() || jpeg.size() > INT_MAX) return std::nullopt;
-    if (auto image = decodeHalfWidthChroma(jpeg)) return image;
+    const bool needsTables = needsAvi1Tables(jpeg);
+    if (auto image = decodeFullSizeTurbo(jpeg, needsTables); image || needsTables) return image;
 
     int width = 0;
     int height = 0;
@@ -373,6 +406,84 @@ std::optional<Image> Decode(std::span<const std::uint8_t> jpeg) {
     Image image{static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), static_cast<std::uint32_t>(channels), {}};
     image.pixels.assign(decoded.get(), decoded.get() + static_cast<std::size_t>(image.width) * image.height * image.channels);
     return image;
+}
+
+namespace {
+
+struct DecodeErrors {
+    jpeg_error_mgr manager{};
+    std::jmp_buf failed{};
+};
+
+void failDecode(j_common_ptr info) {
+    std::longjmp(reinterpret_cast<DecodeErrors*>(info->err)->failed, 1);
+}
+
+void failOnWarning(j_common_ptr info, int level) {
+    if (level < 0) failDecode(info);
+}
+
+bool decodeInterleavedYuv(jpeg_decompress_struct& info, DecodeErrors& errors, std::span<const std::uint8_t> jpeg, std::uint32_t denominator,
+                          std::vector<std::uint8_t>& pixels) {
+    if (setjmp(errors.failed)) return false;
+    jpeg_create_decompress(&info);
+    jpeg_mem_src(&info, jpeg.data(), static_cast<unsigned long>(jpeg.size()));
+    if (jpeg_read_header(&info, TRUE) != JPEG_HEADER_OK) return false;
+    info.out_color_space = JCS_YCbCr;
+    info.do_fancy_upsampling = FALSE;
+    info.scale_num = 1;
+    info.scale_denom = denominator;
+    jpeg_start_decompress(&info);
+    const std::size_t stride = static_cast<std::size_t>(info.output_width) * 3;
+    pixels.resize(stride * info.output_height);
+    while (info.output_scanline < info.output_height) {
+        JSAMPROW row = pixels.data() + stride * info.output_scanline;
+        jpeg_read_scanlines(&info, &row, 1);
+    }
+    jpeg_finish_decompress(&info);
+    return true;
+}
+
+std::optional<PlanarImage> decodeUpsampledYuv(std::span<const std::uint8_t> jpeg, std::uint32_t denominator) {
+    jpeg_decompress_struct info{};
+    DecodeErrors errors;
+    info.err = jpeg_std_error(&errors.manager);
+    errors.manager.error_exit = failDecode;
+    errors.manager.emit_message = failOnWarning;
+    std::vector<std::uint8_t> pixels;
+    const bool decoded = decodeInterleavedYuv(info, errors, jpeg, denominator, pixels);
+    const std::uint32_t width = info.output_width;
+    const std::uint32_t height = info.output_height;
+    jpeg_destroy_decompress(&info);
+    if (!decoded) return std::nullopt;
+    PlanarImage image{width, height, 3};
+    const std::size_t count = static_cast<std::size_t>(width) * height;
+    for (std::uint32_t component = 0; component < image.components; ++component) {
+        image.planeWidths[component] = width;
+        image.planeHeights[component] = height;
+        image.planes[component].resize(count);
+        for (std::size_t pixel = 0; pixel < count; ++pixel) image.planes[component][pixel] = pixels[pixel * 3 + component];
+    }
+    return image;
+}
+
+bool upsamplesByWholeFactors(std::span<const std::uint8_t> jpeg) {
+    const auto header = ParseHeader(jpeg);
+    if (!header || header->channels != 3) return false;
+    std::uint32_t horizontal = 0;
+    std::uint32_t vertical = 0;
+    for (std::uint32_t component = 0; component < 3; ++component) {
+        horizontal = std::max(horizontal, static_cast<std::uint32_t>(header->samplingFactors[component] >> 4));
+        vertical = std::max(vertical, static_cast<std::uint32_t>(header->samplingFactors[component] & 15));
+    }
+    for (std::uint32_t component = 0; component < 3; ++component) {
+        const std::uint32_t across = header->samplingFactors[component] >> 4;
+        const std::uint32_t down = header->samplingFactors[component] & 15;
+        if (across == 0 || down == 0 || horizontal % across != 0 || vertical % down != 0) return false;
+    }
+    return true;
+}
+
 }
 
 std::optional<PlanarImage> DecodePlanarYuv(std::span<const std::uint8_t> jpeg, std::uint32_t denominator) {
@@ -389,7 +500,10 @@ std::optional<PlanarImage> DecodePlanarYuv(std::span<const std::uint8_t> jpeg, s
         throw std::runtime_error("Jpeg::DecodePlanarYuv: planar decoding of an image that is not YCbCr or grayscale is not implemented");
     }
     const int subsampling = tj3Get(handle, TJPARAM_SUBSAMP);
-    if (subsampling == TJSAMP_UNKNOWN) throw std::runtime_error("Jpeg::DecodePlanarYuv: planar decoding of an unusual chroma subsampling is not implemented");
+    if (subsampling == TJSAMP_UNKNOWN) {
+        if (!upsamplesByWholeFactors(jpeg)) throw std::runtime_error("Jpeg::DecodePlanarYuv: planar decoding of a fractional chroma subsampling is not implemented");
+        return decodeUpsampledYuv(jpeg, denominator);
+    }
     const int width = tj3Get(handle, TJPARAM_JPEGWIDTH);
     const int height = tj3Get(handle, TJPARAM_JPEGHEIGHT);
     if (width <= 0 || height <= 0) return std::nullopt;

@@ -1,0 +1,6 @@
+# libSceAgcDriver
+
+## add Functional
+
+- The [commands of a submission](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Queues/Submission.cpp) (libSceAgcDriver) are copied at submit. If their queue still had work then, they are copied again when it reaches them, provided GPU or driver work wrote their range since and the words differ; the CP reads them only then. Commands only the CPU rewrote run as copied, as do commands outside registered guest memory, which a caller may free after the submit. So does a changed submission whose copy holds a flip, as that was reserved at submit; the driver reports the first eight. A flip only the second copy holds is reserved after those of later submissions. Commands that do not parse at submit are read when the queue reaches them if it still had work, and throw at submit otherwise.
+- The rendering waits of [commands copied again after their submit](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Queues/Submission.cpp) (libSceAgcDriver), like every wait behind a REWIND, cover the flips the GPU queues have reached when the wait runs. They pass a flip that another queue has not reached yet, and a wait of an output that has closed. A buffer the title has unregistered since is no error, as that needs its flips to be complete.
