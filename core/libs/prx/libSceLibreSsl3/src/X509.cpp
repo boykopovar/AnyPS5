@@ -6,9 +6,27 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+
+static_assert(sizeof(LibreSsl3X509) <= sizeof(LibreSslX509));
+static_assert(sizeof(LibreSslX509) <= sizeof(LibreSsl3Certificate));
+static_assert(offsetof(LibreSslX509, certificateInfo) == offsetof(LibreSsl3X509, certInfo));
+static_assert(offsetof(LibreSslX509, certificateInfo) == offsetof(LibreSsl3Certificate, certInfo));
+static_assert(offsetof(LibreSslX509, signatureAlgorithm) == offsetof(LibreSsl3X509, sigAlg));
+static_assert(offsetof(LibreSslX509, signatureAlgorithm) == offsetof(LibreSsl3Certificate, sigAlg));
+static_assert(offsetof(LibreSslX509, signature) == offsetof(LibreSsl3X509, signature));
+static_assert(offsetof(LibreSslX509, valid) == offsetof(LibreSsl3X509, valid));
+static_assert(offsetof(LibreSslX509, references) == offsetof(LibreSsl3X509, references));
+static_assert(sizeof(LibreSslX509CertInfo) == sizeof(LibreSsl3X509CertInfo));
+static_assert(sizeof(LibreSslX509CertInfo) == sizeof(LibreSsl3CertificateInfo));
+static_assert(offsetof(LibreSslX509CertInfo, key) == offsetof(LibreSsl3CertificateInfo, key));
+static_assert(sizeof(LibreSslX509PublicKey) == sizeof(LibreSsl3X509Pubkey));
+static_assert(offsetof(LibreSslX509PublicKey, algorithm) == offsetof(LibreSsl3X509Pubkey, algor));
+static_assert(offsetof(LibreSslX509PublicKey, publicKey) == offsetof(LibreSsl3X509Pubkey, publicKey));
+static_assert(offsetof(LibreSslX509PublicKey, key) == offsetof(LibreSsl3X509Pubkey, pkey));
 
 namespace {
 
@@ -72,9 +90,25 @@ int RetainGuest(T* object, const char* function) {
     return Retain_nid_no_patch(*references);
 }
 
+void APS5_VABI ReleasePublicKey(void* key) {
+    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(key));
+}
+
 } // namespace
 
 extern "C" {
+
+void APS5_VABI X509_free_nid_disambig1_nid_postfix(LibreSslX509* certificate) {
+    LibreSslX509FreeWithKeyRelease_nid_no_patch(certificate, ReleasePublicKey);
+}
+
+void APS5_VABI X509_INFO_free_nid_disambig1_nid_postfix(LibreSslX509Info* info) {
+    LibreSslX509InfoFree_nid_no_patch(info, X509_free_nid_disambig1_nid_postfix);
+}
+
+void APS5_VABI X509_STORE_free_nid_disambig1_nid_postfix(LibreSslX509Store* store) {
+    LibreSslX509StoreFree_nid_no_patch(store, X509_free_nid_disambig1_nid_postfix);
+}
 
 int APS5_VABI X509_up_ref_nid_postfix(LibreSsl3X509* certificate) {
     if (!certificate)

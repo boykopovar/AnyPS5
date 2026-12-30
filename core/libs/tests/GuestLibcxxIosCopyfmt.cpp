@@ -228,7 +228,10 @@ void TestInvalid() {
     source.ios.base.flags = 0x8;
     const auto before = target.ios;
     const auto unchanged = [&] { return std::memcmp(&before, &target.ios, sizeof(before)) == 0; };
+    events.clear();
+    Require(Copy(nullptr, nullptr) == nullptr);
     RequireThrows<std::invalid_argument>([&] { Copy(&target.ios, nullptr); });
+    Require(events.empty() && unchanged());
     RequireThrows<std::invalid_argument>([&] { Copy(nullptr, &source.ios); });
     RequireThrows<std::invalid_argument>([] { _ZNSt3__18ios_base7copyfmtERKS0__nid_postfix(nullptr, nullptr); });
     Require(unchanged());
