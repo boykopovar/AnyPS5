@@ -107,6 +107,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
 
+    def test_embedded_carriage_returns_are_reported(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_bytes(b"//Test FEATURE\nFEATURE:INTERNAL=prefix\rold\n")
+        candidate.write_bytes(b"//Test FEATURE\r\nFEATURE:INTERNAL=prefix\rnew\r\n")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FEATURE",
+            "before": {"value": "prefix\rold", "help": "Test FEATURE"},
+            "after": {"value": "prefix\rnew", "help": "Test FEATURE"},
+        }])
+
     def test_missing_file_is_a_usage_error(self):
         a = self.root / "a"
         a.write_text("OPT:BOOL=ON\n", encoding="utf-8")

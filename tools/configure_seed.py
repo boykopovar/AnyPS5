@@ -21,11 +21,11 @@ def checks(cache, *, for_seed=True):
     if not stat.S_ISREG(cache.stat().st_mode):
         raise OSError("configure cache must be a regular file")
     found, doc = {}, []
-    with cache.open(encoding="utf-8-sig") as source:
+    with cache.open(encoding="utf-8-sig", newline="\n") as source:
         for line_number, raw in enumerate(source, 1):
             if "\0" in raw:
                 raise UnicodeError(f"{cache}:{line_number}: NUL byte in configure cache")
-            line = raw.removesuffix("\n")
+            line = raw.removesuffix("\n").removesuffix("\r")
             if not doc:
                 line = line.lstrip(" \t\r")
                 if line.startswith("#"):
@@ -59,7 +59,8 @@ def checks(cache, *, for_seed=True):
 
 
 def quote(value):
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+    value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + value.replace("$", "\\$").replace("\r", "\\r") + '"'
 
 
 def write_seed(path, text):

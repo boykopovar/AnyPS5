@@ -556,6 +556,15 @@ class ConfigureSeedRoundTripTests(ConfigureSeedProject):
         self.assertIn(f"MINI_ODD:INTERNAL={value}\n", seeded)
         self.assertEqual(configure_seed.checks(self.root / "odd-seeded" / "CMakeCache.txt")["MINI_ODD"][0], value)
 
+    def test_carriage_returns_round_trip(self):
+        cache = self.root / "carriage.txt"
+        cache.write_bytes(b"//Test help\rtail\r\nMINI\rNAME:INTERNAL=before\rafter\r\n")
+        seed = self.seed(cache, "carriage.cmake")
+        self.assertEqual(seed.read_bytes(), b'set("MINI\\rNAME" "before\\rafter" CACHE INTERNAL "Test help\\rtail")\n')
+        self.configure_cache_only("carriage", "-C", str(seed))
+        self.assertEqual(configure_seed.checks(self.root / "carriage" / "CMakeCache.txt"),
+                         {"MINI\rNAME": ("before\rafter", "Test help\rtail")})
+
     def test_values_cmake_quotes_for_trailing_whitespace_round_trip(self):
         source = self.root / "quoted-source"
         source.mkdir(exist_ok=True)
