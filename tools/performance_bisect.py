@@ -149,20 +149,18 @@ def sample_summary(path, title_id, commit):
 
 
 def summarize(samples, max_spread_pct):
-    values = [sample["fps"] for sample in samples]
+    values = [Fraction(str(sample["fps"])) for sample in samples]
     if not values:
         raise ValueError("no FPS samples were collected")
-    decimal_values = [Fraction(str(value)) for value in values]
-    decimal_median = statistics.median(decimal_values)
-    median = float(decimal_median)
-    spread_pct = (max(values) - min(values)) / median * 100 if median else math.inf
-    spread = max(decimal_values) - min(decimal_values)
-    if not median or spread * 100 > decimal_median * Fraction(str(max_spread_pct)):
-        raise ValueError(f"measurement spread {spread_pct:.2f}% exceeds the {max_spread_pct:.2f}% limit")
+    median = statistics.median(values)
+    spread_pct = (max(values) - min(values)) * 100 / median if median > 0 else math.inf
+    if spread_pct > Fraction(str(max_spread_pct)):
+        detail = f" {float(spread_pct):.2f}%" if spread_pct <= sys.float_info.max else ""
+        raise ValueError(f"measurement spread{detail} exceeds the {max_spread_pct:.2f}% limit")
     identity = samples[0]["identity"]
     if any(sample["identity"] != identity for sample in samples[1:]):
         raise ValueError("machine, title, or content identity changed between repeated measurements")
-    return {"median_fps": median, "spread_pct": spread_pct, "samples": samples, "identity": identity}
+    return {"median_fps": float(median), "spread_pct": float(spread_pct), "samples": samples, "identity": identity}
 
 
 def is_regression(fps, baseline_fps, threshold_pct):

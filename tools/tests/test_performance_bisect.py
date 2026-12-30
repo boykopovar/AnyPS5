@@ -199,9 +199,20 @@ class MeasurementStabilityTests(unittest.TestCase):
                 samples = [{"fps": value, "identity": IDENTITY} for value in values]
                 result = performance_bisect.summarize(samples, 3.0)
                 self.assertAlmostEqual(result["median_fps"], median)
-                self.assertAlmostEqual(result["spread_pct"], 3.0)
+                self.assertEqual(result["spread_pct"], 3.0)
                 with self.assertRaisesRegex(ValueError, "exceeds"):
                     performance_bisect.summarize(samples, math.nextafter(3.0, 0.0))
+
+    def test_exact_spread_for_nearby_samples(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (60, 60, 60.00000000000001)]
+        summary = performance_bisect.summarize(samples, 3)
+        self.assertEqual(summary["spread_pct"], 1e-12 / 60)
+
+    def test_large_spread_rejection_is_finite(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (1.0, 1.0, 1e307)]
+        with self.assertRaisesRegex(ValueError, "measurement spread .*exceeds") as caught:
+            performance_bisect.summarize(samples, 3)
+        self.assertNotIn("inf%", str(caught.exception))
 
     def test_rejects_decimal_spread_just_above_the_limit(self):
         samples = [{"fps": value, "identity": IDENTITY}
