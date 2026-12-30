@@ -95,4 +95,5 @@
 #include "ConverterFileSeparator.hpp"
 #include "NormalizationObjects.hpp"
 #include "CanonicalIteratorObject.hpp"
+#include "UnicodeStringObject.hpp"
 #include "BreakIterator.hpp"

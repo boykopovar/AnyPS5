@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/CanonicalIteratorObject.hpp"
+#include "prx/libSceIcu/UnicodeStringObject.hpp"
 #include "prx/libSceIcu/ClassIds.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/HashtableObject.hpp"

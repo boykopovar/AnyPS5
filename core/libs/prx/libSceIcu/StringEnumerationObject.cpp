@@ -14,6 +14,7 @@
 //   others. All Rights Reserved.
 
 #include "prx/libSceIcu/StringEnumerationObject.hpp"
+#include "prx/libSceIcu/UnicodeStringObject.hpp"
 #include "prx/libSceIcu/Api.hpp"
 #include "prx/libSceIcu/CanonicalIteratorObject.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
