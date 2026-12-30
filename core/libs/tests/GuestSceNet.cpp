@@ -4877,6 +4877,12 @@ static void CheckPeerSocketRecv() {
     Require(Throws([&] { sceNetRecv(receiver, buffer, sizeof(buffer), WaitAll | DontWait); }));
     Require(Failed(sceNetRecv(receiver, buffer, sizeof(buffer), DontWait), 35));
     Require(sceNetRecv(receiver, buffer, 0, DontWait) == 0);
+    Require(sceNetRecv(receiver, buffer, 0, 0) == 0);
+    Require(sceNetRecv(receiver, buffer, 0, WaitAll) == 0);
+    Require(sceNetSendto(sender, "zero", 4, 0, address.data(), address.size()) == 4);
+    Require(Throws([&] { sceNetRecv(receiver, buffer, 0, 0); }));
+    Require(sceNetSendto(sender, "zero", 4, 0, address.data(), address.size()) == 4);
+    Require(Throws([&] { sceNetRecv(receiver, buffer, 0, WaitAll); }));
     const int stream = sceNetSocket("peer-recv-stream", 2, 10, 0);
     Require(stream >= 0);
     Require(Failed(sceNetRecv(stream, buffer, sizeof(buffer), DontWait), 57));
