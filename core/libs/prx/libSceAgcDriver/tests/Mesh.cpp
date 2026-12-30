@@ -92,6 +92,7 @@ std::size_t CellPixel(std::uint32_t triangle) {
 
 alignas(256) std::array<Vertex, 3 * Triangles> Scrambled{};
 alignas(256) std::array<std::uint16_t, 3 * Triangles> Indices{};
+alignas(256) std::array<std::uint16_t, 3 * Triangles + 1> OddIndices{};
 alignas(256) std::array<Vertex, 3 * Triangles> Ordered{};
 constexpr std::uint32_t WideFastLaunchSkipped = 65535;
 alignas(256) std::array<Vertex, 3 * (WideFastLaunchSkipped + Triangles)> WideFastLaunch{};
@@ -336,6 +337,7 @@ int main() {
                 const auto slot = 3 * (Triangles - 1 - triangle) + (k + 1) % 3;
                 Scrambled[slot] = vertices[k];
                 Indices[3 * triangle + k] = static_cast<std::uint16_t>(slot);
+                OddIndices[3 * triangle + k + 1] = static_cast<std::uint16_t>(slot);
             }
         }
         const std::array<float, 4> stripColor{128.0f / 255.0f, 1.0f, 64.0f / 255.0f, 1.0f};
@@ -404,6 +406,10 @@ int main() {
             ClearPixels();
             DrawMesh(device, {subgroup, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size()))});
             CheckTriangles((std::string("indexed triangle list, ") + name).c_str());
+
+            ClearPixels();
+            DrawMesh(device, {subgroup, {reinterpret_cast<std::uintptr_t>(OddIndices.data() + 1), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size()))});
+            CheckTriangles((std::string("indexed triangle list from an odd 16-bit index, ") + name).c_str());
 
             ClearPixels();
             DrawMesh(device, {subgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size()))});
