@@ -2186,6 +2186,47 @@ static uintptr_t RackVoice(uintptr_t rack, std::uint32_t index) {
     return voice;
 }
 
+static void TestTwoVoiceGainOrder() {
+    constexpr std::uint32_t grain = 128;
+    const auto firstBuffer = usedBuffers;
+    const auto system = CreateSystem();
+    Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
+    const auto master = Mastering(system, 1);
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+    std::vector<std::int16_t> low(2 * grain, 2571);
+    std::iota(low.begin() + grain, low.end(), 2572);
+    const std::vector<std::int16_t> high(2 * grain, 12345);
+    const auto play = [&](std::uint32_t index, const std::vector<std::int16_t>& pcm, float volume) {
+        const auto voice = RackVoice(rack, index);
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
+        const Ngs2WaveformBlock block{0, pcm.size() * sizeof(std::int16_t), 0, 0, 2 * grain, 0, 0};
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
+        Control(voice, SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 0, volume});
+        Patch(voice, master);
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        return voice;
+    };
+    const auto first = play(0, low, 0.7f);
+    const auto second = play(1, high, 0.12f);
+    const auto initial = RenderI16(system, grain);
+    for (std::uint32_t i = 0; i < grain; ++i) Require(initial[i] == (i < 3 ? 0 : 3281));
+
+    Control(first, SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 0, 0.3f});
+    Control(second, SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 0, 0.61f});
+    std::array<float, grain> out{};
+    const Ngs2RenderBufferInfo info{out.data(), sizeof(out), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+    Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+    const auto a = EightLaneRamp(0.7f, 0.3f, grain);
+    const auto b = EightLaneRamp(0.12f, 0.61f, grain);
+    for (std::uint32_t i = 0; i < grain; ++i) {
+        const auto frame = grain + i - 3;
+        const float prior = std::fma(high[frame] / 32768.0f, b[i], 0.0f);
+        Require(out[i] == std::fma(low[frame] / 32768.0f, a[i], prior));
+    }
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static uintptr_t MasteringRack(uintptr_t system, std::uint32_t voices) {
     Ngs2MasteringRackOption option{};
     option.rack_option.size = sizeof(option);
@@ -4365,6 +4406,7 @@ int main() {
     TestSystemOptionFlags();
 
     if (!Ps4Library) {
+        TestTwoVoiceGainOrder();
         TestStandardMasteringGainRamp();
         TestStandardMasteringGainAfterCallback();
         TestMasteringGainAfterRemap();

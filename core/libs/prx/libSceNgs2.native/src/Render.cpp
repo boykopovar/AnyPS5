@@ -646,8 +646,34 @@ static void MixInputs(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uint3
     const auto edgeEnd = graph.incomingOffsets[voiceIndex + 1];
     std::array<float, NGS2_MAX_CHANNELS * NGS2_MAX_CHANNELS> stackGains;
     std::vector<float> heapGains;
+    const auto mix = [&](const Ngs2IncomingEdge& edge, bool audible) {
+        auto* source = graph.voices[edge.sourceIndex];
+        auto& port = source->ports[edge.portIndex];
+        const auto destInput = port.destInput;
+        const std::uint32_t outputs = PortOutputs(voice, *source, port);
+        const std::size_t entryCount = static_cast<std::size_t>(outputs) * source->channels;
+        float* gainsData = stackGains.data();
+        if (entryCount > stackGains.size()) {
+            heapGains.resize(entryCount);
+            gainsData = heapGains.data();
+        }
+        FillPortGains(voice, *source, port, outputs, gainsData);
+        const bool secondaryInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
+        if (audible && (!secondaryInput || (useKey && destInput == 1))) {
+            const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[edge.portIndex];
+            auto& samples = secondaryInput ? key : voice.Samples(destInput);
+            MixPort(voice, *source, port, sourceBuffer, gainsData, outputs, samples, grain);
+            if (!secondaryInput) voice.hasSamples = true;
+        }
+        port.mixedGains.resize(entryCount);
+        if (entryCount != 0) std::memcpy(port.mixedGains.data(), gainsData, entryCount * sizeof(float));
+        port.mixedOutputs = outputs;
+        port.mixedSources = source->channels;
+        port.mixed = true;
+    };
+    const Ngs2IncomingEdge* deferred = nullptr;
     for (std::uint32_t e = edgeBegin; e < edgeEnd; ++e) {
-        const auto edge = graph.incomingEdges[e];
+        const auto& edge = graph.incomingEdges[e];
         auto* source = graph.voices[edge.sourceIndex];
         auto& port = source->ports[edge.portIndex];
         if (port.dest != &voice) continue;
@@ -668,27 +694,18 @@ static void MixInputs(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uint3
             throw std::runtime_error("NGS2: patch changes during source rendering are not implemented");
         }
         if (source->channels == 0) continue;
-        const std::uint32_t outputs = PortOutputs(voice, *source, port);
-        const std::size_t entryCount = static_cast<std::size_t>(outputs) * source->channels;
-        float* gainsData = stackGains.data();
-        if (entryCount > stackGains.size()) {
-            heapGains.resize(entryCount);
-            gainsData = heapGains.data();
+        const bool audible = source->hasSamples && !source->KilledForRender();
+        if (!PS4_LIBRARY && audible && e == edgeBegin && edgeEnd - edgeBegin == 2) {
+            const auto& next = graph.incomingEdges[e + 1];
+            const auto* peer = graph.voices[next.sourceIndex];
+            if (peer != source && peer->rack == source->rack && peer->ports[next.portIndex].destInput == destInput) {
+                deferred = &edge;
+                continue;
+            }
         }
-        FillPortGains(voice, *source, port, outputs, gainsData);
-        const bool secondaryInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
-        if (source->hasSamples && !source->KilledForRender() && (!secondaryInput || (useKey && destInput == 1))) {
-            const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[edge.portIndex];
-            auto& samples = secondaryInput ? key : voice.Samples(destInput);
-            MixPort(voice, *source, port, sourceBuffer, gainsData, outputs, samples, grain);
-            if (!secondaryInput) voice.hasSamples = true;
-        }
-        port.mixedGains.resize(entryCount);
-        if (entryCount != 0) std::memcpy(port.mixedGains.data(), gainsData, entryCount * sizeof(float));
-        port.mixedOutputs = outputs;
-        port.mixedSources = source->channels;
-        port.mixed = true;
+        mix(edge, audible);
     }
+    if (deferred != nullptr) mix(*deferred, true);
 }
 
 static float CompressorCoefficient(float seconds, std::uint32_t sampleRate) {
