@@ -482,7 +482,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             return;
         }
         IrValue& groupVertex = entryIr.IAdd(firstVertex, local);
-        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), groupVertex) : strip ? groupVertex : entryIr.Select(restartTable, restartWord(groupVertex, MeshRestartPositionColumn), groupVertex);
+        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), groupVertex) : restartable ? groupVertex : entryIr.Select(restartTable, restartWord(groupVertex, MeshRestartPositionColumn), groupVertex);
         IrValue& indexBytes = entryIr.BitwiseAnd(indexWord, u32(0xffu));
         IrValue& indexed = entryIr.INotEqual(indexBytes, u32(0u));
         IrValue& startByte = entryIr.BitwiseAnd(entryIr.ShiftRightLogical(indexWord, u32(MeshIndexStartByteShift)), u32(3u));

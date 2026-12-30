@@ -30,6 +30,8 @@ alignas(256) constexpr std::array<std::uint16_t, 7> FanRestartIndices{1, 0, 2, 0
 alignas(256) constexpr std::array<std::uint16_t, 4> FanLastIndexIndices{1, 0, 2, 0xffff};
 alignas(256) constexpr std::array<std::uint16_t, 11> StripRestartIndices{0, 1, 2, 0xffff, 0, 1, 0xffff, 0xffff, 1, 3, 2};
 alignas(256) constexpr std::array<std::uint16_t, 9> ListRestartIndices{0, 1, 2, 3, 0xffff, 1, 3, 2, 0};
+alignas(256) constexpr std::array<std::uint16_t, 3> LineStripIndices{3, 0, 1};
+alignas(256) constexpr std::array<std::uint16_t, 5> LineStripRestartIndices{3, 2, 0xffff, 0, 1};
 constexpr std::array<std::array<float, 8>, 4> Corners{{
     {-0.9f, -0.8f, 0, 1, 1, 0, 0, 1}, {-0.1f, -0.8f, 0, 1, 0, 1, 0, 1}, {-0.5f, 0.8f, 0, 1, 0, 0, 1, 1}, {0.3f, 0.8f, 0, 1, 1, 1, 0, 1}
 }};
@@ -220,6 +222,13 @@ void PrimitiveNumbersAfterRestarts() {
     Require(Channel(list, 48, 48, 3) == 0, "a triangle list with a restart: the draw wrote outside its triangles");
 }
 
+constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 4> LineInside{{{16, 12}, {20, 12}, {24, 12}, {29, 32}}};
+
+void LineStripVertices() {
+    CheckFlat(Draw(FlatPixelCode.data(), true, false, 3u, 0u, LineStripIndices), LineInside, {255u, 0u, 0u, 255u}, "a line strip, line 1 (vertices 0 and 1) with vertex 3 of the group's first slot");
+    CheckFlat(Draw(FlatPixelCode.data(), true, false, 3u, 1u, LineStripRestartIndices), LineInside, {255u, 0u, 0u, 255u}, "line strips split by a restart, the line of the second strip (vertices 0 and 1) with vertex 3 of the group's first slot");
+}
+
 void MatchAllBitsWithoutRestart() {
     const auto draw = [](std::uint32_t restart) { return Draw(FlatPixelCode.data(), true, true, 5u, restart, FanLastIndexIndices); };
     const auto off = draw(0u);
@@ -318,6 +327,7 @@ int main(int argc, char** argv) {
         FanFlatInputs();
         FanRestartFlatInputs();
         PrimitiveNumbersAfterRestarts();
+        LineStripVertices();
         MatchAllBitsWithoutRestart();
         if (smooth) SmoothInputs();
         AgcDriverShutdown_nid_postfix();
