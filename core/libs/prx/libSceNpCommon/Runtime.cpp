@@ -2045,9 +2045,8 @@ void APS5_VABI _ZN3sce2np5Mutex6UnlockEv(NpMutexObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np4CondC1Ev(NpCondObject* self) {
-    self->vtable = &NpCondVtable[2];
-    self->cond = nullptr;
-    self->mutex = nullptr;
+    const NpCondObject local{&NpCondVtable[2], nullptr, nullptr};
+    StoreObjectBytes(self, &local, sizeof(local), __func__);
 }
 
 void APS5_VABI _ZN3sce2np4CondC2Ev(NpCondObject* self) {
@@ -2055,11 +2054,14 @@ void APS5_VABI _ZN3sce2np4CondC2Ev(NpCondObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np4Cond4dtorEv(NpCondObject* self) {
-    if (self->mutex != nullptr) scePthreadCondDestroy(&self->cond);
+    NpCondObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.mutex != nullptr) scePthreadCondDestroy(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond)));
 }
 
 void APS5_VABI _ZN3sce2np4CondD1Ev(NpCondObject* self) {
-    self->vtable = &NpCondVtable[2];
+    const void* const* vtable = &NpCondVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, vtable), &vtable, sizeof(vtable), __func__);
     _ZN3sce2np4Cond4dtorEv(self);
 }
 
@@ -2068,48 +2070,63 @@ void APS5_VABI _ZN3sce2np4CondD2Ev(NpCondObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np4CondD0Ev(NpCondObject* self) {
-    self->vtable = &NpCondVtable[2];
-    if (self->mutex != nullptr) sceNpCondDestroy(&self->cond);
+    NpCondObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    local.vtable = &NpCondVtable[2];
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, vtable), &local.vtable, sizeof(local.vtable), __func__);
+    if (local.mutex != nullptr) sceNpCondDestroy(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond)));
     _ZN3sce2np6ObjectdlEPv(self);
 }
 
 void APS5_VABI _ZN3sce2np4Cond4ctorEv(NpCondObject* self) {
-    self->cond = nullptr;
-    self->mutex = nullptr;
+    const PthreadCond cond = nullptr;
+    PthreadMutex* const mutex = nullptr;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond), &cond, sizeof(cond), __func__);
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, mutex), &mutex, sizeof(mutex), __func__);
 }
 
 bool APS5_VABI _ZNK3sce2np4Cond6IsInitEv(const NpCondObject* self) {
-    return self->mutex != nullptr;
+    NpCondObject local{};
+    return self && GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) && local.mutex != nullptr;
 }
 
 int APS5_VABI _ZN3sce2np4Cond4InitEPKcPNS0_5MutexE(NpCondObject* self, const char* name, NpMutexObject* mutex) {
-    if (self->mutex != nullptr) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpCondInit(&self->cond, name, 0);
+    NpCondObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.mutex != nullptr) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
+    const int result = sceNpCondInit(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond)), name, 0);
     if (result < 0) return result;
-    self->mutex = reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uintptr_t>(mutex) + offsetof(NpMutexObject, mutex));
+    auto* const mutexField = reinterpret_cast<PthreadMutex*>(reinterpret_cast<std::uintptr_t>(mutex) + offsetof(NpMutexObject, mutex));
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, mutex), &mutexField, sizeof(mutexField), __func__);
     return 0;
 }
 
 void APS5_VABI _ZN3sce2np4Cond7DestroyEv(NpCondObject* self) {
-    if (self->mutex != nullptr) sceNpCondDestroy(&self->cond);
-    self->cond = nullptr;
-    self->mutex = nullptr;
+    NpCondObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.mutex != nullptr) sceNpCondDestroy(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond)));
+    local.cond = nullptr;
+    local.mutex = nullptr;
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond), &local.cond, sizeof(local.cond), __func__);
+    StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, mutex), &local.mutex, sizeof(local.mutex), __func__);
 }
 
 int APS5_VABI _ZN3sce2np4Cond4WaitEj(NpCondObject* self, std::uint32_t usec) {
-    return std::min(sceNpCondTimedwait(&self->cond, self->mutex, usec), 0);
+    NpCondObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return std::min(sceNpCondTimedwait(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond)), local.mutex, usec), 0);
 }
 
 int APS5_VABI _ZN3sce2np4Cond6SignalEv(NpCondObject* self) {
-    return std::min(sceNpCondSignal(&self->cond), 0);
+    return std::min(sceNpCondSignal(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond))), 0);
 }
 
 int APS5_VABI _ZN3sce2np4Cond9SignalAllEv(NpCondObject* self) {
-    return std::min(sceNpCondSignalAll(&self->cond), 0);
+    return std::min(sceNpCondSignalAll(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond))), 0);
 }
 
 int APS5_VABI _ZN3sce2np4Cond8SignalToEP7pthread(NpCondObject* self, Pthread thread) {
-    return std::min(sceNpCondSignalTo(&self->cond, thread), 0);
+    return std::min(sceNpCondSignalTo(reinterpret_cast<PthreadCond*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpCondObject, cond)), thread), 0);
 }
 void APS5_VABI _ZN3sce2np18MemoryStreamReaderC1EPKvm(NpMemoryStreamReader* self, const void* data, std::size_t size) {
     const NpMemoryStreamReader reader {&NpMemoryStreamReaderVtable[2], data, size, 0};
