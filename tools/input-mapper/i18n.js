@@ -1948,6 +1948,9 @@ const diagnostics = {
     ],
     'de': [
         [controllerSlotError, 'Der Controller-Slot muss P1, P2, P3 oder P4 sein.'],
+        ['Turbo can only be used on a pad button.', 'Turbo lässt sich nur auf einer Controller-Taste verwenden.'],
+        ['Turbo cannot use the mouse wheel.', 'Turbo kann das Mausrad nicht verwenden.'],
+        [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 muss eine ganze Zahl von $2 bis $3 sein.'],
         [/Unknown SDL controller button '(.*)'\./u, "Unbekannte SDL-Controllertaste '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Unbekannte SDL-Controllerachse '$1'."],
         ['expected a stick axis or None.', 'Stick-Achse oder None erwartet.'],

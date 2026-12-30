@@ -430,12 +430,32 @@ TFloat ScaledFloat(const char* text, char** end, std::int64_t pten, int* error, 
 
 void StoreError(int* error, int value) {
     if (error == nullptr) return;
-    if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) throw std::invalid_argument("integer conversion: unwritable error output");
+    if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) throw std::invalid_argument("number conversion: unwritable error output");
 }
 
 void StoreEnd(char** end, const char* value) {
     if (end == nullptr) return;
-    if (!GuestCopyOut_nid_no_patch(end, &value, sizeof(value))) throw std::invalid_argument("integer conversion: unwritable end output");
+    if (!GuestCopyOut_nid_no_patch(end, &value, sizeof(value))) throw std::invalid_argument("number conversion: unwritable end output");
+}
+
+template<typename TConvert>
+auto WithCheckedOutputs(char** end, int* error, TConvert convert) {
+    int& guestErrno = *__error_nid_postfix();
+    const int saved = guestErrno;
+    char* stop = nullptr;
+    int status = 0;
+    const auto value = convert(&stop, &status);
+    const int converted = guestErrno;
+    guestErrno = saved;
+    StoreError(error, status);
+    StoreEnd(end, stop);
+    guestErrno = error == &guestErrno ? status : converted;
+    return value;
+}
+
+template<typename TFloat>
+TFloat CheckedScaledFloat(const char* text, char** end, std::int64_t pten, int* error, TFloat (*parse)(const char*, char**)) {
+    return WithCheckedOutputs(end, error, [&](char** stop, int* status) { return ScaledFloat<TFloat>(text, stop, pten, status, parse); });
 }
 
 bool InvalidBase(const char* text, char** end, int base, int* error) {
@@ -576,15 +596,15 @@ float SonyWideStofHost_nid_no_patch(const char* text, char** end, std::int64_t p
 extern "C" {
 
 double APS5_VABI _Stodx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
-    return ScaledFloat<double>(text, end, pten, error, SonyStrtodHost_nid_no_patch);
+    return CheckedScaledFloat<double>(text, end, pten, error, SonyStrtodHost_nid_no_patch);
 }
 
 float APS5_VABI _Stofx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
-    return ScaledFloat<float>(text, end, pten, error, SonyStrtofHost_nid_no_patch);
+    return CheckedScaledFloat<float>(text, end, pten, error, SonyStrtofHost_nid_no_patch);
 }
 
 long double APS5_VABI _Stoldx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
-    return ScaledFloat<long double>(text, end, pten, error, SonyStrtoldHost_nid_no_patch);
+    return CheckedScaledFloat<long double>(text, end, pten, error, SonyStrtoldHost_nid_no_patch);
 }
 
 double APS5_VABI _Stod_nid_postfix(const char* text, char** end, std::int64_t pten) {
@@ -632,19 +652,19 @@ long long APS5_VABI _Stoll_nid_postfix(const char* text, char** end, int base) {
 }
 
 long long APS5_VABI _ZNSt8__sce_v27_StollxEPKcPPciPi_nid_postfix(const char* text, char** end, int base, int* error) {
-    return static_cast<long long>(VersionedSigned<std::uint64_t>(text, end, base, error));
+    return static_cast<long long>(WithCheckedOutputs(end, error, [&](char** stop, int* status) { return VersionedSigned<std::uint64_t>(text, stop, base, status); }));
 }
 
 unsigned long long APS5_VABI _ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix(const char* text, char** end, int base, int* error) {
-    return VersionedUnsigned<std::uint64_t>(text, end, base, error);
+    return WithCheckedOutputs(end, error, [&](char** stop, int* status) { return VersionedUnsigned<std::uint64_t>(text, stop, base, status); });
 }
 
 std::int64_t APS5_VABI _ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix(const char* text, char** end, int base, int* error) {
-    return VersionedSigned<std::uint32_t>(text, end, base, error);
+    return WithCheckedOutputs(end, error, [&](char** stop, int* status) { return VersionedSigned<std::uint32_t>(text, stop, base, status); });
 }
 
 std::uint64_t APS5_VABI _ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix(const char* text, char** end, int base, int* error) {
-    return VersionedUnsigned<std::uint32_t>(text, end, base, error);
+    return WithCheckedOutputs(end, error, [&](char** stop, int* status) { return VersionedUnsigned<std::uint32_t>(text, stop, base, status); });
 }
 
 short APS5_VABI _Exp_nid_postfix(double* value, double y, std::int64_t offset) {

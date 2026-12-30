@@ -164,9 +164,11 @@ class PerformanceConsoleTests(unittest.TestCase):
         with console_probe() as (kernel, user, streams, opened):
             kernel.GetConsoleWindow.return_value = 0
             kernel.SetStdHandle.return_value = False
-            with self.assertRaisesRegex(OSError, "could not restore the parent's standard handles"):
+            with self.assertRaisesRegex(RuntimeError, "cannot establish unredirected console output") as caught:
                 with performance_console.InteractiveConsole():
                     self.fail("failed handle restore was accepted")
+            self.assertTrue(any("could not restore the parent's standard handles" in note
+                                for note in getattr(caught.exception.__cause__, "__notes__", ())))
             opened.assert_not_called()
 
     def test_windows_allocated_console_without_window_is_rejected(self):
@@ -194,6 +196,19 @@ class PerformanceConsoleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "already active"):
                     console.__enter__()
                 self.assertIsNotNone(console.stdout)
+
+    def test_cleanup_failure_keeps_the_original_capture_error(self):
+        with console_probe() as (kernel, user, streams, opened):
+            kernel.GetConsoleWindow.side_effect = (0, 42)
+            streams[0].close.side_effect = OSError("console close failed")
+            with self.assertRaises(ValueError) as caught:
+                with performance_console.InteractiveConsole():
+                    raise ValueError("capture failed")
+            self.assertEqual(str(caught.exception), "capture failed")
+            if hasattr(caught.exception, "__notes__"):
+                self.assertTrue(any("console close failed" in note for note in caught.exception.__notes__))
+            streams[1].close.assert_called_once_with()
+            kernel.FreeConsole.assert_called_once_with()
 
     def test_exit_does_not_suppress_exceptions(self):
         with console_probe() as (kernel, user, streams, opened):
