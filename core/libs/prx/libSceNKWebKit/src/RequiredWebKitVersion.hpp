@@ -9,12 +9,16 @@
 
 namespace NKWebKit {
 
-inline void RequireWebKitFrom610(const char* name) {
+inline bool ProgramPredatesWebKit610() {
     constexpr std::size_t prosperoSdkVersionOffset = 0x14;
     constexpr std::uint32_t firstSdkVersionWithWebKit610 = 0x03000000;
     std::uint32_t sdkVersion;
     std::memcpy(&sdkVersion, ProgramParameters() + prosperoSdkVersionOffset, sizeof(sdkVersion));
-    if (sdkVersion && sdkVersion < firstSdkVersionWithWebKit610) NotImplemented_nid_no_patch(name);
+    return sdkVersion && sdkVersion < firstSdkVersionWithWebKit610;
+}
+
+inline void RequireWebKitFrom610(const char* name) {
+    if (ProgramPredatesWebKit610()) NotImplemented_nid_no_patch(name);
 }
 
 inline void RequireWebKit610(const char* name) {
