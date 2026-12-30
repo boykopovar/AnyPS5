@@ -307,6 +307,7 @@ void TestNeedsInParts() {
     for (std::size_t index = 0; index < cases.size(); ++index) Require(isFinished(scenes[index]) == cases[index].stop.empty() && scenes[index].events.find("\ncommit") != std::string::npos);
 
     server->Serve("import", {PartOf("<style>@import 'x';</style>", true)});
+    server->Serve("named", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=shift_jis\r\nContent-Length: 100\r\n\r\n<p>x", true}});
     server->Serve("importcut", {PartOf("<style>@import 'x';", false)});
     server->Serve("importopen", {PartOf("<style>@import 'x';", true)});
     NetworkScene scene;
@@ -317,10 +318,12 @@ void TestNeedsInParts() {
     scene.RunUntil({"\ncommit"});
     WKPageStopLoading(scene.page);
     scene.RunUntil({"\nbroken"});
-    scene.Take();
-    scene.LoadURL("import");
-    RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the style text @import not implemented");
-    Require(scene.Take().find("\ncommit") == std::string::npos);
+    for (const auto& [path, reason] : {std::pair{"import", "a document with the style text @import"}, {"named", "the encoding \"shift_jis\""}}) {
+        NetworkScene next;
+        next.LoadURL(path);
+        RequireText(NetworkScene::NextStop(), "NKWebKit page load: " + std::string(reason) + " not implemented");
+        Require(next.Take().find("\ncommit") == std::string::npos);
+    }
 }
 
 void TestHeldText() {
