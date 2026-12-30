@@ -120,6 +120,38 @@ class AbSplitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "longer than phase A 0"):
             ab_split.split(replayed([start, [begins("B", 1, 12, 64.0), "[frame-replay] pass 2 ran from 1141.000 to 1181.000"]]))
 
+    def test_invalid_replay_pass_times(self):
+        for timing in ("1042.000 to 1041.000", "1000.000 to 1041.0oops", "1000.000 to"):
+            lines = replayed([[begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0),
+                               f"[frame-replay] pass 1 ran from {timing}", begins("B", 1, 12, 64.0),
+                               "[frame-replay] pass 2 ran from 1061.000 to 1101.000"]])
+            with self.subTest(timing=timing), self.assertRaisesRegex(ValueError, "line 4: .*replay pass"):
+                ab_split.split(lines)
+
+    def test_replay_pass_precision(self):
+        lines = replayed([[begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0),
+                           "[frame-replay] pass 1 ran from 996.000 to 1000.000", begins("B", 1, 3, 32.002),
+                           "[frame-replay] pass 2 ran from 1028.001 to 1030.000"]])
+        metrics = ab_split.split(lines)["phases"][0]["metrics"]
+        self.assertEqual(metrics["frame ms"], 1.0)
+        self.assertEqual(metrics["presents/10s"], 10000.0)
+
+    def test_replay_break_consuming_the_phase(self):
+        lines = replayed([[begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0),
+                           "[frame-replay] pass 1 ran from 996.000 to 1000.000", begins("B", 1, 3, 32.001),
+                           "[frame-replay] pass 2 ran from 1028.001 to 1030.000"]])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "replay.log"
+            path.write_text("".join(lines), encoding="utf-8")
+            for script, flags in (("ab_split.py", []), ("ab_split.py", ["--json"]), ("ab_split_csv.py", [])):
+                with self.subTest(script=script, flags=flags):
+                    run = subprocess.run([sys.executable, Path(ab_split.__file__).with_name(script), path, *flags],
+                                         capture_output=True, text=True, timeout=5)
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                    self.assertIn("phase A 0", run.stderr)
+                    self.assertIn(str(path), run.stderr)
+
     def test_csv_rendering_preserves_plain_and_spreadsheet_safe_cells(self):
         import ab_split_csv
 

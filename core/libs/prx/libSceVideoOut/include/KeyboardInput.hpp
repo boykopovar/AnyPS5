@@ -5,6 +5,7 @@
 
 class KeyboardInput {
 public:
+    void UpdateCapture();
     void HandleEvent(const SDL_Event& event, unsigned windowId);
 
 private:

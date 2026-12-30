@@ -596,9 +596,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     const auto load = [&](std::uint32_t word) {
         const auto value = state.module.AllocateId();
         const auto pointer = EmitMemoryElementPointer(state, access, word);
-        static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
-        if (access.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
-        else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access.memoryAccess);
+        if (access.memoryAccess != 0u) EmitCoherentLoad(state, value, pointer, access.memoryAccess);
         else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
         return value;
     };
@@ -1309,6 +1307,7 @@ std::uint32_t formattedDispatch(SpirvValueEmitContext& context, const IrValue& i
     if (memory.gpuDescriptor && word->HasImmediate()) {
         const auto bits = (word->ImmediateU32() >> 12u) & 0x7fu;
         const auto format = static_cast<IrBufferFormat>(GcnGuestShaders() ? GcnBufferFormats()[bits] : bits);
+        if (!GcnGuestShaders() && bits == 0u) return store || components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
         if (format == IrBufferFormat::Invalid) context.Fail(instruction, "formatted buffer instruction has an invalid constant format");
         return formatted(context, instruction, resource, GetFormatInfo(format), components, store, data);
     }
@@ -1324,21 +1323,25 @@ std::uint32_t formatSwitch(SpirvValueEmitContext& context, const IrValue& instru
     if (!store) {
         const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
         const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
-        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count)));
+        const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count));
+        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), above);
+        const auto faults = GcnGuestShaders() ? unsupported : above;
         const auto result = EmitValueIfElse(state, unsupported, type, [&] {
-            if (memory.gpuDescriptor) RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor);
+            if (memory.gpuDescriptor) EmitIfCondition(state, faults, [&] { RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor); });
             return zero;
         }, [&] { return genericFormattedLoad(context, instruction, resource, components, format, count); });
-        if (memory.gpuDescriptor) StopBdaInvocationIf(state, unsupported);
+        if (memory.gpuDescriptor) StopBdaInvocationIf(state, faults);
         return result;
     }
     if (memory.gpuDescriptor) {
-        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count)));
+        const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count));
+        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), above);
+        const auto faults = GcnGuestShaders() ? unsupported : above;
         const auto result = EmitValueIfElse(state, unsupported, TypeU32(state), [&] {
-            RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor);
+            EmitIfCondition(state, faults, [&] { RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor); });
             return ConstantU32(state, 0u);
         }, [&] { return genericFormattedStore(context, instruction, resource, components, format, count, data); });
-        StopBdaInvocationIf(state, unsupported);
+        StopBdaInvocationIf(state, faults);
         return result;
     }
     const auto merge = state.module.AllocateId();
@@ -1394,7 +1397,8 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
     const auto resultType = store ? state.module.Type(spv::OpTypeVoid) : valueType;
     const auto element = ResourceForDescriptor(state, DescriptorBindingKind::Buffers, memory.resource);
     const bool shared = sharedFormattedHelper(state, memory.resource);
-    const std::array<std::uint32_t, 7> key{shared ? SharedFormattedResource : memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), memory.idxen ? 1u : 0u};
+    const bool loadBarrier = !store && memory.coherent && CoherentLoadNeedsBarrier(state);
+    const std::array<std::uint32_t, 8> key{shared ? SharedFormattedResource : memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), memory.idxen ? 1u : 0u, loadBarrier ? 1u : 0u};
     auto function = state.formattedBufferFunctions.find(key);
     if (function == state.formattedBufferFunctions.end()) {
         const auto id = state.module.AllocateId();
@@ -1496,7 +1500,8 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     const bool reportsFault = state.bdaStopsInvocations || masksWrites;
     const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
     const auto resultType = reportsFault ? (store ? u32 : state.module.Type(spv::OpTypeStruct, valueType, u32)) : (store ? state.module.Type(spv::OpTypeVoid) : valueType);
-    const std::array<std::uint32_t, 7> key{components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), masksWrites ? 2u : reportsFault ? 1u : 0u, memory.idxen ? 1u : 0u};
+    const bool loadBarrier = !store && memory.coherent && CoherentLoadNeedsBarrier(state);
+    const std::array<std::uint32_t, 8> key{components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), masksWrites ? 2u : reportsFault ? 1u : 0u, memory.idxen ? 1u : 0u, loadBarrier ? 1u : 0u};
     auto function = state.formattedGpuBufferFunctions.find(key);
     if (function == state.formattedGpuBufferFunctions.end()) {
         const auto id = state.module.AllocateId();
@@ -1660,7 +1665,7 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
     const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
     const std::uint32_t previous = instruction.ArgumentCount() > 4u ? context.Arg(instruction, 4u) : 0u;
-    const bool preserveType2 = previous != 0u && !memory.lds && !GcnGuestShaders();
+    const bool preserveType2 = previous != 0u && !memory.ignoresPrevious && !GcnGuestShaders();
     return EmitValueOrDefaultIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), type, zero, [&] {
         const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u), preserveType2);
         const auto read = [&]() -> std::uint32_t {

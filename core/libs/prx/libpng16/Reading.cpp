@@ -1,4 +1,5 @@
 #include "prx/libpng16/include/Exports.hpp"
+#include "prx/libc/include/General.hpp"
 #include <png.h>
 
 extern "C" {
@@ -84,7 +85,13 @@ void APS5_VABI png_set_read_user_transform_fn_nid_postfix(png_structp png_ptr, p
 }
 
 int APS5_VABI png_sig_cmp_nid_postfix(png_const_bytep sig, size_t start, size_t num_to_check) {
-    return png_sig_cmp(sig, start, num_to_check);
+    if (num_to_check > 8) num_to_check = 8;
+    else if (num_to_check < 1) return png_sig_cmp(sig, start, num_to_check);
+    if (start > 7) return png_sig_cmp(sig, start, num_to_check);
+    if (start + num_to_check > 8) num_to_check = 8 - start;
+    png_byte local[8]{};
+    if (!GuestCopyIn_nid_no_patch(local + start, sig + start, num_to_check)) GuestFault_nid_no_patch(__func__);
+    return png_sig_cmp(local, start, num_to_check);
 }
 
 void APS5_VABI png_start_read_image_nid_postfix(png_structp png_ptr) {

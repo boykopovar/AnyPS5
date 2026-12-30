@@ -780,6 +780,7 @@ private:
 };
 
 bool expectBindlessTables = true;
+std::uint32_t tableLowBits = 0u;
 
 template <typename Visit>
 void ForEachSpirvInstruction(std::span<const std::uint32_t> words, Visit&& visit) {
@@ -953,7 +954,8 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
 
 template <std::size_t CodeWords>
 Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups, std::uint32_t threads, std::uint32_t waveSize, bool outputIntoTable = false) {
-    const auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    table[0] |= tableLowBits;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
     const auto output = outputIntoTable ? Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table))) : Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(table.begin(), table.end(), Srt.begin());
@@ -1014,7 +1016,8 @@ Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32
 
 template <std::size_t CodeWords>
 Outcome RunIndirectRecords(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups) {
-    const auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    table[0] |= tableLowBits;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
     const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(table.begin(), table.end(), Srt.begin());
@@ -1552,6 +1555,13 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     RequireRed(classes, 1, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "uint texels");
     RequireRed(classes, 2, Lanes, [](std::uint32_t x) { return static_cast<std::uint32_t>(SintTexels[x]); }, "sint texels");
     RequireRed(classes, 4, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "uint texels through a linear sampler");
+    for (tableLowBits = 1u; tableLowBits < 4u; ++tableLowBits) {
+        const auto with = "image table: a table V# with a base " + std::to_string(tableLowBits) + " bytes past a dword";
+        const auto unaligned = Run(device, TableCode, 6, Lanes, 64);
+        Require(!Faulted(unaligned), with + " faulted:\n" + unaligned.log);
+        Require(unaligned.words == classes.words, with + " was not read from the dword below");
+    }
+    tableLowBits = 0u;
 
     Keys[0] = 6;
     Keys[1] = 1000;
@@ -2481,6 +2491,13 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(indirect), "image table: a T# behind a pointer in its record faulted:\n" + indirect.log);
     Require(indirect.bindlessHeap || indirect.imageTableCount == 3u, "image table: T#s behind pointers in their records do not hold one element per distinct T# (" + std::to_string(indirect.imageTableCount) + ")");
     for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], std::string(names[2u - group]) + " texels of a T# behind a pointer in its record");
+    for (tableLowBits = 1u; tableLowBits < 4u; ++tableLowBits) {
+        const auto with = "image table: a record V# with a base " + std::to_string(tableLowBits) + " bytes past a dword";
+        const auto unaligned = RunIndirectRecords(device, IndirectRecordCode, 3);
+        Require(!Faulted(unaligned), with + " faulted:\n" + unaligned.log);
+        Require(unaligned.words == indirect.words, with + " was not read from the dword below");
+    }
+    tableLowBits = 0u;
 
     for (const auto& [code, what] : {std::pair{&IndirectRecordUnalignedCode, "a record pointer loaded"}, std::pair{&IndirectRecordUnalignedKeyCode, "a key loaded"}}) {
         const auto unaligned = RunIndirectRecords(device, *code, 3);
@@ -5822,7 +5839,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--mesh-pixel") == 0) {
-            if (!device->Target().mesh.has_value() || device->DeviceName().starts_with("llvmpipe")) {
+            if (!device->Target().mesh.has_value()) {
                 std::puts("mesh image table: skipped, the device has no mesh shader path for these programs");
                 return VulkanTestSkipped;
             }

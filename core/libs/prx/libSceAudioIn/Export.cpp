@@ -33,6 +33,14 @@
 #endif
 
 
+#ifdef ANYPS5_AUDIO_IN_TEST_CLOCK
+std::chrono::steady_clock::time_point defaultInputNow();
+#else
+static std::chrono::steady_clock::time_point defaultInputNow() {
+    return std::chrono::steady_clock::now();
+}
+#endif
+
 namespace {
 
 constexpr int AUDIO_IN_ERROR_VMIC_UNAVAILABLE = static_cast<int>(0x80260100);
@@ -192,7 +200,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
 
 void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
     if (!port.followsDefaultInput && !port.defaultOpenDeferred && !port.recoveredMuteState) return;
-    const auto now = Clock::now();
+    const auto now = defaultInputNow();
     const bool guardRecovery = port.device == 0 || port.recoveredMuteState.has_value();
     const auto muteState = guardRecovery ? HostAudioInMuteState_nid_no_patch() : 0;
     if ((muteState & 1u) != 0) return;
@@ -229,7 +237,7 @@ void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
         port.defaultOpenDeferred = false;
         if (guardRecovery) port.recoveredMuteState = opened.muteState;
     }
-    port.nextDefaultInputCheck = Clock::now() + DEFAULT_INPUT_CHECK;
+    port.nextDefaultInputCheck = defaultInputNow() + DEFAULT_INPUT_CHECK;
 }
 
 int findPort(int handle, Port** port) {
@@ -331,7 +339,7 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     const auto frameBytes = static_cast<std::uint32_t>(SDL_AUDIO_BITSIZE(format.format) / 8 * format.channels);
     const auto grain = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(1000000ull * len / freq));
     g_ports[slot] = {true, false, len, frameBytes, opened.device, grain, {}, g_mode, false, freq, format,
-        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput), !explicitDevice};
+        std::move(opened.defaultInput), defaultInputNow() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput), !explicitDevice};
     return static_cast<int>(HANDLE_BASE + slot);
 }
 

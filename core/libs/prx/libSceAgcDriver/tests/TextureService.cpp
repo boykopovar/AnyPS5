@@ -169,7 +169,7 @@ private:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
-            const auto selection = RequestedFixtureDeviceRequest();
+            const auto selection = library == nullptr ? FixtureDeviceRequest{} : RequestedFixtureDeviceRequest();
             int selectedRank = -1;
             std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
