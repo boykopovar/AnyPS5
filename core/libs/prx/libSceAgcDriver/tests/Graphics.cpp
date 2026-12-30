@@ -1406,7 +1406,13 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
         fan.userConfig[0x25b] = 0x4020;
         fan.userConfig[0x242] = 3;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
+        const auto lineStrip = AgcDriver::Graphics::DecodeState(fan);
+        Require(lineStrip.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP && lineStrip.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && lineStrip.stages.mesh, "a line-strip input did not decode as geometry");
+        const auto& lineStripMesh = *lineStrip.stages.mesh;
+        Require(lineStripMesh.inputPrimitive == 3 && lineStripMesh.primitivesPerGroup == 31 && lineStripMesh.verticesPerGroup == 32 && lineStripMesh.maxVertices == 256 && lineStripMesh.maxPrimitives == 192 && lineStripMesh.threadsPerGroup == 256 && lineStripMesh.esgsItemSize == 4, "line-strip subgroup assembly changed");
+        fan.userConfig[0x25b] = (1u << 9u) | 3u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
+        fan.userConfig[0x25b] = 0x4020;
     }
     {
         auto rect = makeState();
@@ -1787,6 +1793,8 @@ void NggVertexWorkgroupTests() {
     queue.userConfig[0x242] = 17;
     expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly");
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "unsupported geometry input or output assembly");
+    queue.userConfig[0x242] = 3;
+    expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly (VGT_PRIMITIVE_TYPE=3 ");
 }
 
 constexpr std::array<std::uint8_t, 8> IdentityExports{0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
@@ -17841,6 +17849,14 @@ void compactListRestartTests() {
     Require(CompactListRestart(std::as_writable_bytes(std::span(restartOnly)), 2, 3) == 0, "a draw of only restart indices kept an index");
 }
 
+void meshStripRestartTableTests() {
+    using AgcDriver::Graphics::MeshStripRestartTable;
+    const std::array<std::uint16_t, 6> lines{0, 1, 2, 0xffff, 3, 4};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(lines)), 2, 2) == std::vector<std::uint32_t>{6, 0, 0, 0, 4, 4, 4, 0, 1, 2, 2, 2, 3}, "the lines after a restart in a line strip are numbered wrong");
+    const std::array<std::uint32_t, 8> triangles{0, 1, 2, 3, 0xffffffffu, 4, 5, 6};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(triangles)), 4, 3) == std::vector<std::uint32_t>{8, 0, 0, 0, 0, 5, 5, 5, 5, 0, 1, 2, 2, 2, 2, 3, 3}, "the triangles after a restart in a triangle strip are numbered wrong");
+}
+
 void storeAtFlipTests() {
     using AgcDriver::Graphics::StorageTexture;
     Require(!StorageTexture::StoreAtFlipRequested(nullptr), "an unset APS5_STORE_AT_FLIP stored at each flip");
@@ -22630,6 +22646,7 @@ int main(int argc, char** argv) {
         highestDrawIndexTests();
         drawIndexRangeTests();
         compactListRestartTests();
+        meshStripRestartTableTests();
         storeAtFlipTests();
         storeAtLabelTests();
         nullVertexDescriptorTests();

@@ -905,7 +905,7 @@ inline std::vector<std::uint32_t> RestartPositions(std::span<const std::byte> in
     return restarts;
 }
 
-inline std::vector<std::uint32_t> MeshStripRestartTable(std::span<const std::byte> indices, std::uint32_t indexSize) {
+inline std::vector<std::uint32_t> MeshStripRestartTable(std::span<const std::byte> indices, std::uint32_t indexSize, std::uint32_t primitiveSize) {
     auto restarts = RestartPositions(indices, indexSize);
     if (restarts.empty()) return {};
     const auto length = static_cast<std::uint32_t>(indices.size() / indexSize);
@@ -915,7 +915,7 @@ inline std::vector<std::uint32_t> MeshStripRestartTable(std::span<const std::byt
     std::uint32_t begin = 0;
     std::uint32_t primitives = 0;
     for (const auto end : restarts) {
-        const auto complete = std::max(end - begin, 2u) - 2u;
+        const auto complete = std::max(end - begin, primitiveSize - 1u) - (primitiveSize - 1u);
         for (auto position = begin; position < end; ++position) {
             table[1u + position] = begin;
             table[1u + length + position] = primitives + std::min(position - begin, complete);

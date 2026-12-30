@@ -40,6 +40,7 @@ public:
     static std::uint64_t PostponedSaves();
     static std::uint64_t LoadedBytes();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
+    static bool StopsGrowing(std::uint32_t vendorID, std::uint64_t dataBytes);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
 
     friend struct PipelineCacheTestAccess;
