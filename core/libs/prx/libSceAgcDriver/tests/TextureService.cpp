@@ -829,6 +829,8 @@ public:
         resolution.address = prepared.address;
         resolution.bytes = prepared.bytes;
         resolution.generation = prepared.generation;
+        if (storage.contains(image)) resolution.storageImage = StorageImage(image);
+        resolution.externalImage = external.contains(image);
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
         if (keyed.contains(image)) {
@@ -872,6 +874,7 @@ public:
     static constexpr std::uint64_t Keys(std::uint32_t image) { return (std::uint64_t{1} << 62u) + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
     long References(std::uint32_t image) const { return owners.at(image).use_count(); }
 
+    static VkImage StorageImage(std::uint32_t image) { return reinterpret_cast<VkImage>(std::uintptr_t{image} + 1u); }
     void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
         unmapAddress = address;
         unmapBytes = bytes;
@@ -903,6 +906,8 @@ public:
     std::set<std::uint32_t> reused;
     std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> placed;
     std::set<std::uint32_t> dcc;
+    std::set<std::uint32_t> storage;
+    std::set<std::uint32_t> external;
     std::map<std::uint32_t, std::uint32_t> variants;
     std::set<std::pair<std::uint32_t, std::uint32_t>> refusedSamplers;
     std::optional<std::uint64_t> producer;
@@ -4991,6 +4996,8 @@ void sharedBudgetTests(const Device& device) {
     Fixture fixture(device);
     fixture.records[7].image = 0u;
     fixture.write(7u, false);
+    fixture.resolver->storage = {0u};
+    fixture.resolver->external = {1u};
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::uint64_t live = 8u * TextureService::PageBytes;
@@ -5013,6 +5020,9 @@ void sharedBudgetTests(const Device& device) {
     draw(recent, 7u);
     const auto before = service.Totals();
     Require(before.entries == 8u && before.pinnedBytes == 7u * TextureService::PageBytes, "the two keys did not share an image");
+    std::vector<std::pair<VkImage, bool>> reachable;
+    const std::vector<std::pair<VkImage, bool>> shared{{TestResolver::StorageImage(0u), false}};
+    Require(!service.AppendStorageImages(reachable) && reachable == shared, "the heap did not list its storage image once or missed its external image");
     live = 6u * TextureService::PageBytes;
     service.Revalidate(recorder);
     const auto trimmed = service.Totals();
@@ -5027,6 +5037,8 @@ void sharedBudgetTests(const Device& device) {
     service.Revalidate(recorder);
     const auto empty = service.Totals();
     Require(empty.pinnedBytes == 0u && empty.entries == 0u && empty.evicted == 8u, "an idle shared image could not be reclaimed with its last key");
+    reachable.clear();
+    Require(service.AppendStorageImages(reachable) && reachable.empty(), "an empty heap still lists an image");
     recorder.Sync();
     service.Publish(recorder);
 }

@@ -204,8 +204,8 @@ int main() {
         const auto rows = Rows();
         Require(rows.size() == Threads, "f32 nan source positions: the row table does not fill the workgroup");
         std::size_t failures = 0;
-        const bool expected = device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
-        Require(device->Target().inlineNanRepairs == expected, "f32 nan source positions: only NVIDIA's proprietary driver without APS5_SPLIT_NAN_REPAIRS keeps NaN repairs inline");
+        const bool expected = (device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY || device->DriverId() == VK_DRIVER_ID_AMD_PROPRIETARY) && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
+        Require(device->Target().inlineNanRepairs == expected, "f32 nan source positions: only NVIDIA's and AMD's proprietary drivers without APS5_SPLIT_NAN_REPAIRS keep NaN repairs inline");
         for (const bool inlined : {false, true}) {
             for (const bool fused : {false, true}) {
                 if (!fused && device->Target().fusedExactArithmetic) continue;

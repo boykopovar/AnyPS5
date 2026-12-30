@@ -3447,6 +3447,7 @@ VkQueryPool Recorder::timingQueries(const Batch& batch, std::size_t index) {
 }
 
 std::uint32_t Recorder::beginTiming(std::uint64_t key, bool insidePass) {
+    if (!context.queueTimestamps) return NoTiming;
     const bool full = open->classTimed;
     if (!full && !(key == BatchTimingKey && BatchStampsEnabled())) return NoTiming;
     const auto commands = open->commands;
