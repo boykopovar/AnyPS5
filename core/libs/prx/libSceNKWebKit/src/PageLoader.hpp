@@ -62,17 +62,20 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
+#include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
 #include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -94,7 +97,7 @@ struct WebProcess {
     ~WebProcess();
 
     bool launched = false;
-    bool running = false;
+    std::atomic<bool> running = false;
     std::int32_t identifier = 0;
     Retained<Object> context;
     std::vector<Page*> pages;
@@ -108,7 +111,7 @@ struct WebProcess {
     std::deque<std::function<void()>> waitingMessages;
 
     void DidAnswerSynchronousMessage();
-    std::uint64_t Ask(Answer answer);
+    std::optional<std::uint64_t> Ask(Answer& answer);
     void AnswerQuestion(std::uint64_t question);
     void AnswerOpenQuestions();
     void End();
@@ -117,6 +120,7 @@ struct WebProcess {
     }
 
 private:
+    std::mutex questionsMutex;
     std::map<std::uint64_t, Answer> openQuestions;
     std::uint64_t lastQuestion = 0;
 };
@@ -126,20 +130,29 @@ struct DocumentLoad {
     std::string url;
     std::optional<std::string> unreachableURL;
     std::string mimeType;
-    std::optional<std::u16string> title;
-    bool usesDefaultEncoding = false;
-    bool isReadAtEnd = false;
-    bool isEmpty = false;
+    DocumentSource source;
+    DocumentSettings settings;
+    LoadedDocument content;
     bool usesNetwork = false;
     bool reloadsCurrentItem = false;
     Retained<BackForwardListItem> targetItem;
     bool isFirstPageOfProcess = false;
+    bool isBlobOfShownDocument = false;
 
     bool IsAlternate() const { return unreachableURL && !unreachableURL->empty(); }
 };
 
 class PageLoader {
 public:
+    struct AskedDocument {
+        std::shared_ptr<const DocumentLoad> load;
+        std::shared_ptr<const DocumentLoad> provisionalLoad;
+        DecodedDocument emptyDocument;
+        bool hasUserStyle = false;
+    };
+
+    using DocumentAnswer = std::function<void(bool isFromWebPage, const AskedDocument& document)>;
+
     PageLoader(Page& page, std::shared_ptr<WebProcess> process);
     PageLoader(const PageLoader&) = delete;
     PageLoader& operator=(const PageLoader&) = delete;
@@ -162,7 +175,12 @@ public:
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
+    static void RequireTextDocument(const DocumentLoad& document, bool hasUserStyle, const char* function);
     void AskWebPage(WebProcess::Answer answer, bool endsWithCommit);
+    void AskForDocument(const PageLoader* shown, DocumentAnswer answer, bool endsWithCommit);
+    bool HasReadableWebPage() const;
+    const DocumentLoad* ShownDocument() const { return link->document.get(); }
+    bool HasUserStyle() const;
     void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
@@ -184,7 +202,35 @@ private:
     using Message = std::function<void(PageLoader&)>;
 
     struct Link {
+        explicit Link(Page* page) : page(page) {}
+
         Page* page;
+        Load document;
+        DecodedDocument emptyDocument;
+        std::size_t messageHolds = 0;
+        std::deque<std::function<void()>> heldMessages;
+        std::size_t pendingDeliveries = 0;
+        std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
+        std::uint64_t lastPresentationTimer = 0;
+        std::atomic<std::size_t> waitingTasks = 0;
+
+        static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
+        static void Release(const std::shared_ptr<Link>& link);
+        void ForgetDocuments();
+        void DeliverHeldMessage();
+        void Present();
+        void EndPresentation();
+    };
+
+    class MessageHold {
+    public:
+        explicit MessageHold(std::vector<std::shared_ptr<Link>> links);
+        MessageHold(const MessageHold&) = delete;
+        MessageHold& operator=(const MessageHold&) = delete;
+        ~MessageHold() noexcept(false);
+
+    private:
+        std::vector<std::shared_ptr<Link>> links;
     };
 
     struct Question {
@@ -193,29 +239,36 @@ private:
         bool endsWithCommit;
     };
 
+    DocumentSettings documentSettings() const;
     bool hasRunningProcess() const;
+    std::shared_ptr<WebProcess> replaceProcess(std::shared_ptr<WebProcess> next);
+    void dispatchInOrder(std::function<void()> message);
+    void runInOrder(std::function<void()> task);
     std::function<void()> deliveryOf(Message message) const;
     void post(Message message);
+    void dispatchToWebPage(std::function<void()> message);
     void postToWebPage(Message message);
     void postToWebPageByWayOfNetworkProcess(Message message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
     void endQuestions();
     void endQuestionsWithCommit();
-    Load readLoad(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
+    Load loadOfData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
+    static Message startOf(const Load& load, const std::string& address, const char* function);
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
     void resetStateAfterProcessExited();
     static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
-    bool swapsProcess(const std::string& address) const;
+    bool swapsProcess(const DocumentLoad& load) const;
+    void requireNoProcessSwap(const DocumentLoad& load) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
     void askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const;
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
-    void didCreateMainFrame(bool isFocused);
+    void didCreateMainFrame(bool isFocused, const std::u16string& defaultEncoding);
     void decidePolicyForNavigationAction(const Load& load);
     void didStartProgress();
     void didFinishProgress();
@@ -226,7 +279,6 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
-    void didPresent();
     void endPresentation();
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(bool cancelled);
@@ -263,16 +315,14 @@ private:
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;
+    std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
-    std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
-    std::uint64_t lastPresentationTimer = 0;
     bool isHandlingFailedLoad = false;
     bool isLoadingAlternateHTMLForFailedLoad = false;
 
     Load policyLoad;
     Load provisionalLoad;
-    Load documentLoad;
     Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
     bool webPageReloads = false;

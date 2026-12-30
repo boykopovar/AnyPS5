@@ -15,6 +15,7 @@ static int InterceptPoll(pollfd* descriptors, nfds_t count, int timeout);
 #undef poll
 #endif
 #include <future>
+#include <map>
 #include <source_location>
 
 static void Require(bool value, const std::source_location location = std::source_location::current()) {
@@ -277,6 +278,112 @@ static void CheckShortTimeout() {
     Require(sceNetEpollDestroy(epoll) == 0 && sceNetSocketClose(receiver) == 0 && sceNetSocketClose(sender) == 0);
 }
 
+static void CompleteLookup(int resolver) {
+    std::uint32_t address = 0;
+    Require(sceNetResolverStartNtoa(resolver, "127.0.0.1", &address, 0, 0, 1) == 0 && address == 0x0100007f);
+}
+
+static void CheckLookupRotation(int resolverCount, int socketCount) {
+    constexpr std::uint32_t LookupEvents = 0x10001;
+    const int epoll = sceNetEpollCreate("lookup rotation", 0);
+    const int sender = Socket();
+    Require(epoll >= 0);
+    std::vector<int> receivers;
+    for (int index = 0; index < socketCount; ++index) {
+        receivers.push_back(Socket());
+        Send(sender, Bind(receivers.back()));
+        Register(epoll, receivers.back(), 1, OldData);
+    }
+    std::vector<NetEpollEvent> arrived(static_cast<std::size_t>(std::max(socketCount, 1)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (socketCount != 0 && sceNetEpollWait(epoll, arrived.data(), socketCount, 1000000) != socketCount) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::vector<int> resolvers;
+    for (int index = 0; index < resolverCount; ++index) {
+        resolvers.push_back(sceNetResolverCreate("lookup rotation", 0, 0));
+        Require(resolvers.back() >= 0);
+        Register(epoll, resolvers.back(), 1, NewData);
+    }
+    const int total = resolverCount + socketCount;
+    constexpr int Rounds = 6;
+    bool even = true;
+    for (int capacity = 1; capacity <= total; ++capacity) {
+        std::map<int, int> reports;
+        for (int wait = 0; wait < Rounds * total; ++wait) {
+            for (const int resolver : resolvers) CompleteLookup(resolver);
+            std::vector<NetEpollEvent> events(static_cast<std::size_t>(capacity));
+            const int count = sceNetEpollWait(epoll, events.data(), capacity, 1000000);
+            for (int index = 0; index < count; ++index) {
+                const int descriptor = static_cast<int>(events[index].ident);
+                const bool lookup = std::ranges::find(resolvers, descriptor) != resolvers.end();
+                CheckEvent(events[index], descriptor, lookup ? NewData : OldData, lookup ? LookupEvents : 1);
+                ++reports[descriptor];
+            }
+        }
+        for (const auto& descriptors : {resolvers, receivers}) {
+            for (const int descriptor : descriptors) {
+                if (reports[descriptor] == Rounds * capacity) continue;
+                std::fprintf(stderr, "%d ready, maxevents %d: descriptor %d reported %d times in %d waits, not %d\n",
+                    total, capacity, descriptor, reports[descriptor], Rounds * total, Rounds * capacity);
+                even = false;
+            }
+        }
+    }
+    Require(even);
+    Require(sceNetEpollDestroy(epoll) == 0 && sceNetSocketClose(sender) == 0);
+    for (const int resolver : resolvers) Require(sceNetResolverDestroy(resolver) == 0);
+    for (const int receiver : receivers) Require(sceNetSocketClose(receiver) == 0);
+}
+
+static void CheckUnreportedLookupStays() {
+    const std::array resolvers{sceNetResolverCreate("kept lookup", 0, 0), sceNetResolverCreate("kept lookup", 0, 0)};
+    const int epoll = sceNetEpollCreate("kept lookup", 0);
+    Require(epoll >= 0);
+    for (const int resolver : resolvers) {
+        Register(epoll, resolver, 1, NewData);
+        CompleteLookup(resolver);
+    }
+    NetEpollEvent first{};
+    NetEpollEvent second{};
+    NetEpollEvent none{};
+    Require(sceNetEpollWait(epoll, &first, 1, 0) == 1 && sceNetEpollWait(epoll, &second, 1, 0) == 1);
+    Require(std::minmax(first.ident, second.ident) == std::minmax<std::uint64_t>(resolvers[0], resolvers[1]) && first.ident != second.ident);
+    Require(sceNetEpollWait(epoll, &none, 1, 0) == 0);
+    Require(sceNetEpollDestroy(epoll) == 0);
+    for (const int resolver : resolvers) Require(sceNetResolverDestroy(resolver) == 0);
+}
+
+static void CheckLookupDuringPoll(bool remove) {
+    const int idle = Socket();
+    const int resolver = sceNetResolverCreate("lookup during poll", 0, 0);
+    const int epoll = sceNetEpollCreate("lookup during poll", 0);
+    Require(resolver >= 0 && epoll >= 0);
+    Register(epoll, idle, 1, OldData);
+    Register(epoll, resolver, 1, NewData);
+    if (remove) CompleteLookup(resolver);
+    std::promise<void> release;
+    PollGate gate{{}, release.get_future()};
+    auto arrived = gate.arrived.get_future();
+    pollGate.store(&gate);
+    auto waiter = std::async(std::launch::async, [epoll] {
+        WaitResult result;
+        result.count = sceNetEpollWait(epoll, &result.event, 1, 0);
+        return result;
+    });
+    Require(arrived.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    Require(gate.result == 0);
+    if (remove) Require(sceNetEpollControl(epoll, 3, resolver, nullptr) == 0);
+    else CompleteLookup(resolver);
+    release.set_value();
+    Require(waiter.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto result = waiter.get();
+    Require(result.count == (remove ? 0 : 1));
+    if (!remove) CheckEvent(result.event, resolver, NewData, 0x10001);
+    Require(sceNetEpollDestroy(epoll) == 0 && sceNetResolverDestroy(resolver) == 0 && sceNetSocketClose(idle) == 0);
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     Require(sceNetInit_nid_postfix() == 0);
@@ -285,6 +392,12 @@ int main(int argc, char** argv) {
         else if (std::string(argv[1]) == "control") CheckControl();
         else if (std::string(argv[1]) == "fairness") CheckFairness();
         else if (std::string(argv[1]) == "short-timeout") CheckShortTimeout();
+        else if (std::string(argv[1]) == "lookups") CheckLookupRotation(2, 0);
+        else if (std::string(argv[1]) == "lookup-and-socket") CheckLookupRotation(1, 1);
+        else if (std::string(argv[1]) == "lookups-and-sockets") CheckLookupRotation(3, 2);
+        else if (std::string(argv[1]) == "unreported-lookup") CheckUnreportedLookupStays();
+        else if (std::string(argv[1]) == "lookup-during-poll") CheckLookupDuringPoll(false);
+        else if (std::string(argv[1]) == "removed-during-poll") CheckLookupDuringPoll(true);
         else CheckWait(argv[1]);
     }
     std::printf("epoll lifetime %s: 3 rounds passed\n", argv[1]);
