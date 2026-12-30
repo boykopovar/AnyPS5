@@ -12044,6 +12044,10 @@ ImportChangeOverlap ImportChangesOverlap(std::uint64_t importSetAfter, bool chec
     return ImportChangeOverlap::Disjoint;
 }
 
+void NoteImportChangeForTests(std::uint64_t begin, std::uint64_t end, bool retired) {
+    recordImportChange(begin, end, retired);
+}
+
 void SetDeviceLocalFullForTests(bool full) {
     deviceLocalFullForTests.store(full, std::memory_order_relaxed);
 }
