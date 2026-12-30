@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -699,7 +700,8 @@ private:
         if (frames.empty() || cancelledLoop(frames.front().epoch)) return false;
         const auto& front = frames.front();
         if (paused && video.current && video.current->epoch >= minEpoch) return false;
-        if (front.epoch > clockEpoch) {
+        const bool firstPicture = front.epoch > clockEpoch;
+        if (firstPicture) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
@@ -714,7 +716,8 @@ private:
             const auto now = presentationClock.Now();
             const double syncTolerance = static_cast<double>(frameDuration()) * 0.75;
             if (synced && static_cast<double>(front.info.timestamp) > now + syncTolerance) return false;
-            while (frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
+            const bool atSeekTarget = firstPicture && front.info.timestamp < front.skipBefore && std::floor(now) == static_cast<double>(front.skipBefore);
+            while (!atSeekTarget && frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
         }
         present(video, info);
         presented = true;
