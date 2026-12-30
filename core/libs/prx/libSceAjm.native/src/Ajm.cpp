@@ -2001,8 +2001,9 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         if (!inBuf.empty()) input.Copy(0, inBuf.data(), inBuf.size());
         std::vector<std::uint8_t> outBuf(outCapacity * frameBytes);
         std::uint8_t* outPtr = outBuf.data();
-        const std::uint8_t* inPtr = inFrames > 0 ? inBuf.data() : nullptr;
-        const int converted = swr_convert(instance.srcSwr, &outPtr, static_cast<int>(outCapacity), inFrames > 0 ? &inPtr : nullptr, static_cast<int>(inFrames));
+        const std::uint8_t empty = 0;
+        const std::uint8_t* inPtr = inBuf.empty() ? &empty : inBuf.data();
+        const int converted = swr_convert(instance.srcSwr, &outPtr, static_cast<int>(outCapacity), job.inputCount == 0 ? nullptr : &inPtr, static_cast<int>(inFrames));
         if (converted < 0) {
             result |= AJM_RESULT_CODEC_ERROR;
         } else {
