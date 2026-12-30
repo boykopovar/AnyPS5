@@ -423,6 +423,8 @@ struct ResidentStatistics {
 ResidentStatistics ResidentCounts();
 using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
 void SetResidentCopyHookForTests(ResidentCopyHook hook);
+using MirrorPublishHook = void (*)(bool picked);
+void SetMirrorPublishHookForTests(MirrorPublishHook hook);
 
 bool ResidentDeferEnabled();
 bool ResidentOwedAny();
