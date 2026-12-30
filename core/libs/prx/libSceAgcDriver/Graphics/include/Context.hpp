@@ -421,6 +421,7 @@ struct Context {
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
     bool staticSampleMaskStopsShading = true;
     bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
     bool imageViewMinLodExtension = false;
