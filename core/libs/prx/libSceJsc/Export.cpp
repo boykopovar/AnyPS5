@@ -123,6 +123,7 @@ std::unique_ptr<GuestJSString> Decode(const char* text) {
             result->characters.push_back(static_cast<std::uint16_t>(0xDC00 + (supplementary & 0x3FF)));
         } else result->characters.push_back(static_cast<std::uint16_t>(codepoint));
     }
+    result->is8Bit = ascii;
     if (result->nullString) result->characters.clear();
     else if (!ascii && !GuestJSStringValidLength<char16_t>(result->characters.size())) throw std::length_error("JSString: UTF-16 length above the string limit");
     result->characters.push_back(0);

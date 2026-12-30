@@ -81,10 +81,10 @@ OpaqueJSStringPtr Create(StringImpl* impl) {
         if (!Readable(impl, sizeof(state)) || !GuestCopyIn_nid_no_patch(&state, impl, sizeof(state)))
             throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String implementation");
     }
-    if (!GuestJSStringValidLength<char16_t>(state.length))
+    const bool is8Bit = (state.hashAndFlags & 4) != 0;
+    if (!(is8Bit ? GuestJSStringValidLength<char8_t>(state.length) : GuestJSStringValidLength<char16_t>(state.length)))
         throw std::length_error("OpaqueJSString::tryCreate: length above the string limit");
     if (state.length && !state.data) throw std::invalid_argument("null WTF::String storage");
-    const bool is8Bit = (state.hashAndFlags & 4) != 0;
     const std::size_t bytes = static_cast<std::size_t>(state.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
     std::vector<std::uint8_t> characters;
     if (bytes != 0) {
@@ -96,6 +96,7 @@ OpaqueJSStringPtr Create(StringImpl* impl) {
             throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String characters");
     }
     auto result = std::make_unique<GuestJSString>();
+    result->is8Bit = is8Bit;
     if (is8Bit) {
         result->characters.assign(characters.begin(), characters.end());
     } else {
@@ -109,6 +110,30 @@ OpaqueJSStringPtr Create(StringImpl* impl) {
 }
 
 extern "C" {
+
+String APS5_VABI _ZNK14OpaqueJSString6stringEv(const GuestJSString* self) {
+    const ErrnoGuard savedErrno;
+    if (!Readable(self, sizeof(GuestJSString))) GuestFault_nid_no_patch(__func__);
+    if (self->nullString) return String();
+    if (self->characters.empty()) throw std::invalid_argument("OpaqueJSString::string: missing terminator");
+    const std::size_t length = self->characters.size() - 1;
+    const bool is8Bit = self->is8Bit;
+    if (!(is8Bit ? GuestJSStringValidLength<char8_t>(length) : GuestJSStringValidLength<char16_t>(length)))
+        throw std::length_error("OpaqueJSString::string: length above the string limit");
+    if (!length) return String(NKWebKit::WtfAbi::EmptyStringImpl());
+    const auto* source = self->characters.data();
+    const std::size_t bytes = length * sizeof(*source);
+    if (!Readable(source, bytes)) GuestFault_nid_no_patch(__func__);
+    void* data = nullptr;
+    String result(NKWebKit::WtfAbi::CreateUninitialized(static_cast<unsigned>(length), is8Bit, data));
+    if (is8Bit) {
+        auto* characters = static_cast<std::uint8_t*>(data);
+        for (std::size_t i = 0; i < length; ++i) characters[i] = static_cast<std::uint8_t>(source[i]);
+    } else if (!GuestCopyIn_nid_no_patch(data, source, bytes)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return result;
+}
 
 OpaqueJSStringPtr APS5_VABI _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(const String* string) {
     if (!string) throw std::invalid_argument("null WTF::String");

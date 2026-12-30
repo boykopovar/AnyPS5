@@ -12,6 +12,7 @@ struct GuestJSString {
     std::atomic<std::uint32_t> references{1};
     std::vector<std::uint16_t> characters;
     bool nullString = false;
+    bool is8Bit = false;
 };
 
 template<typename Unit> constexpr bool GuestJSStringValidLength(std::size_t length) {

@@ -3592,7 +3592,6 @@ int APS5_VABI _ZN9Inspector34ApplicationCacheFrontendDispatcherdlEPv();
 int APS5_VABI _ZN9Inspector34ApplicationCacheFrontendDispatchernaEm();
 int APS5_VABI _ZN9Inspector34ApplicationCacheFrontendDispatchernwEm();
 int APS5_VABI _ZN9Inspector34createScriptCallStackFromExceptionEPN3JSC14JSGlobalObjectEPNS0_9ExceptionEm();
-int APS5_VABI _ZNK14OpaqueJSString6stringEv();
 int APS5_VABI _ZNK3JSC10CodeOrigin4dumpERN3WTF11PrintStreamE();
 int APS5_VABI _ZNK3JSC10JSFunction10sourceCodeEv();
 int APS5_VABI _ZNK3JSC10JSFunction23isHostFunctionNonInlineEv();

@@ -1,8 +1,10 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceJsc/include/Api.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstdint>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,7 +97,73 @@ static void MutatingReadHook(std::uintptr_t address, std::size_t) {
     g_mutatedImpl.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
 }
 
+static void ExpectCopy(const String& copy, std::u16string_view expected, bool latin1) {
+    Require(copy.impl && copy.impl->length == expected.size());
+    Require(copy.impl->refCount == 2);
+    Require(((copy.impl->hashAndFlags & 4) != 0) == latin1);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto unit = latin1 ? static_cast<const unsigned char*>(copy.impl->data)[i] : static_cast<const char16_t*>(copy.impl->data)[i];
+        Require(unit == expected[i]);
+    }
+}
+
+static void CheckIsolatedCopy(NKWebKit::OpaqueJSStringPtr source, std::u16string_view expected, bool latin1) {
+    Expect(source.ptr, expected);
+    const String first = _ZNK14OpaqueJSString6stringEv(source.ptr);
+    const String second = _ZNK14OpaqueJSString6stringEv(source.ptr);
+    Expect(source.ptr, expected);
+    ExpectCopy(first, expected, latin1);
+    ExpectCopy(second, expected, latin1);
+    Require(first.impl != second.impl && first.impl->data != second.impl->data);
+    Require(first.impl->data != source.ptr->characters.data() && second.impl->data != source.ptr->characters.data());
+
+    source.ptr->characters[0] = '!';
+    JSStringRelease_nid_postfix(source.ptr);
+    source.ptr = nullptr;
+    ExpectCopy(first, expected, latin1);
+    ExpectCopy(second, expected, latin1);
+}
+
+static void CheckString() {
+    {
+        const String latin1 = Latin1(std::string_view("a\0\xe9", 3));
+        CheckIsolatedCopy(_ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&latin1), std::u16string_view(u"a\0\u00e9", 3), true);
+    }
+    {
+        String wide = UTF16(u"caf\u00e9");
+        CheckIsolatedCopy(_ZN14OpaqueJSString9tryCreateEON3WTF6StringE(&wide), u"caf\u00e9", false);
+        Require(!wide.impl);
+    }
+    CheckIsolatedCopy(NKWebKit::OpaqueJSStringPtr(JSStringCreateWithUTF8CString_nid_postfix("abc")), u"abc", true);
+    CheckIsolatedCopy(NKWebKit::OpaqueJSStringPtr(JSStringCreateWithUTF8CString_nid_postfix("caf\xc3\xa9")), u"caf\u00e9", false);
+    {
+        constexpr std::uint16_t units[] = {0x41, 0, 0xd800, 0x42, 0xdc00};
+        constexpr char16_t expected[] = {u'A', 0, 0xd800, u'B', 0xdc00};
+        CheckIsolatedCopy(NKWebKit::OpaqueJSStringPtr(JSStringCreateWithCharacters_nid_postfix(units, 5)), {expected, 5}, false);
+    }
+    {
+        const std::uint16_t terminator = 0;
+        NKWebKit::OpaqueJSStringPtr nullString(JSStringCreateWithCharacters_nid_postfix(nullptr, 0));
+        Require(nullString.ptr && nullString.ptr->nullString);
+        Require(!_ZNK14OpaqueJSString6stringEv(nullString.ptr).impl);
+        NKWebKit::OpaqueJSStringPtr empty(JSStringCreateWithCharacters_nid_postfix(&terminator, 0));
+        Expect(empty.ptr, u"");
+        const String copy = _ZNK14OpaqueJSString6stringEv(empty.ptr);
+        Require(copy.impl && copy.impl->length == 0 && copy.impl == Latin1("").impl);
+    }
+    for (const GuestJSString* handle : {static_cast<const GuestJSString*>(nullptr), reinterpret_cast<const GuestJSString*>(std::uintptr_t{0x10})}) {
+        bool threw = false;
+        try {
+            _ZNK14OpaqueJSString6stringEv(handle);
+        } catch (const GuestFaultError&) {
+            threw = true;
+        }
+        Require(threw);
+    }
+}
+
 int main() {
+    CheckString();
     {
         String null;
         Require(!_ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&null).ptr);

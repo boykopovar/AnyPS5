@@ -135,6 +135,7 @@ void APS5_VABI JSWeakRelease(NKWebKit::JSContextGroupRef group, NKWebKit::JSWeak
 void APS5_VABI JSWeakRetain(NKWebKit::JSContextGroupRef group, NKWebKit::JSWeakRef weak);
 void APS5_VABI _ZN13OpaqueJSClassD1Ev(NKWebKit::OpaqueJSClass* self);
 void APS5_VABI _ZN13OpaqueJSClassD2Ev(NKWebKit::OpaqueJSClass* self);
+NKWebKit::WtfAbi::String APS5_VABI _ZNK14OpaqueJSString6stringEv(const GuestJSString* self);
 void APS5_VABI _ZN14OpaqueJSStringD1Ev(GuestJSString* self);
 void APS5_VABI _ZN14OpaqueJSStringD2Ev(GuestJSString* self);
 NKWebKit::OpaqueJSStringPtr APS5_VABI _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(const NKWebKit::WtfAbi::String* string);

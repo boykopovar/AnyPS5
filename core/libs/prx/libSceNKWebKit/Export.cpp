@@ -19849,10 +19849,6 @@ int APS5_VABI _ZN9Inspector34createScriptCallStackFromExceptionEPN3JSC14JSGlobal
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK14OpaqueJSString6stringEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK3JSC10CodeOrigin4dumpERN3WTF11PrintStreamE() {
     NotImplemented_nid_no_patch(__func__);
 }
