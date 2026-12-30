@@ -3,9 +3,12 @@
 #include "prx/libSceHttp2/include/Http2.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -82,10 +85,27 @@ struct Settings {
     int cookieBox = 0;
 };
 
-struct Capacity {
+class Capacity {
+public:
     explicit Capacity(int maximum) : maximum(maximum) {}
+    bool Acquire(std::chrono::milliseconds patience) {
+        std::unique_lock lock(mutex);
+        if (!changed.wait_for(lock, patience, [&] { return active < maximum; })) return false;
+        ++active;
+        return true;
+    }
+    void Release() {
+        {
+            std::lock_guard lock(mutex);
+            --active;
+        }
+        changed.notify_one();
+    }
     const int maximum;
-    std::atomic<int> active{0};
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    int active = 0;
 };
 
 class Request {

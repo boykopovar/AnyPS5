@@ -1,0 +1,20 @@
+# libSceHttp2
+
+## change [libSceHttp2 error paths]
+
+- [libSceHttp2 error paths](../../../core/libs/prx/libSceHttp2/Transport.cpp) - these throw, as their console codes are not implemented: lookup failures, the unmeasured deadlines below, other `sceSslConnect` results, protocol failures, malformed inputs, other calls on a request during an operation and an expired wait for a connection slot. The seven handshake failures a PS5 payload measured against loopback TLS servers pass through unchanged: 0x8095F00B, 0x8095F00C, 0x8095F00D, 0x8095F010, 0x8095170D for a peer that closes, 0x80410136 for one that resets and 0x80951D78 for a reply that is not TLS; [#11922](https://github.com/boykopovar/AnyPS5/pull/11922) lists each case. After a failed send `sceHttp2GetStatusCode` returns 0 and stores 0, the content length and read calls return 0x817B1065, and another send returns the same error.
+
+## change [libSceHttp2 TLS settings]
+
+- [libSceHttp2 TLS settings](../../../core/libs/prx/libSceHttp2/Export.cpp) - minimum SSL versions outside 2 to 5 and flags outside `0x3d` throw. SSL callbacks use the verification adapter described below. Supported certificate-check bits follow SharpProspero and use libSceSsl's TLS 1.2 backend and CA context; native defaults and error translation are unverified. An SSL callback on a context throws. Settings become immutable when transport is created. Zero timeout values and negative resolve retries throw; a failed lookup is retried up to the set count. Host HTTP allocations are not charged to the context pool, so `sceHttp2GetMemoryPoolStats` reports a live context's pool size with zero peak and current use. PPSA01494, PPSA30839 and PPSA31162 read them for logging without checking the result and stopped at startup while it threw.
+
+## change [sceHttp2SetConnectionWaitTimeOut]
+
+- [sceHttp2SetConnectionWaitTimeOut](../../../core/libs/prx/libSceHttp2/Export.cpp) (libSceHttp2) - an expired wait throws, as its console result is unknown, and 0 throws where [KytyPS5](https://github.com/KytyPS5/KytyPS5/blob/6fd43ac65264468c7279a578a998b0f7c59af7f4/src/libs/libNet.cpp#L1183-L1196) stores it. A send past the context's request maximum waits for a connection to end, up to this timeout or the overall one (0x817B1068) if that comes first; an abort or delete ends the wait. Not measured: the 30 s default, that a console waits here, and which of several waiting requests goes first. Closes when: a PS5 payload records a send past the maximum and its expired wait
+
+## add Functional
+
+- [libSceHttp2 option setters on other handles](../../../core/libs/prx/libSceHttp2/Export.cpp) (libSceHttp2) - every option setter returns 0x817B1100 for a cookie box id, and all but the SSL ones do for a context id. Measured on a PS5 (firmware 13.60) for `sceHttp2SetStripGZIPHeadersEnabled` on a context only; the setters of the 13.42 module return that code for both kinds ([#10536](https://github.com/boykopovar/AnyPS5/pull/10536)). Closes when: measured on a PS5
+- [sceHttp2SetInflateGZIPEnabled after a send](../../../core/libs/prx/libSceHttp2/Export.cpp) (libSceHttp2) - returns 0 and changes nothing, as `sceHttp2SetStripGZIPHeadersEnabled` does on a PS5 (firmware 13.60). Inferred, not measured for this option. Closes when: measured on a PS5
+- [sceHttp2AbortRequest before a send](../../../core/libs/prx/libSceHttp2/Export.cpp) (libSceHttp2) - the options of an aborted request that was not sent stay changeable; that is not measured, nor is an abort of a WebSocket request. Its send then returns 0x817B1080, as on a PS5. Closes when: measured on a PS5
+- [libSceHttp2 calls without a response](../../../core/libs/prx/libSceHttp2/Transport.cpp) (libSceHttp2) - not measured: `sceHttp2ReadData` before a send returns 0x817B1065, as the header and content length getters do on a PS5, and so do both getters while an asynchronous send runs. While an asynchronous read runs, the status, length and header getters answer from the response already received. The status before a response still throws. Closes when: measured on a PS5
