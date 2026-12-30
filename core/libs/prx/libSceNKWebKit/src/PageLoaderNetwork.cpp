@@ -401,6 +401,7 @@ void PageLoader::webPageCancelArrivingLoad() {
 
 void PageLoader::webPageCommitArrivingDocument(const Load& load) {
     if (!load->response.Header("refresh").empty()) Stop("a Refresh header");
+    if (const auto encoding = load->response.ContentEncoding(); !encoding.empty() && !load->source.bytes.empty()) Stop("a body with the Content-Encoding \"" + encoding + "\"");
     webPageReadSource(*load);
     webPageCommitDocument(load);
     arrivingLoad = load;
