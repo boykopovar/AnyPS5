@@ -8682,6 +8682,13 @@ const StorageTexture::OverwriteClaim*& StorageTexture::ClaimedOverwrite() {
     return claim;
 }
 
+void StorageTexture::ForgetUpload() {
+    refreshProof = {};
+    provedEpoch.store(0, std::memory_order_relaxed);
+    generation = 0;
+    layerGeneration.assign(trackedLayers, 0);
+}
+
 std::size_t StorageTexture::DiscardPendingCovered(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const StorageTexture* self) {
     const auto inside = [&](std::uint64_t begin, std::uint64_t end) {
         return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.first <= begin && end <= range.second; });

@@ -603,6 +603,7 @@ public:
         const OverwriteClaim* previous;
     };
     static std::size_t DiscardPendingCovered(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const StorageTexture* self);
+    void ForgetUpload();
     // A fill of the whole surface (`layer` WholeImage) or of one array layer with the 16-byte
     // `pattern`, done as a GPU clear of the image instead of a store into guest memory: the
     // pattern must be one texel of the storage format repeated, exactly representable as a clear
@@ -650,6 +651,7 @@ public:
     // Generation (the write generation guest memory was last known to match the content at) it
     // validates textures copied from this image.
     std::uint64_t Version() const { return version; }
+    std::uint64_t WritePosition() const { return writePosition; }
     std::uint64_t Generation() const { return generation; }
     std::uint64_t GenerationFor(std::uint64_t address, std::uint64_t bytes) const;
     // The DCC keys the content was uploaded under and the last scan of the surface's keys
