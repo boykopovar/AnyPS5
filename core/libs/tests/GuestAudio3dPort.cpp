@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -110,7 +111,7 @@ void CheckBeforeInitialize() {
     float value = 0.0f;
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, sizeof(value)) == INVALID_PORT, "set attribute needs an open port");
     Require(sceAudio3dInitialize(0) == 0, "initialize");
-    RequireThrows([] { sceAudio3dInitialize(0); }, "repeated initialize must throw");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "a second initialize returns NOT_READY");
 }
 
 void CheckOpenParameters() {
@@ -769,6 +770,12 @@ void CheckReportHandlers() {
 
     int user = 0;
     Require(sceAudio3dReportRegisterHandler(0, RecordReport, &user, &handle) == 0, "register a call handler");
+    Require(sceAudio3dInitialize(1) == INVALID_PARAMETER, "a PS5 repeat checks the reserved argument first");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "repeated initialize after audio output");
+    Require(g_reports.size() == 2, "both failed initialize calls are reported");
+    RequireReport(g_reports[0], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, INVALID_PARAMETER, {}, "invalid reserved report");
+    RequireReport(g_reports[1], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, NOT_READY, {}, "repeated initialize report");
+    g_reports.clear();
     id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open with a call handler");
     Require(g_reports.size() == 1 && g_reports[0].user_data == &user, "the open is reported with the user data");
@@ -1110,21 +1117,22 @@ void CheckObjectRouting() {
     constexpr std::uint32_t passthroughLeft = 1;
     constexpr std::uint32_t passthroughRight = 2;
     constexpr std::uint32_t ambisonicsNone = 0xFFFFFFFF;
-    constexpr std::uint32_t ambisonicsAcn0 = 64;
+    constexpr std::uint32_t ambisonicsSide = 65;
     struct Case {
         float x;
         std::uint32_t passthrough;
         std::uint32_t ambisonics;
-        bool left;
-        bool right;
+        float left;
+        float right;
         const char* message;
     };
     const Case cases[] = {
-        {1.0f, passthroughNone, ambisonicsNone, false, true, "an object to the right plays on the right only"},
-        {-1.0f, passthroughNone, ambisonicsNone, true, false, "an object to the left plays on the left only"},
-        {1.0f, passthroughLeft, ambisonicsNone, true, false, "left passthrough ignores the position"},
-        {-1.0f, passthroughRight, ambisonicsNone, false, true, "right passthrough ignores the position"},
-        {1.0f, passthroughNone, ambisonicsAcn0, true, true, "an ambisonic channel has no position"},
+        {1.0f, passthroughNone, ambisonicsNone, 0.0f, 0.5f, "an object to the right plays on the right only"},
+        {-1.0f, passthroughNone, ambisonicsNone, 0.5f, 0.0f, "an object to the left plays on the left only"},
+        {1.0f, passthroughLeft, ambisonicsNone, 0.5f, 0.0f, "left passthrough ignores the position"},
+        {-1.0f, passthroughRight, ambisonicsNone, 0.0f, 0.5f, "right passthrough ignores the position"},
+        {0.0f, passthroughNone, ambisonicsNone, 0.35355339f, 0.35355339f, "an object ahead plays with equal power"},
+        {1.0f, passthroughNone, ambisonicsSide, 0.34865269f, -0.34865269f, "the ambisonic side channel is inverted on the right"},
     };
     const std::vector<float> samples(parameters.granularity, 0.5f);
     const Audio3dPcm pcm{1, samples.data(), parameters.granularity};
@@ -1154,9 +1162,10 @@ void CheckObjectRouting() {
         if (frame[0] != 0 || frame[1] != 0) frames.push_back(frame);
     }
     Require(frames.size() == std::size(cases) * parameters.granularity, "the capture contains every routed frame");
+    constexpr float scale = 32767.0f;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& entry = cases[index / parameters.granularity];
-        Require((frames[index][0] != 0) == entry.left && (frames[index][1] != 0) == entry.right, entry.message);
+        Require(std::fabs(frames[index][0] - entry.left * scale) <= 2.0f && std::fabs(frames[index][1] - entry.right * scale) <= 2.0f, entry.message);
     }
 }
 

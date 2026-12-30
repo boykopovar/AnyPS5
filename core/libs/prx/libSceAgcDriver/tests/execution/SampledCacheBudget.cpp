@@ -2594,7 +2594,7 @@ bool TestStorageBudgetSampleCopyHost(Context context) {
     reportStorageHeapFull(context, true);
     const auto oldest = cachedHostStorage(context, block.Surface(0), heap);
     if (!oldest) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     reportStorageHeapFull(context, false);

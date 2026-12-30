@@ -256,6 +256,7 @@ struct Ngs2VoiceCustomConvolution {
     std::vector<float> accumReal;
     std::vector<float> accumImag;
     std::size_t fdlCursor = 0;
+    std::size_t partitionOffset = 0;
     std::size_t impulseTail = 0;
     std::size_t pendingTail = 0;
 };
@@ -349,6 +350,7 @@ struct Ngs2Voice {
     inline bool IsSampler() const;
     bool IsMultiBufferSampler() const { return IsSampler() && !customBuffers.empty(); }
     inline bool IsMixer() const;
+    inline bool IsReverb() const;
     inline bool IsMastering() const;
     std::uint32_t UserFxFlags(std::uint32_t flags) const;
     const std::uint8_t* WaveformData() const { return waveformData; }
@@ -400,6 +402,10 @@ inline bool Ngs2Voice::IsSampler() const {
 inline bool Ngs2Voice::IsMixer() const {
     return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER ||
         rack->rackId == SCE_NGS2_RACK_ID_MASTERING || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
+}
+
+inline bool Ngs2Voice::IsReverb() const {
+    return rack != nullptr && rack->rackId == SCE_NGS2_RACK_ID_REVERB;
 }
 
 inline bool Ngs2Voice::IsMastering() const {
@@ -540,6 +546,7 @@ bool Ngs2IsMasteringModuleParam(const Ngs2Voice& voice, std::uint32_t id);
 bool Ngs2HasCustomModule(const Ngs2Rack& rack, std::uint32_t moduleId);
 bool Ngs2MasteringOutputUnbound(const Ngs2Voice& voice, std::uint32_t numBuffers);
 void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate);
+void Ngs2CheckReverbParams(const Ngs2ReverbI3DL2Param& params);
 void Ngs2SetReverbParams(Ngs2Voice& voice, const Ngs2ReverbI3DL2Param& params);
 void Ngs2SetupReverb(Ngs2Voice& voice);
 Ngs2Reverb Ngs2CreateCustomReverb(std::uint32_t size);

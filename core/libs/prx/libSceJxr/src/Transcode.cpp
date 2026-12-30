@@ -191,8 +191,8 @@ extern "C" std::int64_t PKImageEncode_Transcode_impl_nid_no_patch(void* encoder,
 
     const auto converterBeforeCopy = ConverterFields(converter, __func__);
     ValidateCallback(converterBeforeCopy.copy, __func__);
-    const auto copy = reinterpret_cast<CopyPixels>(converterBeforeCopy.copy);
-    result = copy(converter, rectangle, static_cast<std::uint8_t*>(buffer.value), stride);
+    const auto copyPixels = reinterpret_cast<CopyPixels>(converterBeforeCopy.copy);
+    result = copyPixels(converter, rectangle, static_cast<std::uint8_t*>(buffer.value), stride);
     if (result < 0) return result;
 
     CopyFromGuest(rect, rectangle, __func__);

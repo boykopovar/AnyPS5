@@ -1662,13 +1662,13 @@ void CreateDefault(ValueType type) {
 
 int InitializeResources(void* self, const void* parameter, std::int32_t format, bool modern) {
     auto& state = State();
-    AllocationContext context;
-    std::memcpy(&context, parameter, offsetof(AllocationContext, fileBufferSize));
-    auto* const* table = *static_cast<void* const* const*>(context.allocator);
-    const auto allocate = reinterpret_cast<void* (APS5_VABI*)(void*, std::size_t, void*)>(table[2]);
+    AllocationContext context{};
+    if (!GuestCopyIn_nid_no_patch(&context, parameter, offsetof(AllocationContext, fileBufferSize))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto* const* table = LoadGuest<void* const*>(context.allocator, __func__);
+    const auto allocate = LoadGuest<void* (APS5_VABI*)(void*, std::size_t, void*)>(table + 2, __func__);
     auto* allocation = static_cast<AllocationContext*>(allocate(context.allocator, sizeof(AllocationContext), context.userData));
     if (!allocation) return JsonErrorOutOfMemory;
-    std::memcpy(&context.fileBufferSize, static_cast<const std::byte*>(parameter) + offsetof(AllocationContext, fileBufferSize), sizeof(context.fileBufferSize));
+    if (!GuestCopyIn_nid_no_patch(&context.fileBufferSize, static_cast<const std::byte*>(parameter) + offsetof(AllocationContext, fileBufferSize), sizeof(context.fileBufferSize))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     *allocation = context;
     state.allocation = allocation;
     state.floatFormat = format;
@@ -1689,7 +1689,7 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     if (!admitted || !state.recoveryMutex) { ReleaseInitialization(); return JsonErrorOutOfMemory; }
     state.paddedStringGrowth.store(CompiledSdk() > 0x044fffff, std::memory_order_release);
     state.initialized = true;
-    *static_cast<std::uint8_t*>(self) = 1;
+    StoreGuest<std::uint8_t>(self, 1, __func__);
     return 0;
 }
 
@@ -1884,7 +1884,7 @@ int SetGlobalHandler(void* self, TCallback Handlers::* callbackMember, void* Han
         TCallback callback, void* context, bool modernOnly = false) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (modernOnly && !state.floatFormatEnabled) return static_cast<int>(0x80848113);
     if (!callback) return JsonErrorInvalidArgument;
     if (state.handlers.*callbackMember) return static_cast<int>(0x80848112);
@@ -2108,6 +2108,37 @@ bool GuestTextLength(const char* text, std::size_t& length) {
         }
         offset += count;
     }
+}
+
+bool CopyGuestText(const char* text, std::string& out) {
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            const std::size_t len = static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            out.append(chunk, len);
+            out.push_back('\0');
+            return true;
+        }
+        out.append(chunk, count);
+        offset += count;
+    }
+}
+
+bool CopyGuestBytes(const char* source, std::size_t size, std::string& out) {
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - address % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, step)) return false;
+        out.append(chunk, step);
+        offset += step;
+    }
+    return true;
 }
 
 bool GuestBufferReadable(const void* address, std::size_t size) {
@@ -3177,7 +3208,7 @@ void* const JsonMemAllocatorVtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN3sce4Json11InitializerC1Ev(void* self) {
-    *static_cast<std::uint8_t*>(self) = 0;
+    StoreGuest<std::uint8_t>(self, 0, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json11InitializerD1Ev(void* self) {
@@ -3188,9 +3219,9 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE(void*
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    if (state.allocation || state.initialized || *static_cast<const std::uint8_t*>(self)) return JsonErrorAlreadyInitialized;
+    if (state.allocation || state.initialized || LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorAlreadyInitialized;
     if (!parameter) return JsonErrorInvalidArgument;
-    if (!*static_cast<void* const*>(parameter)) return JsonErrorOutOfMemory;
+    if (!LoadGuest<void*>(parameter, __func__)) return JsonErrorOutOfMemory;
     ResetDefaults();
     return InitializeResources(self, parameter, 2, false);
 }
@@ -3221,7 +3252,7 @@ int APS5_VABI _ZN3sce4Json11Initializer9terminateEv(void* self) {
     std::lock_guard callbackLock(state.callbackMutex);
     KernelMutexLock recoveryLock(state.recoveryMutex);
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (state.internalMutexRetired || state.recoveryMutexRetired || state.retiredDefaultHeaders) NotImplemented_nid_no_patch(__func__);
     if (state.terminating || state.callbackActive || (allocatorCallbackDepth && state.allocationDepth)) NotImplemented_nid_no_patch(__func__);
     TerminationScope termination(state.terminating);
@@ -3231,14 +3262,14 @@ int APS5_VABI _ZN3sce4Json11Initializer9terminateEv(void* self) {
     ReleaseRecoveryState();
     recoveryLock.Unlock();
     ReleaseKernelResources();
-    *static_cast<std::uint8_t*>(self) = 0;
+    StoreGuest<std::uint8_t>(self, 0, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce4Json11Initializer27setGlobalNullAccessCallBackEPFRKNS0_5ValueENS0_9ValueTypeEPS3_PvES7_(void* self, NullAccessCallback callback, void* context) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (!callback) return JsonErrorInvalidArgument;
     if (state.callback) return static_cast<int>(0x80848112);
     state.callback = callback;
@@ -3263,7 +3294,7 @@ int APS5_VABI _ZN3sce4Json11Initializer36setGlobalElementAccessFailureHandlerEPF
 }
 
 void APS5_VABI _ZN3sce4Json12MemAllocatorC2Ev(void* self) {
-    *static_cast<void* const**>(self) = &JsonMemAllocatorVtable[2];
+    StoreGuest<void* const*>(self, &JsonMemAllocatorVtable[2], __func__);
 }
 
 void APS5_VABI _ZN3sce4Json12MemAllocatorD2Ev(void*) {}
@@ -3361,13 +3392,13 @@ std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) {
 }
 bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
     const auto local = LoadGuestJsonString(self, __func__);
-    std::size_t length = 0;
-    if (text == nullptr || !GuestTextLength(text, length)) return false;
-    if (!local.text) return CompareText(emptyCharacters, text) == 0;
+    std::string guestText;
+    if (text == nullptr || !CopyGuestText(text, guestText)) return false;
+    if (!local.text) return CompareText(emptyCharacters, guestText.c_str()) == 0;
     const auto header = LoadGuestJsonText(local.text, __func__);
     auto characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
     characters.push_back('\0');
-    return CompareText(characters.c_str(), text) == 0;
+    return CompareText(characters.c_str(), guestText.c_str()) == 0;
 }
 bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3482,16 +3513,22 @@ char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) 
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
     std::size_t count = 0;
-    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    if (needle) {
+        if (!CopyGuestText(needle, guestNeedle)) return static_cast<std::size_t>(-1);
+        count = guestNeedle.size() - 1;
+    }
     if (!local.text) return static_cast<std::size_t>(-1);
-    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle ? guestNeedle.c_str() : nullptr, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
     const auto local = LoadGuestJsonString(self, __func__);
-    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    std::string guestNeedle;
+    if (needle && count && !CopyGuestBytes(needle, count, guestNeedle)) return static_cast<std::size_t>(-1);
     if (!local.text) return static_cast<std::size_t>(-1);
-    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    const char* copied = needle ? (count ? guestNeedle.c_str() : "") : nullptr;
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), copied, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3511,16 +3548,22 @@ std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
     std::size_t count = 0;
-    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    if (needle) {
+        if (!CopyGuestText(needle, guestNeedle)) return static_cast<std::size_t>(-1);
+        count = guestNeedle.size() - 1;
+    }
     if (!local.text) return static_cast<std::size_t>(-1);
-    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle ? guestNeedle.c_str() : nullptr, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
     const auto local = LoadGuestJsonString(self, __func__);
-    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    std::string guestNeedle;
+    if (needle && count && !CopyGuestBytes(needle, count, guestNeedle)) return static_cast<std::size_t>(-1);
     if (!local.text) return static_cast<std::size_t>(-1);
-    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle, position, count, __func__);
+    const char* copied = needle ? (count ? guestNeedle.c_str() : "") : nullptr;
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), copied, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3551,13 +3594,13 @@ std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char cha
 int APS5_VABI _ZNK3sce4Json6String7compareEPKc(const String* self, const char* text) {
     const auto local = LoadGuestJsonString(self, __func__);
     if (!text) throw std::invalid_argument("sce::Json::String::compare: null text");
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
-    if (!local.text) return CompareText(emptyCharacters, text);
+    std::string guestText;
+    if (!CopyGuestText(text, guestText)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
+    if (!local.text) return CompareText(emptyCharacters, guestText.c_str());
     const auto header = LoadGuestJsonText(local.text, __func__);
     auto characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
     characters.push_back('\0');
-    return CompareText(characters.c_str(), text);
+    return CompareText(characters.c_str(), guestText.c_str());
 }
 int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const String* other) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -4428,11 +4471,13 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E(void
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    if (state.allocation || state.initialized || *static_cast<const std::uint8_t*>(self)) return JsonErrorAlreadyInitialized;
-    if (!parameter || !parameter->allocator || static_cast<std::uint32_t>(parameter->specialFloatFormatType) > 2)
+    if (state.allocation || state.initialized || LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorAlreadyInitialized;
+    if (!parameter) return JsonErrorInvalidArgument;
+    const auto params = LoadGuest<InitParameter2>(parameter, __func__);
+    if (!params.allocator || static_cast<std::uint32_t>(params.specialFloatFormatType) > 2)
         return JsonErrorInvalidArgument;
     ResetDefaults();
-    return InitializeResources(self, parameter, parameter->specialFloatFormatType, true);
+    return InitializeResources(self, parameter, params.specialFloatFormatType, true);
 }
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv(Value* self) {
