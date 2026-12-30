@@ -95,6 +95,7 @@
 #include "prx/libSceNKWebKit/include/InternalErrorExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/ColorSpaceExports.hpp"
+#include "prx/libSceNKWebKit/include/StyleColorExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginFromStringExports.hpp"
 #include "prx/libSceNKWebKit/include/PalCryptoDigestExports.hpp"
 #include "prx/libSceNKWebKit/include/ProxyServerExports.hpp"
