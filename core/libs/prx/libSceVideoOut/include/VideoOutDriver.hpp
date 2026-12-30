@@ -211,9 +211,19 @@ struct VideoOutConfig {
         return (flipMaster != nullptr) == (mode == VIDEO_OUT_FLIP_MODE_SLAVE) && (flipSlaves != 0) == (mode == VIDEO_OUT_FLIP_MODE_MASTER);
     }
 
+    void CheckShutdown() const {
+        if (shutdownToken.stop_requested()) throw ProcessShutdown{};
+    }
+
     void CheckAlive() const {
         if (failure) std::rethrow_exception(failure);
-        if (shutdownToken.stop_requested()) throw ProcessShutdown{};
+        CheckShutdown();
+    }
+
+    std::uint64_t QueryOutputModeRefreshRate() const {
+        if (Closed()) CheckShutdown();
+        else CheckAlive();
+        return OutputModeRefreshRate();
     }
 
     void Check() const {

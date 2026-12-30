@@ -59,8 +59,7 @@ int CurrentOutputMode(std::uint64_t bus, VideoOutCurrentOutputMode& record) {
     const int mainHandle = VIDEO_OUT_BUS_TYPE_MAIN + 1;
     if (auto cfg = driver.FindConfig(mainHandle)) {
         std::lock_guard lock(cfg->mutex);
-        cfg->CheckAlive();
-        refreshRate = cfg->OutputModeRefreshRate();
+        refreshRate = cfg->QueryOutputModeRefreshRate();
     }
     const bool hdr = AgcDriver::CurrentHostHdr().available;
     const bool uhd = driver.GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
