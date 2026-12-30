@@ -131,7 +131,6 @@ int APS5_VABI libSceNKWebKitLegacyUnknown_2xwKcxPCnpA_nid_no_patch();
 int APS5_VABI _ZN7WebCore13rangesOverlapEPKNS_5RangeES2_();
 int APS5_VABI _ZN7WebCore9FrameView12setMediaTypeERKN3WTF6StringE();
 int APS5_VABI WKPageMarkAdClickAttributionsAsExpiredForTesting();
-int APS5_VABI _ZN7WebCore21SerializedScriptValue8toStringEv();
 int APS5_VABI _ZN7WebCore11DisplayList12PutImageDataD0Ev();
 int APS5_VABI _ZN7WebCore9GLContext22createOffscreenContextEPNS_15PlatformDisplayE();
 int APS5_VABI _ZN7WebCore18JSHTMLInputElement14finishCreationERN3JSC2VME();

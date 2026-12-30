@@ -502,10 +502,6 @@ int APS5_VABI WKPageMarkAdClickAttributionsAsExpiredForTesting() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore21SerializedScriptValue8toStringEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore11DisplayList12PutImageDataD0Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
