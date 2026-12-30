@@ -547,6 +547,26 @@ void testDecodeCropped() {
     testDecode(accessUnits(stream.data(), stream.size(), false), 4, 4);
 }
 
+void testAvcCropUnits() {
+    std::vector<std::uint8_t> picture444{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0xf4, 0x00, 0x15, 0x91, 0x97, 0x7d, 0x32, 0x15,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x86, 0x80
+    };
+    picture444.insert(picture444.end(), 3 * 16 * 16, 128);
+    picture444.push_back(0x80);
+    Session session;
+    const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), picture444.data(), picture444.size(), 1000, 0, 0xa0};
+    auto target = session.MakeTarget();
+    PictureInfo picture{sizeof(PictureInfo)};
+    check(sceVideodecDecode(&session.ctrl, &input, &target, &picture) == 0, "decode cropped 4:4:4 picture");
+    if (!picture.isValid) check(sceVideodecFlush(&session.ctrl, &target, &picture) == 0, "flush cropped 4:4:4 picture");
+    check(picture.isValid && picture.frameWidth == 16 && picture.frameHeight == 16, "expected a coded 16x16 picture");
+    const auto& avc = picture.codec.avc;
+    check(avc.frameCropLeftOffset == 1 && avc.frameCropRightOffset == 2 && avc.frameCropTopOffset == 3 && avc.frameCropBottomOffset == 4,
+          "4:4:4 crop offsets must match the sequence parameter set");
+}
+
 void testErrors() {
     const ConfigInfo config{sizeof(ConfigInfo), 1, 100, 42, static_cast<std::int32_t>(Width),
                             static_cast<std::int32_t>(CodedHeight), 4, 0};
@@ -985,6 +1005,7 @@ int main() {
     try {
         testDecode();
         testDecodeCropped();
+        testAvcCropUnits();
         testErrors();
         testCopyFailureLeavesPictureUntouched();
         testReadOnlyPictureInfoPreservesState();

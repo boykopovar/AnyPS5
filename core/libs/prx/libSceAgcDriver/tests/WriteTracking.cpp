@@ -866,6 +866,30 @@ void CheckGpuWriteNotListed() {
     Require(written.empty(), "a block only a GPU write stamped was listed as written by the CPU");
 }
 
+#if defined(__linux__)
+void CheckFailedWalkStoresAreUnproven() {
+    constexpr std::size_t bytes = 4 * Block;
+    void* memory = AllocateWatched(bytes);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* guest = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, bytes);
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges written, unproven;
+    const auto since = CollectWrittenBlocks(base, bytes, std::numeric_limits<std::uint64_t>::max(), written, false, &unproven);
+    Require(since != 0 && written.empty() && unproven.empty(), "the blocks before the failed walk were not collected");
+    Require(mmap(static_cast<std::uint8_t*>(memory) + 3 * Block, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED, "cannot replace a watched page");
+    guest[0x4123] = 0x6d;
+    CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
+    Require(written.size() == 1 && written[0].first <= base + 0x4000 && written[0].second >= base + 0x5000 && written[0].second <= base + Block, "a store beside a failed walk was not listed as written, or blocks the walk never reached were");
+    Require(unproven == Ranges{{base + Block, base + bytes}}, "the blocks a failed walk never reached were not listed as unproven");
+    guest[2 * Block + 0x4123] = 0x6d;
+    CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
+    Require(std::ranges::any_of(written, [&](const auto& range) { return range.first <= base + 2 * Block + 0x4000 && range.second >= base + 2 * Block + 0x5000; }), "a store in a block an earlier walk never reached was not listed as written");
+    CollectWrittenBlocks(base, bytes, since, written);
+    Require(!written.empty() && written.back().second == base + bytes, "a caller that does not ask for unproven blocks did not get them as written");
+}
+#endif
+
 void CheckOwnStoreImages() {
     void* memory = AllocateWatched(Block);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -2696,6 +2720,35 @@ void CheckImportKeepsReadTraps() {
 #endif
 #endif
 
+void CheckImportTouchIsNotListedAsAStore() {
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    constexpr std::size_t size = 2 * Block;
+    void* memory = AllocateWatched(size);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* bytes = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, size);
+    Ranges written;
+    const auto since = CollectWrittenBlocks(base, size, std::numeric_limits<std::uint64_t>::max(), written);
+    Require(since != 0, "the block of the import touch is not collected");
+    bytes[0x9000] = 0x5a;
+    Require(ImportWatched(base, size, [&] {
+        std::thread touch([&] {
+            for (std::size_t page = 0; page < size; page += 4096) bytes[page] = bytes[page];
+            bytes[Block + 0x3000] = 0x77;
+        });
+        touch.join();
+        return true;
+    }, true, false), "the import that touches every page failed");
+    CollectWrittenBlocks(base, size, since, written);
+    Require(written == Ranges{{base, base + size}}, "a caller that keeps import touches did not get them");
+    const Ranges stores{{base + 0x9000, base + 0xa000}, {base + Block + 0x3000, base + Block + 0x4000}};
+    CollectWrittenBlocks(base, size, since, written, true);
+    Require(written == stores, "pages an import touched without changing them were listed as CPU stores, or a CPU store beside them was not");
+    bytes[0x100] = 0x33;
+    CollectWrittenBlocks(base, size, since, written, true);
+    Require(written.size() == 3 && written.front() == std::pair(base, base + 4096), "a CPU store after the import was not listed");
+}
+
 void CheckImportWindowOtherThread() {
     void* memory = AllocateWatched(2 * Block);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -3991,6 +4044,7 @@ int main(int argc, char** argv) {
         CheckImportWindow();
         CheckImportWindowTouchIsNotAStore();
         CheckImportWindowZeroPages();
+        CheckImportTouchIsNotListedAsAStore();
         CheckImportWindowOtherThread();
         CheckImportWindowOverUnwatchedBlock();
         CheckImportWindowAcrossThreads();
@@ -3998,6 +4052,7 @@ int main(int argc, char** argv) {
         CheckImportWindowOverAlias();
         CheckWriteAfterFreshReport();
         CheckLinkDuringCollect();
+        CheckFailedWalkStoresAreUnproven();
 #endif
         CheckStoreAcrossImports();
         CheckImportWindowFootprint();

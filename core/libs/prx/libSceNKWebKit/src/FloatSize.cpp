@@ -31,14 +31,15 @@
 #include "prx/libSceNKWebKit/include/FloatSizeExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
 
 #include <cerrno>
 #include <stdexcept>
 
-extern "C" {
+namespace {
 
-void APS5_VABI _ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE(WebCore::FloatSize* self, const WebCore::IntSize& size) {
+template<typename TSize>
+void ConstructFromIntSize(TSize* self, const WebCore::IntSize& size, const char* function) {
     if (!self) throw std::invalid_argument("WebCore::FloatSize(IntSize): invalid guest FloatSize");
     const int savedErrno = errno;
     const GuestArena::HostWrite guard(self, sizeof(*self));
@@ -47,10 +48,19 @@ void APS5_VABI _ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE(WebCore::FloatSize* self, 
     if (!writable) throw std::invalid_argument("WebCore::FloatSize(IntSize): invalid guest FloatSize");
     WebCore::IntSize source;
     if (!GuestCopyIn_nid_no_patch(&source, &size, sizeof(source)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    const WebCore::FloatSize value{static_cast<float>(source.m_width), static_cast<float>(source.m_height)};
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const TSize value{static_cast<float>(source.m_width), static_cast<float>(source.m_height)};
     if (!GuestCopyOut_nid_no_patch(self, &value, sizeof(value)))
         throw std::invalid_argument("WebCore::FloatSize(IntSize): invalid guest FloatSize");
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI _ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE(WebCore::FloatSize* self, const WebCore::IntSize& size) {
+    if (WebCore::ProgramUsesFloats613()) ConstructFromIntSize(reinterpret_cast<WebCore::FloatSize613*>(self), size, __func__);
+    else ConstructFromIntSize(self, size, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9FloatSizeC2ERKNS_7IntSizeE(WebCore::FloatSize* self, const WebCore::IntSize& size) {

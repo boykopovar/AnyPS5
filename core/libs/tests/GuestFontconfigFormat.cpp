@@ -44,6 +44,15 @@ static void Expect(FcPattern* pattern, const char* format, const char* expected)
 int main() {
     const std::array<void*, 10> heap{};
     ApplicationHeapRegister_nid_no_patch(heap.data());
+    auto* sizes = FcPatternCreate();
+    CHECK(sizes);
+    std::string expectedSizes;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(FcPatternAddDouble(sizes, "size", 123));
+        expectedSizes += i ? ",123" : "-123";
+    }
+    Expect(sizes, "before%{=unparse}after", ("before" + expectedSizes + "after").c_str());
+    FcPatternDestroy_nid_postfix(sizes);
     auto* pattern = FcPatternCreate();
     CHECK(pattern);
     CHECK(FcPatternAddString(pattern, "family", Text("DejaVu Sans")));

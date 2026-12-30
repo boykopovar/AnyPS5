@@ -179,9 +179,11 @@ std::uint64_t ProgramHeaderLayoutBuilder::GuestLoadPageEnd(
             continue;
         if (ph.Type != PT_LOAD)
             continue;
-        foundLoad = true;
         if (ph.FileSize > ph.MemorySize)
             throw Domain::RelinkerException("PT_LOAD file size exceeds memory size", ph.Offset);
+        if (ph.MemorySize == 0)
+            continue;
+        foundLoad = true;
         if (ph.MemorySize > std::numeric_limits<std::uint64_t>::max() - ph.MappedAddress)
             throw Domain::RelinkerException("Load segment virtual range overflowed");
         const std::uint64_t vaddrEnd = ph.MappedAddress + ph.MemorySize;
