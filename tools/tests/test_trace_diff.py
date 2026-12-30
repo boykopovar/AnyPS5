@@ -244,6 +244,16 @@ class DiffTests(unittest.TestCase):
         self.assertIn("| side | untraced ms/frame | folded ms/frame | threads |", rendered)
         self.assertNotIn("missing", rendered)
 
+    def test_coverage_counts_threads_that_share_a_name_separately(self):
+        items = events(10000)
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        b = write_trace(self.tmp.name, "b.json.gz", items + [dict(items[0], tid=3), complete(3, "Driver.Packet", 0, 4000)])
+        result = trace_diff.compare(a, b, coverage=True)
+
+        self.assertEqual(result["coverage"]["a"]["threads"], 2)
+        self.assertEqual(result["coverage"]["b"]["threads"], 3)
+        self.assertEqual(result["coverage"]["delta"]["untraced_ms_per_frame"], 16.0)
+
     def test_slice_limit_ranks_absolute_changes_then_names(self):
         a = write_trace(self.tmp.name, "a.json.gz", stepped({}))
         b = write_trace(self.tmp.name, "b.json.gz", stepped({0: 11, 2: 5, 3: 12.5}))
