@@ -104,15 +104,6 @@ void RequireLikelySubtags(const char* caller) {
     if (!Backend::HasLikelySubtags()) NotImplemented_nid_no_patch(caller);
 }
 
-void RequireHostZone(const char* caller) {
-#ifdef _WIN32
-    RequireResources({"windowsZones"}, caller);
-#endif
-    std::string setting;
-    const bool present = CopyGuestEnvironment_nid_no_patch("TZ", setting);
-    if (!Backend::UseHostZone(present ? setting.c_str() : nullptr)) NotImplemented_nid_no_patch(caller);
-}
-
 std::shared_ptr<CalendarSlot> Find(const void* calendar) {
     const std::lock_guard lock(g_calendarsMutex);
     const auto found = g_calendars.find(calendar);
@@ -223,6 +214,56 @@ void Icu::RetireBorrowedCalendar(const void* calendar) {
     slot->handle = nullptr;
 }
 
+Icu::BorrowedCalendarPair Icu::AcquireCalendarPair(const void* first, const void* second, const char* caller) {
+    if (!first || !second) GuestFault_nid_no_patch(caller);
+    std::shared_ptr<CalendarSlot> firstSlot;
+    std::shared_ptr<CalendarSlot> secondSlot;
+    {
+        const std::lock_guard lock(g_calendarsMutex);
+        const auto firstIt = g_calendars.find(first);
+        const auto secondIt = g_calendars.find(second);
+        if (firstIt != g_calendars.end()) firstSlot = firstIt->second;
+        if (secondIt != g_calendars.end()) secondSlot = secondIt->second;
+    }
+    if (!firstSlot || !secondSlot) NotImplemented_nid_no_patch(caller);
+    BorrowedCalendarPair pair;
+    if (firstSlot.get() == secondSlot.get()) {
+        std::unique_lock firstLock(firstSlot->mutex);
+        if (!firstSlot->handle) NotImplemented_nid_no_patch(caller);
+        pair.first = firstSlot->handle;
+        pair.second = firstSlot->handle;
+        pair.firstOwner = std::move(firstSlot);
+        pair.firstLock = std::move(firstLock);
+        return pair;
+    }
+    std::unique_lock<std::mutex> firstLock;
+    std::unique_lock<std::mutex> secondLock;
+    if (firstSlot.get() < secondSlot.get()) {
+        firstLock = std::unique_lock<std::mutex>(firstSlot->mutex);
+        secondLock = std::unique_lock<std::mutex>(secondSlot->mutex);
+    } else {
+        secondLock = std::unique_lock<std::mutex>(secondSlot->mutex);
+        firstLock = std::unique_lock<std::mutex>(firstSlot->mutex);
+    }
+    if (!firstSlot->handle || !secondSlot->handle) NotImplemented_nid_no_patch(caller);
+    pair.first = firstSlot->handle;
+    pair.second = secondSlot->handle;
+    pair.firstOwner = std::move(firstSlot);
+    pair.secondOwner = std::move(secondSlot);
+    pair.firstLock = std::move(firstLock);
+    pair.secondLock = std::move(secondLock);
+    return pair;
+}
+
+void Icu::RequireHostZone(const char* caller) {
+#ifdef _WIN32
+    RequireResources({"windowsZones"}, caller);
+#endif
+    std::string setting;
+    const bool present = CopyGuestEnvironment_nid_no_patch("TZ", setting);
+    if (!Backend::UseHostZone(present ? setting.c_str() : nullptr)) NotImplemented_nid_no_patch(caller);
+}
+
 extern "C" {
 
 UCalendar* APS5_VABI ucal_clone_nid_postfix(const UCalendar* cal, std::int32_t* status) {
@@ -303,7 +344,7 @@ std::int32_t APS5_VABI ucal_getDefaultTimeZone_nid_postfix(char16_t* result, std
     const auto incoming = ReadStatus(ec, __func__);
     if (incoming > 0) return 0;
     RequireResources({"zoneinfo64"}, __func__);
-    RequireHostZone(__func__);
+    Icu::RequireHostZone(__func__);
     std::int32_t outgoing = incoming;
     const auto length = WriteText(result, resultCapacity, incoming, outgoing, __func__, Backend::GetDefaultTimeZone);
     WriteStatus(ec, incoming, outgoing, __func__);
@@ -349,7 +390,7 @@ UCalendar* APS5_VABI ucal_open_nid_postfix(const char16_t* zoneId, std::int32_t 
     RequireResources({"keyTypeData", "langInfo", "supplementalData", "zoneinfo64"}, __func__);
     if (!Backend::HasCalendarNames()) NotImplemented_nid_no_patch(__func__);
     RequireLikelySubtags(__func__);
-    if (!zoneId) RequireHostZone(__func__);
+    if (!zoneId) Icu::RequireHostZone(__func__);
     std::u16string zone;
     if (zoneId) zone = ReadText(zoneId, length, __func__);
     const auto requested = locale ? ReadText(locale, -1, __func__) : std::string();

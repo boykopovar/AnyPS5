@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/ConstrainedFieldPosition.hpp"
+#include "prx/libSceIcu/DateIntervalFormatInternal.hpp"
 #include "prx/libSceIcu/FormattedValueBackend.hpp"
 #include "prx/libSceIcu/ListFormatterInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -56,7 +57,7 @@ const char16_t* APS5_VABI ufmtval_getString_nid_postfix(const UFormattedValue* u
         WriteStatus(ec, InvalidFormat, __func__);
         return nullptr;
     }
-    if (!Icu::IsFormattedListValue(ufmtval)) GuestFault_nid_no_patch(__func__);
+    if (!Icu::IsFormattedListValue(ufmtval) && !Icu::IsFormattedDateIntervalValue(ufmtval)) GuestFault_nid_no_patch(__func__);
     auto outgoing = incoming;
     std::int32_t length = 0;
     const char16_t* text = Icu::FormattedValueBackend::GetString(ufmtval, &length, &outgoing);
@@ -91,7 +92,7 @@ std::int8_t APS5_VABI ufmtval_nextPosition_nid_postfix(const UFormattedValue* uf
         WriteStatus(ec, InvalidFormat, __func__);
         return 0;
     }
-    if (!Icu::IsFormattedListValue(ufmtval)) GuestFault_nid_no_patch(__func__);
+    if (!Icu::IsFormattedListValue(ufmtval) && !Icu::IsFormattedDateIntervalValue(ufmtval)) GuestFault_nid_no_patch(__func__);
     auto outgoing = incoming;
     const auto found = Icu::NextFieldPosition(ufmtval, ucfpos, &outgoing, __func__);
     if (outgoing != incoming) WriteStatus(ec, outgoing, __func__);

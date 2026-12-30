@@ -1228,6 +1228,7 @@ set(ICU_RECOVERED_SOURCES
     DataMemoryClose.cpp
     DateFormat.cpp
     DateIntervalFormat.cpp
+    DateIntervalFormatBackend.cpp
     DateTimePatternGenerator.cpp
     DateTimePatternGeneratorBackend.cpp
     FieldPositionIterator.cpp
@@ -1381,6 +1382,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_date_interval_format_behavior_tests
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/DateIntervalFormatBehavior.cpp)
+    target_include_directories(guest_icu_date_interval_format_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_date_interval_format_behavior_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_date_interval_format_behavior_tests)
+    add_test(NAME guest_icu_date_interval_format_behavior COMMAND guest_icu_date_interval_format_behavior_tests)
+    set_tests_properties(guest_icu_date_interval_format_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_date_interval_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
