@@ -399,10 +399,6 @@ int main() {
             std::puts("skipped, the device has no VK_EXT_mesh_shader");
             return VulkanTestSkipped;
         }
-        if (device.DeviceName().starts_with("llvmpipe")) {
-            std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
-            return VulkanTestSkipped;
-        }
 
         for (const auto& [name, subgroup] : {std::pair{"one-wave subgroups", SmallSubgroup}, std::pair{"two-wave subgroups", WideSubgroup}}) {
             ClearPixels();

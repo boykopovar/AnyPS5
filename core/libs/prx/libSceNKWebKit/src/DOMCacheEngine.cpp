@@ -30,8 +30,10 @@
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
@@ -77,7 +79,7 @@ struct OwnedURL {
 
 template<typename TRequest>
 void UpdateResourceRequest(const TRequest& request) {
-    if (!request.resourceRequestUpdated) throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceRequest is not implemented");
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
 }
 
 template<typename TRequest>
@@ -108,16 +110,8 @@ String Copy(const StringView& view, unsigned start, unsigned end) {
     return result;
 }
 
-}  // namespace
-
-extern "C" {
-
-bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestES3_RKNS_16ResourceResponseERKNS_17CacheQueryOptionsE(
-    const ResourceRequestBase* request, const ResourceRequestBase* cachedRequest, const ResourceResponseBase* cachedResponse, const CacheQueryOptions* options) {
-    const ResourceRequestBase& current = Checked(request, "WebCore::DOMCacheEngine::queryCacheMatch: null request");
-    const ResourceRequestBase& cached = Checked(cachedRequest, "WebCore::DOMCacheEngine::queryCacheMatch: null cached request");
-    Checked(cachedResponse, "WebCore::DOMCacheEngine::queryCacheMatch: null cached response");
-    const CacheQueryOptions& query = Checked(options, "WebCore::DOMCacheEngine::queryCacheMatch: null options");
+template<typename TRequest>
+bool MatchRequests(const TRequest& current, const TRequest& cached, const ResourceResponseBase* cachedResponse, const CacheQueryOptions& query) {
     UpdateResourceRequest(cached);
     if (!MatchURLs(current, cached.url, query)) return false;
     if (query.ignoreVary) return true;
@@ -141,6 +135,21 @@ bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceReque
         if (!_ZN3WTF5equalEPKNS_10StringImplES2_(cachedValue.impl, currentValue.impl)) return false;
     }
     return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestES3_RKNS_16ResourceResponseERKNS_17CacheQueryOptionsE(
+    const void* request, const void* cachedRequest, const ResourceResponseBase* cachedResponse, const CacheQueryOptions* options) {
+    return NKWebKit::WithProgramLayout<LegacyResourceRequestBase, LegacyResourceRequestBase, ResourceRequestBase>([&]<typename Request>(std::type_identity<Request>) {
+        const Request& current = Checked(static_cast<const Request*>(request), "WebCore::DOMCacheEngine::queryCacheMatch: null request");
+        const Request& cached = Checked(static_cast<const Request*>(cachedRequest), "WebCore::DOMCacheEngine::queryCacheMatch: null cached request");
+        Checked(cachedResponse, "WebCore::DOMCacheEngine::queryCacheMatch: null cached response");
+        const CacheQueryOptions& query = Checked(options, "WebCore::DOMCacheEngine::queryCacheMatch: null options");
+        return MatchRequests(current, cached, cachedResponse, query);
+    });
 }
 
 bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestERKN3WTF3URLEbRKNS4_7HashMapINS4_6StringES9_NS4_11DefaultHashIS9_EENS4_10HashTraitsIS9_EESD_EERKNS_17CacheQueryOptionsE(

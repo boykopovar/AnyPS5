@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -1033,6 +1034,22 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             prefixed_log = Path(directory) / "prefixed.log"
             prefixed_log.write_text("stderr: [FrameTiming] frame=1 flip_interval_ms=16.500\n", encoding="utf-8")
             self.assertEqual(performance_compare.load_frame_intervals(prefixed_log), [16.5])
+
+    def test_frame_timing_interval_tokens_must_be_complete_and_unique(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def load(text):
+                path = Path(directory) / "frame-timing.log"
+                path.write_text(text, encoding="utf-8")
+                return performance_compare.load_frame_intervals(path)
+
+            self.assertEqual(load("[FrameTiming] frame=1 output=1\n"
+                                  "[FrameTiming] frame=2 flip_interval_ms=16.5\n"), [16.5])
+            for token in ("120e", "120ms", "n/a", "0", "-4", "1e400"):
+                with self.subTest(token=token), self.assertRaisesRegex(ValueError, rf":2: invalid flip_interval_ms '{re.escape(token)}'"):
+                    load("[FrameTiming] frame=1 output=1\n"
+                         f"[FrameTiming] frame=2 flip_interval_ms={token} gpu_busy_ms=4.0\n")
+            with self.assertRaisesRegex(ValueError, ":1: more than one flip_interval_ms field"):
+                load("[FrameTiming] frame=1 flip_interval_ms=16.5 flip_interval_ms=16.5\n")
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

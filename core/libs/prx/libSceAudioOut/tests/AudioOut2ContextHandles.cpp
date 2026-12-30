@@ -152,6 +152,18 @@ void UncreatedContextIsInvalid() {
     Require(sceAudioOut2ContextDestroy(live) == 0, "a live context was not destroyed");
 }
 
+void QueueLevelRequiresAnOutput() {
+    const auto context = CreateContext();
+    std::uint32_t level = 77;
+    std::uint32_t available = 78;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0 && level == 0, "the level alone was not returned");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, &available) == 0 && available == 2, "the available count alone was not returned");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == static_cast<int>(0x80268001), "a queue query with no outputs was accepted");
+    Require(sceAudioOut2LoContextGetQueueLevel(context, nullptr, nullptr) == 0, "the low-latency query lost its optional outputs");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the queue-query context was not destroyed");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == errorInvalidHandle, "outputs were checked before the context");
+}
+
 void QueueLevelRejectsUnwritableOutputs() {
     const auto context = CreateContext();
     auto* const invalidOutput = reinterpret_cast<std::uint32_t*>(0x10);
@@ -448,6 +460,7 @@ int main(int argc, char** argv) {
     BadGuestPointersAreRefused();
     UncreatedContextIsInvalid();
     ContextAttributesNullList();
+    QueueLevelRequiresAnOutput();
     QueueLevelRejectsUnwritableOutputs();
     DestroyedContextIsInvalid();
     std::filesystem::remove(path);

@@ -106,6 +106,7 @@ struct ParserEnvironment {
     bool isScriptingEnabled{false};
     std::string caller;
     std::optional<LoadedPage> page{};
+    WebCoreAbi::Settings* settings{};
     std::function<void(const Document& document)> willRemoveBody{};
 };
 
