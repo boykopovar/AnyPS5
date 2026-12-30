@@ -732,7 +732,7 @@ int main(int argc, char** argv) {
         Require(clamp == "none" || clamp == "set-storage-buffers" || clamp == "stage-resources" || clamp == "stage-resources-without-update-after-bind", "--clamp takes none, set-storage-buffers, stage-resources or stage-resources-without-update-after-bind");
         Require(scene == "states" || scene == "indirect-records" || scene == "indirect-records-over-limit" || scene == "indirect-records-tightened" || scene == "indirect-records-vertex-selector" || scene == "indirect-records-forwarded" || scene == "warm-then-clamp" || scene == "second-color-target", "--scene takes states, indirect-records, indirect-records-over-limit, indirect-records-tightened, indirect-records-vertex-selector, indirect-records-forwarded, warm-then-clamp or second-color-target");
         Require((!record && !compare) || scene == "states" || scene == "indirect-records", "--record and --compare apply only to --scene states and indirect-records");
-        if (scene == "indirect-records-vertex-selector") {
+        if (scene == "indirect-records-vertex-selector" || std::getenv("APS5_PIPELINE_INPUTS") != nullptr) {
             const auto directory = std::filesystem::temp_directory_path() /
                 ("runtime-graphics-inputs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
             Require(std::filesystem::create_directory(directory), "cannot create the indirect-record input store");
