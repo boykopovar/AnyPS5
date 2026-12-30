@@ -97,12 +97,6 @@ std::optional<std::int64_t> SecondsOf(std::string_view text) {
     return seconds;
 }
 
-double ExpiryAfter(std::int64_t seconds) {
-    constexpr double limit = 0x1p63;
-    const double milliseconds = (SecondsNow() + static_cast<double>(seconds)) * 1000;
-    return milliseconds < limit ? milliseconds : -limit;
-}
-
 void SetExpiry(Cookie& cookie, std::optional<double> milliseconds) {
     if (!milliseconds && ProgramWebKitVersion() == WebKitVersion::V610) return;
     cookie.session = !milliseconds;
@@ -126,7 +120,7 @@ void ReadAttribute(std::string_view attribute, bool& hasMaximumAge, Cookie& cook
         if (!value.empty()) cookie.domain = StringOf(DomainOf(value));
     } else if (EqualsIgnoringAsciiCase(name, "max-age")) {
         const auto seconds = SecondsOf(value);
-        SetExpiry(cookie, seconds ? std::optional(ExpiryAfter(*seconds)) : std::nullopt);
+        SetExpiry(cookie, seconds ? std::optional((SecondsNow() + static_cast<double>(*seconds)) * 1000) : std::nullopt);
         if (seconds) hasMaximumAge = true;
     } else if (EqualsIgnoringAsciiCase(name, "expires")) {
         if (hasMaximumAge) return;
@@ -139,11 +133,11 @@ void ReadAttribute(std::string_view attribute, bool& hasMaximumAge, Cookie& cook
 }
 
 std::optional<Cookie> ReadCookie(std::string_view line) {
-    if (line.size() >= kMaximumCookieLine) return std::nullopt;
+    if (line.empty() || line.size() >= kMaximumCookieLine) return std::nullopt;
     const auto pair = line.substr(0, line.find(';'));
     const auto end = pair.find('=');
     Cookie cookie;
-    if (end != std::string_view::npos) cookie.name = StringOf(StripSpace(pair.substr(0, end)));
+    cookie.name = StringOf(end == std::string_view::npos ? std::string_view() : StripSpace(pair.substr(0, end)));
     cookie.value = StringOf(StripSpace(end == std::string_view::npos ? pair : pair.substr(end + 1)));
     cookie.session = true;
     bool hasMaximumAge = false;
@@ -159,6 +153,10 @@ bool IsEmpty(const WtfAbi::String& text) {
     return !text.impl || text.impl->length == 0;
 }
 
+bool HasNoContent(const Cookie& cookie) {
+    return ProgramWebKitVersion() != WebKitVersion::V610 && IsEmpty(cookie.name) && IsEmpty(cookie.value);
+}
+
 bool KeepsPromiseOfName(const Cookie& cookie) {
     if (ProgramWebKitVersion() == WebKitVersion::V610) return true;
     const auto name = Latin1Bytes(WebCoreAbi::View(cookie.name));
@@ -168,10 +166,10 @@ bool KeepsPromiseOfName(const Cookie& cookie) {
 
 std::optional<Cookie> CookieFor(const WtfAbi::URL& url, std::string_view line) {
     auto cookie = ReadCookie(line);
-    if (!cookie || !KeepsPromiseOfName(*cookie)) return std::nullopt;
+    if (!cookie || HasNoContent(*cookie) || !KeepsPromiseOfName(*cookie)) return std::nullopt;
     if (IsEmpty(cookie->domain)) cookie->domain = StringOf(Lowered(Latin1Bytes(_ZNK3WTF3URL4hostEv(&url))));
     if (IsEmpty(cookie->path)) cookie->path = _ZN7WebCore10CookieUtil17defaultPathForURLERKN3WTF3URLE(&url);
-    if (_ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&cookie->domain)) return std::nullopt;
+    if (_ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&cookie->domain) || !WebCoreAbi::HostMatchesDomain(WebCoreAbi::View(cookie->domain), _ZNK3WTF3URL4hostEv(&url))) return std::nullopt;
     return cookie;
 }
 
@@ -202,7 +200,7 @@ bool ReplacesHiddenCookie(const WebCoreAbi::SessionCookieJar& jar, const Cookie&
 void StoreCookies(WebCoreAbi::SessionCookieJar& jar, const WtfAbi::URL& url, const HttpResponse& response) {
     for (const std::string_view header : response.headers) {
         if (!EqualsIgnoringAsciiCase(header.substr(0, kSetCookie.size()), kSetCookie)) continue;
-        if (const auto cookie = CookieFor(url, header.substr(kSetCookie.size()))) jar.addCookie(*cookie, url);
+        if (const auto cookie = CookieFor(url, header.substr(kSetCookie.size()))) jar.setCookie(*cookie);
     }
 }
 
@@ -215,7 +213,7 @@ void StoreCookieOfProgram(NetworkSession& session, const std::string& hostname, 
     std::string line;
     for (const auto unit : text) line += unit <= 0xff ? static_cast<char>(unit) : '?';
     const auto cookie = CookieFor(address.url, line);
-    if (cookie && !cookie->httpOnly && !ReplacesHiddenCookie(jar, *cookie)) jar.addCookie(*cookie, ParseURL("https://" + address.host).url);
+    if (cookie && !cookie->httpOnly && !ReplacesHiddenCookie(jar, *cookie)) jar.setCookie(*cookie);
 }
 
 std::string CookieHeader(const WebCoreAbi::SessionCookieJar& jar, const WtfAbi::URL& url) {
@@ -226,7 +224,7 @@ std::string CookieHeader(const WebCoreAbi::SessionCookieJar& jar, const WtfAbi::
     std::string header;
     for (const auto* cookie : sorted) {
         if (!header.empty()) header += "; ";
-        if (!IsEmpty(cookie->name)) header += Latin1Bytes(WebCoreAbi::View(cookie->name)) + '=';
+        if (!IsEmpty(cookie->name) || ProgramWebKitVersion() == WebKitVersion::V610) header += Latin1Bytes(WebCoreAbi::View(cookie->name)) + '=';
         header += Latin1Bytes(WebCoreAbi::View(cookie->value));
     }
     return header;

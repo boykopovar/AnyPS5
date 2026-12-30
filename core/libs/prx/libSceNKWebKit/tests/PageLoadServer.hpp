@@ -283,6 +283,13 @@ inline std::string FailedWith(const std::string& error, const std::string& addre
     return "\nfail " + error + " " + address + " | - - - - 0.10\nstart | " + address + " " + address + " - - 0.10" + ShownAs(address, "0.10");
 }
 
+inline std::string LineOf(const std::string& request, const std::string& name) {
+    const auto start = request.find("\r\n" + name + ": ");
+    if (start == std::string::npos) return "-";
+    const auto value = start + name.size() + 4;
+    return request.substr(value, request.find("\r\n", value) - value);
+}
+
 inline std::string AddressWithName(const std::string& path) { return "http://name:word@" + server->root.substr(7) + path; }
 
 inline std::string UnusedAddress() {

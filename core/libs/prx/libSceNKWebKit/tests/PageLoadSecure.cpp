@@ -308,6 +308,26 @@ void TestAdditionalRoot() {
     Require(secure.Close().size() == 3);
 }
 
+void TestSecureCookies() {
+    server->Serve("open", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: one=1; path=/\r\nSet-Cookie: two=2; path=/\r\n")});
+    server->Serve("secure", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: one=secret; path=/; Secure\r\n")});
+    const CertificateList trusted(RootPem);
+    SecureServer secure;
+    const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+    const auto cookiesFor = [&](const std::string& address) {
+        server->TakeRequests();
+        RequirePart(scene.RunURL(address), "\nfinish");
+        return LineOf(server->TakeRequests().back(), "Cookie");
+    };
+    Require(cookiesFor("open") == "-" && cookiesFor("secure") == "one=1; two=2" && cookiesFor("a.html") == "two=2");
+    RequirePart(scene.RunURL(secure.AddressAt("127.0.0.1")), "\nfinish");
+    Require(cookiesFor("open") == "two=2" && cookiesFor("a.html") == "one=1; two=2");
+    RequirePart(scene.RunURL(secure.AddressAt("127.0.0.1")), "\nfinish");
+    const auto requests = secure.Close();
+    Require(requests.size() == 2 && LineOf(requests[0], "Cookie") == "two=2; one=secret" && LineOf(requests[1], "Cookie") == "one=1; two=2");
+}
+
 void TestSignIn() {
     for (const std::string status : {"401 Unauthorized", "407 Proxy Authentication Required"}) {
         server->Serve("private", {PageOf("<title>Private</title>", "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"x\"\r\n", status)});
@@ -346,5 +366,5 @@ void TestProxy() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSignIn, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
 }

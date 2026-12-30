@@ -23,13 +23,6 @@ bool IsNew() { return Program() >= ProgramSdk::Sdk900; }
 Owned StringOf(const std::string& text) { return Owned(WKStringCreateWithUTF8CString(text.c_str())); }
 Owned AddressFor(const std::string& text) { return Owned(WKURLCreateWithUTF8CString(text.c_str())); }
 
-std::string LineOf(const std::string& request, const std::string& name) {
-    const auto start = request.find("\r\n" + name + ": ");
-    if (start == std::string::npos) return "-";
-    const auto value = start + name.size() + 4;
-    return request.substr(value, request.find("\r\n", value) - value);
-}
-
 struct StoreScene : NetworkScene {
     StoreScene(const Owned& context, const void* dataStore) : NetworkScene(WKRetain(context.Get()), nullptr, dataStore) {}
 
@@ -91,6 +84,10 @@ void ServeCookies() {
     server->Serve("set1", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: one=1\r\n")});
     server->Serve("set2", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: two=2; Max-Age=1000\r\n")});
     server->Serve("hidden", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: one=hidden; HttpOnly\r\n")});
+    server->Serve("nothing", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: \r\n")});
+    server->Serve("unnamed", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: x; path=/\r\n")});
+    server->Serve("blank", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: =; path=/\r\n")});
+    server->Serve("foreign", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: far=1; domain=far.invalid; path=/\r\n")});
     server->Serve("deep/a.html", {PageOf("<title>Deep</title>")});
 }
 
@@ -264,6 +261,38 @@ void TestMaximumAge() {
         RequireText(attributes + " " + scene.CookiesFor("a.html"), attributes + (isSent ? " a=1" : " -"));
         Forget(priv.Get());
     }
+}
+
+void TestCookiesWithoutName() {
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    StoreScene scene(context, priv.Get());
+    Require(scene.CookiesFor("nothing") == "-");
+    RequireText(scene.CookiesFor("a.html"), IsOld() ? "=" : "-");
+    Forget(priv.Get());
+    struct Row {
+        std::vector<std::string> cookies;
+        std::string sentBefore600;
+        std::string sent;
+    };
+    for (const auto& [cookies, sentBefore600, sent] : {Row{{"x"}, "=x", "x"}, Row{{"=x"}, "=x", "x"}, Row{{" = y "}, "=y", "y"}, Row{{"=a=b"}, "=a=b", "a=b"}, Row{{"="}, "=", "-"}, Row{{"; path=/"}, "=", "-"}, Row{{"\t"}, "=", "-"}, Row{{""}, "-", "-"},
+             Row{{"a="}, "a=", "a="}, Row{{"x; Max-Age=-1"}, "-", "-"}, Row{{"x", "=y"}, "=y", "y"}, Row{{"x", "="}, "=", "x"}, Row{{"x", "=; Max-Age=-1"}, "-", "x"}, Row{{"x", "a=1"}, "=x; a=1", "x; a=1"}, Row{{"=__Secure-x"}, "=__Secure-x", "__Secure-x"}}) {
+        for (const auto& cookie : cookies) Put(priv, "http://127.0.0.1/", cookie);
+        RunUntilIdle();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        RequireText(cookies.back() + " " + scene.CookiesFor("a.html"), cookies.back() + " " + (IsOld() ? sentBefore600 : sent));
+        Forget(priv.Get());
+    }
+    Require(scene.CookiesFor("unnamed") == "-");
+    RequireText(scene.CookiesFor("blank"), IsOld() ? "=x" : "x");
+    RequireText(scene.CookiesFor("a.html"), IsOld() ? "=" : "x");
+}
+
+void TestCookieForAnotherHost() {
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    StoreScene scene(context, priv.Get());
+    const auto farRoot = "http://far.invalid" + server->root.substr(server->root.rfind(':'));
+    Require(scene.CookiesFor("foreign") == "-" && scene.CookiesFor(farRoot + "a.html") == "-");
+    Require(scene.CookiesFor(farRoot + "foreign") == "-" && scene.CookiesFor(farRoot + "a.html") == "far=1");
 }
 
 std::string Base64Of(std::string_view text) {
@@ -608,5 +637,5 @@ void TestFreesOnMainThread() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "far.invalid=127.0.0.1,proxy.invalid=127.0.0.1");
-    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestSingleWebProcess, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
+    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestSingleWebProcess, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestCookiesWithoutName, &TestCookieForAnotherHost, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
 }
