@@ -277,8 +277,8 @@ int APS5_VABI __cxa_thread_atexit_impl_nid_postfix(void (APS5_VABI *func)(void*)
 int APS5_VABI __cxa_thread_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso);
 void* APS5_VABI __emutls_get_address_nid_postfix(GuestEmutlsControl* control);
 int APS5_VABI LibcInternalExtCxaThreadAtexit_nid_postfix(void (APS5_VABI *destructor)(void*), void* object, void* moduleId);
-const std::error_category* APS5_VABI _ZSt17iostream_categoryv_nid_postfix();
-const std::error_category* APS5_VABI IostreamCategory_nid_no_patch();
+const LibcException::CategoryObject* APS5_VABI _ZSt17iostream_categoryv_nid_postfix();
+const LibcException::CategoryObject* APS5_VABI IostreamCategory_nid_no_patch();
 int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix( int* flag, int (APS5_VABI *callback)(void*, void*, void**), void* arg );
 int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_no_patch( int* flag, int (APS5_VABI *callback)(void*, void*, void**), void* arg );
 void APS5_VABI _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(std::uint64_t* flag, void* argument, void (APS5_VABI *callback)(void*));
