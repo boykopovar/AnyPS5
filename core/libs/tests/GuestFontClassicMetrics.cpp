@@ -89,6 +89,47 @@ static void CheckKerning(FontLibrary library, FontRenderer renderer, int headFla
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
 
+static void CheckComponents(const FontMemory* memory, FontLibrary library, FontRenderer renderer) {
+    const std::vector<unsigned char> data = FontFixture::RoundedComponentFont(false);
+    const FontHandle font = Open(library, data, 18.0f);
+    const auto rounded = [](const FontGlyphMetrics& metrics) {
+        return Pixels64(metrics.width, 474) && Pixels64(metrics.height, 1126) && Pixels64(metrics.Horizontal.bearingX, -20) &&
+               Pixels64(metrics.Horizontal.bearingY, 1126) && Pixels64(metrics.Horizontal.advance, 576);
+    };
+    FontGlyphMetrics measured{};
+    Require(sceFontGetCharGlyphMetrics(font, 'A', &measured) == SCE_FONT_OK && rounded(measured));
+    Require(Pixels64(measured.Vertical.bearingX, -308) && Pixels64(measured.Vertical.bearingY, 13) && Pixels64(measured.Vertical.advance, 1152));
+
+    FontGenerateGlyphDetail detail{};
+    detail.id = 0x0FD3;
+    detail.glyph_form = 1;
+    detail.metrics_form = 1;
+    FontGlyph glyph = nullptr;
+    Require(sceFontGenerateCharGlyph(font, 'A', &detail, &glyph) == SCE_FONT_OK);
+    const FontGlyphOutline* outline = sceFontGlyphRefersOutline(glyph);
+    Require(outline && outline->points_cnt == 8);
+    constexpr int expected[8][2] = {{-20, 0}, {-20, 806}, {326, 806}, {326, 0}, {108, 320}, {108, 1126}, {454, 1126}, {454, 320}};
+    for (int point = 0; point < 8; ++point) {
+        Require(Pixels64(outline->points_ptr[point].x, expected[point][0]) && Pixels64(outline->points_ptr[point].y, expected[point][1]));
+    }
+    Require(sceFontDeleteGlyph(memory, &glyph) == SCE_FONT_OK);
+
+    Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
+    Require(sceFontSetupRenderScalePixel(font, 18.0f, 18.0f) == SCE_FONT_OK);
+    std::vector<std::uint8_t> pixels(64 * 64);
+    FontRenderSurface surface{};
+    sceFontRenderSurfaceInit(&surface, pixels.data(), 64, 1, 64, 64);
+    for (int draw = 0; draw < 2; ++draw) {
+        FontGlyphMetrics drawn{};
+        FontRenderOutput output{};
+        Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &surface, 10.0f, 40.0f, &drawn, &output) == SCE_FONT_OK && rounded(drawn));
+        Require(output.UpdateRect.x == 9 && output.UpdateRect.y == 22 && output.UpdateRect.w == 9 && output.UpdateRect.h == 18);
+        Require(pixels[30 * 64 + 12] == 255 && pixels[40 * 64 + 12] == 0);
+    }
+    Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+}
+
 int main() {
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
     FontMemory memory{};
@@ -102,6 +143,7 @@ int main() {
     CheckSize(library, 8, 596, 1389, 992, 992, 1587, 1984, 1983);
     CheckKerning(library, renderer, 0, -6.0f);
     CheckKerning(library, renderer, 8, -7.0f);
+    CheckComponents(&memory, library, renderer);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
