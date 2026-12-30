@@ -435,7 +435,11 @@ def classify_against_good(fps, good_fps, threshold_pct):
         verdict = "regression"
     else:
         verdict = "within_threshold"
-    return {"fps_change_pct_from_good": float(change), "verdict": verdict}
+    try:
+        change_pct = float(change)
+    except OverflowError:
+        change_pct = None
+    return {"fps_change_pct_from_good": change_pct, "verdict": verdict}
 
 
 def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measurements, recipe):

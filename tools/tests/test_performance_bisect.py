@@ -463,6 +463,16 @@ class BisectSearchTests(unittest.TestCase):
 
 
 class BisectReportTests(unittest.TestCase):
+    def test_unrepresentable_change_is_unknown(self):
+        measurements = {name: {"median_fps": fps, "identity": IDENTITY}
+                        for name, fps in (("good", 1), ("fast", 1e307), ("bad", 0.95))}
+        report = performance_bisect.make_report("good", "bad", ["fast", "bad"], "bad", "fast",
+                                                measurements, {"regression_pct": 5, "max_spread_pct": 3})
+        fast, bad = json.loads(json.dumps(report, allow_nan=False))["measurements"]
+        self.assertIsNone(fast["fps_change_pct_from_good"])
+        self.assertEqual((fast["median_fps"], fast["verdict"]), (1e307, "improvement"))
+        self.assertEqual((bad["fps_change_pct_from_good"], bad["verdict"]), (-5, "regression"))
+
     def test_report_uses_exact_median_changes(self):
         runs = {"good": [60.0] * 4, "faster": [59.999, 60.001000000000005] * 2,
                 "near": [56.999, 57.001000000000005] * 2, "bad": [57.0] * 4}
