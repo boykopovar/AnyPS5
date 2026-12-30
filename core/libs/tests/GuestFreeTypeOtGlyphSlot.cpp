@@ -31,6 +31,9 @@ struct Recorder {
     GuestGlyphSlotRec* rejectedSlot = nullptr;
     bool internalClearedBeforeSlotFree = false;
     bool throwAllocation = false;
+    const GuestGlyphSlotRec* observedSlot = nullptr;
+    bool sawOwnedBlock = false;
+    bool throwBeforeFree = false;
 };
 
 Recorder* Owner(GuestMemoryRec* memory) {
@@ -50,6 +53,11 @@ void* APS5_VABI RecordAlloc(GuestMemoryRec* memory, std::int64_t size) {
 
 void APS5_VABI RecordFree(GuestMemoryRec* memory, void* block) {
     auto* recorder = Owner(memory);
+    if (const auto* slot = recorder->observedSlot) {
+        const auto* internal = static_cast<const GuestSlotInternalRec*>(slot->internal);
+        recorder->sawOwnedBlock = slot->bitmap.buffer == block && internal && (internal->flags & FreeType::GlyphOwnBitmap);
+        if (recorder->throwBeforeFree) throw std::runtime_error("bitmap release failure");
+    }
     ++recorder->frees;
     recorder->lastFreed = block;
     if (block == recorder->rejectedSlot) recorder->internalClearedBeforeSlotFree = recorder->rejectedSlot->internal == nullptr;
@@ -103,7 +111,9 @@ void Allocation() {
     Require(fixture.recorder.allocs == 1 && fixture.recorder.lastSize == 12 && fixture.recorder.frees == 0, "alloc_bitmap does not free a borrowed buffer");
     Require(fixture.slot.bitmap.buffer != borrowed && Zeroed(fixture.slot.bitmap.buffer, 12), "alloc_bitmap stores a cleared buffer");
     unsigned char* first = fixture.slot.bitmap.buffer;
+    fixture.recorder.observedSlot = &fixture.slot;
     Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 5) == 0, "a second alloc_bitmap succeeds");
+    Require(fixture.recorder.sawOwnedBlock, "alloc_bitmap exposes the old owned buffer to the free callback");
     Require(fixture.recorder.frees == 1 && fixture.recorder.lastFreed == first, "a second alloc_bitmap frees the owned buffer");
     Require(fixture.recorder.allocs == 2 && Zeroed(fixture.slot.bitmap.buffer, 5), "a second alloc_bitmap stores a new cleared buffer");
     Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 0) == 0, "alloc_bitmap of 0 bytes succeeds");
@@ -162,7 +172,9 @@ void Release() {
     Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 3) == 0, "alloc_bitmap before free_bitmap succeeds");
     unsigned char* owned = fixture.slot.bitmap.buffer;
     fixture.internal.flags |= 0x20;
+    fixture.recorder.observedSlot = &fixture.slot;
     ft_glyphslot_free_bitmap_nid_postfix(&fixture.slot);
+    Require(fixture.recorder.sawOwnedBlock, "free_bitmap exposes the old owned buffer to the free callback");
     Require(fixture.recorder.frees == 1 && fixture.recorder.lastFreed == owned, "free_bitmap frees an owned buffer");
     Require(!fixture.slot.bitmap.buffer && fixture.internal.flags == 0x20, "free_bitmap clears the buffer and only the owned flag");
     unsigned char borrowed[2]{};
@@ -182,7 +194,21 @@ void Replacement() {
     Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 6) == 0, "alloc_bitmap before set_bitmap succeeds");
     unsigned char* owned = fixture.slot.bitmap.buffer;
     unsigned char external[6]{};
+    fixture.recorder.observedSlot = &fixture.slot;
+    fixture.recorder.throwBeforeFree = true;
+    bool threw = false;
+    try {
+        ft_glyphslot_set_bitmap_nid_postfix(&fixture.slot, external);
+    } catch (const std::runtime_error& failure) {
+        Require(std::strcmp(failure.what(), "bitmap release failure") == 0, "the original release exception propagates");
+        threw = true;
+    }
+    Require(threw && fixture.recorder.sawOwnedBlock && fixture.recorder.frees == 0, "set_bitmap keeps the old buffer visible until free returns");
+    Require(fixture.slot.bitmap.buffer == owned && fixture.internal.flags == FreeType::GlyphOwnBitmap, "a rejected release leaves ownership intact");
+    fixture.recorder.throwBeforeFree = false;
+    fixture.recorder.sawOwnedBlock = false;
     ft_glyphslot_set_bitmap_nid_postfix(&fixture.slot, external);
+    Require(fixture.recorder.sawOwnedBlock, "set_bitmap exposes the old owned buffer on retry");
     Require(fixture.recorder.frees == 1 && fixture.recorder.lastFreed == owned, "set_bitmap frees the owned buffer");
     Require(fixture.slot.bitmap.buffer == external && fixture.internal.flags == 0, "set_bitmap stores a borrowed buffer");
     unsigned char other[1]{};
@@ -556,6 +582,9 @@ void GuestPointers() {
     roRecorder.allocs = 0;
     roRecorder.frees = 0;
     errno = 71;
+    ft_glyphslot_free_bitmap_nid_postfix(const_cast<GuestGlyphSlotRec*>(&readOnlyOwnedSlot));
+    Require(errno == 71 && readOnlyOwnedSlot.bitmap.buffer == ownedDummy && roRecorder.frees == 0 && (roOwnedInternal.flags & FreeType::GlyphOwnBitmap) != 0,
+        "free_bitmap keeps the owned bitmap intact when the slot is read-only");
     ft_glyphslot_set_bitmap_nid_postfix(const_cast<GuestGlyphSlotRec*>(&readOnlyOwnedSlot), buffer);
     Require(errno == 71 && readOnlyOwnedSlot.bitmap.buffer == ownedDummy && roRecorder.frees == 0 && (roOwnedInternal.flags & FreeType::GlyphOwnBitmap) != 0,
         "set_bitmap keeps owned bitmap intact when slot is read-only");
