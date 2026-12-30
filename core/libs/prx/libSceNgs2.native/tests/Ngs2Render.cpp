@@ -1239,6 +1239,36 @@ static void TestMutedPatchCycleRenders() {
     ResetBuffers(firstBuffer);
 }
 
+static void TestMutedPatchAfterGainReset() {
+    const std::vector<std::int16_t> pcm(2 * Grain, 8192);
+    for (const auto channels : {1u, 2u}) {
+        const auto firstBuffer = usedBuffers;
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 1);
+        const auto first = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        const auto second = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(first, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, channels, 0});
+        Control(second, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 1, 0});
+        const auto sampler = Sampler(system, pcm, 0);
+        Patch(sampler, first);
+        Patch(first, second);
+        Patch(second, master);
+        for (const auto voice : {sampler, first, second}) Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(RenderI16(system).back() == 8191);
+
+        if (channels == 1) {
+            Event(second, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+            Event(second, SCE_NGS2_VOICE_EVENT_PLAY);
+        }
+        Control(second, SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 0, 0.0f});
+        Patch(second, first);
+        Control(second, SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 1, 0, master});
+        for (auto sample : RenderI16(system)) Require(sample == 8191);
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+        ResetBuffers(firstBuffer);
+    }
+}
+
 static void TestPortGainFusedSumLikePs5() {
     GainRig rig(256, 2, 9830, 256 * 4);
     rig.Levels(0, {0.3f, 0.61f, 0.0f, 0.0f});
@@ -4361,6 +4391,7 @@ int main() {
     TestPortGainRampFromZeroLikePs5();
     TestPortGainFusedSumLikePs5();
     TestMutedPatchCycleRenders();
+    TestMutedPatchAfterGainReset();
 
     TestMasteringGain();
     if (!Ps4Library) {
