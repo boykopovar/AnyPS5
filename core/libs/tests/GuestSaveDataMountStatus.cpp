@@ -1138,6 +1138,11 @@ void CheckTransactionSaveTime() {
           prepared == overwritten, "the mounted save and the published save must report the same time");
     Check(sceSaveDataCommit(&commit) == 0, "commit again without editing");
     Check(newestTime("time-old", "keep the overwritten save first") == overwritten, "keep the time of the overwrite");
+    SetDirectoryTime(live, original + 5400);
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0 && sceSaveDataCommit(&commit) == 0,
+          "prepare and commit again after the published time changes");
+    Check(newestTime("time-old", "find the republished save") == original + 5400,
+          "an unchanged commit must keep the live time even when the working time differs");
     WriteText(working / "extra", "new data");
     SetDirectoryTime(working, original + 7200);
     Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "unmount the edited save");
@@ -1147,12 +1152,14 @@ void CheckTransactionSaveTime() {
           "prepare the save again with a parameter file");
     const std::int64_t unset = 0;
     Check(sceSaveDataSetParam(&mounted.mount_point, 5, &unset, sizeof(unset)) == 0, "clear the stored time");
-    WriteText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "data", "restored");
+    const auto remounted = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    SetDirectoryTime(remounted, original);
+    WriteText(remounted / "data", "restored");
     Check(sceSaveDataCommit(&commit) == 0, "commit the overwrite with a zero parameter time");
     Check(newestTime("time-old", "find the save with a zero parameter time") > original + 7200,
           "zero parameter time must also use the updated directory time");
     Check(sceSaveDataSetParam(&mounted.mount_point, 5, &original, sizeof(original)) == 0, "set an explicit save time");
-    WriteText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "data", "explicit");
+    WriteText(remounted / "data", "explicit");
     Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "publish the overwrite with an explicit time");
     Check(newestTime("time-new", "an explicit save time must take precedence") == original + 3600,
           "keep the other save first when the stored time is older");

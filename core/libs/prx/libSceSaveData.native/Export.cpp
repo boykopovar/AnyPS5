@@ -974,12 +974,14 @@ static void copy_directory_time(const std::filesystem::path& source, const std::
 static void copy_transaction_save(const std::string& source, const std::string& destination, const std::string& live = {}) {
     require_plain_tree(source);
     copy_tree("transaction.copy", source, destination);
-    if (!live.empty() && path_exists(live) &&
-        std::filesystem::last_write_time(source) == std::filesystem::last_write_time(live) &&
-        !same_save_files(destination, live)) {
-        copy_directory_time(destination, source);
-    } else {
+    if (live.empty() || !path_exists(live)) {
         copy_directory_time(source, destination);
+    } else if (same_save_files(destination, live)) {
+        copy_directory_time(live, destination);
+    } else if (std::filesystem::last_write_time(source) > std::filesystem::last_write_time(live)) {
+        copy_directory_time(source, destination);
+    } else {
+        copy_directory_time(destination, source);
     }
     for (const char* suffix : {".param", ".blocks"}) {
         if (plain_type(source + suffix) != std::filesystem::file_type::not_found) {
@@ -1267,23 +1269,17 @@ static bool same_file_bytes(const std::filesystem::path& left, const std::filesy
 }
 
 static bool same_save_files(const std::string& left, const std::string& right) {
-    if (tree_sizes(left) != tree_sizes(right)) {
+    const auto sizes = tree_sizes(left);
+    if (sizes != tree_sizes(right)) {
         return false;
     }
-    std::error_code error;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(left, error)) {
-        if (error) {
-            return false;
-        }
-        if (entry_is_directory(entry)) {
-            continue;
-        }
-        const auto relative = entry.path().lexically_relative(left);
-        if (!same_file_bytes(entry.path(), std::filesystem::path(right) / relative)) {
+    for (const auto& [relative, size] : sizes) {
+        if (size != std::numeric_limits<std::uintmax_t>::max() &&
+            !same_file_bytes(std::filesystem::path(left) / relative, std::filesystem::path(right) / relative)) {
             return false;
         }
     }
-    return !error;
+    return true;
 }
 
 static bool same_backup_copy(const std::string& left, const std::string& right) {
