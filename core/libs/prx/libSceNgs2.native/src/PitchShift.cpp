@@ -255,7 +255,7 @@ void Ngs2ApplyVoiceGain(Ngs2Voice& voice, std::uint32_t grain) {
         auto* samples = voice.samples.data() + static_cast<std::size_t>(c) * grain;
         for (std::uint32_t i = 0; i < grain; ++i) {
             float gain = 1.0f;
-            if (transition == Ngs2VoiceTransition::Pause) {
+            if (Ngs2IsPauseTransition(transition)) {
                 if (i >= grain - 64) gain = static_cast<float>(grain - i) / 64.0f;
             } else if (transition == Ngs2VoiceTransition::Resume) {
                 if (i < 64) gain = static_cast<float>(i) / 64.0f;

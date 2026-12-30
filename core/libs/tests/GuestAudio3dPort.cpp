@@ -111,7 +111,7 @@ void CheckBeforeInitialize() {
     float value = 0.0f;
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, sizeof(value)) == INVALID_PORT, "set attribute needs an open port");
     Require(sceAudio3dInitialize(0) == 0, "initialize");
-    RequireThrows([] { sceAudio3dInitialize(0); }, "repeated initialize must throw");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "a second initialize returns NOT_READY");
 }
 
 void CheckOpenParameters() {
@@ -770,6 +770,12 @@ void CheckReportHandlers() {
 
     int user = 0;
     Require(sceAudio3dReportRegisterHandler(0, RecordReport, &user, &handle) == 0, "register a call handler");
+    Require(sceAudio3dInitialize(1) == INVALID_PARAMETER, "a PS5 repeat checks the reserved argument first");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "repeated initialize after audio output");
+    Require(g_reports.size() == 2, "both failed initialize calls are reported");
+    RequireReport(g_reports[0], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, INVALID_PARAMETER, {}, "invalid reserved report");
+    RequireReport(g_reports[1], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, NOT_READY, {}, "repeated initialize report");
+    g_reports.clear();
     id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open with a call handler");
     Require(g_reports.size() == 1 && g_reports[0].user_data == &user, "the open is reported with the user data");
