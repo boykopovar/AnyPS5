@@ -26,7 +26,7 @@ public:
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false);
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false, bool synchronizedMerge = false);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
@@ -83,6 +83,7 @@ private:
     std::string pendingSeed;
     bool holdsFile = false;
     bool readOnly = false;
+    bool synchronizedMerge = false;
     bool saving = true;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;

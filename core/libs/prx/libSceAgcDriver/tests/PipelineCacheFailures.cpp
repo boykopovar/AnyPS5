@@ -1087,7 +1087,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "flush-before-replace" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "mapped-full" || mode == "put-off" || mode == "full" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "shared-file" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "flush-before-replace" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "mapped-full" || mode == "full" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1336,6 +1336,50 @@ int main(int argc, char** argv) {
         cache.reset();
         Check(caches.empty(), "the stale-merge test leaked Vulkan objects");
         std::puts("stale-merge: a save left alone a file replaced during its merge and merged it on the next save");
+        return 0;
+    }
+    if (mode == "shared-file") {
+        Grow(cache->Handle(), 96);
+        cache->SaveNow();
+        PipelineCache loaded(context, properties, true, false, true);
+        Grow(cache->Handle(), 128);
+        Mark(cache->Handle(), 100, std::byte{0xb1});
+        cache->SaveNow();
+        auto before = creations.load();
+        const auto external = Read(file);
+        loaded.SaveUnlessBusy();
+        Check(creations == before && Read(file) == external, "a periodic save with nothing new merged and rewrote a file another cache had saved");
+        Grow(loaded.Handle(), 160);
+        Mark(loaded.Handle(), 100, std::byte{0});
+        Mark(loaded.Handle(), 140, std::byte{0xa1});
+        loaded.SaveUnlessBusy();
+        auto saved = Read(file);
+        Check(creations == before + 1 && saved.size() == 24 + 160 && saved[24 + 100] == static_cast<char>(0xb1) && saved[24 + 140] == static_cast<char>(0xa1),
+              "a cache loaded from the file did not merge another cache's newer save");
+        before = creations.load();
+        Grow(loaded.Handle(), 192);
+        loaded.SaveUnlessBusy();
+        saved = Read(file);
+        Check(creations == before && saved.size() == 24 + 192 && saved[24 + 100] == static_cast<char>(0xb1) && saved[24 + 140] == static_cast<char>(0xa1),
+              "a cache loaded from the file read it back again after merging it, or lost the other cache's entry");
+        const auto newest = Read(file);
+        before = creations.load();
+        cache->SaveUnlessBusy();
+        Check(creations == before && Read(file) == newest, "an idle cache rewrote the file after the loaded cache saved it");
+        PipelineCache unsynchronized(context, properties);
+        Grow(cache->Handle(), 224);
+        Mark(cache->Handle(), 200, std::byte{0xc1});
+        cache->SaveNow();
+        Grow(unsynchronized.Handle(), 256);
+        Mark(unsynchronized.Handle(), 200, std::byte{0});
+        unsynchronized.SaveUnlessBusy();
+        saved = Read(file);
+        Check(saved.size() == 24 + 256 && saved[24 + 200] == static_cast<char>(0xc1), "a cache without synchronized merges lost another cache's entry");
+        {
+            std::lock_guard lock(mutex);
+            Check(caches.at(unsynchronized.Handle())[200] == std::byte{0}, "a live cache without synchronized merges was used as a merge destination");
+        }
+        std::puts("shared-file: two caches of one file did not rewrite each other's saves, and the loaded one merged the file only once");
         return 0;
     }
     if (mode == "external-merge") {
