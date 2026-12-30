@@ -993,7 +993,11 @@ def links(path, text):
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
-HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)")
+HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
+                             r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
+                             r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
+                             r"(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
+                             r"|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
 
 
 def drop_underscore_emphasis(text):
@@ -1028,11 +1032,11 @@ def heading_text(title):
     literals = []
 
     def literal(match):
-        literals.append(match["escaped"] or match["code"])
+        literals.append(match["escaped"] or match["code"] or match["autolink"] or html.unescape(match["entity"] or ""))
         return f"\ue000{len(literals) - 1}\ue001"
 
     title = drop_underscore_emphasis(MARKDOWN_LINK.sub(r"[\1]", HEADING_LITERAL.sub(literal, title)))
-    return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], title)
+    return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], title).strip(" \t")
 
 
 def heading_anchors(text):

@@ -81,6 +81,12 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_code_spans_keep_link_syntax(self):
         self.assertEqual(feature("heading_anchors")("## `[a](b)` and [`c[0]`](x.md)\n"), {"ab-and-c0"})
 
+    def test_html_tags_and_entities_in_headings_are_markup(self):
+        text = ("## Press <kbd>Enter</kbd> now\n\n## change [ctype<char> widen]\n\n## `vector<int>` &amp; `&amp;`\n\n"
+                "## a < b > c\n\n## <https://example.test/a>\n\n## <a id=\"x\"></a> Setup\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"press-enter-now", "change-ctype-widen", "vectorint--amp", "a--b--c", "httpsexampletesta", "setup"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})
