@@ -20,22 +20,22 @@ void Require(bool condition, const char* message) {
 
 void TestPreInitializationBounds() {
     for (int user : {0x10000000, 0x10000001, 0x10000002, 0x10000003}) {
-        Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init get handle standard must return DEVICE_NO_HANDLE");
-        Require(scePadGetHandle(user, 1, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init get handle type 1 must return DEVICE_NO_HANDLE");
-        Require(scePadGetHandle(user, PAD_PORT_TYPE_SPECIAL, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init get handle special must return DEVICE_NO_HANDLE");
-        Require(scePadGetHandle(user, PAD_PORT_TYPE_REMOTE, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init get handle remote must return DEVICE_NO_HANDLE");
-        Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, 1) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init get handle index 1 must return DEVICE_NO_HANDLE");
-        Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, -1) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init get handle index -1 must return DEVICE_NO_HANDLE");
+        Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_NOT_INITIALIZED, "pre-init get handle standard must return NOT_INITIALIZED");
+        Require(scePadGetHandle(user, 1, 0) == PAD_ERROR_NOT_INITIALIZED, "pre-init get handle type 1 must return NOT_INITIALIZED");
+        Require(scePadGetHandle(user, PAD_PORT_TYPE_SPECIAL, 0) == PAD_ERROR_NOT_INITIALIZED, "pre-init get handle special must return NOT_INITIALIZED");
+        Require(scePadGetHandle(user, PAD_PORT_TYPE_REMOTE, 0) == PAD_ERROR_NOT_INITIALIZED, "pre-init get handle remote must return NOT_INITIALIZED");
+        Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, 1) == PAD_ERROR_NOT_INITIALIZED, "pre-init get handle index 1 must return NOT_INITIALIZED");
+        Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, -1) == PAD_ERROR_NOT_INITIALIZED, "pre-init get handle index -1 must return NOT_INITIALIZED");
     }
 
     for (int invalidUser : {-1, 0, 0x0fffffff, 0x10000004, 0x20000000}) {
-        Require(scePadGetHandle(invalidUser, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init invalid user must return DEVICE_NO_HANDLE");
+        Require(scePadGetHandle(invalidUser, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_NOT_INITIALIZED, "pre-init invalid user must return NOT_INITIALIZED");
     }
 
-    Require(scePadGetHandle(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "pre-init system remote must return DEVICE_NO_HANDLE");
+    Require(scePadGetHandle(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0) == PAD_ERROR_NOT_INITIALIZED, "pre-init system remote must return NOT_INITIALIZED");
 
     for (int handle : {-100, -1, 0, 1, 2, 3, 4, 16, 32, 100, 9999}) {
-        Require(scePadClose_nid_postfix(handle) == PAD_ERROR_INVALID_HANDLE, "pre-init close must return INVALID_HANDLE");
+        Require(scePadClose_nid_postfix(handle) == PAD_ERROR_NOT_INITIALIZED, "pre-init close must return NOT_INITIALIZED");
     }
 }
 
@@ -96,8 +96,8 @@ void TestStandardUserHandlesAndLifecycle() {
     Require(scePadGetHandle(0x10000002, PAD_PORT_TYPE_STANDARD, 0) == handle2, "handle 2 must remain open");
     Require(scePadGetHandle(0x10000003, PAD_PORT_TYPE_STANDARD, 0) == handle3, "handle 3 must remain open");
 
-    Require(scePadClose_nid_postfix(handle1) == PAD_OK, "double close on standard handle must return PAD_OK");
-    Require(scePadClose_nid_postfix(handle1) == PAD_OK, "triple close on standard handle must return PAD_OK");
+    Require(scePadClose_nid_postfix(handle1) == PAD_ERROR_INVALID_HANDLE, "double close on standard handle must return INVALID_HANDLE");
+    Require(scePadClose_nid_postfix(handle1) == PAD_ERROR_INVALID_HANDLE, "triple close on standard handle must return INVALID_HANDLE");
     Require(scePadGetHandle(0x10000001, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "closed user 1 remains DEVICE_NO_HANDLE");
 
     const int reopened = scePadOpen_nid_postfix(0x10000001, PAD_PORT_TYPE_STANDARD, 0, nullptr);
@@ -109,9 +109,9 @@ void TestStandardUserHandlesAndLifecycle() {
     Require(scePadClose_nid_postfix(handle2) == PAD_OK, "close handle 2 failed");
     Require(scePadClose_nid_postfix(handle3) == PAD_OK, "close handle 3 failed");
 
-    Require(scePadClose_nid_postfix(handle0) == PAD_OK, "double close on handle 0 must return PAD_OK");
-    Require(scePadClose_nid_postfix(handle2) == PAD_OK, "double close on handle 2 must return PAD_OK");
-    Require(scePadClose_nid_postfix(handle3) == PAD_OK, "double close on handle 3 must return PAD_OK");
+    Require(scePadClose_nid_postfix(handle0) == PAD_ERROR_INVALID_HANDLE, "double close on handle 0 must return INVALID_HANDLE");
+    Require(scePadClose_nid_postfix(handle2) == PAD_ERROR_INVALID_HANDLE, "double close on handle 2 must return INVALID_HANDLE");
+    Require(scePadClose_nid_postfix(handle3) == PAD_ERROR_INVALID_HANDLE, "double close on handle 3 must return INVALID_HANDLE");
 
     for (int user : {0x10000000, 0x10000001, 0x10000002, 0x10000003}) {
         Require(scePadGetHandle(user, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_DEVICE_NO_HANDLE, "all closed standard handles must return DEVICE_NO_HANDLE");

@@ -685,9 +685,14 @@ void TestPeekPendingAndPartialRead() {
 
 void TestNonBlockingHandshakeAndRead() {
     const auto data = Pattern(32, 5);
+    Gate waited;
     Gate gate;
     Scenario scenario;
+    scenario.handshake = false;
     scenario.server = [&](Tls& tls, int) {
+        waited.Wait();
+        Require(Handshake(tls) == EngineResult::Done);
+        Require(tls.PeerServerName() == Host);
         gate.Wait();
         WriteAll(tls, data.data(), data.size());
         std::uint8_t byte = 0;
@@ -709,7 +714,7 @@ void TestNonBlockingHandshakeAndRead() {
             Require(SSL_want_nid_postfix(client.ssl) == (error == SslErrorWantRead ? RwReading : RwWriting));
             Require((client.Bio().flags & BioFlagShouldRetry) != 0);
             Require(client.ssl->internal->state != StateOk && (client.ssl->internal->state & StateInit) != 0);
-            ++waits;
+            if (++waits == 1) waited.Open();
             Settle();
         }
         Require(waits > 0);

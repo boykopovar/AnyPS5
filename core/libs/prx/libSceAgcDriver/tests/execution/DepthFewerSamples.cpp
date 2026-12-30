@@ -553,6 +553,56 @@ void SourceCopyNamesItsRenderedLocations(std::uint32_t sourceLocations, bool sou
     Require(!sourceCustom || stored != 0, what + ": the copy of the stored samples recorded no barrier naming the custom locations the stored target was rendered with");
 }
 
+struct StoredFragmentsCase {
+    std::uint32_t aaConfig;
+    std::uint32_t eqaa;
+    std::uint32_t attrib;
+    std::uint32_t depthInfo;
+    std::array<std::uint32_t, 2> locations;
+    std::uint32_t samples;
+    std::uint32_t fragments;
+    const char* what;
+};
+
+void DrawsStoredFragments(const StoredFragmentsCase& test) {
+    constexpr std::uint32_t DepthWriteLess = 0x16u;
+    const std::string what = test.what;
+    const AnchorTarget target{PlainColor, Rgba8Blended, test.attrib, nullptr, nullptr, test.what};
+    auto registers = TargetRegisters(target);
+    registers.insert(registers.end(), {{0x010, test.depthInfo}, {0x2ff, test.locations[1]}, {0x303, test.locations[1]}, {0x307, test.locations[1]}, {0x30b, test.locations[1]}});
+    auto resolve = ResolveRegisters(target);
+    resolve.insert(resolve.end(), registers.begin(), registers.end());
+    ClearPlanes();
+    std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
+    const auto color = reinterpret_cast<std::uintptr_t>(target.color);
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .depthControl = DepthWriteAlways, .coverAll = true, .aaConfig = test.aaConfig, .eqaa = test.eqaa, .locations = test.locations[0], .pixel = ConstantCode[Black].data(), .extra = registers, .depth = 1.0f});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .depthControl = DepthWriteLess, .shiftX = TestShift, .aaConfig = test.aaConfig, .eqaa = test.eqaa, .locations = test.locations[0], .pixel = ConstantCode[White].data(), .extra = registers, .depth = 0.25f});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .depthControl = DepthWriteLess, .coverAll = true, .aaConfig = test.aaConfig, .eqaa = test.eqaa, .locations = test.locations[0], .pixel = ConstantCode[Base].data(), .extra = registers, .depth = 0.5f});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = test.aaConfig, .locations = test.locations[0], .extra = resolve});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the fill, two depth-tested color draws and the CB resolve were not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Resolved), ColorBlockBytes);
+    std::size_t partial = 0;
+    std::size_t droppedMatter = 0;
+    for (std::size_t index = 0; index < Width * Height; ++index) {
+        std::array<std::uint32_t, 2> covered{};
+        for (std::uint32_t sample = 0; sample < test.samples; ++sample) {
+            const auto [x, y] = Location(test.locations[sample / 4u], sample % 4u);
+            if (InsideTestDraw(static_cast<std::uint32_t>(index % Width), static_cast<std::uint32_t>(index / Width), x, y, what)) ++covered[sample < test.fragments ? 0u : 1u];
+        }
+        partial += covered[0] != 0 && covered[0] != test.fragments;
+        droppedMatter += (covered[0] + covered[1]) * test.fragments != covered[0] * test.samples;
+        const auto texel = ResolvedTexel(index);
+        for (std::uint32_t channel = 0; channel < 4; ++channel) {
+            const auto expected = (static_cast<float>(covered[0]) * Unorm(Constants[White][channel]) + static_cast<float>(test.fragments - covered[0]) * Unorm(Constants[Base][channel])) / static_cast<float>(test.fragments);
+            Require(std::fabs(texel[channel] - expected) <= 2.0f, what + ": the resolve holds " + std::to_string(texel[channel]) + " in channel " + std::to_string(channel) + " of texel " + std::to_string(index) + ", expected " + std::to_string(expected) + " from " + std::to_string(covered[0]) + " of " + std::to_string(test.fragments) + " stored samples inside the nearer draw");
+        }
+    }
+    Require(partial != 0 && droppedMatter != 0, what + ": the nearer draw covers some but not all stored samples in " + std::to_string(partial) + " texels, and the dropped samples would change " + std::to_string(droppedMatter) + ", expected some of each");
+}
+
 constexpr std::uint8_t PriorStencil = 0x93;
 constexpr float WritingShift = -4.0f;
 
@@ -833,11 +883,11 @@ int main(int argc, char** argv) {
         }
         const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
         if (stencilWriting && !SampleRateShading) {
-            std::puts("skipped, the stencil-writing color test needs sampleRateShading");
+            std::puts("skipped, the device lacks sampleRateShading, which the stencil-writing color test needs");
             return VulkanTestSkipped;
         }
         if (stencilWriting && !Placed(StandardFourSampleLocations, 2u) && !(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u)) && !(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u))) {
-            std::puts("skipped, the stencil-writing color test needs VK_EXT_sample_locations at the sample counts of at least one of its cases");
+            std::puts("skipped, the device lacks VK_EXT_sample_locations at the sample counts of every stencil-writing color case");
             return VulkanTestSkipped;
         }
 #ifndef _WIN32
@@ -873,14 +923,30 @@ int main(int argc, char** argv) {
             GuestAllocations::Mutation mutation;
             mutation.Add(DepthMemory, PlaneBytes * 2, true, true, true);
         }
-        if (!stencilWriting) StoredSamplesFollowLeadingCoverage(0xa66acc44u, "four coverage samples whose first two sit at the standard two-sample locations");
-        if (!stencilWriting && Runs(Placed(0x22eea66au, 2u), "the custom two-sample locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) StoredSamplesFollowLeadingCoverage(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2)");
+        const bool fourFragments = argc == 2 && std::string_view(argv[1]) == "--four-stored-fragments";
+        const bool twoFragments = argc == 2 && std::string_view(argv[1]) == "--two-stored-fragments";
+        const bool storedDepth = !stencilWriting && !fourFragments && !twoFragments;
+        if (storedDepth) StoredSamplesFollowLeadingCoverage(0xa66acc44u, "four coverage samples whose first two sit at the standard two-sample locations");
+        if (storedDepth && Runs(Placed(0x22eea66au, 2u), "the custom two-sample locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) StoredSamplesFollowLeadingCoverage(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2)");
         RegisterConstantPrograms();
         {
             GuestAllocations::Mutation mutation;
             mutation.Add(PlainColor, ColorBytes * 2 + ColorBlockBytes * 3, true, true, true);
         }
         std::fill(EqaaCmask, EqaaCmask + ColorBlockBytes, std::byte{0xff});
+        if (fourFragments) {
+            DrawsStoredFragments({0x00300003u, 0x00053303u, 0x13000u, 0x8000018bu, {StandardFourSampleLocations, 0x9773f95bu}, 8u, 4u, "an eight-sample four-fragment color target without FMASK beside a four-sample depth target"});
+            AgcDriverShutdown_nid_postfix();
+            std::puts("depth-tested color draws into an eight-sample four-fragment target without FMASK wrote the four stored samples at the first four coverage locations");
+            return 0;
+        }
+        if (twoFragments) {
+            DrawsStoredFragments({FourSamples, EqaaAnchors, TwoFragments, 0x80000187u, {0xa66acc44u, 0u}, 4u, 2u, "a four-sample two-fragment color target without FMASK beside a two-sample depth target"});
+            if (Runs(Placed(0x22eea66au, 2u), "the custom two-sample locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) DrawsStoredFragments({FourSamples, EqaaAnchors, TwoFragments, 0x80000187u, {0x22eea66au, 0u}, 4u, 2u, "a four-sample two-fragment color target without FMASK at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA24156)"});
+            AgcDriverShutdown_nid_postfix();
+            std::puts("depth-tested color draws into a four-sample two-fragment target without FMASK wrote the two stored samples at the first two coverage locations");
+            return 0;
+        }
         if (stencilWriting) {
             if (Runs(Placed(StandardFourSampleLocations, 2u), "the standard four-sample locations case is skipped, the device lacks VK_EXT_sample_locations for its leading two samples")) StencilWritingColorCollapses(StandardFourSampleLocations, "the standard four-sample locations");
             if (Runs(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u), "the custom (-6,6), (6,-6), (4,-4), (-4,4) locations case is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
@@ -918,6 +984,10 @@ int main(int argc, char** argv) {
         try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
         if (std::string_view(error.what()).find("cannot hold 2 samples on this device") != std::string_view::npos) {
             std::puts("skipped, the device does not offer 2 samples for the depth/stencil format the test target uses");
+            return VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--two-stored-fragments" && std::string_view(error.what()).find("the device cannot render color with the target's sample count") != std::string_view::npos) {
+            std::puts("skipped, the device does not offer 2 samples for the color target");
             return VulkanTestSkipped;
         }
         std::cerr << error.what() << '\n';

@@ -27,12 +27,12 @@ int APS5_VABI sceKernelClose(int d);
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes);
 std::int64_t APS5_VABI sceKernelWrite(int d, const void* buf, std::size_t nbytes);
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence);
-std::int64_t LseekDescriptorError_nid_no_patch(int d);
 int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf);
 bool ArchivePathStatfs_nid_no_patch(const std::filesystem::path& path, KernelStatfs* fs, int* error);
 int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTimeval* times);
 int APS5_VABI sceKernelStat(const char* path, FileStat* sb);
 int APS5_VABI sceKernelUnlink(const char* path);
+int APS5_VABI KernelLchmod_nid_no_patch(const char* path, std::uint16_t mode);
 int APS5_VABI sceKernelFcntl(int d, int command, ...);
 std::int64_t PosixPwrite_nid_no_patch(int d, const void* buf, std::size_t nbytes, std::int64_t offset);
 #ifdef _WIN32
@@ -75,6 +75,7 @@ public:
     explicit PositionedTransferLock(std::shared_ptr<std::mutex> mutex) : _mutex(std::move(mutex)), _lock(*_mutex) {}
     PositionedTransferLock(PositionedTransferLock&&) = default;
     PositionedTransferLock& operator=(PositionedTransferLock&&) = delete;
+    void lock() { _lock.lock(); }
     void unlock() { _lock.unlock(); }
 
 private:
@@ -108,6 +109,7 @@ std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);
 #endif
 int TruncateOpenedFile(int descriptor);
+int TruncateLockedOpen(int descriptor);
 }
 
 #endif

@@ -10,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <unistd.h>
@@ -48,6 +49,13 @@ extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return -1; }
     if (copy.empty()) { errno = 2; return -1; }
+    const bool randomDevice = copy == "/dev/random" || copy == "/dev/urandom";
+    if (randomDevice || copy == "/dev/null") {
+        constexpr int ExecuteAccess = 1;
+        constexpr int WriteAccess = 2;
+        if ((mode & (randomDevice ? ExecuteAccess | WriteAccess : ExecuteAccess)) != 0) { errno = 13; return -1; }
+        return 0;
+    }
     try {
         const auto resolved = ResolveArchivedPath_nid_no_patch(copy.c_str());
         if (AppArchiveOnly_nid_no_patch(resolved)) {
@@ -182,8 +190,10 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
             const DWORD writable = attributes & ~FILE_ATTRIBUTE_READONLY;
             const bool unlocked = writable != attributes &&
                 SetFileAttributesW(targetPath.c_str(), writable ? writable : FILE_ATTRIBUTE_NORMAL);
-            removed = (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
-                RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            removed = File::RetryWhileHeld([&] {
+                return (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
+                    RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            }, [](bool deleted) { return !deleted && GetLastError() == ERROR_SHARING_VIOLATION; });
             if (!removed && unlocked) {
                 const DWORD nativeError = GetLastError();
                 SetFileAttributesW(targetPath.c_str(), attributes);

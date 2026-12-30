@@ -2,7 +2,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libSceNKWebKit/src/CrossOriginAccessControlAbi.hpp"
-#include "prx/libSceNKWebKit/src/ResourceResponseStatusAbi.hpp"
+#include "prx/libSceNKWebKit/src/ResourceResponseAbi.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfExpectedAbi.hpp"
 

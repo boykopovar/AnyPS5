@@ -149,6 +149,27 @@ void testPersistence() {
     check(restarted.Unlock(InitialUser, 0, 7, 8000) && read("store/268435456_0.txt") == "3 3000\n7 8000\n12 1000\n", "an unlock after a restart lost earlier unlocks");
 }
 
+void testIndependentWriters() {
+    NpTrophy2::TrophyStore first("shared"), second("shared");
+    check(second.UnlockCount(InitialUser, 0) == 0, "prime the second store");
+    check(first.Unlock(InitialUser, 0, 1, 1000) && second.Unlock(InitialUser, 0, 2, 2000), "unlock through two stores");
+    check(!first.Unlock(InitialUser, 0, 2, 3000), "a stale store awarded the same trophy again");
+    NpTrophy2::TrophyStore reopened("shared");
+    check(reopened.UnlockTick(InitialUser, 0, 1) == 1000 && reopened.UnlockTick(InitialUser, 0, 2) == 2000, "a writer lost the other store's unlock");
+
+    NpTrophy2::StatStore a("shared"), b("shared");
+    check(!b.Value(InitialUser, 0, 4), "prime the second stat store");
+    a.Set(InitialUser, 0, 3, 42);
+    a.Increment(InitialUser, 0, 4, 0, 10);
+    a.Raise(InitialUser, 0, 5, 80);
+    check(b.Increment(InitialUser, 0, 4, 0, 10) == 2, "lost a counter increment");
+    check(b.Raise(InitialUser, 0, 5, 30) == 80, "lost the higher score");
+    a.Set(InitialUser, 0, 6, 12);
+    NpTrophy2::StatStore persisted("shared");
+    check(persisted.Value(InitialUser, 0, 3) == 42 && persisted.Value(InitialUser, 0, 4) == 2 &&
+          persisted.Value(InitialUser, 0, 5) == 80 && persisted.Value(InitialUser, 0, 6) == 12, "stat writes lost unrelated values");
+}
+
 void testDamagedRecords() {
     const std::filesystem::path directory("damaged");
     for (const char* text : {"12\n", "12 x\n", "x 5\n", "-1 5\n", "12 5\n12 6\n", "12 5 7\n", "\n", "12 5\r\n"}) {
@@ -419,6 +440,7 @@ int main() {
     std::filesystem::current_path(root);
     write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     testPersistence();
+    testIndependentWriters();
     testDamagedRecords();
     testLocaleIndependentRecords();
     testQueries();
