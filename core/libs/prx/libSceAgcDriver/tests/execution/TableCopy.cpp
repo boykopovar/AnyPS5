@@ -76,7 +76,7 @@ void MatchTests() {
     Require(!TableCopyRange(Descriptors(Source.data(), 0, Destination.data(), 0), 4), "a copy of 0 dwords was taken");
 }
 
-std::vector<std::uint32_t> Commands(std::uint32_t groups) {
+std::vector<std::uint32_t> Commands(std::uint32_t launch, bool threads) {
     std::vector<std::uint32_t> words;
     const auto registers = [&](std::uint32_t first, std::span<const std::uint32_t> values) {
         words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
@@ -92,7 +92,7 @@ std::vector<std::uint32_t> Commands(std::uint32_t groups) {
     const std::array<std::uint32_t, 1> resource{(static_cast<std::uint32_t>(data.size()) << 1u) | (1u << 7u)};
     registers(0x213, resource);
     registers(0x240, data);
-    words.insert(words.end(), {0xc0031500u, groups, 1, 1, 0x41u});
+    words.insert(words.end(), {0xc0031500u, launch, 1, 1, threads ? 0x61u : 0x41u});
     return words;
 }
 
@@ -104,27 +104,33 @@ std::uint64_t Taken() {
 void ExecuteTests() {
     struct Case {
         const char* name;
-        std::uint32_t groups, sourceRecords, destinationRecords;
+        std::uint32_t launch;
+        bool threads;
+        std::uint32_t sourceRecords, destinationRecords;
+        bool hle;
     };
-    constexpr std::array<Case, 3> cases{{
-        {"4 groups", 4, 1024, 1024},
-        {"16 groups", 16, 4096, 4096},
-        {"destination records below the launch", 4, 1024, 100},
+    constexpr std::array<Case, 5> cases{{
+        {"4 groups", 4, false, 1024, 1024, true},
+        {"16 groups", 16, false, 4096, 4096, true},
+        {"destination records below the launch", 4, false, 1024, 100, true},
+        {"256 threads", 256, true, 1024, 1024, true},
+        {"partial last group", 100, true, 1024, 1024, false},
     }};
-    const bool hle = std::getenv("APS5_NO_COPY_HLE") == nullptr;
+    const bool hleEnabled = std::getenv("APS5_NO_COPY_HLE") == nullptr;
     for (const auto& item : cases) {
+        const bool hle = item.hle && hleEnabled;
         for (std::size_t i = 0; i < Source.size(); ++i) Source[i] = static_cast<std::uint32_t>(i) * 2654435761u + 1u;
         Destination.fill(Untouched);
         Table = Descriptors(Source.data(), item.sourceRecords, Destination.data(), item.destinationRecords);
         const auto taken = Taken();
-        const auto words = Commands(item.groups);
+        const auto words = Commands(item.launch, item.threads);
         Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
         AgcDriver::Submit(&packet, 0);
         AgcDriverWaitIdle_nid_postfix();
         AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Destination.data()), sizeof(Destination));
         const std::string where = std::string(" (") + item.name + ")";
         Require(Taken() - taken == (hle ? 1u : 0u), (hle ? "the copy did not take the HLE path" : "the copy took the HLE path") + where);
-        const auto elements = std::min(item.groups * 64u, item.destinationRecords);
+        const auto elements = std::min(item.threads ? item.launch : item.launch * 64u, item.destinationRecords);
         for (std::size_t i = 0; i < Destination.size(); ++i) {
             const auto expected = i < elements ? Source[i] : Untouched;
             Require(Destination[i] == expected, "descriptor-table copy mismatch at dword " + std::to_string(i) + where + ": got " + std::to_string(Destination[i]) + ", expected " + std::to_string(expected));

@@ -228,6 +228,19 @@ void gcnThickTilingTests() {
         const std::uint32_t zBit = bytes <= 2u ? 4u : bytes == 4u ? 3u : 2u;
         Require(address(1u, 0u, 0u) == bytes && address(0u, 1u, 0u) == 2u * bytes && address(0u, 0u, 1u) == (bytes << zBit) && address(4u, 4u, 0u) == 0xc0u * bytes, what + ": element order differs from addrlib's thick micro tile");
     }
+    GuestTextureResource padded{};
+    padded.width = 16u;
+    padded.height = 20u;
+    padded.depthOrLastArray = 5u;
+    padded.mipCount = 2u;
+    padded.lastLevel = 1u;
+    padded.tileMode = TextureTileMode::kGcnThick1D;
+    padded.dimension = TextureDimension::k3D;
+    padded.format = 20u;
+    padded.gcnPitch = 16u;
+    padded.gcnPow2Pad = true;
+    const auto paddedGeometry = DescribeSurface(padded);
+    Require(paddedGeometry.mips[1].tiledOffset == 16384u && paddedGeometry.mips[1].tiledSize == 2048u && paddedGeometry.guestBytes == 18432u, "a POW2_PAD PS4 thick volume chain does not pad the rows and slices of level 0");
     GuestTextureResource volume{};
     volume.width = 16u;
     volume.height = 8u;
@@ -449,6 +462,20 @@ void gcnTilingTests() {
         Require(geometry.mips[1].tiledOffset == 3072u && geometry.mips[2].tiledOffset == 3840u && geometry.mips[1].tiledSize == 256u, "PS4 levels do not follow every slice of the level before");
         Require(geometry.GuestOffset(2u, geometry.mips[1]) == 3584u && geometry.GuestOffset(1u, geometry.mips[0]) == 1024u, "PS4 slice of a level is misplaced");
         Require(geometry.mips[1].linearOffset == 1024u && geometry.mips[2].linearOffset == 1280u, "PS4 linear staging is not per slice");
+        array.gcnPow2Pad = true;
+        const auto padded = DescribeSurface(array);
+        Require(padded.mips[1].tiledOffset == 4096u && padded.mips[2].tiledOffset == 5120u && padded.guestBytes == 6144u, "a POW2_PAD PS4 array of three slices does not keep four in every level");
+        Require(padded.layers == 3u && padded.imageLayers == 3u && padded.GuestOffset(2u, padded.mips[1]) == 4608u, "the padding slices of a POW2_PAD PS4 array became layers");
+        auto cube = array;
+        cube.dimension = TextureDimension::kCube;
+        cube.depthOrLastArray = 5u;
+        const auto faces = DescribeSurface(cube);
+        Require(faces.mips[1].tiledOffset == 8192u && faces.mips[2].tiledOffset == 10240u && faces.guestBytes == 12288u, "a POW2_PAD PS4 cube does not keep eight faces in every level");
+        Require(faces.imageLayers == 6u && faces.GuestOffset(5u, faces.mips[1]) == 9472u, "the last face of a POW2_PAD PS4 cube level is misplaced");
+        cube.mipCount = 1u;
+        cube.lastLevel = 0u;
+        Require(DescribeSurface(cube).guestBytes == 6144u, "a single-level POW2_PAD PS4 cube is padded to eight faces");
+        array.gcnPow2Pad = false;
         array.mipCount = 1u;
         array.lastLevel = 0u;
         Require(!DescribeSurface(array).levelMajor, "a single-level PS4 array is slice-major");
@@ -471,7 +498,7 @@ void gcnTilingTests() {
         volume.lastLevel = 1u;
         Require(DescribeSurface(volume).guestBytes == 1024u * 6u + 256u * 3u, "a PS4 volume level does not keep half the slices of the level before");
         volume.gcnPow2Pad = true;
-        Require(DescribeSurface(volume).guestBytes == 1024u * 6u + 256u * 4u, "a pow2-padded PS4 volume level does not round its slices up to a power of two");
+        Require(DescribeSurface(volume).guestBytes == 1024u * 8u + 256u * 4u, "a pow2-padded PS4 volume level does not round its slices up to a power of two");
     }
     {
         const auto mips = ComputeGcnMipLayout(TextureTileMode::kGcnDepth2D64, 20u, 2048u, 1152u, 2048u, false, 1u);
@@ -506,6 +533,7 @@ void gcnTilingTests() {
             const auto geometry = GcnTiling(ColorTextureTileMode(mode), bytes);
             const auto width = geometry.blockWidth * 2u;
             const auto height = geometry.blockHeight;
+            Require(ColorTargetLayout(width, height, mode, bytes).Alignment() == (bytes == 16u ? 16384u : 32768u), "a PS4 2D-tiled color base is not aligned to one pass over the pipes and banks");
             for (std::uint32_t slice = 0; slice < 6u; ++slice) {
                 const ColorTargetLayout layout(width, height, mode, bytes, GcnLayerBankXor(geometry, slice));
                 for (std::uint32_t y = 0; y < height; ++y) {
@@ -517,8 +545,8 @@ void gcnTilingTests() {
             }
         }
     }
-    reject([] { ColorTargetLayout(64u, 64u, ColorTileMode::GcnThin1D, 4u, 1u << 11u); }, "bank bits of a 2D-tiled mode");
-    reject([] { ColorTargetLayout(128u, 64u, ColorTileMode::GcnThin2D, 4u, 1u << 8u); }, "bank bits of a 2D-tiled mode");
+    reject([] { ColorTargetLayout(64u, 64u, ColorTileMode::GcnThin1D, 4u, 1u << 11u); }, "pipe and bank bits of a 2D-tiled mode");
+    reject([] { ColorTargetLayout(128u, 64u, ColorTileMode::GcnThin2D, 4u, 1u << 7u); }, "pipe and bank bits of a 2D-tiled mode");
     reject([] { ColorTargetLayout(64u, 4u, ColorTileMode::GcnLinear, 4u, 1u << 11u); }, "whole 256-byte units of XOR swizzle blocks");
 }
 

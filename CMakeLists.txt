@@ -41,8 +41,13 @@ if(MINGW)
             set(testExecutableManifest "${CMAKE_BINARY_DIR}/test_executables-$<CONFIG>.txt")
         endif()
         file(GENERATE OUTPUT "${testExecutableManifest}" CONTENT "${testExecutableFiles}\n")
-        add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
-            -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME test_executable_manifests COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.py "${testExecutableManifest}")
+        else()
+            add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
+                -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
+        endif()
         set_tests_properties(test_executable_manifests PROPERTIES TIMEOUT 60)
     endfunction()
     cmake_language(DEFER CALL add_test_executable_manifests_test)
@@ -146,6 +151,13 @@ endif()
 option(ANYPS5_ENABLE_SPIRV_TOOLS "Enable SPIRV-Tools validation and optimization" OFF)
 option(ANYPS5_ENABLE_ASAN "Build Linux targets with AddressSanitizer and use an ASan-compatible guest arena range" OFF)
 option(ANYPS5_ENABLE_TSAN "Build Linux targets with ThreadSanitizer" OFF)
+if(ANYPS5_ENABLE_ASAN AND ANYPS5_ENABLE_TSAN)
+    message(FATAL_ERROR "ANYPS5_ENABLE_ASAN and ANYPS5_ENABLE_TSAN cannot be combined")
+endif()
+option(ANYPS5_BUILD_FUZZERS "Build the relinker libFuzzer targets with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(ANYPS5_BUILD_FUZZERS AND ANYPS5_ENABLE_TSAN)
+    message(FATAL_ERROR "ANYPS5_BUILD_FUZZERS already selects AddressSanitizer and UndefinedBehaviorSanitizer; do not combine it with ANYPS5_ENABLE_TSAN")
+endif()
 option(APS5_ENABLE_TIMING_LOG "Write frame timings asynchronously to frame-timing.log" OFF)
 option(APS5_ENABLE_TRACY "Build the Tracy profiler client and report performance timer scopes as Tracy zones" OFF)
 option(ANYPS5_LIBRESSL_ORACLE "Build guest_libressl_oracle, which compares libSceLibreSsl with LibreSSL 2.5.4 downloaded from ftp.openbsd.org" OFF)
@@ -233,13 +245,6 @@ if(MINGW)
     endif()
 endif()
 
-if(ANYPS5_ENABLE_ASAN AND ANYPS5_ENABLE_TSAN)
-    message(FATAL_ERROR "ANYPS5_ENABLE_ASAN and ANYPS5_ENABLE_TSAN cannot be combined")
-endif()
-option(ANYPS5_BUILD_FUZZERS "Build the relinker libFuzzer targets with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
-if(ANYPS5_BUILD_FUZZERS AND ANYPS5_ENABLE_TSAN)
-    message(FATAL_ERROR "ANYPS5_BUILD_FUZZERS already selects AddressSanitizer and UndefinedBehaviorSanitizer; do not combine it with ANYPS5_ENABLE_TSAN")
-endif()
 if(ANYPS5_ENABLE_TSAN)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "ANYPS5_ENABLE_TSAN is supported only on Linux")
@@ -343,12 +348,54 @@ if(BUILD_TESTING)
     add_test_executable(request_serializer_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/tests/RequestSerializerTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestSerializer.cpp)
+    set(spirvTargetHeader "${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/Recompiler.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spirvTargetHeader}")
+    file(STRINGS "${spirvTargetHeader}" spirvTargetLines REGEX "^(struct [A-Za-z0-9]+ |    bool [A-Za-z0-9]+( = (true|false))?;)")
+    set(spirvTargetBools "")
+    set(inSpirvTarget OFF)
+    foreach(line IN LISTS spirvTargetLines)
+        if(line MATCHES "^struct ([A-Za-z0-9]+)")
+            string(COMPARE EQUAL "${CMAKE_MATCH_1}" "SpirvTarget" inSpirvTarget)
+        elseif(inSpirvTarget AND line MATCHES "^    bool ([A-Za-z0-9]+)")
+            string(APPEND spirvTargetBools "{\"${CMAKE_MATCH_1}\", &ShaderRecompiler::SpirvTarget::${CMAKE_MATCH_1}},\n")
+        endif()
+    endforeach()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/request_serializer/SpirvTargetBools.inc" CONTENT "${spirvTargetBools}" @ONLY)
     target_include_directories(request_serializer_tests PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/request_serializer
         ${CMAKE_CURRENT_SOURCE_DIR}/core/libs
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler
         ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include)
+    include(core/shader/recompiler/ControlFlow/RequestFields.cmake)
+    add_request_fields(request_serializer_tests "${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestFields")
     add_test(NAME request_serializer COMMAND request_serializer_tests)
+    set_property(TEST request_serializer APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_GRAPHICS_FIELDS=unset:")
     set_tests_properties(request_serializer PROPERTIES TIMEOUT 20)
+    add_test(NAME request_serializer_runtime_descriptor COMMAND request_serializer_tests)
+    set_tests_properties(request_serializer_runtime_descriptor PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_DESCRIPTOR_FIELDS=1" ENVIRONMENT_MODIFICATION "APS5_RUNTIME_GRAPHICS_FIELDS=unset:")
+    foreach(mode IN ITEMS 1 stride)
+        add_test(NAME request_serializer_runtime_graphics_${mode} COMMAND request_serializer_tests --layouts)
+        set_tests_properties(request_serializer_runtime_graphics_${mode} PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_GRAPHICS_FIELDS=${mode}")
+    endforeach()
+    add_test(NAME request_serializer_runtime_descriptor_graphics COMMAND request_serializer_tests --layouts)
+    set_tests_properties(request_serializer_runtime_descriptor_graphics PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_DESCRIPTOR_FIELDS=1;APS5_RUNTIME_GRAPHICS_FIELDS=1")
+    add_test_executable(request_field_list_tests
+        core/shader/recompiler/tests/RequestFieldListTests.cpp
+        core/shader/recompiler/ControlFlow/src/RequestSerializer.cpp)
+    target_include_directories(request_field_list_tests PRIVATE
+        core/libs
+        core/shader/recompiler
+        core/shader/recompiler/ControlFlow/include)
+    add_request_fields(request_field_list_tests "${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/tests/request_field_list")
+    add_test(NAME request_field_list COMMAND request_field_list_tests)
+    add_test(NAME request_field_list_descriptor_limits COMMAND request_field_list_tests)
+    set_tests_properties(request_field_list request_field_list_descriptor_limits PROPERTIES TIMEOUT 20)
+    set_property(TEST request_field_list request_field_list_descriptor_limits APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_GRAPHICS_FIELDS=unset:")
+    set_tests_properties(request_field_list_descriptor_limits PROPERTIES ENVIRONMENT "APS5_RUNTIME_DESCRIPTOR_FIELDS=1")
+    foreach(mode IN ITEMS 1 stride)
+        add_test(NAME request_field_list_runtime_graphics_${mode} COMMAND request_field_list_tests)
+        set_tests_properties(request_field_list_runtime_graphics_${mode} PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_RUNTIME_GRAPHICS_FIELDS=${mode}")
+    endforeach()
     find_package(Python3 QUIET COMPONENTS Interpreter)
     add_test_executable(shader_ir_use_rewrite_tests
         core/shader/recompiler/IntermediateRepresentation/tests/UseRewrite.cpp
@@ -398,6 +445,18 @@ if(BUILD_TESTING)
         core/shader/recompiler/ControlFlow/include)
     add_test(NAME shader_image_overwrite_proof COMMAND shader_image_overwrite_proof_tests)
     set_tests_properties(shader_image_overwrite_proof PROPERTIES TIMEOUT 20)
+    file(GLOB shaderDecoderSources CONFIGURE_DEPENDS core/shader/recompiler/RdnaDecoder/src/*.cpp)
+    add_test_executable(shader_decoder_llvm_reference_tests
+        core/shader/recompiler/tests/DecoderLlvmReference.cpp
+        ${shaderDecoderSources})
+    target_include_directories(shader_decoder_llvm_reference_tests PRIVATE
+        core/libs
+        core/shader/recompiler
+        core/shader/recompiler/IntermediateRepresentation/include
+        core/shader/recompiler/RdnaDecoder/include
+        core/shader/recompiler/ControlFlow/include)
+    add_test(NAME shader_decoder_llvm_reference COMMAND shader_decoder_llvm_reference_tests)
+    set_tests_properties(shader_decoder_llvm_reference PROPERTIES TIMEOUT 20)
     add_test_executable(pad_command_file_tests core/libs/prx/libScePad/tests/InputCommandFile.cpp)
     target_include_directories(pad_command_file_tests PRIVATE core/libs)
     add_test(NAME pad_command_file COMMAND pad_command_file_tests)
@@ -433,7 +492,12 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/tests/test_shader_cache_native_paths.py
             ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ShaderCacheVersion.cmake ${CMAKE_COMMAND})
         set_tests_properties(shader_cache_native_paths PROPERTIES TIMEOUT 20)
-        foreach(shard RANGE 0 6)
+        set(shader_cache_sources_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_cache_runtime_sources.py")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shader_cache_sources_test_source}")
+        file(STRINGS "${shader_cache_sources_test_source}" shader_cache_sources_cases REGEX "^    def test_")
+        list(LENGTH shader_cache_sources_cases shader_cache_sources_shards)
+        math(EXPR shader_cache_sources_last_shard "${shader_cache_sources_shards} - 1")
+        foreach(shard RANGE 0 ${shader_cache_sources_last_shard})
             if(shard EQUAL 0)
                 set(shader_cache_sources_test_name shader_cache_runtime_sources)
             else()
@@ -441,7 +505,7 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME ${shader_cache_sources_test_name} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_cache_runtime_sources.py
-                ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler ${CMAKE_COMMAND} --shard ${shard}/7)
+                ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler ${CMAKE_COMMAND} --shard ${shard}/${shader_cache_sources_shards})
             set_tests_properties(${shader_cache_sources_test_name} PROPERTIES TIMEOUT 180)
         endforeach()
         add_test(NAME tools_nid_name_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_audit_nid_names.py)
@@ -468,6 +532,9 @@ if(BUILD_TESTING)
         add_test(NAME tools_frame_capture_minimize COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_capture_minimize.py)
         set_tests_properties(tools_frame_capture_minimize PROPERTIES TIMEOUT 60)
+        add_test(NAME tools_shader_compare COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_compare.py)
+        set_tests_properties(tools_shader_compare PROPERTIES TIMEOUT 60)
         add_test(NAME tools_patch_advisor_json COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_patch_advisor_json.py)
         set_tests_properties(tools_patch_advisor_json PROPERTIES TIMEOUT 60)
@@ -503,8 +570,16 @@ if(BUILD_TESTING)
         set_tests_properties(pr_ready PROPERTIES TIMEOUT 30)
         add_test(NAME pr_unchanged COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_unchanged.py)
-        add_test(NAME progress_history COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py ProgressHistoryTests)
+        foreach(shard RANGE 0 5)
+            if(shard EQUAL 0)
+                set(progress_history_test_name progress_history)
+            else()
+                set(progress_history_test_name progress_history_shard_${shard})
+            endif()
+            add_test(NAME ${progress_history_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py --shard ${shard}/6)
+            set_tests_properties(${progress_history_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME progress_history_csv COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py HistoryCsvTests)
         set_tests_properties(progress_history_csv PROPERTIES TIMEOUT 20)
@@ -513,7 +588,8 @@ if(BUILD_TESTING)
         set_tests_properties(progress_history_output PROPERTIES TIMEOUT 20)
         add_test(NAME progress_history_helpers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py
-            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests)
+            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests
+            ProgressHistoryShardTests)
         set_tests_properties(progress_history_helpers PROPERTIES TIMEOUT 20)
         add_test(NAME progress_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress.py)
@@ -537,6 +613,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_report_inputs.py)
         add_test(NAME tools_compdb_inventory COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_compile_database_inventory.py)
         set_tests_properties(tools_compdb_inventory PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_mingw_unwind_sections COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tools/tests/test_check_mingw_unwind.py)
         add_test(NAME compile_slot COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_compile_slot.py)
         set_tests_properties(compile_slot PROPERTIES TIMEOUT 60)
         add_test(NAME progress_encoding COMMAND ${Python3_EXECUTABLE}
@@ -555,8 +633,15 @@ if(BUILD_TESTING)
         add_test(NAME tools_audit_strict_partial COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_audit_strict_partial.py)
         set_tests_properties(tools_audit_strict_partial PROPERTIES TIMEOUT 20)
-        add_test(NAME import_audit COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_import_audit.py)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(import_audit_test_name import_audit)
+            else()
+                set(import_audit_test_name import_audit_shard_${shard})
+            endif()
+            add_test(NAME ${import_audit_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_import_audit.py --shard ${shard}/3)
+        endforeach()
         add_test(NAME guest_pointer_audit COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_guest_pointer_audit.py)
         add_test(NAME guest_pointer_audit_libSceVideoOut COMMAND ${Python3_EXECUTABLE}
@@ -627,9 +712,15 @@ if(BUILD_TESTING)
         add_test(NAME ffmpeg_cache_keys COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ffmpeg_cache_keys.py)
         set_tests_properties(ffmpeg_cache_keys PROPERTIES TIMEOUT 30)
+        add_test(NAME ffmpeg_package_sha256 COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ffmpeg_package_sha256.py --cmake "${CMAKE_COMMAND}")
+        set_tests_properties(ffmpeg_package_sha256 PROPERTIES TIMEOUT 30)
         add_test(NAME winlibs_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_winlibs_digest.py)
         set_tests_properties(winlibs_digest PROPERTIES TIMEOUT 30)
+        add_test(NAME build_cache_saves COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_build_cache_saves.py)
+        set_tests_properties(build_cache_saves PROPERTIES TIMEOUT 30)
         add_test(NAME progress_comment_concurrency COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_comment_concurrency.py)
         set_tests_properties(progress_comment_concurrency PROPERTIES TIMEOUT 30)
@@ -709,21 +800,40 @@ if(BUILD_TESTING)
         add_test(NAME conventions_doc_links COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_links.py)
         set_tests_properties(conventions_doc_links PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 1 3)
+            add_test(NAME conventions_doc_anchors_shard_${shard} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard ${shard}/4)
+            set_tests_properties(conventions_doc_anchors_shard_${shard} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_doc_anchors COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard 0/4)
         set_tests_properties(conventions_doc_anchors PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_unknown_nids COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py)
-        set_tests_properties(conventions_unknown_nids PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_unknown_nids_test_name conventions_unknown_nids)
+            else()
+                set(conventions_unknown_nids_test_name conventions_unknown_nids_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_unknown_nids_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py --shard ${shard}/4)
+            set_tests_properties(${conventions_unknown_nids_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_duplicate_nids COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_duplicate_nids.py)
         set_tests_properties(conventions_duplicate_nids PROPERTIES TIMEOUT 20)
         add_test(NAME conventions_debt_length COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_length.py)
         set_tests_properties(conventions_debt_length PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_debt_fragments COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py)
-        set_tests_properties(conventions_debt_fragments PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_debt_fragments_test_name conventions_debt_fragments)
+            else()
+                set(conventions_debt_fragments_test_name conventions_debt_fragments_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_debt_fragments_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py --shard ${shard}/4)
+            set_tests_properties(${conventions_debt_fragments_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_debt_labels COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_labels.py)
         set_tests_properties(conventions_debt_labels PROPERTIES TIMEOUT 20)
@@ -766,6 +876,9 @@ if(BUILD_TESTING)
         add_test(NAME check_skips_ctest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips_ctest.py)
         set_tests_properties(check_skips_ctest PROPERTIES TIMEOUT 30)
+        add_test(NAME tools_frame_replay_against_cpu COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_against_cpu.py)
+        set_tests_properties(tools_frame_replay_against_cpu PROPERTIES TIMEOUT 60)
         add_test(NAME pr_intake_reopen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_intake_workflow.py)
         set_tests_properties(pr_intake_reopen PROPERTIES TIMEOUT 60)
@@ -797,6 +910,9 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips.py SkipCliOutputTests)
         set_tests_properties(check_skips check_skips_privilege check_skips_ctest_policy
             check_skips_device_policy check_skips_cli_output PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_decoder_reference COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_decoder_reference.py)
+        set_tests_properties(tools_decoder_reference PROPERTIES TIMEOUT 20)
         add_test(NAME relinker_seed_manifest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_seed_manifest.py)
         set_tests_properties(relinker_seed_manifest PROPERTIES TIMEOUT 20)
@@ -965,8 +1081,15 @@ if(BUILD_TESTING)
         add_test(NAME hardware_oracle_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/hw-oracle/test_compare_results.py)
         set_tests_properties(hardware_oracle_compare PROPERTIES TIMEOUT 120)
-        add_test(NAME pr_overlap_exports COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_exports.py)
+        foreach(shard RANGE 0 4)
+            if(shard EQUAL 0)
+                set(pr_overlap_exports_test_name pr_overlap_exports)
+            else()
+                set(pr_overlap_exports_test_name pr_overlap_exports_shard_${shard})
+            endif()
+            add_test(NAME ${pr_overlap_exports_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_exports.py --shard ${shard}/5)
+        endforeach()
         add_test(NAME pr_overlap_wrapped_exports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_wrapped_exports.py)
         add_test(NAME pr_overlap_own_branch COMMAND ${Python3_EXECUTABLE}
@@ -983,6 +1106,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_errors.py)
         add_test(NAME pr_overlap_branch_scan COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchScanTests)
+        add_test(NAME pr_overlap_branch_scan_probes COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchProbeTests)
+        add_test(NAME pr_overlap_branch_scan_cache COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchCacheTests)
         add_test(NAME pr_overlap_branch_scan_paths COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchPathTests)
         add_test(NAME pr_overlap_branch_scan_selection COMMAND ${Python3_EXECUTABLE}
@@ -1255,9 +1382,16 @@ if(BUILD_TESTING)
         add_test(NAME frame_replay_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_report.py)
         set_tests_properties(frame_replay_report PROPERTIES TIMEOUT 30)
-        add_test(NAME frame_replay_compare COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py)
-        set_tests_properties(frame_replay_compare PROPERTIES TIMEOUT 30)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(frame_replay_compare_test_name frame_replay_compare)
+            else()
+                set(frame_replay_compare_test_name frame_replay_compare_shard_${shard})
+            endif()
+            add_test(NAME ${frame_replay_compare_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_compare.py --shard ${shard}/3)
+            set_tests_properties(${frame_replay_compare_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME title_run COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py)
         set_tests_properties(title_run PROPERTIES TIMEOUT 60)
@@ -1379,6 +1513,13 @@ if(NOT ANYPS5_USE_SYSTEM_DEPS)
                 "Install libxrandr-dev (Debian, Ubuntu) or libXrandr-devel (Fedora, openSUSE), "
                 "enable SDL_X11_XRANDR, then rerun configuration.")
         endif()
+        get_directory_property(ANYPS5_SDL_LIBUDEV DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_LIBUDEV_H)
+        if(NOT ANYPS5_SDL_LIBUDEV)
+            unset(HAVE_LIBUDEV_HEADER CACHE)
+            message(FATAL_ERROR "SDL found no libudev development files, so it cannot open controllers through hidraw "
+                "and a DualSense or DualShock 4 gets no touchpad, light bar or trigger effects. "
+                "Install libudev-dev (Debian, Ubuntu) or systemd-devel (Fedora, openSUSE), then rerun configuration.")
+        endif()
         get_directory_property(ANYPS5_SDL_PIPEWIRE DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PIPEWIRE)
         get_directory_property(ANYPS5_SDL_PULSEAUDIO DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PULSEAUDIO)
         get_directory_property(ANYPS5_SDL_ALSA DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_ALSA)
@@ -1410,7 +1551,8 @@ if(FFMPEG_PREBUILT_DIR)
         file(REAL_PATH "${FFMPEG_PREBUILT_DIR}" FFMPEG_PREBUILT_DIR)
     endif()
 endif()
-add_subdirectory(3rdparty/ffmpeg-core)
+include(cmake/FfmpegPackage.cmake)
+anyps5_add_ffmpeg(3rdparty/ffmpeg-core)
 get_directory_property(ffmpegPackageDirectory DIRECTORY 3rdparty/ffmpeg-core DEFINITION FFMPEG_PREBUILT_DIR)
 get_filename_component(ffmpegPackageDirectory "${ffmpegPackageDirectory}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/ffmpeg-core")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/release-ffmpeg-notices.txt"

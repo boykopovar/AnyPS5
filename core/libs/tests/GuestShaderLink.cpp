@@ -69,10 +69,10 @@ int main() {
     context.back() = {0xdeadbeef, 0xcafebabe};
     primitive.back() = context.back();
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, &pixel, 4) == 0);
-    Require(context[0].offset == VGT_SHADER_STAGES_EN && context[0].value == 0x2000u);
-    Require(context[1].offset == VGT_GS_OUT_PRIM_TYPE && context[1].value == 2);
+    Require(context[32].offset == VGT_SHADER_STAGES_EN && context[32].value == 0x2000u);
+    Require(context[33].offset == VGT_GS_OUT_PRIM_TYPE && context[33].value == 2);
     for (unsigned i = 0; i < 32; ++i)
-        Require(context[i + 2].offset == SPI_PS_INPUT_CNTL_0 + i && context[i + 2].value == i);
+        Require(context[i].offset == SPI_PS_INPUT_CNTL_0 + i && context[i].value == i);
     Require(primitive[0].offset == GE_CNTL && primitive[0].value == 0x123);
     Require(primitive[1].offset == GE_USER_VGPR_EN && primitive[1].value == 7);
     Require(primitive[2].offset == VGT_PRIMITIVE_TYPE && primitive[2].value == 4);
@@ -101,7 +101,7 @@ int main() {
     Require(std::memcmp(context.data(), savedContext.data(), sizeof(context)) == 0);
     special.ge_cntl.offset = GE_CNTL;
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, nullptr, 2) == 0);
-    Require(context[1].value == 1 && primitive[2].value == 2);
+    Require(context[33].value == 1 && primitive[2].value == 2);
     ShaderSemantic output{};
     output.semantic = 9;
     output.hardware_mapping = 5;
@@ -113,10 +113,10 @@ int main() {
     pixel.input_semantics = &input;
     pixel.num_input_semantics = 1;
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, &pixel, 4) == 0);
-    Require(context[2].offset == SPI_PS_INPUT_CNTL_0 && context[2].value == (5 | 0x420));
+    Require(context[0].offset == SPI_PS_INPUT_CNTL_0 && context[0].value == (5 | 0x420));
     input.semantic = 10;
     input.default_value = 2;
     Require(sceAgcLinkShaders(context.data(), primitive.data(), nullptr, &vertex, &pixel, 4) == 0);
-    Require(context[2].value == 0x220);
+    Require(context[0].value == 0x220);
     Require(preparations == 7u && mappings == 3u && links == 7u);
 }

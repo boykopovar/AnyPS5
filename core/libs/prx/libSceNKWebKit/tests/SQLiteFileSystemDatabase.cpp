@@ -1,7 +1,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedSeconds.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 
 #include <array>
 #include <chrono>
@@ -11,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -67,6 +70,16 @@ void WriteFile(const std::filesystem::path& path, const std::string& contents) {
     Require(output.good());
 }
 
+bool RejectsNullResult(ReturnedSeconds::Function function, const String& fileName) {
+    ProgramSdkVersion::Set(0x05000000);
+    try {
+        function(nullptr, &fileName);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
 void* APS5_VABI TestHeapAllocate(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
 void APS5_VABI TestHeapFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI TestHeapCallocate(std::size_t count, std::size_t size) {
@@ -80,6 +93,7 @@ int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abor
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
     std::array<void*, 10> heapApi{
         reinterpret_cast<void*>(TestHeapAllocate),
         reinterpret_cast<void*>(TestHeapFree),
@@ -90,7 +104,9 @@ int main() {
         reinterpret_cast<void*>(UnexpectedPosixAlign),
     };
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
-    const auto creationTime = &_ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3WTF6StringE;
+    const auto creationTime = [](const String& fileName) {
+        return ReturnedSeconds::Read(_ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3WTF6StringE, fileName);
+    };
     const auto deleteDatabaseFile = &_ZN7WebCore16SQLiteFileSystem18deleteDatabaseFileERKN3WTF6StringE;
     std::error_code error;
     auto tempRoot = std::filesystem::temp_directory_path(error);
@@ -105,9 +121,14 @@ int main() {
     const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     Require(fresh.value > 1.5e9);
     Require(std::abs(fresh.value - now) < 300.0);
+    std::filesystem::last_write_time(root / "fresh.db", std::filesystem::last_write_time(root / "fresh.db") - std::chrono::hours(48));
+    const auto touched = creationTime(guest("fresh.db"));
+    Require(touched.hasValue && std::abs(touched.value - now) < 300.0);
     Require(!creationTime(guest("missing.db")).hasValue);
-    Require(!creationTime(Make("")).hasValue);
-    Require(!creationTime(NKWebKit::WtfAbi::String()).hasValue);
+    *__error_nid_postfix() = 91;
+    Require(!creationTime(Make("")).hasValue && *__error_nid_postfix() == 91);
+    Require(!creationTime(NKWebKit::WtfAbi::String()).hasValue && *__error_nid_postfix() == 91);
+    Require(RejectsNullResult(_ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3WTF6StringE, guest("fresh.db")));
     std::filesystem::create_directory(root / "directory.db");
     Require(creationTime(guest("directory.db")).hasValue);
 

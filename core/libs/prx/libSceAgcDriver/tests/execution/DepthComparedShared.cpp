@@ -541,7 +541,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
             LargeUnit(*device, shaders, shared);
             return 0;
         }
-        Run(*device, shaders, resident, false);
+        if (device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) std::puts("the write watch reports llvmpipe's own buffer writes as CPU stores: resident private depth not tested");
+        else Run(*device, shaders, resident, false);
         Run(*device, shaders, shared, true);
         OwnerSwitch(*device, shaders, owners);
         std::puts("compared shared depth CPU updates preserve pending units");

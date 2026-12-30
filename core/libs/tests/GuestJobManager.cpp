@@ -324,7 +324,10 @@ static void APS5_VABI LeaderJob(void* argument, std::uint32_t) {
 
 static void RequireParked(int clock);
 
+enum class WorkerWaitKind { Sequence, Callback, External };
+
 struct WorkerWait {
+    WorkerWaitKind kind;
     int spareClock = 0;
     ISequence* child;
     std::atomic<bool> publisherEntered{false};
@@ -335,7 +338,9 @@ struct WorkerWait {
 };
 
 static void APS5_VABI WorkerWaitChild(void* argument, std::uint32_t) {
-    ++static_cast<WorkerWait*>(argument)->childCalls;
+    auto& calls = static_cast<WorkerWait*>(argument)->childCalls;
+    ++calls;
+    calls.notify_one();
 }
 
 static void APS5_VABI WorkerWaitPublisher(void* argument, std::uint32_t index) {
@@ -347,12 +352,13 @@ static void APS5_VABI WorkerWaitPublisher(void* argument, std::uint32_t index) {
     }
     state.publisherEntered = true;
     while (!state.publish) std::this_thread::yield();
-    Require(state.child->Dispatch(WorkerWaitChild, &state, 1, "child") == 0);
-    Require(state.child->Wait() == 0);
+    if (state.kind != WorkerWaitKind::External) Require(state.child->Dispatch(WorkerWaitChild, &state, 1, "child") == 0);
+    if (state.kind == WorkerWaitKind::Sequence) Require(state.child->Wait() == 0);
+    else state.childCalls.wait(0);
     state.finished = true;
 }
 
-static void WorkerWaitCase() {
+static void WorkerWaitCase(WorkerWaitKind kind) {
     Block block(SizeFor(2, 2, 4, 0, 4));
     ManagerObject manager;
     const ConfigParams config{0, 0x21fff, 0x10000, 0x2bc, "WorkerWait", 0, 0, 0, 0};
@@ -361,6 +367,7 @@ static void WorkerWaitCase() {
     ISequenceFactory* factory = Factories(manager.storage, 0);
     ISequence* publisher = nullptr;
     WorkerWait state{};
+    state.kind = kind;
     Require(factory->Create(&publisher, 2, 1, 0, 1, "publisher") == 0);
     Require(factory->Create(&state.child, 1, 1, 0, 1, "child") == 0);
     Require(publisher->Dispatch(WorkerWaitPublisher, &state, 2, "park spare") == 0);
@@ -369,6 +376,7 @@ static void WorkerWaitCase() {
     Require(state.publisherEntered && state.spareEntered);
     RequireParked(state.spareClock);
     state.publish = true;
+    if (kind == WorkerWaitKind::External) Require(state.child->Dispatch(WorkerWaitChild, &state, 1, "child") == 0);
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!state.finished && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
     Require(state.finished && state.childCalls == 1);
@@ -757,6 +765,24 @@ struct WorkerProbe {
     }
 };
 
+static void APS5_VABI WorkerDispatchGate(void* argument, std::uint32_t) {
+    auto& arrived = *static_cast<std::atomic<unsigned>*>(argument);
+    ++arrived;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (arrived != 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(arrived == 2);
+}
+
+static void WorkerDispatchCase() {
+    WorkerProbe probe(0, false, "WorkerDispatch");
+    std::atomic<unsigned> arrived{0};
+    Require(probe.held->SyncPoint() == 0);
+    Require(probe.held->Dispatch(WorkerDispatchGate, &arrived, 1, "first") == 0);
+    Require(probe.held->Dispatch(WorkerDispatchGate, &arrived, 1, "second") == 0);
+    probe.Release();
+    Require(arrived == 2);
+}
+
 struct InterleavedSpinSamples {
     SpinSample parked;
     SpinSample spinning;
@@ -986,36 +1012,68 @@ static void ConcurrentWaitCase() {
     }
 }
 
-static void ShutdownCrossWaitCase() {
-    Block block(SizeFor(2, 2, 4, 2, 2));
+enum class ShutdownWork { Active, BehindSync, Queued, Partial, Compute };
+
+static void ShutdownCrossWaitCase(ShutdownWork work) {
+    const bool compute = work == ShutdownWork::Compute;
+    const MemorySizeQueryParams unified{1, 2, 2, 0, 5, 2, 3, 1, 2};
+    Block block(compute ? RequiredSize(&unified) : SizeFor(2, 3, 5, 2, 3));
     ManagerObject manager;
-    Require(Initialize(manager.storage, block.memory, block.bytes, 2, 2, nullptr) == 0);
+    if (compute) Require(InitializeUnified(manager.storage, block.memory, block.bytes, 2, 2, 1, 2, nullptr) == 0);
+    else Require(Initialize(manager.storage, block.memory, block.bytes, 2, 3, nullptr) == 0);
     auto* factory = Factories(manager.storage, 0);
     ISequence* producer = nullptr;
     ISequence* consumer = nullptr;
-    Require(factory->Create(&producer, 1, 1, 1, 1, nullptr) == 0);
-    Require(factory->Create(&consumer, 1, 1, 1, 1, nullptr) == 0);
+    ISequence* shutdownMarker = nullptr;
+    if (compute) Require(UnifiedFactories(manager.storage, 0)->CreateCompute(&producer, 4, 2, 1, 1, nullptr) == 0);
+    else Require(factory->Create(&producer, 4, 2, 1, 1, nullptr) == 0);
+    Require(factory->Create(&shutdownMarker, 1, 1, 0, 1, nullptr) == 0);
+    Require(Factories(manager.storage, 1)->Create(&consumer, 2, 2, 1, 1, nullptr) == 0);
+    Order reservation;
+    if (work == ShutdownWork::Partial || work == ShutdownWork::Queued) {
+        Require(consumer->Dispatch(GateJob, &reservation, 1, nullptr) == 0);
+        while (!reservation.started) std::this_thread::yield();
+    }
     Order order;
-    Require(producer->Dispatch(ShutdownGateJob, &order, 1, nullptr) == 0);
+    const std::uint32_t count = work == ShutdownWork::Partial ? 4 : 1;
+    Require(producer->Dispatch(ShutdownGateJob, &order, count, nullptr) == 0);
     while (!order.started) std::this_thread::yield();
+    if (work == ShutdownWork::BehindSync || compute) Require(producer->SyncPoint() == 0);
+    if (compute) {
+        alignas(256) static const std::uint32_t code = 0xbf810000u;
+        const auto address = reinterpret_cast<std::uintptr_t>(&code);
+        static ShaderRegister registers[]{{0x20c, static_cast<std::uint32_t>(address >> 8)}, {0x20d, static_cast<std::uint32_t>(address >> 40) & 0xffu},
+                                          {0x207, 1}, {0x208, 1}, {0x209, 1}, {0x212, 0}, {0x213, 0}};
+        static ShaderSpecialRegs specials{.dispatch_modifier = 1};
+        static const Shader shader{.code = &code, .sh_registers = registers, .specials = &specials, .num_sh_registers = 7};
+        Require(producer->DispatchCompute(&shader, nullptr, 1, 1, 1, nullptr) == 0);
+    }
+    if (work == ShutdownWork::BehindSync || work == ShutdownWork::Queued) {
+        Require(producer->Dispatch(LowJob, &order, 1, nullptr) == 0);
+    }
     ShutdownCrossWait state{producer};
     Require(consumer->Dispatch(ShutdownWaitOther, &state, 1, nullptr) == 0);
+    reservation.release = true;
     while (!state.entered) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    Require(!state.returned);
-    std::atomic<bool> stopping{false};
+    Require(shutdownMarker->Dispatch(LowJob, &order, 1, nullptr) == 0);
     std::atomic<bool> stopped{false};
     std::thread shutdown([&] {
-        stopping = true;
         Require(Shutdown(manager.storage) == 0);
         stopped = true;
     });
-    while (!stopping) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    Require(!stopped);
+    Require(shutdownMarker->Wait() == 0);
+    Require(!stopped && !state.returned && order.next == 0);
     order.release = true;
     shutdown.join();
     Require(state.returned && stopped && order.next == 1);
+    Require(Initialize(manager.storage, block.memory, block.bytes, 2, 2, nullptr) == 0);
+    Require(Shutdown(manager.storage) == 0);
+}
+
+static void ShutdownCrossWaitCase() {
+    for (auto work : {ShutdownWork::Active, ShutdownWork::BehindSync, ShutdownWork::Queued, ShutdownWork::Partial, ShutdownWork::Compute}) {
+        ShutdownCrossWaitCase(work);
+    }
 }
 
 int RunJobManagerCase(const char* caseName) {
@@ -1032,8 +1090,11 @@ int RunJobManagerCase(const char* caseName) {
     else if (name == "priority") PriorityCase();
     else if (name == "shutdown") ShutdownCase();
     else if (name == "worker_policy") WorkerPolicyCase();
-    else if (name == "worker_wait") WorkerWaitCase();
+    else if (name == "worker_wait") WorkerWaitCase(WorkerWaitKind::Sequence);
+    else if (name == "worker_child") WorkerWaitCase(WorkerWaitKind::Callback);
+    else if (name == "worker_external") WorkerWaitCase(WorkerWaitKind::External);
     else if (name == "worker_wake") WorkerWakeCase();
+    else if (name == "worker_dispatch") WorkerDispatchCase();
     else if (name == "worker_spin") WorkerSpinCase();
     else if (name == "worker_count") WorkerCountCase();
     else if (name == "shutdown_running") ShutdownActiveCase(false, false, false);

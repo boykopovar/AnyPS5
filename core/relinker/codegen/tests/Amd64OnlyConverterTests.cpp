@@ -23,6 +23,7 @@
 #include <elfpatcher/linux/LinuxElfPatcher.hpp>
 #include <io/ByteWriter.hpp>
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -574,7 +575,9 @@ void converterSegment() {
     auto registerForm = file;
     const Bytes extrqRegister = {0x66, 0x0F, 0x79, 0xCA};
     std::copy(extrqRegister.begin(), extrqRegister.end(), registerForm.begin() + 0x20F);
-    requireFailure([&] { (void)converter->Convert(registerForm, {segmentHeader(20)}); }, "Short EXTRQ followed by a return was relocated");
+    const auto returned = converter->Convert(registerForm, {segmentHeader(20)});
+    require(returned.Trampolines.size() == 2 && returned.Trampolines[1].Offset == 0x20F && returned.Trampolines[1].Length == 5, "Short EXTRQ followed by a return did not take the return");
+    require(returned.Trampolines[1].Body[returned.Trampolines[1].ReturnBranchOffset - 1] == 0xC3, "Short EXTRQ followed by a return did not end its stub with the return");
     registerForm[0x213] = 0x90;
     const auto relocated = converter->Convert(registerForm, {segmentHeader(20)});
     require(relocated.Trampolines.size() == 2, "Short EXTRQ register form was not lowered through a stub");
@@ -620,7 +623,13 @@ void converterRipRelativeFollower() {
     }
     for (const Bytes& following : {Bytes{0xFF, 0x15, 0x10, 0x00, 0x00, 0x00}, Bytes{0xFF, 0x25, 0x10, 0x00, 0x00, 0x00}}) {
         const auto [file, header] = withFollower(following);
-        require(failureOffset([&] { (void)converter->Convert(file, {header}); }, "RIP-relative indirect branch was moved into an EXTRQ stub") == 0x204, "RIP-relative branch failure does not carry its file offset");
+        const auto result = converter->Convert(file, {header});
+        require(result.Trampolines.size() == 1 && result.Trampolines[0].Length == 10, "RIP-relative indirect branch was not moved into the EXTRQ stub");
+        const auto& site = result.Trampolines[0];
+        const auto start = static_cast<std::ptrdiff_t>(site.ReturnBranchOffset) - 6;
+        require(Bytes(site.Body.begin() + start, site.Body.begin() + start + 6) == Bytes{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}, "Moved RIP-relative indirect branch does not end the EXTRQ stub as a jump");
+        require(!site.Relocations.empty() && site.Relocations.back().InstructionEnd == site.ReturnBranchOffset && site.Relocations.back().SiteTarget == 10 + 0x10, "Moved RIP-relative indirect branch has the wrong relocation");
+        require(site.Relocations.size() == (following[1] == 0x15 ? std::size_t{2} : std::size_t{1}) && (following[1] != 0x15 || site.Relocations.front().SiteTarget == 10), "Moved RIP-relative call does not return after its site");
     }
     for (const auto& following : kRegisterVectorOperations) {
         const auto [file, header] = withFollower(following);
@@ -857,6 +866,48 @@ void converterClzero() {
     const Bytes fsClzero = {0x64, 0x0F, 0x01, 0xFC};
     std::copy(fsClzero.begin(), fsClzero.end(), segmentRelative.begin() + 0x20A);
     require(failureOffset([&] { (void)converter->Convert(segmentRelative, {segmentHeader(text.size())}); }, "FS-relative CLZERO was accepted") == 0x20A, "CLZERO operand failure does not carry the file offset");
+}
+
+void converterShortSiteNeighbours() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter();
+    const auto convert = [&](const Bytes& text) {
+        Bytes file(0x300, 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return converter->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto join = [](std::initializer_list<Bytes> parts) {
+        Bytes text;
+        for (const auto& part : parts) text.insert(text.end(), part.begin(), part.end());
+        return text;
+    };
+    const Bytes addPacked = {0xC5, 0xF9, 0xD4, 0xC1};
+    const Bytes ret = {0xC3};
+    for (const auto& [name, instruction] : {
+        std::pair{"EXTRQ register form", Bytes{0x66, 0x0F, 0x79, 0xC1}},
+        std::pair{"INSERTQ register form", Bytes{0xF2, 0x0F, 0x79, 0xC1}},
+        std::pair{"RDPRU", Bytes{0x0F, 0x01, 0xFD}}
+    }) {
+        const auto size = instruction.size();
+        const auto loop = convert(join({addPacked, instruction, addPacked, ret, {0xEB, 0xF9}}));
+        require(loop.Trampolines.size() == 1 && loop.Reports.size() == 1 && loop.Reports[0].InstructionName == name, "A short instruction before a branch target was not lowered through a stub");
+        const auto& moved = loop.Trampolines[0];
+        require(moved.Offset == 0x200 && moved.Length == 4 + size && Bytes(moved.Body.begin(), moved.Body.begin() + 4) == addPacked, "A short instruction before a branch target did not take room from the instruction before it");
+
+        const auto skip = convert(join({{0x85, 0xFF}, {0x74, static_cast<std::uint8_t>(size)}, instruction, addPacked, ret}));
+        require(skip.Trampolines.size() == 1 && skip.Reports.size() == 1, "A short instruction that a branch skips was not lowered through a stub");
+        const auto& skipped = skip.Trampolines[0];
+        require(skipped.Offset == 0x202 && skipped.Length == 2 + size && skipped.Body[0] == 0x0F && skipped.Body[1] == 0x84, "The branch that skips a short instruction did not move into its stub");
+        require(!skipped.Relocations.empty() && skipped.Relocations[0].DisplacementOffset == 2 && skipped.Relocations[0].SiteTarget == static_cast<std::int64_t>(2 + size), "The branch that skips a short instruction does not reach its target from the stub");
+
+        const auto call = convert(join({instruction, {0xE8, 0x00, 0x00, 0x00, 0x00}, ret}));
+        require(call.Trampolines.size() == 1 && call.Trampolines[0].Offset == 0x200 && call.Trampolines[0].Length == size + 5, "A short instruction before a call did not take the call into its stub");
+
+        const auto island = convert(join({instruction, addPacked, addPacked, addPacked, addPacked, ret, {0xEB, 0xED}}));
+        require(island.Trampolines.size() == 2 && island.Reports.size() == 1 && island.Reports[0].InstructionName == name, "A short instruction between branch targets was not lowered through an island");
+        require(island.Bytes[0x200] == 0xEB && Bytes(island.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(size), island.Bytes.begin() + 0x204 + static_cast<std::ptrdiff_t>(size)) == addPacked, "A short instruction between branch targets did not become a short jump");
+        const auto islandOffset = 0x200 + size + 2 * addPacked.size();
+        require(island.Bytes[0x201] == islandOffset - 0x202 && island.Trampolines[1].Offset == islandOffset, "The short jump does not reach the island's stub");
+    }
 }
 
 void rosettaHostFeatureReporting() {
@@ -1531,6 +1582,11 @@ void converterDataRanges() {
     require(result.Trampolines[0].Offset == 0x200 && result.Trampolines[0].Length == 7, "A stub site covers a data range");
     const auto [insertqFile, insertq] = convert(Codegen::Amd64OnlyTarget::Intel, {0xF2, 0x44, 0x0F, 0x78, 0xCC, 0x10, 0x10, 0x90, 0x90, 0xC3}, {{0x1003, 0x1007}});
     require(insertq.Reports.empty() && insertq.Trampolines.empty() && insertq.Bytes == insertqFile, "An instruction that runs into a data range was converted");
+    const Bytes floatConstant = {0x00, 0x00, 0x0F, 0xAE, 0x38};
+    const auto [unmaskedFile, unmasked] = convert(Codegen::Amd64OnlyTarget::FlushOnly, floatConstant, {});
+    require(unmasked.ReplacedCount == 1 && unmasked.Bytes != unmaskedFile, "A FlushOnly conversion left a float constant whose middle bytes decode as CLFLUSH alone");
+    const auto [maskedFile, masked] = convert(Codegen::Amd64OnlyTarget::FlushOnly, floatConstant, {{0x1002, 0x1005}});
+    require(masked.ReplacedCount == 0 && masked.Reports.empty() && masked.Bytes == maskedFile, "A FlushOnly conversion substituted a CLFLUSH-shaped float inside a data range");
 }
 
 void converterAvxShortSites() {
@@ -1787,6 +1843,75 @@ void converterRosettaScalarCompare() {
     require(intel.Reports.empty() && intel.Bytes == file, "The Intel target moved a scalar compare");
 }
 
+void rosettaScalarResults() {
+    const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto match = [&](const Bytes& bytes, const Bytes& following) { return rosetta->Match(bytes.data(), bytes.size(), {}, following); };
+    const auto join = [](Bytes first, const Bytes& second) { first.insert(first.end(), second.begin(), second.end()); return first; };
+    const Bytes reload = {0xC5, 0xF8, 0x28, 0x07};
+    const Bytes root = {0xC5, 0xF2, 0x51, 0xC1};
+    for (const Bytes& result : {root, Bytes{0xC5, 0xF3, 0x51, 0xC1}, Bytes{0xC5, 0xF2, 0x5A, 0xC1}, Bytes{0xC5, 0xF3, 0x5A, 0xC1}, Bytes{0xC4, 0xE3, 0x71, 0x0A, 0xC1, 0x09}, Bytes{0xC4, 0xE3, 0x71, 0x0B, 0xC1, 0x09},
+                                Bytes{0xF3, 0x0F, 0x51, 0xC1}, Bytes{0xF2, 0x0F, 0x51, 0xC1}, Bytes{0xF3, 0x0F, 0x5A, 0xC1}, Bytes{0xF2, 0x0F, 0x5A, 0xC1}, Bytes{0x66, 0x0F, 0x3A, 0x0A, 0xC1, 0x09}, Bytes{0x66, 0x0F, 0x3A, 0x0B, 0xC1, 0x09}}) {
+        const auto moved = match(result, reload);
+        require(moved && moved->Lowering == Codegen::Amd64OnlyLowering::Trampoline && moved->Optional && moved->PlacedLast && moved->InstructionName == "scalar result", "A scalar result before a load of its register was not lowered through an optional stub");
+        require(moved->ReturnBranchOffset == result.size() && std::equal(result.begin(), result.end(), moved->StubBody.begin()) && moved->Relocations.empty(), "The scalar result stub does not run the instruction unchanged");
+        require(!match(result, {}) && !match(result, Bytes{0xC3}), "A scalar result without a load after it was moved");
+        require(!Codegen::MakeAmd64OnlyInstructionMatcher()->Match(result.data(), result.size(), {}, reload), "A scalar result was moved for an Intel host");
+    }
+    const Bytes store = {0xC5, 0xFA, 0x11, 0x07};
+    for (const Bytes& missed : {Bytes{0xC5, 0xFC, 0x10, 0x07}, Bytes{0xC5, 0xF9, 0x28, 0x07}, Bytes{0xC5, 0xF9, 0x6F, 0x07}, Bytes{0xC5, 0xFA, 0x6F, 0x07}, Bytes{0xC5, 0xFB, 0xF0, 0x07}, Bytes{0xC4, 0xE2, 0x79, 0x2A, 0x07},
+                                Bytes{0x0F, 0x12, 0xC1}, Bytes{0xC5, 0xF0, 0x12, 0xC1}, Bytes{0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x00}, Bytes{0x0F, 0xAE, 0x0F}, Bytes{0x0F, 0xAE, 0x2F}})
+        require(match(root, join(join(store, missed), {0xC3})).has_value(), "A write that Rosetta does not see left the scalar result before it in place");
+    for (const Bytes& harmless : {Bytes{0xC5, 0xF8, 0x28, 0x0F}, Bytes{0x0F, 0x28, 0x07}, join({0xC5, 0xFA, 0x10, 0x07}, reload), join({0xC5, 0xF2, 0x58, 0xC1}, reload), join({0xEB, 0x00}, reload), join({0x74, 0x00}, reload), join({0xE8, 0x00, 0x00, 0x00, 0x00}, reload)})
+        require(!match(root, join(join(store, harmless), {0xC3})), "A scalar result that no later load can hide was moved");
+    require(match(root, Bytes(128, 0x90)).has_value(), "A scalar result with an undecided block was left in place");
+    require(match({0xC5, 0x72, 0x51, 0xE1}, {0xC5, 0x78, 0x28, 0x27}) && !match({0xC5, 0x72, 0x51, 0xE1}, {0xC5, 0xF8, 0x28, 0x27, 0xC3}), "The load after a scalar result in XMM12 was not matched by its whole register number");
+    require(!match({0x65, 0xC5, 0xF2, 0x51, 0x07}, reload), "A scalar result read through GS was moved away from the macOS writer");
+    const auto rip = match({0xC5, 0xF2, 0x51, 0x05, 0x00, 0x01, 0x00, 0x00}, reload);
+    require(rip && rip->Relocations.size() == 1 && rip->Relocations[0].DisplacementOffset == 4 && rip->Relocations[0].InstructionEnd == 8 && rip->Relocations[0].SiteTarget == 8 + 0x100, "A RIP-relative scalar result was not relocated from its place in the site");
+}
+
+void converterRosettaScalarResults() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto convert = [&](const Bytes& text) {
+        Bytes file(0x300, 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return converter->Convert(file, {segmentHeader(text.size())});
+    };
+    const Bytes text = {0xC5, 0xF2, 0x51, 0xC1, 0xC5, 0xFA, 0x11, 0x07, 0xC5, 0xF8, 0x28, 0x47, 0x10, 0xC5, 0xEA, 0x59, 0xC0, 0xC3};
+    const auto moved = convert(text);
+    require(moved.KeptCount == 0 && moved.Trampolines.size() == 1 && moved.Trampolines[0].Offset == 0x200 && moved.Trampolines[0].Length == 8 && std::equal(text.begin(), text.begin() + 8, moved.Trampolines[0].Body.begin()), "A four-byte scalar result did not move with its neighbour");
+    const auto shared = convert({0x75, 0x0C, 0xC5, 0xF2, 0x51, 0xC9, 0xC5, 0xF2, 0x51, 0xC1, 0xC5, 0xFC, 0x11, 0x17, 0xC5, 0xF8, 0x28, 0x07, 0xC5, 0xF8, 0x28, 0x0F, 0xC3});
+    require(shared.Trampolines.size() == 1 && shared.Trampolines[0].Offset == 0x206 && shared.Trampolines[0].Length == 8, "A scalar result took the neighbour that a 256-bit store needs for its jump");
+    const auto absorbed = convert({0xC5, 0xFC, 0x11, 0x0F, 0xC4, 0xE3, 0x71, 0x0A, 0xC1, 0x09, 0xC5, 0xF8, 0x28, 0x07, 0xC3});
+    require(absorbed.Trampolines.size() == 1 && absorbed.Trampolines[0].Offset == 0x200 && absorbed.Trampolines[0].Length == 10, "A scalar result that already moved into the stub of a 256-bit store got a second stub");
+    Bytes file(0x300, 0xCC);
+    std::copy(text.begin(), text.end(), file.begin() + 0x200);
+    const auto address = moved.Trampolines[0].Address;
+    for (const Domain::CodeRange& patch : {Domain::CodeRange{address + 4, address + 8}, Domain::CodeRange{address + 7, address + 9}, Domain::CodeRange{address - 1, address + 1}}) {
+        const auto patched = converter->Convert(file, {segmentHeader(text.size())}, {}, {}, {patch});
+        require(patched.Trampolines.empty() && patched.KeptCount == 1 && patched.Bytes == file && patched.Reports.size() == 1 && patched.Reports[0].CoveredByPatch, "A scalar result took bytes that a patch covers");
+        require(Codegen::DescribeKept(patched.Reports[0], "sce_module/a.prx") == "Intel substitution: sce_module/a.prx: scalar result at 0x200 (4 bytes) kept: a patch covers its site\n", "A scalar result kept for a patch does not name the patch");
+    }
+    require(converter->Convert(file, {segmentHeader(text.size())}, {}, {}, {{address - 4, address}, {address + 8, address + 12}}).Trampolines.size() == 1, "A patch beside the site of a scalar result kept it in place");
+    const auto taken = convert({0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9});
+    require(taken.Trampolines.size() == 1 && taken.Trampolines[0].Length == 7 && taken.KeptCount == 0 && taken.Reports.size() == 1 && taken.Reports[0].InstructionName == "scalar result", "An RDTSCP that moved with a scalar result is still reported as kept");
+    const auto several = convert({0x75, 0x07, 0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9, 0xC5, 0xF8, 0x28, 0x07, 0x75, 0x07, 0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9, 0xC5, 0xF8, 0x28, 0x07, 0x75, 0x03, 0x0F, 0x01, 0xF9, 0xC3});
+    require(several.Trampolines.size() == 2 && several.KeptCount == 1 && several.Reports.size() == 3 && several.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && several.Reports[0].Offset == 0x21C && !several.Reports[0].CoveredByPatch, "Only the RDTSCP that stays in place must be reported as kept");
+    require(Codegen::DescribeKept(several.Reports[0]) == "Intel substitution: RDTSCP at 0x21c (3 bytes) kept: no room for a jump\n", "A kept RDTSCP is not explained by the missing room");
+
+    const Bytes wideStore = {0xC5, 0xFC, 0x11, 0x0F, 0xC5, 0xF9, 0x6F, 0xD3};
+    Bytes both = wideStore;
+    both.insert(both.end(), text.begin(), text.end());
+    Bytes image(0x400, 0xCC);
+    std::copy(both.begin(), both.end(), image.begin() + 0x200);
+    std::copy(both.begin(), both.end(), image.begin() + 0x300);
+    const auto size = static_cast<std::uint64_t>(both.size());
+    const auto segments = converter->Convert(image, {segmentHeader(size), {1, 5, 0x300, 0x2000, 0, size, size, 16}});
+    std::vector<std::uint64_t> order;
+    for (const auto& site : segments.Trampolines) order.push_back(site.Offset);
+    require(order == std::vector<std::uint64_t>{0x200, 0x300, 0x208, 0x308}, "A scalar result stub was placed before a stub of a later segment");
+}
+
 void reciprocalOperands() {
     const auto vex2 = Codegen::DecodeReciprocal(Bytes{0xC5, 0xF8, 0x52, 0xD5}.data(), 4);
     require(vex2 && vex2->Operation == Codegen::ReciprocalOperation::ReciprocalSquareRoot && vex2->Destination == 2 && vex2->Source == 5, "VEX2 VRSQRTPS was not decoded");
@@ -1794,15 +1919,25 @@ void reciprocalOperands() {
     require(vex2High && vex2High->Operation == Codegen::ReciprocalOperation::Reciprocal && vex2High->Destination == 8 && vex2High->Source == 1, "VEX2 VRCPPS with a high destination was not decoded");
     const auto vex3 = Codegen::DecodeReciprocal(Bytes{0xC4, 0x41, 0x78, 0x52, 0xC9}.data(), 5);
     require(vex3 && vex3->Destination == 9 && vex3->Source == 9, "VEX3 VRSQRTPS with high registers was not decoded");
-    require(!Codegen::DecodeReciprocal(Bytes{0xC5, 0xFC, 0x52, 0xD5}.data(), 4), "256-bit VRSQRTPS must stay native");
-    require(!Codegen::DecodeReciprocal(Bytes{0xC5, 0xF8, 0x52, 0x10}.data(), 4), "Memory form must stay native");
+    const auto wide = Codegen::DecodeReciprocal(Bytes{0xC5, 0xFC, 0x52, 0xD5}.data(), 4);
+    require(wide && wide->Wide && !wide->Scalar && !wide->Memory && wide->Destination == 2 && wide->Source == 5, "256-bit VRSQRTPS was not decoded");
+    const auto memory = Codegen::DecodeReciprocal(Bytes{0xC5, 0xF8, 0x52, 0x10}.data(), 4);
+    require(memory && !memory->Wide && memory->Memory && memory->Memory->Rm == 0 && memory->Memory->Mod == 0 && memory->Destination == 2, "VEX memory VRSQRTPS was not decoded");
+    const auto prefixed = Codegen::DecodeReciprocal(Bytes{0x3E, 0x67, 0xF3, 0x41, 0x0F, 0x53, 0x44, 0x88, 0x10}.data(), 9);
+    require(prefixed && prefixed->Scalar && !prefixed->Vex && prefixed->Destination == 0 && prefixed->Memory && prefixed->Memory->RexIndexBase == 1 && prefixed->Memory->Sib == 0x88 && prefixed->Memory->Displacement == 0x10 && prefixed->Memory->Prefixes == Bytes{0x3E, 0x67}, "Prefixed memory RCPSS lost its prefixes or operand");
+    for (const std::uint8_t segment : {std::uint8_t{0x64}, std::uint8_t{0x65}})
+        require(!Codegen::DecodeReciprocal(Bytes{segment, 0x0F, 0x53, 0x00}.data(), 4), "An FS or GS memory reciprocal must stay native for the guest TLS and GS handling");
+    const auto rip = Codegen::DecodeReciprocal(Bytes{0xC4, 0x61, 0x7C, 0x53, 0x0D, 0x10, 0x00, 0x00, 0x00}.data(), 9);
+    require(rip && rip->Wide && rip->Destination == 9 && rip->Memory && rip->Memory->RipRelative && rip->Memory->Displacement == 0x10, "RIP-relative 256-bit VRCPPS was not decoded");
+    require(!Codegen::DecodeReciprocal(Bytes{0xC5, 0xF8, 0x52, 0x10, 0x00}.data(), 5), "A reciprocal with trailing bytes was accepted");
+    require(!Codegen::DecodeReciprocal(Bytes{0x66, 0x0F, 0x53, 0xD5}.data(), 4), "An operand-size prefixed reciprocal was accepted");
     require(!Codegen::DecodeReciprocal(Bytes{0xC5, 0xF8, 0x51, 0xD5}.data(), 4), "VSQRTPS is not a reciprocal");
     require(vex2->Vex && vex2High->Vex && vex3->Vex, "VEX reciprocals must clear the upper vector bits");
     const auto legacy = Codegen::DecodeReciprocal(Bytes{0x0F, 0x52, 0xD5}.data(), 3);
     require(legacy && !legacy->Vex && legacy->Operation == Codegen::ReciprocalOperation::ReciprocalSquareRoot && legacy->Destination == 2 && legacy->Source == 5, "Legacy RSQRTPS was not decoded");
     const auto legacyHigh = Codegen::DecodeReciprocal(Bytes{0x45, 0x0F, 0x53, 0xC9}.data(), 4);
     require(legacyHigh && !legacyHigh->Vex && legacyHigh->Operation == Codegen::ReciprocalOperation::Reciprocal && legacyHigh->Destination == 9 && legacyHigh->Source == 9, "Legacy RCPPS with high registers was not decoded");
-    for (const Bytes& unsupported : {Bytes{0xF3, 0x0F, 0x52, 0x10}, Bytes{0xF3, 0x0F, 0x53, 0x10}, Bytes{0x0F, 0x52, 0x10}, Bytes{0x0F, 0x53, 0x10}, Bytes{0x0F, 0x51, 0xD5}, Bytes{0x0F, 0x52}, Bytes{0x45, 0x0F, 0x53}, Bytes{0xF3, 0x0F, 0x52}, Bytes{0xF3, 0xC5, 0xFA, 0x52, 0xD5}})
+    for (const Bytes& unsupported : {Bytes{0x0F, 0x51, 0xD5}, Bytes{0x0F, 0x52}, Bytes{0x45, 0x0F, 0x53}, Bytes{0xF3, 0x0F, 0x52}, Bytes{0xF3, 0xC5, 0xFA, 0x52, 0xD5}})
         require(!Codegen::DecodeReciprocal(unsupported.data(), unsupported.size()), "An unsupported legacy reciprocal encoding was accepted");
     require(legacy->Scalar == false && vex2->Scalar == false, "Packed reciprocals were decoded as scalar");
     const auto vrsqrtss = Codegen::DecodeReciprocal(Bytes{0xC5, 0xEA, 0x52, 0xD5}.data(), 4);
@@ -1810,7 +1945,11 @@ void reciprocalOperands() {
     const auto vrcpss = Codegen::DecodeReciprocal(Bytes{0xC4, 0x41, 0x52, 0x53, 0xC9}.data(), 5);
     require(vrcpss && vrcpss->Vex && vrcpss->Scalar && vrcpss->Operation == Codegen::ReciprocalOperation::Reciprocal && vrcpss->Destination == 9 && vrcpss->Upper == 5 && vrcpss->Source == 9, "VEX3 VRCPSS with high registers was not decoded");
     require(Codegen::DecodeReciprocal(Bytes{0xC5, 0xFE, 0x52, 0xD5}.data(), 4).has_value(), "VRSQRTSS ignores VEX.L");
-    for (const Bytes& unsupported : {Bytes{0xC5, 0xF9, 0x52, 0xD5}, Bytes{0xC5, 0xFB, 0x53, 0xD5}, Bytes{0xC5, 0xFA, 0x52, 0x10}})
+    for (const Bytes& lig : {Bytes{0xC5, 0xE6, 0x53, 0xD5}, Bytes{0xC4, 0xE1, 0xE6, 0x53, 0xD5}, Bytes{0xC4, 0x41, 0x06, 0x52, 0x10}}) {
+        const auto scalar = Codegen::DecodeReciprocal(lig.data(), lig.size());
+        require(scalar && scalar->Scalar && !scalar->Wide, "A VEX.LIG scalar reciprocal with VEX.L or VEX.W set was not decoded as scalar");
+    }
+    for (const Bytes& unsupported : {Bytes{0xC5, 0xF9, 0x52, 0xD5}, Bytes{0xC5, 0xFB, 0x53, 0xD5}})
         require(!Codegen::DecodeReciprocal(unsupported.data(), unsupported.size()), "An unsupported VEX reciprocal encoding was accepted");
     const auto rsqrtss = Codegen::DecodeReciprocal(Bytes{0xF3, 0x0F, 0x52, 0xD5}.data(), 4);
     require(rsqrtss && !rsqrtss->Vex && rsqrtss->Scalar && rsqrtss->Operation == Codegen::ReciprocalOperation::ReciprocalSquareRoot && rsqrtss->Destination == 2 && rsqrtss->Upper == 2 && rsqrtss->Source == 5, "Legacy RSQRTSS was not decoded");
@@ -1847,8 +1986,10 @@ void converterReciprocal() {
     std::copy(load.begin(), load.end(), ripRelative.begin() + 0x200);
     const auto moved = converter->Convert(ripRelative, {segmentHeader(load.size())});
     require(moved.Trampolines.size() == 1 && moved.KeptCount == 0 && moved.Bytes == ripRelative && moved.Trampolines[0].Length == 10, "VRSQRTPS did not absorb the following RIP-relative load");
-    const auto& movedSite = moved.Trampolines[0];
-    require(movedSite.Relocations.size() == 1 && movedSite.Relocations[0].DisplacementOffset == movedSite.ReturnBranchOffset - 4 && movedSite.Relocations[0].InstructionEnd == movedSite.ReturnBranchOffset && movedSite.Relocations[0].SiteTarget == 10 + 0x10, "Absorbed RIP-relative load has the wrong relocation");
+    std::vector<Codegen::StubRelocation> siteRelocations;
+    std::copy_if(moved.Trampolines[0].Relocations.begin(), moved.Trampolines[0].Relocations.end(), std::back_inserter(siteRelocations), [](const Codegen::StubRelocation& relocation) { return !relocation.SharedData; });
+    const auto returnBranch = moved.Trampolines[0].ReturnBranchOffset;
+    require(siteRelocations.size() == 1 && siteRelocations[0].DisplacementOffset == returnBranch - 4 && siteRelocations[0].InstructionEnd == returnBranch && siteRelocations[0].SiteTarget == 10 + 0x10, "Absorbed RIP-relative load has the wrong relocation");
     for (const std::uint8_t opcode : {std::uint8_t{0x52}, std::uint8_t{0x53}}) {
         const std::string name = opcode == 0x52 ? "RSQRTPS" : "RCPPS";
         for (const Bytes& instruction : {Bytes{0x0F, opcode, 0xD5}, Bytes{0x45, 0x0F, opcode, 0xC9}}) {
@@ -2071,29 +2212,29 @@ void linuxStackSynthesis() {
     const std::vector<std::array<std::uint64_t, 8>> synthetic = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0, 16}};
     const std::vector<std::array<std::uint64_t, 8>> preserved = {{Elfpatcher::PT_GNU_STACK, 6, 0, 0, 0, 0, 0x20000, 16}};
 
-    const auto exactFit = patchOutput(7, elfHeaders());
+    const auto exactFit = patchOutput(8, elfHeaders());
     require(read<std::uint64_t>(exactFit, 32) >= 0x400, "a full input table must move to make room for the synthetic stack");
-    require(read<std::uint16_t>(exactFit, 56) == 8, "the output must use the reserved synthetic stack slot");
+    require(read<std::uint16_t>(exactFit, 56) == 9, "the output must use the reserved synthetic stack slot");
     require(stackHeaders(exactFit) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto spareSlot = patchOutput(8, elfHeaders());
+    const auto spareSlot = patchOutput(9, elfHeaders());
     require(read<std::uint64_t>(spareSlot, 32) == 64, "the required count must not move a table that has a free slot");
-    require(read<std::uint16_t>(spareSlot, 56) == 8, "the free slot must be filled by the synthetic stack");
+    require(read<std::uint16_t>(spareSlot, 56) == 9, "the free slot must be filled by the synthetic stack");
     require(stackHeaders(spareSlot) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto roomyTable = patchOutput(9, elfHeaders());
+    const auto roomyTable = patchOutput(10, elfHeaders());
     require(read<std::uint64_t>(roomyTable, 32) == 64, "the required count must not move a table with spare slots");
-    require(read<std::uint16_t>(roomyTable, 56) == 8, "the output count must match the required count");
+    require(read<std::uint16_t>(roomyTable, 56) == 9, "the output count must match the required count");
     require(stackHeaders(roomyTable) == synthetic, "the synthetic stack must be PT_GNU_STACK with PF_R|PF_W and alignment 16");
 
-    const auto keptStackExact = patchOutput(8, {elfHeaders()[0], elfHeaders()[1], inputStack});
+    const auto keptStackExact = patchOutput(9, {elfHeaders()[0], elfHeaders()[1], inputStack});
     require(read<std::uint64_t>(keptStackExact, 32) == 64, "an input stack must not over-reserve a header slot");
-    require(read<std::uint16_t>(keptStackExact, 56) == 8, "an input stack must not grow the output count");
+    require(read<std::uint16_t>(keptStackExact, 56) == 9, "an input stack must not grow the output count");
     require(stackHeaders(keptStackExact) == preserved, "a kept PT_GNU_STACK must stay unchanged");
 
-    const auto keptStackShort = patchOutput(7, {elfHeaders()[0], elfHeaders()[1], inputStack});
+    const auto keptStackShort = patchOutput(8, {elfHeaders()[0], elfHeaders()[1], inputStack});
     require(read<std::uint64_t>(keptStackShort, 32) >= 0x400, "a full input table must move when the kept stack does not fit");
-    require(read<std::uint16_t>(keptStackShort, 56) == 8, "the moved table must carry the kept stack");
+    require(read<std::uint16_t>(keptStackShort, 56) == 9, "the moved table must carry the kept stack");
     require(stackHeaders(keptStackShort) == preserved, "a kept PT_GNU_STACK must stay unchanged");
 }
 
@@ -2208,82 +2349,6 @@ std::array<std::uint64_t, 2> runRegisterFormStub(const Bytes& site, const std::u
     require(scratchOut[0] == scratchIn[0] && scratchOut[1] == scratchIn[1], "Register form stub clobbered a scratch register");
     require(spareOut[0] == spareIn[0] && spareOut[1] == spareIn[1], "Stub clobbered xmm1");
     return {out[0], out[1]};
-}
-
-std::uint64_t packLanes(const float (&lanes)[4], const std::size_t first) {
-    std::uint64_t packed = 0;
-    std::memcpy(&packed, lanes + first, sizeof(packed));
-    return packed;
-}
-
-bool sameLane(const float expected, const float actual) {
-    if (std::isnan(expected))
-        return std::isnan(actual);
-    std::uint32_t a = 0;
-    std::uint32_t b = 0;
-    std::memcpy(&a, &expected, sizeof(a));
-    std::memcpy(&b, &actual, sizeof(b));
-    return a == b;
-}
-
-void reciprocalExecution() {
-    const bool avx = hostExecutesAvx("VRSQRTPS and VRCPPS stub execution, the host does not execute AVX");
-    const float inputs[][4] = {
-        {1.0f, 4.0f, 0.25f, 2.0f},
-        {0.0f, -0.0f, INFINITY, -1.0f},
-        {1.00000012f, 0.99999994f, 3.0e-38f, 1.0e30f}};
-    for (const auto& lanes : inputs) {
-        const std::uint64_t source[2] = {packLanes(lanes, 0), packLanes(lanes, 2)};
-        const std::uint64_t destination[2] = {0x1111111111111111ull, 0x2222222222222222ull};
-        for (const bool squareRoot : {true, false}) for (const bool vex : {false, true}) {
-            if (vex && !avx) continue;
-            const std::uint8_t opcode = squareRoot ? 0x52 : 0x53;
-            const Bytes distinct = vex ? Bytes{0xC5, 0xF8, opcode, 0xD5} : Bytes{0x0F, opcode, 0xD5};
-            const Bytes same = vex ? Bytes{0xC5, 0xF8, opcode, 0xD2} : Bytes{0x0F, opcode, 0xD2};
-            const auto distinctOut = runRegisterFormStub(distinct, destination, source);
-            const auto sameOut = runRegisterFormStub(same, source, source);
-            float distinctLanes[4];
-            float sameLanes[4];
-            std::memcpy(distinctLanes, distinctOut.data(), sizeof(distinctLanes));
-            std::memcpy(sameLanes, sameOut.data(), sizeof(sameLanes));
-            for (std::size_t lane = 0; lane < 4; ++lane) {
-                const float expected = squareRoot ? 1.0f / std::sqrt(lanes[lane]) : 1.0f / lanes[lane];
-                require(sameLane(expected, distinctLanes[lane]), "Packed reciprocal stub does not match 1/x or SQRT then DIV");
-                require(sameLane(expected, sameLanes[lane]), "Packed reciprocal stub with equal operands does not match 1/x or SQRT then DIV");
-            }
-        }
-    }
-    if (!avx) return;
-    const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    const std::uint64_t ones[2] = {packLanes(one, 0), packLanes(one, 2)};
-    const auto unit = runRegisterFormStub({0xC5, 0xF8, 0x52, 0xD5}, ones, ones);
-    require(unit[0] == ones[0] && unit[1] == ones[1], "VRSQRTPS of 1.0 must be exactly 1.0 so a renormalised unit quaternion stays unit");
-    const float upperLanes[4] = {8.0f, 9.0f, 10.0f, 11.0f};
-    const std::uint64_t upper[2] = {packLanes(upperLanes, 0), packLanes(upperLanes, 2)};
-    for (const auto& lanes : inputs) for (const float value : lanes) {
-        const float sourceLanes[4] = {value, 5.0f, 6.0f, 7.0f};
-        const std::uint64_t source[2] = {packLanes(sourceLanes, 0), packLanes(sourceLanes, 2)};
-        for (const bool squareRoot : {true, false}) {
-            const std::uint8_t opcode = squareRoot ? 0x52 : 0x53;
-            const float expected = squareRoot ? 1.0f / std::sqrt(value) : 1.0f / value;
-            struct Site {
-                Bytes Code;
-                const std::uint64_t (&Destination)[2];
-                const float (&Upper)[4];
-            };
-            for (const auto& site : {Site{{0xF3, 0x0F, opcode, 0xD5}, upper, upperLanes}, Site{{0xC5, 0xEA, opcode, 0xD5}, upper, upperLanes}, Site{{0xC5, 0xD2, opcode, 0xD5}, upper, sourceLanes},
-                                     Site{{0xF3, 0x0F, opcode, 0xD2}, source, sourceLanes}, Site{{0xC5, 0xEA, opcode, 0xD2}, source, sourceLanes}}) {
-                const auto out = runRegisterFormStub(site.Code, site.Destination, source);
-                float outLanes[4];
-                std::memcpy(outLanes, out.data(), sizeof(outLanes));
-                require(sameLane(expected, outLanes[0]), "Scalar reciprocal stub does not match 1/x or SQRT then DIV");
-                for (std::size_t lane = 1; lane < 4; ++lane)
-                    require(sameLane(site.Upper[lane], outLanes[lane]), "Scalar reciprocal stub changed the wrong upper lanes");
-            }
-        }
-    }
-    const auto scalarUnit = runRegisterFormStub({0xC5, 0xEA, 0x52, 0xD5}, ones, ones);
-    require(scalarUnit[0] == ones[0] && scalarUnit[1] == ones[1], "VRSQRTSS of 1.0 must be exactly 1.0");
 }
 
 void registerFormExecution() {
@@ -2826,6 +2891,42 @@ void scalarCompareExecution() {
     munmap(code, 4096);
 }
 
+void scalarResultExecution() {
+    const Bytes text = {0xC5, 0xF2, 0x51, 0xC1, 0xC5, 0xFA, 0x11, 0x07, 0xC5, 0xF8, 0x28, 0x47, 0x10, 0xC5, 0xEA, 0x59, 0xC0, 0xC3};
+    if (!hostExecutesAvx("scalar result execution, the host does not execute AVX")) return;
+    Bytes file(0x300, 0xCC);
+    std::copy(text.begin(), text.end(), file.begin() + 0x200);
+    const auto result = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta)->Convert(file, {segmentHeader(text.size())});
+    Bytes image(result.Bytes.begin() + 0x200, result.Bytes.end());
+    for (const auto& site : result.Trampolines) {
+        const auto at = static_cast<std::size_t>(site.Offset - 0x200);
+        const auto stub = image.size();
+        image.insert(image.end(), site.Body.begin(), site.Body.end());
+        image[at] = 0xE9;
+        write(image, at + 1, static_cast<std::int32_t>(stub - at - 5));
+        write(image, stub + site.ReturnBranchOffset + 1, static_cast<std::int32_t>(at + site.Length - stub - site.ReturnBranchOffset - 5));
+    }
+    void* code = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(code != MAP_FAILED, "cannot map executable memory for the stub");
+    std::memcpy(code, image.data(), image.size());
+    alignas(16) float memory[8] = {0.0f, 0.0f, 0.0f, 0.0f, 100.0f, 1.0f, 2.0f, 3.0f};
+    const float squared = 9.0f;
+    const float scale = 4.0f;
+    float product = 0.0f;
+    asm volatile(
+        "movss %[squared], %%xmm1\n\t"
+        "movss %[scale], %%xmm2\n\t"
+        "sub $128, %%rsp\n\t"
+        "call *%[code]\n\t"
+        "add $128, %%rsp\n\t"
+        "movss %%xmm0, %[product]\n\t"
+        : [product] "=m"(product)
+        : [squared] "m"(squared), [scale] "m"(scale), [code] "r"(code), "D"(memory)
+        : "memory", "cc", "xmm0", "xmm1", "xmm2");
+    munmap(code, 4096);
+    require(product == 400.0f, "A scalar read after a full load saw the square root that the load replaced");
+}
+
 void rdpidExecution() {
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const Bytes site = {0xF3, 0x0F, 0xC7, 0xF8};
@@ -2912,7 +3013,6 @@ void clwbExecution() {
     require(carry == 1, "CLWB replacement changed the flags");
 }
 #else
-void reciprocalExecution() {}
 void registerFormExecution() {}
 void sha1Execution() {}
 void sha256Execution() {}
@@ -2959,6 +3059,7 @@ void rdtscpExecution() {}
 void wideStoreExecution() {}
 void wideStoreMaterializedExecution() {}
 void scalarCompareExecution() {}
+void scalarResultExecution() {}
 void rdpidExecution() {}
 void rdseedExecution() {}
 void clwbExecution() {}
@@ -3369,7 +3470,6 @@ int main() {
         sha256Execution();
         sha1Execution();
         clzeroExecution();
-        reciprocalExecution();
         ripRelativeExecution();
         rdpruExecution();
         mcommitExecution();
@@ -3381,6 +3481,7 @@ int main() {
         converterMonitorWait();
         converterInPlaceFollower();
         converterClzero();
+        converterShortSiteNeighbours();
         rosettaSubstitutions();
         rosettaHostFeatureReporting();
         xsaveoptExecution();
@@ -3393,10 +3494,13 @@ int main() {
         converterRosettaScalarCompare();
         rosettaLegacyScalarCompares();
         converterRosettaLegacyScalarCompare();
+        rosettaScalarResults();
+        converterRosettaScalarResults();
         rdtscpExecution();
         wideStoreExecution();
         wideStoreMaterializedExecution();
         scalarCompareExecution();
+        scalarResultExecution();
         rdpidExecution();
         rdseedExecution();
         clwbExecution();

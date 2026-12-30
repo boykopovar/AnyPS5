@@ -1,3 +1,5 @@
+#include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <elfpatcher/windows/WindowsElfPatcher.hpp>
 #include <elfpatcher/windows/WindowsEntryStubBuilder.hpp>
 #include <elfpatcher/windows/WindowsExportBuilder.hpp>
@@ -10,6 +12,7 @@
 #include <domain/ImportModule.hpp>
 #include <io/BufferUtils.hpp>
 #include <filesystem>
+#include <limits>
 #include <set>
 
 
@@ -37,6 +40,8 @@ WindowsPePatcher::WindowsPePatcher(const bool windowsGui, std::optional<std::vec
 }
 
 const std::string& WindowsPePatcher::GetDiagnostics() const { return diagnostics; }
+
+void WindowsPePatcher::SetRedZoneRecord(std::vector<std::uint8_t> record) { redZoneRecord = std::move(record); }
 
 std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sourceElf, const std::vector<Domain::ProgramHeader>& originalHeaders, const Domain::SysVDynamicSection& dynamicSection, const std::uint64_t originalPltGotVaddr, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Codegen::TrampolineSite>& trampolines) {
     const auto report = [&](std::uint64_t completed) { if (progress) progress(completed, 10000); };
@@ -85,15 +90,19 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         sections.push_back({".procpar", nextRva, SectionRead | 0x40u, std::vector<std::uint8_t>(8)});
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
+    if (redZoneRecord) {
+        sections.push_back({".rzframe", nextRva, SectionRead | 0x40u, *redZoneRecord});
+        nextRva = AlignRva(nextRva + sections.back().Data.size());
+    }
     for (const auto& header : originalHeaders) {
-        if (header.Type != 0x6474e550) continue;
+        if (header.Type != 0x6474e550 || header.FileSize == 0) continue;
         std::vector<std::uint8_t> metadata(4);
         Io::WriteU32(metadata, 0, image.GetRva(header.MappedAddress, header.FileSize));
         sections.push_back({".ehmeta", nextRva, SectionRead | 0x40u, std::move(metadata)});
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     WindowsTlsLayout tlsLayout;
-    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
+    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots, dynamicSection.TailEntries);
     for (const auto rva : relocations.TlsModuleRelocations) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;
@@ -137,8 +146,33 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
+    std::vector<PeRelroRange> relroRanges;
+    if (!lazyBinding) {
+        constexpr auto pageMask = static_cast<std::uint64_t>(SectionAlignment - 1);
+        for (const auto& header : originalHeaders) {
+            if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
+            if (!HasWritableLoadCoverage(originalHeaders, header)) continue;
+            if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
+                throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
+            if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - pageMask) continue;
+            const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
+            const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
+            if (relroEnd <= relroStart) continue;
+            for (const auto& load : originalHeaders) {
+                if (load.Type != PT_LOAD || load.MemorySize == 0 || (load.Flags & PF_W) == 0) continue;
+                if (load.MemorySize > std::numeric_limits<std::uint64_t>::max() - pageMask - load.MappedAddress) continue;
+                const auto loadStart = load.MappedAddress & ~pageMask;
+                const auto loadEnd = (load.MappedAddress + load.MemorySize + pageMask) & ~pageMask;
+                const auto start = std::max(relroStart, loadStart);
+                const auto end = std::min(relroEnd, loadEnd);
+                if (end <= start) continue;
+                const auto mapped = std::max(start, load.MappedAddress);
+                relroRanges.push_back({CheckedRva(image.GetRva(mapped) - (mapped - start)), CheckedRva(end - start)});
+            }
+        }
+    }
     report(8500);
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout);
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout, relroRanges);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;

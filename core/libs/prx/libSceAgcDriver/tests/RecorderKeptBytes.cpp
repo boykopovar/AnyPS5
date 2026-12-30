@@ -172,6 +172,24 @@ void OpenBatchUnderBudget() {
     Expect(recorder.InFlightKeptBytes() == 0, "a synced recorder still counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
 }
 
+void KeepCountsBytesOfARetainedOwner() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto object = std::make_shared<int>(1);
+    recorder.Keep(object);
+    recorder.Keep(object, 100);
+    recorder.Keep(object, 20);
+    Expect(object.use_count() == 2, "a batch kept one owner " + std::to_string(object.use_count() - 1) + " times");
+    auto other = std::shared_ptr<int>(object.get(), [](int*) {});
+    recorder.Keep(other, 3);
+    Expect(other.use_count() == 2, "Keep dropped a second owner at the same address");
+    recorder.Keep(nullptr, 1000);
+    recorder.Submit();
+    Expect(recorder.InFlightKeptBytes() == 123, "the batch counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes, not the bytes of every Keep");
+    recorder.Sync();
+}
+
 void InFlightWithinTwiceTheBudget() {
     mock = MockDevice{};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -269,6 +287,52 @@ void SharedOwnerCountsOncePerBatch() {
     recorder.KeepBytes(shared.get(), Budget / 2);
     Expect(recorder.OpenKeptBytes() == Budget / 2, "the next batch did not count an owner the submitted batch counted");
     recorder.Sync();
+}
+
+void ForgottenOwnerLeavesTheBudget() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto submitted = std::make_shared<int>(0);
+    recorder.Keep(submitted);
+    recorder.KeepBytes(submitted.get(), Budget);
+    recorder.Submit();
+    Expect(recorder.InFlightKeptBytes() == Budget, "a submitted owner's budget was not counted in flight");
+    recorder.ForgetKeptBytes(submitted.get());
+    Expect(recorder.InFlightKeptBytes() == 0, "a forgotten owner still counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    auto open = std::make_shared<int>(1);
+    recorder.Keep(open);
+    recorder.KeepBytes(open.get(), Budget + Budget / 2);
+    recorder.ForgetKeptBytes(open.get());
+    Expect(recorder.OpenKeptBytes() == 0, "a forgotten owner still counts " + std::to_string(recorder.OpenKeptBytes()) + " kept bytes in the open batch");
+    const auto submits = mock.submits;
+    recorder.BoundKeptBytes();
+    Expect(mock.submits == submits && mock.fenceWaits == 0 && recorder.Recording(), "forgotten owners made the bound submit or wait for a batch");
+    recorder.KeepBytes(open.get(), Budget / 2);
+    Expect(recorder.OpenKeptBytes() == Budget / 2, "an owner kept again after it was forgotten was not counted");
+    recorder.ForgetKeptBytes(nullptr);
+    recorder.ForgetKeptBytes(&mock);
+    Expect(recorder.OpenKeptBytes() == Budget / 2 && recorder.InFlightKeptBytes() == 0, "forgetting an owner the batches do not count changed the counts");
+    recorder.Sync();
+}
+
+void ChargeFollowsRetainingBatches() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto owner = std::make_shared<int>(0);
+    auto other = std::make_shared<int>(1);
+    recorder.Keep(owner);
+    recorder.Submit();
+    recorder.CountRetainedBytes(owner.get(), 128);
+    Expect(!recorder.Recording() && recorder.InFlightKeptBytes() == 128, "charging a submitted owner opened another batch or lost its bytes");
+    recorder.Keep(owner);
+    recorder.CountRetainedBytes(owner.get(), 128);
+    recorder.CountRetainedBytes(owner.get(), 128);
+    recorder.CountRetainedBytes(other.get(), 64);
+    Expect(recorder.OpenKeptBytes() == 128 && recorder.InFlightKeptBytes() == 128, "each retaining batch must count the owner once");
+    recorder.Sync();
+    Expect(recorder.OpenKeptBytes() == 0 && recorder.InFlightKeptBytes() == 0, "completed uploads retained their byte charges");
 }
 
 template<typename Condition>
@@ -456,6 +520,7 @@ int main() {
             Expect(weak.expired() && other.use_count() == 1, "retention outlived batch completion");
         }
         OpenBatchUnderBudget();
+        KeepCountsBytesOfARetainedOwner();
         InFlightWithinTwiceTheBudget();
         SyncedWithinTwiceTheBudget();
         CountFollowsEveryPath();
@@ -463,6 +528,8 @@ int main() {
         RetentionGrowsWithoutDuplicates();
         RetentionAfterFailedSubmission();
         SubmittedWorkRunningFollowsTheLastBatch();
+        ForgottenOwnerLeavesTheBudget();
+        ChargeFollowsRetainingBatches();
         SeparateStoresOfOneRunAreOrdered();
         FailedSubmission(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS);
         FailedSubmission(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS);

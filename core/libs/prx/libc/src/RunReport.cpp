@@ -287,6 +287,38 @@ std::int64_t WholeGiB(std::uint64_t bytes) {
 
 }
 
+std::optional<RedZoneInfo> ParseRedZoneRecord(const std::uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size < 12u) return std::nullopt;
+    const auto readLeU32 = [](const std::uint8_t* bytes) noexcept {
+        return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8u)
+            | (static_cast<std::uint32_t>(bytes[2]) << 16u) | (static_cast<std::uint32_t>(bytes[3]) << 24u);
+    };
+    return RedZoneInfo{readLeU32(data), readLeU32(data + 4u), readLeU32(data + 8u)};
+}
+
+std::optional<RedZoneInfo> ReadExecutableRedZoneRecord() noexcept {
+#ifdef _WIN32
+    const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+    if (base == nullptr) return std::nullopt;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return std::nullopt;
+    const auto ntOffset = static_cast<std::size_t>(dos->e_lfanew);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + ntOffset);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return std::nullopt;
+    const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        const auto& section = sections[index];
+        if (std::memcmp(section.Name, ".rzframe", 8u) != 0) continue;
+        if (section.VirtualAddress > imageSize || imageSize - section.VirtualAddress < 12u) return std::nullopt;
+        const std::size_t sectionSize = std::max<std::size_t>(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (sectionSize < 12u) return std::nullopt;
+        return ParseRedZoneRecord(base + section.VirtualAddress, 12u);
+    }
+#endif
+    return std::nullopt;
+}
+
 SystemInfo ProbeHost() {
     SystemInfo info;
     info.cpu = CpuBrand();
@@ -917,6 +949,13 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
           [](const FormatEntry& a, const FormatEntry& b) { return a.count != b.count ? a.count > b.count : std::tie(a.format, a.usage) < std::tie(b.format, b.usage); });
     clean(o.descriptors, o.truncated.descriptors, MaxListedFormats, [](const DescriptorEntry& entry) { return entry.type >= 0 && entry.type < 7; },
           [](const DescriptorEntry& a, const DescriptorEntry& b) { return a.count != b.count ? a.count > b.count : std::tie(a.type, a.usage, a.status) < std::tie(b.type, b.usage, b.status); });
+    if (o.graphicsWarnings) {
+        auto& list = *o.graphicsWarnings;
+        std::erase_if(list, [](const GraphicsWarning& entry) { return entry.count <= 0 || !Matches(entry.id, "[a-z0-9][a-z0-9-]{0,63}"); });
+        for (auto& entry : list) entry.firstSeconds = entry.firstSeconds >= 0.0 && entry.firstSeconds <= 1.0e9 ? entry.firstSeconds : 0.0;
+        std::ranges::sort(list, [](const GraphicsWarning& a, const GraphicsWarning& b) { return a.count != b.count ? a.count > b.count : a.id < b.id; });
+        if (list.size() > MaxListedWarnings) list.resize(MaxListedWarnings);
+    }
     if (!o.coverage.milestones) {
         o.loaded = o.started = o.firstDraw = o.firstPresent = std::nullopt;
         o.framesPresented = 0;
@@ -1005,6 +1044,13 @@ std::string RenderReport(const Report& report) {
         json.Null("frameMs");
     }
     if (o.longestFrameMs) json.Number("longestFrameMs", *o.longestFrameMs); else json.Null("longestFrameMs");
+    if (report.redZone) {
+        json.BeginObject("redZone");
+        json.Int("leaves", static_cast<std::int64_t>(report.redZone->leaves));
+        json.Int("unframed", static_cast<std::int64_t>(report.redZone->unframed));
+        json.Int("imagesWithoutBounds", static_cast<std::int64_t>(report.redZone->imagesWithoutBounds));
+        json.EndObject();
+    }
     json.Bool("recovered", report.recovered);
     json.Bool("incomplete", report.incomplete);
     json.EndObject();
@@ -1083,6 +1129,19 @@ std::string RenderReport(const Report& report) {
     }
     json.EndArray();
     json.EndObject();
+    if (o.graphicsWarnings) {
+        json.BeginObject("graphics");
+        json.BeginArray("warnings");
+        for (const auto& entry : *o.graphicsWarnings) {
+            json.BeginObject();
+            json.String("id", std::string_view(entry.id));
+            json.Int("count", entry.count);
+            json.Number("firstSeconds", entry.firstSeconds);
+            json.EndObject();
+        }
+        json.EndArray();
+        json.EndObject();
+    }
     json.BeginObject("stop");
     json.String("kind", std::string_view(KindName(report.stop.kind)));
     json.String("reason", std::string_view(ReasonName(report.stop.reason)));
@@ -1472,9 +1531,11 @@ struct Collector::GameState {
     bool known = false;
     int attempts = 0;
     int pending = 0;
+    bool again = false;
 };
 
 constexpr std::size_t TrackedEntries = 512;
+constexpr unsigned long long MaxCount = 9007199254740991ull;
 
 struct Collector::Tables {
     std::timed_mutex mutex;
@@ -1520,35 +1581,42 @@ bool Collector::Start() {
 
 void Collector::NoteGame() {
     try {
-        RefreshGame();
+        RefreshGame(false, false);
     } catch (...) {
     }
 }
 
-void Collector::RefreshGame(bool force) {
+void Collector::RefreshGame(bool force, bool wait) {
     const auto current = game;
     std::unique_lock guard(current->mutex);
     if (current->known || !settings.game) return;
     if (current->pending == 0) {
         if (!force && current->attempts >= 5) return;
+        std::thread([provider = settings.game, current] {
+            for (;;) {
+                GameInfo fields;
+                try {
+                    fields = provider();
+                } catch (...) {
+                }
+                std::lock_guard guard(current->mutex);
+                if (fields.titleId) {
+                    current->cache = std::move(fields);
+                    current->known = true;
+                }
+                if (!current->known && std::exchange(current->again, false)) continue;
+                --current->pending;
+                current->done.notify_all();
+                return;
+            }
+        }).detach();
         ++current->attempts;
         ++current->pending;
-        std::thread([provider = settings.game, current] {
-            GameInfo fields;
-            try {
-                fields = provider();
-            } catch (...) {
-            }
-            std::lock_guard guard(current->mutex);
-            if (fields.titleId) {
-                current->cache = std::move(fields);
-                current->known = true;
-            }
-            --current->pending;
-            current->done.notify_all();
-        }).detach();
+        current->again = false;
+    } else {
+        current->again = true;
     }
-    current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
+    if (wait) current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
 }
 
 Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exitCode) const {
@@ -1583,6 +1651,7 @@ Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exi
     report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     report.exit = exit;
     report.exitCode = exitCode;
+    report.redZone = settings.redZone;
     report.stop = std::move(stop);
     report.observed = Observe();
     if (report.observed.lostObservations) report.incomplete = true;
@@ -1712,6 +1781,12 @@ void Collector::SetFormatCounters(const std::atomic<unsigned long long>* counter
     formatCounters = counters;
 }
 
+void Collector::SetGraphicsWarnings(std::vector<std::string> ids, const RunReportGraphicsWarning* warnings) {
+    std::lock_guard guard(graphicsWarningsMutex);
+    graphicsWarningIds = std::move(ids);
+    graphicsWarnings = warnings;
+}
+
 void Collector::NoteImageFormat(std::int64_t format, std::optional<std::string> name, Status status, int usage) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -1828,6 +1903,14 @@ Observations Collector::Observe() const {
             if (count != 0) o.imageFormats.push_back({static_cast<std::int64_t>(format), std::nullopt, Status::Accepted, 5, static_cast<std::int64_t>(count)});
         }
     }
+    if (std::lock_guard guard(graphicsWarningsMutex); graphicsWarnings != nullptr) {
+        auto& list = o.graphicsWarnings.emplace();
+        for (std::size_t index = 0; index < graphicsWarningIds.size(); ++index) {
+            const auto count = std::min(graphicsWarnings[index].count.load(std::memory_order_acquire), MaxCount);
+            const std::chrono::steady_clock::time_point first{std::chrono::steady_clock::duration{graphicsWarnings[index].first.load(std::memory_order_relaxed)}};
+            if (count != 0) list.push_back({graphicsWarningIds[index], static_cast<std::int64_t>(count), std::chrono::duration<double>(first - started).count()});
+        }
+    }
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (guard.try_lock_for(settings.tableWait)) {
         o.functions = tables->functions;
@@ -1866,7 +1949,12 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (quitWithoutWindowClose && !stop.message) stop.message = "The run was asked to quit without its window being closed, for example by SIGTERM from a time cap, Ctrl+C or a Quit command.";
             }
         }
-        if (exit == Exit::Clean) RefreshGame(true);
+        if (exit == Exit::Clean) {
+            RefreshGame(true);
+        } else {
+            std::unique_lock guard(game->mutex);
+            game->done.wait_for(guard, std::chrono::seconds(1), [this] { return game->pending == 0; });
+        }
         try {
             const auto text = Serialize(Snapshot(exit, std::move(stop), exitCode), host);
             Recipe recipe;
@@ -2010,6 +2098,7 @@ bool StartRunReport() noexcept {
         settings.environment = RunReport::ProcessEnvironment();
         settings.configFiles = RunReport::ConfigFileNames(settings.environment);
         settings.input = RunReport::ProcessInputSetup();
+        settings.redZone = RunReport::ReadExecutableRedZoneRecord();
         auto* created = new RunReport::Collector(std::move(settings));
         if (!created->Start()) {
             delete created;
@@ -2149,6 +2238,16 @@ extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int u
 
 extern "C" void LibcRunReportSetDescriptorCounters_nid_no_patch(const std::atomic<unsigned long long>* counters) noexcept {
     if (collector != nullptr) collector->SetDescriptorCounters(counters);
+}
+
+extern "C" RunReportGraphicsWarning* LibcRunReportGraphicsWarnings_nid_no_patch(const char* const* ids, unsigned count) noexcept {
+    static std::array<RunReportGraphicsWarning, RunReport::MaxListedWarnings> warnings;
+    if (count > warnings.size()) return nullptr;
+    try {
+        if (collector != nullptr) collector->SetGraphicsWarnings({ids, ids + count}, warnings.data());
+    } catch (...) {
+    }
+    return warnings.data();
 }
 
 extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<unsigned long long>* counters, unsigned count) noexcept {

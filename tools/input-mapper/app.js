@@ -1,7 +1,7 @@
 import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
 import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
-import {controllerDestinations, mouseStickTargets, parseIni, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
+import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
 import {createDropdown} from './dropdown.js';
 
@@ -9,19 +9,33 @@ const byId = id => document.getElementById(id);
 let entries = [];
 let settings = [];
 let controllerRemaps = [];
-const configurationText = () => serialize(entries, settings, controllerRemaps);
+let axisRemaps = [];
+const controllerScopes = ['', ...controllerSlots];
+const scopedSource = (scope, source) => scope ? `${scope}:${source}` : source;
+const scopedSources = sources => controllerScopes.flatMap(scope => sources.map(source => scopedSource(scope, source)));
+const controllerButtonSources = scopedSources(sdlControllerButtons);
+const controllerAxisSources = scopedSources(sdlControllerAxes);
+const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
 const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
+const axisRemapValue = axis => axisRemaps.find(remap => remap.axis === axis)?.destination ?? '';
 const mappingSnapshot = () => JSON.stringify([
     actions.flatMap(action => entries.filter(entry => entry.action === action)),
     settingDefinitions.map(({name}) => settingValue(name)),
-    sdlControllerButtons.map(controllerRemapValue)
+    controllerButtonSources.map(controllerRemapValue),
+    controllerAxisSources.map(axisRemapValue)
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
     titleId: byId('profile-title-id').value
 });
 let savedConfiguration = snapshot();
+const recoveryKey = 'anyps5-controls-draft';
+const maximumDraftLength = 4 * 1024 * 1024;
+const settingNames = new Set(settingDefinitions.map(({name}) => name));
+const pendingRecovery = byId('draft-dialog');
+let pendingDraft = readDraft();
+let storedDraft = pendingDraft?.raw;
 let replacementRequest = 0;
 let captureTarget;
 let captureButton;
@@ -44,7 +58,7 @@ const groupLabel = name => t(`group${groups.findIndex(group => group.name === na
 
 function setStatus(key, values = {}) {
     currentStatus = {key, values};
-    byId('status').textContent = t(key, values);
+    byId('status').textContent = t(key, typeof values === 'function' ? values() : values);
 }
 
 function showView(view, focus = true, updateHash = true) {
@@ -83,6 +97,13 @@ function renderHelp() {
         question.append(element('summary', t(`faq${index}Question`)), element('p', t(`faq${index}Answer`)));
         byId('help').append(question);
     }
+}
+
+function importFailed({key, message}) {
+    importReport = undefined;
+    byId('import-report').hidden = true;
+    saveRequest++;
+    setStatus('importFailed', () => ({message: key ? t(key) : diagnostic(locale, message)}));
 }
 
 function renderImportReport() {
@@ -136,8 +157,77 @@ function isDirty(includeTitleId = true) {
         (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
 }
 
+function readDraft() {
+    try {
+        const raw = sessionStorage.getItem(recoveryKey);
+        if (!raw || raw.length > maximumDraftLength) return;
+        const draft = JSON.parse(raw);
+        if (draft?.version !== 1 || typeof draft.titleId !== 'string' ||
+            typeof draft.mappingDirty !== 'boolean' || typeof draft.titleDirty !== 'boolean' ||
+            (!draft.mappingDirty && !draft.titleDirty)) return;
+        if (!Array.isArray(draft.entries) || !draft.entries.every(entry => entry && actions.includes(entry.action) &&
+            (entry.type === '' || typesForAction(entry.action).includes(entry.type)) && typeof entry.value === 'string' &&
+            (entry.mode === undefined || entry.mode === 'TURBO'))) return;
+        if (!Array.isArray(draft.settings) || !draft.settings.every(item => item && settingNames.has(item.name) &&
+            typeof item.value === 'string') || new Set(draft.settings.map(({name}) => name)).size !== draft.settings.length) return;
+        if (!Array.isArray(draft.controllerRemaps) || !draft.controllerRemaps.every(item => item &&
+            controllerButtonSources.includes(item.button) && controllerDestinations.includes(item.destination)) ||
+            new Set(draft.controllerRemaps.map(({button}) => button)).size !== draft.controllerRemaps.length) return;
+        if (draft.axisRemaps === undefined) draft.axisRemaps = [];
+        if (!Array.isArray(draft.axisRemaps) || !draft.axisRemaps.every(item => item &&
+            controllerAxisSources.includes(item.axis) && axisDestinations(item.axis).includes(item.destination)) ||
+            new Set(draft.axisRemaps.map(({axis}) => axis)).size !== draft.axisRemaps.length) return;
+        return {draft, raw};
+    } catch {}
+}
+
+function storeDraft() {
+    if (pendingDraft) return;
+    const {mapping, titleId} = snapshot();
+    const mappingDirty = mapping !== savedConfiguration.mapping;
+    const titleDirty = titleId !== savedConfiguration.titleId;
+    try {
+        if (mappingDirty || titleDirty) {
+            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty});
+            if (raw !== storedDraft && raw.length <= maximumDraftLength) {
+                sessionStorage.setItem(recoveryKey, raw);
+                storedDraft = raw;
+            }
+        } else if (storedDraft !== undefined) {
+            sessionStorage.removeItem(recoveryKey);
+            storedDraft = undefined;
+        }
+    } catch {}
+}
+
+function resolveDraft(restore) {
+    if (!pendingDraft) return;
+    const {draft} = pendingDraft;
+    pendingDraft = undefined;
+    pendingRecovery.close();
+    if (restore) {
+        entries = draft.entries.map(({action, type, value, mode}) => ({action, type, value, ...(mode ? {mode} : {})}));
+        settings = draft.settings.map(({name, value}) => ({name, value}));
+        controllerRemaps = draft.controllerRemaps.map(({button, destination}) => ({button, destination}));
+        axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
+        byId('profile-title-id').value = draft.titleId;
+        savedConfiguration = {
+            mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
+            titleId: draft.titleDirty ? undefined : draft.titleId
+        };
+        renderControllerRemaps();
+        renderInputSettings();
+        render();
+        setStatus('draftRestored');
+    } else {
+        storeDraft();
+    }
+    byId('content').focus({preventScroll: true});
+}
+
 async function confirmReplacement(dirty) {
     if (!dirty) return true;
+    if (captureTarget) cancelCapture();
     const confirmation = byId('replace-dialog');
     confirmation.returnValue = 'cancel';
     return new Promise(resolve => {
@@ -291,28 +381,55 @@ function renderBinding(entry, position) {
     return row;
 }
 
+function remapRow(name, destinations, current, globalDestination, assign) {
+    const row = element('label');
+    const source = element('span', name);
+    source.dir = 'ltr';
+    const select = element('select');
+    for (const destination of ['', ...destinations]) {
+        const option = element('option', destination || t('noOverride'));
+        option.value = destination;
+        select.append(option);
+    }
+    select.value = current;
+    select.addEventListener('change', () => {
+        assign(select.value);
+        updateOutput();
+    });
+    row.append(source, select);
+    if (globalDestination) {
+        const hint = element('span', `${t('allControllers')}: \u2066${globalDestination}\u2069`, 'hint');
+        hint.dir = 'auto';
+        source.id = `remap-${name}-label`;
+        hint.id = `remap-${name}-hint`;
+        select.setAttribute('aria-labelledby', source.id);
+        select.setAttribute('aria-describedby', hint.id);
+        row.append(hint);
+    }
+    return row;
+}
+
 function renderControllerRemaps() {
-    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button => {
-        const row = element('label');
-        const source = element('span', `SDLButton:${button}`);
-        source.dir = 'ltr';
-        const select = element('select');
-        for (const destination of ['', ...controllerDestinations]) {
-            const option = element('option', destination || t('noOverride'));
-            option.value = destination;
-            select.append(option);
-        }
-        select.value = controllerRemapValue(button);
-        select.addEventListener('change', () => {
-            const destination = select.value;
+    const scope = byId('controller-remap-scope').value;
+    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(source => {
+        const button = scopedSource(scope, source);
+        const globalDestination = scope && controllerRemapValue(source);
+        return remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), globalDestination, destination => {
             const remap = controllerRemaps.find(item => item.button === button);
             if (!destination) controllerRemaps = controllerRemaps.filter(item => item.button !== button);
             else if (remap) remap.destination = destination;
             else controllerRemaps.push({button, destination});
-            updateOutput();
         });
-        row.append(source, select);
-        return row;
+    }));
+    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(source => {
+        const axis = scopedSource(scope, source);
+        const globalDestination = scope && axisRemapValue(source);
+        return remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), globalDestination, destination => {
+            const remap = axisRemaps.find(item => item.axis === axis);
+            if (!destination) axisRemaps = axisRemaps.filter(item => item.axis !== axis);
+            else if (remap) remap.destination = destination;
+            else axisRemaps.push({axis, destination});
+        });
     }));
 }
 
@@ -477,6 +594,7 @@ function updateOutput() {
     const invalidSettings = new Set(settingErrors.map(error => settings[error.index].name));
     for (const [name, control] of settingControls) control.setAttribute('aria-invalid', String(invalidSettings.has(name)));
     filterActions();
+    storeDraft();
 }
 
 function cancelCapture(message) {
@@ -531,6 +649,7 @@ byId('reset').addEventListener('click', async () => {
     entries = [];
     settings = [];
     controllerRemaps = [];
+    axisRemaps = [];
     byId('profile-title-id').value = '';
     savedConfiguration = snapshot();
     importReport = undefined;
@@ -548,7 +667,7 @@ byId('file').addEventListener('change', async event => {
     event.target.value = '';
     const request = ++replacementRequest;
     try {
-        if (file.size > 1024 * 1024) throw new Error(t('fileTooLarge'));
+        if (file.size > 1024 * 1024) return importFailed({key: 'fileTooLarge'});
         const bytes = await file.arrayBuffer();
         if (request !== replacementRequest) return;
         const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
@@ -566,6 +685,7 @@ byId('file').addEventListener('change', async event => {
         const titleId = inputTitleId(file.name);
         const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
         if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
+        if (captureTarget) cancelCapture();
         importReport = result;
         saveRequest++;
         renderImportReport();
@@ -573,6 +693,7 @@ byId('file').addEventListener('change', async event => {
         entries = result.entries;
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
+        axisRemaps = result.axisRemaps;
         savedConfiguration.mapping = mappingSnapshot();
         if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
@@ -581,10 +702,7 @@ byId('file').addEventListener('change', async event => {
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
-        importReport = undefined;
-        byId('import-report').hidden = true;
-        saveRequest++;
-        setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
+        importFailed(error instanceof TypeError ? {key: 'invalidUtf8'} : {message: error.message});
     }
 });
 byId('download').addEventListener('click', () => {
@@ -604,21 +722,26 @@ byId('download').addEventListener('click', () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     savedConfiguration = snapshot();
     saveRequest++;
+    storeDraft();
     setStatus('downloaded');
 });
 byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
+    const preview = byId('preview');
+    let content;
+    const matchesPreview = () => !byId('copy').disabled && preview.value === content;
     try {
-        const content = configurationText();
+        content = configurationText();
         const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
         savedConfiguration.mapping = copiedMapping;
-        setStatus('copied');
+        storeDraft();
+        if (matchesPreview()) setStatus('copied');
     } catch {
-        if (request !== saveRequest) return;
-        byId('preview').focus();
-        byId('preview').select();
+        if (request !== saveRequest || activeView !== 'configuration' || !matchesPreview()) return;
+        preview.focus();
+        preview.select();
         setStatus('clipboardFailed');
     }
 });
@@ -639,6 +762,7 @@ for (const link of document.querySelectorAll('[data-view]')) {
     });
 }
 byId('back-controls').addEventListener('click', () => showView('controls'));
+byId('controller-remap-scope').addEventListener('change', renderControllerRemaps);
 function restoreView() {
     const view = location.hash.slice(1);
     if (['controls', 'configuration', 'help'].includes(view)) showView(view, false, false);
@@ -663,4 +787,8 @@ function updateClock() {
 }
 updateClock();
 setInterval(updateClock, 60000);
+byId('restore-draft').addEventListener('click', () => resolveDraft(true));
+byId('discard-draft').addEventListener('click', () => resolveDraft(false));
+pendingRecovery.addEventListener('cancel', event => event.preventDefault());
 applyLocale();
+if (pendingDraft) pendingRecovery.showModal();
