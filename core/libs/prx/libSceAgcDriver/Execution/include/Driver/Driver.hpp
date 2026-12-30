@@ -252,6 +252,7 @@ private:
     void wakeQueueZeroForCompletions();
     void completeSubmission(std::uint64_t serial, std::uint64_t received, std::span<const std::uint64_t> labelWrites, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork);
     static bool waitFree(const Submission& submission);
+    static bool endWaitFree(QueueWorker& worker, const Submission& submission);
     bool queue0Before(std::uint64_t received) const;
     bool waitFreeBefore(std::uint64_t received) const;
     bool orderReleased(std::uint32_t queue, std::uint64_t received) const;
@@ -658,8 +659,10 @@ private:
         std::uint32_t flipHandle = 0;
         std::uint64_t address = 0;
         std::size_t bytes = 0;
+        bool passed = false;
     };
     std::map<std::uint64_t, ReopenExemption> reopenExemptions;
+    static std::optional<ReopenExemption> reopenExemptionOf(const Submission& submission);
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;
