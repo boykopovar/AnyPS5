@@ -1897,12 +1897,18 @@ bool* APS5_VABI _ZN3sce4Json5Value12referBooleanEv_nid_no_patch(Value* self) {
 APS5_EXPORT("QxjfcfBhEdc", _ZN3sce4Json5Value12referBooleanEv_nid_no_patch);
 
 Value* APS5_VABI _ZN3sce4Json5Value10referValueEm_nid_no_patch(Value* self, std::size_t index) {
-    return const_cast<Value*>(ValueAt(*self, index));
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return const_cast<Value*>(ValueAt(local, index));
 }
 APS5_EXPORT("gLzCc67aTbw", _ZN3sce4Json5Value10referValueEm_nid_no_patch);
 
 Value* APS5_VABI _ZN3sce4Json5Value10referValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(Value* self, const String* key) {
-    return const_cast<Value*>(ValueFor(*self, *key));
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    String localKey{};
+    if (!key || !GuestCopyIn_nid_no_patch(&localKey, key, sizeof(localKey))) GuestFault_nid_no_patch(__func__);
+    return const_cast<Value*>(ValueFor(local, localKey));
 }
 APS5_EXPORT("Z3mrBp7y1Lc", _ZN3sce4Json5Value10referValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
@@ -1971,14 +1977,20 @@ const bool* APS5_VABI _ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(const Value
 APS5_EXPORT("zTwZdI8AZ5Y", _ZNK3sce4Json5Value10getBooleanEv_nid_no_patch);
 
 const Value* APS5_VABI _ZNK3sce4Json5Value8getValueEm_nid_no_patch(const Value* self, std::size_t index) {
-    if (const Value* found = ValueAt(*self, index)) return found;
-    return Missing(*self);
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* found = ValueAt(local, index)) return found;
+    return Missing(local);
 }
 APS5_EXPORT("0YqYAoO-+Uo", _ZNK3sce4Json5Value8getValueEm_nid_no_patch);
 
 const Value* APS5_VABI _ZNK3sce4Json5Value8getValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(const Value* self, const String* key) {
-    if (const Value* found = ValueFor(*self, *key)) return found;
-    return Missing(*self);
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    String localKey{};
+    if (!key || !GuestCopyIn_nid_no_patch(&localKey, key, sizeof(localKey))) GuestFault_nid_no_patch(__func__);
+    if (const Value* found = ValueFor(local, localKey)) return found;
+    return Missing(local);
 }
 APS5_EXPORT("1sKGLPtkdow", _ZNK3sce4Json5Value8getValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
