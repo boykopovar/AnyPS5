@@ -690,7 +690,7 @@ private:
 
     bool takeVideo(AvPlayerFrameInfoEx& info) {
         if (!started || video.stream < 0 || speed < 0 || (reposition && reposition->announce)) return false;
-        if (speed != NormalSpeed) dropLateAudio();
+        if (!paused && speed != NormalSpeed) dropLateAudio();
         auto& frames = video.frames;
         const bool synced = syncMode == SyncModeDefault;
         const auto stale = synced ? std::max(minEpoch, clockEpoch) : minEpoch;
