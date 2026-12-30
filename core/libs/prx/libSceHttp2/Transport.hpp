@@ -97,6 +97,7 @@ public:
     int Send(const void* data, std::size_t size);
     int SendOwned(std::vector<std::uint8_t> body);
     int Read(void* data, std::size_t size);
+    int ReadStaged(std::vector<std::uint8_t>& data, std::size_t size);
     int Status(int* status);
     int ContentLength(int* kind, std::uint64_t* length);
     int Headers(char** header, std::size_t* size);
@@ -105,6 +106,7 @@ public:
     void Stop(bool terminated);
 private:
     int SendImpl(const void* data, std::size_t size, std::vector<std::uint8_t>& nativeBody);
+    int ReadInto(void* data, std::vector<std::uint8_t>* staged, std::size_t size);
     struct State;
     std::unique_ptr<State> state;
 };

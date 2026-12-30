@@ -616,6 +616,21 @@ void OversizedSendRequest(int tmpl) {
     Require(sceHttp2DeleteRequest(request) == 0);
 }
 
+void OversizedReadDataAsync(int tmpl) {
+    constexpr std::size_t oversized = std::numeric_limits<std::size_t>::max();
+    const std::string url = ServePlainHttpOnce("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    std::array<char, 4> body{};
+    Require(sceHttp2ReadDataAsync(request, body.data(), oversized, nullptr, nullptr) == 0);
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0);
+    Require(result.req_id == request && result.event_type == 1 && result.result == 4);
+    Require(std::string(body.data(), body.size()) == "done");
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
 void CopyOutAcrossWritableBoundaryReturnsInvalidValue(int tmpl) {
     const std::string headers = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n";
     const std::string body(32768, 'C');
@@ -887,6 +902,7 @@ int main() {
     UnmappedWaitTimeout(tmpl);
     UnmappedSendRequest(tmpl);
     OversizedSendRequest(tmpl);
+    OversizedReadDataAsync(tmpl);
     UnmappedGzipReadData(context);
     StalledReadReturnsCopiedPrefix(tmpl);
     ChunkedReadKeepsTimeoutAfterServerResumes(tmpl);
