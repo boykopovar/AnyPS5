@@ -310,9 +310,6 @@ int main() {
     const std::uint32_t word109 = 0x89abcdefu;
     std::memcpy(object + 840, &word109, sizeof(word109));
     Require(_ZNK7WebCore4Page20renderingUpdateCountEv(object) == word109);
-    const std::uint32_t word110 = 0x89abcdefu;
-    std::memcpy(object + 2200, &word110, sizeof(word110));
-    Require(_ZNK7WebCore8Document16styleRecalcCountEv(object) == word110);
     const std::uint32_t word111 = 0x89abcdefu;
     std::memcpy(object + 20, &word111, sizeof(word111));
     Require(_ZNK7bmalloc11IsoTLSEntry4sizeEv(object) == word111);

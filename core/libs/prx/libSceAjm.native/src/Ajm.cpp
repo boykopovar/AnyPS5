@@ -2168,9 +2168,10 @@ std::size_t HeldSamples(const Instance& instance) {
         return delay > 0 ? static_cast<std::size_t>(delay) : 0;
     }
     const std::size_t channels = instance.codec == CODEC_PCM ? instance.pcmChannels : instance.codec == CODEC_OPUS ? instance.opusChannels : instance.codec == CODEC_MP3 ? instance.mp3Channels : instance.codec == CODEC_M4AAC ? instance.aacChannels : static_cast<std::size_t>(std::max(0, instance.info.channels));
-    if (Resampling(instance)) return ResamplerHeld(instance, channels);
+    const auto held = ResamplerHeld(instance, channels);
+    if (instance.opusPending.empty() || channels == 0) return held;
     const std::size_t sampleBytes = PcmEncoding(instance) == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    return channels == 0 ? 0 : instance.opusPending.size() / (channels * sampleBytes);
+    return held + instance.opusPending.size() / (channels * sampleBytes);
 }
 
 void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
