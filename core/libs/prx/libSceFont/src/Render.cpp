@@ -18,7 +18,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
-extern thread_local const char* renderOutputExportName;
+extern constinit thread_local const char* renderOutputExportName;
 
 namespace {
 

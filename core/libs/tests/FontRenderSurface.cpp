@@ -1,9 +1,9 @@
-#include "GuardedBuffer.hpp"
 #include "prx/libSceFontFt/libSceFontFt.hpp"
 #include "prx/libSceFont/libSceFont.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include "prx/libSceFont/include/FontDriver.hpp"
 #include "prx/libc/include/General.hpp"
+#include "GuardedBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
-#include <string_view>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -296,8 +296,7 @@ static bool FaultsAs(TCall&& call, const char* function) {
     try {
         call();
     } catch (const GuestFaultError& error) {
-        const std::string_view message(error.what());
-        return message.find(function) != std::string_view::npos && message.find("faults on") != std::string_view::npos;
+        return std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
     }
     return false;
 }
@@ -427,20 +426,22 @@ static void CheckRenderOutputPointers(FontHandle font, FontRenderer renderer) {
         Require(OutputUntouched(test.resultKind, result, &hostResult, sizeof(hostResult)));
     }
 
+    const FontGlyphMetrics emptyMetrics{};
+    const FontRenderOutput emptyResult{};
     FontGlyphMetrics clearedMetrics{};
     FontRenderOutput clearedResult{};
     FillSentinel(&clearedMetrics, sizeof(clearedMetrics));
     FillSentinel(&clearedResult, sizeof(clearedResult));
     Require(sceFontRenderCharGlyphImage(font, 'A', &surface, 10.0f, 10.0f, nullptr, &clearedResult) == SCE_FONT_ERROR_INVALID_PARAMETER);
-    Require(BytesAreSentinel(&clearedResult, sizeof(clearedResult)) == false);
+    Require(std::memcmp(&clearedResult, &emptyResult, sizeof(clearedResult)) == 0);
     FillSentinel(&clearedMetrics, sizeof(clearedMetrics));
     FillSentinel(&clearedResult, sizeof(clearedResult));
     Require(sceFontRenderCharGlyphImage(font, 'A', &surface, 10.0f, 10.0f, &clearedMetrics, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
-    Require(BytesAreSentinel(&clearedMetrics, sizeof(clearedMetrics)) == false);
+    Require(std::memcmp(&clearedMetrics, &emptyMetrics, sizeof(clearedMetrics)) == 0);
     FillSentinel(&clearedMetrics, sizeof(clearedMetrics));
     FillSentinel(&clearedResult, sizeof(clearedResult));
     Require(sceFontRenderCharGlyphImage(nullptr, 'A', &surface, 10.0f, 10.0f, reinterpret_cast<FontGlyphMetrics*>(static_cast<std::uintptr_t>(0x10)), &clearedResult) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
-    Require(!BytesAreSentinel(&clearedResult, sizeof(clearedResult)));
+    Require(std::memcmp(&clearedResult, &emptyResult, sizeof(clearedResult)) == 0);
 
     Require(sceFontDeleteGlyph(nullptr, &glyph) == SCE_FONT_OK && glyph == nullptr);
 }

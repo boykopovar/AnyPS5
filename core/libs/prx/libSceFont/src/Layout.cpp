@@ -15,7 +15,7 @@
 #include "prx/libSceFont/include/FontFreeType.hpp"
 #include "prx/libSceFont/include/FontInternal.hpp"
 
-thread_local const char* renderOutputExportName = nullptr;
+constinit thread_local const char* renderOutputExportName = nullptr;
 
 namespace {
 
