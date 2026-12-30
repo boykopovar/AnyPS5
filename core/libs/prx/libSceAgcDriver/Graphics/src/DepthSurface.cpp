@@ -2199,13 +2199,31 @@ public:
         return mirrorPlane.storage;
     }
 
+    std::shared_ptr<StorageTexture> MirrorForStore(const GuestTextureResource& resource) {
+        if (mirrorPlane.storage == nullptr) {
+            mirrorPlane.storage = StorageTexture::CreateForDepthStore(context, *context.detiler, resource, 0);
+            observeMirror(mirrorPlane.storage);
+            ++mirrorEpoch;
+        }
+        return mirrorPlane.storage;
+    }
+
+    std::shared_ptr<StorageTexture> MirrorForLoad(const GuestTextureResource& resource, const std::vector<bool>& units) {
+        if (mirrorPlane.storage == nullptr) {
+            mirrorPlane.storage = StorageTexture::CreateForDepthLoad(context, *context.detiler, resource, 0, units);
+            observeMirror(mirrorPlane.storage);
+            ++mirrorEpoch;
+        }
+        return mirrorPlane.storage;
+    }
+
     bool StoresUnits(const StorageTexture& mirror) const {
         return mirror.BlockUnits() && mirror.TrackedUnits() == staleUnits.size();
     }
 
     std::shared_ptr<StorageTexture> StoreDepthPlane(const GuestTextureResource& resource, std::vector<bool>& units) {
         ApplyFastClear();
-        auto mirror = Mirror(resource);
+        auto mirror = MirrorForStore(resource);
         auto& counters = depthPlaneStoreCounters();
         ++counters.stores;
         const auto planeBytes = mirror->GuestBytes();
@@ -2543,7 +2561,7 @@ public:
             ClearStale(changed);
         }
         if (mirrorPlane.storage == nullptr) {
-            static_cast<void>(Mirror(resource));
+            static_cast<void>(MirrorForLoad(resource, changed));
         } else {
             static_cast<void>(mirrorPlane.storage->Refresh());
         }
@@ -5956,7 +5974,7 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     const auto written = surface.WrittenUnits(resource, generation);
     auto units = storableUnits(surface, surface.staleUnits, written);
     std::shared_ptr<StorageTexture> mirror;
-    if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
+    if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.MirrorForStore(resource)))) mirror = surface.StoreDepthPlane(resource, units);
     release(surface);
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
@@ -5981,7 +5999,7 @@ bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint6
     const auto written = surface.WrittenUnits(resource, generation);
     auto units = storableUnits(surface, overlap, written);
     std::shared_ptr<StorageTexture> mirror;
-    if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
+    if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.MirrorForStore(resource)))) mirror = surface.StoreDepthPlane(resource, units);
     surface.ClearStale(overlap);
     if (!surface.AnyStale()) {
         forgetStaleRange(stalePlaneRange(surface));
