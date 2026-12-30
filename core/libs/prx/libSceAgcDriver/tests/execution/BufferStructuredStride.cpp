@@ -19,6 +19,8 @@ constexpr std::uint8_t Fill = 0xa5u;
 constexpr std::uint32_t Guard = 0xdeadbeefu;
 constexpr std::uint32_t RawFormat = 0x31016facu;
 constexpr std::uint32_t StructuredFormat = 0x01016facu;
+constexpr std::uint32_t Format32_32UInt = 0x0103efacu;
+constexpr std::uint32_t LoadFormatX = 0u;
 constexpr std::uint32_t Ubyte = 8u;
 constexpr std::uint32_t Dword = 12u;
 constexpr std::uint32_t StoreByte = 24u;
@@ -39,7 +41,7 @@ struct Case {
 };
 
 Case Load(std::uint32_t opcode, std::uint32_t stride) {
-    return {opcode, opcode == Dword ? 4u : 1u, false, stride, 0u};
+    return {opcode, opcode == Ubyte ? 1u : 4u, false, stride, 0u};
 }
 
 Case Store(std::uint32_t opcode, std::uint32_t stride, std::uint32_t immediate) {
@@ -58,7 +60,8 @@ std::array<std::uint32_t, 4> Descriptor(const void* bytes, std::uint32_t records
 }
 
 bool InRange(const Case& test, std::uint32_t offset) {
-    return offset + test.size <= test.stride;
+    const auto elementBytes = test.opcode == LoadFormatX ? 8u : test.size;
+    return offset + elementBytes <= test.stride;
 }
 
 std::uint32_t Shift(const Case& test) {
@@ -96,7 +99,7 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
     std::copy(program.begin(), program.end(), Code.begin());
     std::array<std::uint32_t, 8> userData{};
     const void* memoryUnderTest = test.store ? static_cast<const void*>(Target.data()) : static_cast<const void*>(Source.data());
-    auto tested = Descriptor(memoryUnderTest, test.swizzle ? SwizzledRecords : Records, test.stride, StructuredFormat);
+    auto tested = Descriptor(memoryUnderTest, test.swizzle ? SwizzledRecords : Records, test.stride, test.opcode == LoadFormatX ? Format32_32UInt : StructuredFormat);
     if (test.swizzle) tested[1] |= 0x80000000u;
     const auto output = Descriptor(Output.data(), Threads * 4u, 0u, RawFormat);
     std::copy(tested.begin(), tested.end(), userData.begin());
@@ -159,6 +162,7 @@ std::vector<Case> Cases() {
             for (const auto immediate : {0u, 1u}) cases.push_back(Store(opcode, stride, immediate));
         }
     }
+    for (const auto stride : {6u, 8u, 12u}) cases.push_back(Load(LoadFormatX, stride));
     cases.push_back(Swizzled(Load(Dword, 6u)));
     return cases;
 }
