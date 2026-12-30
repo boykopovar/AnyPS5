@@ -418,6 +418,7 @@ private:
         append(key, value.waveLdsMemoryBarriers);
         append(key, value.float32DenormPreserve);
         append(key, value.exactRobustLoads);
+        append(key, value.wideBufferStores);
         append(key, value.fusedExactArithmetic);
         append(key, value.fmaFloat16);
         append(key, value.fmaFloat32);
