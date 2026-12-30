@@ -7786,7 +7786,7 @@ std::uint64_t ShaderResources::GuestBufferBytes(const ShaderRecompiler::Descript
     return std::max(bytes, static_cast<std::uint64_t>(binding.bufferReadExtent[element]));
 }
 
-std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const {
+std::uint64_t ShaderResources::GuestBufferBytes(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) {
     const auto* words = binding.guestDescriptor.data() + element * 4u;
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto address = descriptor.Base48();

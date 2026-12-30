@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Writable buffer over the depth a draw writes](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp) is not implemented. A draw that writes its native multisampled depth attachment and declares a writable buffer over the depth, stencil or HTILE memory throws before the depth is published, so its owner stays. The declared size counts, not the stored bytes: a very large buffer over that memory throws even if the shader stores elsewhere. Depth the draw only tests is not refused: it is published and its owner retired, as the entry on guest writes over native multisample depth owners describes. Native depth the draw or dispatch samples is not refused either and is published the same way before the store. Multisampled depth without guest guards and depth array views are not checked: the store and the host depth do not see each other. Address-based stores and storage images are not checked. What the console does with such an overlap is unmeasured.
