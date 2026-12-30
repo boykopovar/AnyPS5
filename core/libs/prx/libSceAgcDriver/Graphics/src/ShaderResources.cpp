@@ -469,6 +469,12 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t inco
     const auto ceiling = budget + budget / 4u;
     while (!cache.entries.empty() && cache.bytes + incoming > budget) {
         const auto back = std::prev(cache.entries.end());
+        if (const auto kept = back->texture->LastKept(); kept.used > back->used) {
+            cache.entries.splice(cache.entries.begin(), cache.entries, back);
+            back->present = std::max(back->present, kept.present);
+            back->used = kept.used;
+            continue;
+        }
         const bool over = cache.bytes + incoming > ceiling;
         const bool inFrame = firstUse ? back->present + 1u >= present : back->present == present;
         if (scan && !over && inFrame && (recent.count() == 0 || now - back->used < recent)) {

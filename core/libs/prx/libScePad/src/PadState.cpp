@@ -1,5 +1,6 @@
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
+#include "prx/libScePad/include/PadGyroBias.hpp"
 #include "prx/libScePad/include/PadHapticBuffer.hpp"
 #include "prx/libScePad/include/PadRumbleIntensity.hpp"
 #include "prx/libScePad/include/Pad.hpp"
@@ -62,6 +63,9 @@ namespace {
         bool tiltCorrection = true;
         bool angularVelocityDeadband = false;
         std::uint8_t nextTouchId = 0;
+        PadGyroBias gyroBias;
+        std::array<float, 3> appliedGyroBias{};
+        bool gyroBiasCorrection = true;
         std::chrono::steady_clock::time_point audioHapticEnd{};
         std::array<std::uint8_t, 2> audioHapticRumble{};
         PadAudioHapticQueue legacyHaptics;
@@ -841,6 +845,12 @@ void Pad::SetAngularVelocityDeadband(bool enabled) {
     SetAngularVelocityDeadband(0, enabled);
 }
 
+void Pad::SetAngularVelocityBiasCorrection(int port, bool enabled) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    std::lock_guard lock(stateMutex);
+    slots[port].gyroBiasCorrection = enabled;
+}
+
 void Pad::SetMotionEnabled(int port, bool enabled) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
@@ -852,6 +862,22 @@ void Pad::SetMotionEnabled(int port, bool enabled) {
 
 void Pad::SetMotionEnabled(bool enabled) {
     SetMotionEnabled(0, enabled);
+}
+
+namespace {
+void ForgetGyroBias(PadSlot& slot) {
+    slot.gyroBias = PadGyroBias{};
+    slot.appliedGyroBias = {};
+}
+
+void LearnGyroBias(PadSlot& slot, const PadInputState& input) {
+    if (input.deviceKind != slot.state.deviceKind) ForgetGyroBias(slot);
+    if (!input.hasMotion || input.gyroSource != PadGyroSource::Controller || !slot.output.motionEnabled) {
+        slot.gyroBias.Skip();
+        return;
+    }
+    if (slot.gyroBias.Add(input.gyro, sceKernelGetProcessTime()) && slot.gyroBiasCorrection) slot.appliedGyroBias = slot.gyroBias.Value();
+}
 }
 
 void Pad::SetConnected(int port, bool connected) {
@@ -875,6 +901,7 @@ void Pad::SetConnected(int port, bool connected) {
     slot.orientation = Quat{};
     slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     slot.lastFuseTime = 0;
+    ForgetGyroBias(slot);
 }
 
 PadConnection Pad::Connection(int port) {
@@ -888,10 +915,12 @@ void Pad::ResetSettings(int port) {
     const PadSlot defaults;
     SetTiltCorrection(port, defaults.tiltCorrection);
     SetAngularVelocityDeadband(port, defaults.angularVelocityDeadband);
+    SetAngularVelocityBiasCorrection(port, defaults.gyroBiasCorrection);
     SetMotionEnabled(port, defaults.output.motionEnabled);
     SetVibrationMode(port, defaults.output.vibrationMode);
     ResetOrientation(port);
     std::lock_guard lock(stateMutex);
+    ForgetGyroBias(slots[port]);
     slots[port].connectedCount = 0;
     slots[port].newConnection = true;
 }
@@ -908,6 +937,10 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
     if (failure) std::rethrow_exception(failure);
     auto& slot = slots[port];
     auto input = published;
+    LearnGyroBias(slot, input);
+    if (input.gyroSource != PadGyroSource::Simulated) {
+        for (std::size_t axis = 0; axis < input.gyro.size(); ++axis) input.gyro[axis] -= slot.appliedGyroBias[axis];
+    }
     for (std::size_t i = 0; i < input.touch.size(); ++i) {
         auto& contact = input.touch[i];
         if (!contact.active) continue;
