@@ -11,7 +11,8 @@
 
 namespace AgcDriver::DriverDetail {
 
-std::uint64_t Driver::issueLabelStore(std::uint32_t queue) {
+std::uint64_t Driver::issueLabelStore(std::uint32_t queue, std::uint64_t address, std::size_t bytes) {
+    if (!KeepsLabelStore(address, bytes)) return 0;
     const auto serial = ++eventSerial;
     std::lock_guard lock(labelStoresMutex);
     labelTakes.Issue(queue, serial);
@@ -23,12 +24,10 @@ void Driver::noteLabelStore(std::uint64_t address, std::span<const std::byte> by
         if (auto* writers = TracedLabelWriters()) writers->Note(address, bytes, queue);
         if (LabelLedgerEnabled()) LedgerStored(queue, address, bytes);
     }
-    const bool keeps = KeepsLabelStore(address, bytes.size());
-    if (!keeps && issued == 0) return;
+    if (!KeepsLabelStore(address, bytes.size())) return;
     const auto generation = GuestMemory::TrackerGeneration();
     std::lock_guard lock(labelStoresMutex);
     if (issued != 0) labelTakes.Note(queue, issued, stamp);
-    if (!keeps) return;
     for (std::size_t offset = 0; offset < bytes.size(); offset += 4) {
         auto& history = labelStores[address + offset];
         std::shift_right(history.begin(), history.end(), 1);

@@ -47,7 +47,7 @@ static_assert(offsetof(Packet, flags) == 12);
 namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
-    static std::uint64_t IssueStore(std::uint32_t queue) { return Driver::Get().issueLabelStore(queue); }
+    static std::uint64_t IssueStore(std::uint32_t queue, const volatile std::uint32_t* address) { return Driver::Get().issueLabelStore(queue, reinterpret_cast<std::uint64_t>(address), 4); }
     static void RecordStore(std::uint32_t queue, const volatile std::uint32_t* address, std::uint64_t issued) {
         auto& driver = Driver::Get();
         const std::array<std::byte, 4> value{std::byte{1}};
@@ -792,28 +792,63 @@ void testOwnLabelTakenAndReset() {
     }
 }
 
-void testOwnLabelTakenBeforeItWasRecorded(std::uint32_t queue) {
-    alignas(64) static volatile std::uint32_t label = 0, second = 0;
-    label = second = 0;
-    {
+void testOwnLabelTakenBeforeItWasRecorded() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    alignas(64) static volatile std::uint32_t label = 0, source = 0, recorded = 0, second = 0;
+    alignas(64) static const std::uint32_t one = 1;
+    const auto* const target = const_cast<const std::uint32_t*>(&label);
+    const auto* const written = const_cast<const std::uint32_t*>(&source);
+    struct Case {
+        std::uint32_t queue;
+        std::string name;
+        std::vector<std::uint32_t> earlier;
+    };
+    const std::array<Case, 5> cases{{
+        {0, "", {}},
+        {0x20, "", {}},
+        {0, ", stored with a DMA_DATA fill before,", commands(dataFill(target, 1, 4))},
+        {0, ", stored with a DMA_DATA copy before,", commands(memoryCopy(target, &one, 4))},
+        {0, ", stored with a DMA_DATA copy of bytes a queued fill stores before,", commands(dataFill(written, 1, 4), memoryCopy(target, written, 4))},
+    }};
+    const auto submitUnrecorded = [&](std::uint32_t queue, const std::vector<std::uint32_t>& words) {
+        const auto earlier = DriverTestAccess::LabelTaken(queue, &label);
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        submit(queue, commands(writeData(&label, 1), waitEqual(&label, 1), writeData(&label, 0)));
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        submit(queue, words);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (DriverTestAccess::LabelTaken(queue, &label) <= earlier) {
+            if (std::chrono::steady_clock::now() > deadline) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
         submit(queue, commands(waitEqual(&label, 1), writeData(&second, 1)));
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        return true;
+    };
+    for (const auto& [queue, name, earlier] : cases) {
+        auto words = earlier;
+        const auto take = commands(writeData(&label, 1), waitEqual(&label, 1), writeData(&label, 0), writeData(&recorded, 1));
+        words.insert(words.end(), take.begin(), take.end());
+        for (std::uint32_t attempt = 0;; ++attempt) {
+            check(attempt < 20, "the queue never took its own label before it was recorded");
+            label = 0;
+            source = 0;
+            recorded = 0;
+            second = 0;
+            if (submitUnrecorded(queue, words)) break;
+            AgcDriverWaitIdle_nid_postfix();
+        }
+        waitFor(&recorded, 1, "the queue's stores were never recorded");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(second == 0, ("a label that queue " + std::to_string(queue) + " had taken and reset before it was recorded" + name + " satisfied a later submission's wait").c_str());
+        submit(queue == 0 ? 0x20 : 0, commands(writeData(&label, 1)));
+        waitFor(&second, 1, "the later submission did not resume after another queue stored the label");
+        AgcDriverWaitIdle_nid_postfix();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    check(second == 0, ("a label that queue " + std::to_string(queue) + " had taken and reset before it was recorded satisfied a later submission's wait").c_str());
-    submit(queue == 0 ? 0x20 : 0, commands(writeData(&label, 1)));
-    waitFor(&second, 1, "the later submission did not resume after another queue stored the label");
-    AgcDriverWaitIdle_nid_postfix();
 }
 
 void testStoreWithoutSerialKeepsTakes() {
     using AgcDriver::DriverDetail::DriverTestAccess;
     constexpr std::uint32_t queue = 0x30;
     alignas(64) static volatile std::uint32_t label = 0, filled = 0;
-    const auto issued = DriverTestAccess::IssueStore(queue);
+    const auto issued = DriverTestAccess::IssueStore(queue, &label);
     DriverTestAccess::TakeLabel(queue, waitEqual(&label, 1), writeData(&label, 0));
     DriverTestAccess::RecordStore(queue, &filled, 0);
     DriverTestAccess::EnterSubmission(queue);
@@ -821,6 +856,12 @@ void testStoreWithoutSerialKeepsTakes() {
     DriverTestAccess::RecordStore(queue, &label, issued);
     DriverTestAccess::EnterSubmission(queue);
     check(DriverTestAccess::LabelTaken(queue, &label) == 0, "a take was kept after its label was recorded and a later submission entered");
+    DriverTestAccess::IssueStore(queue, &filled);
+    const auto later = DriverTestAccess::IssueStore(queue, &label);
+    DriverTestAccess::TakeLabel(queue, waitEqual(&label, 1), writeData(&label, 0));
+    DriverTestAccess::RecordStore(queue, &label, later);
+    DriverTestAccess::EnterSubmission(queue);
+    check(DriverTestAccess::LabelTaken(queue, &label) == 0, "a store that was never recorded kept the takes of its queue after a later store was recorded");
 }
 
 void testOwnLabelResetByTheCpu() {
@@ -1532,7 +1573,7 @@ int main(int argc, char** argv) {
         testLabelTakenAndResetInOneSubmission();
         testLabelTakenAndResetByEarlierSubmission();
         testOwnLabelTakenAndReset();
-        for (const std::uint32_t queue : {0u, 0x20u}) testOwnLabelTakenBeforeItWasRecorded(queue);
+        testOwnLabelTakenBeforeItWasRecorded();
         testStoreWithoutSerialKeepsTakes();
         testOwnLabelResetByTheCpu();
         testLabelTakesRetire();
