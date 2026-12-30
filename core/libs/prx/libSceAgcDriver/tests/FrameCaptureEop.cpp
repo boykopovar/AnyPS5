@@ -580,6 +580,18 @@ void testParkedResumesRefuseUnsavedState() {
     gate.store(1, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     check(afterSuspend == "the snapshot would resume it", "capturing after a completed suspend reset the next graphics submission: " + afterSuspend);
+
+    auto* const semaphore = reinterpret_cast<std::uint64_t*>(label + 2);
+    const auto semaphoreAddress = reinterpret_cast<std::uintptr_t>(semaphore);
+    auto* const taking = reinterpret_cast<std::uint32_t*>(block + 8192);
+    const std::array<std::uint32_t, 4> semaphoreWait{0xc0023900u, static_cast<std::uint32_t>(semaphoreAddress), static_cast<std::uint32_t>(semaphoreAddress >> 32u), 0xe0000000u};
+    std::ranges::copy(semaphoreWait, taking);
+    const Packet computeSemaphore{taking, static_cast<std::uint32_t>(semaphoreWait.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(0x20, &computeSemaphore) == 0, "the compute semaphore wait could not be submitted");
+    const auto semaphoreRefusal = refusal();
+    std::atomic_ref<std::uint64_t>(*semaphore).store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(semaphoreRefusal.find("at a MEM_SEMAPHORE") != std::string::npos, "capturing a queue parked on a MEM_SEMAPHORE: " + semaphoreRefusal);
 }
 
 void testQueuedCommandsReadAgain() {

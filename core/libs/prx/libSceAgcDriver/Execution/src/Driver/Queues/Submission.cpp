@@ -888,7 +888,7 @@ const char* Driver::describeParkRefusal(std::uint64_t reason) {
     if (reason == ParkOnUnregisteredOutput) return "ahead of a flip or rendering wait for a video output that was unregistered after the submission was accepted, which a replayed submit would refuse";
     if (reason == ParkWithUnreadCommands) return "with commands the driver could not read when it was submitted and reads once its queue reaches them";
     if (reason == ParkWithCommandsReadAgain) return "with commands that GPU or driver work may have written since the driver read them, or that only one of the driver and a replay reads again when the queue reaches them";
-    return "at a wait landed before a guest read";
+    return "at a MEM_SEMAPHORE or at a wait landed before a guest read";
 }
 
 std::string Driver::DescribeBusy() {
@@ -900,7 +900,7 @@ std::string Driver::DescribeBusy() {
         const auto fields = readAwaited(awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1], 0);
         if (!fields && worker.pending.empty()) continue;
         if (fields) {
-            std::snprintf(text, sizeof(text), "; queue 0x%x parked on the %s at 0x%llx, which %s, with %zu queued", queue, (fields->shape >> 32u) == 0 ? "REWIND" : "WAIT_REG_MEM", static_cast<unsigned long long>(fields->address),
+            std::snprintf(text, sizeof(text), "; queue 0x%x parked on the %s at 0x%llx, which %s, with %zu queued", queue, (fields->shape >> 32u) == 0 ? "REWIND" : "memory wait", static_cast<unsigned long long>(fields->address),
                           awaitsTitle(fields->address) ? "only the title stores" : "GPU work in flight may still store", worker.pending.size());
         } else {
             std::snprintf(text, sizeof(text), "; queue 0x%x not parked, with %zu queued", queue, worker.pending.size());
