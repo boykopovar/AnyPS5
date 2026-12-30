@@ -11805,14 +11805,6 @@ int APS5_VABI _ZN7WebCore13ContainerNode11removeChildERNS_4NodeE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore13ContainerNode13querySelectorERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13ContainerNode16querySelectorAllERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore13ContainerNode20getElementsByTagNameERKN3WTF10AtomStringE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -12581,14 +12573,6 @@ int APS5_VABI _ZN7WebCore14ScrollbarTheme5themeEv() {
 }
 
 int APS5_VABI _ZN7WebCore14SocketProviderC2Ev() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore14StaticNodeListD0Ev() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore14StaticNodeListD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18203,14 +18187,6 @@ int APS5_VABI _ZN7WebCore7Element34setAttributeWithoutSynchronizationERKNS_13Qua
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore7Element7closestERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore7Element7matchesERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore7Element9clientTopEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20526,10 +20502,6 @@ int APS5_VABI _ZNK7WebCore14ScrollableArea34horizontalScrollbarStateForTestingEv
 }
 
 int APS5_VABI _ZNK7WebCore14ScrollableArea37visibleContentRectIncludingScrollbarsENS0_26VisibleContentRectBehaviorE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore14StaticNodeList4itemEj() {
     NotImplemented_nid_no_patch(__func__);
 }
 

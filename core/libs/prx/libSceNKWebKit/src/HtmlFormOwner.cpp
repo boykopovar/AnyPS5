@@ -118,12 +118,6 @@ FormOwners& Owners() {
     return owners;
 }
 
-const Node& RootOf(const Node& node) {
-    const Node* root = &node;
-    while (root->parentNode) root = root->parentNode;
-    return *root;
-}
-
 const Element& RootElementOf(const Element& element) {
     const Element* root = &element;
     while (const Element* parent = ParentElement(*root)) root = parent;
@@ -173,6 +167,12 @@ void StopObservingFormId(Element& control) {
     if (controls->second.empty()) observers.erase(controls);
 }
 
+}
+
+const Node& RootOf(const Node& node) {
+    const Node* root = &node;
+    while (root->parentNode) root = root->parentNode;
+    return *root;
 }
 
 bool IsFormAssociated(const Element& element) {

@@ -9,6 +9,7 @@ namespace NKWebKit::Dom {
 
 using FormIdObservers = std::unordered_map<const StringImpl*, std::unordered_set<Element*>>;
 
+const Node& RootOf(const Node& node);
 bool IsFormAssociated(const Element& element);
 bool IsAutocompleteOff(const Element& element);
 Element* ClosestForm(const Element& element);

@@ -276,18 +276,6 @@ String EncodingTypeFor(const StringImpl* type) {
     return WtfAbi::MakeString(EqualLettersIgnoringASCIICase(ViewOf(type), "text/plain") ? u"text/plain" : u"application/x-www-form-urlencoded");
 }
 
-bool IsSubmitButton(const Element& element) {
-    const WtfAbi::StringView type = ViewOf(Dom::AttributeValue(element, NodeName::typeAttr));
-    return HasElementName(element, ElementName::HTML_button) && !EqualLettersIgnoringASCIICase(type, "reset") && !EqualLettersIgnoringASCIICase(type, "button");
-}
-
-bool SupportsValidation(const Element& element) {
-    if (!HasElementName(element, ElementName::HTML_input))
-        return IsSubmitButton(element) || HasElementName(element, ElementName::HTML_select) || HasElementName(element, ElementName::HTML_textarea);
-    const InputType type = Dom::InputTypeOf(element);
-    return type != InputType::Button && type != InputType::Hidden && type != InputType::Image && type != InputType::Reset;
-}
-
 bool SupportsLabels(const Element& element) {
     switch (Dom::ElementNameOf(element)) {
     case ElementName::HTML_button:
@@ -356,8 +344,7 @@ String APS5_VABI _ZNK7WebCore22HTMLFormControlElement12autocompleteEv(const Elem
 }
 
 bool APS5_VABI _ZNK7WebCore22HTMLFormControlElement12willValidateEv(const Element* self) {
-    const Element& control = Checked(self, __func__);
-    return SupportsValidation(control) && !Dom::IsDisabledOrReadOnly(control);
+    return Dom::WillValidate(Checked(self, __func__));
 }
 
 bool APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement26isInnerTextElementEditableEv(const Element* self) {

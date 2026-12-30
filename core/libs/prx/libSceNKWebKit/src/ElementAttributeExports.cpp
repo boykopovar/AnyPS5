@@ -199,16 +199,6 @@ Vector<AtomString>& TokensOf(DOMTokenList& list, const char* function) {
     return list.tokens;
 }
 
-const Attribute* FindLanguageAttribute(const Element& element) {
-    const Attribute* language = nullptr;
-    for (const Attribute& attribute : Dom::AttributesOf(element)) {
-        if (!WtfAbi::EqualsLiteral(attribute.name->m_localName, "lang")) continue;
-        if (Markup::FindNamespace(attribute.name->m_namespace) == Markup::Namespace::XML) return &attribute;
-        if (!attribute.name->m_namespace) language = &attribute;
-    }
-    return language;
-}
-
 const Attribute* FindLinkAttribute(const Element& element) {
     const Attribute* link = FindSynchronizedAttribute(element, *Markup::NameForNode(NodeName::hrefAttr).Get());
     if ((link && link->value) || !Dom::HasElementName(element, Markup::ElementName::SVG_a)) return link;
@@ -249,11 +239,7 @@ OwnedUrl APS5_VABI _ZNK7WebCore7Element15absoluteLinkURLEv(const Element* self) 
 }
 
 AtomString APS5_VABI _ZNK7WebCore7Element24computeInheritedLanguageEv(const Element* self) {
-    const Element& element = Checked(self, __func__);
-    for (const Element* ancestor = &element; ancestor; ancestor = Dom::ParentElement(*ancestor)) {
-        if (const Attribute* language = FindLanguageAttribute(*ancestor)) return ValueOf(language);
-    }
-    return AtomString{WtfAbi::AtomFrom(Dom::DocumentOf(element).contentLanguage)};
+    return AtomString{Dom::LanguageOf(Checked(self, __func__))};
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore4Attr5valueEv(const Attr* self) {
