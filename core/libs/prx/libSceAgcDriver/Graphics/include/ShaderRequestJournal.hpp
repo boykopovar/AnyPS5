@@ -23,6 +23,7 @@ struct JournaledGraphicsContext {
     std::uint32_t drawInstanceCount = 0u;
     std::optional<ShaderRecompiler::MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    std::uint32_t meshLayerLocation = ShaderRecompiler::BarycentricEmulationLayout::NoLocation;
     bool specializedImageSelectors = false;
 };
 

@@ -663,6 +663,7 @@ inline PrecompileOutcome PrecompileJournaledRequest(
             context.draw.instanceCount = entry.graphics->drawInstanceCount;
             context.meshBarycentrics = entry.graphics->meshBarycentrics;
             context.emulateBarycentrics = entry.graphics->emulateBarycentrics;
+            context.meshLayerLocation = entry.graphics->meshLayerLocation;
             context.specializedImageSelectors = entry.graphics->specializedImageSelectors;
             graphics = std::move(context);
         }

@@ -58,7 +58,7 @@ static_assert(sizeof(ShaderRecompiler::TargetMerge) == 92, "TargetMerge changed:
 static_assert(sizeof(ShaderRecompiler::ShaderPixelStageInfo) == 296, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "ShaderVertexBufferResource changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderVertexResourceDestination) == 16, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::ShaderVertexStageInfo) == 1064, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::ShaderVertexStageInfo) == 1068, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderFloatMode) == 8, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BindingLayout) == 16, "BindingLayout changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update ShaderRequestJournal codec");
@@ -94,7 +94,7 @@ static_assert(fieldCount<ShaderRecompiler::TargetBlend>() == 10, "TargetBlend ch
 static_assert(fieldCount<ShaderRecompiler::TargetMerge>() == 12, "TargetMerge changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 45, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() == 4, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 12, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 13, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BindingLayout>() == 4, "BindingLayout changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 11, "MeshConfiguration changed: update ShaderRequestJournal codec");
@@ -103,6 +103,8 @@ static_assert(fieldCount<ShaderRecompiler::FragmentParameter>() == 8, "FragmentP
 static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::MeshBarycentricLayout>() == 2, "MeshBarycentricLayout changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GraphicsDrawParameters>() == 4, "GraphicsDrawParameters changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GuestContext>() == 13, "GuestContext changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GraphicsCompileContext>() == 9, "GraphicsCompileContext changed: update ShaderRequestJournal codec");
 
 using Hash128 = std::array<std::uint64_t, 2>;
 
@@ -125,6 +127,7 @@ constexpr std::uint32_t MaxLinkedCallFallbacks = 4096u;
 constexpr std::uint32_t MaxSplitStateWords = 4096u;
 constexpr std::uint32_t MaxMeshBarycentricParameters = 64u;
 constexpr std::uint64_t DefaultMaxMiB = 512u;
+constexpr std::uint32_t DefaultInstanceStepRate = 1u;
 
 constexpr std::uint32_t FlagHasCompute = 1u << 0u;
 constexpr std::uint32_t FlagHasPixel = 1u << 1u;
@@ -137,10 +140,13 @@ constexpr std::uint32_t FlagEmulateBarycentrics = 1u << 7u;
 constexpr std::uint32_t FlagMeshVerticesPerPrimitive = 1u << 8u;
 constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
+constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
+constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
-    FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets;
+    FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
+    FlagInstanceStepRate | FlagMeshLayerLocation;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -871,13 +877,17 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     std::uint32_t flags = 0u;
     if (request.context.compute) flags |= FlagHasCompute;
     if (request.context.pixel) flags |= FlagHasPixel;
-    if (request.context.vertex) flags |= FlagHasVertex;
+    if (request.context.vertex) {
+        flags |= FlagHasVertex;
+        if (request.context.vertex->instanceStepRate != DefaultInstanceStepRate) flags |= FlagInstanceStepRate;
+    }
     if (request.context.floatMode) flags |= FlagHasFloatMode;
     if (request.graphics) {
         flags |= FlagHasGraphics;
         if (request.graphics->mesh && request.graphics->mesh->verticesPerPrimitive != 0u) flags |= FlagMeshVerticesPerPrimitive;
         if (request.graphics->emulateBarycentrics) flags |= FlagEmulateBarycentrics;
         if (request.graphics->specializedImageSelectors) flags |= FlagSpecializedImageSelectors;
+        if (request.graphics->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) flags |= FlagMeshLayerLocation;
     }
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
     if (request.context.layerRowSamples) flags |= FlagLayerRowSamples;
@@ -911,6 +921,8 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         writer.U32(static_cast<std::uint32_t>(request.context.liftedOffsets.size()));
         for (const auto offset : request.context.liftedOffsets) writer.U32(offset);
     }
+    if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
+    if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1026,6 +1038,16 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
     if ((flags & FlagHasLiftedOffsets) != 0u) {
         reader.U32List(out.liftedOffsets, MaxCodeWords);
         if (out.liftedOffsets.empty()) return false;
+    }
+    if ((flags & FlagInstanceStepRate) != 0u) {
+        if (!out.vertex) return false;
+        out.vertex->instanceStepRate = reader.U32();
+        if (out.vertex->instanceStepRate == DefaultInstanceStepRate) return false;
+    }
+    if ((flags & FlagMeshLayerLocation) != 0u) {
+        if (!out.graphics) return false;
+        out.graphics->meshLayerLocation = reader.U32();
+        if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
     }
     return reader.Done();
 }

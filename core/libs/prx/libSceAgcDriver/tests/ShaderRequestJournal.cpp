@@ -362,15 +362,20 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     meshReq.graphics->mesh->verticesPerPrimitive = 2u;
     Require(writer.Record(meshReq), "mesh vertex count variant was not recorded");
 
+    vsReq.context.vertex->instanceStepRate = 3u;
+    Require(writer.Record(vsReq), "vertex instance step rate variant was not recorded");
+    meshReq.graphics->meshLayerLocation = 5u;
+    Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
+
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
     ShaderRequestJournalLoadStats stats{};
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 6u, "unexpected request record count");
+    Require(stats.requestRecords == 8u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 6u, "unexpected loaded request count");
+    Require(loaded.size() == 8u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -399,6 +404,10 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(vs.vertex->paClVsOutCntl == 0x105u && vs.vertex->depthRemapMode == 2u && vs.vertex->pointList && std::bit_cast<std::uint32_t>(vs.vertex->pointSize) == std::bit_cast<std::uint32_t>(3.5f), "vertex scalar fields mismatch");
     Require(vs.graphics.has_value() && vs.graphics->firstUserSgpr == 8u, "vertex graphics firstUserSgpr mismatch");
     Require(!vs.graphics->specializedImageSelectors && vs.liftedOffsets.empty(), "absent request flags mismatch");
+    Require(vs.vertex->instanceStepRate == 1u, "absent instance step rate mismatch");
+    const auto& stepped = loaded[6];
+    Require(stepped.vertex && stepped.vertex->instanceStepRate == 3u && stepped.requestId != vs.requestId, "vertex instance step rate mismatch");
+    Require(stepped.codeId == vs.codeId && stepped.vertex->resourcesNum == 2u && stepped.graphics && stepped.graphics->firstUserSgpr == 8u, "vertex instance step rate variant fields mismatch");
 
     const auto& mesh = loaded[3];
     Require(mesh.stage == ShaderStage::Mesh && *mesh.code == meshCode, "mesh code mismatch");
@@ -408,6 +417,10 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(mesh.graphics->mesh->verticesPerPrimitive == 0u, "legacy mesh vertex count mismatch");
     const auto& variant = loaded[5];
     Require(variant.graphics && variant.graphics->mesh && variant.graphics->mesh->verticesPerPrimitive == 2u, "mesh vertex count mismatch");
+    Require(mesh.graphics->meshLayerLocation == BarycentricEmulationLayout::NoLocation && variant.graphics->meshLayerLocation == BarycentricEmulationLayout::NoLocation, "absent mesh layer location mismatch");
+    const auto& layered = loaded[7];
+    Require(layered.graphics && layered.graphics->meshLayerLocation == 5u && layered.requestId != variant.requestId, "mesh layer location mismatch");
+    Require(layered.graphics->mesh && layered.graphics->mesh->verticesPerPrimitive == 2u && layered.graphics->meshBarycentrics == meshGraphics.meshBarycentrics, "mesh layer location variant fields mismatch");
 
     const auto& tess = loaded[4];
     Require(tess.stage == ShaderStage::TessellationControl && tess.gcnGuestShaders, "tessellation GCN flag mismatch");
