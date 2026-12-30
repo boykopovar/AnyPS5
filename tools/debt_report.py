@@ -34,13 +34,21 @@ GENERIC = {"int", "void", "char", "bool", "float", "double", "size_t", "ssize_t"
            "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
            "nullptr", "true", "false", "errno", "main", "this"}
 CLOSES = re.compile(r"Closes when:(.*)", re.S)
+ON_CONSOLE = r"\b(?:PS5|console)\b"
+MEASURED_ON_CONSOLE = re.compile(rf"\b(?:measured|measurement)\b[^.]*{ON_CONSOLE}", re.I)
+NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|requires?|closes when)\b[^.,;:()]*\b(?:measured|measurement)\b[^.;]*{ON_CONSOLE}"
+                rf"|(?:measured|measurement)\b[^.;]*\b(?:not|nor) (?:on\b[^.,;:()]*|in |the |an? )?{ON_CONSOLE}"
+                r"|(?:no|not|without)(?: an?| new)? (?:PS5|console)[- ](?:measured|measurement)")
+OPEN_QUESTION = re.compile(r"\b(?:(?:is|are|was|were|stays?|remains?)(?: \w+)? (?:unknown|unverified|unmeasured|unchecked|untested|assumed|inferred)"
+                           r"|(?:is|are|was|were|has|have) not(?: been)? (?:known|verified|checked|tested|measured|swept|covered|compared|established)"
+                           r"|(?:is|are) not(?=[.;,])|(?:an unknown|unverified) (?:layout|signature|meaning)|argument unknown|may differ)\b", re.I)
 GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeForce|RDNA ?\d?|GCN)"
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
     ("firmware", re.compile(r"\b(?:unknown signatures?\b|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
                             r"|no credible prototype|parameter lists?\b[^.]*\b(?:unverified|unknown)\b|import[- ]resolution\b|declared without parameters\b|parameterless\b"
                             r"|unidentified export\b|signature\b[^.]*\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
-    ("console", re.compile(r"\b(?:(?:measured|measurement)\b[^.]*\b(?:PS5|console)\b|unmeasured\b|not (?:been )?measured\b|unverified on (?:a |the )?(?:PS5|console)\b"
+    ("console", re.compile(rf"\b(?:{NOT_MEASURED}|unmeasured\b|not (?:been )?measured\b|unverified on (?:a |the )?(?:PS5|console)\b"
                            r"|(?:not|never) (?:confirmed|verified|checked) on (?:a |the )?(?:PS5|console|hardware)\b|nothing is checked on the console\b|no console\b"
                            r"|console's\b[^.]*\b(?:not known|unknown|unverified)\b|(?:not known|unknown|unresolved|unverified)\b[^.]*\bon (?:a |the )?console\b"
                            r"|measured in an emulator\b|neither documented nor measured\b|unverified console\b|uncited assumption\b)", re.I)),
@@ -159,7 +167,7 @@ def closer(text):
     has_closes = index != -1
     scope = text[index + 12:] if has_closes else text
     for label, pattern in CLOSERS:
-        if pattern.search(scope):
+        if pattern.search(scope) or label == "console" and MEASURED_ON_CONSOLE.search(scope) and (has_closes or OPEN_QUESTION.search(scope)):
             return label
     if has_closes:
         return "title" if TITLE_CLOSE.search(scope) else "code"

@@ -90,6 +90,27 @@ class LabelTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
 
+    def test_closer_tells_finished_console_measurements_from_missing_ones(self):
+        cases = {
+            "measured on a PS5 (firmware 13): a null handle returns 0. The host keeps no such state": "code",
+            "follows the sizes measured on a console": "code",
+            "measured on a PS5: a null handle returns 0; what an open handle answers is unknown": "console",
+            "measured on a PS5: the third argument carries an unknown layout": "console",
+            "measured on a PS5 (one run; a title process may differ)": "console",
+            "none of it is measured on a console": "console",
+            "only the unmap case was measured on a console": "console",
+            "neither the limit nor the error is measured on a PS5": "console",
+            "measured on RDNA2, not on the console": "console",
+            "a host fallback, not a console measurement": "console",
+            "the order is not console-measured": "console",
+            "throws until measured on a PS5": "console",
+            "a guess. Closes when: measured on a PS5": "console",
+            "a guess. Closes when measured on a PS5": "console",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
+
     def test_platforms(self):
         self.assertEqual(debt_report.platforms("on Windows and macOS"), ["windows", "macos"])
         self.assertEqual(debt_report.platforms("on Windows, macOS and Linux"), [])
