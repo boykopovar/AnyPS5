@@ -3132,6 +3132,21 @@ void transientViewTests(const Context& context) {
     for (std::size_t surface = 1; surface < Surfaces; ++surface) CachedStorageSurface(context, Resource(views.Surface(surface)));
     Require(!StorageImageCached(context, source.lock().get()), "storage images over the entry cap did not evict the kept view's source");
     Require(kept.expired(), "a kept sampled view held its evicted storage image until the next present");
+    {
+        auto second = CachedSampledTexture(context, repackWords);
+        Require(second != nullptr && second->SharedStorageSource() != nullptr, "the second repacked view of the storage image did not keep its source");
+        Require(!second->Released(), "the second repacked view refused by the full cache was not kept for its present");
+        std::weak_ptr<Texture> secondKept = second;
+        std::weak_ptr<StorageTexture> secondSource = second->SharedStorageSource();
+        second.reset();
+        Require(StorageImageCached(context, secondSource.lock().get()), "the second kept view's source is not cached");
+        secondSource.lock()->SetCached(false);
+        auto reused = CachedSampledTexture(context, repackWords);
+        Require(reused != secondKept.lock(), "a kept sampled view whose storage source is uncached was reused");
+        Require(secondKept.expired(), "the kept sampled view over the uncached storage source outlived its replacement");
+        reused.reset();
+        secondSource.reset();
+    }
     ClearCachedTextures(context.device);
 }
 
