@@ -120,6 +120,24 @@ static void TestParseHeader() {
     RequireThrows([&] { sceNgs2ParseWaveformData(large.data(), HeaderSize + 0x924924c0ull, &info); });
 }
 
+static void TestParsePartialFinalFrame() {
+    auto data = Vag(2, 2);
+    data.resize(HeaderSize + 48);
+    PutBe32(data, 0x0c, 48);
+    Unit(data, 2, 1, 0)[1] = 2;
+    Ngs2WaveformInfo info{};
+    Require(sceNgs2ParseWaveformData(data.data(), data.size(), &info) == SCE_NGS2_OK);
+    Require(info.data_size == 48 && info.num_samples == 28 && info.num_blocks == 1);
+    Require(SameBlock(info.block[0], HeaderSize, 32, 0, 28));
+    const char* const guestPath = "/aps5_ngs2_parse_partial.vag";
+    const auto path = ResolvePath_nid_no_patch(guestPath);
+    WriteFile(path, data);
+    Ngs2WaveformInfo fileInfo{};
+    Require(sceNgs2ParseWaveformFile(guestPath, 0, &fileInfo) == SCE_NGS2_OK);
+    Require(fileInfo.data_size == 48 && fileInfo.num_samples == 28 && fileInfo.num_blocks == 1);
+    std::filesystem::remove(path);
+}
+
 static void TestParseLoop() {
     auto data = Vag(1, 4);
     Unit(data, 1, 1, 0)[1] = 6;
@@ -419,6 +437,7 @@ static void TestErrors() {
 
 int main() {
     TestParseHeader();
+    TestParsePartialFinalFrame();
     TestParseLoop();
     TestParseFile();
     TestPlayback();

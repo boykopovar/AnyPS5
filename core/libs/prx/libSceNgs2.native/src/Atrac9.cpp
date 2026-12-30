@@ -327,7 +327,7 @@ static int ParseVag(std::size_t size, TRead&& read, Ngs2WaveformInfo& info) {
         const std::size_t batchFrames = std::max<std::size_t>(1, 4096 / frameBytes);
         for (std::size_t first = 0; first < frameCount; first += batchFrames) {
             const std::size_t count = std::min(batchFrames, frameCount - first);
-            const auto* frames = read(VAG_HEADER_SIZE + first * frameBytes, count * frameBytes);
+            const auto* frames = read(VAG_HEADER_SIZE + first * frameBytes, (count - 1) * frameBytes + VAG_FRAME_BYTES);
             for (std::size_t index = 0; index < count; ++index) {
                 const std::uint64_t frame = first + index;
                 const std::uint8_t flag = frames[index * frameBytes + 1] & 0xfu;
