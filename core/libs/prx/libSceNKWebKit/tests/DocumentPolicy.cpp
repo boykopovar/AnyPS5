@@ -467,7 +467,7 @@ void TestNonces() {
     Expect(NoncesOf(*document), {"abc/- abc/- abc/-", "/abc /abc /abc"}, u"x");
     Require(!isHidden || Named(*document, u"a").elementData->arraySizeAndFlags & WebCoreAbi::ElementDataFlagIsUnique);
 
-    const auto unusable = Parse(u"<p id=a nonce=abc title='<script'>", PageWith(u"x", {}), PageAddress);
+    const auto unusable = Parse(u"<script id=a type=x nonce=abc title='<script'></script>", PageWith(u"x", {}), PageAddress);
     const Element& element = Named(*unusable, u"a");
     WtfAbi::Release(std::exchange(const_cast<Dom::Attribute*>(AttributeStarting(element, u"title"))->value, WtfAbi::EmptyStringImpl()));
     Expect(NoncesOf(*unusable), {"abc/-", "/-"}, u"x");
