@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "SceShaders.hpp"
@@ -184,6 +185,28 @@ void TestUntimedCommits() {
     Check(DrawPipeline::CommitClockReads() == 0, "the committer read the clock with draw profiling and pipeline statistics off");
 }
 
+void TestCommitterTimingContext() {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    auto* const expectedFrame = DrawPipeline::BackgroundTiming();
+    Check(expectedFrame != nullptr, "committer timing test requires APS5_ENABLE_TIMING_LOG");
+    auto& pipeline = DrawPipeline::Queue0();
+    const auto caller = std::this_thread::get_id();
+    std::thread::id ranOn;
+    AgcDriver::FrameTiming* context = nullptr;
+    pipeline.Enqueue([&] {
+        ranOn = std::this_thread::get_id();
+        context = DrawPipeline::ThreadTiming();
+        const AgcDriver::PerformanceContext recorded(context);
+        AgcDriver::PerformanceTimer timing("Test.Committer");
+        timing.Mark("stage");
+    }, {}, 0, {}, {}, true);
+    pipeline.Stop();
+    Check(ranOn != std::thread::id{} && ranOn != caller, "the commit did not run on the draw committer");
+    Check(context == expectedFrame, "the draw committer did not record into the background frame timing");
+    Check(context->Get("Test.Committer", "total")->count == 1u, "the pipelined commit timer did not record its total");
+    Check(context->Get("Test.Committer", "stage")->count == 1u, "the pipelined commit timer did not record its stage");
+}
+
 void TestDecodeDrainSkip() {
     using namespace AgcDriver::DriverDetail;
     using namespace std::chrono_literals;
@@ -347,8 +370,62 @@ void TestPendingWriteBlocks() {
     Check(!verify || DrawFinisher::PendingBlockTotals().verified != 0u, "pending write blocks: the verify mode checked no answer");
 }
 
+struct DataVariant {
+    std::uint32_t pushOffset = 0;
+    bool specializedSelectors = false;
+    bool retryDue = false;
+};
+
+std::vector<const DataVariant*> AdmittedDataCandidates(const std::vector<DataVariant>& variants, bool specializedScope) {
+    std::vector<std::pair<const DataVariant*, int>> candidates;
+    for (const auto& variant : variants) {
+        if (!AgcDriver::DriverDetail::AdmitsDataCandidate(candidates, variant, false, [&](const DataVariant& kept) { return (!specializedScope || kept.specializedSelectors) && !kept.retryDue; })) continue;
+        candidates.emplace_back(&variant, 0);
+    }
+    std::vector<const DataVariant*> admitted;
+    for (const auto& candidate : candidates) admitted.push_back(candidate.first);
+    return admitted;
+}
+
+void TestDataCandidateEligibility() {
+    struct Case {
+        const char* what;
+        DataVariant first;
+        bool specializedScope;
+        bool secondAdmitted;
+    };
+    const std::array<Case, 6> cases{{
+        {"a first candidate with runtime selectors in a specialized scope", {16u, false, false}, true, true},
+        {"a first candidate whose input token is due a retry", {16u, true, true}, false, true},
+        {"a first candidate due a retry outside a specialized scope, with runtime selectors", {16u, false, true}, false, true},
+        {"a first candidate with runtime selectors and due a retry in a specialized scope", {16u, false, true}, true, true},
+        {"an eligible first candidate in a specialized scope", {16u, true, false}, true, false},
+        {"an eligible first candidate outside a specialized scope", {16u, false, false}, false, false},
+    }};
+    for (const auto& item : cases) {
+        const std::vector<DataVariant> variants{item.first, {16u, true, false}};
+        const auto admitted = AdmittedDataCandidates(variants, item.specializedScope);
+        std::cout << "data candidates, " << item.what << ": " << admitted.size() << " admitted, " << (admitted.size() == 1 && admitted.front() == &variants[1] ? "the second" : "the first") << '\n';
+        Check(admitted.size() == 1, "two candidates at one push offset did not collapse to one");
+        Check((admitted.front() == &variants[1]) == item.secondAdmitted, item.secondAdmitted ? "an ineligible first candidate at a push offset hid an eligible second one, so the draw rematerializes" : "an eligible first candidate at a push offset was passed over");
+    }
+    const std::vector<DataVariant> none{{16u, false, false}, {16u, true, true}};
+    Check(AdmittedDataCandidates(none, true).empty(), "a candidate was admitted although none at its push offset is eligible");
+    const std::vector<DataVariant> offsets{{16u, false, false}, {32u, true, false}, {16u, true, false}};
+    const auto split = AdmittedDataCandidates(offsets, true);
+    Check(split.size() == 2 && split[0] == &offsets[1] && split[1] == &offsets[2], "eligible candidates at two push offsets were not each kept once");
+    std::vector<std::pair<const DataVariant*, int>> empty;
+    const DataVariant moved{16u, true, false};
+    Check(!AgcDriver::DriverDetail::AdmitsDataCandidate(empty, moved, true, [](const DataVariant&) { return true; }), "a first stage candidate off push offset 0 was admitted");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--data-candidates") {
+            TestDataCandidateEligibility();
+            std::cout << "Draw data candidate eligibility passed\n";
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--pending-write-blocks") == 0) {
             TestPendingWriteBlocks();
             std::cout << "Pending write blocks passed\n";
@@ -357,6 +434,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--untimed") == 0) {
             TestUntimedCommits();
             std::cout << "Draw pipeline untimed commits passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "committer-timing") {
+            TestCommitterTimingContext();
+            std::cout << "Draw committer timing context passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "enqueue-report") {

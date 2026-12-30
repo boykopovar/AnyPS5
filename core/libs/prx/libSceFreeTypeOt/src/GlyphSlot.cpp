@@ -344,26 +344,20 @@ int APS5_VABI ft_glyphslot_alloc_bitmap_nid_postfix(GuestGlyphSlotRec* slot, std
     const bool owned = (internal->flags & GlyphOwnBitmap) != 0;
     if (owned) {
         if (!FreeOwned(memory, slot, guestSlot, function)) return InvalidArgument;
-    } else {
-        internal->flags |= GlyphOwnBitmap;
     }
-    try {
-        const auto bytes = static_cast<std::int64_t>(size);
-        if (bytes > 0 && !memory) GuestFault_nid_no_patch(function);
-        std::int32_t error = 0;
-        auto* allocated = static_cast<std::uint8_t*>(OtMemAlloc(memory, bytes, &error));
-        const int writeErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &allocated, sizeof(allocated));
-        errno = writeErrno;
-        if (!written) {
-            if (allocated) OtMemFree(memory, allocated);
-            return InvalidArgument;
-        }
-        return error;
-    } catch (...) {
-        if (!owned) internal->flags &= ~GlyphOwnBitmap;
-        throw;
+    const auto bytes = static_cast<std::int64_t>(size);
+    if (bytes > 0 && !memory) GuestFault_nid_no_patch(function);
+    std::int32_t error = 0;
+    auto* allocated = static_cast<std::uint8_t*>(OtMemAlloc(memory, bytes, &error));
+    const int writeErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &allocated, sizeof(allocated));
+    errno = writeErrno;
+    if (!written) {
+        if (allocated) OtMemFree(memory, allocated);
+        return InvalidArgument;
     }
+    if (!owned) internal->flags |= GlyphOwnBitmap;
+    return error;
 }
 
 }

@@ -211,15 +211,15 @@ static void RejectsAnInvalidTimeout() {
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(negative)), &negative), GUEST_EINVAL));
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(tooManyNanos)), &tooManyNanos), GUEST_EINVAL));
     }
-    struct {
-        std::uint32_t usecs = 20000;
-        std::uint32_t zero32 = 0;
-        std::int64_t zero64 = 0;
-    } zeroNeighbours;
+    KernelTimespec subSecond{0, 20000000};
     auto start = std::chrono::steady_clock::now();
-    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &zeroNeighbours), GUEST_ETIMEDOUT));
+    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &subSecond), GUEST_ETIMEDOUT));
     Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(15));
     Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    for (const int operation : {UMTX_OP_WAIT, UMTX_OP_WAIT_UINT}) {
+        Require(FailsWith(Umtx(&word, operation, 1, nullptr, &negative), GUEST_EINVAL));
+        Require(FailsWith(Umtx(&word, operation, 1, nullptr, &tooManyNanos), GUEST_EINVAL));
+    }
     UmtxTime negativeNanos{{0, -1}, 0, CLOCK_MONOTONIC_ID};
     Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, SizeOf(sizeof(negativeNanos)), &negativeNanos), GUEST_EINVAL));
 }
@@ -992,6 +992,29 @@ static void RwlockReaderPreferenceFollowsTheConsole() {
     Require(FailsWith(readLock(WRITE_OWNER, 0, PREFER_READER, after), GUEST_ETIMEDOUT) && after == (WRITE_OWNER | READ_WAITERS));
 }
 
+static void RwlockPreferReaderWakesWriterWhenReaderBitIsStale() {
+    Urwlock rwlock;
+    rwlock.flags = PREFER_READER;
+    Require(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0) == 0 && rwlock.state == WRITE_OWNER);
+    UmtxTime timeout = ShortTimeout();
+    Require(FailsWith(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_ETIMEDOUT));
+    Require(rwlock.state == (WRITE_OWNER | READ_WAITERS) && rwlock.blockedReaders == 0);
+    std::atomic<int> state{0};
+    std::thread writer([&] {
+        state.store(1);
+        Require(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0) == 0);
+        state.store(2);
+        Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+    });
+    AwaitCount(state, 1);
+    std::this_thread::sleep_for(SETTLE);
+    Require(state.load() == 1 && (std::atomic_ref<std::uint32_t>(rwlock.state).load() & WRITE_WAITERS) != 0);
+    Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+    AwaitCount(state, 2);
+    writer.join();
+    Require(rwlock.state == READ_WAITERS && rwlock.blockedWriters == 0);
+}
+
 static void RwlockUnlockWakesTheBlockedWriter() {
     Urwlock rwlock;
     Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0) == 0);
@@ -1009,6 +1032,47 @@ static void RwlockUnlockWakesTheBlockedWriter() {
     AwaitCount(state, 2);
     writer.join();
     Require(rwlock.state == 0 && rwlock.blockedWriters == 0);
+}
+
+static void RwlockWriterTimeoutWakesTheReadersItBlocked() {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Urwlock rwlock;
+        Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0) == 0 && rwlock.state == 1);
+        std::atomic_ref<std::uint32_t> state(rwlock.state);
+        std::atomic<int> writerDone{0};
+        std::atomic<int> readerDone{0};
+        std::thread reader([&] {
+            while ((state.load() & WRITE_WAITERS) == 0 && writerDone.load() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            KernelTimespec failsafe = FailsafeTimeout();
+            Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0, SizeOf(sizeof(failsafe)), &failsafe) == 0);
+            Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+            readerDone.store(1);
+        });
+        std::thread writer([&] {
+            UmtxTime timeout{{0, 500000000}, 0, CLOCK_MONOTONIC_ID};
+            Require(FailsWith(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_ETIMEDOUT));
+            writerDone.store(1);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool readerWaited = false;
+        while (readerDone.load() == 0) {
+            if ((state.load() & READ_WAITERS) != 0) {
+                readerWaited = true;
+                break;
+            }
+            Require(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        AwaitCount(writerDone, 1);
+        writer.join();
+        AwaitCount(readerDone, 1);
+        reader.join();
+        Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0 && rwlock.blockedWriters == 0 && rwlock.blockedReaders == 0);
+        if (readerWaited) return;
+    }
+    Require(false);
 }
 
 static void RwlockDoesNotLoseAWakeupUnderContention() {
@@ -1453,7 +1517,9 @@ int main() {
     ConditionWaitReleasesTheMutexAndWakes();
     RwlockStateFollowsTheConsole();
     RwlockUnlockWakesTheBlockedWriter();
+    RwlockPreferReaderWakesWriterWhenReaderBitIsStale();
     RwlockReaderPreferenceFollowsTheConsole();
+    RwlockWriterTimeoutWakesTheReadersItBlocked();
     RwlockDoesNotLoseAWakeupUnderContention();
     ConditionWaitRejectsPriorityProtectedMutexesWithoutLeakingAWaiter();
     ShmTakesExactlyOneOperation();

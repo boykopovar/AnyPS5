@@ -311,13 +311,13 @@ int APS5_VABI FT_Raccess_Get_DataOffsets_nid_postfix(GuestRaccessLibrary* librar
                                                      std::int64_t rdataPos, std::int64_t tag, std::int64_t** offsets, std::int64_t* count) {
     const char* function = __func__;
     if (!library) GuestFault_nid_no_patch(function);
-    GuestMemoryRec* memory = library->memory;
+    GuestMemoryRec* memory = Read(library, function).memory;
     int error = FT_Stream_Seek_nid_postfix(stream, static_cast<std::uint64_t>(mapOffset));
     if (error) return error;
     const int types = FT_Stream_ReadUShort_nid_postfix(stream, &error) + 1;
     if (error) return error;
     for (int type = 0; type < types; ++type) {
-        const std::int64_t typeTag = FT_Stream_ReadLong_nid_postfix(stream, &error);
+        const auto typeTag = static_cast<std::int64_t>(FT_Stream_ReadULong_nid_postfix(stream, &error));
         if (error) return error;
         const int subCount = FT_Stream_ReadUShort_nid_postfix(stream, &error);
         if (error) return error;

@@ -9,14 +9,18 @@ do not give shader identity. Overlap measures wall time, not causation.
 
 import argparse
 import bisect
+import errno
+import io
 import json
 import math
+import os
+import sys
 import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import run_report_summary
-from trace_digest import load_trace
+from trace_digest import frame_duration_ms, load_trace
 
 
 def union_ms(spans):
@@ -31,22 +35,24 @@ def union_ms(spans):
 def category(name):
     if name.endswith((".shader_compile_and_link", ".shader_compile")):
         return "compile"
-    if name == "Vulkan.GraphicsPipeline.create" or name.endswith(".pipeline_create"):
+    if name in ("Vulkan.GraphicsPipeline.create", "Vulkan.GraphicsPipelineLibrary",
+                "Vulkan.GraphicsPipelineLink") or name.endswith(".pipeline_create"):
         return "create"
-    if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild", "Vulkan.ComputePipeline"):
+    if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild",
+                "Vulkan.GraphicsPipeline.modules_and_state", "Vulkan.ComputePipeline"):
         return "prepare"
     if "wait" in name.lower() and any(word in name.lower() for word in ("shader", "pipeline")):
         return "wait"
     return None
 
 
-def analyze_stutter(trace, budget, jobs=(), report=None):
+def analyze_stutter(trace, budget, jobs=(), report=None, *, jobs_path=None):
     if not math.isfinite(budget) or budget <= 0:
         raise ValueError("expected a positive frame budget")
     frames = trace.frames(None)
     starts = [row[1] for row in frames]
     activity = defaultdict(lambda: defaultdict(list))
-    budget_us = budget * 1000
+    durations = [frame_duration_ms(left, right) for _, left, right, _ in frames]
     identities = defaultdict(list)
 
     def record(start, end, kind, shader=None):
@@ -57,7 +63,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
             begin, finish = max(start, left), min(end, right)
             if begin < finish:
                 spans = activity[i]
-                if right - left <= budget_us:
+                if durations[i] <= budget:
                     continue
                 spans[kind].append((begin, finish))
                 if shader is not None:
@@ -77,13 +83,18 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     queue = []
     hits = 0
     longest = {}
-    for job in jobs:
+    for index, job in enumerate(jobs, 1):
+        if not isinstance(job, dict):
+            raise ValueError(f"{jobs_path or 'jobs'}: job {index}: expected an object")
+        for field in ("shader", "queued_us", "start_us", "end_us", "cache"):
+            if field not in job:
+                raise ValueError(f"{jobs_path or 'jobs'}: job {index}: missing {field}")
         key = job["shader"]
         q, start, end = (job[k] for k in ("queued_us", "start_us", "end_us"))
         if (not isinstance(key, str) or not key or job["cache"] not in ("hit", "miss")
                 or not all(type(x) in (int, float) and math.isfinite(x) for x in (q, start, end))
                 or not q <= start <= end):
-            raise ValueError("invalid shader job")
+            raise ValueError(f"{jobs_path or 'jobs'}: job {index}: invalid shader job")
         if job["cache"] == "hit":
             hits += 1
             continue
@@ -96,11 +107,11 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         depth += delta
         peak = max(peak, depth)
     slow = []
-    for i, left, right, present in frames:
-        if right - left <= budget_us:
+    for i, _, _, present in frames:
+        if durations[i] <= budget:
             continue
         spans = activity.get(i, {})
-        slow.append(dict(present=present, frame_ms=(right - left) / 1000,
+        slow.append(dict(present=present, frame_ms=durations[i],
                          overlap_ms=union_ms([pair for values in spans.values() for pair in values]),
                          by_phase_ms={k: union_ms(v) for k, v in spans.items()},
                          shader_misses=Counter(identities[i])))
@@ -123,6 +134,32 @@ def read_report(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -134,23 +171,26 @@ def main():
     def analyze(path, jobs, report):
         records = read_report(jobs) if jobs else []
         if not isinstance(records, list):
-            raise ValueError("expected a JSON array of jobs")
+            raise ValueError(f"{jobs}: expected a JSON array of jobs")
         try:
-            trace = load_trace(path)
+            trace = load_trace(path, include_batches=False)
         except zlib.error as error:
             raise ValueError(f"{path}: invalid gzip data: {error}") from error
         return analyze_stutter(trace, args.budget_ms, records,
-                               read_report(report) if report else None)
+                               read_report(report) if report else None, jobs_path=jobs)
 
     try:
         result = {"first": analyze(args.trace, args.jobs, args.report)}
         if args.compare:
             result["second"] = analyze(args.compare, args.compare_jobs, args.compare_report)
+            for side, path in (("first", args.trace), ("second", args.compare)):
+                if not result[side]["frames"]:
+                    parser.error(f"{path} ({side} trace) has no complete frames; comparison deltas are not meaningful")
             result["slow_count_delta"] = len(result["second"]["slow"]) - len(result["first"]["slow"])
             result["overlap_delta_ms"] = result["second"]["slow_overlap_ms"] - result["first"]["slow_overlap_ms"]
         elif args.compare_jobs or args.compare_report:
             parser.error("comparison inputs require --compare")
-        print(json.dumps(result, indent=2))
+        write_stdout(json.dumps(result, indent=2) + "\n")
     except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

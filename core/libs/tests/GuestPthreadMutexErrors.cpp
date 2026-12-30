@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <stdexcept>
 #ifdef _WIN32
@@ -40,6 +41,20 @@ static bool Throws(Call call) {
         call();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Call>
+static bool Faults(const char* function, Call call) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
     }
     return false;
 }
@@ -112,6 +127,16 @@ static void CheckBadPointers(PthreadMutex* valid) {
         errno = 71;
         Require(scePthreadMutexUnlock(static_cast<PthreadMutex*>(pointer)) == SCE_KERNEL_ERROR_EFAULT && errno == 71);
         Require(pthread_mutex_unlock_nid_postfix(static_cast<PthreadMutex*>(pointer)) == 14 && errno == 71);
+        auto* const unreadableSlot = static_cast<PthreadMutex*>(pointer);
+        KernelTimespec deadline{4102444800LL, 0};
+        Require(Faults("scePthreadMutexLock", [&] { scePthreadMutexLock(unreadableSlot); }) && errno == 71);
+        Require(Faults("scePthreadMutexTrylock", [&] { scePthreadMutexTrylock(unreadableSlot); }) && errno == 71);
+        Require(Faults("scePthreadMutexTimedlock", [&] { scePthreadMutexTimedlock(unreadableSlot, 1000); }) && errno == 71);
+        Require(Faults("pthread_mutex_lock_nid_postfix", [&] { pthread_mutex_lock_nid_postfix(unreadableSlot); }) && errno == 71);
+        Require(Faults("pthread_mutex_trylock_nid_postfix", [&] { pthread_mutex_trylock_nid_postfix(unreadableSlot); }) && errno == 71);
+        Require(Faults("pthread_mutex_timedlock_nid_postfix", [&] { pthread_mutex_timedlock_nid_postfix(unreadableSlot, &deadline); }) && errno == 71);
+        Require(Faults("pthread_mutex_timedlock_nid_postfix", [&] { pthread_mutex_timedlock_nid_postfix(unreadableSlot, nullptr); }) && errno == 71);
+        Require(Faults("pthread_mutex_reltimedlock_np_nid_postfix", [&] { pthread_mutex_reltimedlock_np_nid_postfix(unreadableSlot, 1000); }) && errno == 71);
         PthreadMutex fresh = nullptr;
         Require(scePthreadMutexInit(&fresh, static_cast<const PthreadMutexattr*>(pointer), "unreadable attr") == SCE_KERNEL_ERROR_EFAULT && fresh == nullptr);
         Require(scePthreadMutexInit(static_cast<PthreadMutex*>(pointer), nullptr, "unwritable slot") == SCE_KERNEL_ERROR_EFAULT);
@@ -126,6 +151,18 @@ static void CheckBadPointers(PthreadMutex* valid) {
     Require(pthread_mutex_unlock_nid_postfix(readOnly + 1) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
     Require(scePthreadMutexUnlock(readOnly) == SCE_KERNEL_ERROR_EPERM && *readOnly == nullptr && errno == 71);
     Require(scePthreadMutexUnlock(readOnly + 1) == SCE_KERNEL_ERROR_EPERM && readOnly[1] == AdaptiveInitializer && errno == 71);
+    KernelTimespec deadline{4102444800LL, 0};
+    Require(scePthreadMutexLock(readOnly) == SCE_KERNEL_ERROR_EFAULT && *readOnly == nullptr && errno == 71);
+    Require(scePthreadMutexLock(readOnly + 1) == SCE_KERNEL_ERROR_EFAULT && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(scePthreadMutexTrylock(readOnly) == SCE_KERNEL_ERROR_EFAULT && *readOnly == nullptr && errno == 71);
+    Require(scePthreadMutexTimedlock(readOnly + 1, 1000) == SCE_KERNEL_ERROR_EFAULT && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(pthread_mutex_lock_nid_postfix(readOnly) == 14 && *readOnly == nullptr && errno == 71);
+    Require(pthread_mutex_lock_nid_postfix(readOnly + 1) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(pthread_mutex_trylock_nid_postfix(readOnly) == 14 && *readOnly == nullptr && errno == 71);
+    Require(pthread_mutex_timedlock_nid_postfix(readOnly + 1, &deadline) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(pthread_mutex_timedlock_nid_postfix(readOnly, nullptr) == 14 && *readOnly == nullptr && errno == 71);
+    Require(pthread_mutex_timedlock_nid_postfix(readOnly + 1, nullptr) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(pthread_mutex_reltimedlock_np_nid_postfix(readOnly, 1000) == 14 && *readOnly == nullptr && errno == 71);
     auto* const straddling = reinterpret_cast<PthreadMutex*>(static_cast<char*>(guard.Unreadable()) - sizeof(PthreadMutex) / 2);
     Require(scePthreadMutexUnlock(straddling) == SCE_KERNEL_ERROR_EFAULT && errno == 71);
     Require(pthread_mutex_unlock_nid_postfix(straddling) == 14 && errno == 71);
@@ -329,10 +366,13 @@ int main() {
     Require(scePthreadMutexattrSetprioceiling(nullptr, 300) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadMutexattrDestroy(nullptr) == SCE_KERNEL_ERROR_EINVAL);
 
-    Require(Throws([] { pthread_mutex_destroy_nid_postfix(nullptr); }));
-    Require(Throws([] { scePthreadMutexDestroy(nullptr); }));
-    Require(Throws([] { pthread_mutex_unlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_mutex_destroy_nid_postfix", [] { pthread_mutex_destroy_nid_postfix(nullptr); }));
+    Require(Faults("scePthreadMutexDestroy", [] { scePthreadMutexDestroy(nullptr); }));
+    Require(Faults("pthread_mutex_unlock_nid_postfix", [] { pthread_mutex_unlock_nid_postfix(nullptr); }));
     Require(Throws([] { scePthreadMutexUnlock(nullptr); }));
+    Require(Faults("pthread_mutex_lock_nid_postfix", [] { pthread_mutex_lock_nid_postfix(nullptr); }));
+    Require(Faults("scePthreadMutexInit", [] { scePthreadMutexInit(nullptr, nullptr, nullptr); }));
+    Require(Faults("scePthreadMutexSetspinloops", [] { scePthreadMutexSetspinloops(nullptr, 1); }));
 
     PthreadMutex unownedStatic = AdaptiveInitializer;
     Require(pthread_mutex_unlock_nid_postfix(&unownedStatic) == POSIX_EPERM && unownedStatic != AdaptiveInitializer);

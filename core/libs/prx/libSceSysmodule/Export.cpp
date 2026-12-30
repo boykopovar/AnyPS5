@@ -49,6 +49,14 @@ bool isMeasuredRejectedInternalId(const std::uint32_t id) {
     return id == 0x8000ffffu || id == 0x80ffff00u;
 }
 
+bool isMeasuredInvalidLoadedQueryId(const std::uint32_t id) {
+    return id == 0x80000081u || id == 0x800000ffu || id == 0x80000100u || id == 0x80000200u || id == 0x80001000u;
+}
+
+bool isMeasuredUnloadedLoadedQueryId(const std::uint32_t id) {
+    return id == kMeasuredInternalUnloadedModuleId || id == 0x800000c2u || id == 0x800000c5u;
+}
+
 bool isPublicModuleId(const std::uint16_t id) {
     return id < kPublicModuleLookup.size() && kPublicModuleLookup[id];
 }
@@ -58,8 +66,8 @@ bool isPs4ModuleId(const std::uint16_t id) {
     return ps4Process && std::binary_search(std::begin(kPs4ModuleIds), std::end(kPs4ModuleIds), id);
 }
 
-bool isAcceptedModuleId(const std::uint16_t id) {
-    return isPublicModuleId(id) || isPs4ModuleId(id);
+std::size_t publicModuleSlot(const std::uint16_t id) {
+    return isPublicModuleId(id) || isPs4ModuleId(id) ? moduleSlot(id) : kInvalidModuleSlot;
 }
 
 struct LoadedModuleState {
@@ -105,7 +113,7 @@ void writeLibcHandle(int* handle, int value) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(handle, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
+    if (!copied) GuestFault_nid_no_patch("sceSysmoduleMapLibcForLibkernel");
 }
 
 int loadLibcForLibkernel(const char* path, int* handle, KernelModule (*loader)(const char*)) {
@@ -159,9 +167,20 @@ std::string mappedFileName(const void* address) {
     static const auto query = reinterpret_cast<QueryFunction>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVirtualMemory")));
     if (query == nullptr) throw std::runtime_error("sceSysmoduleGetModuleInfoForUnwind: ntdll.dll has no NtQueryVirtualMemory");
     constexpr int memoryMappedFilenameInformation = 2;
-    std::vector<std::uint64_t> buffer((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
-    if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, buffer.data(), buffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
-    const auto* name = reinterpret_cast<const UNICODE_STRING*>(buffer.data());
+    constexpr LONG statusBufferOverflow = static_cast<LONG>(0x80000005L);
+    constexpr LONG statusBufferTooSmall = static_cast<LONG>(0xC0000023L);
+    constexpr LONG statusInfoLengthMismatch = static_cast<LONG>(0xC0000004L);
+    std::array<std::uint64_t, 512> stackBuffer;
+    const void* rawBuffer = stackBuffer.data();
+    std::vector<std::uint64_t> heapBuffer;
+    const LONG status = query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, stackBuffer.data(), stackBuffer.size() * sizeof(std::uint64_t), nullptr);
+    if (status < 0) {
+        if (status != statusBufferOverflow && status != statusBufferTooSmall && status != statusInfoLengthMismatch) return {};
+        heapBuffer.resize((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
+        if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, heapBuffer.data(), heapBuffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
+        rawBuffer = heapBuffer.data();
+    }
+    const auto* name = reinterpret_cast<const UNICODE_STRING*>(rawBuffer);
     const int characters = name->Length / sizeof(wchar_t);
     if (characters == 0) return {};
     const int bytes = WideCharToMultiByte(CP_ACP, 0, name->Buffer, characters, nullptr, 0, nullptr, nullptr);
@@ -209,7 +228,7 @@ bool fillModuleInfoForUnwind(std::uint64_t addr, ModuleInfoForUnwind* info) {
     if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
         return false;
     }
-    const auto path = mappedFileName(mbi.BaseAddress);
+    const auto path = (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED) ? mappedFileName(mbi.BaseAddress) : std::string{};
     const auto begin = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
     writeUnwindRegion(begin, mbi.RegionSize, path, info);
     ImageRegion region;
@@ -332,13 +351,9 @@ int APS5_VABI sceSysmoduleGetModuleHandleInternal(std::uint32_t id, std::int32_t
 }
 
 int APS5_VABI sceSysmoduleIsLoaded(std::uint16_t id) {
-    if (!isAcceptedModuleId(id)) {
-        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
-    }
-    const std::size_t slot = findModuleSlot(id);
+    const std::size_t slot = publicModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
-        return 0;
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
     std::lock_guard<std::mutex> lock(gMutex);
     if (gModules[slot].count < 1) {
@@ -348,13 +363,9 @@ int APS5_VABI sceSysmoduleIsLoaded(std::uint16_t id) {
 }
 
 int APS5_VABI sceSysmoduleLoadModule(std::uint16_t id) {
-    if (!isAcceptedModuleId(id)) {
-        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
-    }
-    const std::size_t slot = findModuleSlot(id);
+    const std::size_t slot = publicModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
-        return 0;
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
     std::lock_guard<std::mutex> lock(gMutex);
     incrementModuleLoadCount(slot);
@@ -387,13 +398,9 @@ int APS5_VABI sceSysmoduleLoadModuleInternalWithArg(std::uint32_t id, int argc, 
 }
 
 int APS5_VABI sceSysmoduleUnloadModule(std::uint16_t id) {
-    if (!isAcceptedModuleId(id)) {
-        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
-    }
-    const std::size_t slot = findModuleSlot(id);
+    const std::size_t slot = publicModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
-        return 0;
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
     std::lock_guard<std::mutex> lock(gMutex);
     return decrementModuleLoadCount(slot) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
@@ -464,10 +471,10 @@ int APS5_VABI sceSysmoduleIsLoadedInternal(std::uint32_t id) {
     }
     const std::size_t slot = findModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        if (id == kMeasuredInternalUnloadedModuleId) {
+        if (isMeasuredUnloadedLoadedQueryId(id)) {
             return SCE_SYSMODULE_ERROR_UNLOADED;
         }
-        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu) {
+        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu || isMeasuredInvalidLoadedQueryId(id)) {
             return SCE_SYSMODULE_ERROR_INVALID_VALUE;
         }
         throw std::runtime_error(std::string("sceSysmoduleIsLoadedInternal: unknown id ") + std::to_string(id));
@@ -526,7 +533,8 @@ KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, s
     KernelModule result = static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
     const auto attempt = [&](const char* root, const char* tier, const char* ext) {
         std::snprintf(path, sizeof(path), "/%s/%s/lib/%s.%s", root, tier, name.c_str(), ext);
-        result = sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
+        result = flags == 0x10000 ? sceKernelLoadStartModuleForSysmodule(path, args, argp, flags, nullptr, res)
+                                : sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
         return result > 0;
     };
     if (sandbox != nullptr &&
@@ -547,9 +555,7 @@ int APS5_VABI sceSysmoduleMapLibcForLibkernel(int* handle) {
         writable = guard.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle));
     }
     errno = savedErrno;
-    if (!writable) {
-        throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
-    }
+    if (!writable) GuestFault_nid_no_patch(__func__);
     bool preloaded;
     KernelModule (*loader)(const char*);
     const char* (*sandboxSource)();

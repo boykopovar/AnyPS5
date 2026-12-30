@@ -141,16 +141,6 @@ int APS5_VABI sceFreeTypeOtLibrarySetLcdFilterWeights_nid_no_patch() {
 }
 APS5_EXPORT("GiuNQjoj4fs", sceFreeTypeOtLibrarySetLcdFilterWeights_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtUnknown_C_PpdS5zris_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("C-PpdS5zris", sceFreeTypeOtUnknown_C_PpdS5zris_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_g8eLxL9VAhU_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("g8eLxL9VAhU", sceFreeTypeOtUnknown_g8eLxL9VAhU_nid_no_patch);
-
 int APS5_VABI sceFreeTypeOtOutlineGetBitmap_nid_no_patch(FreeType::GuestLibrary* library, FreeType::GuestOutline* outline,
                                                        const FreeType::GuestBitmap* bitmap) {
     return FreeTypeOutlineGetBitmap_nid_no_patch(library, outline, bitmap);
@@ -218,16 +208,6 @@ const char* APS5_VABI FT_Trace_Get_Name_nid_no_patch(int idx) {
     return nullptr;
 }
 APS5_EXPORT("64XMq6sDxUo", FT_Trace_Get_Name_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_4xG87W9dTSg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("4xG87W9dTSg", sceFreeTypeOtUnknown_4xG87W9dTSg_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_4_SScYDT5Pg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("4+SScYDT5Pg", sceFreeTypeOtUnknown_4_SScYDT5Pg_nid_no_patch);
 
 std::int64_t APS5_VABI FT_MulDiv_No_Round_nid_postfix(std::int64_t a, std::int64_t b, std::int64_t c) {
     return CheckedMulDiv(a, b, c, false, __func__);
@@ -371,6 +351,15 @@ void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t
     static_assert(sizeof(Fields) == 24 && offsetof(Fields, level) == 16 && offsetof(Fields, error) == 20);
     const Fields fields{base, limit, level, 0};
     if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) GuestFault_nid_no_patch(__func__);
+}
+
+int APS5_VABI ft_stub_set_char_sizes_nid_postfix(FreeType::GuestSizeRec* size, std::int64_t width, std::int64_t height,
+                                                std::uint32_t horiResolution, std::uint32_t vertResolution) {
+    return FreeTypeStubSetCharSizes_nid_no_patch(size, width, height, horiResolution, vertResolution);
+}
+
+int APS5_VABI ft_stub_set_pixel_sizes_nid_postfix(FreeType::GuestSizeRec* size, std::uint32_t width, std::uint32_t height) {
+    return FreeTypeStubSetPixelSizes_nid_no_patch(size, width, height);
 }
 
 }

@@ -1229,6 +1229,8 @@ int APS5_VABI sceNpGetAccountCountryA(int user_id, void* country_code) {
 
 int APS5_VABI sceNpGetAccountIdA(int user_id, uint64_t* account_id) {
     if (user_id == USER_SERVICE_USER_ID_INVALID || !account_id) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    constexpr uint64_t noAccount = 0;
+    CopyGuestOut(account_id, &noAccount, sizeof(noAccount));
     return SCE_NP_ERROR_SIGNED_OUT;
 }
 
@@ -1364,10 +1366,14 @@ int APS5_VABI sceNpSetContentRestriction(const NpContentRestriction* restriction
         const void* ageRestrictions;
     };
     if (!restriction) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    const auto* fields = reinterpret_cast<const Fields*>(restriction);
-    if (fields->size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
-    if (fields->defaultAgeRestriction < 0 || fields->ageRestrictionCount < 0 || fields->ageRestrictionCount > 0x100) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    if (fields->ageRestrictionCount > 0 && !fields->ageRestrictions) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::uint64_t size = 0;
+    if (!CopyGuestIn(&size, restriction, sizeof(size))) GuestFault_nid_no_patch(__func__);
+    if (size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
+    Fields fields{};
+    if (!CopyGuestIn(&fields, restriction, sizeof(fields))) GuestFault_nid_no_patch(__func__);
+    if (fields.size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
+    if (fields.defaultAgeRestriction < 0 || fields.ageRestrictionCount < 0 || fields.ageRestrictionCount > 0x100) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (fields.ageRestrictionCount > 0 && !fields.ageRestrictions) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

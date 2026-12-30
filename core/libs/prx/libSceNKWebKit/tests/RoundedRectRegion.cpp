@@ -15,7 +15,20 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -213,19 +226,20 @@ static void TestZeroStepAndGuestPointers() {
     }
     Require(threwUnreadable && errno == 73);
 
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(pages != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(mapped != MAP_FAILED);
     auto* pages = static_cast<unsigned char*>(mapped);
-    Require(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
 #endif
 
-    const auto* straddling = reinterpret_cast<const WebCore::RoundedRect*>(pages + 4096 - 16);
+    const auto* straddling = reinterpret_cast<const WebCore::RoundedRect*>(pages + pageSize - 16);
     errno = 79;
     bool threwStraddling = false;
     try {
@@ -235,12 +249,12 @@ static void TestZeroStepAndGuestPointers() {
     }
     Require(threwStraddling && errno == 79);
 
-    unsigned char* atEnd = pages + 4096 - sizeof(WebCore::RoundedRect);
+    unsigned char* atEnd = pages + pageSize - sizeof(WebCore::RoundedRect);
     std::memcpy(atEnd, &rounded, sizeof(rounded));
 #ifdef _WIN32
-    Require(VirtualProtect(pages, 4096, PAGE_READONLY, &previous) != 0);
+    Require(VirtualProtect(pages, pageSize, PAGE_READONLY, &previous) != 0);
 #else
-    Require(mprotect(pages, 4096, PROT_READ) == 0);
+    Require(mprotect(pages, pageSize, PROT_READ) == 0);
 #endif
     errno = 83;
     const WebCore::Region fromReadOnly = _ZN7WebCore19approximateAsRegionERKNS_11RoundedRectEj(
@@ -251,7 +265,7 @@ static void TestZeroStepAndGuestPointers() {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, pageSize * 2) == 0);
 #endif
 }
 

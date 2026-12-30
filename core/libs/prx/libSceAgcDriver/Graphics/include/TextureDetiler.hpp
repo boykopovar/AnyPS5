@@ -59,12 +59,8 @@ namespace AgcDriver::Graphics {
         void DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, const DetileWindow& window = {});
         void DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack = TextureRepack::Float10_11_11);
         static VkFormat ImageElementFormat(std::uint32_t elementBytes);
-        static bool UsesWordGroups(bool wordGroupsFaulty, std::uint32_t elementBytes, bool equation, bool retile, bool image);
-        struct WordGroupProbeResult {
-            std::uint32_t mismatches = 0;
-            std::uint32_t compared = 0;
-        };
-        static WordGroupProbeResult ProbeWordGroups(const Context& context);
+        static bool MovesWholeWords(std::uint32_t elementBytes, bool equation, bool retile, bool image);
+        static void SubmitStartupMove(const Context& context);
         // Recycles the descriptor sets of the previous batch; call before recording a new command batch.
         void BeginBatch();
         void DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask, std::uint64_t cmaskOffset, std::size_t cmaskBytes, VkImageView view, std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, const std::array<std::uint32_t, 2>& clearWords, bool write, std::uint32_t slice = 0);
@@ -96,6 +92,7 @@ namespace AgcDriver::Graphics {
         VkDescriptorSet allocateSet(bool image = false);
         VkDescriptorSet allocateFrom(DescriptorRing& ring, VkDescriptorSetLayout layout, const std::vector<VkDescriptorPoolSize>& sizes, const char* createWhat, const char* allocateWhat, const char* resetWhat);
         void resetRing(DescriptorRing& ring, const char* resetWhat);
+        bool releaseMemory(const char* what) const;
         void checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const;
 
         const Context context;
@@ -105,7 +102,7 @@ namespace AgcDriver::Graphics {
         VkPipeline bc1DecodePipeline = VK_NULL_HANDLE;
         std::vector<std::pair<std::uint32_t, VkPipeline>> pipelines;
         std::vector<std::pair<std::uint32_t, GcnTileGeometry>> gcnGeometries;
-        std::uint32_t layerBankXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer);
+        std::uint32_t surfaceXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer, std::uint32_t pipeBankXor);
         DescriptorRing descriptorSets;
         VkDescriptorSetLayout cmaskDescriptorLayout = VK_NULL_HANDLE;
         VkPipelineLayout cmaskPipelineLayout = VK_NULL_HANDLE;

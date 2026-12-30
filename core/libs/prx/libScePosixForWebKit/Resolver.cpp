@@ -1,5 +1,6 @@
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libSceNet/include/Net.hpp"
+#include "common/DnsOverride.hpp"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -90,6 +91,8 @@ constexpr ServiceRecord Services[]{
 
 constexpr std::size_t MaxDomainNameSize = 1025;
 constexpr std::size_t HostEntryAlignment = 8;
+constexpr std::size_t NameInfoAddressCapacity = 520;
+constexpr std::size_t NameInfoHostCapacity = 1025;
 constexpr std::size_t ServiceNameSize = 11;
 constexpr std::size_t ServiceAliasSize = 9;
 constexpr std::size_t ServiceProtocolSize = 5;
@@ -280,15 +283,16 @@ GuestResolver::HostEntry* ResolveHost(const char* name) {
     try {
         std::string nameCopy;
         if (!CopyResolverString(name, nameCopy)) APS5_INVALID_ARG_EX;
-        name = nameCopy.c_str();
+        const char* localName = nameCopy.c_str();
         std::array<unsigned char, 4> numericAddress{};
         char* numericAliases[]{nullptr};
         char* numericAddresses[]{reinterpret_cast<char*>(numericAddress.data()), nullptr};
-        hostent nativeEntry{const_cast<char*>(name), numericAliases, AF_INET, 4, numericAddresses};
+        hostent nativeEntry{const_cast<char*>(localName), numericAliases, AF_INET, 4, numericAddresses};
         hostent* native = &nativeEntry;
-        const bool numeric = NumericAddress(name, numericAddress);
+        bool numeric = NumericAddress(localName, numericAddress);
+        if (!numeric && DnsOverride::LookupOverride(localName, numericAddress)) numeric = true;
 #ifdef _WIN32
-        if (!numeric) native = ::gethostbyname(name);
+        if (!numeric) native = ::gethostbyname(localName);
         if (!native) {
             const auto error = WSAGetLastError();
             *sceNetErrnoLoc() = error == WSAHOST_NOT_FOUND ? 1 : error == WSATRY_AGAIN ? 2 : error == WSANO_DATA ? 4 : 3;
@@ -300,14 +304,14 @@ GuestResolver::HostEntry* ResolveHost(const char* name) {
         int error = 0;
         if (!numeric) {
 #ifdef __APPLE__
-            native = ::gethostbyname(name);
+            native = ::gethostbyname(localName);
             if (native == nullptr) {
                 hostError = h_errno;
                 error = hostError == TRY_AGAIN ? EAGAIN : 0;
             }
 #else
             buffer.resize(1024);
-            while ((error = ::gethostbyname_r(name, &nativeEntry, buffer.data(), buffer.size(), &native, &hostError)) == ERANGE)
+            while ((error = ::gethostbyname_r(localName, &nativeEntry, buffer.data(), buffer.size(), &native, &hostError)) == ERANGE)
                 buffer.resize(buffer.size() * 2);
 #endif
         }
@@ -496,21 +500,40 @@ bool FormatOverflows(char* out, std::size_t size) {
     return true;
 }
 
+std::size_t NameInfoWriteCapacity(std::size_t hostLength) {
+    return hostLength > NameInfoHostCapacity ? NameInfoHostCapacity : hostLength;
+}
+
+bool CopyNameInfoGuest(void* destination, const void* source, std::size_t bytes) {
+    const SavedErrno savedErrno;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+void StoreNameInfoGuest(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return;
+    if (!GuestWritable_nid_no_patch(destination, bytes)) GuestFault_nid_no_patch("getnameinfo_nid_postfix");
+    const SavedErrno savedErrno;
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch("getnameinfo_nid_postfix");
+}
+
 int HexName(const unsigned char* bytes, std::size_t size, char* host, std::size_t hostLength) {
     if (!host) NullHostName();
     char* out = host;
     *out = '\0';
+    std::size_t remaining = NameInfoWriteCapacity(hostLength);
     for (std::size_t index = 0; index < size; ++index) {
         if (FormatOverflows(out, hostLength)) {
             *host = '\0';
             return 6;
         }
-        const int written = std::snprintf(out, hostLength, "%s%02x", index ? ":" : "", bytes[index]);
-        if (written < 0 || static_cast<std::size_t>(written) >= hostLength) {
+        const int written = std::snprintf(out, remaining, "%s%02x", index ? ":" : "", bytes[index]);
+        if (written < 0 || remaining == 0 || static_cast<std::size_t>(written) >= remaining ||
+            static_cast<std::size_t>(written) >= hostLength) {
             *host = '\0';
             return 6;
         }
         out += written;
+        remaining -= static_cast<std::size_t>(written);
         hostLength -= static_cast<std::size_t>(written);
     }
     return 0;
@@ -524,7 +547,7 @@ int LinkName(const unsigned char* address, char* host, std::size_t hostLength) {
     if (!nameLength && !addressLength && !selectorLength) {
         if (!host) NullHostName();
         if (FormatOverflows(host, hostLength)) return 6;
-        const int written = std::snprintf(host, hostLength, "link#%d", index);
+        const int written = std::snprintf(host, NameInfoWriteCapacity(hostLength), "link#%d", index);
         if (static_cast<std::size_t>(written) >= hostLength) {
             *host = '\0';
             return 6;
@@ -595,6 +618,8 @@ int APS5_VABI scePosixForWebKit_gethostbyname_r(const char* name, GuestResolver:
     WriteResolverValue(hostError, error);
     return error == -1 && errno != 0 ? errno : -1;
 }
+
+APS5_EXPORT("dt8ermYp-Wc", scePosixForWebKit_gethostbyname_r);
 
 GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* guestName, const char* guestProtocol) {
     if (!guestName) return nullptr;
@@ -682,36 +707,49 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     } catch (const std::bad_alloc&) {
         return 6;
     }
-    if (node) node = nodeCopy.c_str();
-    if (service) service = serviceCopy.c_str();
+    const char* localNode = node ? nodeCopy.c_str() : nullptr;
+    const char* localService = service ? serviceCopy.c_str() : nullptr;
     std::uint32_t port = 0;
-    const bool numericService = service && NumericService(service, port);
+    const bool numericService = localService && NumericService(localService, port);
     if (numericService && port > std::numeric_limits<std::uint16_t>::max()) return 9;
-    if (service && !numericService && hints && (hints->flags & 8)) return 8;
+    if (localService && !numericService && hints && (hints->flags & 8)) return 8;
     const char* numericName = nullptr;
     std::array<unsigned char, 4> v4{};
     std::array<char, INET6_ADDRSTRLEN> normalized{};
     const bool mapped = nativeHints.ai_family == AF_INET6 && (nativeHints.ai_flags & AI_V4MAPPED);
-    const bool numericV4 = node && (nativeHints.ai_family != AF_INET6 || mapped) &&
-        NumericAddress(node, v4) && (mapped || !std::strpbrk(node, " \t\n\r\f\v"));
-    const bool invalidNumericHost = node && (nativeHints.ai_flags & AI_NUMERICHOST) && !numericV4 && !std::strchr(node, ':');
+    const bool numericV4 = localNode && (nativeHints.ai_family != AF_INET6 || mapped) &&
+        NumericAddress(localNode, v4) && (mapped || !std::strpbrk(localNode, " \t\n\r\f\v"));
+    const bool invalidNumericHost = localNode && (nativeHints.ai_flags & AI_NUMERICHOST) && !numericV4 && !std::strchr(localNode, ':');
     if (numericV4) {
-        if (nativeHints.ai_flags & AI_CANONNAME) numericName = node;
+        if (nativeHints.ai_flags & AI_CANONNAME) numericName = localNode;
         std::snprintf(normalized.data(), normalized.size(), "%s%d.%d.%d.%d", mapped ? "::ffff:" : "", v4[0], v4[1], v4[2], v4[3]);
-        node = normalized.data();
+        localNode = normalized.data();
         nativeHints.ai_flags |= AI_NUMERICHOST;
         nativeHints.ai_flags &= ~(AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL);
-    } else if (node && hints && (hints->flags & 2)) {
+    } else if (localNode && hints && (hints->flags & 2)) {
         std::array<unsigned char, 16> v6{};
-        const char* scope = std::strchr(node, '%');
-        const std::size_t length = scope ? static_cast<std::size_t>(scope - node) : std::strlen(node);
+        const char* scope = std::strchr(localNode, '%');
+        const std::size_t length = scope ? static_cast<std::size_t>(scope - localNode) : std::strlen(localNode);
         std::array<char, 64> address{};
         bool numericV6 = false;
         if (length < address.size()) {
-            std::memcpy(address.data(), node, length);
+            std::memcpy(address.data(), localNode, length);
             numericV6 = inet_pton(AF_INET6, address.data(), v6.data()) == 1;
         }
-        if ((hints->flags & 4) || numericV6) numericName = node;
+        if ((hints->flags & 4) || numericV6) numericName = localNode;
+    }
+    std::array<char, 16> overriddenNode{};
+    const char* queryNode = localNode;
+    bool overriddenFamilyMissing = false;
+    if (localNode && !(hints && (hints->flags & 4))) {
+        DnsOverride::Address overridden{};
+        if (DnsOverride::LookupOverride(localNode, overridden)) {
+            std::snprintf(overriddenNode.data(), overriddenNode.size(), "%u.%u.%u.%u",
+                overridden[0], overridden[1], overridden[2], overridden[3]);
+            queryNode = overriddenNode.data();
+            numericName = localNode;
+            overriddenFamilyMissing = nativeHints.ai_family == AF_INET6 && !mapped;
+        }
     }
     std::array<addrinfo, 2> queries{nativeHints, nativeHints};
     std::size_t queryCount = 1;
@@ -738,11 +776,11 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     for (std::size_t query = 0; query < queryCount; ++query) {
         std::array<char, 6> numericPort{};
         const char* nativeService = nullptr;
-        if (service) {
+        if (localService) {
             auto resolvedPort = static_cast<std::uint16_t>(port);
             if (!numericService) {
                 try {
-                    if (!NamedServicePort(service, queries[query].ai_protocol, resolvedPort)) {
+                    if (!NamedServicePort(localService, queries[query].ai_protocol, resolvedPort)) {
                         lookupFailure = 9;
                         continue;
                     }
@@ -757,9 +795,9 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
             nativeService = numericPort.data();
             queries[query].ai_flags |= AI_NUMERICSERV;
         }
-        if (invalidNumericHost) { failure = 8; break; }
+        if (invalidNumericHost || overriddenFamilyMissing) { failure = 8; break; }
         addrinfo* native = nullptr;
-        const auto error = ::getaddrinfo(node, nativeService, &queries[query], &native);
+        const auto error = ::getaddrinfo(queryNode, nativeService, &queries[query], &native);
         if (error) {
             if (error == EAI_SERVICE) { lookupFailure = 9; continue; }
             failure = GuestError(error);
@@ -816,12 +854,48 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
 int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     char* host, std::size_t hostLength, char* service, std::size_t serviceLength, int flags) {
     if (!address) return 4;
-    const auto* bytes = static_cast<const unsigned char*>(address);
+    std::array<unsigned char, NameInfoAddressCapacity> addressBytes{};
+    if (!CopyNameInfoGuest(addressBytes.data(), address, 2)) GuestFault_nid_no_patch(__func__);
+    const auto* bytes = addressBytes.data();
     sockaddr_storage native{};
     socklen_t nativeLength;
     bool numericHost = (flags & 2) != 0;
+    const auto publishHost = [&](const char* staged, std::size_t bytesWritten) {
+        if (!host || bytesWritten == 0) return;
+        StoreNameInfoGuest(host, staged, bytesWritten);
+    };
+    const auto finishLocalName = [&](int ( *format)(const unsigned char*, char*, std::size_t)) {
+        if (service && serviceLength) {
+            const char nul = 0;
+            StoreNameInfoGuest(service, &nul, 1);
+        }
+        if (!host) return format(bytes, host, hostLength);
+        const bool localNoWrite = format == LocalName && (!hostLength || bytes[0] == 1);
+        if (localNoWrite) return format(bytes, host, hostLength);
+        std::array<char, NameInfoHostCapacity> staged{};
+        const std::size_t stagedBytes = hostLength == 0 ? 1 :
+            (hostLength > NameInfoHostCapacity ? NameInfoHostCapacity : hostLength);
+        if (hostLength != 0 && hostLength <= NameInfoHostCapacity &&
+            !CopyNameInfoGuest(staged.data(), host, stagedBytes)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        const int result = format(bytes, staged.data(), hostLength);
+        if (result == 5) return result;
+        if (hostLength == 0) {
+            if (result != 0 || format == LinkName) publishHost(staged.data(), 1);
+            return result;
+        }
+        if (hostLength <= NameInfoHostCapacity) {
+            publishHost(staged.data(), stagedBytes);
+            return result;
+        }
+        if (result == 6) publishHost(staged.data(), 1);
+        else if (result == 0) publishHost(staged.data(), std::strlen(staged.data()) + 1);
+        return result;
+    };
     if (bytes[1] == 2) {
         if (length != 16) return 4;
+        if (!CopyNameInfoGuest(addressBytes.data(), address, 16)) GuestFault_nid_no_patch(__func__);
         auto& v4 = reinterpret_cast<sockaddr_in&>(native);
         v4.sin_family = AF_INET;
         std::memcpy(&v4.sin_port, bytes + 2, 2);
@@ -831,6 +905,7 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
         nativeLength = sizeof(v4);
     } else if (bytes[1] == 28) {
         if (length != 28) return 4;
+        if (!CopyNameInfoGuest(addressBytes.data(), address, 28)) GuestFault_nid_no_patch(__func__);
         auto& v6 = reinterpret_cast<sockaddr_in6&>(native);
         v6.sin6_family = AF_INET6;
         std::memcpy(&v6.sin6_port, bytes + 2, 2);
@@ -843,12 +918,24 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
         nativeLength = sizeof(v6);
     } else if (bytes[1] == 1) {
         if (length > 106 || length <= 2) return 4;
-        if (service && serviceLength) *service = '\0';
-        return LocalName(bytes, host, hostLength);
+        const std::size_t needed = bytes[0] < 2 ? 2 : bytes[0];
+        if (!CopyNameInfoGuest(addressBytes.data(), address, needed)) GuestFault_nid_no_patch(__func__);
+        return finishLocalName(LocalName);
     } else if (bytes[1] == 18) {
         if (length <= 8) return 4;
-        if (service && serviceLength) *service = '\0';
-        return LinkName(bytes, host, hostLength);
+        if (!CopyNameInfoGuest(addressBytes.data(), address, 8)) GuestFault_nid_no_patch(__func__);
+        const unsigned type = bytes[4], nameLength = bytes[5], addressLength = bytes[6], selectorLength = bytes[7];
+        std::size_t needed = 8;
+        if (nameLength && !addressLength) needed = 8 + nameLength;
+        else if (nameLength || addressLength || selectorLength) {
+            if (type == 0x90) {
+                if (addressLength >= 8) needed = 8 + nameLength + 8;
+            } else {
+                needed = 8 + nameLength + addressLength;
+            }
+        }
+        if (needed > 8 && !CopyNameInfoGuest(addressBytes.data(), address, needed)) GuestFault_nid_no_patch(__func__);
+        return finishLocalName(LinkName);
     } else {
         return 5;
     }
@@ -883,13 +970,13 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     if (wantService) {
         const auto size = std::strlen(resolvedService) + 1;
         if (size > serviceLength) return 6;
-        std::memcpy(service, resolvedService, size);
+        StoreNameInfoGuest(service, resolvedService, size);
     }
     if (!wantHost) return 0;
     if (numeric && (flags & 4)) return 8;
     const auto size = std::strlen(resolvedHost) + 1;
     if (size <= hostLength) {
-        std::memcpy(host, resolvedHost, size);
+        StoreNameInfoGuest(host, resolvedHost, size);
         return 0;
     }
     if (!numeric) return 6;
@@ -900,8 +987,10 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     }
     const auto addressSize = std::strcspn(resolvedHost, "%") + 1;
     if (addressSize < size && addressSize <= hostLength) {
-        std::memcpy(host, resolvedHost, addressSize - 1);
-        host[addressSize - 1] = '\0';
+        char truncated[NI_MAXHOST]{};
+        std::memcpy(truncated, resolvedHost, addressSize - 1);
+        truncated[addressSize - 1] = '\0';
+        StoreNameInfoGuest(host, truncated, addressSize);
     }
     return 14;
 }

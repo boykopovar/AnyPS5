@@ -62,7 +62,7 @@ void TestUserHandleLifecycleAndBounds() {
         Require(scePadGetControllerBusType(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadGetJackState(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadGetContainerIdInformation(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
-        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadGetControllerBusType(invalidHandle, &busType) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadGetJackState(invalidHandle, &jack) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadGetContainerIdInformation(invalidHandle, &container) == PAD_ERROR_INVALID_HANDLE);
@@ -93,15 +93,15 @@ void TestUserHandleLifecycleAndBounds() {
     Require(scePadClose_nid_postfix(secondHandle) == PAD_OK);
     Require(!scePadIsValidHandle(secondHandle, PAD_PORT_TYPE_STANDARD));
     Require(scePadGetHandle(secondUserId, PAD_PORT_TYPE_STANDARD, 0) == deviceNoHandle);
-    Require(scePadClose_nid_postfix(secondHandle) == PAD_OK);
+    Require(scePadClose_nid_postfix(secondHandle) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadGetControllerBusType(secondHandle, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadGetControllerBusType(secondHandle, &busType) == deviceNotConnected);
+    Require(scePadGetControllerBusType(secondHandle, &busType) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadGetJackState(secondHandle, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadGetJackState(secondHandle, &jack) == deviceNotConnected);
+    Require(scePadGetJackState(secondHandle, &jack) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadGetContainerIdInformation(secondHandle, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadGetContainerIdInformation(secondHandle, &container) == deviceNotConnected);
+    Require(scePadGetContainerIdInformation(secondHandle, &container) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetVibration(secondHandle, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadSetVibration(secondHandle, &vibration) == PAD_OK);
+    Require(scePadSetVibration(secondHandle, &vibration) == PAD_ERROR_INVALID_HANDLE);
 
     const int specialHandle = scePadOpen_nid_postfix(initialUserId, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
     Require(specialHandle >= PAD_SPECIAL_HANDLE);
@@ -113,9 +113,9 @@ void TestUserHandleLifecycleAndBounds() {
 
     Require(scePadClose_nid_postfix(initialHandle) == PAD_OK);
     Require(!scePadIsValidHandle(initialHandle, PAD_PORT_TYPE_STANDARD));
-    Require(scePadClose_nid_postfix(initialHandle) == PAD_OK);
+    Require(scePadClose_nid_postfix(initialHandle) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadGetControllerBusType(initialHandle, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadGetControllerBusType(initialHandle, &busType) == PAD_OK);
+    Require(scePadGetControllerBusType(initialHandle, &busType) == PAD_ERROR_INVALID_HANDLE);
 }
 
 } // namespace

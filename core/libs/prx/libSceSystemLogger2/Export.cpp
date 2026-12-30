@@ -150,7 +150,7 @@ int APS5_VABI sceSystemLogger2GetTimestamp(SceSystemLogger2Timestamp* timestamp)
     const GuestArena::HostWrite guard(timestamp, sizeof(value));
     const bool copied = guard.Open() && GuestWritable_nid_no_patch(timestamp, sizeof(value)) &&
         GuestCopyOut_nid_no_patch(timestamp, &value, sizeof(value));
-    if (!copied) return INVALID_ARGUMENT;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

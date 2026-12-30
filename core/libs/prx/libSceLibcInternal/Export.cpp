@@ -51,6 +51,135 @@ Slot MessagesSlot(const void* self, Slot GuestLocale::MessagesVtable::*member, c
     return slot;
 }
 
+struct CStrftimeNames {
+    std::string amPm;
+    std::string abbreviatedDays;
+    std::string fullDays;
+    std::string abbreviatedMonths;
+    std::string fullMonths;
+    std::string dateTimeFormat;
+    std::string dateFormat;
+    std::string timeFormat;
+    std::string timeFormatAmPm;
+    std::string eraDateTimeFormat;
+    std::string eraDateFormat;
+    std::string eraTimeFormat;
+    std::string eraTimeFormatAmPm;
+};
+
+std::string CStrftimeCopyFormat(const char* format) {
+    std::string source;
+    const auto base = reinterpret_cast<std::uintptr_t>(format);
+    constexpr std::size_t PageBytes = 0x1000;
+    char chunk[PageBytes];
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) throw std::invalid_argument("_CStrftime: unreadable format");
+        const std::uintptr_t current = base + offset;
+        const std::size_t pageRemaining = PageBytes - static_cast<std::size_t>(current % PageBytes);
+        if (GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), pageRemaining)) {
+            if (const auto* end = static_cast<const char*>(std::memchr(chunk, 0, pageRemaining))) {
+                source.append(chunk, static_cast<std::size_t>(end - chunk));
+                return source;
+            }
+            source.append(chunk, pageRemaining);
+            offset += pageRemaining;
+            continue;
+        }
+        for (std::size_t index = 0; index < pageRemaining; ++index) {
+            char value = 0;
+            if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(current + index), 1)) throw std::invalid_argument("_CStrftime: unreadable format");
+            if (value == 0) return source;
+            source.push_back(value);
+        }
+        offset += pageRemaining;
+    }
+}
+
+std::string CStrftimeTableField(const std::string& table, int index) {
+    if (table.empty()) return {};
+    const char separator = table[0];
+    std::size_t start = 1;
+    for (; index > 0; --index) {
+        const std::size_t next = table.find(separator, start);
+        if (next == std::string::npos) return {};
+        start = next + 1;
+    }
+    const std::size_t end = table.find(separator, start);
+    return table.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+void CStrftimeAppendLiteral(std::string& destination, const std::string& text) {
+    for (const char value : text) {
+        if (value == '%') destination.append("%%");
+        else destination.push_back(value);
+    }
+}
+
+CStrftimeNames CStrftimeCopyNames(const GuestLocale::TimeInfo* names) {
+    if (names == nullptr) throw std::invalid_argument("_CStrftime: unreadable time information");
+    GuestLocale::TimeInfo local{};
+    if (!GuestCopyIn_nid_no_patch(&local, names, sizeof(local))) throw std::invalid_argument("_CStrftime: unreadable time information");
+    if (local.amPm == nullptr || local.abbreviatedDays == nullptr || local.fullDays == nullptr || local.abbreviatedMonths == nullptr || local.fullMonths == nullptr ||
+        local.dateTimeFormat == nullptr || local.dateFormat == nullptr || local.timeFormat == nullptr || local.timeFormatAmPm == nullptr ||
+        local.eraDateTimeFormat == nullptr || local.eraDateFormat == nullptr || local.eraTimeFormat == nullptr || local.eraTimeFormatAmPm == nullptr)
+        throw std::invalid_argument("_CStrftime: unreadable time information");
+    return {CStrftimeCopyFormat(local.amPm), CStrftimeCopyFormat(local.abbreviatedDays), CStrftimeCopyFormat(local.fullDays), CStrftimeCopyFormat(local.abbreviatedMonths),
+        CStrftimeCopyFormat(local.fullMonths), CStrftimeCopyFormat(local.dateTimeFormat), CStrftimeCopyFormat(local.dateFormat), CStrftimeCopyFormat(local.timeFormat),
+        CStrftimeCopyFormat(local.timeFormatAmPm), CStrftimeCopyFormat(local.eraDateTimeFormat), CStrftimeCopyFormat(local.eraDateFormat), CStrftimeCopyFormat(local.eraTimeFormat),
+        CStrftimeCopyFormat(local.eraTimeFormatAmPm)};
+}
+
+void CStrftimeExpand(std::string& rewritten, const std::string& format, const CStrftimeNames& names, const GuestTm& time, int depth) {
+    if (depth > 8) throw std::invalid_argument("_CStrftime: a time information pattern is nested too deeply");
+    for (std::size_t index = 0; index < format.size(); ++index) {
+        if (format[index] != '%') {
+            rewritten.push_back(format[index]);
+            continue;
+        }
+        if (index + 1 == format.size()) {
+            rewritten.append("%%");
+            continue;
+        }
+        std::size_t conversion = index + 1;
+        const bool era = format[conversion] == 'E';
+        if (format[conversion] == 'E' || format[conversion] == 'O') {
+            if (conversion + 1 == format.size()) {
+                rewritten.append(format, index, std::string::npos);
+                break;
+            }
+            ++conversion;
+        }
+        const char code = format[conversion];
+        if (code == 'c' || code == 'x' || code == 'X' || code == 'r') {
+            const int field = code == 'c' ? 0 : code == 'x' ? 1 : code == 'X' ? 2 : 3;
+            const std::string& pattern = code == 'c' ? (era ? names.eraDateTimeFormat : names.dateTimeFormat) :
+                code == 'x' ? (era ? names.eraDateFormat : names.dateFormat) :
+                code == 'X' ? (era ? names.eraTimeFormat : names.timeFormat) :
+                (era ? names.eraTimeFormatAmPm : names.timeFormatAmPm);
+            CStrftimeExpand(rewritten, CStrftimeTableField(pattern, field), names, time, depth + 1);
+        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.abbreviatedDays, static_cast<int>(static_cast<unsigned>(time.tm_wday) * 2u)));
+        else if (code == 'A') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.fullDays, static_cast<int>(static_cast<unsigned>(time.tm_wday) * 2u + 1u)));
+        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.abbreviatedMonths, static_cast<int>(static_cast<unsigned>(time.tm_mon) * 2u)));
+        else if (code == 'B') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.fullMonths, static_cast<int>(static_cast<unsigned>(time.tm_mon) * 2u + 1u)));
+        else if (code == 'p') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.amPm, time.tm_hour < 12 ? 0 : 1));
+        else rewritten.append(format, index, conversion - index + 1);
+        index = conversion;
+    }
+}
+
+std::string CStrftimeFormat(const char* format, const GuestLocale::TimeInfo* names, const GuestTm* time) {
+    if (time == nullptr) throw std::invalid_argument("strftime: null time");
+    GuestTm local{};
+    if (!GuestCopyIn_nid_no_patch(&local, time, sizeof(local))) throw std::invalid_argument("strftime: unreadable time");
+    const CStrftimeNames table = CStrftimeCopyNames(names);
+    const std::string source = format == nullptr ? CStrftimeTableField(table.dateTimeFormat, 0) : CStrftimeCopyFormat(format);
+    std::string rewritten;
+    rewritten.reserve(source.size());
+    CStrftimeExpand(rewritten, source, table, local, 0);
+    return rewritten;
+}
+
 }
 
 extern "C" {
@@ -184,6 +313,8 @@ APS5_EXPORT("9HILqEoh24E", sceLibcInternalPending4_109_nid_no_patch);
 
 [[noreturn]] void APS5_VABI sceLibcInternalPending4_123_nid_no_patch(const char* message, const GuestLocale::String* path1,
     const GuestLocale::String* path2, LibcException::ErrorCode code) {
+    if (message == nullptr || path1 == nullptr || path2 == nullptr || code.category == nullptr)
+        GuestFault_nid_no_patch(__func__);
     FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 APS5_EXPORT("Wut42WAe7Rw", sceLibcInternalPending4_123_nid_no_patch);
@@ -472,8 +603,9 @@ int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
     return 0;
 }
 
-size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time) {
-    return strftime_nid_postfix(destination, count, format, time);
+size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time, const GuestLocale::TimeInfo* names) {
+    const std::string formatText = CStrftimeFormat(format, names, time);
+    return strftime_nid_no_patch(destination, count, formatText.c_str(), time);
 }
 
 size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count) {
@@ -496,12 +628,13 @@ int APS5_VABI _Closreg_nid_postfix() {
 int APS5_VABI _Daysto_nid_postfix(int year, int month) {
     static constexpr short DaysBeforeMonth[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
     static constexpr short LeapDaysBeforeMonth[12] = {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335};
-    if (month < 0 || month >= 12) throw std::out_of_range("_Daysto: the month index is outside the twelve-entry tables");
     const auto bits = static_cast<std::uint32_t>(year);
     std::uint32_t leapDays = 0;
     if (year > 0) leapDays = (bits - 1u) >> 2;
     else if (year <= -4) leapDays = ((4u - bits) >> 2) + 1u;
     const bool common = (bits & 3u) != 0 || year == 0;
+    if (!common && (month == -1 || month == 12)) return static_cast<int>(leapDays);
+    if (month < 0 || month >= 12) throw std::out_of_range("_Daysto: the month index is outside the twelve-entry tables");
     return static_cast<int>(leapDays + static_cast<std::uint32_t>(common ? DaysBeforeMonth[month] : LeapDaysBeforeMonth[month]));
 }
 

@@ -464,6 +464,43 @@ void CheckUniformIndirectRecords(bool bufferBackedPixelLds) {
     if (bufferBackedPixelLds) CheckIndirectPixelLds();
 }
 
+void CheckMultiDrawStartIndices() {
+    Registered(OffsetTriangleVertexHeader, OffsetTriangleVertexCode.data(), sizeof(OffsetTriangleVertexCode), 2);
+    alignas(256) static std::array<std::uint32_t, 10> records{};
+    alignas(256) static const std::array<std::uint16_t, 8> indices{0, 0, 1, 2, 0, 1, 2, 0};
+    const auto check = [&](std::uint32_t first, std::uint32_t second, bool named, std::uint32_t leftmost, const std::string& what) {
+        ColorMemory.fill(std::byte{0});
+        records = {3, 1, first, 0, 0, 3, 1, second, 0, 0};
+        auto commands = Draws(32.0f, OffsetTriangleVertexCode.data(), 1, PixelCode.data(), 1, {});
+        Append(commands, 0x76, {0x08c, 0});
+        Append(commands, 0x76, {0x00c, std::bit_cast<std::uint32_t>(1.0f)});
+        Append(commands, 0x79, {0x24a, 0});
+        const auto arguments = reinterpret_cast<std::uintptr_t>(records.data());
+        const auto indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+        Append(commands, 0x11, {1, static_cast<std::uint32_t>(arguments), static_cast<std::uint32_t>(arguments >> 32u)});
+        Append(commands, 0x2a, {0});
+        Append(commands, 0x26, {static_cast<std::uint32_t>(indexBase), static_cast<std::uint32_t>(indexBase >> 32u)});
+        Append(commands, 0x13, {static_cast<std::uint32_t>(indices.size())});
+        Append(commands, 0x38, {0, named ? 0x008c0280u : 0x280u, 0x280, named ? 0x10000280u : 0x280u, 2, 0, 0, 20, 0});
+        constexpr auto startIndex = static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::StartIndex);
+        const auto before = AgcDriver::Graphics::IndirectDrawCounts();
+        Submit(commands);
+        const auto after = AgcDriver::Graphics::IndirectDrawCounts();
+        Require(after[startIndex] - before[startIndex] == (named ? 1u : 0u), what + ": the draw did not take the expected path");
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        for (std::uint32_t pixel = 0; pixel < ColorMemory.size() / 4; ++pixel) {
+            const bool drawn = ColorMemory[pixel * 4] != std::byte{0};
+            const auto column = pixel % 64u;
+            const auto row = pixel / 64u;
+            Require(drawn == (column >= leftmost && column < leftmost + 16u * row + 8u), what + ": pixel " + std::to_string(column) + "," + std::to_string(row) + (drawn ? " was drawn" : " was not drawn"));
+        }
+    };
+    check(1, 4, true, 32, "start index 1 in the first record");
+    check(4, 1, true, 32, "start index 1 in the second record");
+    check(4, 4, true, 64, "start index 4 in both records");
+    check(1, 4, false, 0, "no start-index register");
+}
+
 void RecordWordsReachTheShader(bool libraries) {
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
     const bool cached = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
@@ -641,8 +678,10 @@ void PlansCameFromTheFinisher(const char* arm, bool on, bool onlyHandedOff = fal
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_NO_GPU_UNFOLDED_INDIRECT", "1");
+    _putenv_s("APS5_NO_DRAW_RELOCATION", "1");
 #else
     setenv("APS5_NO_GPU_UNFOLDED_INDIRECT", "1", 1);
+    setenv("APS5_NO_DRAW_RELOCATION", "1", 1);
 #endif
     try {
         SightingsKeepCollidingKeys();
@@ -658,6 +697,12 @@ int main(int argc, char** argv) {
             CheckUniformIndirectRecords(bufferBackedPixelLds);
             AgcDriverShutdown_nid_postfix();
             std::cout << "uniform indirect record tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "start-indices") {
+            CheckMultiDrawStartIndices();
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "multi draw start index tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]).starts_with("--dump-")) {

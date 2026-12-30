@@ -1,4 +1,5 @@
 #include "prx/libcairo/include/Matrix.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
 #include <cstddef>
@@ -26,6 +27,7 @@ void Check(bool ok, int line) {
 
 template <typename TCall>
 void Rejects(TCall callback) {
+    const std::uint64_t reportedBefore = NotImplementedCalls_nid_no_patch();
     bool rejected = false;
     try {
         callback();
@@ -33,6 +35,7 @@ void Rejects(TCall callback) {
         rejected = true;
     }
     Require(rejected);
+    Require(NotImplementedCalls_nid_no_patch() == reportedBefore);
 }
 
 class ReadOnlyPage {
@@ -106,6 +109,20 @@ void CheckMatrixOutputs() {
     Rejects([&] { cairo_matrix_rotate(readonly, 0.5); });
     Rejects([&] { cairo_matrix_invert(readonly); });
     Require(std::memcmp(readonly, &original, sizeof(original)) == 0);
+
+    const CairoMatrix singular{1, 2, 2, 4, 5, 7};
+    ReadOnlyPage singularPage;
+    CairoMatrix* readonlySingular = singularPage.Set(singular);
+    singularPage.Protect();
+    Require(cairo_matrix_invert(readonlySingular) == 5);
+    Require(std::memcmp(readonlySingular, &singular, sizeof(singular)) == 0);
+
+    const CairoMatrix diagonalSingular{0, 0, 0, 3, 5, 7};
+    ReadOnlyPage diagonalPage;
+    CairoMatrix* readonlyDiagonal = diagonalPage.Set(diagonalSingular);
+    diagonalPage.Protect();
+    Rejects([&] { cairo_matrix_invert(readonlyDiagonal); });
+    Require(std::memcmp(readonlyDiagonal, &diagonalSingular, sizeof(diagonalSingular)) == 0);
 }
 
 void CheckMatrixInputs() {

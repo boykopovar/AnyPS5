@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include "exception/TypeInfoVtable.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -12,8 +13,8 @@
 #include <stdexcept>
 
 extern "C" {
-extern const void* const _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix[];
-extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix;
 }
 
 namespace {
@@ -63,12 +64,12 @@ static_assert(offsetof(Stringbuf, mode) == 0x60);
 static_assert(sizeof(Stringbuf) == 0x68);
 
 struct ClassTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
 };
 
 struct SiTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
     const void* base;
 };
@@ -76,12 +77,12 @@ struct SiTypeRecord {
 static_assert(sizeof(SiTypeRecord) == sizeof(LibcException::TypeRecord));
 
 constinit const ClassTypeRecord StreambufTypeInfo {
-    _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy,
     "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
 };
 
 constinit const SiTypeRecord StringbufTypeInfo {
-    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix.destroy,
     "NSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
     &StreambufTypeInfo,
 };
@@ -211,25 +212,19 @@ LibcxxStreamPosition APS5_VABI StringbufSeekoff(void* self, std::int64_t offset,
     const bool seekIn = (which & Input) != 0;
     const bool seekOut = (which & Output) != 0;
     if ((!seekIn && !seekOut) || (seekIn && seekOut && direction == SeekCurrent)) return {{}, -1};
-    if ((seekIn && (stream.mode & Input) == 0) || (seekOut && (stream.mode & Output) == 0)) return {{}, -1};
 
-    char* const base = seekIn ? stream.getStart : stream.putStart;
-    if (base == nullptr && stream.highWater != nullptr) return {{}, -1};
-    const auto maxOffset = base == nullptr ? std::uint64_t{0} : SpanBytes(base, stream.highWater);
+    char* const start = seekIn ? stream.getStart : stream.putStart;
+    char* const data = stream.getStart != nullptr ? stream.getStart : stream.putStart;
+    const auto maxOffset = data == nullptr ? std::uint64_t{0} : SpanBytes(data, stream.highWater);
 
     std::int64_t origin = 0;
     if (direction == SeekBegin) {
         origin = 0;
     } else if (direction == SeekCurrent) {
         char* const current = seekIn ? stream.getCurrent : stream.putCurrent;
-        if (base == nullptr) {
-            if (current != nullptr) return {{}, -1};
-            origin = 0;
-        } else {
-            const auto distance = SpanBytes(base, current);
-            if (distance > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return {{}, -1};
-            origin = static_cast<std::int64_t>(distance);
-        }
+        const auto distance = SpanBytes(start, current);
+        if (distance > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return {{}, -1};
+        origin = static_cast<std::int64_t>(distance);
     } else if (direction == SeekEnd) {
         if (maxOffset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return {{}, -1};
         origin = static_cast<std::int64_t>(maxOffset);
@@ -245,7 +240,7 @@ LibcxxStreamPosition APS5_VABI StringbufSeekoff(void* self, std::int64_t offset,
     if (target < 0 || static_cast<std::uint64_t>(target) > maxOffset) return {{}, -1};
     if (target != 0 && ((seekIn && stream.getStart == nullptr) || (seekOut && stream.putStart == nullptr))) return {{}, -1};
 
-    if (seekIn) {
+    if (seekIn && stream.getStart != nullptr) {
         stream.getCurrent = stream.getStart + target;
         stream.getEnd = stream.highWater;
     }
@@ -437,7 +432,7 @@ std::int64_t APS5_VABI StringbufXsputn(void* self, const char* source, std::int6
 
 extern "C" {
 
-constinit const GuestLocale::StringbufVtable _ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
+extern constinit const GuestLocale::StringbufVtable _ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
     0,
     &StringbufTypeInfo,
     {

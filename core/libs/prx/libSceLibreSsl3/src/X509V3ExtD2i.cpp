@@ -423,7 +423,6 @@ constexpr std::uint8_t ContextClass = 2;
 constexpr int MaxStringNesting = 5;
 
 enum class Decoder {
-    Unsupported,
     BitString,
     OctetString,
     Integer,
@@ -447,6 +446,7 @@ enum class Decoder {
     AuthorityInfoAccess,
     CrlDistPoints,
     IssuingDistPoint,
+    ServiceLocator,
     CertificatePolicies,
     AsIdentifiers,
     Null,
@@ -487,7 +487,7 @@ constexpr Method Methods[] = {
     {367, Decoder::CrlId},
     {368, Decoder::ExtendedKeyUsage},
     {370, Decoder::GeneralizedTime},
-    {371, Decoder::Unsupported},
+    {371, Decoder::ServiceLocator},
     {398, Decoder::AuthorityInfoAccess},
     {401, Decoder::PolicyConstraints},
     {430, Decoder::Object},
@@ -1071,6 +1071,9 @@ bool DecodeDirectoryName(std::span<const unsigned char> content, LibreSslGeneral
     return true;
 }
 
+bool DecodeOtherName(std::span<const unsigned char> content, LibreSslGeneralName& name);
+bool DecodeEdiPartyName(std::span<const unsigned char> content, LibreSslGeneralName& name);
+
 LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
     std::unique_ptr<LibreSslGeneralName, decltype(&GENERAL_NAME_free_nid_postfix)> name(
         static_cast<LibreSslGeneralName*>(calloc_nid_postfix(1, sizeof(LibreSslGeneralName))),
@@ -1112,7 +1115,8 @@ LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
             PutNestedErrors(2);
             return nullptr;
         }
-        NotImplemented_nid_no_patch("GENERAL_NAME otherName and ediPartyName");
+        if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_NAME indefinite length");
+        break;
     case X400Tag:
         if (!header.constructed) {
             PutError(TypeNotConstructed);
@@ -1156,6 +1160,13 @@ LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
         case X400Tag:
             name->value = NewString(static_cast<std::int32_t>(SequenceTag), element.first(headerSize + header.length));
             break;
+        case OtherNameTag:
+        case EdiPartyNameTag:
+            if (!(header.tag == OtherNameTag ? DecodeOtherName(content, *name) : DecodeEdiPartyName(content, *name))) {
+                PutNestedErrors(2);
+                return nullptr;
+            }
+            return name.release();
         case DirectoryNameTag:
             if (!DecodeDirectoryName(content, *name)) return nullptr;
             return name.release();
@@ -1387,6 +1398,87 @@ void* NewAuthorityInfoAccess(std::span<const unsigned char> value) {
         }
     }
     return info.release();
+}
+
+struct ServiceLocator {
+    LibreSslX509Name* issuer;
+    LibreSslStack* locator;
+};
+
+static_assert(sizeof(ServiceLocator) == 16 && offsetof(ServiceLocator, locator) == 8);
+
+void FreeServiceLocator(ServiceLocator* locator) {
+    if (!locator) return;
+    X509_NAME_free_nid_no_patch(locator->issuer);
+    FreeAuthorityInfoAccess(locator->locator);
+    free_nid_postfix(locator);
+}
+
+LibreSslStack* NewAccessDescriptions(std::span<const unsigned char>& input) {
+    Header header;
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Absent:
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_SERVICELOC locator indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> descriptions(allocated, FreeAuthorityInfoAccess);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        AccessDescription* description = NewAccessDescription(body);
+        if (!description) {
+            PutError(NestedAsn1Error);
+            return nullptr;
+        }
+        if (sk_push_nid_postfix(descriptions.get(), description) == 0) {
+            FreeAccessDescription(description);
+            PutError(MallocFailure);
+            return nullptr;
+        }
+    }
+    return descriptions.release();
+}
+
+void* NewServiceLocator(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_SERVICELOC indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<ServiceLocator*>(calloc_nid_postfix(1, sizeof(ServiceLocator)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<ServiceLocator, void (*)(ServiceLocator*)> locator(allocated, FreeServiceLocator);
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) {
+        PutError(FieldMissing);
+        return nullptr;
+    }
+    locator->issuer = LibreSsl3DecodeX509Name_nid_no_patch(body);
+    if (!locator->issuer) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    if (body.empty()) return locator.release();
+    if (EndsDefiniteContent(body)) return nullptr;
+    locator->locator = NewAccessDescriptions(body);
+    if (!locator->locator) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return locator.release();
 }
 
 constexpr int MstringNotUniversal = 139;
@@ -1949,22 +2041,28 @@ bool IsMustBePrimitiveAny(int type) {
         type == RealTag || type == EnumeratedTag || type == RelativeObjectTag || type == TimeTag;
 }
 
+bool StringLengthFits(std::int32_t stringType, std::size_t size) {
+    if (stringType == BmpStringType && (size & 1) != 0) {
+        PutError(BmpStringWrongLength);
+        return false;
+    }
+    if (stringType == UniversalStringType && (size & 3) != 0) {
+        PutError(UniversalStringWrongLength);
+        return false;
+    }
+    return true;
+}
+
 Asn1String* ReadCollectedString(std::span<const unsigned char>& input, const Header& header, std::int32_t stringType) {
     if (header.constructed) {
         std::vector<unsigned char> collected;
         if (!CollectConstructedString(input, header.indefinite, 0, collected)) return nullptr;
-        if (stringType == BmpStringType && (collected.size() & 1) != 0) {
-            PutError(BmpStringWrongLength);
-            return nullptr;
-        }
+        if (!StringLengthFits(stringType, collected.size())) return nullptr;
         return NewString(stringType, collected);
     }
     const std::span<const unsigned char> content = input.first(header.length);
     input = input.subspan(header.length);
-    if (stringType == BmpStringType && (content.size() & 1) != 0) {
-        PutError(BmpStringWrongLength);
-        return nullptr;
-    }
+    if (!StringLengthFits(stringType, content.size())) return nullptr;
     return NewString(stringType, content);
 }
 
@@ -2110,6 +2208,130 @@ Asn1Type* ReadAnyType(std::span<const unsigned char>& input) {
     any->type = type;
     any->value.pointer = decoded;
     return any.release();
+}
+
+constexpr std::uint32_t PrintableStringTag = 19;
+constexpr std::uint32_t TeletexStringTag = 20;
+
+struct OtherNameValue {
+    Asn1Object_nid_no_patch* typeId;
+    Asn1Type* value;
+};
+
+struct EdiPartyNameValue {
+    Asn1String* nameAssigner;
+    Asn1String* partyName;
+};
+
+static_assert(sizeof(OtherNameValue) == 16 && offsetof(OtherNameValue, value) == 8);
+static_assert(sizeof(EdiPartyNameValue) == 16 && offsetof(EdiPartyNameValue, partyName) == 8);
+
+bool IsDirectoryStringTag(std::uint32_t tag) {
+    return tag == Utf8StringTag || tag == PrintableStringTag || tag == TeletexStringTag ||
+        tag == static_cast<std::uint32_t>(UniversalStringType) || tag == static_cast<std::uint32_t>(BmpStringType);
+}
+
+Asn1String* ReadDirectoryString(std::span<const unsigned char>& input) {
+    Header header;
+    if (!ReadAnyHeader(input, header)) return nullptr;
+    if (header.tagClass != 0) {
+        PutError(MstringNotUniversal);
+        return nullptr;
+    }
+    if (!IsDirectoryStringTag(header.tag)) {
+        PutError(MstringWrongTag);
+        return nullptr;
+    }
+    return ReadCollectedString(input, header, static_cast<std::int32_t>(header.tag));
+}
+
+TagCheck ReadExplicitContent(std::span<const unsigned char>& input, std::uint32_t tag, bool optional, const char* indefinite,
+    std::span<const unsigned char>& inner) {
+    Header header;
+    const TagCheck check = CheckTag(input, tag, ContextClass, optional, header);
+    if (check == TagCheck::Failed) PutError(NestedAsn1Error);
+    if (check != TagCheck::Present) return check;
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return TagCheck::Failed;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch(indefinite);
+    inner = input.first(header.length);
+    input = input.subspan(header.length);
+    return TagCheck::Present;
+}
+
+bool RequireNextField(std::span<const unsigned char> content) {
+    if (EndsDefiniteContent(content)) return false;
+    if (content.empty()) {
+        PutError(FieldMissing);
+        return false;
+    }
+    return true;
+}
+
+Asn1String* ReadExplicitDirectoryString(std::span<const unsigned char> inner) {
+    Asn1String* value = ReadDirectoryString(inner);
+    if (!value) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!inner.empty()) {
+        ASN1_OCTET_STRING_free_nid_postfix(value);
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return value;
+}
+
+bool DecodeOtherName(std::span<const unsigned char> content, LibreSslGeneralName& name) {
+    auto* other = static_cast<OtherNameValue*>(calloc_nid_postfix(1, sizeof(OtherNameValue)));
+    if (!other) {
+        PutHeaderError(MallocFailure);
+        return false;
+    }
+    name.value = other;
+    if (!RequireNextField(content)) return false;
+    other->typeId = ReadObject(content);
+    if (!other->typeId || !RequireNextField(content)) return false;
+    std::span<const unsigned char> inner;
+    if (ReadExplicitContent(content, 0, false, "OTHERNAME value indefinite length", inner) != TagCheck::Present) return false;
+    other->value = ReadAnyType(inner);
+    if (!other->value) {
+        PutNestedErrors(2);
+        return false;
+    }
+    if (!inner.empty() || !content.empty()) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
+bool DecodeEdiPartyName(std::span<const unsigned char> content, LibreSslGeneralName& name) {
+    auto* edi = static_cast<EdiPartyNameValue*>(calloc_nid_postfix(1, sizeof(EdiPartyNameValue)));
+    if (!edi) {
+        PutHeaderError(MallocFailure);
+        return false;
+    }
+    name.value = edi;
+    if (!RequireNextField(content)) return false;
+    std::span<const unsigned char> inner;
+    const TagCheck assigner = ReadExplicitContent(content, 0, true, "EDIPARTYNAME nameAssigner indefinite length", inner);
+    if (assigner == TagCheck::Failed) return false;
+    if (assigner == TagCheck::Present) {
+        edi->nameAssigner = ReadExplicitDirectoryString(inner);
+        if (!edi->nameAssigner || !RequireNextField(content)) return false;
+    }
+    if (ReadExplicitContent(content, 1, false, "EDIPARTYNAME partyName indefinite length", inner) != TagCheck::Present)
+        return false;
+    edi->partyName = ReadExplicitDirectoryString(inner);
+    if (!edi->partyName) return false;
+    if (!content.empty()) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
 }
 
 LibreSslStack* NewNoticeNos(std::span<const unsigned char>& input) {
@@ -3644,14 +3866,14 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewCrlDistPoints(value);
     case Decoder::IssuingDistPoint:
         return NewIssuingDistPoint(value);
+    case Decoder::ServiceLocator:
+        return NewServiceLocator(value);
     case Decoder::CertificatePolicies:
         return NewCertificatePolicies(value);
     case Decoder::AsIdentifiers:
         return NewAsIdentifiers(value);
     case Decoder::Null:
         return NewNull(value);
-    case Decoder::Unsupported:
-        break;
     case Decoder::BasicConstraints:
         return NewBasicConstraints(value);
     case Decoder::ExtendedKeyUsage:
@@ -3680,7 +3902,6 @@ extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* ex
     if (nid == 0) return nullptr;
     for (const Method& method : Methods) {
         if (method.nid != nid) continue;
-        if (method.decoder == Decoder::Unsupported) NotImplemented_nid_no_patch(__func__);
         return Decode(*extension, method.decoder);
     }
     return nullptr;

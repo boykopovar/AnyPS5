@@ -424,6 +424,19 @@ int main(int argc, char** argv) {
     Require(copyrightAddr == nullptr, "output address when none set");
     Require(copyrightSize == 0, "output size when none set");
 
+    std::array<std::uint8_t, 16> commandParam{};
+    commandParam.fill(Sentinel);
+    errno = 71;
+    Require(sceVideoRecordingSendCommand(0, nullptr) == StatusNone, "SendCommand with zero command and null param");
+    Require(sceVideoRecordingSendCommand(0, commandParam.data()) == StatusNone, "SendCommand with zero command and valid param");
+    for (const std::uint8_t byte : commandParam) Require(byte == Sentinel, "SendCommand modified const param buffer");
+    for (const int cmd : {-1, 0, 1, 0x7fffffff, static_cast<int>(0x80000000u)}) {
+        Require(sceVideoRecordingSendCommand(cmd, nullptr) == StatusNone, "SendCommand with boundary command and null param");
+        Require(sceVideoRecordingSendCommand(cmd, commandParam.data()) == StatusNone, "SendCommand with boundary command and valid param");
+    }
+    Require(sceVideoRecordingSendCommand(1, reinterpret_cast<const void*>(0x10)) == StatusNone, "SendCommand with unmapped param");
+    Require(errno == 71, "errno preserved across SendCommand");
+
     std::puts("VideoRecording tests passed");
     return 0;
 }

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -74,48 +75,27 @@ struct InflateDecoder {
 };
 
 struct CompletedQueue {
-    std::vector<std::uint64_t> entries;
-    std::size_t head = 0;
-    std::size_t count = 0;
+    std::uint64_t first = 0;
+    std::uint64_t end = 0;
 
-    bool Empty() const { return count == 0; }
+    bool Empty() const { return first == end; }
 
-    std::uint64_t Front() const { return entries[head]; }
+    std::uint64_t Front() const { return first; }
 
     void PushBack(std::uint64_t id) {
-        if (count == entries.size()) {
-            const std::size_t newCapacity = entries.empty() ? 64 : entries.size() * 2;
-            std::vector<std::uint64_t> grown(newCapacity);
-            if (count != 0) {
-                const std::size_t tail = entries.size() - head;
-                const std::size_t first = std::min(count, tail);
-                std::copy_n(entries.data() + head, first, grown.data());
-                if (count > first) {
-                    std::copy_n(entries.data(), count - first, grown.data() + first);
-                }
-            }
-            entries = std::move(grown);
-            head = 0;
-        }
-        const std::size_t mask = entries.size() - 1;
-        entries[(head + count) & mask] = id;
-        ++count;
+        if (Empty()) first = id;
+        else if (id != end) throw std::logic_error("sceZlibInflate: nonconsecutive completion ID");
+        end = id + 1;
     }
 
-    void PopBack() { --count; }
+    void PopBack() { --end; }
 
-    void PopFront() {
-        if (count == 0) return;
-        head = (head + 1) & (entries.size() - 1);
-        --count;
-        if (count == 0) head = 0;
-    }
+    void PopFront() { ++first; }
 
-    void Clear() {
-        head = 0;
-        count = 0;
-    }
+    void Clear() { first = end; }
 };
+
+constexpr std::size_t MAX_POOLED_DECODERS = 16;
 
 std::mutex serviceMutex;
 bool initialized = false;
@@ -124,8 +104,38 @@ std::uint64_t resultsBaseId = 1;
 std::uint64_t session = 0;
 std::vector<InflateResult> results;
 CompletedQueue completed;
-InflateDecoder decoder;
+std::array<std::unique_ptr<InflateDecoder>, MAX_POOLED_DECODERS> freeDecoders{};
+std::size_t freeDecoderCount = 0;
+std::size_t waiters = 0;
 TimedWait::Condition completion;
+
+struct WaiterCountGuard {
+    std::unique_lock<std::mutex>& lock;
+    explicit WaiterCountGuard(std::unique_lock<std::mutex>& l) : lock(l) { ++waiters; }
+    ~WaiterCountGuard() {
+        if (!lock.owns_lock()) lock.lock();
+        --waiters;
+    }
+};
+
+struct DecoderLease {
+    std::unique_lock<std::mutex>& lock;
+    std::unique_ptr<InflateDecoder> decoder;
+    std::uint64_t leaseSession = 0;
+
+    void ReleaseLocked() noexcept {
+        if (decoder && initialized && session == leaseSession && freeDecoderCount < MAX_POOLED_DECODERS) {
+            freeDecoders[freeDecoderCount++] = std::move(decoder);
+        }
+        decoder.reset();
+    }
+
+    ~DecoderLease() {
+        if (!decoder) return;
+        if (!lock.owns_lock()) lock.lock();
+        ReleaseLocked();
+    }
+};
 
 } // namespace
 
@@ -147,7 +157,7 @@ std::int32_t APS5_VABI sceZlibFinalize() {
     results.clear();
     resultsBaseId = nextId;
     completed.Clear();
-    decoder.Destroy();
+    while (freeDecoderCount > 0) freeDecoders[--freeDecoderCount].reset();
     initialized = false;
     ++session;
     completion.NotifyAll();
@@ -155,7 +165,7 @@ std::int32_t APS5_VABI sceZlibFinalize() {
 }
 
 std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLength, void* destination, std::uint32_t destinationLength, std::uint64_t* requestId) {
-    std::lock_guard lock(serviceMutex);
+    std::unique_lock lock(serviceMutex);
     if (!initialized) return NOT_INITIALIZED;
     if (!source || !sourceLength || !destination || !requestId || !destinationLength ||
         destinationLength > 65536 || destinationLength % 2048 != 0) return INVALID_ARGUMENT;
@@ -163,24 +173,38 @@ std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLe
     if (nextId == std::numeric_limits<std::uint64_t>::max()) throw std::runtime_error("sceZlibInflate: request IDs exhausted");
     const auto sourceAddress = reinterpret_cast<std::uintptr_t>(source);
     if (sourceLength > std::numeric_limits<std::uintptr_t>::max() - sourceAddress) return INVALID_ARGUMENT;
-    z_stream& stream = decoder.Acquire();
-    stream.next_out = decoder.outputBuffer.data();
+    const auto idAddress = reinterpret_cast<std::uintptr_t>(requestId);
+    if (sizeof(*requestId) > std::numeric_limits<std::uintptr_t>::max() - idAddress) return INVALID_ARGUMENT;
+
+    const std::uint64_t inflateSession = session;
+    std::unique_ptr<InflateDecoder> pooled;
+    if (freeDecoderCount > 0) {
+        pooled = std::move(freeDecoders[--freeDecoderCount]);
+    }
+    lock.unlock();
+
+    DecoderLease lease{lock, std::move(pooled), inflateSession};
+    if (!lease.decoder) {
+        lease.decoder = std::make_unique<InflateDecoder>();
+    }
+    z_stream& stream = lease.decoder->Acquire();
+    stream.next_out = lease.decoder->outputBuffer.data();
     stream.avail_out = destinationLength;
     std::uint32_t supplied = 0;
     bool invalidInput = false;
     int decoded = Z_BUF_ERROR;
     for (;;) {
         if (stream.avail_in == 0 && supplied < sourceLength) {
-            const auto chunk = std::min<std::uint32_t>(sourceLength - supplied, decoder.inputBuffer.size());
+            const auto chunk = std::min<std::uint32_t>(sourceLength - supplied, lease.decoder->inputBuffer.size());
             const int savedErrno = errno;
-            const bool copied = GuestCopyIn_nid_no_patch(decoder.inputBuffer.data(),
+            const bool copied = GuestCopyIn_nid_no_patch(lease.decoder->inputBuffer.data(),
                 reinterpret_cast<const void*>(sourceAddress + supplied), chunk);
             errno = savedErrno;
             if (!copied) {
                 invalidInput = true;
                 break;
             }
-            stream.next_in = decoder.inputBuffer.data();
+            stream.next_in = lease.decoder->inputBuffer.data();
             stream.avail_in = chunk;
             supplied += chunk;
         }
@@ -209,13 +233,13 @@ std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLe
             if (probeDecoded == Z_STREAM_END) { status = 0; break; }
             if (probeDecoded != Z_OK && probeDecoded != Z_BUF_ERROR) break;
             if (stream.avail_in == 0 && supplied < sourceLength) {
-                const auto chunk = std::min<std::uint32_t>(sourceLength - supplied, decoder.inputBuffer.size());
+                const auto chunk = std::min<std::uint32_t>(sourceLength - supplied, lease.decoder->inputBuffer.size());
                 const int savedErrno = errno;
-                const bool copied = GuestCopyIn_nid_no_patch(decoder.inputBuffer.data(),
+                const bool copied = GuestCopyIn_nid_no_patch(lease.decoder->inputBuffer.data(),
                     reinterpret_cast<const void*>(sourceAddress + supplied), chunk);
                 errno = savedErrno;
                 if (!copied) { invalidInput = true; break; }
-                stream.next_in = decoder.inputBuffer.data();
+                stream.next_in = lease.decoder->inputBuffer.data();
                 stream.avail_in = chunk;
                 supplied += chunk;
             } else if (stream.total_in == previousProbeIn) {
@@ -226,16 +250,19 @@ std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLe
         status = FATAL;
     }
     if (invalidInput) return INVALID_ARGUMENT;
-    const auto idAddress = reinterpret_cast<std::uintptr_t>(requestId);
-    if (sizeof(*requestId) > std::numeric_limits<std::uintptr_t>::max() - idAddress) return INVALID_ARGUMENT;
+
+    lock.lock();
+    if (!initialized || session != inflateSession) return NOT_INITIALIZED;
+    if (nextId == std::numeric_limits<std::uint64_t>::max()) throw std::runtime_error("sceZlibInflate: request IDs exhausted");
     const int savedErrno = errno;
     const GuestArena::HostWrite guardId(requestId, sizeof(*requestId));
     const bool writableId = guardId.Open() && GuestWritable_nid_no_patch(requestId, sizeof(*requestId));
     errno = savedErrno;
     if (!writableId) return INVALID_ARGUMENT;
-    const bool copiedOutput = GuestCopyOut_nid_no_patch(destination, decoder.outputBuffer.data(), produced);
+    const bool copiedOutput = GuestCopyOut_nid_no_patch(destination, lease.decoder->outputBuffer.data(), produced);
     errno = savedErrno;
     if (!copiedOutput) return INVALID_ARGUMENT;
+    lease.ReleaseLocked();
     const std::uint64_t id = nextId;
     results.push_back(InflateResult{produced, status});
     bool pushedCompleted = false;
@@ -260,7 +287,7 @@ std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLe
         return INVALID_ARGUMENT;
     }
     ++nextId;
-    completion.NotifyOne();
+    if (waiters > 0) completion.NotifyOne();
     return 0;
 }
 
@@ -277,17 +304,28 @@ std::int32_t APS5_VABI sceZlibWaitForDone(std::uint64_t* requestId, std::uint32_
     }
     const std::uint64_t waitSession = session;
     const auto finished = [waitSession] { return !completed.Empty() || session != waitSession; };
-    if (!timeout) completion.Wait(lock, finished);
-    else if (!completion.WaitUntil(lock, TimedWait::DeadlineNanos(timeoutMicros), finished)) return TIMED_OUT;
+    if (!finished()) {
+        WaiterCountGuard waiterGuard(lock);
+        if (!timeout) completion.Wait(lock, finished);
+        else if (!completion.WaitUntil(lock, TimedWait::DeadlineNanos(timeoutMicros), finished)) return TIMED_OUT;
+    }
     if (session != waitSession) throw std::runtime_error("sceZlibWaitForDone: finalization during a wait semantics unknown");
+    const auto idAddress = reinterpret_cast<std::uintptr_t>(requestId);
+    const bool singlePage = idAddress <= std::numeric_limits<std::uintptr_t>::max() - sizeof(*requestId) &&
+        (idAddress >> 12u) == ((idAddress + sizeof(*requestId) - 1u) >> 12u);
     const int savedErrno = errno;
-    const GuestArena::HostWrite guard(requestId, sizeof(*requestId));
     const std::uint64_t finishedId = completed.Front();
-    const bool copied = guard.Open() && GuestWritable_nid_no_patch(requestId, sizeof(*requestId)) &&
-        GuestCopyOut_nid_no_patch(requestId, &finishedId, sizeof(*requestId));
+    bool copied = false;
+    if (singlePage) {
+        copied = GuestCopyOut_nid_no_patch(requestId, &finishedId, sizeof(*requestId));
+    } else {
+        const GuestArena::HostWrite guard(requestId, sizeof(*requestId));
+        copied = guard.Open() && GuestWritable_nid_no_patch(requestId, sizeof(*requestId)) &&
+            GuestCopyOut_nid_no_patch(requestId, &finishedId, sizeof(*requestId));
+    }
     errno = savedErrno;
     if (!copied) {
-        completion.NotifyOne();
+        if (waiters > 0) completion.NotifyOne();
         return INVALID_ARGUMENT;
     }
     completed.PopFront();

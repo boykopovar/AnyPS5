@@ -185,6 +185,26 @@ void RejectedHeaders() {
     Require(FT_Raccess_Get_HeaderInfo_nid_postfix(&truncated.library, &truncated.stream, 11, &mapOffset, &rdataPos) == 0x55, "a fork offset past the stream is Invalid_Stream_Operation");
 }
 
+void HighBitTypeTag() {
+    constexpr std::uint32_t Tag = 0xA9736E74;
+    Fork fork = MakeFork(0, false);
+    Put32(fork.bytes, fork.mapPos + fork.typeList + 2, Tag);
+    Session session(fork.bytes);
+    const std::int64_t mapOffset = fork.mapPos + fork.typeList;
+    const std::int64_t rdataPos = fork.dataStart;
+    std::int64_t* offsets = nullptr;
+    std::int64_t count = 0;
+    Require(FT_Raccess_Get_DataOffsets_nid_postfix(&session.library, &session.stream, mapOffset, rdataPos, Tag, &offsets, &count) == 0, "a type tag with the top bit set is read zero-extended");
+    Require(count == 1 && offsets && offsets[0] == rdataPos + 0x10, "the zero-extended tag returns its reference");
+    ft_mem_free_nid_postfix(&session.recorder.memory, offsets);
+
+    offsets = nullptr;
+    count = -1;
+    const std::int64_t signExtended = static_cast<std::int32_t>(Tag);
+    Require(FT_Raccess_Get_DataOffsets_nid_postfix(&session.library, &session.stream, mapOffset, rdataPos, signExtended, &offsets, &count) == 0x01, "a sign-extended tag does not match");
+    Require(count == -1 && !offsets, "an unmatched tag writes nothing");
+}
+
 void TruncatedReferences() {
     Fork fork = MakeFork(0, false);
     fork.bytes.resize(0x140 + 28 + 22 + 12 + 6);
@@ -347,6 +367,19 @@ void GuestPointers() {
     std::array<char*, 9> newNames{};
     std::array<std::int64_t, 9> offsets{};
     std::array<std::int32_t, 9> errors{};
+
+    {
+        std::int64_t* badOffsets = nullptr;
+        std::int64_t badCount = 0;
+        Require(FaultsKeepingErrno([&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(unmappedLibrary, &session.stream, 0, 0, 0, &badOffsets, &badCount);
+                }),
+                "data offsets fault on an unmapped library, as the console dereference does");
+        Require(FaultsKeepingErrno([&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(nullptr, &session.stream, 0, 0, 0, &badOffsets, &badCount);
+                }),
+                "data offsets fault on a null library");
+    }
 
     Require(FaultsKeepingErrno([&] {
                 FT_Raccess_Guess_nid_postfix(unmappedLibrary, nullptr, mutableBase, newNames.data(), offsets.data(), errors.data());
@@ -580,6 +613,7 @@ int main(int argc, char** argv) {
     HeaderAndOffsets(0, false);
     HeaderAndOffsets(0x80, true);
     RejectedHeaders();
+    HighBitTypeTag();
     TruncatedReferences();
     GuessValidAndPageEnd();
     GuestPointers();

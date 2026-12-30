@@ -1,6 +1,7 @@
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceConvertKeycode/include/Api.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 
 #include <array>
 #include <cerrno>
@@ -10,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,6 +34,16 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "ConvertKeycode bounds check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 std::size_t PageSize() {
@@ -133,6 +146,7 @@ int main() {
     Require(ProcessParametersFixture::Install(process.data(), process.size()));
     constexpr std::uint32_t sdkVersion = 0x09000000u;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
 
     GuardSpan span;
     const KeyboardData validKey = MakeValidKeyboardData();
@@ -161,12 +175,9 @@ int main() {
     errno = 71;
     Require(sceConvertKeycodeGetVirtualKeycode(4, 4, nullptr) == kErrInvalidAddress && errno == 71);
     for (std::size_t avail = 0; avail < sizeof(std::uint16_t); ++avail) {
-        errno = 71;
-        Require(sceConvertKeycodeGetVirtualKeycode(4, 4, reinterpret_cast<std::uint16_t*>(span.Guard() - avail)) == kErrInvalidAddress);
-        Require(errno == 71);
+        Require(Faults([&] { sceConvertKeycodeGetVirtualKeycode(4, 4, reinterpret_cast<std::uint16_t*>(span.Guard() - avail)); }));
     }
-    errno = 71;
-    Require(sceConvertKeycodeGetVirtualKeycode(4, 4, roVirtualKey) == kErrInvalidAddress && errno == 71);
+    Require(Faults([&] { sceConvertKeycodeGetVirtualKeycode(4, 4, roVirtualKey); }));
     errno = 71;
     Require(sceConvertKeycodeGetVirtualKeycode(4, 0, roVirtualKey) == kErrInvalidKeyboardType && errno == 71);
     auto* exactVirtualKey = reinterpret_cast<std::uint16_t*>(span.Guard() - sizeof(std::uint16_t));
@@ -178,12 +189,9 @@ int main() {
     errno = 71;
     Require(sceConvertKeycodeGetCharacter(4, 0, 4, nullptr) == kErrInvalidAddress && errno == 71);
     for (std::size_t avail = 0; avail < sizeof(char16_t); ++avail) {
-        errno = 71;
-        Require(sceConvertKeycodeGetCharacter(4, 0, 4, reinterpret_cast<char16_t*>(span.Guard() - avail)) == kErrInvalidAddress);
-        Require(errno == 71);
+        Require(Faults([&] { sceConvertKeycodeGetCharacter(4, 0, 4, reinterpret_cast<char16_t*>(span.Guard() - avail)); }));
     }
-    errno = 71;
-    Require(sceConvertKeycodeGetCharacter(4, 0, 4, roChar) == kErrInvalidAddress && errno == 71);
+    Require(Faults([&] { sceConvertKeycodeGetCharacter(4, 0, 4, roChar); }));
     errno = 71;
     Require(sceConvertKeycodeGetCharacter(4, 0, 0, roChar) == kErrInvalidKeyboardType && errno == 71);
     auto* exactChar = reinterpret_cast<char16_t*>(span.Guard() - sizeof(char16_t));
@@ -204,12 +212,9 @@ int main() {
         Require(errno == 71 && ch == u'?');
     }
     for (std::size_t avail = 0; avail < sizeof(char16_t); ++avail) {
-        errno = 71;
-        Require(sceConvertKeycodeGetCharacterFromKeyboardData(roKey, 0, 0, 4, reinterpret_cast<char16_t*>(span.Guard() - avail)) == kErrInvalidAddress);
-        Require(errno == 71);
+        Require(Faults([&] { sceConvertKeycodeGetCharacterFromKeyboardData(roKey, 0, 0, 4, reinterpret_cast<char16_t*>(span.Guard() - avail)); }));
     }
-    errno = 71;
-    Require(sceConvertKeycodeGetCharacterFromKeyboardData(roKey, 0, 0, 4, roChar) == kErrInvalidAddress && errno == 71);
+    Require(Faults([&] { sceConvertKeycodeGetCharacterFromKeyboardData(roKey, 0, 0, 4, roChar); }));
     errno = 71;
     Require(sceConvertKeycodeGetCharacterFromKeyboardData(roKey, -1, 0, 4, reinterpret_cast<char16_t*>(span.Guard() - 1)) == kErrInvalidParameter && errno == 71);
     errno = 71;

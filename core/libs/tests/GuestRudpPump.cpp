@@ -1,11 +1,13 @@
 #include "prx/libSceRudp/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 static void Require(bool value, int line) {
     if (!value) {
@@ -14,6 +16,30 @@ static void Require(bool value, int line) {
     }
 }
 #define CHECK(value) Require((value), __LINE__)
+
+static std::uint64_t ElapsedMicroseconds(std::chrono::steady_clock::time_point start) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+static int socketEventCount = 0;
+static int socketEventId = -1;
+static int socketEventSocket = -1;
+static void* socketEventArg = nullptr;
+
+static int APS5_VABI RecordSocketEvent(int eventId, int socketId, const std::uint8_t*, std::uint32_t, const void*, std::uint32_t, void* arg) {
+    socketEventCount++;
+    socketEventId = eventId;
+    socketEventSocket = socketId;
+    socketEventArg = arg;
+    return 0;
+}
+
+static int APS5_VABI SlowSocketEvent(int eventId, int socketId, const std::uint8_t*, std::uint32_t, const void*, std::uint32_t, void* arg) {
+    RecordSocketEvent(eventId, socketId, nullptr, 0, nullptr, 0, arg);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    return 0;
+}
 
 int main() {
     constexpr int notInitialized = static_cast<int>(0x80770001);
@@ -35,6 +61,14 @@ int main() {
     alignas(8) static unsigned char pool[0xC58];
     CHECK(sceRudpInit_nid_postfix(pool, sizeof(pool)) == 0);
     CHECK(sceRudpProcessEvents(0) == 0);
+    const auto immediateStart = std::chrono::steady_clock::now();
+    CHECK(sceRudpProcessEvents(125) == 0);
+    CHECK(ElapsedMicroseconds(immediateStart) < 500000);
+    const auto waitStart = std::chrono::steady_clock::now();
+    CHECK(sceRudpProcessEvents(50000) == 0);
+    const auto waited = ElapsedMicroseconds(waitStart);
+    CHECK(waited >= 48000);
+    CHECK(waited < 5000000);
     CHECK(sceRudpNetFlush() == 0);
     const std::uint8_t packet = 0;
     const std::uint8_t address[0x22] = {0x10, 2};
@@ -50,6 +84,9 @@ int main() {
     CHECK(sceRudpEnableInternalIOThread2(0, 0, 0) == internalIoThreadEnabled);
     CHECK(sceRudpEnableInternalIOThread(0, 0) == internalIoThreadEnabled);
     CHECK(sceRudpProcessEvents(0) == internalIoThreadEnabled);
+    const auto internalStart = std::chrono::steady_clock::now();
+    CHECK(sceRudpProcessEvents(50000) == internalIoThreadEnabled);
+    CHECK(ElapsedMicroseconds(internalStart) < 500000);
     CHECK(sceRudpGetMaxSegmentSize(nullptr) == invalidArgument);
     CHECK(sceRudpGetMaxSegmentSize(&segmentSize) == 0);
     CHECK(segmentSize == 1410);
@@ -70,6 +107,31 @@ int main() {
     CHECK(sceRudpSetMaxSegmentSize(1000) == 0);
     CHECK(sceRudpEnd() == 0);
     CHECK(sceRudpInit_nid_postfix(pool, sizeof(pool)) == 0);
+    int eventArg = 0;
+    CHECK(sceRudpSetEventHandler(RecordSocketEvent, &eventArg) == 0);
+    int releaseContext = -1;
+    CHECK(sceRudpCreateContext(nullptr, nullptr, &releaseContext) == 0);
+    CHECK(sceRudpBind(releaseContext, 7, 0x2711, 2) == 0);
+    CHECK(sceRudpTerminate(releaseContext) == 0);
+    CHECK(socketEventCount == 0);
+    const auto releaseStart = std::chrono::steady_clock::now();
+    CHECK(sceRudpProcessEvents(50000) == 0);
+    const auto releaseWaited = ElapsedMicroseconds(releaseStart);
+    CHECK(releaseWaited >= 48000);
+    CHECK(releaseWaited < 5000000);
+    CHECK(socketEventCount == 1 && socketEventId == 2 && socketEventSocket == 7 && socketEventArg == &eventArg);
+    const int beforeSlow = socketEventCount;
+    CHECK(sceRudpSetEventHandler(SlowSocketEvent, &eventArg) == 0);
+    int slowContext = -1;
+    CHECK(sceRudpCreateContext(nullptr, nullptr, &slowContext) == 0);
+    CHECK(sceRudpBind(slowContext, 8, 0x2711, 2) == 0);
+    CHECK(sceRudpTerminate(slowContext) == 0);
+    const auto slowStart = std::chrono::steady_clock::now();
+    CHECK(sceRudpProcessEvents(1500000) == 0);
+    const auto slowWaited = ElapsedMicroseconds(slowStart);
+    CHECK(slowWaited >= 1400000);
+    CHECK(slowWaited < 1800000);
+    CHECK(socketEventCount == beforeSlow + 1 && socketEventSocket == 8);
     CHECK(sceRudpProcessEvents(0) == 0);
     CHECK(sceRudpEnableInternalIOThread(0, 0) == 0);
     CHECK(sceRudpEnd() == 0);

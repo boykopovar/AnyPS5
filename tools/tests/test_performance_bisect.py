@@ -15,7 +15,7 @@ import performance_bisect
 
 GOOD = "1" * 40
 IDENTITY = {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU",
-            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00"}
+            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00", "pad_timeline": "none"}
 PERFORMANCE_BISECT_TEST_SHARDS = 4
 
 
@@ -222,6 +222,19 @@ class MeasurementStabilityTests(unittest.TestCase):
     def test_regression_counts_a_decimal_value_at_the_threshold(self):
         self.assertTrue(performance_bisect.is_regression(43.7, 46.0, 5.0))
         self.assertFalse(performance_bisect.is_regression(43.7000000001, 46.0, 5.0))
+
+    def test_even_sample_median_counts_at_regression_threshold(self):
+        runs = {"good": [57.0] * 4, "middle": [54.0, 54.1, 54.2, 54.3], "bad": [53.0] * 4}
+        measurements = {}
+        for commit, values in runs.items():
+            samples = [{"fps": value, "identity": IDENTITY} for value in values]
+            measurements[commit] = performance_bisect.summarize(samples, 3.0)
+
+        self.assertEqual(measurements["middle"]["median_fps"], 54.15)
+        performance_bisect.validate_regression_endpoints(measurements["good"], measurements["middle"], 5.0)
+        bracket = performance_bisect.find_first_bad_commit(
+            "good", measurements["good"]["median_fps"], ["middle", "bad"], 5.0, measurements.__getitem__)
+        self.assertEqual(bracket, ("middle", "good"))
 
     def test_candidate_identity_must_match_baseline(self):
         with self.assertRaisesRegex(ValueError, "identity changed"):
@@ -433,6 +446,23 @@ class BisectReportTests(unittest.TestCase):
         self.assertIn("monotonic", report["assumption"])
         self.assertEqual([row["commit"] for row in report["measurements"]], commits)
         self.assertEqual(report["first_bad"]["median_fps"], 54.0)
+
+
+    def test_measured_commits_carry_signed_change_and_verdict_against_good(self):
+        values = {commit: {"median_fps": fps, "identity": IDENTITY}
+                  for commit, fps in (("good", 100.0), ("slow", 90.0), ("fast", 105.0), ("flat", 100.0))}
+        report = performance_bisect.make_report(
+            "good", "flat", ["slow", "unmeasured", "fast", "flat"], "slow", "fast", values,
+            {"regression_pct": 10.0, "max_spread_pct": 3.0})
+        rows = {row["commit"]: row for row in report["measurements"]}
+        self.assertEqual(set(rows), {"slow", "fast", "flat"})
+        self.assertEqual((rows["slow"]["fps_change_pct_from_good"], rows["slow"]["verdict"]), (-10.0, "regression"))
+        self.assertEqual((rows["fast"]["fps_change_pct_from_good"], rows["fast"]["verdict"]), (5.0, "improvement"))
+        self.assertEqual((rows["flat"]["fps_change_pct_from_good"], rows["flat"]["verdict"]), (0.0, "unchanged"))
+        self.assertEqual(rows["slow"]["median_fps"], 90.0)
+        mild = performance_bisect.make_report(
+            "good", "flat", ["slow"], "slow", "good", values, {"regression_pct": 15.0, "max_spread_pct": 3.0})
+        self.assertEqual(mild["measurements"][0]["verdict"], "within_threshold")
 
 
 class EndToEndBisectTests(GitHistoryCase):
@@ -890,6 +920,36 @@ class FocusedInputEdgeTests(unittest.TestCase):
                 performance_bisect.sample_summary(path, "PPSA00000", GOOD)
 
 
+    def test_bisect_distinguishes_missed_pad_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = self.sample_fixture()
+            run = summary["titles"]["PPSA00000"]["runs"][0]
+            path = self.write_summary(Path(directory), summary)
+            absent = performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+            samples = []
+            for queued in (8, 8.2, 0, None):
+                run["pad_queued_s"] = queued
+                self.write_summary(Path(directory), summary)
+                samples.append(performance_bisect.sample_summary(path, "PPSA00000", GOOD))
+            missed = samples.pop()
+            baseline = performance_bisect.summarize(samples, 3)
+            self.assertEqual(baseline["identity"]["pad_timeline"], "queued")
+            self.assertEqual(missed["identity"]["pad_timeline"], "missed")
+            self.assertEqual(absent["identity"]["pad_timeline"], "none")
+            invalid = dict(missed, identity=dict(missed["identity"], pad_timeline="unknown"))
+            self.assertFalse(performance_bisect.valid_checkpoint_sample(invalid, GOOD, "PPSA00000"))
+            for pair in ((samples[0], missed), (absent, missed), (absent, samples[0])):
+                with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "identity changed"):
+                    performance_bisect.summarize(pair, 3)
+            endpoint = performance_bisect.summarize([dict(missed, commit="2" * 40, fps=50)] * 3, 3)
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+            for invalid in (True, -1, "8", math.inf, math.nan):
+                run["pad_queued_s"] = invalid
+                self.write_summary(Path(directory), summary)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "pad_queued_s"):
+                    performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
     def test_sample_requires_gpu_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.sample_fixture()
@@ -926,6 +986,22 @@ class FocusedInputEdgeTests(unittest.TestCase):
                         path = self.write_summary(root, summary)
                         with self.assertRaisesRegex(ValueError, f"identity.*{field}"):
                             performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
+    def test_sample_rejects_missing_catalog_content_and_keeps_older_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = self.sample_fixture()
+            title = summary["titles"]["PPSA00000"]
+            self.assertEqual(performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)["fps"], 60.0)
+            title["missing_content"] = []
+            performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            title["missing_content"] = ["pak/pak0.pak", "data/level.bin"]
+            with self.assertRaisesRegex(ValueError, "did not load its catalog content: pak/pak0.pak, data/level.bin"):
+                performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            for malformed in ("pak0.pak", None, [""], [3], [" \t"], [["pak0.pak"]]):
+                with self.subTest(missing=malformed), self.assertRaisesRegex(ValueError, "missing_content must be a list"):
+                    title["missing_content"] = malformed
+                    performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
 
     def test_sample_requires_content_version(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1211,6 +1287,19 @@ class CheckpointTests(GitHistoryCase):
         self.identity = IDENTITY
         self.good_fps = 50.0
         with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: measurement spread"):
+            self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(self.checkpoint.read_bytes(), saved)
+        self.assertFalse(self.output.exists())
+
+    def test_resume_rejects_changed_pad_queue_status(self):
+        self.identity = dict(IDENTITY, pad_timeline="queued")
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_bisect()
+        saved = self.checkpoint.read_bytes()
+        self.samples.clear()
+        self.identity = dict(IDENTITY, pad_timeline="missed")
+        with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: .*identity changed"):
             self.run_bisect(resume=True)
         self.assertEqual(self.samples, [self.good])
         self.assertEqual(self.checkpoint.read_bytes(), saved)

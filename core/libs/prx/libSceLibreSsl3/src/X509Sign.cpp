@@ -121,6 +121,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/X509.hpp"
+#include "prx/libSceLibreSsl3/include/X509EncodingInternal.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -646,6 +647,15 @@ void WriteAlgorithmPlan(LibreSsl3X509Algor* guestAlgor, const void* object, Para
 
 } // namespace
 
+namespace LibreSsl3Internal {
+
+std::vector<unsigned char> EncodeCertificateInfo_nid_no_patch(const void* guestInfo, std::span<const unsigned char> algorithm) {
+    const auto info = CopyIn<LibreSsl3CertificateInfo>(guestInfo, "i2d_X509");
+    return EncodeCertificateInfo(info, std::vector<unsigned char>(algorithm.begin(), algorithm.end()));
+}
+
+}
+
 extern "C" int APS5_VABI X509_sign_nid_postfix(LibreSsl3Certificate* certificate, LibreSsl3EvpPkey* key,
     const EvpMd* digest) {
     if (!certificate || !key) return 0;
@@ -663,9 +673,9 @@ extern "C" int APS5_VABI X509_sign_nid_postfix(LibreSsl3Certificate* certificate
 
     const auto* const digestMethod = reinterpret_cast<const LibreSsl3::DigestMethod*>(digest);
     const int digestNid = digestMethod->type;
+    if (!DigestSignInitializes(key, digestMethod)) return 0;
     const int signatureNid = SignatureNid(digestNid, keyType);
     if (signatureNid == 0) {
-        if (!DigestSignInitializes(key, digestMethod)) return 0;
         LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, DigestAndKeyTypeNotSupported);
         return 0;
     }
