@@ -4993,8 +4993,10 @@ void verifyUnalignedTableBase() {
     for (std::uint32_t leaf = 0; leaf < leaves.size(); ++leaf) leaves[leaf] = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + leaf * 256ull)), TableFormat8888UNorm, TableType2D, 1u + leaf);
     for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
         const auto child = TableV(reinterpret_cast<const std::byte*>(leaves.data()) + lowBits, 32u, Leaves);
-        const auto pointer = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(child.data()));
-        alignas(16) const std::array<std::uint64_t, 2> parents{pointer, pointer};
+        auto unmappedChild = child;
+        unmappedChild[0] = 0xfffff000u | lowBits;
+        unmappedChild[1] |= 0xffffu;
+        alignas(16) const std::array<std::uint64_t, 2> parents{reinterpret_cast<std::uintptr_t>(child.data()), reinterpret_cast<std::uintptr_t>(unmappedChild.data())};
         const auto root = TableV(reinterpret_cast<const std::byte*>(parents.data()) + lowBits, 8u, static_cast<std::uint32_t>(parents.size()));
         std::vector<std::unique_ptr<IrValue>> values;
         IrResourcePlan plan;
@@ -5031,20 +5033,25 @@ void verifyUnalignedTableBase() {
         plan.info.images.push_back(image);
         plan.info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
         SrtRuntime runtime{};
+        runtime.accessible = +[](void*, std::uint64_t address, std::uint64_t) { return address < 0xfffffffff000ull; };
         runtime.readMemory = +[](void*, std::uint64_t address, std::uint32_t* value) {
+            require(address < 0xfffffffff000ull, "unaligned table base: unmapped guest memory was read");
             require(address % sizeof(*value) == 0u, "unaligned table base: guest memory was read off a dword");
             std::memcpy(value, reinterpret_cast<const void*>(address), sizeof(*value));
             return true;
         };
         ResourceSnapshot snapshot;
         ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
-        require(snapshot.tables.nested.size() == 1u, "unaligned table base: the nested table was not captured once");
+        require(snapshot.tables.nested.size() == 2u, "unaligned table base: the nested tables were not captured once each");
         const auto& column = snapshot.tables.nested[0];
         require(column.fault == 0u && column.keys == Leaves && column.base == reinterpret_cast<std::uintptr_t>(leaves.data()), "unaligned table base: the nested table does not start at the dword below its base");
         for (std::uint32_t leaf = 0; leaf < Leaves; ++leaf) {
             const auto code = column.codes.at(leaf);
             require((code & ImageTableAbi::PoisonFlag) == 0u && std::ranges::equal(column.words.at(code).dwords, leaves[leaf]), "unaligned table base: a record does not hold the words of the dword below");
         }
+        const auto& unmapped = snapshot.tables.nested[1];
+        const auto unmappedCodes = unmapped.codes.Copy();
+        require(unmapped.fault == 0u && unmapped.keys == Leaves && unmappedCodes.size() == Leaves && std::ranges::all_of(unmappedCodes, [](std::uint32_t code) { return code == ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(ImageTableAbi::PoisonReason::Unmapped)); }), "unaligned table base: the records of an unmapped table are not marked unmapped");
     }
 }
 

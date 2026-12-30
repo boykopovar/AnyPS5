@@ -2729,6 +2729,18 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
         keyLowBits = lowBits;
         check("the key buffer");
         keyLowBits = 0u;
+        const auto mapped = records[0];
+        records[0][40] = 0xfffff000u | lowBits;
+        records[0][41] |= 0xffffu;
+        for (std::uint32_t group = 0; group < 4u; ++group) Keys[group * 2u] = 1u;
+        const auto unselected = run();
+        Require(!Faulted(unselected), "nested image table: an unselected unmapped nested V#" + with + " faulted:\n" + unselected.log);
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(unselected, group, Lanes, texels[1u + Keys[group * 2u + 1u]], "nested image table: beside an unmapped nested V#" + with);
+        std::copy(keys.begin(), keys.end(), Keys.begin());
+        const auto selectedUnmapped = run();
+        Require(Faulted(selectedUnmapped) && selectedUnmapped.log.find("unmapped") != std::string::npos, "nested image table: a selected unmapped nested V#" + with + " did not fault:\n" + selectedUnmapped.log);
+        Require(std::all_of(selectedUnmapped.words.begin(), selectedUnmapped.words.end(), [](auto word) { return word == 0xdeadbeefu; }), "nested image table: a selected unmapped nested V#" + with + " published copied output");
+        records[0] = mapped;
     }
     auto loop = std::vector<std::uint32_t>(NestedRecordCode.begin(), NestedRecordCode.end() - 1u);
     const auto secondLow = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(records[1].data()));
