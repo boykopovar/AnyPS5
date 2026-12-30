@@ -540,12 +540,20 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
         return ErrorHandlerNotSet;
     }
     if (state->handler == nullptr) Unmeasured("a null document handler is dereferenced by the 13.42 module and is not measured");
+    const int readErrno = errno;
+    const bool readable = GuestReadable_nid_no_patch(input.buffer, input.size);
+    errno = readErrno;
+    if (!readable) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
 
     DocumentState& doc = state->document;
-    if (!XmlDom::AppendGuestBuffer(doc.pending, input)) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
-    const std::string combined = std::move(doc.pending);
-    doc.pending.clear();
-    std::string_view in(combined);
+    std::string combined;
+    std::string_view in(input.buffer, input.size);
+    if (!doc.pending.empty()) {
+        combined = std::move(doc.pending);
+        doc.pending.clear();
+        combined.append(in);
+        in = combined;
+    }
 
     if (!doc.started) {
         const bool partialBom1 = in.size() == 1 && static_cast<unsigned char>(in[0]) == 0xef;
