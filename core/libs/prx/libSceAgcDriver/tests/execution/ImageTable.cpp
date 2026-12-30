@@ -1025,9 +1025,9 @@ Outcome RunWide(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t,
 }
 
 template <std::size_t CodeWords>
-Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups, std::uint32_t mappedBytes = PaletteBytes, std::uint32_t outputWord = 0u) {
+Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups, std::uint32_t mappedBytes = PaletteBytes, std::uint32_t outputWord = 0u, std::uint32_t lowBits = 0u) {
     auto* root = Root.data();
-    const auto palette = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root)) + PaletteOffset + 0x100u;
+    const auto palette = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root)) + PaletteOffset + 0x100u + lowBits;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
     const auto output = outputWord != 0u ? Buffer(root + outputWord, groups * Lanes * 16u) : Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(keys.begin(), keys.end(), root);
@@ -2336,6 +2336,12 @@ void RunPointerTests(AgcDriver::VulkanDevice& device) {
     const auto loaded = RunPointer(device, LoadedPointerCode, 6);
     Require(!Faulted(loaded) && loaded.words == palette.words, "pointer image table: a base loaded from the SRT with a negative immediate differs:\n" + loaded.log);
     Require(loaded.artifactId != 0u && palette.artifactId != loaded.artifactId, "pointer image table: two programs share an artifact");
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        const auto unaligned = RunPointer(device, LoadedPointerCode, 6, PaletteBytes, 0u, lowBits);
+        const auto with = "pointer image table: a pointer " + std::to_string(lowBits) + " bytes past a dword";
+        Require(!BindlessHeap() || unaligned.bindlessHeap, with + " was not read through the bindless heap");
+        Require(!Faulted(unaligned) && unaligned.words == loaded.words, with + " was not read from the dword below:\n" + unaligned.log);
+    }
 
     Keys[0] = 7;
     const auto selected = RunPointer(device, PointerCode, 1);
@@ -2519,6 +2525,16 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(indirect), "image table: a T# behind a pointer in its record faulted:\n" + indirect.log);
     Require(indirect.bindlessHeap || indirect.imageTableCount == 3u, "image table: T#s behind pointers in their records do not hold one element per distinct T# (" + std::to_string(indirect.imageTableCount) + ")");
     for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], std::string(names[2u - group]) + " texels of a T# behind a pointer in its record");
+
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        for (std::uint32_t record = 0; record < 3; ++record) Table[record * (Stride / 4u) + 2u] |= lowBits;
+        const auto unaligned = RunIndirectRecords(device, IndirectRecordCode, 3);
+        for (std::uint32_t record = 0; record < 3; ++record) Table[record * (Stride / 4u) + 2u] &= ~3u;
+        const auto with = "image table: a record pointer " + std::to_string(lowBits) + " bytes past a dword";
+        Require(!BindlessHeap() || unaligned.bindlessHeap, with + " was not read through the bindless heap");
+        Require(!Faulted(unaligned), with + " faulted:\n" + unaligned.log);
+        for (std::uint32_t group = 0; group < 3; ++group) RequireRed(unaligned, group, Lanes, texels[2u - group], with + ": texels");
+    }
 
     for (const auto& [code, what] : {std::pair{&IndirectRecordUnalignedCode, "a record pointer loaded"}, std::pair{&IndirectRecordUnalignedKeyCode, "a key loaded"}}) {
         const auto unaligned = RunIndirectRecords(device, *code, 3);
@@ -2913,6 +2929,19 @@ void RunPointerChainRecordTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(chained), "image table: a T# behind two pointers from its record faulted:\n" + chained.log);
     Require(chained.bindlessHeap || chained.imageTableCount == 3u, "image table: T#s behind two pointers from their records do not hold one element per distinct T# (" + std::to_string(chained.imageTableCount) + ")");
     for (std::uint32_t group = 0; group < 3; ++group) RequireRed(chained, group, Lanes, texels[2u - group], std::string(names[2u - group]) + " texels of a T# behind two pointers from its record");
+
+    for (const bool linked : {false, true}) {
+        for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+            const auto word = [&](std::uint32_t record) -> std::uint32_t& { return linked ? Links[record * 8u + 4u] : Table[record * (Stride / 4u) + 2u]; };
+            for (std::uint32_t record = 0; record < 3; ++record) word(record) |= lowBits;
+            const auto unaligned = RunIndirectRecords(device, PointerChainRecordCode, 3);
+            for (std::uint32_t record = 0; record < 3; ++record) word(record) &= ~3u;
+            const auto with = std::string("image table: the ") + (linked ? "second" : "first") + " pointer of a chain " + std::to_string(lowBits) + " bytes past a dword";
+            Require(!BindlessHeap() || unaligned.bindlessHeap, with + " was not read through the bindless heap");
+            Require(!Faulted(unaligned), with + " faulted:\n" + unaligned.log);
+            for (std::uint32_t group = 0; group < 3; ++group) RequireRed(unaligned, group, Lanes, texels[2u - group], with + ": texels");
+        }
+    }
 
     store(Links.data() + 8u + 4u, Indirect.data() + 2u * 16u);
     const auto relinked = RunIndirectRecords(device, PointerChainRecordCode, 3);
