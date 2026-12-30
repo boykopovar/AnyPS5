@@ -17,6 +17,10 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 namespace {
 
 constexpr auto Copy = _ZNSt3__14__fs10filesystem6__copyERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE_nid_postfix;
@@ -452,6 +456,16 @@ void CheckLinks() {
 #ifndef __APPLE__
     RequireThrown([] { Copy(GuestPath("link"), GuestPath("missing/copy"), CopySymlinks, nullptr); },
         "filesystem error: in create_symlink: No such file or directory [\"source\"] [\"missing/copy\"]");
+#endif
+#ifndef _WIN32
+    constexpr char target[] = "missing//child";
+    Require(symlink_nid_postfix(target, "repeated") == 0, "repeated separator link setup failed");
+    RequireCopy("repeated", "repeated-copy", CopySymlinks, 0);
+    char bytes[sizeof(target)];
+    const auto length = ::readlink((host / "repeated-copy").c_str(), bytes, sizeof(bytes));
+    Require(length == static_cast<ssize_t>(sizeof(target) - 1) && std::memcmp(bytes, target, sizeof(target) - 1) == 0,
+        "copy changed the stored symlink target");
+    Require(unlink_nid_postfix("repeated-copy") == 0 && unlink_nid_postfix("repeated") == 0, "repeated separator link cleanup failed");
 #endif
     std::filesystem::create_directory(host / "links");
     Require(symlink_nid_postfix("nowhere", "links/dangling") == 0, "dangling link setup failed");

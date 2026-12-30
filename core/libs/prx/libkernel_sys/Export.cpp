@@ -347,9 +347,13 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
     if (status.type() == std::filesystem::file_type::not_found)
         return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     if (!std::filesystem::is_symlink(status)) return Fail(GuestEinval);
-    const auto target = std::filesystem::read_symlink(resolved, error).generic_string();
+    const auto target = std::filesystem::read_symlink(resolved, error);
     if (error) return Fail(GuestError(error));
-    return CopyLinkTarget(target, buffer, size);
+#ifdef _WIN32
+    return CopyLinkTarget(target.generic_string(), buffer, size);
+#else
+    return CopyLinkTarget(target.native(), buffer, size);
+#endif
 }
 
 bool HasLongComponent(std::string_view path) {
