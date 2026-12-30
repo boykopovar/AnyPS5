@@ -2835,11 +2835,13 @@ void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const Resou
         for (std::size_t element = 0; element < resources.size(); ++element) std::copy_n(snapshot.buffers.at(resources[element]).dwords.begin(), 4u, words.begin() + element * 4u);
     }
     for (const auto& [binding, resources] : patch.images) {
-        auto& words = result.bindings.at(binding).guestDescriptor;
-        if (words.size() != resources.size() * 8u) throw std::runtime_error("a patched guest image binding changed its width");
+        const auto held = [&]() -> const auto& { return std::as_const(result.bindings).at(binding).guestDescriptor; };
+        if (held().size() != resources.size() * 8u) throw std::runtime_error("a patched guest image binding changed its width");
         for (std::size_t element = 0; element < resources.size(); ++element) {
             if (resources[element] == MemoPatch::NoBinding || resources[element] >= snapshot.images.size()) continue;
-            std::copy_n(snapshot.images[resources[element]].dwords.begin(), 2u, words.begin() + element * 8u);
+            const auto address = std::span(snapshot.images[resources[element]].dwords).first(2u);
+            if (std::ranges::equal(address, std::span(held()).subspan(element * 8u, 2u))) continue;
+            std::ranges::copy(address, result.bindings.at(binding).guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element * 8u));
         }
     }
     for (const auto& [resource, dword] : patch.imageMetadata) {
@@ -2849,9 +2851,10 @@ void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const Resou
             if ((dword + 2u) * sizeof(std::uint32_t) > result.pushConstants.size()) throw std::runtime_error("patched image metadata lies outside the push data");
             std::memcpy(result.pushConstants.data() + dword * sizeof(std::uint32_t), descriptor.data(), 2u * sizeof(std::uint32_t));
         } else {
-            auto& words = result.bindings.at(patch.shaderData).guestDescriptor;
-            if (dword + 2u > words.size()) throw std::runtime_error("patched image metadata lies outside the shader data");
-            std::copy_n(descriptor.begin(), 2u, words.begin() + dword);
+            const auto& held = std::as_const(result.bindings).at(patch.shaderData).guestDescriptor;
+            if (dword + 2u > held.size()) throw std::runtime_error("patched image metadata lies outside the shader data");
+            if (std::equal(descriptor.begin(), descriptor.begin() + 2, held.begin() + dword)) continue;
+            std::copy_n(descriptor.begin(), 2u, result.bindings.at(patch.shaderData).guestDescriptor.begin() + dword);
         }
     }
     if (!patch.userWords.empty()) {
