@@ -1458,6 +1458,7 @@ extern "C" void UnlockGuestAllocationRegistryAfterForkParent_nid_no_patch() {
 
 extern "C" void ResetGuestAllocationRegistryAfterForkChild_nid_no_patch() {
     retiringRanges.store(0, std::memory_order_release);
+    gpuMapObserverCalls.store(0, std::memory_order_release);
     auto& log = changeLog();
     new (&log.mutex) std::mutex();
     log.retiring.clear();

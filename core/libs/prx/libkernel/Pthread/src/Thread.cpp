@@ -32,7 +32,7 @@
 #include <list>
 #include <map>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <string>
@@ -2283,7 +2283,13 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
 
 static std::mutex sceOnceMutex;
 static std::condition_variable sceOnceChanged;
-static std::unordered_set<int32_t*> sceOnceRunning;
+static std::unordered_map<int32_t*, std::uint64_t> sceOnceRunning;
+
+static std::uint64_t OnceOwnerToken() {
+    static std::atomic<std::uint64_t> next{1};
+    static thread_local const std::uint64_t token = next.fetch_add(1, std::memory_order_relaxed);
+    return token;
+}
 
 static bool ReadSceOnceState(const int32_t* once, int32_t& state) {
     const int savedErrno = errno;
@@ -2322,7 +2328,7 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     if (!ReadSceOnceState(once, state)) return SCE_KERNEL_ERROR_EFAULT;
     if (state == Running) return SCE_KERNEL_ERROR_EFAULT;
     if (state != Never) return SCE_OK;
-    sceOnceRunning.insert(once);
+    sceOnceRunning.emplace(once, OnceOwnerToken());
     if (!WriteSceOnceState(once, Running)) {
         sceOnceRunning.erase(once);
         lock.unlock();
@@ -2371,20 +2377,61 @@ void ApplyHostThreadPriority(PthreadPrivate* thread, int priority) {
 #endif
 }
 
+extern "C" void LockGuestOnceForFork_nid_no_patch();
+extern "C" void UnlockGuestOnceAfterForkParent_nid_no_patch();
+extern "C" void ResetGuestOnceAfterForkChild_nid_no_patch();
+extern "C" void LockGuestThreadKeysForFork_nid_no_patch();
+extern "C" void UnlockGuestThreadKeysAfterForkParent_nid_no_patch();
+extern "C" void ResetGuestThreadKeysAfterForkChild_nid_no_patch();
+
 extern "C" void LockGuestThreadsForFork_nid_no_patch() {
     joinedLock.lock();
+    stackLock.lock();
+#ifdef __linux__
+    guestStackMappingsLock.lock();
+    retiredStacksLock.lock();
+#endif
     CpuClocks().lock.lock();
+    sceOnceMutex.lock();
+    LockGuestOnceForFork_nid_no_patch();
+    LockGuestThreadKeysForFork_nid_no_patch();
 }
 
 extern "C" void UnlockGuestThreadsAfterForkParent_nid_no_patch() {
+    UnlockGuestThreadKeysAfterForkParent_nid_no_patch();
+    UnlockGuestOnceAfterForkParent_nid_no_patch();
+    sceOnceMutex.unlock();
     CpuClocks().lock.unlock();
+#ifdef __linux__
+    retiredStacksLock.unlock();
+    guestStackMappingsLock.unlock();
+#endif
+    stackLock.unlock();
     joinedLock.unlock();
 }
 
 extern "C" void ResetGuestThreadsAfterForkChild_nid_no_patch() {
     new (&joinedLock) std::mutex();
+    new (&stackLock) std::mutex();
+#ifdef __linux__
+    new (&guestStackMappingsLock) std::mutex();
+    new (&retiredStacksLock) std::mutex();
+#endif
     auto& registry = CpuClocks();
     new (&registry.lock) std::mutex();
+    new (&sceOnceMutex) std::mutex();
+    new (&sceOnceChanged) std::condition_variable();
+    ResetGuestOnceAfterForkChild_nid_no_patch();
+    ResetGuestThreadKeysAfterForkChild_nid_no_patch();
+    const std::uint64_t owner = OnceOwnerToken();
+    for (auto it = sceOnceRunning.begin(); it != sceOnceRunning.end();) {
+        if (it->second == owner) {
+            ++it;
+            continue;
+        }
+        WriteSceOnceState(it->first, 0);
+        it = sceOnceRunning.erase(it);
+    }
     auto* self = CurrentGuestState().current;
     if (self == nullptr) return;
 #ifdef __APPLE__
@@ -2394,7 +2441,10 @@ extern "C" void ResetGuestThreadsAfterForkChild_nid_no_patch() {
     self->threadId = std::this_thread::get_id();
     self->hostThread = pthread_self();
 #ifdef __linux__
+    const int parentTid = self->hostTid;
     self->hostTid = static_cast<int>(gettid());
+    for (auto& stack : retiredStacks)
+        if (stack.hostTid == parentTid) stack.hostTid = self->hostTid;
 #endif
     self->hostCpuClockBound = false;
     BindHostCpuClock(self);

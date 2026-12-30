@@ -3,18 +3,27 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <unordered_set>
+#include <new>
+#include <unordered_map>
 
 namespace {
 // FreeBSD guest ABI: PTHREAD_ONCE_INIT is {0, nullptr}; completed state is 1.
 
 static_assert(offsetof(GuestOnce, mutex) == 8 && sizeof(GuestOnce) == 16);
+std::atomic<std::uint64_t> nextOwner{1};
+
+std::uint64_t OwnerToken() {
+    static thread_local const std::uint64_t token = nextOwner.fetch_add(1, std::memory_order_relaxed);
+    return token;
+}
+
 std::mutex onceMutex;
-std::unordered_set<GuestOnce*> runningControls;
+std::unordered_map<GuestOnce*, std::uint64_t> runningControls;
 TimedWait::Condition onceChanged;
 
 bool ReadControlState(const GuestOnce* control, std::int32_t& state) {
@@ -56,7 +65,7 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     if (state == 1) return 0;
     if (state == 2) return 14;
     if (state != 0) return 22;
-    runningControls.insert(control);
+    runningControls.emplace(control, OwnerToken());
     if (!WriteControlState(control, 2)) {
         runningControls.erase(control);
         GuestFault_nid_no_patch(__func__);
@@ -82,4 +91,26 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     lock.unlock();
     onceChanged.NotifyAll();
     return updated ? 0 : 14;
+}
+
+extern "C" void LockGuestOnceForFork_nid_no_patch() {
+    onceMutex.lock();
+}
+
+extern "C" void UnlockGuestOnceAfterForkParent_nid_no_patch() {
+    onceMutex.unlock();
+}
+
+extern "C" void ResetGuestOnceAfterForkChild_nid_no_patch() {
+    const std::uint64_t owner = OwnerToken();
+    new (&onceMutex) std::mutex();
+    new (&onceChanged) TimedWait::Condition();
+    for (auto it = runningControls.begin(); it != runningControls.end();) {
+        if (it->second == owner) {
+            ++it;
+            continue;
+        }
+        WriteControlState(it->first, 0);
+        it = runningControls.erase(it);
+    }
 }

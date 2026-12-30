@@ -326,6 +326,7 @@ void RunWakeRelayFork() {
     char ready = 0;
     ReadAll(descriptors[0], &ready, sizeof(ready));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto sent = std::chrono::steady_clock::now();
     Require(::kill(child, SIGTERM) == 0, "sending SIGTERM to the fork child");
     int status = 0;
     Require(waitpid_nid_postfix(child, &status, 0) == child, "reaping the wake relay child");
@@ -335,6 +336,8 @@ void RunWakeRelayFork() {
     Require(close_nid_postfix(descriptors[0]) == 0, "closing the wake relay report reader");
     Require(close_nid_postfix(descriptors[1]) == 0, "closing the wake relay report writer");
     Require(report[0] == 15, "the inherited term handler did not wake sigtimedwait in the child");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sent).count();
+    Require(elapsed < 1000, "the inherited term handler woke sigtimedwait only after the timeout in the child");
     signal_nid_postfix(15, previousHandler);
 }
 

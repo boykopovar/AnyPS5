@@ -21,6 +21,8 @@
 #include <ctime>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -464,6 +466,14 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 #endif
     return error ? FilesystemError(error) : 0;
 }
+#ifndef _WIN32
+void BlockForkSignals(sigset_t& saved) {
+    sigset_t blocked;
+    sigfillset(&blocked);
+    for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigdelset(&blocked, fault);
+    pthread_sigmask(SIG_BLOCK, &blocked, &saved);
+}
+#endif
 }
 
 extern "C" {
@@ -486,6 +496,8 @@ int APS5_VABI fork_nid_postfix(void) {
     const auto handlers = PthreadAtforkHandlers_nid_no_patch();
     for (auto handler = handlers.rbegin(); handler != handlers.rend(); ++handler)
         if (handler->prepare != nullptr) handler->prepare();
+    sigset_t savedSignals;
+    BlockForkSignals(savedSignals);
     LockGuestKernelForFork_nid_no_patch();
     LockGuestLibcForFork_nid_no_patch();
     const pid_t child = ::fork();
@@ -493,6 +505,7 @@ int APS5_VABI fork_nid_postfix(void) {
     if (child == 0) {
         ResetGuestLibcAfterForkChild_nid_no_patch();
         ResetGuestKernelAfterForkChild_nid_no_patch();
+        pthread_sigmask(SIG_SETMASK, &savedSignals, nullptr);
         for (const auto& handler : handlers)
             if (handler.child != nullptr) handler.child();
         errno = entryErrno;
@@ -500,6 +513,7 @@ int APS5_VABI fork_nid_postfix(void) {
     }
     UnlockGuestLibcAfterForkParent_nid_no_patch();
     UnlockGuestKernelAfterForkParent_nid_no_patch();
+    pthread_sigmask(SIG_SETMASK, &savedSignals, nullptr);
     for (const auto& handler : handlers)
         if (handler.parent != nullptr) handler.parent();
     if (child < 0) {

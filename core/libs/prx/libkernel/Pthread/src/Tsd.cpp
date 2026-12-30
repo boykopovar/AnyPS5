@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 
 static constexpr int SCE_OK = 0;
@@ -128,6 +129,18 @@ int APS5_VABI scePthreadSetspecific(PthreadKey key, void* value) {
     if (sequence == FREE_KEY) return SCE_KERNEL_ERROR_EINVAL;
     Values().values[slot] = {value, sequence};
     return SCE_OK;
+}
+
+extern "C" void LockGuestThreadKeysForFork_nid_no_patch() {
+    g_keyLock.lock();
+}
+
+extern "C" void UnlockGuestThreadKeysAfterForkParent_nid_no_patch() {
+    g_keyLock.unlock();
+}
+
+extern "C" void ResetGuestThreadKeysAfterForkChild_nid_no_patch() {
+    new (&g_keyLock) std::mutex();
 }
 
 }
