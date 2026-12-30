@@ -46,11 +46,12 @@ static constexpr std::uint64_t StackAlignment = 16;
 static std::atomic<bool> started{false};
 static std::atomic<bool> slept{false};
 static std::atomic<bool> jumping{false};
+static std::atomic<bool> nesting{false};
+static std::atomic<bool> handled{false};
 static void* beforeSleep[5];
 #ifndef _WIN32
 static std::atomic<bool> recording{false};
 static std::atomic<bool> leaving{false};
-static std::atomic<bool> handled{false};
 static std::atomic<bool> stopped{false};
 static std::atomic<std::chrono::steady_clock::time_point> sleepBegan{};
 static std::atomic<std::chrono::steady_clock::duration> handledAfter{};
@@ -97,6 +98,11 @@ static void WakeSleepers() {
 }
 
 static void APS5_VABI ExitingHandler(int, [[maybe_unused]] void* opaque) {
+    if (nesting.load()) {
+        Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "a sleep in a handler");
+        handled.store(true);
+        return;
+    }
 #ifdef _WIN32
     if (jumping.load()) JumpOutOfSleep();
 #else
@@ -137,7 +143,15 @@ template <bool Exits>
 static void* APS5_VABI JumpingSleeper(void* micros) {
     if (__builtin_setjmp(beforeSleep) == 0) Sleeper(micros);
     ReuseLeftFrames();
+    Check(sceKernelUsleep_nid_postfix(WakeableMicros) == 0, "a sleep after a jump out of a sleep");
     if (Exits) scePthreadExit(nullptr);
+    return nullptr;
+}
+
+static void* APS5_VABI NestingSleeper(void* micros) {
+    const auto sleep = *static_cast<const KernelUseconds*>(micros);
+    started.store(true);
+    while (!handled.load()) Check(sceKernelUsleep_nid_postfix(sleep) == 0, "a sleep with a sleeping handler");
     return nullptr;
 }
 
@@ -150,6 +164,7 @@ static void* APS5_VABI LaterSleeper(void*) {
 static void ExitInSleep(void* (APS5_VABI* sleeper)(void*), KernelUseconds micros) {
     Pthread thread = nullptr;
     started.store(false);
+    handled.store(false);
     Check(scePthreadCreate(&thread, nullptr, sleeper, &micros, "sleeper") == 0, "create");
     Await(started, "the sleeper did not start");
     Check(sceKernelRaiseException(thread, SigUsr1) == 0, "raise");
@@ -221,14 +236,17 @@ int main() {
         KernelUseconds micros;
         int rounds;
         bool jumps;
+        bool nests;
     } exits[] = {
-        {Sleeper, WakeableMicros, Rounds, false},
-        {Sleeper, ShortestMicros, ShortestRounds, false},
-        {JumpingSleeper<true>, WakeableMicros, Rounds, true},
-        {JumpingSleeper<false>, WakeableMicros, Rounds, true},
+        {Sleeper, WakeableMicros, Rounds, false, false},
+        {Sleeper, ShortestMicros, ShortestRounds, false, false},
+        {JumpingSleeper<true>, WakeableMicros, Rounds, true, false},
+        {JumpingSleeper<false>, WakeableMicros, Rounds, true, false},
+        {NestingSleeper, WakeableMicros, Rounds, false, true},
     };
-    for (const auto& [sleeper, micros, rounds, jumps] : exits) {
+    for (const auto& [sleeper, micros, rounds, jumps, nests] : exits) {
         jumping.store(jumps);
+        nesting.store(nests);
         for (int round = 0; round < rounds; ++round) {
             ExitInSleep(sleeper, micros);
 #ifdef _WIN32

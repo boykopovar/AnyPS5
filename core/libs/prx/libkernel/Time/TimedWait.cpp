@@ -269,13 +269,15 @@ struct Waiter {
     bool busy = false;
     bool awaitsChange = false;
 
-    void AwaitChange() {
-        {
+    bool AwaitChange() {
+        const bool registers = !awaitsChange;
+        if (registers) {
             std::lock_guard lock(ChangeSleepersMutex());
             ChangeSleepers().push_back(wake);
             awaitsChange = true;
         }
         ChangeAwaited().store(true, std::memory_order_seq_cst);
+        return registers;
     }
 
     void LeaveChange() {
@@ -1177,11 +1179,13 @@ bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_
     Waiter* waiter = ThisThreadWaiter();
     if (!waiter->wake) waiter->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!waiter->wake) throw std::runtime_error("TimedWait: CreateEventW failed for a wakeable sleep");
-    waiter->AwaitChange();
     struct ChangeSleeper {
         Waiter* waiter;
-        ~ChangeSleeper() { waiter->LeaveChange(); }
-    } sleeper{waiter};
+        bool registered;
+        ~ChangeSleeper() {
+            if (registered) waiter->LeaveChange();
+        }
+    } sleeper{waiter, waiter->AwaitChange()};
     ResetEvent(waiter->wake);
     std::uint64_t now = NowNanos();
     if (counter.load(std::memory_order_seq_cst) != observed) return true;
