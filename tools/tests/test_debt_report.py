@@ -234,6 +234,12 @@ class LabelTests(unittest.TestCase):
             "signatures, parameter layouts and behaviour are unknown": "firmware",
             "the console returns 0; macOS is untested": "code",
             "the console returns 0: the host path is untested": "code",
+            "the console returns 0, but the host path is untested": "code",
+            "measured on PS5, whereas Windows is unverified": "code",
+            "the PS5 returns 0 while Linux remains unchecked": "code",
+            "the console returns 0, but its timing remains unknown": "console",
+            "the host works, but the console result is unknown": "console",
+            "the console returns 0, but macOS has not been compared against a PS5": "console",
             "is not run when the handle is closed": "code",
         }
         for text, expected in cases.items():

@@ -38,6 +38,7 @@ CLOSES = re.compile(r"Closes when:(.*)", re.S)
 SENTENCE = r"(?:[^.]|\.(?!\s|$))*"
 CLAUSE = r"(?:[^.;:]|[.:](?!\s|$))*"
 ON_CONSOLE = r"\b(?:PS5|console)\b"
+HOST_CONTRAST = re.compile(r"\b(?:but|while|whereas)\s+(?=(?:(?:the|a)\s+)?(?:host|Linux|Windows|macOS)\b)", re.I)
 MEASURED_ON_CONSOLE = re.compile(rf"\b(?:measured|measurement)\b{SENTENCE}{ON_CONSOLE}", re.I)
 NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|requires?|closes when)\b[^.,;:()]*\b(?:measured|measurement)\b{CLAUSE}{ON_CONSOLE}"
                 rf"|(?:measured|measurement)\b{CLAUSE}\b(?:not|nor) (?:on\b[^.,;:()]*|in |the |an? )?{ON_CONSOLE}"
@@ -183,8 +184,10 @@ def closer(text):
     has_closes = index != -1
     scope = text[index + 12:] if has_closes else text
     for label, pattern in CLOSERS:
-        if pattern.search(scope) or label == "console" and MEASURED_ON_CONSOLE.search(scope) and (has_closes or OPEN_QUESTION.search(scope)):
-            return label
+        parts = HOST_CONTRAST.split(scope) if label == "console" else (scope,)
+        for part in parts:
+            if pattern.search(part) or label == "console" and MEASURED_ON_CONSOLE.search(part) and (has_closes or OPEN_QUESTION.search(part)):
+                return label
     if has_closes:
         return "title" if TITLE_CLOSE.search(scope) else "code"
     return "title" if (not scope.isascii() or "title" in scope.lower()) and TITLE_GAP.search(scope) else "code"
