@@ -4352,6 +4352,22 @@ bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImag
     return !mirrorable(target) || !mirrorable(owner) || mirrorResource(owner).pipeBankXor == mirrorResource(target).pipeBankXor;
 }
 
+bool ownsPlane(const DepthSurface& surface);
+void retireStoringStale(DepthSurface& surface);
+
+bool storePendingDepth(const DepthSurface& surface, const DepthSurface* inherited) {
+    if (!mirrorable(surface.target)) return false;
+    bool stored = false;
+    for (const auto& other : surfaces()) {
+        if (other.get() == &surface || other.get() == inherited || other->context.device != surface.context.device || other->target.address != surface.target.address) continue;
+        if (!other->active->load(std::memory_order_acquire) || !other->AnyStale()) continue;
+        if (ownsPlane(*other)) storePlane(*other, VK_IMAGE_ASPECT_DEPTH_BIT);
+        else retireStoringStale(*other);
+        stored = true;
+    }
+    return stored;
+}
+
 bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address, VkImageAspectFlagBits aspect, bool created, VkImageAspectFlags clearAspects) {
     auto& entry = owners[{surface.context.device, address}];
     auto* owner = entry.surface;
@@ -4365,6 +4381,10 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             surface.ForgetClear(aspect);
             if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) retireStencil(surface);
         }
+    }
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && owner != nullptr && owner != &surface && !sameImage && (owner->pendingClear & aspect) == 0 && surface.depthFill.has_value()) surface.ForgetClear(aspect);
+    const bool stored = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && owner != &surface && storePendingDepth(surface, compatible && sameDepthPlaneLayout(surface.target, owner->target) ? owner : nullptr);
+    if (sameImage && !compatible) {
         storePlane(*owner, aspect);
         if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     }
@@ -4404,11 +4424,11 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         surface.MarkStencilStale(false, (clearAspects & aspect) != 0 ? std::nullopt : std::optional(owner->stencilPosition));
         retireStencil(*owner);
     }
+    const bool retiled = compatible && !sameDepthPlaneLayout(surface.target, owner->target);
+    if (stored && created && !retiled && !surface.AnyStale() && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     entry = {&surface, ++planeBinds};
     return compatible;
 }
-
-void retireStoringStale(DepthSurface& surface);
 
 bool ownsPlane(const DepthSurface& surface) {
     const auto owns = [&](const PlaneOwners& owners) { return std::any_of(owners.begin(), owners.end(), [&](const auto& entry) { return entry.second.surface == &surface; }); };
