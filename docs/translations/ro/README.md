@@ -10,7 +10,7 @@ Include un [relinker](../../../core/relinker) care convertește executabilul în
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Utilizare](../../user/USAGE.md), [Instrucțiuni de compilare](../../dev/BUILD.md), [Arhitectură](../../dev/ARCHITECTURE.md), [Datoria tehnică a proiectului](../../dev/TechnicalDebt.md), [convenții de stil pentru cod](../../dev/CONVENTIONS.md), [cum să contribuiți](../../../CONTRIBUTING.md)
 
-[**Direcții de dezvoltare**](../../dev/ProjectDirection.md) - [Integrarea AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), testare
+[**Direcții de dezvoltare**](../../dev/ProjectDirection.md) - [Compararea motoarelor grafice](https://github.com/boykopovar/AnyPS5/discussions/32098), testare
 
 ## Stare
 

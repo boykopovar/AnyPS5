@@ -1,6 +1,8 @@
 import argparse
 import collections
+import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -274,7 +276,7 @@ def parse_bundle_junit(raw):
     try:
         parser.feed(raw)
         root = parser.close()
-    except (ET.ParseError, RecursionError) as error:
+    except (ET.ParseError, LookupError, RecursionError) as error:
         raise ValueError(f"malformed JUnit: {error}") from error
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit testsuite or testsuites root")
@@ -424,7 +426,7 @@ def ctest_bundle_context(baseline, candidate):
               "runner.arch", "runner.image_os", "runner.image_version", "toolchain.python",
               "toolchain.winlibs_release", "toolchain.winlibs_zip", "toolchain.winlibs_sha256",
               "toolchain.winlibs_identifiers_are_configured", "test.selection", "test.repeat",
-              "test.require_vulkan")
+              "test.build_directory", "test.require_vulkan")
     manifests = [baseline["manifest"], candidate["manifest"]]
     differences, unknowns = [], []
     for field in fields:
@@ -532,6 +534,10 @@ def render_ctest_bundle_comparison(report):
                     "run": manifest["ci"].get("run_id"), "attempt": manifest["ci"].get("run_attempt"),
                     "job": manifest["ci"].get("job"), "matrix": manifest.get("matrix")}
         lines.append(f"{side}: " + json.dumps(identity, ensure_ascii=False, sort_keys=True))
+        test = manifest["test"]
+        exit_code = test.get("exit_code")
+        lines.append(f"  step outcome: {test.get('step_outcome') or 'unknown'}; "
+                     f"exit code: {exit_code if exit_code is not None else 'unknown'}")
         lines.append(f"  cases: {summary[side + '_cases']}; states: " +
                      json.dumps(summary["state_counts"][side], sort_keys=True))
     lines += ["", "Transitions:"]
@@ -562,6 +568,32 @@ def render_ctest_bundle_comparison(report):
     return "\n".join(lines)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -585,8 +617,8 @@ def main(argv=None):
         baseline = load(args.baseline, args.expect_baseline_head)
         candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
-        print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
-              render_ctest_bundle_comparison(report))
+        write_stdout((json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
+                      render_ctest_bundle_comparison(report)) + "\n")
     except (OSError, ValueError, TypeError, RecursionError) as error:
         print(f"CTest bundle comparison: {error}", file=sys.stderr)
         return 2

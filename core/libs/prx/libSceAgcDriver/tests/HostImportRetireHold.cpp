@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace AgcDriver::Graphics;
@@ -47,6 +49,7 @@ struct MockDevice {
     std::map<VkBuffer, VkDeviceSize> sizes;
     std::set<VkDeviceMemory> memories;
     std::map<VkDeviceMemory, VkDeviceSize> importedMemories;
+    std::map<std::uint64_t, unsigned> importsAt;
     std::map<VkDeviceMemory, std::vector<std::byte>> contents;
     std::uint64_t nextAddress = 0x500000000ull;
     std::uint64_t refusedPointer = 0;
@@ -144,7 +147,9 @@ VKAPI_ATTR VkResult VKAPI_CALL mockAllocateMemory(VkDevice, const VkMemoryAlloca
     mock.memories.insert(*memory);
     mock.contents[*memory].resize(static_cast<std::size_t>(info->allocationSize));
     for (const auto* link = static_cast<const VkBaseInStructure*>(info->pNext); link != nullptr; link = link->pNext) {
-        if (link->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) mock.importedMemories[*memory] = info->allocationSize;
+        if (link->sType != VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) continue;
+        mock.importedMemories[*memory] = info->allocationSize;
+        ++mock.importsAt[reinterpret_cast<std::uint64_t>(reinterpret_cast<const VkImportMemoryHostPointerInfoEXT*>(link)->pHostPointer)];
     }
     return VK_SUCCESS;
 }
@@ -459,6 +464,65 @@ void RecentImportFollowsReplacement() {
     Expect(HostImportFor(context, heap.Address(), 4096) == grown, "a lookup after the replacement served the retired import instead of the one that replaced it");
 }
 
+void ImportAtMap(const Context& context, const Heap& heap) {
+    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), false);
+    ImportMappedRanges(context, {range}, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false);
+}
+
+void MapImportOutlivesAnOlderLease(bool cached) {
+    const std::string build = cached ? "a build over the cached address space" : "a build with its own lease";
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    mock.importsAt.clear();
+    Heap leased;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Expect(HostImportFor(context, leased.Address(), 4096) != nullptr, "the leased range was not imported");
+    if (cached) PromoteThroughBuild(context);
+    const auto hits = AddressSpaceCounters().hits;
+    GuestBufferMemory older(context);
+    older.AcquireRegistered();
+    Expect((AddressSpaceCounters().hits != hits) == cached, build + " did not take the lease this case is about");
+    Heap mapped;
+    ImportAtMap(context, mapped);
+    Expect(mock.importsAt[mapped.Address()] == 1 && HostImportCovers(context, mapped.Address(), RangeBytes), "the range mapped after " + build + " was not imported at map");
+    older.Upload(true);
+    Expect(HostImportCovers(context, mapped.Address(), RangeBytes), build + " dropped the import of a range mapped after its lease");
+    older.WriteBack();
+    PromoteThroughBuild(context);
+    Expect(HostImportCovers(context, mapped.Address(), RangeBytes) && mock.importsAt[mapped.Address()] == 1, "the range mapped after " + build + " was imported " + std::to_string(mock.importsAt[mapped.Address()]) + " times");
+}
+
+void OlderLeaseDropsAnImportBeingUnmapped() {
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap leased;
+    ActiveRecorder active;
+    std::atomic<bool> unmapped{false};
+    std::thread unmap;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Expect(HostImportFor(context, leased.Address(), 4096) != nullptr, "the leased range was not imported");
+        GuestBufferMemory older(context);
+        older.AcquireRegistered();
+        auto mapped = std::make_unique<Heap>();
+        const auto address = mapped->Address();
+        ImportAtMap(context, *mapped);
+        const bool imported = HostImportCovers(context, address, RangeBytes);
+        Expect(imported, "the range mapped after the lease was not imported at map");
+        if (!imported) return;
+        unmap = std::thread([&unmapped, heap = std::move(mapped)]() mutable {
+            heap.reset();
+            unmapped = true;
+        });
+        while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && !unmapped) std::this_thread::yield();
+        Expect(!unmapped, "the unmap of an imported range did not wait for its import");
+        older.Upload(true);
+        Expect(!HostImportCovers(context, address, RangeBytes), "a build with an older lease kept the import of a range that is being unmapped");
+        older.WriteBack();
+    }
+    unmap.join();
+}
 
 std::uint64_t PhysicalImportBytes() {
     std::uint64_t bytes = 0;
@@ -670,6 +734,157 @@ void ReleaseThatFitsTheRunWithItsOwnImportRebuilds() {
     Expect(counted.rebuiltGrowth == 1 && counted.rebuiltGrowthRelease == 1 && counted.releasesWithoutRoom == 0, "a release that made room for the refused run through its own import did not wake one growth rebuild: " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.rebuiltGrowthRelease) + " after a release, " + std::to_string(counted.releasesWithoutRoom) + " releases without room");
 }
 
+#ifndef __APPLE__
+struct ReadTrap {
+    explicit ReadTrap(std::uint64_t address) : address(static_cast<std::uintptr_t>(address)) {
+        static_cast<void>(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(begin, end - begin); }));
+        held = GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(this->address, Bytes);
+    }
+    ~ReadTrap() { Release(); }
+    ReadTrap(const ReadTrap&) = delete;
+    ReadTrap& operator=(const ReadTrap&) = delete;
+    void Release() {
+        if (held) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, Bytes);
+        held = false;
+    }
+    static constexpr std::size_t Bytes = 4096;
+    std::uintptr_t address;
+    bool held = false;
+};
+
+void ReleasedReadTrapWakesTheRefusedRun() {
+    if (!HeapsWatched("read trap release")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto promoted = [&] { return ExistingHostImportFor(context, heap.Address(), 2 * RangeBytes) != nullptr; };
+    Expect(HostImportFor(context, heap.Address(), 4096) != nullptr, "the first range was not imported");
+    ReadTrap blocking(heap.Address());
+    ReadTrap elsewhere(heap.Address(3 * RangeBytes));
+    if (!blocking.held || !elsewhere.held) {
+        std::printf("skipped the read trap release case: read traps are unavailable here\n");
+        return;
+    }
+    heap.Grow();
+    PromoteThroughBuild(context);
+    Expect(!promoted(), "a run was imported over a read trap");
+    PromoteThroughBuild(context);
+    const auto refused = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == refused.hits + 1 && AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth, "a run refused over a read trap that still stands rebuilt the address space");
+    elsewhere.Release();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == refused.hits + 2 && AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth, "a read trap released outside the refused run rebuilt the address space");
+    blocking.Release();
+    Expect(!promoted(), "the refused run was imported before a build");
+    PromoteThroughBuild(context);
+    Expect(promoted(), "the run refused over a read trap was not imported by the next build after the trap was released");
+    Expect(AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth + 1, "the released read trap did not wake the cached address space as one growth rebuild");
+    PromoteThroughBuild(context);
+    const auto settled = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == settled.hits + 1 && AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth + 1, "the address space was rebuilt again after the refused run was imported");
+    ClearHostImports(context.device);
+}
+#endif
+
+#ifdef _WIN32
+struct OpenStore {
+    explicit OpenStore(std::uint64_t address) : write(std::make_unique<GuestArena::HostWrite>(reinterpret_cast<void*>(address), 4096)) {
+        if (!write->Open()) throw std::runtime_error("cannot open a host store over the test heap");
+    }
+    void End() { write.reset(); }
+    std::unique_ptr<GuestArena::HostWrite> write;
+};
+
+void EndedHostStoreWakesTheDeferredRange() {
+    if (!HeapsWatched("ended host store")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto imported = [&] { return ExistingHostImportFor(context, heap.Address(), RangeBytes) != nullptr; };
+    OpenStore blocking(heap.Address());
+    OpenStore elsewhere(heap.Address(3 * RangeBytes));
+    PromoteThroughBuild(context);
+    Expect(!imported(), "a range was imported under an open host store");
+    const auto deferred = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 1 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth, "a range deferred by a host store that is still open rebuilt the address space");
+    elsewhere.End();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 2 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth, "a host store that ended outside the deferred range rebuilt the address space");
+    blocking.End();
+    PromoteThroughBuild(context);
+    Expect(imported(), "the range deferred by a host store was not imported by the next build after the store ended");
+    Expect(AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the ended host store did not wake the cached address space as one growth rebuild");
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 3 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the address space was rebuilt again after the deferred range was imported");
+    ClearHostImports(context.device);
+}
+
+void EndedHostStoresWakeOneRebuildAFrame() {
+    if (!HeapsWatched("one host store rebuild a frame")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto imported = [&](const Heap& heap) { return ExistingHostImportFor(context, heap.Address(), RangeBytes) != nullptr; };
+    const auto defer = [&](const Heap& heap) {
+        OpenStore blocking(heap.Address());
+        PromoteThroughBuild(context);
+        Expect(!imported(heap), "a range was imported under an open host store");
+    };
+    Heap first;
+    defer(first);
+    PromoteThroughBuild(context);
+    Expect(imported(first), "the first range deferred in a frame was not imported by the next build after its store ended");
+    Heap second;
+    defer(second);
+    const auto deferred = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    PromoteThroughBuild(context);
+    Expect(!imported(second) && AddressSpaceCounters().hits == deferred.hits + 2 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth, "ended host stores rebuilt the address space more than once in one frame");
+    NoteHostImportFrame();
+    PromoteThroughBuild(context);
+    Expect(imported(second) && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the range deferred again was not imported by the first build of the next frame");
+    ClearHostImports(context.device);
+}
+
+void EndedHostStoreWakesTheDeferredGrowth(bool rebuiltMeanwhile) {
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    std::unique_ptr<Heap> other;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto promoted = [&] { return ExistingHostImportFor(context, heap.Address(), 2 * RangeBytes) != nullptr; };
+    Expect(HostImportFor(context, heap.Address(), 4096) != nullptr, "the first range was not imported");
+    OpenStore blocking(heap.Address());
+    heap.Grow();
+    PromoteThroughBuild(context);
+    if (rebuiltMeanwhile) {
+        other = std::make_unique<Heap>();
+        PromoteThroughBuild(context);
+    }
+    Expect(!promoted(), "a grown run was imported under an open host store");
+    const auto deferred = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 1, "a grown run deferred by a host store that is still open rebuilt the address space");
+    blocking.End();
+    PromoteThroughBuild(context);
+    Expect(promoted(), std::string("the grown run deferred by a host store was not imported by the next build after the store ended") + (rebuiltMeanwhile ? ", with a rebuild while the store was open" : ""));
+    Expect(AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the ended host store did not wake the cached address space as one growth rebuild for the grown run");
+    ClearHostImports(context.device);
+}
+#endif
+
 void RepeatedPromotionsStayInTheBudget() {
     constexpr std::uint64_t budget = 4 * RangeBytes;
     const RestoreBudget restore;
@@ -771,6 +986,9 @@ int main() {
         BusyRetireOutlivesALaterBatch();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
+        MapImportOutlivesAnOlderLease(false);
+        MapImportOutlivesAnOlderLease(true);
+        OlderLeaseDropsAnImportBeingUnmapped();
         PinnedBytesBoundTheBudget();
         ReleaseWithoutRoomKeepsTheSpace();
         ReleaseThatFitsTheRunWithItsOwnImportRebuilds();
@@ -778,9 +996,20 @@ int main() {
         ReleaseThatFitsOnlyAPieceRebuilds();
         ReleaseBesideAFailedPieceKeepsTheSpace();
         ReleaseBesideAMisalignedPieceKeepsTheSpace();
+#ifndef __APPLE__
+        ReleasedReadTrapWakesTheRefusedRun();
+#endif
+#ifdef _WIN32
+        EndedHostStoreWakesTheDeferredRange();
+        EndedHostStoreWakesTheDeferredGrowth(false);
+        EndedHostStoreWakesTheDeferredGrowth(true);
+#endif
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();
+#ifdef _WIN32
+        EndedHostStoresWakeOneRebuildAFrame();
+#endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

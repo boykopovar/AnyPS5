@@ -10,7 +10,7 @@ Zawiera [relinker](../../../core/relinker), który konwertuje plik wykonywalny d
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Użycie](../../user/USAGE.md), [Instrukcja kompilacji](../../dev/BUILD.md), [Architektura](../../dev/ARCHITECTURE.md), [Dług techniczny projektu](../../dev/TechnicalDebt.md), [konwencje stylu kodu](../../dev/CONVENTIONS.md), [współtworzenie projektu](../../../CONTRIBUTING.md)
 
-[**Kierunki rozwoju**](../../dev/ProjectDirection.md) - [Integracja z AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), testy
+[**Kierunki rozwoju**](../../dev/ProjectDirection.md) - [Porównanie silników graficznych](https://github.com/boykopovar/AnyPS5/discussions/32098), testy
 
 ## Stan prac
 

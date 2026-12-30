@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -29,6 +30,16 @@ void Require(bool condition, const char* message) {
 
 void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = 99;
+}
+
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
 }
 
 std::size_t PageSize() {
@@ -165,6 +176,26 @@ void CheckCursorAndDeviceIdBounds(const GuardSpan& span) {
     Require(*exactDeviceId == MOUSE_DEVICE_ID, "DebugGetDeviceId: exact valid value");
 }
 
+void CheckVirtualDeviceBounds(const GuardSpan& span) {
+    const std::array<std::uint8_t, 5> param{};
+    const ReadOnlyPage roParam(param.data(), param.size());
+    auto* guardParam = span.End() - 4;
+    std::memset(guardParam, 0, 4);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    errno = 71;
+    Require(Throws([&] { sceMouseVirtualDeviceAddDevice(guardParam, span.End() - 0x10); },
+                   "called with an input the console module faults on"),
+            "VirtualDeviceAddDevice: guard param");
+    Require(errno == 71, "VirtualDeviceAddDevice: guard errno");
+    Require(Throws([&] { sceMouseVirtualDeviceAddDevice(roParam.Ptr<void>(), span.End() - 0x10); }, "not implemented"),
+            "VirtualDeviceAddDevice: readonly param");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    auto* exactParam = span.End() - 5;
+    std::memset(exactParam, 0, 5);
+    Require(Throws([&] { sceMouseVirtualDeviceAddDevice(exactParam, span.End() - 0x10); }, "not implemented"),
+            "VirtualDeviceAddDevice: exact param");
+}
+
 void CheckReadStateAndScalePositionBounds(const GuardSpan& span) {
     std::array<std::uint8_t, 0x40> filled{};
     filled.fill(0xA5);
@@ -215,6 +246,7 @@ int main() {
     const GuardSpan span;
     CheckOpenAndConfigBounds(span);
     CheckCursorAndDeviceIdBounds(span);
+    CheckVirtualDeviceBounds(span);
     CheckReadStateAndScalePositionBounds(span);
     Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK, "Close");
     std::puts("Mouse bounds tests passed");

@@ -10,7 +10,7 @@
 
 [**Discord**](https://discord.gg/x9naWVzC6A)、[使い方](../../user/USAGE.md)、[ビルド手順](../../dev/BUILD.md)、[アーキテクチャ](../../dev/ARCHITECTURE.md)、[プロジェクトの技術的負債](../../dev/TechnicalDebt.md)、[コードスタイルの規約](../../dev/CONVENTIONS.md)、[コントリビュートの方法](../../../CONTRIBUTING.md)
 
-[**開発方針**](../../dev/ProjectDirection.md) - [AnyKyty の統合](https://github.com/boykopovar/AnyPS5/discussions/32077), テスト
+[**開発方針**](../../dev/ProjectDirection.md) - [グラフィックスバックエンドの比較](https://github.com/boykopovar/AnyPS5/discussions/32098), テスト
 
 ## 状況
 

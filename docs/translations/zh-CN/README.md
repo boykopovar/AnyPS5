@@ -10,7 +10,7 @@
 
 [**Discord**](https://discord.gg/x9naWVzC6A)、[使用说明](../../user/USAGE.md)、[构建说明](../../dev/BUILD.md)、[架构](../../dev/ARCHITECTURE.md)、[项目技术债务](../../dev/TechnicalDebt.md)、[代码风格约定](../../dev/CONVENTIONS.md)、[贡献指南](../../../CONTRIBUTING.md)
 
-[**项目发展方向**](../../dev/ProjectDirection.md) - [集成 AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), 测试
+[**项目发展方向**](../../dev/ProjectDirection.md) - [图形后端对比](https://github.com/boykopovar/AnyPS5/discussions/32098), 测试
 
 ## 状态
 

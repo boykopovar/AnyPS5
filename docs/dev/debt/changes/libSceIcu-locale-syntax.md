@@ -10,4 +10,4 @@
 
 - [Locale keyword editing](../../../core/libs/prx/libSceIcu/LocaleSyntax.cpp) has no console ABI or behavior verification. `uloc_setKeywordValue` follows the same pinned ICU `uloc.cpp`: null/empty values remove keywords, and overflow preserves the buffer while returning the required length. Null status pointers and null buffers after key/capacity validation throw `std::invalid_argument` where ICU dereferences them. Other invalid memory and unterminated strings retain native input requirements. Closes when compared with console behavior.
 
-- [Locale name conversion](../../../core/libs/prx/libSceIcu/LegacyExports.cpp) export `uloc_getName` remains throwing. Its BCP 47 mappings require `keyTypeData` absent from this build; ICU's fallback can silently omit mappings. Closes when resource-backed mappings are available and verified.
+- [Locale name conversion](../../../core/libs/prx/libSceIcu/Availability.cpp) export `uloc_getName` calls the bundled ICU. Its BCP 47 mappings require `keyTypeData` absent from this build; ICU's fallback can silently omit mappings. Closes when resource-backed mappings are available and verified.

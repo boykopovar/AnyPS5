@@ -10,7 +10,7 @@ Includes a [relinker](core/relinker) that converts executable to the target syst
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Usage](docs/user/USAGE.md), [Build instructions](docs/dev/BUILD.md), [Architecture](docs/dev/ARCHITECTURE.md), [Technical debt of the project](docs/dev/TechnicalDebt.md), [code style conventions](docs/dev/CONVENTIONS.md), [contributing](CONTRIBUTING.md)
 
-[**Project's directions**](docs/dev/ProjectDirection.md): [AnyKyty integration](https://github.com/boykopovar/AnyPS5/discussions/32077), testing...
+[**Project's directions**](docs/dev/ProjectDirection.md): [GPU backend comparison](https://github.com/boykopovar/AnyPS5/discussions/32098), testing...
 
 ## Status
 
@@ -31,6 +31,19 @@ The relinker-only build runs also on macOS, including Apple silicon.
 ## Compatibility
 
 Per-game status and test reports live in the [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) discussions (one thread per title) and on the website [anyps5.gg](https://anyps5.gg).
+
+## Running tests
+
+The [relinker tests](docs/dev/BUILD.md#relinker-only) do not require submodules or a GPU.
+From the repository root, run:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+For the full test suite, see [Build and test](CONTRIBUTING.md#build-and-test).
 
 ## AnyPS5 Diagnostics
 

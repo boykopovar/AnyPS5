@@ -80,6 +80,12 @@ void SelectionTests() {
     };
     Require(SelectFixtureDevice(radeons, {}) == 1u, "default selection did not prefer the discrete Radeon");
     Require(SelectFixtureDevice(radeons, "radeon") == 0u, "a request matching an integrated and a later discrete GPU did not take the first match");
+    Require(SelectFixtureDevice(radeons, "radeon", 0u) == 0u, "an explicit integrated Radeon request lost to the discrete GPU");
+    Require(SelectFixtureDevice(radeons, "radeon", 1u) == 1u, "an explicit discrete Radeon request selected the integrated GPU");
+    Require(!SelectFixtureDevice(radeons, "RX 7900", 0u).has_value(), "a name mismatch fell back to the requested index's other device");
+    auto unsupportedRadeon = radeons;
+    unsupportedRadeon[0].apiVersion = VK_API_VERSION_1_0;
+    Require(!SelectFixtureDevice(unsupportedRadeon, "radeon", 0u).has_value(), "an unsupported requested index fell back to another Radeon");
     devices[0] = devices[1];
     Require(SelectFixtureDevice(devices, "AMD") == 0u, "equally ranked matches did not keep enumeration order");
     devices[1].apiVersion = VK_API_VERSION_1_0;

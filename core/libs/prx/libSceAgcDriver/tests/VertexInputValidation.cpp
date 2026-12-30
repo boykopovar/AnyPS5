@@ -41,6 +41,51 @@ std::string errorOf(TRun&& run) {
     return {};
 }
 
+std::size_t TessellationLimits() {
+    std::size_t mismatches = 0;
+    struct Expectation {
+        const char* name;
+        std::uint32_t inputControlPoints;
+        std::uint32_t outputControlPoints;
+        std::uint32_t patchesPerGroup;
+        bool accepted;
+        const char* error;
+    };
+    constexpr std::array expectations{
+        Expectation{"minimum", 1u, 1u, 1u, true, nullptr},
+        Expectation{"maximum", 32u, 32u, 256u, true, nullptr},
+        Expectation{"zero input control points", 0u, 3u, 16u, false, "invalid tessellation control-point counts"},
+        Expectation{"zero output control points", 3u, 0u, 16u, false, "invalid tessellation control-point counts"},
+        Expectation{"excess input control points", 33u, 3u, 16u, false, "invalid tessellation control-point counts"},
+        Expectation{"excess output control points", 3u, 33u, 16u, false, "invalid tessellation control-point counts"},
+        Expectation{"zero patches per group", 3u, 3u, 0u, false, "invalid tessellation patches per group"},
+        Expectation{"excess patches per group", 3u, 3u, 257u, false, "invalid tessellation patches per group"},
+    };
+    constexpr std::array stages{ShaderStageKind::Local, ShaderStageKind::TessellationControl, ShaderStageKind::TessellationEvaluation};
+    for (const auto stage : stages) {
+        for (const auto& expectation : expectations) {
+            GuestContext context{};
+            context.waveSize = 64u;
+            context.vertex = vertexInputs({{0x10000u, 16u, 100u, 0u}});
+            const TessellationConfiguration tessellation{expectation.inputControlPoints, expectation.outputControlPoints, 1u, 2u, 2u, expectation.patchesPerGroup};
+            const auto builtError = errorOf([&] { static_cast<void>(BuildShaderStageInputInfo(stage, context, 64u, nullptr, &tessellation)); });
+            const auto validationError = errorOf([&] { ValidateVertexStageInputs(stage, context, nullptr, &tessellation); });
+            if (builtError.empty() != expectation.accepted || validationError.empty() != expectation.accepted || (!expectation.accepted && (builtError.find(expectation.error) == std::string::npos || validationError.find(expectation.error) == std::string::npos))) {
+                ++mismatches;
+                std::fprintf(stderr, "%s tessellation limits failed for stage %d: expected %s, build \"%s\", validation \"%s\"\n", expectation.name, static_cast<int>(stage), expectation.accepted ? "acceptance" : expectation.error, builtError.c_str(), validationError.c_str());
+                continue;
+            }
+            if (expectation.accepted) {
+                const auto built = BuildShaderStageInputInfo(stage, context, 64u, nullptr, &tessellation);
+                if (built.vertex != nullptr && built.vertex->tess.inputControlPoints == expectation.inputControlPoints && built.vertex->tess.outputControlPoints == expectation.outputControlPoints && built.vertex->tess.patchesPerGroup == expectation.patchesPerGroup) continue;
+                std::fprintf(stderr, "%s tessellation counts were not preserved for stage %d\n", expectation.name, static_cast<int>(stage));
+                ++mismatches;
+            }
+        }
+    }
+    return mismatches;
+}
+
 }
 
 int main() {
@@ -91,6 +136,7 @@ int main() {
     vary([](TessellationConfiguration& config) { config.outputControlPoints = 33u; });
     vary([](TessellationConfiguration& config) { config.domain = 3u; });
     vary([](TessellationConfiguration& config) { config.partitioning = 1u; });
+    vary([](TessellationConfiguration& config) { config.partitioning = 4u; });
     vary([](TessellationConfiguration& config) { config.outputTopology = 1u; });
     vary([](TessellationConfiguration& config) { config.patchesPerGroup = 0u; });
     vary([](TessellationConfiguration& config) { config.patchesPerGroup = 257u; });
@@ -128,6 +174,7 @@ int main() {
             std::fprintf(stderr, "no case raised \"%s\"\n", message);
         }
     }
+    mismatches += TessellationLimits();
     GuestContext meshContext{};
     meshContext.waveSize = 64u;
     meshContext.vertex = vertexInputs({{0x10000u, 16u, 100u, 0u}});

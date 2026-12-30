@@ -1,12 +1,14 @@
 #include "prx/libSceCesCs/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -284,6 +286,56 @@ static void TestSJisToUtf8NullArguments(const void* sjis) {
     Require(size == 0 && length == 0);
 }
 
+using ToUtf8 = decltype(&sceCesSJisToUtf8);
+
+static void CheckAsciiWithOtherEncodingProfile(ToUtf8 convert, const void* other, const char* pair) {
+    for (const char character : {'A', ' ', '\\', '~'}) {
+        std::uint32_t size = 0xBBBBBBBB;
+        std::uint32_t length = 0xBBBBBBBB;
+        std::uint8_t out[16];
+        std::memset(out, 0xAA, sizeof(out));
+        Require(convert(other, Bytes(&character), 1, &size, out, sizeof(out), &length) == 0);
+        Require(size == 1 && length == 1 && out[0] == static_cast<std::uint8_t>(character) && out[1] == 0xAA);
+    }
+    for (const char* rejected : {pair, "\x0E", "\x7F", "\xB1"}) {
+        std::uint8_t out[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+        Require(convert(other, Bytes(rejected), static_cast<std::uint32_t>(std::strlen(rejected)), nullptr, out, sizeof(out), nullptr) == invalidParameter);
+        Require(out[0] == 0xAA);
+    }
+    std::uint8_t out[4] = {};
+    Require(convert(other, nullptr, 1, nullptr, out, sizeof(out), nullptr) == invalidParameter);
+    Require(convert(other, Bytes("A"), 0, nullptr, out, sizeof(out), nullptr) == invalidParameter);
+}
+
+static void CheckChangingSourceWithOtherEncodingProfile(ToUtf8 convert, const void* other) {
+    std::uint8_t source[2] = {'A', 0xA2};
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (bool ascii = false; !stop; ascii = !ascii) std::atomic_ref(source[0]).store(ascii ? 'A' : 0xA4);
+    });
+    bool onlyAscii = true;
+    for (int call = 0; call < 100000 && onlyAscii; ++call) {
+        std::uint32_t size = 0;
+        std::uint32_t length = 0;
+        std::uint8_t out[16] = {};
+        if (convert(other, source, sizeof(source), &size, out, sizeof(out), &length) == 0) onlyAscii = size == 1 && length == 1 && out[0] == 'A';
+    }
+    stop = true;
+    writer.join();
+    Require(onlyAscii);
+}
+
+static void TestAsciiWithOtherEncodingProfile(const void* sjis, const void* euc) {
+    CheckAsciiWithOtherEncodingProfile(sceCesSJisToUtf8, euc, "\x82\xA0");
+    CheckAsciiWithOtherEncodingProfile(sceCesEucJpToUtf8, sjis, "\xA4\xA2");
+    CheckChangingSourceWithOtherEncodingProfile(sceCesSJisToUtf8, euc);
+    CheckChangingSourceWithOtherEncodingProfile(sceCesEucJpToUtf8, sjis);
+    alignas(8) std::uint8_t sheet[64] = {};
+    std::uint8_t out[4] = {};
+    Require(sceCesSJisToUtf8(sceCesUcsProfileInitEucJpX0208(sheet), Bytes("A"), 1, nullptr, out, sizeof(out), nullptr) == invalidParameter);
+    Require(sceCesEucJpToUtf8(sceCesUcsProfileInitSJis1997X0208(sheet), Bytes("A"), 1, nullptr, out, sizeof(out), nullptr) == invalidParameter);
+}
+
 int main() {
     constexpr int invalidSrcBuffer = static_cast<int>(0x805C0010);
     constexpr int invalidDstBuffer = static_cast<int>(0x805C0030);
@@ -434,6 +486,7 @@ int main() {
     Require(sceCesJisX0208ToSJisCode(4, 2, nullptr) == invalidDstBuffer);
     TestJisHelperErrorOutputs();
     TestSJisToUtf8NullArguments(sjis);
+    TestAsciiWithOtherEncodingProfile(sjis, euc);
     for (int row = 1; row <= 94; ++row) {
         for (int cell = 1; cell <= 94; ++cell) {
             Require(sceCesJisX0208ToSJisCode(static_cast<std::uint8_t>(row), static_cast<std::uint8_t>(cell), &sjisCode) == 0);

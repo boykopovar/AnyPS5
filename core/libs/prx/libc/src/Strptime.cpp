@@ -206,6 +206,8 @@ struct ParseState {
     int hour12 = -1;
     int hour24 = -1;
     int pmOffset = -1;
+    int utcOffset = 0;
+    bool isUtc = false;
     bool hasYear = false;
     bool hasIsoYear = false;
     bool hasMon = false;
@@ -421,18 +423,20 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             case 'z': {
                 if (*b == 'Z' || *b == 'z') {
                     ++b;
-                    tm.tm_gmtoff = 0;
+                    state.utcOffset = 0;
+                    state.isUtc = true;
                 } else if (*b == '+' || *b == '-') {
                     const char sign = *b++;
                     int hours = 0;
                     if (!ParseDigits(b, 2, 2, 0, 23, hours)) return nullptr;
                     int mins = 0;
-                    if (*b == ':') ++b;
+                    if (*b == ':' && b[1] >= '0' && b[1] <= '9') ++b;
                     if (*b >= '0' && *b <= '9') {
                         if (!ParseDigits(b, 2, 2, 0, 59, mins)) return nullptr;
                     }
                     const int totalSec = (hours * 3600 + mins * 60) * (sign == '-' ? -1 : 1);
-                    tm.tm_gmtoff = totalSec;
+                    state.utcOffset = totalSec;
+                    state.isUtc = true;
                 } else {
                     return nullptr;
                 }
@@ -444,7 +448,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 if (b == start) return nullptr;
                 const std::string_view name(start, static_cast<std::size_t>(b - start));
                 if (name == "UTC" || name == "GMT") {
-                    tm.tm_gmtoff = 0;
+                    state.isUtc = true;
                 }
                 break;
             }
@@ -529,7 +533,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             tm.tm_year = ResolveTwoDigitYear(state.yearTwoDigit, state.century) - 1900;
             state.hasYear = true;
         } else if (state.century >= 0 && !state.hasIsoYear && state.isoYearTwoDigit < 0) {
-            const int existingYearInCentury = (tm.tm_year >= 0 ? tm.tm_year % 100 : (100 - ((-tm.tm_year) % 100)) % 100);
+            const int existingYearInCentury = (tm.tm_year % 100 + 100) % 100;
             tm.tm_year = (state.century * 100 + existingYearInCentury) - 1900;
             state.hasYear = true;
         }
@@ -613,6 +617,11 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 resolvedIsoWeek != state.isoWeek) {
                 return nullptr;
             }
+        }
+
+        if (state.isUtc && !state.hasEpoch) {
+            const std::int64_t time = timegm_nid_postfix(&tm) - state.utcOffset;
+            if (localtime_r_nid_postfix(&time, &tm) == nullptr) return nullptr;
         }
     }
 

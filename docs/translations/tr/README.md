@@ -10,7 +10,7 @@ Projede, çalıştırılabilir dosyayı hedef sistemin kendi formatına dönüş
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Kullanım](USAGE.md), [Derleme talimatları](../../dev/BUILD.md), [Mimari](../../dev/ARCHITECTURE.md), [Projenin teknik borcu](../../dev/TechnicalDebt.md), [kod stili kuralları](../../dev/CONVENTIONS.md), [katkıda bulunma](../../../CONTRIBUTING.md)
 
-[**Projenin öncelikleri**](../../dev/ProjectDirection.md) - [AnyKyty entegrasyonu](https://github.com/boykopovar/AnyPS5/discussions/32077), testler
+[**Projenin öncelikleri**](../../dev/ProjectDirection.md) - [Grafik motorlarının karşılaştırılması](https://github.com/boykopovar/AnyPS5/discussions/32098), testler
 
 ## Durum
 

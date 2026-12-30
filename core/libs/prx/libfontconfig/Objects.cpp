@@ -910,7 +910,7 @@ FcPattern* APS5_VABI FcPatternCreate() {
 }
 
 void APS5_VABI FcPatternDestroy_nid_postfix(FcPattern* pattern) {
-    if (!pattern) return;
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     FcPattern* victim = nullptr;
     {
         auto& registry = GetPatternRegistry();
@@ -925,7 +925,7 @@ void APS5_VABI FcPatternDestroy_nid_postfix(FcPattern* pattern) {
 }
 
 void APS5_VABI FcPatternReference(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     auto& registry = GetPatternRegistry();
     std::lock_guard lock(registry.mutex);
     if (!registry.live.Contains(pattern)) NotImplemented_nid_no_patch(__func__);

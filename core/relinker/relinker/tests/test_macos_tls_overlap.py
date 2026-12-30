@@ -1,5 +1,6 @@
 """Check the macOS TLS scan against decodings that start inside another instruction."""
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,27 @@ def check_split_function(relinker, directory):
         raise SystemExit("function-begins-inside-instruction: the instruction around the GS-prefixed decoding changed")
 
 
+def check_fs_prefix_inside_instruction(relinker, directory):
+    instruction = bytes.fromhex("48 c7 c0 64 fe c0 90")
+    image = make_image("register", "unwind")
+    image[0x1209:0x1210] = instruction
+    image[0x1210:0x1215] = b"\xe8" + struct.pack("<i", 0x120C - 0x1215)
+    result, output = convert(relinker, directory, "fs-prefix-inside-instruction", image)
+    if result.returncode != 0:
+        raise SystemExit(f"fs-prefix-inside-instruction: relinker failed: {result.stdout}{result.stderr}")
+    data = output.read_bytes()
+    code = b"".join(data[lo:hi] for lo, hi in MachO(data).executable_ranges())
+    if instruction not in code:
+        raise SystemExit("fs-prefix-inside-instruction: the instruction around the FS-prefixed decoding changed")
+
+
+def check_fs_prefix_at_instruction_start_refused(relinker, directory):
+    image = make_image("register", "unwind", body=TLS_LOAD + bytes.fromhex("64 fe c0 c3"))
+    result, output = convert(relinker, directory, "fs-prefix-at-start", image)
+    if result.returncode != 2 or "Unsupported macOS guest TLS instruction" not in result.stderr or output.exists():
+        raise SystemExit(f"fs-prefix-at-start: not refused: {result.stdout}{result.stderr}")
+
+
 def check_gs_access_rewritten(relinker, directory):
     instruction = bytes.fromhex("65 48 8b 04 25 28 00 00 00")
     result, output = convert(relinker, directory, "gs-access", make_image("register", "unwind", body=instruction + b"\xc3"))
@@ -46,6 +68,8 @@ def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-macos-tls-overlap-") as directory:
         check_split_function(relinker, directory)
+        check_fs_prefix_inside_instruction(relinker, directory)
+        check_fs_prefix_at_instruction_start_refused(relinker, directory)
         check_gs_access_rewritten(relinker, directory)
     print("macOS TLS overlap checks passed")
 

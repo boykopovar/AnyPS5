@@ -34,6 +34,7 @@ HOST_KEYS = {
     "gpu": {"device", "type", "vendor_id", "device_id", "vulkan_api", "driver",
             "driver_info", "driver_version", "driver_version_raw", "subgroup_size",
             "device_local_mib", "candidates", "present_modes", "present_mode_requested"},
+    "memory": {"host_visible_device_local_mib", "host_import_alignment", "placed_maps"},
     "shader_cache": {"state", "size_mib"},
 }
 HOST_SOURCES = {"redactions", "os", "cpu", "cpu_threads", "memory", "cpu_gate",
@@ -151,6 +152,8 @@ def parse_replay_host_report(stderr, expected_commit=None):
                 key, value = line.split(": ", 1)
                 if section == "environment" and not key.startswith(HOST_ENVIRONMENT_PREFIXES):
                     break
+                if section == "memory" and key not in HOST_KEYS[section]:
+                    break
                 if section in HOST_KEYS and key not in HOST_KEYS[section]:
                     raise ValueError(f"unknown host report {section} field: {key}")
                 if not re.fullmatch(r"[A-Za-z0-9_]+", key) or (not value and section != "environment") or len(value) > 16384:
@@ -170,6 +173,10 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if report["gpu"]["device"] != "none selected":
             if set(report["gpu"]) != HOST_KEYS["gpu"] or "vulkan" not in report:
                 raise ValueError("selected GPU host report is incomplete")
+        elif "memory" in report:
+            raise ValueError("host report lists memory facts without a GPU")
+        if "memory" in report and set(report["memory"]) != HOST_KEYS["memory"]:
+            raise ValueError("host report memory is incomplete")
         if not report["environment"]:
             raise ValueError("host report environment is incomplete")
         if report["environment"] == {"none": ""}:
@@ -270,7 +277,10 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             for key in ("replay_s", "p50"):
                 if type(entry.get(key)) not in (int, float) or not 0 <= entry[key] <= MAX_REPLAY_MEASUREMENT:
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
-        if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
+        measured = passes[1:] if len(passes) > 1 else passes
+        frames = sum(entry["frames"] for entry in measured)
+        intervals = sum(max(0, entry["frames"] - 1) for entry in measured)
+        if frames != native["frames"] or intervals != len(each):
             raise ValueError("native replay pass/frame counts disagree")
         _record_skipped_memory(native, result["issues"])
         result["native"] = native
@@ -562,9 +572,13 @@ def replay_comparison_report(report, markdown=False):
     recipe = result.get("recipe", {})
     arms = recipe.get("arms", {}) if isinstance(recipe, dict) else {}
     settings = [arms.get(arm) for arm in ("baseline", "candidate")] if isinstance(arms, dict) else [None, None]
-    same_settings = all(isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
+    shared = recipe.get("environment", {}) if isinstance(recipe, dict) else None
+    same_settings = isinstance(shared, dict) and all(
+        isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
     if same_settings:
-        same_settings = all(settings[0].get(key) == settings[1].get(key) for key in ("environment", "replay", "library_dirs", "commit"))
+        baseline, candidate = ({**shared, **arm["environment"]} for arm in settings)
+        same_settings = baseline == candidate and all(
+            settings[0].get(key) == settings[1].get(key) for key in ("replay", "library_dirs", "commit"))
     self_baseline = bool(inputs.get("baseline")) and inputs.get("baseline") == inputs.get("candidate") and same_settings
     result["observations"] = observations
     result["self_baseline"] = self_baseline

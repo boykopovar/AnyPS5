@@ -10,7 +10,7 @@
 
 [**Discord**](https://discord.gg/x9naWVzC6A)، [الاستخدام](../../user/USAGE.md)، [تعليمات البناء](../../dev/BUILD.md)، [البنية](../../dev/ARCHITECTURE.md)، [الدين التقني للمشروع](../../dev/TechnicalDebt.md)، [اصطلاحات نمط الكود](../../dev/CONVENTIONS.md)، [المساهمة](../../../CONTRIBUTING.md)
 
-[**توجهات المشروع**](../../dev/ProjectDirection.md) - [دمج AnyKyty](https://github.com/boykopovar/AnyPS5/discussions/32077), الاختبارات
+[**توجهات المشروع**](../../dev/ProjectDirection.md) - [مقارنة محركات الرسوميات](https://github.com/boykopovar/AnyPS5/discussions/32098), الاختبارات
 
 ## الحالة
 
