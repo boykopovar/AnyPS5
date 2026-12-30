@@ -13740,6 +13740,11 @@ void verifyHostInterpolationFirst() {
     static constexpr std::array<std::uint32_t, 6> interpFract{0xc8100000u, 0xc8110001u, 0x7e084104u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 6> interpCvtI32{0xc8100000u, 0xc8110001u, 0x7e081104u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 8> interpCmpEq{0xc8100000u, 0xc8110001u, 0x7c0408f2u, 0x7e0a02f2u, 0x02080a80u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 7> interpMaxCvtU32{0xc8100000u, 0xc8110001u, 0x20080880u, 0x7e080f04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 7> interpMinFloor{0xc8100000u, 0xc8110001u, 0x1e0808f6u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 8> interpMed3Floor{0xc8100000u, 0xc8110001u, 0xd5570004u, 0x03d90104u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 8> interpClampFloor{0xc8100000u, 0xc8110001u, 0xd5108004u, 0x00020904u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 10> interpNegAbsFloor{0xc8100000u, 0xc8110001u, 0x360808ffu, 0x7fffffffu, 0x3a0808ffu, 0x80000000u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 7> interpAddFloor{0xc8100000u, 0xc8110001u, 0x060808f0u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 6> interpExp{0xc8100000u, 0xc8110001u, 0x7e084b04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 6> interpLog{0xc8100000u, 0xc8110001u, 0x7e084f04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
@@ -13749,6 +13754,11 @@ void verifyHostInterpolationFirst() {
     requirePerVertexOnInexact(interpFract, true, "v_fract_f32");
     requirePerVertexOnInexact(interpCvtI32, true, "v_cvt_i32_f32");
     requirePerVertexOnInexact(interpCmpEq, true, "v_cmp_eq_f32");
+    requirePerVertexOnInexact(interpMaxCvtU32, true, "v_max_f32(0)+v_cvt_u32_f32");
+    requirePerVertexOnInexact(interpMinFloor, true, "v_min_f32(4.0)+v_floor_f32");
+    requirePerVertexOnInexact(interpMed3Floor, true, "v_med3_f32(0, 4.0)+v_floor_f32");
+    requirePerVertexOnInexact(interpClampFloor, true, "v_max_f32 clamp+v_floor_f32");
+    requirePerVertexOnInexact(interpNegAbsFloor, true, "v_and_b32(0x7fffffff)+v_xor_b32(0x80000000)+v_floor_f32");
     requirePerVertexOnInexact(interpAddFloor, false, "v_add_f32(0.5)+v_floor_f32");
     requirePerVertexOnInexact(interpExp, false, "v_exp_f32");
     requirePerVertexOnInexact(interpLog, false, "v_log_f32");

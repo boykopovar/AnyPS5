@@ -295,7 +295,9 @@ bool reachesExactOperation(const IrValue& root) {
             if (isExactOperation(user)) return true;
             if (user.IsIdentity() || user.Opcode() == IrOpcode::BitCastU32F32 || user.Opcode() == IrOpcode::BitCastF32U32 ||
                 user.Opcode() == IrOpcode::Phi || user.Opcode() == IrOpcode::FPAbs32 || user.Opcode() == IrOpcode::FPNeg32 ||
-                user.Opcode() == IrOpcode::ConvertF64F32) {
+                user.Opcode() == IrOpcode::ConvertF64F32 || user.Opcode() == IrOpcode::FPMin32 || user.Opcode() == IrOpcode::FPMax32 ||
+                user.Opcode() == IrOpcode::FPMinTri32 || user.Opcode() == IrOpcode::FPMaxTri32 || user.Opcode() == IrOpcode::FPMedTri32 ||
+                user.Opcode() == IrOpcode::FPSaturate32) {
                 push(&user);
             } else if ((user.Opcode() == IrOpcode::Select || user.Opcode() == IrOpcode::SelectU32 || user.Opcode() == IrOpcode::SelectF32) &&
                        (use.operand == 1u || use.operand == 2u) && !isNanGuardSelect(user, use.operand)) {
@@ -308,15 +310,13 @@ bool reachesExactOperation(const IrValue& root) {
                 for (const auto& absUse : user.OperandUses()) {
                     const IrValue& absUser = *absUse.user;
                     if (isExactOperation(absUser) && !isMagnitudeSpecialCheck(absUser)) return true;
-                    if (absUser.IsIdentity() || absUser.Opcode() == IrOpcode::BitCastF32U32 ||
+                    if (absUser.IsIdentity() || absUser.Opcode() == IrOpcode::BitCastF32U32 || absUser.Opcode() == IrOpcode::Phi ||
+                        maskedOperand(&absUser, IrOpcode::BitwiseXor32, 0x80000000u) == &user ||
                         ((absUser.Opcode() == IrOpcode::ReadFirstLane || absUser.Opcode() == IrOpcode::ReadLane) && absUse.operand == 0u)) {
                         push(&absUser);
-                    } else if (absUser.Opcode() == IrOpcode::SelectU32 && absUser.ArgumentCount() == 3u && absUse.operand == 2u) {
-                        const IrValue* arm1 = absUser.Argument(1)->Resolve();
-                        const bool denormOrder = arm1->Opcode() == IrOpcode::ISub32 && arm1->ArgumentCount() == 2u &&
-                                                 isImmediate(arm1->Argument(0)->Resolve(), 0u) && arm1->Argument(1)->Resolve() == &user;
-                        const bool denormFlush = isImmediate(arm1, 0u) || maskedOperand(arm1, IrOpcode::BitwiseAnd32, 0x80000000u) == &user;
-                        if (denormOrder || denormFlush) push(&absUser);
+                    } else if ((absUser.Opcode() == IrOpcode::Select || absUser.Opcode() == IrOpcode::SelectU32 || absUser.Opcode() == IrOpcode::SelectF32) &&
+                               (absUse.operand == 1u || absUse.operand == 2u) && !isNanGuardSelect(absUser, absUse.operand)) {
+                        push(&absUser);
                     }
                 }
             }
