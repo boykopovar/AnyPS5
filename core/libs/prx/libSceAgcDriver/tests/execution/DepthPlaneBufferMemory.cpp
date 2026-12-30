@@ -54,6 +54,9 @@ alignas(256) std::array<std::uint32_t, HtileBytes / 4u> ViewedHtile{};
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadCode{
     0x7e02020du, 0x7e04020cu, 0xf0001108u, 0x00010300u, 0xbf8c3f70u, 0x34080082u, 0xe0701000u, 0x80000304u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 11> LoadSecondRowCode{
+    0x7e020281u, 0x7e04020cu, 0xf0001108u, 0x00010300u, 0xbf8c3f70u, 0x34080082u, 0xe0701000u, 0x80000304u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadLayerCode{
     0x7e02020du, 0x7e04020cu, 0xf0001128u, 0x00010300u, 0xbf8c3f70u, 0x34080082u, 0xe0701000u, 0x80000304u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
@@ -609,6 +612,35 @@ void ReadBetweenStoreAndDraw(AgcDriver::VulkanDevice& device, const DepthFastCle
     Require(stored == LoadThreads, "a draw queued between a plain store into the stencil plane of slice " + std::to_string(slice) + " and a newer draw read " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored bytes");
 }
 
+struct StoreOverDraw {
+    VkExtent2D drawn;
+    VkExtent2D stored;
+};
+constexpr std::array<StoreOverDraw, 5> StoresOverDraw{{{{256, 255}, {256, 256}}, {{256, 256}, {256, 255}}, {{256, 255}, {256, 255}}, {{256, 256}, {128, 128}}, {{128, 100}, {128, 128}}}};
+
+void StoreOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, const StoreOverDraw& extents, bool reads) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    const auto covered = extents.drawn.width * extents.drawn.height;
+    const auto name = "a store into " + std::to_string(extents.stored.width) + "x" + std::to_string(extents.stored.height) + " texels over a draw of " + std::to_string(extents.drawn.width) + "x" + std::to_string(extents.drawn.height) + " that a queued read held back";
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, extents.drawn, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "the draw before " + name + " did not cover the target");
+        static_cast<void>(RunRow(device, StoreDepthCode, target.depth, extents.stored.width, extents.stored.height, any.swizzle, 22u, 0u));
+    }
+    if (reads) Require(RowHolds(RunRow(device, LoadSecondRowCode, target.depth, extents.drawn.width, extents.drawn.height, any.swizzle, 22u, 0u), 0.5f), "a load does not see the draw behind " + name);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto drawn = static_cast<std::uint32_t>(std::ranges::count(plane, 0.5f));
+    const auto stored = static_cast<std::uint32_t>(std::ranges::count(plane, 1.0f));
+    Require(drawn == covered - LoadThreads && stored == LoadThreads, std::to_string(drawn) + " of " + std::to_string(covered - LoadThreads) + " drawn and " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored texels are in memory after " + name);
+}
+
 struct StoreAtRead {
     std::uint8_t* plane = nullptr;
     std::size_t bytes = 0;
@@ -891,6 +923,11 @@ int main(int argc, char** argv) {
             }
         }
         drawBesideQueuedReads();
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+            for (const auto& extents : StoresOverDraw) {
+                for (const bool reads : {false, true}) StoreOverHeldDraw(*device, shaders, depth, extents, reads);
+            }
+        }
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
         for (const auto& entry : SliceXors) {
             for (const bool stencil : {false, true}) {

@@ -63,6 +63,7 @@ std::atomic<std::uint64_t> hookEnd{0};
 std::atomic<std::uint8_t> hookValue{0};
 std::atomic<std::uint64_t> refreshesUnchanged{0};
 std::atomic<int> storeHookPoint{-1};
+std::atomic<int> storesBeforeGuest{0};
 std::atomic<int> storeRoundTrips{0};
 std::atomic<bool> lateReadBlocked{false};
 std::atomic<bool> lateReadDone{false};
@@ -117,7 +118,7 @@ void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool store
     const auto begin = hookBegin.load(std::memory_order_relaxed);
     const auto end = hookEnd.load(std::memory_order_relaxed);
     auto point = stored ? 1 : 0;
-    if (begin < address || begin >= address + bytes || !storeHookPoint.compare_exchange_strong(point, -1, std::memory_order_relaxed)) return;
+    if (begin < address || begin >= address + bytes || (stored && storesBeforeGuest.fetch_sub(1, std::memory_order_relaxed) > 0) || !storeHookPoint.compare_exchange_strong(point, -1, std::memory_order_relaxed)) return;
     hookCalls.fetch_add(1, std::memory_order_relaxed);
     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
@@ -443,6 +444,22 @@ void FillGuest(GuestSurface& surface, std::uint64_t offset, std::span<const std:
     AgcDriver::GuestMemory::BumpCollectEpoch();
 }
 
+std::vector<std::byte> WriteEveryTexel(const AgcDriver::Graphics::Context& context, StorageTexture& image, std::size_t bytes, float value) {
+    using AgcDriver::Graphics::RecordMemoryBarrier;
+    constexpr VkAccessFlags AnyAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    AgcDriver::Graphics::CommandBatch batch(context);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue color{{value, 0.0f, 0.0f, 1.0f}};
+    RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, AnyAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(batch.Handle(), image.Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+    RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, AnyAccess);
+    batch.SubmitAndWait();
+    image.MarkDirty();
+    std::vector<std::byte> texels(bytes);
+    for (std::size_t at = 0; at < bytes; at += sizeof(value)) std::memcpy(texels.data() + at, &value, sizeof(value));
+    return texels;
+}
+
 struct PendingPair {
     const char* name;
     std::uint64_t innerOffset;
@@ -470,8 +487,8 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     const AgcDriver::Graphics::ColorTargetLayout innerLayout(pair.innerExtent, innerHeight, pair.innerMode == TextureTileMode::kStandard64KB ? AgcDriver::Graphics::ColorTileMode::Standard64KB : AgcDriver::Graphics::ColorTileMode::Standard4KB);
     for (std::uint32_t texel = 0; texel < pair.innerExtent * innerHeight; ++texel) std::fill_n(inside.begin() + static_cast<std::ptrdiff_t>(pair.innerOffset + innerLayout.Offset(texel % pair.innerExtent, texel / pair.innerExtent)), 4, true);
     const auto innerTexelBytes = static_cast<std::size_t>(std::ranges::count(inside, true));
-    const auto outerTexels = Texels(SurfaceBytes, 1);
-    const auto innerTexels = Texels(innerBytes, 2);
+    auto outerTexels = Texels(SurfaceBytes, 1);
+    auto innerTexels = Texels(innerBytes, 2);
     FillGuest(surface, 0, outerTexels);
     const auto outer = StorageTexture::Create(context, *context.detiler, outerResource, 0);
     device.WaitIdle();
@@ -486,7 +503,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         FillGuest(surface, 0, Texels(SurfaceBytes, 3));
     }
     const auto writeOuter = [&] {
-        if (pair.outerSaved) outer->MarkDirty();
+        if (pair.outerSaved) outerTexels = WriteEveryTexel(context, *outer, SurfaceBytes, 2.0f);
         else outer->MarkWholeWritten();
     };
     if (pair.innerSaved) {
@@ -496,7 +513,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     if (pair.innerNewer) writeOuter();
     const auto guestOffset = pair.innerOffset + 0x2000;
     if (pair.guestWroteBefore) FillGuest(surface, guestOffset, std::vector<std::byte>(0x1000, std::byte{GuestPattern}));
-    if (pair.innerSaved) inner->MarkDirty();
+    if (pair.innerSaved) innerTexels = WriteEveryTexel(context, *inner, innerBytes, 4.0f);
     else inner->MarkWholeWritten();
     if (!pair.innerNewer) writeOuter();
     Require(StorageTexture::FindPending(outerResource.baseAddress, SurfaceBytes) == outer && StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == inner, "overlapping pending images: the two images are not pending side by side");
@@ -505,6 +522,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         hookBegin.store(surface.Address() + guestOffset, std::memory_order_relaxed);
         hookEnd.store(surface.Address() + guestOffset + 0x1000, std::memory_order_relaxed);
         storeHookPoint.store(1, std::memory_order_relaxed);
+        storesBeforeGuest.store(pair.outerSaved && !pair.innerNewer ? 1 : 0, std::memory_order_relaxed);
         AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
     }
     const auto dropped = DroppedResults();
