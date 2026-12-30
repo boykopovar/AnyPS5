@@ -29,6 +29,7 @@ struct BufferResource {
     bool read = false;
     bool written = false;
     bool atomic = false;
+    bool ignoresPrevious = false;
     bool formatted = false;
     bool descriptorFormatted = false;
     std::uint32_t formattedReadMask = 0;
@@ -93,6 +94,11 @@ inline constexpr std::uint32_t BorderShift = 9u;
 inline constexpr std::uint32_t BorderTransparentBlack = 0u;
 inline constexpr std::uint32_t BorderOpaqueBlack = 1u;
 inline constexpr std::uint32_t BorderOpaqueWhite = 2u;
+inline constexpr std::uint32_t FunctionShift = 11u;
+inline constexpr std::uint32_t LinearXyShift = 14u;
+inline constexpr std::uint32_t LinearZShift = 15u;
+inline constexpr std::uint32_t UnormShift = 16u;
+inline constexpr std::uint32_t Compared = 1u << 17u;
 }
 
 inline constexpr std::uint32_t NoTable = std::numeric_limits<std::uint32_t>::max();
@@ -191,7 +197,7 @@ enum SamplerUse : std::uint16_t {
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
-    return (flags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u || stage != IrShaderStage::Pixel;
+    return (flags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u || (stage != IrShaderStage::Pixel && stage != IrShaderStage::Compute);
 }
 
 struct SamplerResource {
@@ -218,8 +224,10 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
-inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler) {
-    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & SamplerUseNonZeroLod) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u;
+// A compute sample without a LOD reads LOD 0 through an unnormalized S#, so it scales like an explicit one. Other stages keep refusing it.
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler, bool compute) {
+    const std::uint32_t implicitLod = compute ? SamplerUseImplicitLod : 0u;
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & (SamplerUseNonZeroLod | implicitLod)) != 0u && (sampler.uses & ~(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset | implicitLod)) == 0u;
 }
 
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {

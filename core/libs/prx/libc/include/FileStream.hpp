@@ -146,6 +146,7 @@ struct FileStreamGate {
 
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
 extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
+extern "C" bool FileStreamIsClosed_nid_no_patch(FileStream* stream);
 void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate = {});
 void UnlinkFileStream_nid_no_patch(FileStream* stream);
 std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
@@ -695,6 +696,22 @@ public:
     bool SwitchToReading() {
         const NativeStreamLock lock(GetHandle());
         return SwitchToReadingUnlocked();
+    }
+
+    bool ReadyToReadUnlocked() {
+        if (!SwitchToReadingUnlocked()) return false;
+#ifdef _WIN32
+        const bool ended = std::feof(GetHandle()) != 0;
+#else
+        const bool ended = feof_unlocked(GetHandle()) != 0;
+#endif
+        if (ended) RefreshUnlockedStatus();
+        return !ended;
+    }
+
+    bool ReadyToRead() {
+        const NativeStreamLock lock(GetHandle());
+        return ReadyToReadUnlocked();
     }
 
     bool OpenForReading() {

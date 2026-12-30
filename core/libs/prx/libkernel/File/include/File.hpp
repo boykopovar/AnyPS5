@@ -32,6 +32,7 @@ bool ArchivePathStatfs_nid_no_patch(const std::filesystem::path& path, KernelSta
 int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTimeval* times);
 int APS5_VABI sceKernelStat(const char* path, FileStat* sb);
 int APS5_VABI sceKernelUnlink(const char* path);
+int APS5_VABI KernelLchmod_nid_no_patch(const char* path, std::uint16_t mode);
 int APS5_VABI sceKernelFcntl(int d, int command, ...);
 std::int64_t PosixPwrite_nid_no_patch(int d, const void* buf, std::size_t nbytes, std::int64_t offset);
 #ifdef _WIN32

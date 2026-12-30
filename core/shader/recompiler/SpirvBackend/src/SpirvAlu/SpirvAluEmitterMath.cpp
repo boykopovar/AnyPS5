@@ -219,7 +219,7 @@ std::uint32_t EmitDsMaskedLaneRead(SpirvEmitterState& state, std::uint32_t sourc
 }
 
 bool HostSubgroupNarrowerThanWave(const SpirvEmitterState& state) {
-    return state.program.Resources().stage != IrShaderStage::Compute && state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize();
+    return state.program.Resources().stage != IrShaderStage::Compute && !state.narrowWaveExchange && state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize();
 }
 
 [[noreturn]] void FailOutsideHostSubgroup(const SpirvValueEmitContext& ctx, const IrValue& inst, const std::string& access) {
@@ -2029,7 +2029,7 @@ std::uint32_t EmitReadFirstLane(SpirvValueEmitContext& ctx, const IrValue& inst)
 std::uint32_t EmitReadLane(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     const IrValue* selector = inst.Argument(1)->Resolve();
-    if (selector != nullptr && selector->HasImmediate() && state.program.Resources().stage != IrShaderStage::Compute && state.laneCount == 1u) {
+    if (selector != nullptr && selector->HasImmediate() && state.program.Resources().stage != IrShaderStage::Compute && !state.narrowWaveExchange && state.laneCount == 1u) {
         const auto index = selector->ImmediateU32() & (state.program.WaveSize() - 1u);
         if (const auto reduced = EmitHalfWaveReduction(ctx, inst, index)) return *reduced;
         if (const auto reduced = EmitRowReduction(ctx, inst, index)) return *reduced;
@@ -2568,7 +2568,11 @@ std::uint32_t EmitFPMul16x2(SpirvEmitterState& state, std::uint32_t arg0, std::u
 
 std::uint32_t EmitFPFma16x2(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2) {
     const auto f16x2 = TypeF16x2(state);
-    if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityFMAKHR)) == state.supportedCapabilities.end()) FailEmit("packed f16 fma needs FMAKHR");
+    if (!state.fmaFloat16 || std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityFMAKHR)) == state.supportedCapabilities.end()) {
+        if (!state.float16FusedFma) FailEmit("packed f16 fma needs FMAKHR with the f16 fma feature or a device whose f16 Fma is fused");
+        const auto fused = EmitExt(state, f16x2, GLSLstd450Fma, {Unary(state, spv::OpBitcast, f16x2, arg0), Unary(state, spv::OpBitcast, f16x2, arg1), Unary(state, spv::OpBitcast, f16x2, arg2)});
+        return Unary(state, spv::OpBitcast, TypeU32(state), Exact(state, fused));
+    }
     state.module.EmitCapability(spv::CapabilityFMAKHR);
     state.module.EmitExtension("SPV_KHR_fma");
     const auto result = state.module.AllocateId();
@@ -2702,6 +2706,13 @@ std::uint32_t EmitPackHalf2x16Value(SpirvEmitterState& state, const IrValue& ins
 }
 
 std::uint32_t EmitFPFma32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2) {
+    if (state.fmaFloat32) {
+        state.module.EmitCapability(spv::CapabilityFMAKHR);
+        state.module.EmitExtension("SPV_KHR_fma");
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFmaKHR, TypeF32(state), result, arg0, arg1, arg2);
+        return Exact(state, result);
+    }
     return Exact(state, EmitGlsl<GLSLstd450Fma, IrType::F32>(state, arg0, arg1, arg2));
 }
 
@@ -2788,7 +2799,10 @@ static bool OnlyCompared(const IrValue& value) {
 
 std::uint32_t EmitConvertF32F16(SpirvEmitterState& state, const IrValue& inst, std::uint32_t bits) {
     if (NarrowF16Field(*inst.Argument(0))) return EmitF16BitsToF32Decoded(state, bits);
-    return inst.Flags<FloatConvertFlags>().nanPayloadUnused || OnlyCompared(inst) ? EmitF16BitsToF32AnyNan(state, bits) : EmitF16BitsToF32(state, bits);
+    if (!inst.Flags<FloatConvertFlags>().nanPayloadUnused && !OnlyCompared(inst)) return EmitF16BitsToF32(state, bits);
+    const IrValue* half = inst.Argument(0)->Resolve();
+    const bool constantNan = half->HasImmediate() && (half->ImmediateF16Bits() & 0x7fffu) > 0x7c00u;
+    return constantNan ? EmitF16BitsToF32Decoded(state, bits) : EmitF16BitsToF32AnyNan(state, bits);
 }
 
 std::uint32_t EmitCompositeExtractU32x2(SpirvEmitterState& state, std::uint32_t arg0, const IrValue* arg1) {

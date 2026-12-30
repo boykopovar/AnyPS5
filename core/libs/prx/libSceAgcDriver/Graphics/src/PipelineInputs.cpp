@@ -27,9 +27,10 @@ namespace {
 struct TargetFlag {
     const char* name;
     bool ShaderRecompiler::SpirvTarget::*member;
+    bool offWhenAbsent = false;
 };
 
-constexpr std::array<TargetFlag, 14> targetFlags{{
+constexpr std::array<TargetFlag, 15> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -39,6 +40,7 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
     {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
     {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
     {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
@@ -46,9 +48,10 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
-constexpr std::array<TargetFlag, 2> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
@@ -291,7 +294,7 @@ bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputSta
         if (!validShaderStage(shaderStage)) return false;
         stage.stage = static_cast<ShaderRecompiler::ShaderStage>(shaderStage);
         const auto generator = cursor.Raw<std::uint32_t>();
-        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::TessellationCaptureGeometry)) return false;
+        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::StereoGeometry)) return false;
         stage.generator = static_cast<PipelineInputGenerator>(generator);
         const auto substitution = cursor.Raw<std::uint8_t>();
         if (substitution > static_cast<std::uint8_t>(PipelineInputSubstitution::Copied)) return false;
@@ -524,6 +527,7 @@ std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> 
 
 constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
 constexpr std::size_t RecordBookkeepingBytes = 128u;
+constexpr std::string_view HoldLimitReason = "unreadable: pipeline input records exceed the ";
 std::atomic<std::size_t> readHoldLimit{std::size_t{512} << 20u};
 
 std::size_t heldRequestBytes(const PipelineInputRequest& request) {
@@ -1054,6 +1058,10 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
 
 }
 
+bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason) {
+    return !contents.recordErrors && reason.starts_with(HoldLimitReason);
+}
+
 std::uint64_t PipelineInputsMaxBytes() {
     return std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u), std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
 }
@@ -1403,9 +1411,9 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
     for (const auto& flag : targetFlags) {
         const auto recordedValue = value(flag.name);
-        if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
-        if (*recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
-        target.*flag.member = *recordedValue == 1u;
+        if (!recordedValue && !flag.offWhenAbsent) return std::string("incompatible: input missing: target ") + flag.name;
+        if (recordedValue.value_or(0u) > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue.value_or(0u) == 1u;
     }
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) {
         const auto recordedValue = value(storageReadFormatNames[index]);
@@ -1542,7 +1550,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     std::set<PipelineInputId> seenPortable;
     std::vector<std::pair<PipelineInputKind, std::size_t>> portableOrder;
     const auto holdLimit = readHoldLimit.load(std::memory_order_relaxed);
-    const auto holdLimitReason = "unreadable: pipeline input records exceed the " + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
+    const auto holdLimitReason = std::string(HoldLimitReason) + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
     std::size_t heldBytes = 0;
     std::size_t heldPortableBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };

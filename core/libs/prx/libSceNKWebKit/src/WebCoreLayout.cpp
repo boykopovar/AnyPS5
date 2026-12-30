@@ -20,7 +20,7 @@
     the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
     Boston, MA 02110-1301, USA.
 
-    Derived from Source/WebCore/platform/LengthFunctions.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+    Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/LengthFunctions.cpp
 */
 /*
  * Copyright (C) 2012 Google Inc. All rights reserved.
@@ -52,7 +52,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/rendering/style/GridPosition.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/rendering/style/GridPosition.h
  */
 /*
  * Copyright (C) 2017 Igalia S.L.
@@ -83,7 +83,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/rendering/style/GridPosition.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/rendering/style/GridPosition.cpp
  */
 /*
  * Copyright (C) 2008 Apple Inc. All rights reserved.
@@ -114,12 +114,16 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/platform/graphics/FloatQuad.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/FloatQuad.cpp
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreLayoutExports.hpp"
+#include "prx/libSceNKWebKit/src/FloatGeometry.hpp"
+#include "prx/libSceNKWebKit/src/LengthValue.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -169,8 +173,8 @@ float LengthValue(const WebCore::Length& length) {
     return length.m_isFloat ? length.m_floatValue : static_cast<float>(length.m_intValue);
 }
 
-[[noreturn]] void ThrowCalculatedLength() {
-    throw std::invalid_argument("calculated WebCore length");
+float CalculatedValue(const WebCore::Length& length, float maximumValue, const char* caller) {
+    return NKWebKit::Lengths::NonNanCalculatedValue(length.m_calculationValueHandle, maximumValue, caller);
 }
 
 float Min4(float a, float b, float c, float d) {
@@ -181,15 +185,47 @@ float Max4(float a, float b, float c, float d) {
     return std::max(std::max(a, b), std::max(c, d));
 }
 
-WebCore::FloatRect BoundingBox(const WebCore::FloatQuad& quad) {
+template<typename TRect>
+TRect BoundingBoxAs(const WebCore::FloatQuad& quad) {
+    const WebCore::FloatRect box = WebCore::BoundingBox(quad);
+    return TRect{box.m_location, {box.m_size.m_width, box.m_size.m_height}};
+}
+
+template<typename TRect>
+TRect APS5_VABI FloatQuadBoundingBox(const WebCore::FloatQuad* self) {
+    return BoundingBoxAs<TRect>(Checked(self));
+}
+
+template<typename TRect>
+TRect APS5_VABI UnitedBoundingBoxes(const WebCore::FloatQuadVector& quads) {
+    if (!quads.m_size) return TRect{};
+    if (!quads.m_buffer) throw std::invalid_argument("null WTF vector buffer");
+    TRect result = BoundingBoxAs<TRect>(quads.m_buffer[0]);
+    for (unsigned i = 1; i < quads.m_size; ++i) {
+        const TRect other = BoundingBoxAs<TRect>(quads.m_buffer[i]);
+        float minX = std::min(result.m_location.m_x, other.m_location.m_x);
+        float minY = std::min(result.m_location.m_y, other.m_location.m_y);
+        float maxX = std::max(result.m_location.m_x + result.m_size.m_width, other.m_location.m_x + other.m_size.m_width);
+        float maxY = std::max(result.m_location.m_y + result.m_size.m_height, other.m_location.m_y + other.m_size.m_height);
+        result.m_location = WebCore::FloatPoint{minX, minY};
+        result.m_size = {maxX - minX, maxY - minY};
+    }
+    return result;
+}
+
+}  // namespace
+
+namespace WebCore {
+
+FloatRect BoundingBox(const FloatQuad& quad) {
     float left = Min4(quad.m_p1.m_x, quad.m_p2.m_x, quad.m_p3.m_x, quad.m_p4.m_x);
     float top = Min4(quad.m_p1.m_y, quad.m_p2.m_y, quad.m_p3.m_y, quad.m_p4.m_y);
     float right = Max4(quad.m_p1.m_x, quad.m_p2.m_x, quad.m_p3.m_x, quad.m_p4.m_x);
     float bottom = Max4(quad.m_p1.m_y, quad.m_p2.m_y, quad.m_p3.m_y, quad.m_p4.m_y);
-    return WebCore::FloatRect{WebCore::FloatPoint{left, top}, WebCore::FloatSize{right - left, bottom - top}};
+    return FloatRect{FloatPoint{left, top}, FloatSize{right - left, bottom - top}};
 }
 
-}  // namespace
+}  // namespace WebCore
 
 extern "C" {
 
@@ -211,7 +247,8 @@ void APS5_VABI _ZN7WebCore12GridPosition24setMaxPositionForTestingEj(unsigned ma
     g_maxPositionForTesting = static_cast<int>(maxPosition);
 }
 
-float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::Length& length, float maximumValue) {
+float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::Length& programLength, float maximumValue) {
+    const WebCore::Length length = WebCore::FromProgramLength(programLength);
     switch (length.m_type) {
     case WebCore::LengthType::Fixed:
         return LengthValue(length);
@@ -221,13 +258,14 @@ float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::L
     case WebCore::LengthType::Auto:
         return maximumValue;
     case WebCore::LengthType::Calculated:
-        ThrowCalculatedLength();
+        return CalculatedValue(length, maximumValue, __func__);
     default:
         return 0;
     }
 }
 
-WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(const WebCore::Length& length, WebCore::LayoutUnit maximumValue) {
+WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(const WebCore::Length& programLength, WebCore::LayoutUnit maximumValue) {
+    const WebCore::Length length = WebCore::FromProgramLength(programLength);
     switch (length.m_type) {
     case WebCore::LengthType::Fixed:
         return WebCore::LayoutUnit{ClampToInteger(static_cast<double>(LengthValue(length)) * FixedPointDenominator)};
@@ -239,31 +277,30 @@ WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10Layo
     case WebCore::LengthType::FillAvailable:
     case WebCore::LengthType::Auto:
         return maximumValue;
-    case WebCore::LengthType::Calculated:
-        ThrowCalculatedLength();
+    case WebCore::LengthType::Calculated: {
+        const bool takesInteger = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610;
+        const float maximum = takesInteger ? static_cast<float>(maximumValue.m_value / FixedPointDenominator) : static_cast<float>(maximumValue.m_value) / FixedPointDenominator;
+        return WebCore::LayoutUnit{ClampToInteger(static_cast<double>(CalculatedValue(length, maximum, __func__)) * FixedPointDenominator)};
+    }
     default:
         return WebCore::LayoutUnit{0};
     }
 }
 
-WebCore::FloatRect APS5_VABI _ZNK7WebCore9FloatQuad11boundingBoxEv(const WebCore::FloatQuad* self) {
-    return BoundingBox(Checked(self));
+[[gnu::used]] const void* APS5_VABI FloatQuadBoundingBox_nid_no_patch() {
+    return NKWebKit::ProgramForm(FloatQuadBoundingBox<WebCore::FloatRect>, FloatQuadBoundingBox<WebCore::FloatRect613>);
 }
 
-WebCore::FloatRect APS5_VABI _ZN7WebCore19unitedBoundingBoxesERKN3WTF6VectorINS_9FloatQuadELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(const WebCore::FloatQuadVector& quads) {
-    if (!quads.m_size) return WebCore::FloatRect{};
-    if (!quads.m_buffer) throw std::invalid_argument("null WTF vector buffer");
-    WebCore::FloatRect result = BoundingBox(quads.m_buffer[0]);
-    for (unsigned i = 1; i < quads.m_size; ++i) {
-        WebCore::FloatRect other = BoundingBox(quads.m_buffer[i]);
-        float minX = std::min(result.m_location.m_x, other.m_location.m_x);
-        float minY = std::min(result.m_location.m_y, other.m_location.m_y);
-        float maxX = std::max(result.m_location.m_x + result.m_size.m_width, other.m_location.m_x + other.m_size.m_width);
-        float maxY = std::max(result.m_location.m_y + result.m_size.m_height, other.m_location.m_y + other.m_size.m_height);
-        result.m_location = WebCore::FloatPoint{minX, minY};
-        result.m_size = WebCore::FloatSize{maxX - minX, maxY - minY};
-    }
-    return result;
+[[gnu::used]] const void* APS5_VABI UnitedBoundingBoxes_nid_no_patch() {
+    return NKWebKit::ProgramForm(UnitedBoundingBoxes<WebCore::FloatRect>, UnitedBoundingBoxes<WebCore::FloatRect613>);
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZNK7WebCore9FloatQuad11boundingBoxEv")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("FloatQuadBoundingBox_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZNK7WebCore9FloatQuad11boundingBoxEv"));
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZN7WebCore19unitedBoundingBoxesERKN3WTF6VectorINS_9FloatQuadELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("UnitedBoundingBoxes_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZN7WebCore19unitedBoundingBoxesERKN3WTF6VectorINS_9FloatQuadELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE"));
 
 }
