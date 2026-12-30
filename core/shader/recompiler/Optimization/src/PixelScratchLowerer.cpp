@@ -13,6 +13,7 @@ namespace {
 
 constexpr std::size_t OffsetArgument = 2;
 constexpr std::size_t ScalarOffsetArgument = 3;
+constexpr std::size_t StoreDataArgument = 4;
 constexpr std::uint32_t AddThreadId = 1u << 23u;
 constexpr std::uint32_t SwizzleEnable = 1u << 31u;
 
@@ -103,6 +104,7 @@ PixelScratchLoweringStats PixelScratchLowerer::Lower(IrProgram& program, const P
             if (!access || memory.typed || memory.formatted) fail(std::string(IrOpcodeName(inst->Opcode())) + " is not a raw load or store");
             if (!isWaveOffset(*inst->Argument(ScalarOffsetArgument)->Resolve(), layout.offsetSgpr)) fail("SOFFSET is computed from the wave offset");
             if (memory.idxen) fail("the V# is indexed");
+            if (((*word3 >> 30u) & 3u) == 2u) fail("the V# is TYPE 2, a load through it keeps its destination");
             const std::uint32_t indexStride = 8u << ((*word3 >> 21u) & 3u);
             if (indexStride < layout.waveSize) fail("index stride " + std::to_string(indexStride) + " is below the wave size");
             if (const auto word1 = immediateWord(*resource, 1); word1 && (*word1 & SwizzleEnable) == 0u) fail("the V# is not swizzled");
@@ -129,7 +131,7 @@ PixelScratchLoweringStats PixelScratchLowerer::Lower(IrProgram& program, const P
 
             IrValue& scratch = program.CreateValue(IrOpcode::GetScratchResource, IrOpcodeType(IrOpcode::GetScratchResource));
             block->InsertInstructionBefore(inst, &scratch);
-            IrValue* exec = inst->Argument(access->store ? 5u : 4u);
+            IrValue* exec = inst->Argument(inst->ArgumentCount() - 1u);
             std::vector<IrValue*> loads;
             for (std::uint32_t component = 0; component < access->components; ++component) {
                 MemoryInfo element;
@@ -137,7 +139,7 @@ PixelScratchLoweringStats PixelScratchLowerer::Lower(IrProgram& program, const P
                 element.offset = immediateOffset + component * 4u;
                 element.dataBits = memory.dataBits;
                 element.dataSigned = memory.dataSigned;
-                IrValue* data = access->store ? inst->Argument(4) : nullptr;
+                IrValue* data = access->store ? inst->Argument(StoreDataArgument) : nullptr;
                 if (access->store && access->components > 1u) {
                     IrValue& extracted = program.CreateValue(compositeOpcode(access->components, true), IrType::U32);
                     extracted.AddArgument(data);
