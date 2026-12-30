@@ -291,8 +291,10 @@ void ReleaseLocaleReference(const void* pointer) {
         throw std::invalid_argument("_Deletegloballocale: unreadable locale object");
     }
     GuestLocale::FacetVtable vtableCopy{};
-    if (!CopyIn(baseCopy.vtable, vtableCopy) || vtableCopy.release == nullptr ||
-        !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release))) {
+    if (LibcOwnsLocaleVtable_nid_no_patch(baseCopy.vtable)) {
+        vtableCopy = *baseCopy.vtable;
+    } else if (!CopyIn(baseCopy.vtable, vtableCopy) ||
+               !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release))) {
         throw std::invalid_argument("_Deletegloballocale: invalid locale vtable");
     }
     const auto* native = LibcLocimpVtable_nid_no_patch();
@@ -319,8 +321,10 @@ void ReleaseLocaleReference(const void* pointer) {
         throw std::invalid_argument("_Deletegloballocale: unreadable released locale");
     }
     GuestLocale::FacetVtable releasedVtable{};
-    if (!CopyIn(releasedCopy.vtable, releasedVtable) || releasedVtable.deleteObject == nullptr ||
-        !IsExecutableAddress(reinterpret_cast<const void*>(releasedVtable.deleteObject))) {
+    if (LibcOwnsLocaleVtable_nid_no_patch(releasedCopy.vtable)) {
+        releasedVtable = *releasedCopy.vtable;
+    } else if (!CopyIn(releasedCopy.vtable, releasedVtable) ||
+               !IsExecutableAddress(reinterpret_cast<const void*>(releasedVtable.deleteObject))) {
         throw std::invalid_argument("_Deletegloballocale: invalid released locale vtable");
     }
     if (releasedVtable.deleteObject == native->deleteObject) {

@@ -118,6 +118,11 @@ void CheckLocimpCopy() {
     const auto first = reinterpret_cast<std::uintptr_t>(expected.facets);
     const auto second = reinterpret_cast<std::uintptr_t>(actual.facets);
     freeCount = 0;
+    Require(LibcOwnsLocaleVtable_nid_no_patch(expected.base.vtable), "libc owns the copied locale table");
+    GuestLocaleFacade copied{&expected};
+    _ZNSt6localeD1Ev_nid_no_patch(&copied);
+    Require(expected.base.references == 0 && freeCount == 0 && expected.facets[0] == &facets[0],
+        "a copied locale counts down to zero without deleting its implementation or vector");
     _ZNSt6locale7_LocimpD1Ev_nid_no_patch(&expected);
     Require(freeCount == 1 && freed[0] == first, "D1 frees the first copy's vector only");
     Require(actual.facets[0] == &facets[0] && actual.facets[2] == &facets[1], "the second copy remains usable");
@@ -200,6 +205,61 @@ void CheckEmptyLocale() {
         "locale D1 uses the implementation's release and delete callbacks");
     deleteCalls = 0;
     deletedFacet = nullptr;
+}
+
+GuestLocale::Facet* releaseResult = nullptr;
+
+GuestLocale::Facet* APS5_VABI RedirectRelease(GuestLocale::Facet* self) {
+    --self->references;
+    return releaseResult;
+}
+
+void CheckLocaleDispatch() {
+    auto* classic = _ZNSt6locale7classicEv_nid_no_patch()->implementation;
+    const auto references = classic->base.references;
+    GuestLocaleFacade held{classic};
+    classic->base.vtable->retain(&classic->base);
+    freeCount = 0;
+    _ZNSt6localeD1Ev_nid_no_patch(&held);
+    Require(classic->base.references == references && freeCount == 0, "a classic locale drops its retained reference only");
+
+    const auto* nativeTable = LibcLocimpVtable_nid_no_patch();
+    Require(LibcOwnsLocaleVtable_nid_no_patch(classic->base.vtable) && LibcOwnsLocaleVtable_nid_no_patch(nativeTable),
+        "libc owns the classic and native locale tables");
+    auto callbacks = *nativeTable;
+    Require(!LibcOwnsLocaleVtable_nid_no_patch(&callbacks) && !LibcOwnsLocaleVtable_nid_no_patch(nullptr),
+        "a byte-identical clone and a null pointer are not owned tables");
+    callbacks.deleteObject = CountingDelete;
+    GuestLocale::Implementation custom{};
+    custom.base = {&callbacks, 1, 0};
+    GuestLocaleFacade facade{&custom};
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && deleteCalls == 1 && deletedFacet == &custom.base && freeCount == 0,
+        "native release honors a replacement delete callback");
+    deleteCalls = 0;
+    deletedFacet = nullptr;
+
+    callbacks = *LibcLocimpVtable_nid_no_patch();
+    callbacks.release = RedirectRelease;
+    custom.base.references = 1;
+    GuestLocale::Facet other{&countingVtable, 0, 0};
+    releaseResult = &other;
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && deleteCalls == 1 && deletedFacet == &other && freeCount == 0,
+        "a replacement release dispatches deletion through the returned facet");
+    deleteCalls = 0;
+    deletedFacet = nullptr;
+
+    GuestLocaleFacade native{};
+    _ZNSt6locale5emptyEv_nid_no_patch(&native);
+    const auto address = reinterpret_cast<std::uintptr_t>(native.implementation);
+    custom.base.references = 1;
+    releaseResult = &native.implementation->base;
+    releaseResult->references = 0;
+    _ZNSt6localeD1Ev_nid_no_patch(&facade);
+    Require(custom.base.references == 0 && freeCount == 1 && freed[0] == address && deleteCalls == 0,
+        "a replacement release can return a native implementation for deletion");
+    releaseResult = nullptr;
 }
 
 void CheckDeletegloballocale() {
@@ -386,6 +446,16 @@ void CheckGuardedGuestPointers() {
     Require(Throws([&] { _Deletegloballocale_nid_postfix(&badVtableRef); }),
         "_Deletegloballocale rejects guard vtable");
 
+    auto redirect = countingVtable;
+    redirect.release = RedirectRelease;
+    GuestLocale::Implementation source{};
+    source.base = {&redirect, 1, 0};
+    GuestLocaleFacade redirected{&source};
+    releaseResult = &badVtableLocale.base;
+    Require(Throws([&] { _ZNSt6localeD1Ev_nid_no_patch(&redirected); }) && source.base.references == 0 && deleteCalls == 0,
+        "locale D1 checks the returned facet's vtable after release");
+    releaseResult = nullptr;
+
     GuestLocale::FacetVtable nonExecVtable{CountingDestroy, CountingDelete, CountingRetain,
         reinterpret_cast<GuestLocale::Facet* (APS5_VABI*)(GuestLocale::Facet*)>(pages.ReadOnly())};
     GuestLocale::Implementation nonExecLocale{};
@@ -421,6 +491,7 @@ int main() {
     CheckLocimpCopy();
     CheckLocimpLifetime();
     CheckEmptyLocale();
+    CheckLocaleDispatch();
     CheckDeletegloballocale();
     CheckGlobalLocale();
 
