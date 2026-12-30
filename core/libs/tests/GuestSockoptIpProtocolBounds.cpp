@@ -22,7 +22,9 @@ constexpr int IpMulticastTimeToLive = 10;
 constexpr int IpMulticastLoop = 11;
 constexpr int IpReceiveInterface = 20;
 constexpr int IpReceiveTimeToLive = 65;
+constexpr int IpDontFrag = 67;
 constexpr int Ipv6Only = 27;
+constexpr int Ipv6DontFrag = 62;
 
 constexpr int ErrorBadDescriptor = 9;
 constexpr int ErrorFault = 14;
@@ -35,6 +37,25 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+void CheckDontFrag(int descriptor, int level, int option, bool ignored) {
+    const auto check = [&](int expected) {
+        int value = -1;
+        std::uint32_t length = sizeof(value);
+        Require(getsockopt_nid_postfix(descriptor, level, option, &value, &length) == 0);
+        Require(length == sizeof(value) && value == expected);
+    };
+    check(0);
+    int value = -7;
+    Require(setsockopt_nid_postfix(descriptor, level, option, &value, sizeof(value)) == 0);
+    check(ignored ? 0 : 1);
+    value = 0;
+    Require(setsockopt_nid_postfix(descriptor, level, option, &value, 1) == -1);
+    Require(*__error_nid_postfix() == ErrorInvalid);
+    check(ignored ? 0 : 1);
+    Require(setsockopt_nid_postfix(descriptor, level, option, &value, sizeof(value)) == 0);
+    check(0);
 }
 
 } // namespace
@@ -54,6 +75,11 @@ int main() {
 
     const int v6Dgram = socket_nid_postfix(GuestAfInet6, GuestSockDgram, 0);
     Require(v6Dgram >= 0);
+
+    CheckDontFrag(v4Dgram, LevelIp, IpDontFrag, false);
+    CheckDontFrag(v4Stream, LevelIp, IpDontFrag, false);
+    CheckDontFrag(v6Dgram, LevelIpv6, Ipv6DontFrag, false);
+    CheckDontFrag(v6Stream, LevelIpv6, Ipv6DontFrag, true);
 
     int pipeDescriptors[2]{-1, -1};
     Require(pipe_nid_postfix(pipeDescriptors) == 0);
