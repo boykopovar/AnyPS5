@@ -113,19 +113,19 @@ def parse_error_code(text):
 
 def parse_facility(text):
     raw = text.strip()
-    if re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", raw):
+    if re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]{1,8}", raw):
         value = int(raw, 16)
-    elif re.fullmatch(r"[0-9A-Fa-f]{1,8}", raw):
-        value = int(raw, 16)
+        if 0x8000 <= value <= 0x8FFF:
+            return value & 0x0FFF
+        if value <= 0x0FFF:
+            return value
     else:
-        raise ValueError(f"invalid facility value: {text!r}")
+        value = parse_error_code(raw)
+        if value is None:
+            raise ValueError(f"invalid facility value: {text!r}")
     if 0x80000000 <= value <= 0x8FFFFFFF:
         return (value >> 16) & 0x0FFF
-    if 0x8000 <= value <= 0x8FFF:
-        return value & 0x0FFF
-    if 0 <= value <= 0x0FFF:
-        return value
-    raise ValueError(f"facility out of range (expected 0x000..0xFFF or 0x8XXX): {text!r}")
+    raise ValueError(f"facility out of range (expected 0x000..0xFFF, 0x8XXX or a full 0x8XXXXXXX code): {text!r}")
 
 
 def decode_code(code):
@@ -417,7 +417,7 @@ def main(argv=None):
         help="error code (hex like 0x80020016 or signed int like -2147352554) or name substring",
     )
     parser.add_argument("--library", help="filter by PRX library name substring")
-    parser.add_argument("--facility", help="filter by facility (e.g. 0x002, 0x8002, or 0x80020016)")
+    parser.add_argument("--facility", help="filter by hex facility or prefix (0x002, 0x8002), or a full hex or decimal code")
     parser.add_argument("--facilities", action="store_true", help="list all discovered error facilities")
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")

@@ -101,6 +101,17 @@ class SceErrorQueryTests(unittest.TestCase):
         self.assertEqual(json.loads(self.run_lookup("--json", "BadCafe1"))[0]["decoded"]["code"], "0xBADCAFE1")
         self.assertIn("0 matches", self.run_lookup("BadCafe1", "--exact-name", "--library", "ToyWest"))
 
+    def test_signed_decimal_facility_filters(self):
+        expected = json.loads(self.run_lookup("--json", "--facility", "123"))
+        self.assertEqual([row["library"] for row in expected], ["ToyNorth", "ToySouth"])
+        for query in ("0x8123", "81230041", "0x81230041", "-2128412607", "2166554689", "+2166554689"):
+            with self.subTest(query=query):
+                self.assertEqual(sce_error.parse_facility(query), 0x123)
+                self.assertEqual(json.loads(self.run_lookup("--json", "--facility", query)), expected)
+        for query in ("-1", "+123", "2415919104", "4294967296"):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                sce_error.parse_facility(query)
+
 
 class SceErrorScanAndCliTests(unittest.TestCase):
     def setUp(self):
