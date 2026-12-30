@@ -73,7 +73,6 @@ struct Http2AsyncState {
     std::list<std::shared_ptr<Http2AsyncOperation>> pending;
     std::list<std::shared_ptr<Http2AsyncOperation>> active;
     std::size_t InFlight() const { return active.size(); }
-    bool Busy() const { return !active.empty() || !pending.empty(); }
     bool deleted = false;
     bool retired = false;
 };
@@ -211,7 +210,7 @@ static int AcceptAsyncSubmission(int requestId, std::shared_ptr<Http2AsyncState>
     }
     std::lock_guard lock(state->mutex);
     if (state->deleted || state->retired) return ERROR_INVALID_ID;
-    if (state->Busy()) return ERROR_BUSY;
+    if (state->InFlight() != 0) return ERROR_BUSY;
     return 0;
 }
 
@@ -569,7 +568,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         {
             std::lock_guard lock(state->mutex);
             if (state->deleted || state->retired) return ERROR_INVALID_ID;
-            if (state->Busy()) return ERROR_BUSY;
+            if (state->InFlight() != 0) return ERROR_BUSY;
             state->active.splice(state->active.end(), registration);
         }
         int result = 0;
@@ -585,7 +584,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
-        if (state->Busy()) return ERROR_BUSY;
+        if (state->InFlight() != 0) return ERROR_BUSY;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
         Libc::StartDetachedHostThread([request, state, operation, async, body = std::move(body), req_id]() mutable {
             int result = 0;

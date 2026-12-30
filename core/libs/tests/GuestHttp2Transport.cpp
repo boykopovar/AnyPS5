@@ -962,11 +962,10 @@ void AsyncSendSubmission(int ssl) {
         const char byte = 'x';
         Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "queued-failure async send submission");
         phases.Wait(AsyncPhase::Published);
-        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == busy, "second async send while completion queued is busy");
+        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "async send while completion is unconsumed is accepted");
+        phases.Wait(AsyncPhase::Published, 2);
         Http2AsyncResult result{};
         Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "queued async send failure reaches waiter");
-        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "busy clears after wait consumes completion");
-        phases.Wait(AsyncPhase::Published, 2);
         Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "second queued async send failure reaches waiter");
         Require(sceHttp2DeleteRequest(client.request) == 0, "delete queued-failure async send request");
     }
@@ -984,15 +983,15 @@ void AsyncSendSubmission(int ssl) {
         AsyncQueue queue(client.request);
         Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send submission");
         queue.ExpectEvent();
-        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == busy, "second offline async send while completion queued is busy");
-        queue.ExpectNoEvent();
-        Http2AsyncResult result{};
-        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "offline async send completion");
-        Require(result.req_id == client.request && result.event_type == 0 && result.result == networkError, "offline async send result");
-        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send after wait is accepted");
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send while completion is unconsumed is accepted");
         queue.ExpectEvent();
-        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "second offline async send completion");
-        Require(result.req_id == client.request && result.event_type == 0 && result.result == networkError, "second offline async send result");
+        Http2AsyncResult first{};
+        Require(sceHttp2WaitAsync(client.request, &first, nullptr, nullptr) == 0, "offline async send completion");
+        Require(first.req_id == client.request && first.event_type == 0 && first.result == networkError, "offline async send result");
+        Http2AsyncResult second{};
+        Require(sceHttp2WaitAsync(client.request, &second, nullptr, nullptr) == 0, "second offline async send completion");
+        Require(second.req_id == client.request && second.event_type == 0 && second.result == networkError, "second offline async send result");
+        queue.ExpectNoEvent();
         Require(sceHttp2DeleteRequest(client.request) == 0, "delete offline async send request");
     }
 #ifdef _WIN32
@@ -1035,11 +1034,6 @@ void AsyncCompletionStorage(int ssl, bool offline) {
                 : sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr);
             Require(result == 0, "accept completion storage probe operation");
             phases.Wait(AsyncPhase::Published, ++published);
-            if (offline) {
-                Http2AsyncResult completion{};
-                Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved offline completion");
-                Require(completion.req_id == client.request && completion.event_type == 0 && completion.result == static_cast<int>(0x80431063), "reserved offline completion identity");
-            }
         }
     } catch (const std::bad_alloc&) {
         g_http2RejectAllocations = false;
@@ -1055,17 +1049,18 @@ void AsyncCompletionStorage(int ssl, bool offline) {
     Require(!allocationFailed, "completion publication does not allocate accepted storage");
     phases.Wait(AsyncPhase::Published, 32);
     Require(g_http2RejectedAllocations.load() == 0, "completion publication attempted no allocations");
-    if (!offline) {
-        int bytes = 0;
-        for (unsigned index = 0; index != buffers.size(); ++index) {
-            Http2AsyncResult completion{};
-            Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved completion");
-            Require(completion.req_id == client.request && completion.event_type == 1, "reserved completion identity");
+    int bytes = 0;
+    for (unsigned index = 0; index != buffers.size(); ++index) {
+        Http2AsyncResult completion{};
+        Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved completion");
+        Require(completion.req_id == client.request && completion.event_type == (offline ? 0 : 1), "reserved completion identity");
+        if (offline) Require(completion.result == static_cast<int>(0x80431063), "reserved offline completion result");
+        else {
             Require(completion.result >= 0 && completion.result <= 13, "reserved read completion result");
             bytes += completion.result;
         }
-        Require(bytes == 13, "reserved read completions retain every byte");
     }
+    if (!offline) Require(bytes == 13, "reserved read completions retain every byte");
     Http2AsyncResult empty{};
     std::uint32_t timeout = 0;
     Require(sceHttp2WaitAsync(client.request, &empty, &timeout, nullptr) == static_cast<int>(0x817b1065), "all reserved completions consumed once");
