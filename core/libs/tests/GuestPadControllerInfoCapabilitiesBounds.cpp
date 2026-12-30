@@ -141,7 +141,7 @@ int main() {
 
     errno = 71;
     const int readOnlyExt = scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, prefix.At(7));
-    Require(readOnlyExt >= PAD_SPECIAL_HANDLE);
+    Require(readOnlyExt >= PAD_EXT_HANDLE);
     Require(errno == 71);
     Require(scePadClose_nid_postfix(readOnlyExt) == PAD_OK);
     const std::array<std::uint8_t, 7> acrossSignBit{0, 0, 0xff, 0x7f, 0, 0x80, 1};
@@ -149,7 +149,7 @@ int main() {
     const std::array<std::uint8_t, 16> acrossByteBoundary{0, 0, 0xff, 0, 0, 1, 2};
     for (const std::uint8_t* valid : {acrossSignBit.data(), singleProduct.data(), acrossByteBoundary.data()}) {
         const int ext = scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, valid);
-        Require(ext >= PAD_SPECIAL_HANDLE);
+        Require(ext >= PAD_EXT_HANDLE);
         Require(scePadClose_nid_postfix(ext) == PAD_OK);
     }
     Require(scePadOpenExt(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0, extParam.data()) == errorInvalidArg);
@@ -176,11 +176,12 @@ int main() {
         Require(errno == 71);
     }
     const int extSpecial = scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data());
-    Require(extSpecial >= PAD_SPECIAL_HANDLE);
+    Require(extSpecial >= PAD_EXT_HANDLE);
     Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data()) == errorAlreadyOpened);
     Require(scePadClose_nid_postfix(extSpecial) == PAD_OK);
     const int extStandard = scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data());
-    Require(extStandard == PAD_HANDLE_BASE);
+    Require(extStandard >= PAD_EXT_HANDLE);
+    Require(extStandard != PAD_HANDLE_BASE);
     Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data()) == errorAlreadyOpened);
     Require(scePadClose_nid_postfix(extStandard) == PAD_OK);
 

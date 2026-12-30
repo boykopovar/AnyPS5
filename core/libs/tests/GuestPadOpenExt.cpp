@@ -3,6 +3,7 @@
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <source_location>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -41,6 +44,10 @@ PadData RestRecord() {
     data.orientation_w = 1.0f;
     data.acceleration_y = 1.0f;
     return data;
+}
+
+void RequireExtHandle(int handle, std::source_location location = std::source_location::current()) {
+    Require(handle >= PAD_EXT_HANDLE && handle < PAD_EXT_HANDLE + PAD_EXT_HANDLE_COUNT, location);
 }
 
 void RequireRest(const PadData& data) {
@@ -159,7 +166,7 @@ void TestValidation(const std::array<std::uint8_t, 16>& valid, GuardedBuffer& pr
 void TestStandardExtHandle(const std::array<std::uint8_t, 16>& valid, GuardedBuffer& prefix) {
     errno = 71;
     const int readOnlyExt = scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, prefix.At(7));
-    Require(readOnlyExt >= PAD_SPECIAL_HANDLE);
+    RequireExtHandle(readOnlyExt);
     Require(errno == 71);
     Require(scePadClose_nid_postfix(readOnlyExt) == PAD_OK);
     const std::array<std::uint8_t, 7> acrossSignBit{0, 0, 0xff, 0x7f, 0, 0x80, 1};
@@ -168,7 +175,7 @@ void TestStandardExtHandle(const std::array<std::uint8_t, 16>& valid, GuardedBuf
     std::memcpy(unaligned.data() + 1, valid.data(), 7);
     for (const std::uint8_t* param : {acrossSignBit.data(), acrossByteBoundary.data(), static_cast<const std::uint8_t*>(unaligned.data() + 1)}) {
         const int handle = scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, param);
-        Require(handle >= PAD_SPECIAL_HANDLE);
+        RequireExtHandle(handle);
         Require(scePadClose_nid_postfix(handle) == PAD_OK);
     }
     for (std::uint8_t kind = 0; kind <= 3; ++kind) {
@@ -176,14 +183,15 @@ void TestStandardExtHandle(const std::array<std::uint8_t, 16>& valid, GuardedBuf
         std::memcpy(prefixBytes.data(), valid.data(), prefixBytes.size());
         prefixBytes[6] = kind;
         const int handle = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, prefixBytes.data());
-        Require(handle == PAD_HANDLE_BASE + 1);
+        RequireExtHandle(handle);
         Require(scePadClose_nid_postfix(handle) == PAD_OK);
     }
     PadSetPortConnected_nid_postfix(1, false);
     const int ext = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data());
-    Require(ext == PAD_HANDLE_BASE + 1);
+    RequireExtHandle(ext);
+    Require(ext != PAD_HANDLE_BASE + 1);
     Require(scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data()) == kAlreadyOpened);
-    Require(scePadGetHandle(kPort1User, PAD_PORT_TYPE_STANDARD, 0) == ext);
+    Require(scePadGetHandle(kPort1User, PAD_PORT_TYPE_STANDARD, 0) == kNoHandle);
     Require(scePadIsValidHandle(ext, PAD_PORT_TYPE_STANDARD));
     Require(!scePadIsValidHandle(ext, PAD_PORT_TYPE_SPECIAL));
     RequireRestReads(ext);
@@ -213,6 +221,24 @@ void TestStandardExtHandle(const std::array<std::uint8_t, 16>& valid, GuardedBuf
     errno = 71;
     Require(scePadReadExt(ext, reinterpret_cast<PadDataExtended*>(page.At(1)), 1) == kInvalidArg);
     Require(errno == 71);
+    std::array<std::uint8_t, 16> otherVendor = valid;
+    otherVendor[0] ^= 0x01;
+    std::array<std::uint8_t, 16> otherProduct = valid;
+    otherProduct[4] ^= 0x01;
+    std::array<std::uint8_t, 16> otherKind = valid;
+    otherKind[6] = 1;
+    for (const int other : {
+             scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, otherVendor.data()),
+             scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, otherProduct.data()),
+             scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, otherKind.data()),
+             scePadOpenExt(kUser, PAD_PORT_TYPE_STANDARD, 0, valid.data()),
+             scePadOpenExt(kPort1User, PAD_PORT_TYPE_SPECIAL, 0, valid.data()),
+             scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, acrossByteBoundary.data())}) {
+        RequireExtHandle(other);
+        Require(other != ext);
+        Require(scePadClose_nid_postfix(other) == PAD_OK);
+    }
+    Require(scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data()) == kAlreadyOpened);
     Require(scePadClose_nid_postfix(ext) == PAD_OK);
     Require(scePadGetHandle(kPort1User, PAD_PORT_TYPE_STANDARD, 0) == kNoHandle);
     Require(!scePadIsValidHandle(ext, PAD_PORT_TYPE_STANDARD));
@@ -220,35 +246,60 @@ void TestStandardExtHandle(const std::array<std::uint8_t, 16>& valid, GuardedBuf
     Require(scePadReadExt(ext, reinterpret_cast<PadDataExtended*>(&data), 1) == kInvalidHandle);
     Require(scePadReadState(ext, &data) == kInvalidHandle);
     const int reopenedExt = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data());
-    Require(reopenedExt == PAD_HANDLE_BASE + 1);
+    RequireExtHandle(reopenedExt);
     Require(scePadClose_nid_postfix(reopenedExt) == PAD_OK);
     const int normal = scePadOpen_nid_postfix(kPort1User, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(normal == PAD_HANDLE_BASE + 1);
-    Require(scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data()) == kAlreadyOpened);
+    const int extAlongside = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data());
+    RequireExtHandle(extAlongside);
+    Require(extAlongside != normal);
+    Require(scePadGetHandle(kPort1User, PAD_PORT_TYPE_STANDARD, 0) == normal);
+    PadSetPortConnected_nid_postfix(1, true);
+    PadData state{};
+    Require(scePadReadState(normal, &state) == PAD_OK);
+    Require(state.connected);
+    Require(scePadGetControllerInformation(normal, &info) == PAD_OK);
+    Require(info.connected && info.connectedCount == 1);
+    RequireRestReads(extAlongside);
+    RequireRestReadExt(extAlongside);
+    RequireReport(extAlongside, kDeviceNotConnected);
     std::array<std::uint8_t, 0x80> bytes{};
     bytes.fill(kFill);
     Require(scePadReadExt(normal, reinterpret_cast<PadDataExtended*>(bytes.data()), 1) == kNotPermitted);
     RequireReport(normal, kNotPermitted);
     Require(scePadClose_nid_postfix(normal) == PAD_OK);
-    const int extAgain = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data());
-    Require(extAgain == PAD_HANDLE_BASE + 1);
-    Require(scePadOpen_nid_postfix(kPort1User, PAD_PORT_TYPE_STANDARD, 0, nullptr) == kAlreadyOpened);
-    Require(scePadClose_nid_postfix(extAgain) == PAD_OK);
+    Require(scePadGetHandle(kPort1User, PAD_PORT_TYPE_STANDARD, 0) == kNoHandle);
+    Require(scePadReadExt(extAlongside, reinterpret_cast<PadDataExtended*>(bytes.data()), 1) == 1);
+    Require(scePadClose_nid_postfix(extAlongside) == PAD_OK);
+    const int extFirst = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data());
+    RequireExtHandle(extFirst);
+    const int normalAfter = scePadOpen_nid_postfix(kPort1User, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(normalAfter == PAD_HANDLE_BASE + 1);
+    Require(scePadReadState(normalAfter, &state) == PAD_OK);
+    Require(state.connected);
+    RequireRestReadExt(extFirst);
+    Require(scePadClose_nid_postfix(normalAfter) == PAD_OK);
+    Require(scePadClose_nid_postfix(extFirst) == PAD_OK);
     PadSetPortConnected_nid_postfix(0, true);
     const int ext0 = scePadOpenExt(kUser, PAD_PORT_TYPE_STANDARD, 0, valid.data());
-    Require(ext0 == PAD_HANDLE_BASE);
+    RequireExtHandle(ext0);
+    Require(ext0 != PAD_HANDLE_BASE);
     RequireRestReads(ext0);
     RequireRestReadExt(ext0);
     RequireReport(ext0, kDeviceNotConnected);
+    const int normal0 = scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(normal0 == PAD_HANDLE_BASE);
+    Require(scePadReadState(normal0, &data) == PAD_OK);
+    Require(data.connected);
+    Require(scePadClose_nid_postfix(normal0) == PAD_OK);
     Require(scePadClose_nid_postfix(ext0) == PAD_OK);
 }
 
 void TestSpecialExtHandle(const std::array<std::uint8_t, 16>& valid) {
     const int specialExt = scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, valid.data());
-    Require(specialExt >= PAD_SPECIAL_HANDLE);
+    RequireExtHandle(specialExt);
     Require(scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, valid.data()) == kAlreadyOpened);
-    Require(scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == kAlreadyOpened);
-    Require(scePadGetHandle(kUser, PAD_PORT_TYPE_SPECIAL, 0) == specialExt);
+    Require(scePadGetHandle(kUser, PAD_PORT_TYPE_SPECIAL, 0) == kNoHandle);
     Require(scePadIsValidHandle(specialExt, PAD_PORT_TYPE_SPECIAL));
     Require(!scePadIsValidHandle(specialExt, PAD_PORT_TYPE_STANDARD));
     RequireRestReads(specialExt);
@@ -265,26 +316,87 @@ void TestSpecialExtHandle(const std::array<std::uint8_t, 16>& valid) {
     Require(extended.deviceClass == -1);
     const PadVibrationParam vibration{1, 2};
     Require(scePadSetVibration(specialExt, &vibration) == PAD_OK);
-    const int otherSpecial = scePadOpenExt(kPort1User, PAD_PORT_TYPE_SPECIAL, 0, valid.data());
-    Require(otherSpecial >= PAD_SPECIAL_HANDLE);
-    Require(otherSpecial != specialExt);
-    Require(scePadClose_nid_postfix(otherSpecial) == PAD_OK);
+    const int normalSpecial = scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
+    Require(normalSpecial >= PAD_SPECIAL_HANDLE);
+    Require(normalSpecial != specialExt);
+    Require(scePadGetHandle(kUser, PAD_PORT_TYPE_SPECIAL, 0) == normalSpecial);
+    std::array<std::uint8_t, 0x80> bytes{};
+    bytes.fill(kFill);
+    Require(scePadReadExt(normalSpecial, reinterpret_cast<PadDataExtended*>(bytes.data()), 1) == kNotPermitted);
+    RequireReport(normalSpecial, kNotPermitted);
+    RequireRestReads(normalSpecial);
+    Require(scePadClose_nid_postfix(normalSpecial) == PAD_OK);
+    Require(scePadGetHandle(kUser, PAD_PORT_TYPE_SPECIAL, 0) == kNoHandle);
+    bytes.fill(kFill);
+    Require(scePadReadExt(specialExt, reinterpret_cast<PadDataExtended*>(bytes.data()), 1) == 1);
+    const int reopenedNormal = scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
+    Require(reopenedNormal >= PAD_SPECIAL_HANDLE);
+    Require(scePadClose_nid_postfix(reopenedNormal) == PAD_OK);
+    std::array<std::uint8_t, 16> otherKind = valid;
+    otherKind[6] = 1;
+    const int otherKey = scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, otherKind.data());
+    RequireExtHandle(otherKey);
+    Require(otherKey != specialExt);
+    const int otherRange = scePadOpenExt(kPort1User, PAD_PORT_TYPE_SPECIAL, 0, valid.data());
+    RequireExtHandle(otherRange);
+    Require(otherRange != specialExt);
+    Require(scePadClose_nid_postfix(otherKey) == PAD_OK);
+    Require(scePadClose_nid_postfix(otherRange) == PAD_OK);
+    const int otherUserSpecial = scePadOpen_nid_postfix(kPort1User, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
+    Require(otherUserSpecial >= PAD_SPECIAL_HANDLE);
+    Require(scePadClose_nid_postfix(otherUserSpecial) == PAD_OK);
     Require(scePadClose_nid_postfix(specialExt) == PAD_OK);
     Require(scePadGetHandle(kUser, PAD_PORT_TYPE_SPECIAL, 0) == kNoHandle);
-    std::array<std::uint8_t, 0x100> bytes{};
     bytes.fill(kFill);
     Require(scePadReadExt(specialExt, reinterpret_cast<PadDataExtended*>(bytes.data()), 2) == kInvalidHandle);
     for (const std::uint8_t byte : bytes) Require(byte == kFill);
-    const int normalSpecial = scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
-    Require(normalSpecial >= PAD_SPECIAL_HANDLE);
-    Require(scePadReadExt(normalSpecial, reinterpret_cast<PadDataExtended*>(bytes.data()), 1) == kNotPermitted);
-    RequireReport(normalSpecial, kNotPermitted);
-    Require(scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, valid.data()) == kAlreadyOpened);
-    Require(scePadClose_nid_postfix(normalSpecial) == PAD_OK);
-    const int extAgain = scePadOpenExt(kUser, PAD_PORT_TYPE_SPECIAL, 0, valid.data());
-    Require(extAgain >= PAD_SPECIAL_HANDLE);
-    Require(scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == kAlreadyOpened);
-    Require(scePadClose_nid_postfix(extAgain) == PAD_OK);
+}
+
+void TestConcurrentExtOpens(const std::array<std::uint8_t, 16>& valid) {
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 50;
+    for (int round = 0; round < kRounds; ++round) {
+        std::array<int, kThreads> handles{};
+        std::atomic<int> ready{0};
+        std::vector<std::thread> workers;
+        for (int index = 0; index < kThreads; ++index) {
+            workers.emplace_back([&, index] {
+                ready.fetch_add(1);
+                while (ready.load() < kThreads) std::this_thread::yield();
+                handles[index] = scePadOpenExt(kUser, PAD_PORT_TYPE_STANDARD, 0, valid.data());
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        int opened = 0;
+        for (const int handle : handles) {
+            if (handle == kAlreadyOpened) continue;
+            RequireExtHandle(handle);
+            ++opened;
+            Require(scePadClose_nid_postfix(handle) == PAD_OK);
+        }
+        Require(opened == 1);
+    }
+    for (int round = 0; round < kRounds; ++round) {
+        std::array<int, kThreads> handles{};
+        std::atomic<int> ready{0};
+        std::vector<std::thread> workers;
+        for (int index = 0; index < kThreads; ++index) {
+            workers.emplace_back([&, index] {
+                ready.fetch_add(1);
+                while (ready.load() < kThreads) std::this_thread::yield();
+                handles[index] = scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        int opened = 0;
+        for (const int handle : handles) {
+            if (handle == kAlreadyOpened) continue;
+            Require(handle >= PAD_SPECIAL_HANDLE);
+            ++opened;
+            Require(scePadClose_nid_postfix(handle) == PAD_OK);
+        }
+        Require(opened == 1);
+    }
 }
 
 }
@@ -299,5 +411,6 @@ int main() {
     TestValidation(valid, prefix);
     TestStandardExtHandle(valid, prefix);
     TestSpecialExtHandle(valid);
+    TestConcurrentExtOpens(valid);
     return 0;
 }

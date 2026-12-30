@@ -23,6 +23,8 @@ constexpr int PAD_REMOTE_HANDLE = 0x10;
 constexpr int PAD_SPECIAL_HANDLE = 0x20;
 constexpr int PAD_SPECIAL_HANDLE_COUNT = 16;
 constexpr int PAD_VR_HANDLE = 0x40;
+constexpr int PAD_EXT_HANDLE = 0x80;
+constexpr int PAD_EXT_HANDLE_COUNT = 16;
 
 constexpr int PAD_CONNECTION_TYPE_LOCAL = 0;
 constexpr int PAD_DEVICE_CLASS_STANDARD = 0;
