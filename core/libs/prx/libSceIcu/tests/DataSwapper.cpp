@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <array>
@@ -7,8 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -570,6 +573,127 @@ void TestPrintError() {
     udata_closeSwapper_nid_postfix(swapper);
 }
 
+template<class TAction>
+bool Faults(TAction action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestLongRanges() {
+    constexpr std::int32_t Length = 20000;
+    for (std::size_t offset = 0; offset < 3; ++offset) {
+        Bytes input(Length + offset);
+        for (std::size_t index = 0; index < input.size(); ++index) input[index] = static_cast<std::uint8_t>(index * 7 + index / 256);
+        for (int outBig = 0; outBig <= 1; ++outBig) {
+            auto* swapper = Open(0, 0, outBig, 0);
+            const std::pair<Icu::DataSwapFunction, std::size_t> functions[] = {
+                {swapper->swapArray16, 2}, {swapper->swapArray32, 4}, {swapper->swapArray64, 8}};
+            for (const auto& [function, unit] : functions) {
+                Bytes output(input.size(), 0);
+                std::int32_t status = 0;
+                Require(function(swapper, input.data() + offset, Length, output.data() + offset, &status) == Length &&
+                            status == 0, "long array length");
+                for (std::size_t index = 0; index < Length; ++index) {
+                    const std::size_t from = outBig ? index / unit * unit + unit - 1 - index % unit : index;
+                    Require(output[offset + index] == input[offset + from], "long array content");
+                }
+                Bytes place = input;
+                Require(function(swapper, place.data() + offset, Length, place.data() + offset, &status) == Length &&
+                            std::equal(place.begin() + static_cast<std::ptrdiff_t>(offset), place.end(),
+                                       output.begin() + static_cast<std::ptrdiff_t>(offset)), "long array in place");
+            }
+            udata_closeSwapper_nid_postfix(swapper);
+        }
+
+        auto* toEbcdic = Open(0, 0, 0, 1);
+        Log log;
+        toEbcdic->printError = Capture;
+        toEbcdic->printErrorContext = &log;
+        std::string text(offset + 9000, 'A');
+        std::string converted(text.size(), 0);
+        std::int32_t status = 0;
+        Require(toEbcdic->swapInvChars(toEbcdic, text.data() + offset, 9000, converted.data() + offset, &status) == 9000 &&
+                    std::count(converted.begin(), converted.end(), '\xc1') == 9000, "long conversion");
+        Require(toEbcdic->compareInvChars(toEbcdic, converted.c_str() + offset, -1, std::u16string(9000, u'A').c_str(), -1) == 0,
+                "long compare");
+        Require(toEbcdic->compareInvChars(toEbcdic, converted.c_str() + offset, -1,
+                                          (std::u16string(8999, u'A') + u'B').c_str(), -1) == -1, "long compare difference");
+        text[offset + 8000] = '@';
+        std::fill(converted.begin(), converted.end(), '\x5a');
+        Require(toEbcdic->swapInvChars(toEbcdic, text.data() + offset, 9000, converted.data() + offset, &status) == 0 &&
+                    status == InvalidCharFound, "long variant");
+        Require(std::count(converted.begin(), converted.end(), '\xc1') == 8000 && converted[offset + 8000] == '\x5a',
+                "characters before the variant");
+        Require(log.text == "uprv_ebcdicFromAscii() string[9000] contains a variant character in position 8000\n",
+                "long variant message");
+        udata_closeSwapper_nid_postfix(toEbcdic);
+
+        auto* copy = Open(0, 0, 0, 0);
+        std::string block(offset + 9000, '!');
+        std::fill(block.begin(), block.begin() + static_cast<std::ptrdiff_t>(offset + 100), 'k');
+        block[offset + 99] = 0;
+        std::string copied(block.size(), 0);
+        status = 0;
+        Require(udata_swapInvStringBlock_nid_postfix(copy, block.data() + offset, 9000, copied.data() + offset, &status) == 9000 &&
+                    status == 0 && copied.compare(offset, 9000, block, offset, 9000) == 0, "long string block");
+        udata_closeSwapper_nid_postfix(copy);
+    }
+}
+
+void TestInaccessible() {
+    auto* const bad = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
+    auto* const badStatus = reinterpret_cast<std::int32_t*>(bad);
+    auto* const badSwapper = reinterpret_cast<Icu::DataSwapper*>(bad);
+    const Bytes little = Header(false, false);
+    Bytes output(32, 0);
+    std::int32_t status = 0;
+    Require(Faults([&] { udata_openSwapper_nid_postfix(0, 0, 0, 0, badStatus); }), "open status");
+    Require(Faults([&] { udata_openSwapperForInputData_nid_postfix(bad, 32, 0, 0, &status); }), "open data");
+    Require(Faults([&] { udata_openSwapperForInputData_nid_postfix(little.data(), 32, 0, 0, badStatus); }), "open data status");
+    Require(Faults([&] { udata_readInt16_nid_postfix(badSwapper, 1); }), "readInt16 swapper");
+    Require(Faults([&] { udata_readInt32_nid_postfix(badSwapper, 1); }), "readInt32 swapper");
+    Require(Faults([&] { udata_swapDataHeader_nid_postfix(badSwapper, little.data(), 32, output.data(), &status); }),
+            "header swapper");
+    Require(Faults([&] { udata_swapInvStringBlock_nid_postfix(badSwapper, "a", 2, output.data(), &status); }), "block swapper");
+    for (int outBig = 0; outBig <= 1; ++outBig) {
+        auto* swapper = Open(0, 0, outBig, outBig);
+        Require(Faults([&] { udata_swapDataHeader_nid_postfix(swapper, bad, 32, output.data(), &status); }), "header input");
+        Require(Faults([&] { udata_swapDataHeader_nid_postfix(swapper, little.data(), 32, bad, &status); }), "header output");
+        Require(Faults([&] { udata_swapInvStringBlock_nid_postfix(swapper, bad, 4, output.data(), &status); }), "block input");
+        for (auto function : {swapper->swapArray16, swapper->swapArray32, swapper->swapArray64, swapper->swapInvChars}) {
+            Require(Faults([&] { function(swapper, bad, 8, output.data(), &status); }), "swap input");
+            Require(Faults([&] { function(swapper, "abcdefg", 8, bad, &status); }), "swap output");
+            Require(Faults([&] { function(swapper, "abcdefg", 8, output.data(), badStatus); }), "swap status");
+        }
+        Require(Faults([&] { swapper->writeUInt16(reinterpret_cast<std::uint16_t*>(bad), 1); }), "writeUInt16 output");
+        Require(Faults([&] { swapper->writeUInt32(reinterpret_cast<std::uint32_t*>(bad), 1); }), "writeUInt32 output");
+        Require(Faults([&] { swapper->compareInvChars(swapper, reinterpret_cast<const char*>(bad), -1, u"a", 1); }),
+                "compare output string");
+        Require(Faults([&] { swapper->compareInvChars(swapper, "a", 1, reinterpret_cast<const char16_t*>(bad), 1); }),
+                "compare local string");
+        Require(status == 0, "status changed by a fault");
+        udata_closeSwapper_nid_postfix(swapper);
+    }
+
+    GuardedBuffer guarded;
+    auto* const tail = guarded.At<std::uint8_t>(32);
+    std::memcpy(tail, little.data(), 32);
+    auto* swapper = Open(0, 0, 1, 0);
+    Require(udata_swapDataHeader_nid_postfix(swapper, tail, -1, nullptr, &status) == 32 && status == 0, "header before a guard page");
+    Require(udata_swapDataHeader_nid_postfix(swapper, tail, 32, tail, &status) == 32 && status == 0 &&
+                std::memcmp(tail, Header(true, false).data(), 32) == 0, "in place before a guard page");
+    std::memcpy(tail + 28, "ab!", 4);
+    Require(swapper->compareInvChars(swapper, reinterpret_cast<const char*>(tail + 28), -1, u"ab", -1) == 1,
+            "string before a guard page");
+    Require(swapper->swapInvChars(swapper, tail + 28, 64, output.data(), &status) == 0 && status == InvalidCharFound,
+            "variant before a guard page");
+    udata_closeSwapper_nid_postfix(swapper);
+}
+
 }
 
 int main() {
@@ -589,6 +713,8 @@ int main() {
     TestAlignment();
     TestHeaderVariants();
     TestPrintError();
+    TestLongRanges();
+    TestInaccessible();
     Require(heap.releases == heap.allocations, "swappers not all closed");
     return 0;
 }

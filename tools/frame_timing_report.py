@@ -154,7 +154,7 @@ def main(argv=None):
     if args.end is not None and args.end < args.start:
         parser.error("--to must be greater than or equal to --from")
     try:
-        with open(args.log, encoding='utf-8', errors='replace') as handle:
+        with open(args.log, encoding='utf-8-sig', errors='replace') as handle:
             report = summarize(handle, args.start, args.end, outlier_limit=args.outliers,
                                output_handle=args.output_handle)
     except OSError as error:

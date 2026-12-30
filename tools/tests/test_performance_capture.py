@@ -337,6 +337,22 @@ class InvalidTraces(CaptureFixture):
                 self.assertEqual(result["state"], expected, result.get("reason"))
                 if expected == "invalid":
                     self.assertIn("named both 'presenter' and 'gpu'", result["reason"])
+    def test_folded_counters_must_carry_one_ms_value(self):
+        self.write_summary()
+        def folded(args):
+            return {"name": "folded", "ph": "C", "ts": 0.0, "pid": 42, "tid": 1, "args": args}
+        for args, expected in (({"ms": 0}, "complete"), ({"ms": 0.25}, "complete"),
+                               ({"ms": 3, "bytes": 4096}, "invalid"), ({"bytes": 4096}, "invalid"),
+                               ({"ms": True}, "invalid"), ({"ms": -1}, "invalid"),
+                               ({"ms": float("nan")}, "invalid"), ({"ms": "2"}, "invalid")):
+            with self.subTest(args=args):
+                events = copy.deepcopy(self.trace["traceEvents"])
+                events.append(folded(args))
+                self.write_trace({"traceEvents": events})
+                result = self.capture_fixture()
+                self.assertEqual(result["state"], expected, result.get("reason"))
+                if expected == "invalid" and "non-finite" not in result["reason"]:
+                    self.assertIn(f"native trace event {len(events) - 1}: folded C event", result["reason"])
 
     def test_native_frame_times_match_summary(self):
         events = self.trace["traceEvents"]
