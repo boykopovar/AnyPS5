@@ -221,6 +221,56 @@ void RunAllocationRegistryFork() {
     Require(report == 39713, "guest heap allocation blocked in the fork child");
 }
 
+struct PinForkState {
+    std::atomic<int> ready{0};
+    void* block = nullptr;
+    int reportDescriptor = -1;
+    int child = 43981;
+};
+
+void* APS5_VABI PinForkWorker(void* argument) {
+    auto& state = *static_cast<PinForkState*>(argument);
+    state.block = GuestHeap::GuestHeapAllocate_nid_postfix(64);
+    auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(reinterpret_cast<std::uintptr_t>(state.block), 64);
+    Require(pin != nullptr, "pinning the guest heap allocation");
+    state.ready.store(1, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pin.reset();
+    return nullptr;
+}
+
+void RunAllocationPinFork() {
+    int descriptors[2]{-1, -1};
+    Require(pipe_nid_postfix(descriptors) == 0, "creating the pin fork report pipe");
+    PinForkState state;
+    state.reportDescriptor = descriptors[1];
+    Pthread worker = nullptr;
+    Require(scePthreadCreate(&worker, nullptr, PinForkWorker, &state, nullptr) == 0, "creating the pin fork worker");
+    while (state.ready.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    const int child = fork_nid_postfix();
+    if (child == 0) {
+        int report = 0;
+        try {
+            GuestHeap::GuestHeapFree_nid_postfix(state.block);
+            report = 39714;
+        } catch (...) { report = 0; }
+        WriteAll(state.reportDescriptor, &report, sizeof(report));
+        ::_exit(ExpectedExit);
+    }
+    Require(child > 0, "pin fork returned the child pid");
+    state.child = child;
+    Require(scePthreadJoin(worker, nullptr) == 0, "joining the pin fork worker");
+    int status = 0;
+    Require(waitpid_nid_postfix(state.child, &status, 0) == state.child, "reaping the pin fork child");
+    Require(status == (ExpectedExit << 8), "pin fork child exit status");
+    int report = 0;
+    ReadAll(descriptors[0], &report, sizeof(report));
+    Require(close_nid_postfix(descriptors[0]) == 0, "closing the pin fork report reader");
+    Require(close_nid_postfix(descriptors[1]) == 0, "closing the pin fork report writer");
+    Require(report == 39714, "guest heap allocation stayed pinned in the fork child");
+    GuestHeap::GuestHeapFree_nid_postfix(state.block);
+}
+
 Pthread joinedTarget = nullptr;
 Pthread recycleThread = nullptr;
 Pthread cacheForkThread = nullptr;
@@ -388,6 +438,7 @@ int main() {
     RunFork(1);
     RunRecursiveMutexFork();
     RunAllocationRegistryFork();
+    RunAllocationPinFork();
     RunJoinedThreadCacheFork();
     RunWakeRelayFork();
     RunRaisedSignalFork();

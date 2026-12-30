@@ -168,7 +168,8 @@ struct PthreadSyncForwards_nid_no_patch {
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
 extern "C" void ReapRaisedDeliveries_nid_no_patch();
-extern "C" void LockGuestLibcForFork_nid_no_patch();
+extern "C" void QuiesceGuestLibcForFork_nid_no_patch();
+extern "C" bool LockGuestLibcForFork_nid_no_patch();
 extern "C" void UnlockGuestLibcAfterForkParent_nid_no_patch();
 extern "C" void ResetGuestLibcAfterForkChild_nid_no_patch();
 

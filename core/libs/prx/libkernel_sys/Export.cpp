@@ -467,12 +467,16 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     return error ? FilesystemError(error) : 0;
 }
 #ifndef _WIN32
-void BlockForkSignals(sigset_t& saved) {
-    sigset_t blocked;
-    sigfillset(&blocked);
-    for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigdelset(&blocked, fault);
-    pthread_sigmask(SIG_BLOCK, &blocked, &saved);
-}
+struct ForkSignalMask {
+    sigset_t saved{};
+    ForkSignalMask() {
+        sigset_t blocked;
+        sigfillset(&blocked);
+        for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigdelset(&blocked, fault);
+        pthread_sigmask(SIG_BLOCK, &blocked, &saved);
+    }
+    ~ForkSignalMask() { pthread_sigmask(SIG_SETMASK, &saved, nullptr); }
+};
 #endif
 }
 
@@ -496,16 +500,19 @@ int APS5_VABI fork_nid_postfix(void) {
     const auto handlers = PthreadAtforkHandlers_nid_no_patch();
     for (auto handler = handlers.rbegin(); handler != handlers.rend(); ++handler)
         if (handler->prepare != nullptr) handler->prepare();
-    sigset_t savedSignals;
-    BlockForkSignals(savedSignals);
-    LockGuestKernelForFork_nid_no_patch();
-    LockGuestLibcForFork_nid_no_patch();
+    ForkSignalMask signalMask;
+    for (;;) {
+        QuiesceGuestLibcForFork_nid_no_patch();
+        LockGuestKernelForFork_nid_no_patch();
+        if (LockGuestLibcForFork_nid_no_patch()) break;
+        UnlockGuestKernelAfterForkParent_nid_no_patch();
+    }
     const pid_t child = ::fork();
     const int forkErrno = errno;
     if (child == 0) {
         ResetGuestLibcAfterForkChild_nid_no_patch();
         ResetGuestKernelAfterForkChild_nid_no_patch();
-        pthread_sigmask(SIG_SETMASK, &savedSignals, nullptr);
+        pthread_sigmask(SIG_SETMASK, &signalMask.saved, nullptr);
         for (const auto& handler : handlers)
             if (handler.child != nullptr) handler.child();
         errno = entryErrno;
@@ -513,7 +520,7 @@ int APS5_VABI fork_nid_postfix(void) {
     }
     UnlockGuestLibcAfterForkParent_nid_no_patch();
     UnlockGuestKernelAfterForkParent_nid_no_patch();
-    pthread_sigmask(SIG_SETMASK, &savedSignals, nullptr);
+    pthread_sigmask(SIG_SETMASK, &signalMask.saved, nullptr);
     for (const auto& handler : handlers)
         if (handler.parent != nullptr) handler.parent();
     if (child < 0) {

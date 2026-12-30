@@ -1444,6 +1444,57 @@ extern "C" void LockGuestAllocationRegistryForFork_nid_no_patch() {
     registry().mutex.lock();
 }
 
+static bool pinnedForForkLocked(std::uintptr_t& address, std::size_t& bytes) {
+    auto& state = registry();
+    state.readableLease.reset();
+    state.allLease.reset();
+    state.listed.clear();
+    std::erase_if(state.carriedPins, [](const auto& pin) { return pin.expired(); });
+    for (const auto& [base, range] : state.ranges) {
+        if (range.use_count() != 1) {
+            address = static_cast<std::uintptr_t>(base);
+            bytes = range->bytes;
+            return true;
+        }
+    }
+    for (const auto& pin : state.carriedPins) {
+        if (const auto part = pin.lock()) {
+            address = static_cast<std::uintptr_t>(part->address);
+            bytes = part->bytes;
+            return true;
+        }
+    }
+    return false;
+}
+
+extern "C" void QuiesceGuestAllocationsForFork_nid_no_patch() {
+    constexpr unsigned GraceRounds = 4;
+    unsigned grace = 0;
+    for (;;) {
+        std::uintptr_t address = 0;
+        std::size_t bytes = 0;
+        {
+            std::lock_guard lock(registry().mutex);
+            if (!pinnedForForkLocked(address, bytes)) return;
+        }
+        if (grace < GraceRounds) {
+            ++grace;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        bool progressed = false;
+        if (const auto waiter = pinWaiter.load(std::memory_order_acquire); waiter != nullptr)
+            progressed = waiter(address, bytes);
+        if (!progressed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+extern "C" bool GuestAllocationsPinnedForFork_nid_no_patch() {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    return pinnedForForkLocked(address, bytes);
+}
+
 extern "C" void LockGuestAllocationChangeLogForFork_nid_no_patch() {
     changeLog().mutex.lock();
 }
@@ -1468,6 +1519,7 @@ extern "C" void ResetGuestAllocationRegistryAfterForkChild_nid_no_patch() {
     state.allLease.reset();
     state.listed.clear();
     state.retiring.clear();
+    state.carriedPins.clear();
 }
 
 }
