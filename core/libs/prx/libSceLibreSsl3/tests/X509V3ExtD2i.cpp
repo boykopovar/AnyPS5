@@ -3411,7 +3411,7 @@ Bytes LongElement(unsigned char identifier, const Bytes& content) {
 }
 
 void TestAddedObjectsLongQualifier() {
-    Require(OBJ_create_nid_postfix("1.3.6.1.4.1.99999.3", "aps5-policy", "AnyPS5 policy") > 0);
+    Require(OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.3", "aps5-policy", "AnyPS5 policy") >= 1056);
     Bytes longOid(2048, 0x01);
     longOid[0] = 0x2a;
     const Bytes qualifier = LongElement(0x30, Joined({LongElement(0x06, longOid), Bytes{0x05, 0x00}}));
@@ -3432,7 +3432,7 @@ void TestAddedObjectsLongQualifier() {
     Require(other != nullptr && other->type == 5 && other->value.pointer == nullptr);
     FreeCertificatePolicies(policies);
     Require(allocations.empty());
-    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
 }
 
 struct OtherNameMirror {

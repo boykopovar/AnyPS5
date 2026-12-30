@@ -15,6 +15,7 @@
 #include <source_location>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -32,6 +33,16 @@ void Require(bool value, std::source_location location = std::source_location::c
     if (value) return;
     std::fprintf(stderr, "ASN1 object header check failed at line %u\n", location.line());
     std::abort();
+}
+
+template <typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 void Check(std::span<const unsigned char> bytes, int result, std::size_t consumed,
@@ -79,6 +90,39 @@ void RejectsAnUnwritableOutputBeforeStoringAnything() {
         threw = true;
     }
     Require(threw && length == 123 && tag == 456 && input == bytes && *slot == 7);
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, page);
+#endif
+}
+
+void FaultsOnAnUnwritableTagAfterClearingTheClass() {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    void* base = VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(base != nullptr);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* base = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(base != MAP_FAILED);
+#endif
+    int* slot = static_cast<int*>(base);
+    *slot = 7;
+#ifdef _WIN32
+    DWORD previous;
+    Require(VirtualProtect(base, page, PAGE_READONLY, &previous));
+#else
+    Require(mprotect(base, page, PROT_READ) == 0);
+#endif
+    const unsigned char bytes[]{4, 0};
+    const unsigned char* input = bytes;
+    std::int64_t length = 123;
+    int tagClass = 789;
+    Require(Faults([&] { ASN1_get_object_nid_postfix(&input, &length, slot, &tagClass, 2); }));
+    Require(tagClass == 0 && length == 123 && input == bytes && *slot == 7);
 #ifdef _WIN32
     VirtualFree(base, 0, MEM_RELEASE);
 #else
@@ -221,6 +265,7 @@ void GuardsGuestWritesWithHostWrite() {
 
 int main() {
     RejectsAnUnwritableOutputBeforeStoringAnything();
+    FaultsOnAnUnwritableTagAfterClearingTheClass();
     RejectsAnUnwritableCursorBeforeStoringAnything();
     GuardsGuestWritesWithHostWrite();
     for (int identifier = 0; identifier < 256; ++identifier) {
@@ -260,11 +305,18 @@ int main() {
         std::int64_t length = 123;
         int tag = 456;
         int tagClass = 789;
-        bool threw = false;
-        try {
+        const auto call = [&] {
             ASN1_get_object_nid_postfix(fault == 0 ? nullptr : &input,
                 fault == 1 ? nullptr : &length, fault == 2 ? nullptr : &tag,
                 fault == 3 ? nullptr : &tagClass, 2);
+        };
+        if (fault == 2) {
+            Require(Faults(call) && length == 123 && tagClass == 0 && input == bytes);
+            continue;
+        }
+        bool threw = false;
+        try {
+            call();
         } catch (const std::invalid_argument&) {
             threw = true;
         }

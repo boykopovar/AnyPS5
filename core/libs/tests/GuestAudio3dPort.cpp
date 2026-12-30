@@ -1,13 +1,16 @@
 #include "prx/libSceAudio3d/include/Audio3d.hpp"
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -109,7 +112,7 @@ void CheckBeforeInitialize() {
     float value = 0.0f;
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, sizeof(value)) == INVALID_PORT, "set attribute needs an open port");
     Require(sceAudio3dInitialize(0) == 0, "initialize");
-    RequireThrows([] { sceAudio3dInitialize(0); }, "repeated initialize must throw");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "a second initialize returns NOT_READY");
 }
 
 void CheckOpenParameters() {
@@ -671,9 +674,16 @@ void CheckBed() {
     consume();
     const std::uint32_t granularity = parameters.granularity;
     std::vector<std::int16_t> wide(static_cast<std::size_t>(granularity) * 8, 0);
+    Require(sceAudio3dBedWrite(0, 4, 0, wide.data(), granularity) == INVALID_PARAMETER, "4 channel bed write");
     Require(sceAudio3dBedWrite(0, 6, 0, wide.data(), granularity) == 0, "6 channel bed write");
     consume();
     Require(sceAudio3dBedWrite(0, 8, 0, wide.data(), granularity) == 0, "8 channel bed write");
+    consume();
+    std::vector<std::int16_t> wide24(static_cast<std::size_t>(granularity) * 24, 1000);
+    Require(sceAudio3dBedWrite(0, 24, 0, wide24.data(), granularity) == 0, "24 channel bed write");
+    consume();
+    std::vector<float> floatWide24(static_cast<std::size_t>(granularity) * 24, 0.25f);
+    Require(sceAudio3dBedWrite2(0, 24, 1, floatWide24.data(), granularity, 0, false) == 0, "24 channel float bed write2");
     consume();
     Require(sceAudio3dPortClose(0) == 0, "close");
 }
@@ -761,6 +771,12 @@ void CheckReportHandlers() {
 
     int user = 0;
     Require(sceAudio3dReportRegisterHandler(0, RecordReport, &user, &handle) == 0, "register a call handler");
+    Require(sceAudio3dInitialize(1) == INVALID_PARAMETER, "a PS5 repeat checks the reserved argument first");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "repeated initialize after audio output");
+    Require(g_reports.size() == 2, "both failed initialize calls are reported");
+    RequireReport(g_reports[0], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, INVALID_PARAMETER, {}, "invalid reserved report");
+    RequireReport(g_reports[1], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, NOT_READY, {}, "repeated initialize report");
+    g_reports.clear();
     id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open with a call handler");
     Require(g_reports.size() == 1 && g_reports[0].user_data == &user, "the open is reported with the user data");
@@ -822,6 +838,71 @@ void CheckTerminate() {
     Require(Open(parameters, &id) == 0 && id == 0, "open after reinitialize");
     Require(sceAudio3dPortClose(0) == 0, "close after reinitialize");
     Require(sceAudio3dTerminate() == 0, "terminate after reinitialize");
+}
+
+struct SurroundCase {
+    const char* mode;
+    bool ps4;
+    std::uint32_t sdk;
+    bool standardOrder;
+};
+
+constexpr SurroundCase surroundCases[] = {
+    {"ps4-surround-legacy", true, 0x03ffffff, false},
+    {"ps4-surround-standard", true, 0x04000000, true},
+    {"ps5-surround", false, 0x03ffffff, true},
+};
+
+void SetCaptureFile(const char* path) {
+#ifdef _WIN32
+    _putenv_s("SDL_DISKAUDIOFILE", path);
+#else
+    setenv("SDL_DISKAUDIOFILE", path, 1);
+#endif
+}
+
+template<typename Sample>
+void CheckSurroundOutput(std::uint32_t format, std::array<Sample, 8> frame, bool standardOrder) {
+    const auto parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open the surround port");
+    SetCaptureFile("surround.raw");
+    const int handle = sceAudio3dAudioOutOpen(id, SYSTEM_USER, 0, 0, parameters.granularity, 48000, format);
+    Require(handle > 0, "open an eight-channel output");
+    const std::vector<std::array<Sample, 8>> block(parameters.granularity, frame);
+    Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "queue the eight-channel block");
+    SetCaptureFile("mixer.raw");
+    Require(sceAudio3dPortPush(id, 1) == 0, "push the eight-channel block");
+    Require(sceAudioOutOutput(handle, nullptr) == static_cast<int>(parameters.granularity), "drain the eight-channel output");
+    Require(sceAudio3dAudioOutClose(handle) == 0, "close the eight-channel output");
+    Require(sceAudio3dPortClose(id) == 0, "close the surround port");
+
+    if (standardOrder) {
+        std::swap(frame[4], frame[6]);
+        std::swap(frame[5], frame[7]);
+    }
+    std::ifstream capture("surround.raw", std::ios::binary);
+    std::array<Sample, 8> played{};
+    std::size_t frames = 0;
+    while (capture.read(reinterpret_cast<char*>(played.data()), sizeof(played))) {
+        if (played == std::array<Sample, 8>{}) continue;
+        Require(played == frame, "wrong channel order for the process and SDK");
+        ++frames;
+    }
+    Require(capture.eof() && capture.gcount() == 0 && frames == block.size(), "the entire eight-channel block was played once");
+}
+
+void CheckSurroundFormats(const SurroundCase& test) {
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(test.sdk), "install the compiled SDK version");
+#ifdef _WIN32
+    _putenv_s("SDL_AUDIODRIVER", "disk");
+#else
+    setenv("SDL_AUDIODRIVER", "disk", 1);
+#endif
+    Require(sceAudio3dInitialize(0) == 0, "initialize for surround output");
+    CheckSurroundOutput<std::int16_t>(6, {1, 2, 3, 4, 5, 6, 7, 8}, test.standardOrder);
+    CheckSurroundOutput<float>(7, {0.125f, 0.25f, 0.375f, 0.5f, -0.125f, -0.25f, -0.375f, -0.5f}, test.standardOrder);
+    Require(sceAudio3dTerminate() == 0, "terminate after surround output");
 }
 
 void CheckPs4Process() {
@@ -890,11 +971,14 @@ void CheckPs4Process() {
     Require(sceAudio3dBedWrite2(0, 2, 0, samples, 4, 2, false) == 0, "a PS4 process accepts the tv only route");
     Require(sceAudio3dBedWrite2(0, 2, 0, samples, 4, 3, false) == INVALID_PARAMETER, "a PS4 process rejects an unknown route");
     const std::uint32_t granularity = defaults.granularity;
+    const std::vector<std::int16_t> wide24(static_cast<std::size_t>(granularity) * 24, 0);
+    Require(sceAudio3dBedWrite2(0, 24, 0, wide24.data(), 4, 2, false) == INVALID_PARAMETER, "a PS4 process rejects a 24 channel bed");
+    Require(sceAudio3dBedWrite(0, 24, 0, wide24.data(), 4) == INVALID_PARAMETER, "a PS4 process rejects a 24 channel bed write");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects param bit 17 on port type 3");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 5, 0, granularity, 48000, 1) == AUDIO_OUT_INVALID_PORT_TYPE, "a PS4 process checks the port type");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 8) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects an unknown format");
-    RequireThrows([&] { sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 6); }, "a PS4 process with format 6 depends on the SDK version");
-    RequireThrows([&] { sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 7); }, "a PS4 process with format 7 depends on the SDK version");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 6 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT,
+            "a PS4 personal port rejects bit 17 even for eight-channel output");
     const int handle = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1);
     Require(handle > 0 && sceAudio3dAudioOutClose(handle) == 0, "a PS4 process opens port type 3 without bit 17");
     Require(sceAudio3dPortClose(0) == 0, "close in a PS4 process");
@@ -1087,7 +1171,77 @@ void CheckFlushRetainsConcurrentObjectPcm() {
 
 }
 
+void CheckObjectRouting() {
+    Require(sceAudio3dInitialize(0) == 0, "initialize for object routing");
+    const Audio3dOpenParameters parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for object routing");
+    std::uint32_t object = 0;
+    Require(sceAudio3dObjectReserve(0, &object) == 0, "reserve object for routing");
+
+    constexpr std::uint32_t passthroughNone = 0;
+    constexpr std::uint32_t passthroughLeft = 1;
+    constexpr std::uint32_t passthroughRight = 2;
+    constexpr std::uint32_t ambisonicsNone = 0xFFFFFFFF;
+    constexpr std::uint32_t ambisonicsSide = 65;
+    struct Case {
+        float x;
+        std::uint32_t passthrough;
+        std::uint32_t ambisonics;
+        float left;
+        float right;
+        const char* message;
+    };
+    const Case cases[] = {
+        {1.0f, passthroughNone, ambisonicsNone, 0.0f, 0.5f, "an object to the right plays on the right only"},
+        {-1.0f, passthroughNone, ambisonicsNone, 0.5f, 0.0f, "an object to the left plays on the left only"},
+        {1.0f, passthroughLeft, ambisonicsNone, 0.5f, 0.0f, "left passthrough ignores the position"},
+        {-1.0f, passthroughRight, ambisonicsNone, 0.0f, 0.5f, "right passthrough ignores the position"},
+        {0.0f, passthroughNone, ambisonicsNone, 0.35355339f, 0.35355339f, "an object ahead plays with equal power"},
+        {1.0f, passthroughNone, ambisonicsSide, 0.34865269f, -0.34865269f, "the ambisonic side channel is inverted on the right"},
+    };
+    const std::vector<float> samples(parameters.granularity, 0.5f);
+    const Audio3dPcm pcm{1, samples.data(), parameters.granularity};
+    const std::uint8_t restricted = 1;
+    for (const auto& entry : cases) {
+        const float position[3] = {entry.x, 0.0f, 0.0f};
+        const Audio3dAttribute attributes[] = {
+            {3, 0, position, sizeof(position)},
+            {6, 0, &entry.passthrough, sizeof(entry.passthrough)},
+            {9, 0, &entry.ambisonics, sizeof(entry.ambisonics)},
+            {10, 0, &restricted, sizeof(restricted)},
+            {1, 0, &pcm, sizeof(pcm)},
+        };
+        Require(sceAudio3dObjectSetAttributes(0, object, std::size(attributes), attributes) == 0, "set routing attributes");
+        Require(sceAudio3dPortAdvance(0) == 0, "advance the routed object");
+        Require(sceAudio3dPortFlush(0) == 0, "submit the routed object");
+    }
+    Require(sceAudio3dObjectUnreserve(0, object) == 0, "unreserve the routed object");
+    Require(sceAudio3dPortClose(0) == 0, "close after object routing");
+    Require(sceAudio3dTerminate() == 0, "terminate after object routing");
+
+    std::ifstream capture("audio3d-routing.raw", std::ios::binary);
+    Require(capture.is_open(), "the SDL disk driver captured the routed output");
+    std::vector<std::array<std::int16_t, 2>> frames;
+    std::array<std::int16_t, 2> frame{};
+    while (capture.read(reinterpret_cast<char*>(frame.data()), sizeof(frame))) {
+        if (frame[0] != 0 || frame[1] != 0) frames.push_back(frame);
+    }
+    Require(frames.size() == std::size(cases) * parameters.granularity, "the capture contains every routed frame");
+    constexpr float scale = 32767.0f;
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto& entry = cases[index / parameters.granularity];
+        Require(std::fabs(frames[index][0] - entry.left * scale) <= 2.0f && std::fabs(frames[index][1] - entry.right * scale) <= 2.0f, entry.message);
+    }
+}
+
 int main(int argc, char** argv) {
+    for (const auto& test : surroundCases) {
+        if (argc == 2 && std::string_view(argv[1]) == test.mode) {
+            CheckSurroundFormats(test);
+            return 0;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "capture-mix") {
 #ifdef _WIN32
         _putenv_s("SDL_AUDIODRIVER", "disk");
@@ -1108,6 +1262,17 @@ int main(int argc, char** argv) {
         setenv("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw", 1);
 #endif
         CheckFlushRetainsConcurrentObjectPcm();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "capture-routing") {
+#ifdef _WIN32
+        _putenv_s("SDL_AUDIODRIVER", "disk");
+        _putenv_s("SDL_DISKAUDIOFILE", "audio3d-routing.raw");
+#else
+        setenv("SDL_AUDIODRIVER", "disk", 1);
+        setenv("SDL_DISKAUDIOFILE", "audio3d-routing.raw", 1);
+#endif
+        CheckObjectRouting();
         return 0;
     }
 #ifdef _WIN32
@@ -1136,7 +1301,11 @@ int main(int argc, char** argv) {
     CheckBedQueue();
     CheckReportHandlers();
     CheckTerminate();
+    for (const auto& test : surroundCases) {
+        Require(RunInTestDirectory(argv[0], test.mode, test.ps4) == 0, test.mode);
+    }
     Require(RunInTestDirectory(argv[0], "ps4-process", true) == 0, "the PS4 process checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-mix", false) == 0, "the object PCM capture checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-flush-race", false) == 0, "the concurrent flush object PCM checks must pass");
+    Require(RunInTestDirectory(argv[0], "capture-routing", false) == 0, "the object routing checks must pass");
 }

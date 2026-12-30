@@ -1,12 +1,13 @@
 #include "Optimization/ReadLaneEliminator.hpp"
+#include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include <algorithm>
-#include <list>
+#include <cstdint>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <set>
-#include <queue>
 #include <stdexcept>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -47,16 +48,90 @@ LaneState meetLanes(const LaneState& left, const LaneState& right) {
     return left.value->Resolve() == right.value->Resolve() ? left : LaneState{LaneState::Kind::Unknown, nullptr};
 }
 
+constexpr std::uint32_t DynamicSlot = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t InvalidLoadIndex = std::numeric_limits<std::uint32_t>::max();
+
+struct WindowOp {
+    IrValue* inst = nullptr;
+    std::uint32_t slot = DynamicSlot;
+    std::uint32_t loadIndex = InvalidLoadIndex;
+    bool isStore = false;
+};
+
 struct LaneFlow {
-    std::unordered_map<const IrBlock*, LaneState> exits;
-    std::unordered_map<const IrValue*, LaneState> loads;
+    std::vector<LaneState> exits;
+    std::vector<LaneState> loads;
 };
 
 struct WindowFlows {
     const IrProgram* program = nullptr;
+    bool indexed = false;
+    bool dirty = false;
+    std::size_t blockCount = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> slotLoadCounts;
+    std::vector<std::vector<WindowOp>> blockOps;
+    std::vector<std::uint32_t> valueToLoadIdx;
+    std::vector<const IrValue*> dynamicOps;
     std::unordered_map<std::uint64_t, LaneFlow> flows;
-    std::unordered_set<std::uint64_t> computing;
+    std::vector<std::uint64_t> computing;
     std::vector<std::pair<IrValue*, std::uint32_t>>* folded = nullptr;
+
+    void MarkMutated() {
+        if (!dynamicOps.empty()) dirty = true;
+    }
+
+    void EnsureIndexed() {
+        if (indexed) {
+            if (!dirty) return;
+            dirty = false;
+            const bool resolvedAny = std::any_of(dynamicOps.begin(), dynamicOps.end(), [](const IrValue* op) {
+                return isImmediateU32(*op->Argument(0)->Resolve());
+            });
+            if (!resolvedAny) return;
+            indexed = false;
+            blockCount = 0;
+            slotLoadCounts.clear();
+            blockOps.clear();
+            valueToLoadIdx.clear();
+            dynamicOps.clear();
+            flows.clear();
+        }
+        indexed = true;
+        const auto& blocks = program->Blocks();
+        for (const auto& block : blocks) {
+            const auto id = static_cast<std::size_t>(block->Id()) + 1u;
+            if (id > blockCount) blockCount = id;
+        }
+        blockOps.resize(blockCount);
+        for (const auto& block : blocks) {
+            auto& ops = blockOps[block->Id()];
+            for (IrValue* inst : block->Instructions()) {
+                const auto opcode = inst->Opcode();
+                if (opcode != IrOpcode::LoadVectorWindow && opcode != IrOpcode::StoreVectorWindow) continue;
+                const IrValue* index = inst->Argument(0)->Resolve();
+                const std::uint32_t slot = isImmediateU32(*index) ? index->ImmediateU32() : DynamicSlot;
+                if (slot == DynamicSlot) dynamicOps.push_back(inst);
+                std::uint32_t loadIdx = InvalidLoadIndex;
+                if (opcode == IrOpcode::LoadVectorWindow && slot != DynamicSlot) {
+                    loadIdx = slotLoadCounts[slot]++;
+                    const auto vid = static_cast<std::size_t>(inst->Id());
+                    if (vid >= valueToLoadIdx.size()) valueToLoadIdx.resize(vid + 1u, InvalidLoadIndex);
+                    valueToLoadIdx[vid] = loadIdx;
+                }
+                ops.push_back(WindowOp{inst, slot, loadIdx, opcode == IrOpcode::StoreVectorWindow});
+            }
+        }
+    }
+
+    std::uint32_t SlotLoadCount(std::uint32_t slot) const {
+        const auto it = slotLoadCounts.find(slot);
+        return it != slotLoadCounts.end() ? it->second : 0u;
+    }
+
+    std::uint32_t LoadIndexOf(const IrValue* load) const {
+        const auto vid = static_cast<std::size_t>(load->Id());
+        return vid < valueToLoadIdx.size() ? valueToLoadIdx[vid] : InvalidLoadIndex;
+    }
 };
 
 thread_local WindowFlows* windowFlows = nullptr;
@@ -77,57 +152,58 @@ LaneState storedLane(IrValue* value, std::uint32_t slot, std::uint32_t lane, std
         const IrValue* index = value->Argument(0)->Resolve();
         if (!isImmediateU32(*index)) return {LaneState::Kind::Unknown, nullptr};
         if (index->ImmediateU32() != slot) return windowLoadLane(value, lane, waveSize);
-        const auto found = flow.loads.find(value);
-        return found == flow.loads.end() ? LaneState{} : found->second;
+        const auto loadIdx = windowFlows->LoadIndexOf(value);
+        return loadIdx < flow.loads.size() ? flow.loads[loadIdx] : LaneState{};
     }
 }
 
 const LaneFlow* laneFlow(std::uint32_t slot, std::uint32_t lane, std::uint32_t waveSize) {
     auto& flows = *windowFlows;
+    flows.EnsureIndexed();
     const auto key = (static_cast<std::uint64_t>(slot) << 32u) | lane;
     if (const auto found = flows.flows.find(key); found != flows.flows.end()) return &found->second;
-    if (!flows.computing.insert(key).second) return nullptr;
+    if (std::find(flows.computing.begin(), flows.computing.end(), key) != flows.computing.end()) return nullptr;
+    flows.computing.push_back(key);
     LaneFlow flow;
+    flow.exits.resize(flows.blockCount);
+    flow.loads.resize(flows.SlotLoadCount(slot));
     const auto& blocks = flows.program->Blocks();
     constexpr int MaxPasses = 64;
     bool settled = false;
     for (int pass = 0; pass < MaxPasses && !settled; ++pass) {
         settled = true;
         for (const auto& block : blocks) {
+            const auto bid = block->Id();
             LaneState running{};
             if (block->Predecessors().empty()) {
                 running = {LaneState::Kind::Unknown, nullptr};
             } else {
                 for (const IrBlock* predecessor : block->Predecessors()) {
-                    const auto exit = flow.exits.find(predecessor);
-                    running = meetLanes(running, exit == flow.exits.end() ? LaneState{} : exit->second);
+                    running = meetLanes(running, flow.exits[predecessor->Id()]);
                 }
             }
-            for (IrValue* inst : block->Instructions()) {
-                if (inst->Opcode() == IrOpcode::LoadVectorWindow) {
-                    const IrValue* index = inst->Argument(0)->Resolve();
-                    if (!isImmediateU32(*index) || index->ImmediateU32() != slot) continue;
-                    auto& seen = flow.loads[inst];
+            for (const auto& op : flows.blockOps[bid]) {
+                if (op.slot != slot) continue;
+                if (!op.isStore) {
+                    auto& seen = flow.loads[op.loadIndex];
                     if (!(seen == running)) {
                         seen = running;
                         settled = false;
                     }
-                } else if (inst->Opcode() == IrOpcode::StoreVectorWindow) {
-                    const IrValue* index = inst->Argument(0)->Resolve();
-                    if (!isImmediateU32(*index) || index->ImmediateU32() != slot) continue;
-                    running = storedLane(inst->Argument(1), slot, lane, waveSize, flow);
+                } else {
+                    running = storedLane(op.inst->Argument(1), slot, lane, waveSize, flow);
                 }
             }
-            auto& exit = flow.exits[block.get()];
+            auto& exit = flow.exits[bid];
             if (!(exit == running)) {
                 exit = running;
                 settled = false;
             }
         }
     }
-    flows.computing.erase(key);
+    flows.computing.pop_back();
     if (!settled) {
-        for (auto& [load, state] : flow.loads) state = {LaneState::Kind::Unknown, nullptr};
+        for (auto& state : flow.loads) state = {LaneState::Kind::Unknown, nullptr};
     }
     return &(flows.flows[key] = std::move(flow));
 }
@@ -137,8 +213,8 @@ LaneState windowLoadLane(const IrValue* load, std::uint32_t lane, std::uint32_t 
     if (windowFlows == nullptr || !isImmediateU32(*index) || load->Parent() == nullptr) return {LaneState::Kind::Unknown, nullptr};
     const LaneFlow* flow = laneFlow(index->ImmediateU32(), lane, waveSize);
     if (flow == nullptr) return {LaneState::Kind::Unknown, nullptr};
-    const auto found = flow->loads.find(load);
-    return found == flow->loads.end() ? LaneState{LaneState::Kind::Unknown, nullptr} : found->second;
+    const auto loadIdx = windowFlows->LoadIndexOf(load);
+    return loadIdx < flow->loads.size() ? flow->loads[loadIdx] : LaneState{LaneState::Kind::Unknown, nullptr};
 }
 
 WindowLane windowLane(IrValue* load, std::uint32_t lane, std::uint32_t waveSize) {
@@ -168,58 +244,77 @@ IrValue& immediate(IrProgram& program, std::uint32_t value) {
     return constant;
 }
 
-std::size_t guardSpilledLanes(IrProgram& program, const std::vector<std::pair<IrValue*, std::uint32_t>>& folded, std::uint32_t waveSize) {
+std::size_t guardSpilledLanes(IrProgram& program, WindowFlows& flows, const std::vector<std::pair<IrValue*, std::uint32_t>>& folded, std::uint32_t waveSize) {
+    if (folded.empty()) return 0u;
+    flows.EnsureIndexed();
     const auto keyOf = [](std::uint32_t slot, std::uint32_t lane) { return (static_cast<std::uint64_t>(slot) << 32u) | lane; };
-    std::map<std::uint64_t, std::unordered_set<const IrValue*>> used;
+    std::map<std::uint64_t, std::size_t> keyToIndex;
+    std::vector<std::vector<std::uint8_t>> usedBits;
     std::vector<std::uint64_t> work;
     const auto use = [&](IrValue* load, std::uint32_t lane) {
-        const auto key = keyOf(load->Argument(0)->Resolve()->ImmediateU32(), lane);
-        if (!used[key].insert(load).second) return false;
+        const auto loadIdx = flows.LoadIndexOf(load);
+        if (loadIdx == InvalidLoadIndex) return false;
+        const auto loadSlot = load->Argument(0)->Resolve()->ImmediateU32();
+        const auto key = keyOf(loadSlot, lane);
+        auto [it, inserted] = keyToIndex.try_emplace(key, usedBits.size());
+        if (inserted) usedBits.emplace_back(flows.SlotLoadCount(loadSlot), 0u);
+        auto& bits = usedBits[it->second];
+        if (bits[loadIdx] != 0u) return false;
+        bits[loadIdx] = 1u;
         work.push_back(key);
         return true;
     };
     for (const auto& [load, lane] : folded) use(load, lane);
     std::unordered_map<const IrValue*, std::set<std::uint64_t>> guarded;
+    std::vector<std::uint8_t> guardedBlocks(flows.blockCount, 0u);
+    std::vector<std::uint8_t> liveIn(flows.blockCount, 0u);
     while (!work.empty()) {
         const auto key = work.back();
         work.pop_back();
         const auto slot = static_cast<std::uint32_t>(key >> 32u);
         const auto lane = static_cast<std::uint32_t>(key);
-        const auto& usedLoads = used[key];
-        std::unordered_map<const IrBlock*, bool> liveIn;
+        const auto keyIndex = keyToIndex.at(key);
+        std::fill(liveIn.begin(), liveIn.end(), 0u);
         for (bool changed = true; changed;) {
             changed = false;
             for (auto block = program.Blocks().rbegin(); block != program.Blocks().rend(); ++block) {
+                const auto bid = (*block)->Id();
                 bool live = false;
-                for (const IrBlock* successor : (*block)->Successors()) live = live || liveIn[successor];
-                for (auto inst = (*block)->Instructions().rbegin(); inst != (*block)->Instructions().rend(); ++inst) {
-                    IrValue* value = *inst;
-                    if (value->Opcode() == IrOpcode::LoadVectorWindow) {
-                        live = live || usedLoads.contains(value);
+                for (const IrBlock* successor : (*block)->Successors()) live = live || liveIn[successor->Id()] != 0u;
+                const auto& ops = flows.blockOps[bid];
+                for (auto opIt = ops.rbegin(); opIt != ops.rend(); ++opIt) {
+                    if (!opIt->isStore) {
+                        if (opIt->slot == slot) live = live || usedBits[keyIndex][opIt->loadIndex] != 0u;
                         continue;
                     }
-                    if (value->Opcode() != IrOpcode::StoreVectorWindow) continue;
-                    const IrValue* index = value->Argument(0)->Resolve();
-                    if (!isImmediateU32(*index)) {
-                        if (live) guarded[value].insert(key);
+                    if (opIt->slot == DynamicSlot) {
+                        if (live) {
+                            guarded[opIt->inst].insert(key);
+                            guardedBlocks[bid] = 1u;
+                        }
                         continue;
                     }
-                    if (index->ImmediateU32() != slot) continue;
+                    if (opIt->slot != slot) continue;
                     if (live) {
-                        if (IrValue* source = laneSource(value->Argument(1), lane, waveSize); source != nullptr && use(source, lane)) changed = true;
+                        if (IrValue* source = laneSource(opIt->inst->Argument(1), lane, waveSize); source != nullptr && use(source, lane)) changed = true;
                     }
                     live = false;
                 }
-                if (const auto found = liveIn.find(block->get()); found == liveIn.end() || found->second != live) {
-                    changed = changed || live || found != liveIn.end();
-                    liveIn[block->get()] = live;
+                const std::uint8_t nextLive = live ? 1u : 0u;
+                if (liveIn[bid] != nextLive) {
+                    liveIn[bid] = nextLive;
+                    changed = true;
                 }
             }
         }
     }
+    if (guarded.empty()) return 0u;
     std::size_t guards = 0;
+    std::vector<IrValue*> snapshot;
     for (const auto& block : program.Blocks()) {
-        for (IrValue* store : std::vector<IrValue*>(block->Instructions().begin(), block->Instructions().end())) {
+        if (guardedBlocks[block->Id()] == 0u) continue;
+        snapshot.assign(block->Instructions().begin(), block->Instructions().end());
+        for (IrValue* store : snapshot) {
             const auto found = guarded.find(store);
             if (found == guarded.end()) continue;
             IrValue& current = program.CreateValue(IrOpcode::LoadVectorWindow, IrType::U32);
@@ -235,6 +330,19 @@ std::size_t guardSpilledLanes(IrProgram& program, const std::vector<std::pair<Ir
     }
     if (guards != 0u) program.Info().usesFaultBuffer = true;
     return guards;
+}
+
+bool markVisited(std::vector<std::uint8_t>& visited, std::uint32_t id) {
+    const auto index = static_cast<std::size_t>(id);
+    if (index >= visited.size()) visited.resize(index + 1u, 0u);
+    if (visited[index] != 0u) return false;
+    visited[index] = 1u;
+    return true;
+}
+
+bool isVisited(const std::vector<std::uint8_t>& visited, std::uint32_t id) {
+    const auto index = static_cast<std::size_t>(id);
+    return index < visited.size() && visited[index] != 0u;
 }
 
 ChainResult searchChain(IrValue* value, std::uint32_t lane, std::uint32_t waveSize) {
@@ -261,32 +369,33 @@ ChainResult searchChain(IrValue* value, std::uint32_t lane, std::uint32_t waveSi
     }
 }
 
-bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t waveSize) {
-    std::queue<IrValue*> queue;
-    std::unordered_set<IrValue*> visited;
-    queue.push(source);
+bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t waveSize, bool acceptImmediates = false) {
+    std::vector<IrValue*> queue{source};
+    std::vector<std::uint8_t> visited;
 
-    while (!queue.empty()) {
-        const ChainResult chain = searchChain(queue.front(), lane, waveSize);
-        queue.pop();
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        const ChainResult chain = searchChain(queue[head], lane, waveSize);
         if (chain.write != nullptr) {
             continue;
         }
         IrValue* inst = chain.value;
+        if (acceptImmediates && isImmediateU32(*inst)) {
+            continue;
+        }
         if (!inst->IsPhi() || inst->ArgumentCount() == 0u) {
             return false;
         }
-        if (!visited.insert(inst).second) {
+        if (!markVisited(visited, inst->Id())) {
             continue;
         }
         for (std::size_t index = inst->ArgumentCount(); index-- > 0;) {
-            queue.push(inst->Argument(index));
+            queue.push_back(inst->Argument(index));
         }
     }
     return true;
 }
 
-using PhiMap = std::unordered_map<IrValue*, IrValue*>;
+using PhiMap = std::vector<IrValue*>;
 
 IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::uint32_t lane, std::uint32_t waveSize) {
     const ChainResult chain = searchChain(source, lane, waveSize);
@@ -295,18 +404,22 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
     }
 
     IrValue* inst = chain.value;
+    if (isImmediateU32(*inst)) {
+        return inst;
+    }
     if (!inst->IsPhi()) {
         throw std::runtime_error("ReadLaneEliminator::Eliminate reached a non-phi value while rewriting a lane chain");
     }
-    const auto [entry, isNew] = phiMap.try_emplace(inst);
-    if (!isNew) {
-        return entry->second;
+    const auto id = static_cast<std::size_t>(inst->Id());
+    if (id < phiMap.size() && phiMap[id] != nullptr) {
+        return phiMap[id];
     }
 
     IrBlock* block = inst->Parent();
     IrValue& phi = program.CreateValue(IrOpcode::Phi, IrType::U32);
     block->InsertInstructionBefore(inst, &phi);
-    entry->second = &phi;
+    if (id >= phiMap.size()) phiMap.resize(id + 1u, nullptr);
+    phiMap[id] = &phi;
 
     std::vector<IrValue*> arguments;
     arguments.reserve(inst->ArgumentCount());
@@ -325,8 +438,11 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
 }
 
 struct LaneValues {
-    std::unordered_set<IrValue*> values;
-    std::unordered_set<IrValue*> visited;
+    std::vector<IrValue*> writes;
+    std::vector<IrValue*> values;
+    std::vector<std::uint8_t> inValues;
+    std::vector<std::uint8_t> visited;
+    std::size_t visitedCount = 0;
     bool failed = false;
 };
 
@@ -339,8 +455,9 @@ struct LaneValues {
 void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSize, bool throughPhi, LaneValues& out) {
     if (out.failed) return;
     value = value->Resolve();
-    if (!out.visited.insert(value).second) return;
-    if (out.visited.size() > 4096u) {
+    if (!markVisited(out.visited, value->Id())) return;
+    ++out.visitedCount;
+    if (out.visitedCount > 4096u) {
         out.failed = true;
         return;
     }
@@ -352,7 +469,9 @@ void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSiz
             return;
         }
         if (selector->ImmediateU32() % waveSize == lane) {
-            out.values.insert(value->Argument(0)->Resolve());
+            IrValue* stored = value->Argument(0)->Resolve();
+            out.writes.push_back(value);
+            if (markVisited(out.inValues, stored->Id())) out.values.push_back(stored);
             return;
         }
         collectLaneValues(value->Argument(2), lane, waveSize, throughPhi, out);
@@ -374,39 +493,52 @@ void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSiz
 
 bool dependsOn(IrValue* value, IrValue* target) {
     std::vector<IrValue*> pending{value};
-    std::unordered_set<IrValue*> visited;
+    std::vector<std::uint8_t> visited;
+    std::size_t visitedCount = 0;
     while (!pending.empty()) {
         IrValue* current = pending.back()->Resolve();
         pending.pop_back();
         if (current == target) return true;
-        if (!visited.insert(current).second || visited.size() > 65536u) continue;
+        if (!markVisited(visited, current->Id())) continue;
+        ++visitedCount;
+        if (visitedCount > 65536u) continue;
         for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
     }
     return false;
 }
 
-IrValue* uniqueLaneValue(IrValue* read, std::unordered_set<IrValue*> candidates) {
-    std::unordered_set<IrValue*> expanded;
+IrValue* uniqueLaneValue(IrValue* read, std::vector<IrValue*> candidates, std::vector<std::uint8_t> inCandidates) {
+    std::vector<std::uint8_t> expanded;
+    std::vector<IrValue*> operands;
     for (bool changed = true; changed;) {
         changed = false;
-        for (IrValue* candidate : std::vector<IrValue*>(candidates.begin(), candidates.end())) {
-            if (!candidate->IsPhi() || !expanded.insert(candidate).second) continue;
-            std::vector<IrValue*> operands;
-            bool closed = true;
+        const std::size_t snapshotSize = candidates.size();
+        for (std::size_t pos = 0; pos < snapshotSize; ++pos) {
+            IrValue* candidate = candidates[pos];
+            if (candidate == nullptr || !candidate->IsPhi() || !markVisited(expanded, candidate->Id())) continue;
+            operands.clear();
             for (std::size_t index = 0; index < candidate->ArgumentCount(); index++) {
                 IrValue* operand = candidate->Argument(index)->Resolve();
-                if (operand == read || operand == candidate || expanded.contains(operand)) continue;
+                if (operand == read || operand == candidate || isVisited(expanded, operand->Id())) continue;
                 operands.push_back(operand);
             }
-            if (operands.empty()) closed = false;
-            if (!closed) continue;
-            candidates.erase(candidate);
-            for (IrValue* operand : operands) candidates.insert(operand);
+            if (operands.empty()) continue;
+            candidates[pos] = nullptr;
+            const auto cid = static_cast<std::size_t>(candidate->Id());
+            if (cid < inCandidates.size()) inCandidates[cid] = 0u;
+            for (IrValue* operand : operands) {
+                if (markVisited(inCandidates, operand->Id())) candidates.push_back(operand);
+            }
             changed = true;
         }
     }
-    candidates.erase(read);
-    return candidates.size() == 1u ? *candidates.begin() : nullptr;
+    IrValue* unique = nullptr;
+    for (IrValue* candidate : candidates) {
+        if (candidate == nullptr || candidate == read) continue;
+        if (unique != nullptr) return nullptr;
+        unique = candidate;
+    }
+    return unique;
 }
 
 bool dominates(IrProgram& program, const IrBlock* dominator, const IrBlock* block) {
@@ -415,16 +547,65 @@ bool dominates(IrProgram& program, const IrBlock* dominator, const IrBlock* bloc
     IrBlock* entry = program.BlockOrder().front();
     if (entry == dominator) return true;
     std::vector<IrBlock*> pending{entry};
-    std::unordered_set<const IrBlock*> visited{entry, dominator};
+    std::vector<std::uint8_t> visited;
+    markVisited(visited, entry->Id());
+    markVisited(visited, dominator->Id());
     while (!pending.empty()) {
         IrBlock* current = pending.back();
         pending.pop_back();
         if (current == block) return false;
         for (IrBlock* successor : current->Successors()) {
-            if (visited.insert(successor).second) pending.push_back(successor);
+            if (markVisited(visited, successor->Id())) pending.push_back(successor);
         }
     }
     return true;
+}
+
+bool reaches(const IrValue* from, const IrValue* target, const std::vector<IrValue*>& barriers) {
+    std::vector<const IrBlock*> pending;
+    std::vector<std::uint8_t> visited;
+    const auto scan = [&](const IrBlock* block, bool started) {
+        for (const IrValue* instruction : block->Instructions()) {
+            if (!started) {
+                started = instruction == from;
+                continue;
+            }
+            if (instruction == target) return true;
+            if (std::ranges::find(barriers, instruction) != barriers.end()) return false;
+        }
+        for (const IrBlock* successor : block->Successors()) {
+            if (markVisited(visited, successor->Id())) pending.push_back(successor);
+        }
+        return false;
+    };
+    if (scan(from->Parent(), false)) return true;
+    while (!pending.empty()) {
+        const IrBlock* block = pending.back();
+        pending.pop_back();
+        if (scan(block, true)) return true;
+    }
+    return false;
+}
+
+bool isLoadedFromUserData(const IrValue* value) {
+    std::vector<const IrValue*> pending{value};
+    std::vector<std::uint8_t> visited;
+    while (!pending.empty()) {
+        const IrValue* current = pending.back()->Resolve();
+        pending.pop_back();
+        if (current->HasImmediate() || current->Opcode() == IrOpcode::GetUserData || !markVisited(visited, current->Id())) continue;
+        if (current->Opcode() != IrOpcode::LoadAddressU32 && !Detail::IsDescriptorHandle(current->Opcode()) && !Detail::IsRuntimeUniformOp(current->Opcode())) return false;
+        for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
+    }
+    return true;
+}
+
+bool isRecomputedAfterWrite(IrValue* stored, const IrValue* read, const std::vector<IrValue*>& writes) {
+    if (stored->Parent() == nullptr || isLoadedFromUserData(stored)) return false;
+    if (std::ranges::none_of(writes, [&](const IrValue* write) { return reaches(write, stored, {}); })) return false;
+    std::vector<IrValue*> barriers{stored};
+    std::ranges::copy_if(writes, std::back_inserter(barriers), [&](const IrValue* write) { return write->Argument(0)->Resolve() == stored; });
+    return reaches(stored, read, barriers);
 }
 
 class LaneValueAtBlocks {
@@ -446,13 +627,15 @@ public:
             available = dominates(program, value->Parent(), block);
         }
         if (available) return value;
-        if (const auto found = values.find(block); found != values.end()) return found->second;
-        if (block->Predecessors().empty()) return values[block] = Undefined();
+        const auto bid = static_cast<std::size_t>(block->Id());
+        if (bid < values.size() && values[bid] != nullptr) return values[bid];
+        if (bid >= values.size()) values.resize(bid + 1u, nullptr);
+        if (block->Predecessors().empty()) return values[bid] = Undefined();
         IrValue& phi = program.CreateValue(IrOpcode::Phi, IrType::U32);
         const auto firstNonPhi = std::ranges::find_if(block->Instructions(), [](const IrValue* instruction) { return !instruction->IsPhi(); });
         if (firstNonPhi == block->Instructions().end()) block->AppendInstruction(&phi);
         else block->InsertInstructionBefore(*firstNonPhi, &phi);
-        values[block] = &phi;
+        values[bid] = &phi;
         const std::vector<IrBlock*> predecessors = block->Predecessors();
         for (IrBlock* predecessor : predecessors) phi.AddPhiOperand(predecessor, At(predecessor));
         return &phi;
@@ -473,7 +656,7 @@ private:
     IrProgram& program;
     IrValue* value;
     IrValue* undefined = nullptr;
-    std::unordered_map<const IrBlock*, IrValue*> values;
+    std::vector<IrValue*> values;
 };
 
 }
@@ -548,13 +731,15 @@ ElectionMatch matchElection(IrValue* selector) {
 
 bool singleBallotMask(IrValue* value, IrValue*& ballot) {
     std::vector<IrValue*> pending{value};
-    std::unordered_set<IrValue*> visited;
+    std::vector<std::uint8_t> visited;
+    std::size_t visitedCount = 0;
     ballot = nullptr;
     while (!pending.empty()) {
         IrValue* current = pending.back()->Resolve();
         pending.pop_back();
-        if (!visited.insert(current).second) continue;
-        if (visited.size() > 256u) return false;
+        if (!markVisited(visited, current->Id())) continue;
+        ++visitedCount;
+        if (visitedCount > 256u) return false;
         switch (current->Opcode()) {
         case IrOpcode::Ballot:
             if (ballot != nullptr && ballot != current) return false;
@@ -685,6 +870,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                     if (singleBallotMask(election.maskLo, ballotLo) && ballotLo->Parent() == inst->Parent() && (election.maskHi == nullptr || (singleBallotMask(election.maskHi, ballotHi) && ballotHi == ballotLo))) {
                         IrValue& rfl = buildElectionReadFirstLane(program, block.get(), inst, election, waveSize);
                         inst->ReplaceUsesWith(&rfl, true);
+                        flows.MarkMutated();
                         stats.rewrittenReads++;
                     }
                     }
@@ -697,6 +883,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
             if (chain.write != nullptr) {
                 if (chain.value->Opcode() == IrOpcode::LoadVectorWindow) folded.emplace_back(chain.value, lane);
                 inst->ReplaceUsesWith(chain.scalar, true);
+                flows.MarkMutated();
                 stats.rewrittenReads++;
                 continue;
             }
@@ -704,11 +891,15 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                 LaneValues values;
                 collectLaneValues(inst->Argument(0), lane, waveSize, false, values);
                 if (values.failed || values.values.empty()) continue;
-                if (IrValue* unique = uniqueLaneValue(inst, values.values); unique != nullptr && !dependsOn(unique, inst)) {
+                IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues));
+                if (unique == nullptr || dependsOn(unique, inst)) continue;
+                if (!isRecomputedAfterWrite(unique, inst, values.writes)) {
                     inst->ReplaceUsesWith(LaneValueAtBlocks(program, unique).At(inst->Parent(), inst), true);
+                    flows.MarkMutated();
                     stats.rewrittenReads++;
+                    continue;
                 }
-                continue;
+                if (!isPossibleToEliminate(chain.value, lane, waveSize, true)) continue;
             }
 
             PhiMap phiMap;
@@ -716,10 +907,11 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
             IrValue* real = getRealValue(program, phiMap, chain.value, lane, waveSize);
             flows.folded = nullptr;
             inst->ReplaceUsesWith(real, true);
+            flows.MarkMutated();
             stats.rewrittenReads++;
         }
     }
-    stats.guardedStores = static_cast<std::uint32_t>(guardSpilledLanes(program, folded, waveSize));
+    stats.guardedStores = static_cast<std::uint32_t>(guardSpilledLanes(program, flows, folded, waveSize));
     return stats;
 }
 

@@ -9,9 +9,10 @@ if(BUILD_TESTING)
     target_link_libraries(guest_fios2_tests PRIVATE libSceFios2 libkernel libc)
     configure_windows_unwind(guest_fios2_tests)
     add_test(NAME guest_fios2 COMMAND guest_fios2_tests)
-    set_tests_properties(guest_fios2 PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_fios2_overlay_reads COMMAND guest_fios2_tests --overlay-reads)
+    set_tests_properties(guest_fios2 guest_fios2_overlay_reads PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_fios2 PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_fios2 guest_fios2_overlay_reads PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 
@@ -90,6 +91,19 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 
+    add_test_executable(guest_fios2_operation_results_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2OperationResults.cpp)
+    target_include_directories(guest_fios2_operation_results_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fios2_operation_results_tests PRIVATE libSceFios2 libkernel libc)
+    configure_windows_unwind(guest_fios2_operation_results_tests)
+    foreach(operation IN ITEMS sync-wait unknown end-of-file)
+        add_test(NAME guest_fios2_operation_results_${operation} COMMAND guest_fios2_operation_results_tests ${operation})
+        set_tests_properties(guest_fios2_operation_results_${operation} PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(guest_fios2_operation_results_${operation} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
+        endif()
+    endforeach()
+
     add_test_executable(guest_fios2_iofilter_cache_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2IOFilterCacheBounds.cpp)
     target_include_directories(guest_fios2_iofilter_cache_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_fios2_iofilter_cache_bounds_tests PRIVATE libSceFios2 libkernel libc)
@@ -98,6 +112,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_fios2_iofilter_cache_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_fios2_iofilter_cache_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
+    endif()
+
+    add_test_executable(guest_fios2_psarc_dearchiver_guest_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2PsarcDearchiverGuestPointers.cpp)
+    target_include_directories(guest_fios2_psarc_dearchiver_guest_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fios2_psarc_dearchiver_guest_pointers_tests PRIVATE libSceFios2 libkernel libc)
+    configure_windows_unwind(guest_fios2_psarc_dearchiver_guest_pointers_tests)
+    add_test(NAME guest_fios2_psarc_dearchiver_guest_pointers COMMAND guest_fios2_psarc_dearchiver_guest_pointers_tests)
+    set_tests_properties(guest_fios2_psarc_dearchiver_guest_pointers PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_fios2_psarc_dearchiver_guest_pointers PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 
@@ -111,6 +136,19 @@ if(BUILD_TESTING)
         set_tests_properties(guest_fios2_queue_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
+
+    add_test_executable(guest_fios2_pending_operations_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2PendingOperations.cpp)
+    target_include_directories(guest_fios2_pending_operations_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fios2_pending_operations_tests PRIVATE libSceFios2 libkernel libc)
+    configure_windows_unwind(guest_fios2_pending_operations_tests)
+    foreach(operation IN ITEMS poll endless sync-callback delete cancel mutual)
+        add_test(NAME guest_fios2_pending_operations_${operation} COMMAND guest_fios2_pending_operations_tests ${operation})
+        set_tests_properties(guest_fios2_pending_operations_${operation} PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(guest_fios2_pending_operations_${operation} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
+        endif()
+    endforeach()
 
     add_test_executable(guest_fios2_init_queue_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2InitQueueBounds.cpp)
     target_include_directories(guest_fios2_init_queue_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})

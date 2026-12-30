@@ -1,10 +1,18 @@
 if(BUILD_TESTING)
+    add_test_executable(time_scale_config_tests ${LIBS_INCLUDE_DIR}/tests/TimeScaleConfig.cpp)
+    target_include_directories(time_scale_config_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(time_scale_config_tests)
+    add_test(NAME time_scale_config COMMAND time_scale_config_tests)
+    set_tests_properties(time_scale_config PROPERTIES TIMEOUT 20)
+
     add_test(NAME guest_process_time_rdtsc_delayed COMMAND guest_process_time_tests rdtsc delayed)
     add_test(NAME guest_process_time_rdtsc_scaled_delayed COMMAND guest_process_time_tests rdtsc delayed)
-    set_tests_properties(guest_process_time_rdtsc_delayed guest_process_time_rdtsc_scaled_delayed PROPERTIES TIMEOUT 10)
+    add_test(NAME guest_process_time_rdtsc_invalid_scale COMMAND guest_process_time_tests rdtsc)
+    set_tests_properties(guest_process_time_rdtsc_delayed guest_process_time_rdtsc_scaled_delayed guest_process_time_rdtsc_invalid_scale PROPERTIES TIMEOUT 10)
     set_tests_properties(guest_process_time_rdtsc_scaled_delayed PROPERTIES ENVIRONMENT "APS5_TIME_SCALE=0.5")
+    set_tests_properties(guest_process_time_rdtsc_invalid_scale PROPERTIES ENVIRONMENT "APS5_TIME_SCALE=inf")
     if(WIN32)
-        set_tests_properties(guest_process_time_rdtsc_delayed guest_process_time_rdtsc_scaled_delayed PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_process_time_rdtsc_delayed guest_process_time_rdtsc_scaled_delayed guest_process_time_rdtsc_invalid_scale PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 endif()

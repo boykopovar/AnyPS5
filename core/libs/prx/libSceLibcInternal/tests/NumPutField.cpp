@@ -60,6 +60,20 @@ bool ThrowsInvalidArgument(Function function) {
     return false;
 }
 
+template <typename Function>
+bool ThrowsGuestFault(Function function, const char* name) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+constexpr const char* IputName = "_ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_IputES3_RSt8ios_basecPcm_nid_postfix";
+constexpr const char* PutName = "_ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE4_PutES3_PKwm_nid_postfix";
+
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
 void APS5_VABI TestFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
@@ -194,7 +208,7 @@ void CheckIputFailure() {
     ios.width = 0;
     out = IntegerPut(nullptr, GuestLocale::OutputIterator{false, nullptr}, &ios, '.', digits, 2);
     Require(out.failed && out.buffer == nullptr, "_Iput through a null streambuf fails");
-    Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, '.', digits, 2); }), "_Iput rejects a null stream");
+    Require(ThrowsGuestFault([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, '.', digits, 2); }, IputName), "_Iput faults on a null stream");
 }
 
 using Rep = GuestLocale::OutputIterator (APS5_VABI*)(const GuestLocale::Facet*, GuestLocale::OutputIterator, std::uint16_t, std::size_t);
@@ -240,6 +254,28 @@ void CheckWidePut() {
     auto full = MakeWide(3);
     out = WidePut(nullptr, GuestLocale::OutputIterator{false, &full.buffer}, reinterpret_cast<const std::uint16_t*>(hello.data()), hello.size());
     Require(out.failed && full.accepted == u"hél" && full.offered == static_cast<int>(hello.size()), "_Put marks the iterator failed and keeps offering");
+}
+
+void CheckNarrowRepAndPut() {
+    const auto rep = _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_RepES3_cm_nid_postfix;
+    const auto put = _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_PKcm_nid_postfix;
+    auto stream = MakeNarrow(1000);
+    GuestLocale::OutputIterator out = rep(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, '*', 3);
+    Require(!out.failed && out.buffer == &stream.buffer && stream.accepted == "***", "narrow _Rep writes the character count times");
+    out = rep(nullptr, out, 'x', 0);
+    out = put(nullptr, out, nullptr, 0);
+    Require(!out.failed && stream.offered == 3, "narrow _Rep and _Put with a zero count write nothing");
+    std::string many(700, '\0');
+    for (std::size_t index = 0; index < many.size(); ++index) many[index] = static_cast<char>(index % 251);
+    stream.accepted.clear();
+    out = put(nullptr, out, many.data(), many.size());
+    Require(!out.failed && stream.accepted == many, "narrow _Put keeps a long run in order");
+    auto full = MakeNarrow(2);
+    out = put(nullptr, GuestLocale::OutputIterator{false, &full.buffer}, "abcd", 4);
+    Require(out.failed && full.accepted == "ab" && full.offered == 4, "narrow _Put marks the iterator failed");
+    Require(ThrowsGuestFault([&] { put(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, 1); },
+        "_ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_PKcm_nid_postfix"),
+        "narrow _Put rejects null characters");
 }
 
 void CheckGuardedGuestPointers() {
@@ -309,18 +345,18 @@ void CheckGuardedGuestPointers() {
     validStream.locale = &_ZSt21_sceLibcClassicLocale_nid_postfix;
 
     errno = 61;
-    Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, reinterpret_cast<GuestLocale::IosBase*>(pages.Guard()), ' ', digits, 2); }),
+    Require(ThrowsGuestFault([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, reinterpret_cast<GuestLocale::IosBase*>(pages.Guard()), ' ', digits, 2); }, IputName),
         "_Iput rejects guard stream");
-    Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, roStream, ' ', digits, 2); }),
+    Require(ThrowsGuestFault([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, roStream, ' ', digits, 2); }, IputName),
         "_Iput rejects read-only stream");
-    Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &badLocaleStream, ' ', digits, 2); }),
+    Require(ThrowsGuestFault([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &badLocaleStream, ' ', digits, 2); }, IputName),
         "_Iput rejects guard stream locale pointer");
-    Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), 2); }),
+    Require(ThrowsGuestFault([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), 2); }, IputName),
         "_Iput rejects guard digits");
-    Require(ThrowsInvalidArgument([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), std::size_t{1} << 40); }),
+    Require(ThrowsGuestFault([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), std::size_t{1} << 40); }, IputName),
         "_Iput rejects huge unreadable digits without OOM");
 
-    Require(Throws([&] { WidePut(nullptr, GuestLocale::OutputIterator{false, &wide.buffer}, reinterpret_cast<const std::uint16_t*>(pages.Guard()), 4); }),
+    Require(ThrowsGuestFault([&] { WidePut(nullptr, GuestLocale::OutputIterator{false, &wide.buffer}, reinterpret_cast<const std::uint16_t*>(pages.Guard()), 4); }, PutName),
         "_Put rejects guard wide elements");
 
     Require(Throws([&] { _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(
@@ -370,6 +406,7 @@ int main() {
     CheckIputFailure();
     CheckWideRep();
     CheckWidePut();
+    CheckNarrowRepAndPut();
     std::puts("num_put field checks passed");
     return 0;
 }

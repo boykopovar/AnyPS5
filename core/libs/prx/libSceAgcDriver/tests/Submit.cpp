@@ -28,6 +28,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -180,6 +181,17 @@ void testChainedIndirectBuffers() {
     Packet chainPacket{chain.front().data(), static_cast<std::uint32_t>(chain.front().size()), 0, {}};
     check(sceAgcDriverSubmitDcb(&chainPacket) == 0, "a chain of 2000 indirect buffers was rejected as nesting");
     AgcDriverWaitIdle_nid_postfix();
+}
+
+void testNullChainedIndirectBuffer() {
+    std::array<std::uint32_t, 4> link{0xc0023f00u, 0u, 0u, 4u | (1u << 20u)};
+    Packet packet{link.data(), static_cast<std::uint32_t>(link.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a null chained indirect buffer was rejected");
+    AgcDriverWaitIdle_nid_postfix();
+    std::array<std::uint32_t, 4> predicated{0xc0023f01u, 0u, 0u, 4u | (1u << 20u)};
+    Packet predicatedPacket{predicated.data(), static_cast<std::uint32_t>(predicated.size()), 0, {}};
+    const auto message = expectFailure([&] { sceAgcDriverSubmitDcb(&predicatedPacket); });
+    check(message.find("predicated command buffer chains are not implemented") != std::string::npos, "a predicated null chained indirect buffer was not rejected as a predicated chain");
 }
 
 void testReadOnlyResummarize() {
@@ -1159,11 +1171,16 @@ void testRegisteredFastLaunchWorkgroupVertex() {
         {0x2d5u, 0x00482030u}, {0x1ffu, 32u}, {0x2ceu, 32u}, {0x2d3u, 64u}, {0x29bu, 2u}, {0x2abu, 4u},
     }};
     auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto settle = [] {
+        while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0}) std::this_thread::yield();
+    };
     const std::array<ShaderRegister, 2> strip{{{0x242u, 6u}, {0x25bu, 0x201u}}};
     AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, context, strip);
+    settle();
     const auto prepared = driver.PreparedEntryHashes(&header.shader);
     const std::array<ShaderRegister, 2> primitive{{{0x242u, 1u}, {0x25bu, 0x201u}}};
     AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, context, primitive);
+    settle();
     check(driver.PreparedEntryHashes(&header.shader) == prepared, "a registered fast-launch program resolved with a triangle strip was not prepared as for a point list");
 }
 
@@ -1399,6 +1416,7 @@ int main(int argc, char** argv) {
         testThreadDimensionGroups();
         testSelfReferencingIndirectBuffer();
         testChainedIndirectBuffers();
+    testNullChainedIndirectBuffer();
         testClearState();
         testSubmissions();
         testEndOfPipeInterrupts();

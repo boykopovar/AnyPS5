@@ -221,6 +221,10 @@ int main() {
     REQUIRE(sceFiosFHTell(fh) == 5512);
     REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size()), 123) == static_cast<SceFiosSize>(slice.size()));
     REQUIRE(std::memcmp(slice.data(), bigPayload.data() + 123, slice.size()) == 0);
+    const auto archivedEnd = static_cast<SceFiosOffset>(bigPayload.size());
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), 1, archivedEnd) == 0);
+    REQUIRE(sceFiosOpSyncWait(sceFiosFHPread(nullptr, fh, slice.data(), 1, archivedEnd)) == SCE_FIOS_ERROR_EOF);
+    REQUIRE(sceFiosOpSyncWait(sceFiosFileRead(nullptr, "/pak/assets/mesh.bin", slice.data(), 1, archivedEnd)) == SCE_FIOS_ERROR_EOF);
     REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
 
     SceFiosDH dh = 0;
@@ -330,7 +334,7 @@ int main() {
     callbackAttr.pCallbackContext = &callbackContext;
     SceFiosSize outerSize = 0;
     const SceFiosOp callbackOp = sceFiosArchiveGetMountBufferSize(&callbackAttr, psarc1.c_str(), &outerSize);
-    REQUIRE(callbackOp > 0 && sceFiosOpSyncWait(callbackOp) == mountSize);
+    REQUIRE(callbackOp > 0 && sceFiosOpSyncWaitForIO(callbackOp) == mountSize);
     REQUIRE(outerSize == mountSize && callbackContext.size == mountSize);
 
     const std::string corrupt = corruptPath.generic_string();

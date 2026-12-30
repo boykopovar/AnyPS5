@@ -21,18 +21,18 @@ constexpr std::size_t ValueWordOffset = 0x8;
 constexpr std::size_t ValuePayloadOffset = 0x10;
 constexpr std::uint32_t ValueMaxType = 3;
 
-void ReadGuestBytes(void* destination, const void* source, const std::size_t bytes, const char* error) {
+void ReadGuestBytes(void* destination, const void* source, const std::size_t bytes, const char* function) {
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(error);
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
-void WriteGuestBytes(void* destination, const void* source, const std::size_t bytes, const char* error) {
+void WriteGuestBytes(void* destination, const void* source, const std::size_t bytes, const char* function) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(error);
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 std::size_t ParserInterfaceObjectBytes(const void* object) {
@@ -43,12 +43,15 @@ std::size_t ParserInterfaceObjectBytes(const void* object) {
     }
 }
 
-void CopyParserInterface(void* self, const void* source) {
-    if (self == nullptr || source == nullptr) throw std::invalid_argument("sceMetadataReaderWriter::ParserInterface: null object");
+void CopyParserInterface(void* self, const void* source, const char* function) {
+    if (self == nullptr || source == nullptr) GuestFault_nid_no_patch(function);
     const std::size_t bytes = std::min({ParserInterfaceBytes, ParserInterfaceObjectBytes(self), ParserInterfaceObjectBytes(source)});
     std::byte copy[ParserInterfaceBytes] {};
-    ReadGuestBytes(copy, source, bytes, "sceMetadataReaderWriter::ParserInterface: unreadable source");
-    WriteGuestBytes(self, copy, bytes, "sceMetadataReaderWriter::ParserInterface: unwritable destination");
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(copy, source, bytes);
+    const bool written = read && GuestCopyOut_nid_no_patch(self, copy, bytes);
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(function);
 }
 
 } // namespace
@@ -86,11 +89,11 @@ int APS5_VABI _ZN23sceMetadataReaderWriter13writeMetadataERKSsRKNS_8MetadataEjPS
 }
 
 void APS5_VABI _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(void* self, const void* source) {
-    CopyParserInterface(self, source);
+    CopyParserInterface(self, source, __func__);
 }
 
 void APS5_VABI _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(void* self, const void* source) {
-    CopyParserInterface(self, source);
+    CopyParserInterface(self, source, __func__);
 }
 
 int APS5_VABI _ZN23sceMetadataReaderWriter16extractThumbnailERKSsjRNS_9ThumbnailE() {
@@ -124,20 +127,20 @@ int APS5_VABI _ZN23sceMetadataReaderWriter23registerParserInterfaceEjRKNS_15Pars
 }
 
 void* APS5_VABI _ZN23sceMetadataReaderWriter5ValueaSERS0_(void* self, const void* source) {
-    if (self == nullptr || source == nullptr) throw std::invalid_argument("sceMetadataReaderWriter::Value::operator=: null value");
+    if (self == nullptr || source == nullptr) GuestFault_nid_no_patch(__func__);
     auto* destination = static_cast<std::byte*>(self);
     const auto* origin = static_cast<const std::byte*>(source);
     std::uint32_t type = 0;
     std::uint64_t word = 0;
     std::uint64_t payload = 0;
-    ReadGuestBytes(&type, origin + ValueTypeOffset, sizeof(type), "sceMetadataReaderWriter::Value::operator=: unreadable type");
-    ReadGuestBytes(&word, origin + ValueWordOffset, sizeof(word), "sceMetadataReaderWriter::Value::operator=: unreadable word");
+    ReadGuestBytes(&type, origin + ValueTypeOffset, sizeof(type), __func__);
+    ReadGuestBytes(&word, origin + ValueWordOffset, sizeof(word), __func__);
     const bool hasPayload = type <= ValueMaxType;
-    if (hasPayload) ReadGuestBytes(&payload, origin + ValuePayloadOffset, sizeof(payload), "sceMetadataReaderWriter::Value::operator=: unreadable payload");
-    WriteGuestBytes(destination + ValueTypeOffset, &type, sizeof(type), "sceMetadataReaderWriter::Value::operator=: unwritable type");
-    WriteGuestBytes(destination + ValueWordOffset, &word, sizeof(word), "sceMetadataReaderWriter::Value::operator=: unwritable word");
+    if (hasPayload) ReadGuestBytes(&payload, origin + ValuePayloadOffset, sizeof(payload), __func__);
+    WriteGuestBytes(destination + ValueTypeOffset, &type, sizeof(type), __func__);
+    WriteGuestBytes(destination + ValueWordOffset, &word, sizeof(word), __func__);
     if (!hasPayload) return self;
-    WriteGuestBytes(destination + ValuePayloadOffset, &payload, sizeof(payload), "sceMetadataReaderWriter::Value::operator=: unwritable payload");
+    WriteGuestBytes(destination + ValuePayloadOffset, &payload, sizeof(payload), __func__);
     return self;
 }
 
@@ -242,13 +245,13 @@ int APS5_VABI _ZN23sceMetadataReaderWriter8finalizeEv() {
 }
 
 int APS5_VABI _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(const void* self) {
-    if (self == nullptr) throw std::invalid_argument("sceMetadataReaderWriter::Metadata::getFieldCount: null object");
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     std::uint64_t fields = 0;
-    ReadGuestBytes(&fields, static_cast<const std::byte*>(self) + MetadataFieldsOffset, sizeof(fields), "sceMetadataReaderWriter::Metadata::getFieldCount: unreadable field container");
+    ReadGuestBytes(&fields, static_cast<const std::byte*>(self) + MetadataFieldsOffset, sizeof(fields), __func__);
     if (fields == 0) return 0;
-    if (fields > UINTPTR_MAX - MetadataFieldCountOffset) throw std::invalid_argument("sceMetadataReaderWriter::Metadata::getFieldCount: field container address overflows");
+    if (fields > UINTPTR_MAX - MetadataFieldCountOffset) GuestFault_nid_no_patch(__func__);
     std::uint32_t count = 0;
-    ReadGuestBytes(&count, reinterpret_cast<const std::byte*>(fields) + MetadataFieldCountOffset, sizeof(count), "sceMetadataReaderWriter::Metadata::getFieldCount: unreadable field count");
+    ReadGuestBytes(&count, reinterpret_cast<const std::byte*>(fields) + MetadataFieldCountOffset, sizeof(count), __func__);
     return static_cast<int>(count);
 }
 

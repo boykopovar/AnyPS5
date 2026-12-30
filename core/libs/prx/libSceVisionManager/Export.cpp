@@ -121,8 +121,8 @@ int APS5_VABI sceVisionManagerGetRegisterUserDataSize(std::uint64_t version, std
     if (version == RegisterUserDataVersion) value = 0x2200;
     else if (version == LibraryVersion) value = 0x79e0;
     else return ErrorInvalidArgument;
-    if (size == nullptr) return ErrorInvalidArgument;
-    return CopyOut(size, &value, sizeof(value)) ? 0 : ErrorInvalidArgument;
+    if (!CopyOut(size, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVisionManagerGetRegisterUserDataVersion(void* argument1, void* argument2, void* argument3) {
@@ -185,16 +185,12 @@ int APS5_VABI sceVisionManagerGetStoreCameraImgYPtr() {
 }
 
 int APS5_VABI sceVisionManagerGetWorkingMemorySize(std::uint32_t* first, std::uint32_t* second, std::uint32_t* third) {
-    if (first == nullptr || second == nullptr || third == nullptr) return ErrorInvalidArgument;
-    if (!CanWrite(first, sizeof(*first)) || !CanWrite(second, sizeof(*second)) || !CanWrite(third, sizeof(*third)))
-        return ErrorInvalidArgument;
     const std::uint32_t valFirst = 0;
     const std::uint32_t valSecond = 0x1600000;
     const std::uint32_t valThird = 0x4200000;
-    const bool copiedFirst = CopyOut(first, &valFirst, sizeof(valFirst));
-    const bool copiedSecond = CopyOut(second, &valSecond, sizeof(valSecond));
-    const bool copiedThird = CopyOut(third, &valThird, sizeof(valThird));
-    if (!copiedFirst || !copiedSecond || !copiedThird) return ErrorInvalidArgument;
+    if (!CopyOut(first, &valFirst, sizeof(valFirst))) GuestFault_nid_no_patch(__func__);
+    if (!CopyOut(second, &valSecond, sizeof(valSecond))) GuestFault_nid_no_patch(__func__);
+    if (!CopyOut(third, &valThird, sizeof(valThird))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

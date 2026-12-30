@@ -141,6 +141,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
 
+    def test_missing_license_error_names_the_license_file(self):
+        self.fixture()
+        license_file = self.root / "LICENSE"
+        license_file.write_bytes(b"")
+        result = self.run_tool("--root", self.root)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("Missing project license", result.stderr)
+        self.assertIn(str(license_file.resolve()), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_comments_raw_strings_and_digit_separators_do_not_create_false_includes(self):
         directory = self.fixture()
         (directory / "Api.hpp").write_bytes(

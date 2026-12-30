@@ -1,7 +1,9 @@
 #include "prx/libSceXml/src/SaxParser.hpp"
 
 #include "prx/libSceXml/src/AttributeList.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -97,9 +99,29 @@ struct ParserState {
     DocumentState document;
 };
 
-ParserState* StateOf(const XmlHandle* self) {
+void* LoadHandleImpl(const XmlHandle* self, const char* function) {
+    XmlHandle local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, self, sizeof(local));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": reading an unreadable object");
+    return local.impl;
+}
+
+void StoreHandleImpl(XmlHandle* self, void* impl, const char* function) {
+    const XmlHandle local{impl};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(self, &local, sizeof(local));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": writing to an unwritable object");
+}
+
+ParserState* StateOf(void* impl, const char* function) {
     ParserState* state = nullptr;
-    std::memcpy(&state, self->impl, sizeof(state));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&state, impl, sizeof(state));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": reading an unreadable parser block");
     return state;
 }
 
@@ -393,13 +415,19 @@ bool CallCharacters(ParserState* state, std::string_view text) {
 
 int ParserInitialize(XmlHandle* self, const XmlHandle* initializer) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::initialize: null object");
-    if (self->impl != nullptr) return AlreadyInitialized;
-    if (initializer == nullptr || initializer->impl == nullptr) return ErrorNotInitialized;
-    const auto* parameter = static_cast<const XmlInitParameter*>(initializer->impl);
-    if (parameter->allocator == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::initialize: null allocator");
+    if (LoadHandleImpl(self, "sce::Xml::Sax::Parser::initialize") != nullptr) return AlreadyInitialized;
+    if (initializer == nullptr) return ErrorNotInitialized;
+    void* initImpl = LoadHandleImpl(initializer, "sce::Xml::Sax::Parser::initialize");
+    if (initImpl == nullptr) return ErrorNotInitialized;
+    XmlInitParameter parameter{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&parameter, initImpl, sizeof(parameter));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error("sce::Xml::Sax::Parser::initialize: reading an unreadable initializer");
+    if (parameter.allocator == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::initialize: null allocator");
     auto state = std::make_unique<ParserState>();
-    state->allocator = parameter->allocator;
-    state->allocatorData = parameter->userData;
+    state->allocator = parameter.allocator;
+    state->allocatorData = parameter.userData;
     state->initializer = initializer;
     state->implBlock = Allocate(state.get(), ImplSize);
     if (state->implBlock == nullptr) return ErrorNoMemory;
@@ -411,34 +439,53 @@ int ParserInitialize(XmlHandle* self, const XmlHandle* initializer) {
     state->coreBlock = Allocate(state.get(), CoreSize);
     if (state->coreBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: a failure of the third allocation leaves a partial engine that is not measured");
     ParserState* owned = state.release();
-    std::memcpy(owned->implBlock, &owned, sizeof(owned));
-    self->impl = owned->implBlock;
+    const int writeErrno = errno;
+    const bool wroteBlock = GuestCopyOut_nid_no_patch(owned->implBlock, &owned, sizeof(owned));
+    errno = writeErrno;
+    if (!wroteBlock) {
+        Deallocate(owned, owned->coreBlock);
+        Deallocate(owned, owned->engineBlock);
+        Deallocate(owned, owned->implBlock);
+        delete owned;
+        throw std::logic_error("sce::Xml::Sax::Parser::initialize: writing to an unwritable parser block");
+    }
+    try {
+        StoreHandleImpl(self, owned->implBlock, "sce::Xml::Sax::Parser::initialize");
+    } catch (...) {
+        Deallocate(owned, owned->coreBlock);
+        Deallocate(owned, owned->engineBlock);
+        Deallocate(owned, owned->implBlock);
+        delete owned;
+        throw;
+    }
     return 0;
 }
 
 void ParserDestroy(XmlHandle* self) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::~Parser: null object");
-    if (self->impl == nullptr) return;
-    ParserState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::~Parser");
+    if (impl == nullptr) return;
+    ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::~Parser");
+    StoreHandleImpl(self, nullptr, "sce::Xml::Sax::Parser::~Parser");
     if (state->adapterBlock != nullptr) Deallocate(state, state->adapterBlock);
     Deallocate(state, state->coreBlock);
     Deallocate(state, state->engineBlock);
     Deallocate(state, state->implBlock);
     delete state;
-    self->impl = nullptr;
 }
 
 int ParserTerminate(XmlHandle* self) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::terminate: null object");
-    if (self->impl == nullptr) return ErrorNotInitialized;
+    if (LoadHandleImpl(self, "sce::Xml::Sax::Parser::terminate") == nullptr) return ErrorNotInitialized;
     ParserDestroy(self);
     return 0;
 }
 
 int ParserReset(XmlHandle* self) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::reset: null object");
-    if (self->impl == nullptr) return ErrorNotInitialized;
-    ParserState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::reset");
+    if (impl == nullptr) return ErrorNotInitialized;
+    ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::reset");
     state->document = DocumentState{};
     state->inProgress = false;
     return 0;
@@ -446,8 +493,9 @@ int ParserReset(XmlHandle* self) {
 
 int ParserSetDocumentHandler(XmlHandle* self, void* handler) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::setDocumentHandler: null object");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::setDocumentHandler: the 13.42 module returns without setting a result before initialize");
-    ParserState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::setDocumentHandler");
+    if (impl == nullptr) return 0;
+    ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::setDocumentHandler");
     if (state->adapterBlock != nullptr) {
         Deallocate(state, state->adapterBlock);
         state->adapterBlock = nullptr;
@@ -461,14 +509,16 @@ int ParserSetDocumentHandler(XmlHandle* self, void* handler) {
 
 void ParserSetUserData(XmlHandle* self, void* userData) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::setUserData: null object");
-    if (self->impl == nullptr) return;
-    StateOf(self)->userData = userData;
+    void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::setUserData");
+    if (impl == nullptr) return;
+    StateOf(impl, "sce::Xml::Sax::Parser::setUserData")->userData = userData;
 }
 
 void ParserSetOption(XmlHandle* self, ParserOption option, bool value) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser: null object");
-    if (self->impl == nullptr) return;
-    ParserState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser");
+    if (impl == nullptr) return;
+    ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser");
     if (option == ParserOption::SkipIgnorableWhiteSpace) {
         state->skipWhiteSpace = value;
     } else {
@@ -478,19 +528,30 @@ void ParserSetOption(XmlHandle* self, ParserOption option, bool value) {
 
 int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::parse: null object");
-    if (self->impl == nullptr) return ErrorNotInitialized;
-    if (text == nullptr || text->buffer == nullptr || text->size == 0) return ErrorInvalidParameter;
-    ParserState* state = StateOf(self);
+    void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::parse");
+    if (impl == nullptr) return ErrorNotInitialized;
+    if (text == nullptr) return ErrorInvalidParameter;
+    XmlString localText{};
+    const int savedErrno = errno;
+    const bool copiedText = GuestCopyIn_nid_no_patch(&localText, text, sizeof(localText));
+    errno = savedErrno;
+    if (!copiedText) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable string");
+    if (localText.buffer == nullptr || localText.size == 0) return ErrorInvalidParameter;
+    ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::parse");
     if (!state->inProgress) state->document = DocumentState{};
     if (!state->handlerSet) {
         state->inProgress = false;
         return ErrorHandlerNotSet;
     }
     if (state->handler == nullptr) Unmeasured("a null document handler is dereferenced by the 13.42 module and is not measured");
+    const int readErrno = errno;
+    const bool readable = GuestReadable_nid_no_patch(localText.buffer, localText.size);
+    errno = readErrno;
+    if (!readable) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
 
     DocumentState& doc = state->document;
     std::string combined;
-    std::string_view in(text->buffer, text->size);
+    std::string_view in(localText.buffer, localText.size);
     if (!doc.pending.empty()) {
         combined = std::move(doc.pending);
         doc.pending.clear();
