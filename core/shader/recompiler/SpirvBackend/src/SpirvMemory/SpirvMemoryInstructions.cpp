@@ -3106,8 +3106,8 @@ std::uint32_t EmitLaneOrderedSharedAtomic(SpirvValueEmitContext& ctx, const IrVa
     const auto& capabilities = state.supportedCapabilities;
     const bool arithmetic = std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityGroupNonUniformArithmetic)) != capabilities.end();
     const auto reduction = AggregatedLdsReduction(inst.Opcode());
-    const bool aggregated = reduction && arithmetic && !state.spannedWave && (reduction->scan == spv::OpGroupNonUniformIAdd || !state.splitSubgroup);
-    if (!aggregated && (state.waveLdsScope == 0u || state.splitSubgroup)) return emit(ctx, inst);
+    const bool aggregated = reduction && arithmetic && !state.spannedWave && !state.narrowWave && (reduction->scan == spv::OpGroupNonUniformIAdd || !state.splitSubgroup);
+    if (!aggregated && (state.waveLdsScope == 0u || state.splitSubgroup || (state.narrowWave && !state.narrowWaveExchange))) return emit(ctx, inst);
     if (ctx.half != 0u) return ctx.Result(inst);
     if (aggregated) return AggregatedLdsAtomic(ctx, inst, *reduction);
     return SerializedLdsAtomic(ctx, inst, emit);
