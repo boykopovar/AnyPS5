@@ -36,6 +36,7 @@
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 #else
 #include "nid/Sha1.hpp"
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -201,6 +202,46 @@ HostSharedMemoryIdentity IdentifyHostSharedMemory(int descriptor) {
     return {};
 #endif
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+void SeedInheritedPhysicalSharedMemory() {
+#ifdef __APPLE__
+    const char* const directory = "/dev/fd";
+#else
+    const char* const directory = "/proc/self/fd";
+#endif
+    const int savedError = errno;
+    DIR* listing = ::opendir(directory);
+    if (listing != nullptr) {
+        const int listingDescriptor = ::dirfd(listing);
+        while (const dirent* entry = ::readdir(listing)) {
+            const char* text = entry->d_name;
+            if (*text < '0' || *text > '9') continue;
+            int descriptor = 0;
+            bool valid = true;
+            for (const char* digit = text; *digit != '\0'; ++digit) {
+                if (*digit < '0' || *digit > '9') { valid = false; break; }
+                const int value = *digit - '0';
+                if (descriptor > (std::numeric_limits<int>::max() - value) / 10) { valid = false; break; }
+                descriptor = descriptor * 10 + value;
+            }
+            if (!valid || descriptor == listingDescriptor) continue;
+            if (IdentifyHostSharedMemory(descriptor).kind == HostSharedMemoryKind::Physical) {
+                physicalSharedMemoryUsed.store(true, std::memory_order_release);
+                break;
+            }
+        }
+        ::closedir(listing);
+    }
+    errno = savedError;
+}
+
+struct SeedInheritedPhysicalSharedMemoryOnLoad {
+    SeedInheritedPhysicalSharedMemoryOnLoad() { SeedInheritedPhysicalSharedMemory(); }
+};
+
+const SeedInheritedPhysicalSharedMemoryOnLoad seedInheritedPhysicalSharedMemory;
+#endif
 
 bool IsHostSharedMemoryDescriptor(int descriptor) {
     return IdentifyHostSharedMemory(descriptor).kind != HostSharedMemoryKind::None;
@@ -487,9 +528,9 @@ int OpenNamedFile(const char* path, int flags, int mode, HostSharedMemoryKind ki
 
     const bool readWrite = (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR;
     const bool create = (flags & SCE_KERNEL_O_CREAT) != 0;
-    const DWORD access = GENERIC_READ | (readWrite ? GENERIC_WRITE : 0) | WRITE_DAC |
+    const DWORD access = GENERIC_READ | (readWrite ? GENERIC_WRITE : 0) | WRITE_DAC;
+    const DWORD creationAccess = access | (create ? WRITE_DAC | DELETE : 0) |
         (create && kind == HostSharedMemoryKind::Physical ? FILE_WRITE_EA : 0);
-    const DWORD creationAccess = access | (create ? WRITE_DAC | DELETE : 0);
     ::SetLastError(ERROR_SUCCESS);
     HANDLE handle = ::CreateFileW(objectPath.c_str(), creationAccess, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, create ? CREATE_NEW : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);

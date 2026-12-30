@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <chrono>
@@ -14,7 +15,11 @@
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #include <io.h>
 #else
+#include <cstdlib>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 static void Require(bool value, const char* message) {
@@ -25,6 +30,23 @@ static void RequireError(int result, int error, const char* message) {
     Require(result == -1, message);
     Require(*__error_nid_postfix() == error, message);
 }
+
+#ifndef _WIN32
+static int InheritedChild(int descriptor, bool expectedAnonymous) {
+    if (!File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor)) return 10;
+    if (File::IsAnonymousPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor) != expectedAnonymous) return 11;
+    int value = -1;
+    if (ioctl_nid_postfix(descriptor, 0x4004a200, &value) != 0 || value != (expectedAnonymous ? 1 : 0)) return 12;
+    FileStat info{};
+    if (fstat_nid_disambig1_nid_postfix(descriptor, &info) != 0) return 13;
+    if ((info.st_mode & 0x9000) != 0x9000) return 14;
+    char buffer[8]{};
+    if (read_nid_postfix(descriptor, buffer, sizeof(buffer)) != -1 || *__error_nid_postfix() != 45) return 15;
+    if (write_nid_postfix(descriptor, buffer, sizeof(buffer)) != -1 || *__error_nid_postfix() != 45) return 16;
+    if (pread_nid_postfix(descriptor, buffer, sizeof(buffer), 0) != -1 || *__error_nid_postfix() != 45) return 17;
+    return 0;
+}
+#endif
 
 static const char* const anonymous = reinterpret_cast<const char*>(1);
 
@@ -153,6 +175,17 @@ static void RunNamed(const std::string& name) {
     RequireError(physhm_open_nid_postfix(name.c_str(), 2, 0, 0), 2, "unlinked object was reopened");
     Require(ioctl_nid_postfix(first, 0x4004a200, &value) == 0 && value == 0, "unlinked descriptor changed ioctl result");
     Require(close_nid_postfix(first) == 0 && close_nid_postfix(second) == 0 && close_nid_postfix(reader) == 0, "closing named descriptors failed");
+    const std::string readOnlyName = name + "-readonly";
+    const int readOnly = physhm_open_nid_postfix(readOnlyName.c_str(), 0x202, 0400, 0);
+    Require(readOnly >= 0, "read-only creation failed");
+    Require(close_nid_postfix(readOnly) == 0, "read-only close failed");
+    const int reopened = physhm_open_nid_postfix(readOnlyName.c_str(), 0x200, 0600, 0);
+    Require(reopened >= 0, "read-only create reopen failed");
+    FileStat readOnlyInfo{};
+    Require(fstat_nid_disambig1_nid_postfix(reopened, &readOnlyInfo) == 0, "read-only reopen fstat failed");
+    if (HostStoresPermissions(reopened)) Require((readOnlyInfo.st_mode & 0777) == 0400, "read-only create reopen changed the mode");
+    Require(close_nid_postfix(reopened) == 0, "read-only reopen close failed");
+    Require(physhm_unlink_nid_postfix(readOnlyName.c_str()) == 0, "read-only unlink failed");
     const std::string rejectedName = name + "-rejected";
     RequireError(physhm_open_nid_postfix(rejectedName.c_str(), 0x202, 0600, 10), 22, "invalid type created an object");
     RequireError(physhm_open_nid_postfix(rejectedName.c_str(), 2, 0, 0), 2, "rejected creation left an object behind");
@@ -195,9 +228,42 @@ static void RunPathErrors() {
     RequireError(physhm_unlink_nid_postfix(tooLong.c_str()), 63, "unlink long path did not fail with ENAMETOOLONG");
 }
 
-int main() {
+#ifndef _WIN32
+static void RunInherited(const std::string& name, const std::string& executable) {
+    for (const bool expectedAnonymous : {false, true}) {
+        const int descriptor = physhm_open_nid_postfix(expectedAnonymous ? anonymous : name.c_str(), 0x202, 0600, 0);
+        Require(descriptor >= 0, "inherited physical open failed");
+        int target = 80;
+        if (target == descriptor) ++target;
+        posix_spawn_file_actions_t actions;
+        Require(posix_spawn_file_actions_init(&actions) == 0, "inherited file actions failed");
+        Require(posix_spawn_file_actions_adddup2(&actions, descriptor, target) == 0, "inherited dup2 action failed");
+        std::string self = executable;
+        std::string option = "--inherited-child";
+        std::string descriptorText = std::to_string(target);
+        std::string anonymousText = expectedAnonymous ? "1" : "0";
+        char* arguments[] = {self.data(), option.data(), descriptorText.data(), anonymousText.data(), nullptr};
+        pid_t child = 0;
+        Require(posix_spawn(&child, executable.c_str(), &actions, nullptr, arguments, environ) == 0, "inherited spawn failed");
+        posix_spawn_file_actions_destroy(&actions);
+        int status = 0;
+        Require(::waitpid(child, &status, 0) == child, "inherited wait failed");
+        Require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "inherited physical descriptor lost its behavior");
+        Require(close_nid_postfix(descriptor) == 0, "inherited close failed");
+    }
+    Require(physhm_unlink_nid_postfix(name.c_str()) == 0, "inherited unlink failed");
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc == 4 && std::strcmp(argv[1], "--inherited-child") == 0)
+        return InheritedChild(std::atoi(argv[2]), argv[3][0] == '1');
+#endif
     try {
 #ifdef _WIN32
+        (void)argc;
+        (void)argv;
         const auto process = static_cast<unsigned long long>(::GetCurrentProcessId());
 #else
         const auto process = static_cast<unsigned long long>(::getpid());
@@ -208,6 +274,9 @@ int main() {
         RunNamed(name);
         RunNamespace(name + "-namespace");
         RunPathErrors();
+#ifndef _WIN32
+        RunInherited(name + "-inherited", argv[0]);
+#endif
         std::puts("physhm open checks passed");
         return 0;
     } catch (const std::exception& error) {
