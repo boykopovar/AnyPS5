@@ -115,6 +115,7 @@ class Window:
         frame = ttk.Frame(self.tabs)
         self.tabs.add(frame, text=name)
         tree = ttk.Treeview(frame, columns=columns, show="headings")
+        tree.data = {}
         tree.order = None
         scroll = ttk.Scrollbar(frame, command=tree.yview)
         scroll.pack(side="right", fill="y")
@@ -138,6 +139,8 @@ class Window:
     def populate(self):
         query = self.filter.get().casefold()
         for tree, rows in ((self.table, self.report.get("findings", [])), (self.extra, self.tools)):
+            selected = {id(tree.data[k]) for k in tree.selection()}
+            focused = tree.data.get(tree.focus())
             tree.delete(*tree.get_children())
             tree.data = {}
             columns = tree["columns"]
@@ -148,6 +151,10 @@ class Window:
                         continue
                 key = tree.insert("", "end", values=[value[:500] for value in values])
                 tree.data[key] = row
+                if id(row) in selected:
+                    tree.selection_add(key)
+                if row is focused:
+                    tree.focus(key)
             self.sort(tree)
 
     def selection(self):

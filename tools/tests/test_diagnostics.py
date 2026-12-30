@@ -1116,6 +1116,26 @@ class DiagnosticsTableTests(unittest.TestCase):
             self.assertEqual([window.table.set(k, "subject") for k in window.table.get_children()], expected)
             self.assertEqual([window.extra.set(k, "name") for k in window.extra.get_children()], expected[::-1])
 
+    def test_gui_filter_keeps_selection(self):
+        window = self.window
+        rows = [dict(subject=name, id=i) for i, name in enumerate(("paint", "resize", "paint"))]
+        window.report = {"findings": rows}
+        window.populate()
+        window.tabs.select(1)
+        tree = window.table
+        _, hidden, chosen = tree.get_children()
+        tree.selection_set(hidden, chosen)
+        tree.focus(chosen)
+        window.filter.set("paint")
+        self.assertEqual(window.selection(), [rows[2]])
+        self.assertIs(tree.data[tree.focus()], rows[2])
+        window.filter.set("")
+        self.assertEqual(window.selection(), [rows[2]])
+        window.report = {"findings": [row.copy() for row in rows]}
+        window.populate()
+        self.assertEqual(window.selection(), [])
+        self.assertFalse(tree.focus())
+
 
 if __name__ == "__main__":
     unittest.main()
