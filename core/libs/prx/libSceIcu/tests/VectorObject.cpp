@@ -104,6 +104,10 @@ std::int32_t APS5_VABI CompareTens(const void* context, const void* left, const 
     return static_cast<const Icu::Element*>(left)->integer / 10 - static_cast<const Icu::Element*>(right)->integer / 10;
 }
 
+std::int32_t APS5_VABI AlwaysLess(const void*, const void*, const void*) {
+    return -1;
+}
+
 void APS5_VABI AssignIncremented(Icu::Element* destination, Icu::Element* source) {
     destination->pointer = static_cast<char*>(source->pointer) + 1;
 }
@@ -555,6 +559,17 @@ void TestFaults() {
     RequireFault([&] { _ZNK6icu_687UVector7toArrayEPPv_nid_postfix(&vector, nullptr); });
     RequireFault([&] { _ZN6icu_687UVectoreqERKS0__nid_postfix(&vector, nullptr); });
     Icu::Element* const elements = vector.elements;
+    vector.elements = reinterpret_cast<Icu::Element*>(std::uintptr_t{0x10});
+    for (const std::int32_t count : {2, 8, 9, 40}) {
+        vector.count = count;
+        for (const bool stable : {false, true}) {
+            RequireFault([&] {
+                if (stable) _ZN6icu_687UVector19sortWithUComparatorEPFiPKvS2_S2_ES2_R10UErrorCode_nid_postfix(&vector, AlwaysLess, nullptr, &status);
+                else _ZN6icu_687UVector5sortiER10UErrorCode_nid_postfix(&vector, &status);
+            });
+        }
+    }
+    vector.count = 2;
     vector.elements = nullptr;
     RequireFault([&] { PointerAt(&vector, 0); });
     RequireFault([&] { IndexOfInteger(&vector, 1, 0); });
