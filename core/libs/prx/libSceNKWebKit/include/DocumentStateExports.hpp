@@ -51,6 +51,7 @@ NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore8Document10designModeEv(const NKW
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore8Document12lastModifiedEv(const NKWebKit::WebCoreAbi::Document* self);
 void APS5_VABI _ZN7WebCore8Document10setCharsetERKN3WTF6StringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* charset);
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(const NKWebKit::WebCoreAbi::Document* self);
+NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv(const NKWebKit::WebCoreAbi::Document* self);
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore8Document31displayStringModifiedByEncodingERKN3WTF6StringE(const NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* string);
 
 NKWebKit::WebCoreAbi::Element* APS5_VABI _ZN7WebCore8Document13activeElementEv(NKWebKit::WebCoreAbi::Document* self);
