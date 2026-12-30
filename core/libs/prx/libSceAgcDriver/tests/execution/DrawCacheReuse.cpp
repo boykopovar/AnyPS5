@@ -36,6 +36,9 @@ using AgcDriver::Graphics::Require;
 using AgcDriver::DriverDetail::DrawMiss;
 using AgcDriver::DriverDetail::DrawKeySightings;
 
+constexpr std::uint32_t TriangleList = 4u;
+constexpr std::uint32_t TriangleStrip = 6u;
+
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 16> TriangleVertexCode{
     0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
@@ -89,7 +92,7 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> Draws(float scale, const std::uint32_t* vertexCode, std::uint32_t vertexUserSgprs, const std::uint32_t* pixelCode, std::uint32_t pixelUserSgprs, const std::vector<std::vector<std::uint32_t>>& pixelWords) {
+std::vector<std::uint32_t> Draws(float scale, const std::uint32_t* vertexCode, std::uint32_t vertexUserSgprs, const std::uint32_t* pixelCode, std::uint32_t pixelUserSgprs, const std::vector<std::vector<std::uint32_t>>& pixelWords, std::uint32_t primitive = TriangleList) {
     const auto color = reinterpret_cast<std::uintptr_t>(ColorMemory.data());
     const auto vertex = reinterpret_cast<std::uintptr_t>(vertexCode);
     const auto pixel = reinterpret_cast<std::uintptr_t>(pixelCode);
@@ -121,7 +124,7 @@ std::vector<std::uint32_t> Draws(float scale, const std::uint32_t* vertexCode, s
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, resources(pixelUserSgprs)},
     };
     std::vector<std::uint32_t> commands;
-    Append(commands, 0x79, {0x242, 4});
+    Append(commands, 0x79, {0x242, primitive});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
     for (const auto& words : pixelWords) {
@@ -144,10 +147,10 @@ AgcDriver::DriverDetail::DrawEntryCounters Submit(float scale, std::initializer_
     return Submit(Draws(scale, VertexCode.data(), 1, PixelCode.data(), 1, words));
 }
 
-AgcDriver::DriverDetail::DrawEntryCounters SubmitConstantDraws(std::size_t draws) {
+AgcDriver::DriverDetail::DrawEntryCounters SubmitConstantDraws(std::size_t draws, std::uint32_t primitive = TriangleList) {
     const auto constant = reinterpret_cast<std::uintptr_t>(PixelConstant.data());
     const std::vector<std::vector<std::uint32_t>> words(draws, {static_cast<std::uint32_t>(constant), static_cast<std::uint32_t>(constant >> 32u)});
-    return Submit(Draws(32.0f, TriangleVertexCode.data(), 0, ConstantPixelCode.data(), 2, words));
+    return Submit(Draws(32.0f, TriangleVertexCode.data(), 0, ConstantPixelCode.data(), 2, words, primitive));
 }
 
 unsigned BrightestColorByte() {
@@ -162,20 +165,23 @@ void GraphicsPipelineClockTests(bool enabled) {
     Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
     Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
     ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.125f;
+    SubmitConstantDraws(1, TriangleStrip);
+    Require(BrightestColorByte() == 32, "the shader warmup produced the wrong pixel");
     PixelConstant[0] = 0.25f;
     const auto before = AgcDriver::Graphics::PipelineStoreTotals();
     const auto initial = KernelGuestClockPauseGeneration_nid_no_patch();
     SubmitConstantDraws(1);
     const auto cold = KernelGuestClockPauseGeneration_nid_no_patch();
     const auto built = AgcDriver::Graphics::PipelineStoreTotals();
-    Require(built.misses == before.misses + 1, "the first draw did not build a graphics pipeline");
-    Require(BrightestColorByte() == 64, "the first draw produced the wrong pixel");
+    Require(built.misses == before.misses + 1, "the triangle list did not build a graphics pipeline");
+    Require(BrightestColorByte() == 64, "the first triangle list draw produced the wrong pixel");
     PixelConstant[0] = 1.0f;
     SubmitConstantDraws(1);
     const auto warm = KernelGuestClockPauseGeneration_nid_no_patch();
     const auto hit = AgcDriver::Graphics::PipelineStoreTotals();
-    Require(hit.misses == built.misses && hit.hits > built.hits, "the second draw did not hit the graphics pipeline store");
-    Require(BrightestColorByte() == 255, "the second draw did not refresh the pixel");
+    Require(hit.misses == built.misses && hit.hits > built.hits, "the repeated triangle list missed the graphics pipeline store");
+    Require(BrightestColorByte() == 255, "the repeated triangle list did not refresh the pixel");
     Require(warm == cold, "a graphics pipeline hit held the guest clock");
     std::cout << "Graphics clock holds on miss " << cold - initial << ", on hit " << warm - cold << '\n';
     Require(enabled ? cold == initial + 1 : cold == initial, "unexpected guest clock hold count on a graphics pipeline miss");
