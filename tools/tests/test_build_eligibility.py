@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+CLOSED_WORKFLOW = WORKFLOW.with_name("build-closed-pr.yml")
 
 HARNESS = r"""
 console.error("eligibility: harness-start", process.pid, process.version);
@@ -195,6 +196,13 @@ class RelinkerEligibilityTests(unittest.TestCase):
                 result = self.run_gate([{"sha": "a"}], None, files=files)
                 self.assertIs(result["outputs"]["relinker"], expected)
 
+    def test_console_measurements_and_their_replay_start_the_windows_job(self):
+        for name, starts in (("known.tsv", True), ("agcargs.golden.tsv", True), ("new_family.golden.tsv", True), ("replay.cpp", True), ("CMakeLists.txt", True),
+                             ("library_oracle.py", False), ("test_library_oracle.py", False), ("notes/known.tsv", False)):
+            with self.subTest(name=name):
+                result = self.run_gate([{"sha": "c"}], {"total_count": 1, "incomplete_results": False}, files=(f"tools/library-oracle/{name}",))
+                self.assertEqual(result["outputs"]["mingw-host-tests"], starts)
+
     def test_write_watch_backing_test_runs_the_write_watch_job(self):
         for path in ("core/libs/tests/WriteWatchBacking.cpp", "core/libs/tests/WriteWatch.cpp"):
             with self.subTest(path=path):
@@ -207,7 +215,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
                      "core/libs/prx/libScePad/tests/InputCommandFile.cpp", "core/libs/prx/libScePad/include/InputCommandFile.hpp",
                      "core/shader/recompiler/IntermediateRepresentation/src/IrValue.cpp",
                      "core/shader/recompiler/ShaderCacheVersion.cmake", ".github/pull_request_template.md",
-                     ".github/workflows/pr-overlap.yml"):
+                     ".github/workflows/pr-overlap.yml", ".github/workflows/build-manual.yml"):
             with self.subTest(path=path):
                 self.assertIs(self.run_gate([{"sha": "a"}], None, files=(path,))["outputs"]["relinker"], True)
 
@@ -271,6 +279,14 @@ class ConcurrencyGroupTests(unittest.TestCase):
 
     def test_pushes_are_never_cancelled_by_a_later_push(self):
         self.assertEqual(self.workflow_line("cancel-in-progress:"), "cancel-in-progress: ${{ github.event_name != 'push' }}")
+
+    def test_closing_a_pull_request_cancels_its_build_without_a_runner(self):
+        self.assertIn("${{ github.event.pull_request.number ||", self.workflow_line("group: build-${{ github.event_name }}-"))
+        text = CLOSED_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("  pull_request_target:\n    branches: [main]\n    types: [closed]\n", text)
+        self.assertIn("concurrency:\n  group: build-pull_request-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", text)
+        self.assertIn("    if: false\n", text)
+        self.assertNotIn("uses:", text)
 
 
 class TestGraphCacheTests(unittest.TestCase):

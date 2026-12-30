@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <atomic>
@@ -20,6 +21,7 @@ static std::mutex g_coredumpHandlerMutex;
 
 static constexpr int SCE_COREDUMP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x81180000u);
 static constexpr int SCE_COREDUMP_ERROR_NOT_IN_COREDUMP_HANDLER = static_cast<int>(0x81180003u);
+static constexpr int GUEST_EPERM = 1;
 
 static bool validUserFileFlags(std::uint32_t userValue) {
     return coredumpSdkVersion.load(std::memory_order_relaxed) < 0x06500000 || (userValue & 0xc0000000u) != 0x40000000u;
@@ -91,9 +93,12 @@ int APS5_VABI sceCoredumpSetUserDataType(std::int32_t type) {
 }
 
 void APS5_VABI sceCoredumpDebugTextOut(const char* str, int len) {
-    if (len < 0 || (str == nullptr && len != 0))
-        throw std::runtime_error(std::string(__func__) + ": null text or negative length");
-    if (len == 0) return;
+    if (len < 0)
+        throw std::runtime_error(std::string(__func__) + ": negative length");
+    if (str == nullptr || len == 0) {
+        errno = GUEST_EPERM;
+        return;
+    }
     const auto address = reinterpret_cast<std::uintptr_t>(str);
     const auto lastOffset = static_cast<std::size_t>(len - 1);
     if (address > std::numeric_limits<std::uintptr_t>::max() - lastOffset)
@@ -123,10 +128,12 @@ void APS5_VABI sceCoredumpDebugTextOut(const char* str, int len) {
         ++offset;
     }
     std::fprintf(stderr, "[coredump] %s\n", guestText.c_str());
+    errno = GUEST_EPERM;
 }
 
 int64_t APS5_VABI sceCoredumpWriteUserData(const void* data, size_t size) {
     if (!data || size > INT32_MAX) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
+    errno = GUEST_EPERM;
     return SCE_COREDUMP_ERROR_NOT_IN_COREDUMP_HANDLER;
 }
 
