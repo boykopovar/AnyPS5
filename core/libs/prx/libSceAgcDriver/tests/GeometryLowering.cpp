@@ -3,10 +3,14 @@
 #include "Optimization/GeometryLowering.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "Recompiler.hpp"
+#include <spirv/unified1/spirv.hpp>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <initializer_list>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -132,6 +136,104 @@ void RequireWrappingRingRefused() {
     Require(RefusedWith([] { static_cast<void>(GeometryRingDwords(0xffffffffu, 0xffffffffu)); }, reason), "a geometry ring of 2^32-1 vertices of 2^32-1 dwords was accepted");
 }
 
+using Words = std::vector<std::uint32_t>;
+
+Words Join(std::initializer_list<Words> parts) {
+    Words code;
+    for (const auto& part : parts) code.insert(code.end(), part.begin(), part.end());
+    return code;
+}
+
+Words GeometryCode(const Words& body) {
+    return Join({{0x34100082u, 0xe0305000u, 0x80400908u, 0xbf8c0000u}, body, {0xbf8c0000u, 0x06121300u, 0xe0704000u, 0x0c410900u, 0xbf900022u, 0xbf900012u, 0xbf810000u}});
+}
+
+Words ExportCode(const Words& body) {
+    return Join({{0x7e080208u}, body, {0xbf8c0000u, 0xe0704000u, 0x08400400u, 0xbf810000u}});
+}
+
+std::string CompileRefusal(ShaderStage stage, const Words& code, std::uint32_t inputVertices) {
+    alignas(256) static constexpr std::array<std::uint32_t, 64> data{};
+    const auto address = reinterpret_cast<std::uintptr_t>(data.data());
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 256u, 0x00077facu};
+    const bool geometryStage = stage == ShaderStage::Geometry;
+    Words userData(geometryStage ? 12u : 8u);
+    userData[0] = 0x1000u;
+    if (geometryStage) userData[4] = 0x2000u;
+    std::copy(descriptor.begin(), descriptor.end(), userData.end() - 4);
+    const std::array<MemoryRegion, 2> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}, {address, std::as_bytes(std::span(data))}}};
+    static constexpr std::array<std::uint32_t, 6> capabilities{spv::CapabilityGeometry, spv::CapabilityClipDistance, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    GeometryConfiguration geometry;
+    geometry.inputVertices = inputVertices;
+    geometry.outputTopology = 2u;
+    geometry.maxVertices = 1u;
+    geometry.instances = 1u;
+    geometry.esgsItemDwords = 1u;
+    geometry.vertexDwords = 1u;
+    geometry.exports = ParseGeometryCopyProgram(CopySlotZero, geometry.maxVertices, geometry.vertexDwords, std::nullopt);
+    RecompileRequest request{};
+    request.shader = {stage, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+    request.context.waveSize = 64u;
+    request.context.userData = userData;
+    request.context.vertex = ShaderVertexStageInfo{};
+    request.context.memory = memory;
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 32u;
+    request.target.supportedCapabilities = capabilities;
+    request.layout.pushConstantSizeBytes = 128u;
+    request.graphics.emplace();
+    request.graphics->draw = {0u, inputVertices, 2u, 1u};
+    request.graphics->geometry = geometry;
+    request.gcnGuestShaders = true;
+    request.useCache = false;
+    try {
+        return Recompile(request).spirv.empty() ? "no SPIR-V was produced" : "";
+    } catch (const std::exception& error) {
+        const std::string reason = error.what();
+        return reason.substr(0u, reason.find('\n'));
+    }
+}
+
+void RequireOnlyRealUsesRefused() {
+    struct Case {
+        const char* name;
+        ShaderStage stage;
+        Words code;
+        const char* refusal;
+        std::uint32_t inputVertices = 1u;
+    };
+    constexpr const char* VertexRefusal = "an ES vertex offset is used other than as an ESGS ring read address";
+    constexpr const char* RingRefusal = "a geometry ring offset is used other than as a ring access offset";
+    constexpr auto GeometryStage = ShaderStage::Geometry;
+    constexpr auto ExportStage = ShaderStage::Vertex;
+    const std::vector<Case> cases{
+        {"geometry ring read over the ES vertex offset", GeometryStage, GeometryCode({0xe0305000u, 0x80400008u}), nullptr},
+        {"geometry dword load over the ES vertex offset", GeometryStage, GeometryCode({0xe0300000u, 0x80020000u}), nullptr},
+        {"geometry two dword load over two ES vertex offsets", GeometryStage, GeometryCode({0xe0340000u, 0x80020000u}), nullptr, 3u},
+        {"geometry four dword load over three ES vertex offsets", GeometryStage, GeometryCode({0xe0380000u, 0x80020000u}), nullptr, 3u},
+        {"geometry formatted load over the ES vertex offset", GeometryStage, GeometryCode({0xe0000000u, 0x80020000u}), nullptr},
+        {"geometry unsigned byte load over the ES vertex offset", GeometryStage, GeometryCode({0xe0200000u, 0x80020000u}), nullptr},
+        {"geometry signed short load over the ES vertex offset", GeometryStage, GeometryCode({0xe02c0000u, 0x80020000u}), nullptr},
+        {"export dword load over the ESGS ring offset", ExportStage, ExportCode({0xe0300000u, 0x80010400u}), nullptr},
+        {"geometry use of the ES vertex offset", GeometryStage, GeometryCode({}), VertexRefusal},
+        {"geometry load that keeps the ES vertex offset on inactive lanes", GeometryStage, GeometryCode({0xbe96047eu, 0x7c221280u, 0xe0300000u, 0x80020000u, 0xbefe0416u}), VertexRefusal},
+        {"geometry four dword load beside a use of the ES vertex offset", GeometryStage, GeometryCode({0x06121300u, 0xe0380000u, 0x80020000u}), VertexRefusal, 3u},
+        {"export use of the ESGS ring offset", ExportStage, ExportCode({}), RingRefusal},
+        {"export load that keeps the ESGS ring offset on inactive lanes", ExportStage, ExportCode({0xbe96047eu, 0x7daa0080u, 0xe0300000u, 0x80010400u, 0xbefe0416u}), RingRefusal},
+    };
+    std::size_t failed = 0;
+    for (const auto& test : cases) {
+        const auto reason = CompileRefusal(test.stage, test.code, test.inputVertices);
+        const bool passed = test.refusal == nullptr ? reason.empty() : reason.find(test.refusal) != std::string::npos;
+        if (passed) continue;
+        ++failed;
+        std::fprintf(stderr, "%s: %s\n", test.name, reason.empty() ? "compiled instead of being refused" : reason.c_str());
+    }
+    std::fprintf(stderr, "%zu of %zu geometry ring offset cases passed\n", cases.size() - failed, cases.size());
+    Require(failed == 0u, "the geometry lowering does not tell a load over a ring offset from a use of the offset");
+}
+
 }
 
 int main() {
@@ -139,6 +241,7 @@ int main() {
         RequireSharedAddressTermsEvaluatedOnce();
         RequireLargestRingAddressed();
         RequireWrappingRingRefused();
+        RequireOnlyRealUsesRefused();
         std::puts("geometry lowering tests passed");
         return 0;
     } catch (const std::exception& error) {

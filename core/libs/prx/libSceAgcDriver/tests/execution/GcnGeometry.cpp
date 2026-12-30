@@ -1,14 +1,25 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -54,6 +65,18 @@ alignas(256) constexpr std::array<std::uint32_t, 63> GcnGeometryDone = [] {
     auto code = GcnGeometry;
     code[60] = 0xbf800000u;
     code[61] = 0xbf900033u;
+    return code;
+}();
+
+alignas(256) constexpr std::array<std::uint32_t, 67> GcnGeometryLoadOverVertexOffset = [] {
+    constexpr std::size_t RingReadWords = 7u;
+    std::array<std::uint32_t, 67> code{};
+    std::copy_n(GcnGeometry.begin(), RingReadWords, code.begin());
+    code[7] = 0xe0300000u;
+    code[8] = 0x80020000u;
+    code[9] = 0xbf8c0000u;
+    code[10] = 0x10141500u;
+    std::transform(GcnGeometry.begin() + RingReadWords, GcnGeometry.end(), code.begin() + 11, [](std::uint32_t word) { return (word & 0xffff0000u) == 0x08410000u ? word + 0x04000000u : word; });
     return code;
 }();
 
@@ -247,7 +270,7 @@ AgcDriver::Graphics::State QuadState(const AgcDriver::Graphics::ShaderStages& st
     return state;
 }
 
-void RequireQuads(AgcDriver::VulkanDevice& device) {
+void RequireQuads(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> geometryCode, std::span<const std::uint32_t> geometryUserData, const std::array<std::uint32_t, 2>& reds) {
     const auto target = device.Target();
     const auto geometry = Points();
     std::uint32_t cursor = 0;
@@ -255,8 +278,8 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     auto rerouted = geometry;
     rerouted.exports[1].target = 0x21u;
     auto reroutedCursor = cursor;
-    auto reroutedProgram = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, reroutedCursor, rerouted);
-    auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry);
+    auto reroutedProgram = Compile(target, ShaderStage::Geometry, geometryCode, geometryUserData, reroutedCursor, rerouted);
+    auto program = Compile(target, ShaderStage::Geometry, geometryCode, geometryUserData, cursor, geometry);
     Require(reroutedCursor == cursor, "the rerouted geometry program takes other push constants");
     auto fragment = Compile(target, ShaderStage::Fragment, PixelCode, {}, cursor, geometry);
     ClearPixels();
@@ -294,7 +317,7 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     draw(shaders);
     device.WaitIdle();
     requireRefused("after the valid draw");
-    for (const auto [centre, red, name] : {std::tuple{-0.5f, 80u, "first"}, std::tuple{0.5f, 48u, "second"}}) {
+    for (const auto [centre, red, name] : {std::tuple{-0.5f, reds[0], "first"}, std::tuple{0.5f, reds[1], "second"}}) {
         for (const auto [dx, dy] : {std::pair{0.0f, 0.0f}, std::pair{-0.15f, 0.0f}, std::pair{0.15f, 0.0f}, std::pair{0.0f, -0.15f}, std::pair{0.0f, 0.15f}}) {
             const auto pixel = PixelAt(centre + dx, dy);
             Require(pixel[0] + 1u >= red && pixel[0] <= red + 1u && pixel[1] == Background[1] && pixel[2] == Background[2] && pixel[3] == 255u, std::string("the ") + name + " point's quad at (" + std::to_string(centre + dx) + ", " + std::to_string(dy) + ") is " + PixelText(pixel) + ", expected red " + std::to_string(red) + " from one quarter-weight quad over the clear colour: a missing or duplicated primitive, or a strip in the wrong vertex order");
@@ -304,6 +327,59 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
         const auto outside = PixelAt(x, y);
         Require(outside == Background, "a pixel outside both quads at (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + PixelText(outside));
     }
+}
+
+class LowBlock {
+public:
+    LowBlock() {
+#if defined(_WIN32) || defined(__APPLE__)
+        data = GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Bytes);
+#ifdef _WIN32
+        constexpr std::uint32_t protection = PAGE_READWRITE;
+#else
+        constexpr std::uint32_t protection = 0x04;
+#endif
+        if (data != nullptr) GuestArena::GuestArenaCommit_nid_postfix(data, Bytes, protection, Bytes);
+#else
+        for (std::uintptr_t hint = std::uintptr_t{1} << 32u; data == nullptr && hint < AddressLimit; hint += std::uintptr_t{1} << 32u) {
+            void* mapped = mmap(reinterpret_cast<void*>(hint), Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (mapped != MAP_FAILED) data = mapped;
+        }
+#endif
+        Require(data != nullptr && reinterpret_cast<std::uintptr_t>(data) + Bytes <= AddressLimit, "cannot allocate a block a GCN buffer descriptor can address");
+        GuestAllocations::Mutation().Add(data, Bytes, true, true, true);
+    }
+
+    ~LowBlock() {
+        GuestAllocations::Mutation().Remove(data);
+#if defined(_WIN32) || defined(__APPLE__)
+        GuestArena::GuestArenaReset_nid_postfix(data, Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(data, Bytes);
+#else
+        munmap(data, Bytes);
+#endif
+    }
+
+    LowBlock(const LowBlock&) = delete;
+    LowBlock& operator=(const LowBlock&) = delete;
+
+    static constexpr std::size_t Bytes = 0x10000;
+    static constexpr std::uintptr_t AddressLimit = std::uintptr_t{1} << 40u;
+    void* data = nullptr;
+};
+
+void RequireLoadOverVertexOffset(AgcDriver::VulkanDevice& device) {
+    const LowBlock block;
+    constexpr float scale = 0.5f;
+    std::memcpy(block.data, &scale, sizeof(scale));
+    const auto address = reinterpret_cast<std::uintptr_t>(block.data);
+    std::array<std::uint32_t, 12> userData{};
+    std::copy(GeometryUserData.begin(), GeometryUserData.end(), userData.begin());
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+    userData[10] = 256u;
+    userData[11] = 0x00077facu;
+    RequireQuads(device, GcnGeometryLoadOverVertexOffset, userData, {48u, 32u});
 }
 
 void RequireCopyLayout() {
@@ -576,7 +652,8 @@ int main() {
         }
         ShaderRecompiler::SetGcnGuestShaders(true);
         RequireGeometryMessages(device->Target());
-        RequireQuads(*device);
+        RequireQuads(*device, GcnGeometry, GeometryUserData, {80u, 48u});
+        RequireLoadOverVertexOffset(*device);
         RequireInstanceStepRate(*device, 1u, 80u, 48u);
         RequireInstanceStepRate(*device, 2u, 144u, 80u);
         RequireInstanceStepRate(*device, 3u, 208u, 48u);

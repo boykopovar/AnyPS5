@@ -1,5 +1,6 @@
 #include "Optimization/GeometryLowering.hpp"
 #include "Optimization/DeadCodeEliminator.hpp"
+#include "Optimization/TessellationRefusal.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
@@ -25,7 +26,7 @@ constexpr std::uint32_t GsVsVertexBytes = 64u;
 [[noreturn]] void Fail(const char* reason, std::uint32_t pc) {
     char text[320];
     std::snprintf(text, sizeof(text), "geometry lowering: %s at pc 0x%x", reason, pc);
-    throw std::runtime_error(text);
+    throw TessellationRefusal(text);
 }
 
 [[noreturn]] void FailCopy(const std::string& reason, std::uint32_t pc) {
