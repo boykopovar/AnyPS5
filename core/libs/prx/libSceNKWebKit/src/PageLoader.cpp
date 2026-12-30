@@ -430,7 +430,7 @@ std::shared_ptr<DocumentLoad> LoadOfItem(const Retained<BackForwardListItem>& it
 }
 
 void ReadAddress(DocumentLoad& load) {
-    const auto address = ParseURL(load.url);
+    const auto address = ParseURL(load.url.empty() ? "about:blank" : load.url);
     load.source.url = ParseURL(load.readsFile ? WithoutHost(address) : address.text).url;
     if (load.readsFile) {
         load.mimeType = MimeTypeOfLocalFile(load.source.url);
@@ -450,7 +450,9 @@ void StartItem(SessionItem& item, const DocumentLoad& load) {
     item.title = {};
     item.externalURLsPolicy = static_cast<std::uint8_t>(load.externalAddresses);
     item.mainFrame.url = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.requestURL);
-    item.mainFrame.originalURL = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.url);
+    item.mainFrame.originalURL = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.url.empty() ? load.requestURL : load.url);
+    item.mainFrame.target = {};
+    item.mainFrame.stateObject.reset();
     item.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
     item.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
 }
@@ -1726,7 +1728,7 @@ void PageLoader::didFailProvisionalLoad(const Load& load, const LoadError& reaso
 
 void PageLoader::didCommitLoad(const Load& load) {
     process->hasCommittedLoad = true;
-    if (!load->url.starts_with("about:")) process->hasCommittedLoadBesidesAbout = true;
+    if (!load->CurrentURL().starts_with("about:")) process->hasCommittedLoadBesidesAbout = true;
     const PageLoadState::Transaction transaction(pageLoadState);
     const auto certificateInfo = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<CertificateInfo>();
     if (certificateInfo && load->readsAddress) static_cast<CertificateInfo&>(*certificateInfo).hasServerCertificates = load->requestURL.starts_with("https:");
@@ -1907,8 +1909,8 @@ void PageLoader::webPageAskPolicy(const Load& load) {
         webPageTellWaitingTitle();
         return webPageReceivedPolicyDecision(load, true);
     }
-    post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
-    if (load->readsAddress && !link->document && load->url.starts_with("about:")) webPageReceivedPolicyDecision(load, true);
+    if (!load->url.empty()) post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
+    if (load->url.empty() || (load->readsAddress && !link->document && load->url.starts_with("about:"))) webPageReceivedPolicyDecision(load, true);
 }
 
 void PageLoader::webPageRequireNoFragmentOfShownPage(const DocumentLoad& load) const {
@@ -1963,6 +1965,7 @@ void PageLoader::webPageMoveList(const Retained<BackForwardListItem>& item, Mess
 void PageLoader::webPageLoadItem(const Load& load) {
     if (load->targetItem->processWithCachedPage.lock() == process)
         NotImplemented_nid_no_patch("NKWebKit page load: an item whose page the back-forward cache may hold");
+    if (load->targetItem->state.mainFrame.form) NotImplemented_nid_no_patch("NKWebKit page load: an item with form data");
     provisionalItem = load->targetItem;
     webPageAskPolicy(load);
 }
@@ -2038,6 +2041,10 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(true); });
     if (!load->readsAddress) return postToWebPage([load](PageLoader& loader) { loader.webPageShowDocument(load); });
+    if (load->requestURL.empty()) {
+        load->requestURL = "about:blank";
+        post([load](PageLoader& loader) { loader.didChangeProvisionalURL(load->requestURL); });
+    }
     if (!ParseURL(load->requestURL).isValid) return webPageEndProvisionalLoad(CannotShowURLError());
     if (load->usesNetwork) {
         if (!_ZN3WTF11portAllowedERKNS_3URLE(&load->source.url)) NotImplemented_nid_no_patch("NKWebKit page load: an address with a blocked port");

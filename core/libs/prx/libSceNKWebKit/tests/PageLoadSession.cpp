@@ -303,8 +303,88 @@ void TestReloadAfterARestore() {
     scene.Expect("A", 1);
 }
 
+struct ShortListScene : RestoredScene {
+    ShortListScene(const std::string& address, SessionItem entry = {}) {
+        SessionHistory history{{std::move(entry), {}}, 1};
+        for (std::int64_t i = 0; i < 2; ++i) {
+            auto& item = history.items[i];
+            item.processIdentifier = 1;
+            item.itemIdentifier = i + 1;
+            item.externalURLsPolicy = 1;
+            auto& frame = item.mainFrame;
+            frame.url = frame.originalURL = TextFrom(i ? server->root + "b.html" : address);
+            frame.itemSequenceNumber = 2 * i + 1;
+            frame.documentSequenceNumber = 2 * i + 2;
+            frame.pageScaleFactor = 1.5f;
+        }
+        Restore(NKWebKit::EncodeSessionState(history).Get());
+        Reload();
+    }
+
+    static NKWebKit::SessionText TextFrom(const std::string& text) { return NKWebKit::ToSessionText({text.begin(), text.end()}); }
+
+    void ExpectNumbersOfFirst(bool areKept) const {
+        const auto history = SavedListOf(*this);
+        Require((history.items[0].mainFrame.itemSequenceNumber == 1) == areKept && (history.items[0].mainFrame.documentSequenceNumber == 2) == areKept);
+        Require(history.items[1].mainFrame.itemSequenceNumber == 3 && history.items[1].mainFrame.documentSequenceNumber == 4);
+    }
+};
+
+void TestRestoredEntryWithoutAnAddress() {
+    ShortListScene scene("");
+    const auto events = scene.Go(-1);
+    Require(events.find("action") == std::string::npos && events.find("fail") == std::string::npos);
+    RequirePart(events, "\nstart |   b.html - 0.10\n");
+    RequirePart(events, "\ncommit | about:blank - about:blank - 0.10\n");
+    scene.Expect("", 1.5);
+    RequireText(TextOf(SavedListOf(scene)), ": about:blank from about:blank 1.50 1\nB: b.html from b.html 1.50 1\n");
+    scene.ExpectNumbersOfFirst(false);
+}
+
+void TestRestoredEntriesWithBadAddresses() {
+    const std::string title = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? "" : "Network Error";
+    for (const std::string address : {"http://[", "x.html"}) {
+        ShortListScene scene(address);
+        SetScale(scene, 2);
+        const auto events = scene.Go(-1);
+        RequirePart(events, "\naction | " + address + " - b.html " + address + " 0.10\n");
+        RequirePart(events, " 101 ");
+        scene.Expect(title.c_str(), 2);
+        RequireText(TextOf(SavedListOf(scene)), title + ": " + address + " from " + address + " 2.00 1\nB: b.html from b.html 2.00 1\n");
+        scene.ExpectNumbersOfFirst(true);
+    }
+}
+
+void TestSavedValuesOfRestoredEntries() {
+    SessionItem entry;
+    entry.mainFrame.referrer = ShortListScene::TextFrom("http://from.test/");
+    entry.mainFrame.target = ShortListScene::TextFrom("t");
+    entry.mainFrame.stateObject = NKWebKit::SessionBytes{1, 2};
+    for (const bool isRedirected : {false, true}) {
+        const std::string address = isRedirected ? "moved" : "a.html";
+        ShortListScene scene(server->root + address, entry);
+        scene.Go(-1);
+        scene.Expect("A", 1.5);
+        const auto first = SavedListOf(scene).items[0];
+        RequireText(TextOf(first), "A: a.html from " + address + " 1.50 1");
+        RequireText(TextOf(first.mainFrame.referrer), "http://from.test/");
+        RequireText(TextOf(first.mainFrame.target), isRedirected ? "" : "t");
+        Require(first.mainFrame.stateObject.has_value() != isRedirected);
+        scene.ExpectNumbersOfFirst(!isRedirected);
+    }
+}
+
+void TestRestoredEntryWithAForm() {
+    SessionItem entry;
+    entry.mainFrame.form.emplace();
+    ShortListScene scene(server->root + "a.html", entry);
+    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: an item with form data not implemented");
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore});
+    RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore,
+        &TestRestoredEntryWithoutAnAddress, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
 }
