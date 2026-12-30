@@ -6,6 +6,7 @@
 #include "TexelOffsetLimits.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
+#include "SharedList.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include <algorithm>
 #include <array>
@@ -475,6 +476,8 @@ struct SpirvTarget {
     bool waveLdsMemoryBarriers = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool largePixelFunctionLdsBuffer = false;
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
@@ -626,6 +629,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     bool specializedImageSelectors = false;
     std::optional<std::array<std::uint32_t, TessellationConstantWords>> tessellationConstants;
 };
@@ -1187,8 +1191,10 @@ struct CompiledShaderArtifact {
     std::vector<FragmentParameter> fragmentParameters;
     BarycentricEmulation barycentricEmulation;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     std::vector<std::uint32_t> stencilReferences;
     bool stencilReplaySafe = false;
+    bool stencilAttachmentExport = false;
     bool bdaWrites = false;
     bool layerReplaySafe = false;
     std::uint32_t stencilReferenceDword = 0xffffffffu;
@@ -1220,7 +1226,7 @@ struct ImageTableRecordLayout {
 struct ShaderInvocation {
     std::vector<PipelineSpecializationConstant> specialization;
     std::uint64_t specializationId = 0;
-    std::vector<DescriptorBinding> bindings;
+    SharedList<DescriptorBinding> bindings;
     std::vector<std::byte> pushConstants;
     bool readsDepthRemapPush = false;
     std::vector<VertexAttribute> vertexAttributes;
@@ -1323,6 +1329,9 @@ struct MeshOutputUse {
     std::uint32_t clipDistances = 0;
     std::uint32_t cullDistances = 0;
     bool layer = false;
+    bool layerLocation = false;
+    bool pointSize = false;
+    bool viewportIndex = false;
 };
 
 struct MeshOutputBudget {
@@ -1451,6 +1460,7 @@ struct GeometryStageLimits {
 };
 
 [[nodiscard]] RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] std::optional<RecompileResult> TryBuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
 [[nodiscard]] bool StereoGeometryRoute(const RecompileResult& vertex, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
 [[nodiscard]] RecompileResult BuildStereoGeometryShader(const RecompileResult& vertex, std::uint32_t viewportOffset, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
 [[nodiscard]] std::shared_ptr<const RecompileResult> SharedStereoGeometryShader(const RecompileResult& vertex, std::uint32_t viewportOffset, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
