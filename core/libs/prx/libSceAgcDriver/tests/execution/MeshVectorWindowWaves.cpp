@@ -170,10 +170,6 @@ int main(int argc, char** argv) {
                 std::puts("skipped, the device has no VK_EXT_mesh_shader");
                 return VulkanTestSkipped;
             }
-            if (device->DeviceName().starts_with("llvmpipe")) {
-                std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
-                return VulkanTestSkipped;
-            }
         }
         const auto address = reinterpret_cast<std::uintptr_t>(Mismatches.data());
         Descriptor = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(Mismatches)), 0x31016facu};
