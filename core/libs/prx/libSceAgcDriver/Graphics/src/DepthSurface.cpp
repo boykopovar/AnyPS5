@@ -1228,6 +1228,10 @@ public:
         return true;
     }
 
+    const GuestMemory::UnchangedQuery* SeparateStencilPlane() const {
+        return samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && sampling.initial.size() > 2u ? &sampling.initial[2] : nullptr;
+    }
+
     void CheckCurrent() {
         if (target.samples == 1u) return;
         ProveOverwrite();
@@ -8169,8 +8173,8 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
         const bool touched = std::any_of(surface->sampling.initial.begin(), surface->sampling.initial.end(), [&](const auto& range) { return address < range.address + range.bytes && range.address < address + bytes && planeMappedUnder(surface->active, range, address, bytes); });
         const bool htileUnmapped = surface->samplingActive && surface->sampling.initial.size() > 1u && !planeMappedUnder(surface->active, surface->sampling.initial[1], address, bytes);
         if (touched || surface->Overlaps(address, bytes) || (target.htileAddress != 0u && address < target.htileAddress + DepthHtileBytes(target) && target.htileAddress < address + bytes && !htileUnmapped)) surface->expanded = false;
-        if (surface->samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && surface->sampling.initial.size() > 2u) {
-            const auto& plane = surface->sampling.initial[2];
+        if (const auto* separate = surface->SeparateStencilPlane()) {
+            const auto& plane = *separate;
             if (address < plane.address + plane.bytes && plane.address < address + bytes && planeMappedUnder(surface->active, plane, address, bytes)) {
                 const auto value = StencilFillValue(pattern);
                 if (!PlaneFillCovers(plane.address, plane.bytes, address, bytes)) surface->sampling.Refuse("native multisample stencil plane partial fill transition is not implemented");
@@ -8276,6 +8280,14 @@ std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, s
     planes.ranges = std::move(remaining);
     publishStaleHull(planes);
     return discarded;
+}
+
+bool NativeStencilPlaneOver(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard lock(surfacesMutex());
+    return std::ranges::any_of(surfaces(), [&](const auto& surface) {
+        const auto* plane = surface->active->load(std::memory_order_acquire) ? surface->SeparateStencilPlane() : nullptr;
+        return plane != nullptr && address < plane->address + plane->bytes && plane->address < address + bytes;
+    });
 }
 
 void NoteDepthRenderControl(const DepthRenderControl& draw) {
