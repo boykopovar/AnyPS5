@@ -103,6 +103,19 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_exact_diagnostic_totals_for_whole_float_counts(self):
+        report = self.report("stop-none.json")
+        maximum = 2 ** 53 - 1
+        for counts in ((float(maximum), 2), (maximum, 2.0)):
+            with self.subTest(counts=counts):
+                report["missing"]["functions"] = [{"name": f"f{i}", "calls": n} for i, n in enumerate(counts)]
+                report["shaders"]["unsupported"] = [{"opcode": f"op{i}", "count": n} for i, n in enumerate(counts)]
+                summary = render(report)
+                self.assertIn(f"Missing functions: {maximum + 2} calls across 2 functions", summary)
+                self.assertIn(f"Unsupported shader instructions: {maximum + 2} occurrences across 2 instructions", summary)
+                self.assertIn(f"f0 ({maximum} calls)", summary)
+                self.assertIn("op1 (2 occurrences)", summary)
+
     def test_summary_lists_graphics_warnings(self):
         report = self.report("stop-none.json")
         summary = render(report)

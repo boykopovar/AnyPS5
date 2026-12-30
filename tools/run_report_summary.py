@@ -37,6 +37,7 @@ def display_count(value):
 
 
 def count_text(value, noun):
+    value = display_count(value)
     return f"{number_text(value)} {noun}{'' if value == 1 else 's'}"
 
 
@@ -49,13 +50,12 @@ def diagnostic_entries(report, section, key):
 
 def total_count(items, key):
     counts = [item.get(key, 0) for item in items if isinstance(item, dict)]
-    if any(not is_finite_number(count) for count in counts):
+    if all(type(count) is int and count >= 0 for count in counts):
+        return sum(counts)
+    counts = [display_count(count) for count in counts]
+    if any(count is None or count > MAX_REPORT_COUNT for count in counts):
         return None
-    try:
-        total = sum(counts)
-    except OverflowError:
-        return None
-    return total if is_finite_number(total) else None
+    return sum(counts)
 
 
 def validate_recipe(recipe):
