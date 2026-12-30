@@ -57,6 +57,39 @@ void TestEncoding() {
     RequireText(TitleOf(scene), "\u00e4");
 }
 
+void TestContentEncoding() {
+    const std::string type = "Content-Type: text/html\r\n";
+    const auto serve = [&type](const std::string& headers) { server->Serve("encoded", {PageOf("<title>Read</title>", type + headers)}); };
+    for (const auto& [headers, name] : {std::pair{"Content-Encoding: gzip\r\n", "gzip"}, {"content-encoding:Deflate\r\n", "Deflate"}, {"Content-Encoding: identity , , br\r\n", "br"},
+             {"Content-Encoding: gzip\r\nContent-Encoding: identity\r\n", "gzip"}, {"Content-Encoding: identities\r\n", "identities"}}) {
+        serve(headers);
+        NetworkScene scene;
+        scene.onResponse = [](Scene&, const void* listener) { WKFramePolicyListenerIgnore(listener); };
+        RequirePart(scene.RunURL("encoded"), "\nfail WebKitErrorDomain 102 'Frame load interrupted' encoded | ");
+        RequireText(scene.StopReason("encoded"), "NKWebKit page load: a body with the Content-Encoding \"" + std::string(name) + "\" not implemented");
+        Require(scene.Take().find("\ncommit") == std::string::npos);
+    }
+    NetworkScene scene;
+    for (const auto* headers : {"Content-Encoding: identity\r\n", "Content-Encoding: None, IDENTITY\r\n", "Content-Encoding:\r\n", "Content-Encoding\r\n", "X-Content-Encoding: gzip\r\n"}) {
+        serve(headers);
+        RequirePart(scene.RunURL("encoded"), ShownAs("encoded", "0.50"));
+        RequireText(TitleOf(scene), "Read");
+    }
+    server->Serve("encoded", {PageOf("", type + "Content-Encoding: gzip\r\n")});
+    RequirePart(scene.RunURL("encoded"), "\nfinish | encoded - encoded - 1.00");
+    server->Serve("encoded", {PageOf("moved", "Location: /a.html\r\nContent-Encoding: gzip\r\n", "302 Found")});
+    RequirePart(scene.RunURL("encoded"), "\nfinish | a.html - a.html - 1.00");
+    for (const std::string status : {"204 No Content", "304 Not Modified"}) {
+        std::string events[2];
+        for (const bool isEncoded : {false, true}) {
+            server->Serve("encoded", {{"HTTP/1.1 " + status + "\r\n" + type + (isEncoded ? "Content-Encoding: gzip\r\n\r\n" : "\r\n")}});
+            NetworkScene next;
+            events[isEncoded] = next.RunURL("encoded");
+        }
+        RequireText(events[1], events[0]);
+    }
+}
+
 void TestLanguage() {
     if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V613) return;
     const auto languageOf = [](const std::string& headers, const std::string& html = "<p>x") {
@@ -201,5 +234,5 @@ void TestUserAgent() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent});
+    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestContentEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent});
 }

@@ -393,7 +393,7 @@ private:
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
     void webPageRequireShownType(const DocumentLoad& load) const;
     void webPageReadSource(DocumentLoad& load) const;
-    void webPageReadArrived(const Load& load, bool isComplete);
+    void webPageReadArrived(const Load& load);
     void webPageDropHeldText(DocumentLoad& load) const;
     void webPageShowDocument(const Load& load);
     void webPageCommitDocument(const Load& load);

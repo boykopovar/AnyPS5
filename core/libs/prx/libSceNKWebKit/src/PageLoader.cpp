@@ -309,7 +309,8 @@ std::int32_t NextProcessIdentifier() {
 constexpr std::string_view kSiteOfNoHost = "nullOrigin";
 
 void RequireEncoding(const DocumentLoad& load, const char* caller) {
-    if (load.source.isMarkup) RequireEncoding(load.content.decoded, load.settings, caller);
+    const bool isDecided = load.source.isComplete || !load.content.decoded.isReadAtEnd;
+    if (load.source.isMarkup && isDecided) RequireEncoding(load.content.decoded, load.settings, caller);
 }
 
 std::string WithoutHost(const RequestURL& url) {
