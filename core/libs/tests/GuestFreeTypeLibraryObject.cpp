@@ -1,9 +1,11 @@
 #include "FontFixture.hpp"
+#include "GuardedBuffer.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libSceFreeTypeOl/libSceFreeTypeOl.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <ft2build.h>
@@ -13,7 +15,9 @@
 #include <freetype/internal/ftobjs.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +29,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -237,6 +246,130 @@ void ReferenceLibrary() {
     Require(FT_Done_Face_nid_postfix(second) == 0);
     Require(FT_Done_FreeType_nid_postfix(library) == 0);
     Require(FT_Done_FreeType_nid_postfix(nullptr) == FT_Done_FreeType(nullptr));
+}
+
+template <typename TFunction>
+bool FaultsAs(const char* function, TFunction call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+std::size_t FieldOffset(const GuestLibrary* library, const void* field) {
+    return static_cast<std::size_t>(static_cast<const unsigned char*>(field) - reinterpret_cast<const unsigned char*>(library));
+}
+
+void PlaceLibraryFields(unsigned char* dest, const GuestLibrary* library) {
+    std::memcpy(dest + FieldOffset(library, &library->host), &library->host, sizeof(library->host));
+    std::memcpy(dest + FieldOffset(library, &library->references), &library->references, sizeof(library->references));
+    std::memcpy(dest + FieldOffset(library, &library->guestMemory), &library->guestMemory, sizeof(library->guestMemory));
+}
+
+void AllowFollowingPage(unsigned char* lastByte) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(lastByte + 1, 4096, PAGE_READWRITE, &previous) != 0);
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 0);
+    Require(mprotect(lastByte + 1, static_cast<std::size_t>(page), PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+void LibraryGuestPointers() {
+    GuestLibrary* library = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0 && library);
+    const auto font = FontFixture::BuildFont(3, {});
+    {
+        std::ofstream file("app0/face.ttf", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
+        Require(static_cast<bool>(file));
+    }
+    const char* path = "/app0/face.ttf";
+    GuestFaceRec* face = nullptr;
+    Require(FT_New_Face_nid_postfix(library, path, 0, &face) == 0 && face);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    face = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    Require(FT_New_Face_nid_postfix(nullptr, path, 0, &face) == FT_Err_Invalid_Library_Handle);
+    Require(FT_New_Memory_Face_nid_postfix(nullptr, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == FT_Err_Invalid_Library_Handle);
+    Require(FT_Reference_Library_nid_postfix(nullptr) == FT_Err_Invalid_Library_Handle);
+    Require(FT_Done_FreeType_nid_postfix(nullptr) == FT_Done_FreeType(nullptr));
+
+    auto* const unmapped = reinterpret_cast<GuestLibrary*>(std::uintptr_t{0x10});
+    auto* const unmappedFont = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    face = reinterpret_cast<GuestFaceRec*>(1);
+    Require(FaultsAs("FT_Reference_Library", [&] { FT_Reference_Library_nid_postfix(unmapped); }));
+    Require(FaultsAs("FT_Done_FreeType", [&] { FT_Done_FreeType_nid_postfix(unmapped); }));
+    Require(FaultsAs("FT_New_Face", [&] { FT_New_Face_nid_postfix(unmapped, path, 0, nullptr); }));
+    Require(FaultsAs("FT_New_Memory_Face", [&] { FT_New_Memory_Face_nid_postfix(unmapped, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr); }));
+    Require(FaultsAs("FT_New_Memory_Face", [&] { FT_New_Memory_Face_nid_postfix(library, unmappedFont, static_cast<std::int64_t>(font.size()), 0, nullptr); }));
+    Require(face == reinterpret_cast<GuestFaceRec*>(1) && library->references == 1);
+
+    {
+        GuardedBuffer guarded;
+        auto* placed = guarded.Front<unsigned char>();
+        PlaceLibraryFields(placed, library);
+        auto* handle = reinterpret_cast<GuestLibrary*>(placed);
+        std::array<unsigned char, 64> before{};
+        std::memcpy(before.data(), placed, before.size());
+        guarded.ReadOnly();
+        Require(FaultsAs("FT_Reference_Library", [&] { FT_Reference_Library_nid_postfix(handle); }));
+        Require(FaultsAs("FT_Done_FreeType", [&] { FT_Done_FreeType_nid_postfix(handle); }));
+        Require(std::memcmp(before.data(), placed, before.size()) == 0);
+        Require(FT_New_Face_nid_postfix(handle, path, 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(FT_New_Memory_Face_nid_postfix(handle, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(std::memcmp(before.data(), placed, before.size()) == 0);
+    }
+
+    {
+        GuardedBuffer guarded;
+        auto* hostBytes = guarded.At<unsigned char>(4);
+        std::memcpy(hostBytes, &library->host, 4);
+        auto* handle = reinterpret_cast<GuestLibrary*>(hostBytes);
+        std::array<unsigned char, 4> before{};
+        std::memcpy(before.data(), hostBytes, before.size());
+        Require(FaultsAs("FT_Reference_Library", [&] { FT_Reference_Library_nid_postfix(handle); }));
+        Require(FaultsAs("FT_Done_FreeType", [&] { FT_Done_FreeType_nid_postfix(handle); }));
+        Require(FaultsAs("FT_New_Face", [&] { FT_New_Face_nid_postfix(handle, path, 0, nullptr); }));
+        Require(FaultsAs("FT_New_Memory_Face", [&] { FT_New_Memory_Face_nid_postfix(handle, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr); }));
+        Require(std::memcmp(before.data(), hostBytes, before.size()) == 0);
+        AllowFollowingPage(guarded.At<unsigned char>(1));
+        std::memcpy(hostBytes, &library->host, sizeof(library->host));
+        Require(FT_New_Face_nid_postfix(handle, path, 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(FT_New_Memory_Face_nid_postfix(handle, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr) == FT_Err_Invalid_Argument);
+    }
+
+    {
+        GuardedBuffer fontGuard;
+        auto* straddling = fontGuard.At<unsigned char>(4);
+        std::memcpy(straddling, font.data(), 4);
+        Require(FaultsAs("FT_New_Memory_Face", [&] {
+            FT_New_Memory_Face_nid_postfix(library, straddling, static_cast<std::int64_t>(font.size()), 0, nullptr);
+        }));
+        AllowFollowingPage(fontGuard.At<unsigned char>(1));
+        Require(font.size() <= 4092);
+        std::memcpy(straddling, font.data(), font.size());
+        Require(FT_New_Memory_Face_nid_postfix(library, straddling, static_cast<std::int64_t>(font.size()), 0, nullptr) == FT_Err_Invalid_Argument);
+    }
+
+    {
+        GuardedBuffer fontGuard;
+        auto* placedFont = fontGuard.Front<unsigned char>();
+        Require(font.size() < 4096);
+        std::memcpy(placedFont, font.data(), font.size());
+        fontGuard.ReadOnly();
+        face = nullptr;
+        Require(FT_New_Memory_Face_nid_postfix(library, placedFont, static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
+        Require(FT_Done_Face_nid_postfix(face) == 0);
+    }
+
+    Require(FT_Done_FreeType_nid_postfix(library) == 0);
 }
 
 std::vector<void*> Renderers(GuestLibrary* library, std::uint32_t format) {
@@ -556,6 +689,7 @@ int main() {
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(root);
     AttachStream(root);
+    LibraryGuestPointers();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
     std::puts("FreeType library object tests passed");

@@ -419,11 +419,14 @@ private:
         append(key, value.float32DenormPreserve);
         append(key, value.exactRobustLoads);
         append(key, value.fusedExactArithmetic);
+        append(key, value.fmaFloat16);
+        append(key, value.fmaFloat32);
         append(key, value.largePixelFunctionLdsBuffer);
         append(key, value.pixelFunctionStorageDwords);
         append(key, value.deviceScopeLdsMemoryBarriers);
         append(key, value.ldsLockFences);
         append(key, value.deviceAtomicWorkgroupMemoryBarriers);
+        append(key, value.coherentLoopLoadBarriers);
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);

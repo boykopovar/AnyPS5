@@ -31,6 +31,7 @@
 #include <string_view>
 #include <windows.h>
 #include <psapi.h>
+#include "prx/libc/include/HostThreadSlot.hpp"
 #else
 #include <cerrno>
 #include <csignal>
@@ -401,6 +402,14 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
+    static constexpr DWORD64 Reserved = ~DWORD64{0};
+    struct Entry {
+        DWORD64 base = 0;
+        DWORD64 size = 0;
+        CodeKind kind = CodeKind::Unknown;
+    };
+    std::atomic<std::uint64_t> moduleChanges{0};
+    std::array<std::atomic<std::uint32_t>, Capacity> versions{};
     std::array<std::atomic<DWORD64>, Capacity> bases{};
     std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
@@ -418,12 +427,29 @@ DWORD64 ImageBase(DWORD64 rip) {
     return reinterpret_cast<DWORD64>(info.AllocationBase);
 }
 
+ImageKinds::Entry ReadImageSlot(std::size_t slot) {
+    const auto& images = Images();
+    const auto version = images.versions[slot].load(std::memory_order_acquire);
+    const ImageKinds::Entry entry{images.bases[slot].load(std::memory_order_acquire), images.sizes[slot].load(std::memory_order_acquire),
+        static_cast<CodeKind>(images.kinds[slot].load(std::memory_order_acquire))};
+    if (entry.base == ImageKinds::Reserved || images.versions[slot].load(std::memory_order_acquire) != version) return {};
+    return entry;
+}
+
+void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
+    auto& images = Images();
+    images.versions[slot].fetch_add(1, std::memory_order_acq_rel);
+    images.kinds[slot].store(static_cast<std::uint8_t>(entry.kind), std::memory_order_release);
+    images.sizes[slot].store(entry.size, std::memory_order_release);
+    images.bases[slot].store(entry.base);
+}
+
 CodeKind CachedKind(DWORD64 base) {
     if (base == 0) return CodeKind::Guest;
     auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
-        if (images.bases[index].load(std::memory_order_acquire) == base) return static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire));
+        if (const auto entry = ReadImageSlot(index); entry.base == base) return entry.kind;
     }
     return CodeKind::Unknown;
 }
@@ -438,33 +464,52 @@ DWORD64 ExecutableBase() {
     return executable;
 }
 
-CodeKind ClassifyImage(DWORD64 base) {
-    if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
-    auto kind = CodeKind::Host;
-    if (base == ExecutableBase()) {
-        kind = CodeKind::Guest;
-    } else {
-        wchar_t path[MAX_PATH]{};
-        const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
-        const std::wstring_view name(path, length);
-        constexpr std::wstring_view guestSuffix = L".guest.prx";
-        if (name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix) kind = CodeKind::Guest;
-    }
+bool ImageKindsFull() {
+    const auto& images = Images();
+    return images.count.load(std::memory_order_acquire) >= ImageKinds::Capacity &&
+        std::none_of(images.bases.begin(), images.bases.end(), [](const auto& base) { return base.load(std::memory_order_acquire) == 0; });
+}
+
+CodeKind LoadedImageKind(DWORD64 base) {
+    if (base == ExecutableBase()) return CodeKind::Guest;
+    wchar_t path[MAX_PATH]{};
+    const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
+    const std::wstring_view name(path, length);
+    constexpr std::wstring_view guestSuffix = L".guest.prx";
+    return name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix ? CodeKind::Guest : CodeKind::Host;
+}
+
+DWORD64 LoadedImageSize(DWORD64 base) {
     MODULEINFO module{};
-    if (!K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module))) module.SizeOfImage = 0;
+    return K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module)) ? module.SizeOfImage : 0;
+}
+
+CodeKind ClassifyImage(DWORD64 base) {
     auto& images = Images();
-    if (const auto slot = images.count.fetch_add(1, std::memory_order_acq_rel); slot < ImageKinds::Capacity) {
-        images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
-        images.sizes[slot].store(module.SizeOfImage, std::memory_order_release);
-        images.bases[slot].store(base, std::memory_order_release);
+    for (;;) {
+        if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
+        const auto changes = images.moduleChanges.load();
+        const auto kind = LoadedImageKind(base);
+        const auto size = LoadedImageSize(base);
+        std::size_t slot = 0;
+        for (; slot < ImageKinds::Capacity; ++slot) {
+            DWORD64 expected = 0;
+            if (images.bases[slot].compare_exchange_strong(expected, ImageKinds::Reserved)) break;
+        }
+        if (slot == ImageKinds::Capacity) return kind;
+        PublishImageSlot(slot, {base, size, kind});
+        auto count = images.count.load();
+        while (count <= slot && !images.count.compare_exchange_weak(count, slot + 1)) {}
+        if (images.moduleChanges.load() == changes) return kind;
+        DWORD64 published = base;
+        if (images.bases[slot].compare_exchange_strong(published, ImageKinds::Reserved)) PublishImageSlot(slot, {});
     }
-    return kind;
 }
 
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
     base = ImageBase(rip);
     auto kind = CachedKind(base);
-    if (kind == CodeKind::Unknown && Images().count.load(std::memory_order_acquire) >= ImageKinds::Capacity) kind = CodeKind::Host;
+    if (kind == CodeKind::Unknown && ImageKindsFull()) kind = CodeKind::Host;
     return kind;
 }
 
@@ -543,22 +588,20 @@ bool ReturnSite(DWORD64 at) {
     return code[-7] == 0xffu && callModrm(code[-6]);
 }
 
-void*** UnwindGuard() {
-    static thread_local void** guard = nullptr;
-    return &guard;
-}
+struct UnwindGuardTag;
+using UnwindGuard = HostThreadSlot<void**, UnwindGuardTag>;
 
 [[noreturn]] void UnwindRecovery() {
-    __builtin_longjmp(*UnwindGuard(), 1);
+    __builtin_longjmp(UnwindGuard::Get(), 1);
 }
 
 bool InGuestImage(DWORD64 address) {
     const auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
-        const auto base = images.bases[index].load(std::memory_order_acquire);
-        if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
-        if (address - base < images.sizes[index].load(std::memory_order_acquire)) return true;
+        const auto entry = ReadImageSlot(index);
+        if (entry.base == 0 || address < entry.base || entry.kind != CodeKind::Guest) continue;
+        if (address - entry.base < entry.size) return true;
     }
     return false;
 }
@@ -608,12 +651,12 @@ bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
 bool GuestReturn(CONTEXT context, DWORD64& at, DWORD64& unknown) {
     void* buffer[5]{};
     if (__builtin_setjmp(buffer) != 0) {
-        *UnwindGuard() = nullptr;
+        UnwindGuard::Set(nullptr);
         return false;
     }
-    *UnwindGuard() = buffer;
+    UnwindGuard::Set(buffer);
     const bool found = UnwindToGuest(context, at, unknown);
-    *UnwindGuard() = nullptr;
+    UnwindGuard::Set(nullptr);
     return found;
 }
 
@@ -714,7 +757,7 @@ void ClearReturnBreak(CONTEXT& context) {
 LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     auto* context = info->ContextRecord;
-    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && *UnwindGuard() != nullptr) {
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && UnwindGuard::Get() != nullptr) {
         context->Rsp = (context->Rsp & ~static_cast<DWORD64>(15)) - 8;
         context->Rip = reinterpret_cast<DWORD64>(&UnwindRecovery);
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -822,7 +865,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
     if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread, GetThreadId(native)};
-    *UnwindGuard() = nullptr;
+    UnwindGuard::Set(nullptr);
     if (const DWORD64 image = UnclassifiedFaultImage().exchange(0, std::memory_order_acq_rel); image != 0) static_cast<void>(ClassifyImage(image));
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     for (;;) {
@@ -1032,6 +1075,7 @@ private:
 bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandler handler, int signum) {
     const auto native = static_cast<HANDLE>(thread->nativeHandle);
     std::optional<RestoringLimit> limit;
+    UnwindGuard::Set(nullptr);
     static_cast<void>(InstallReturnBreaks());
     static_cast<void>(RestoringContext(0));
     static_cast<void>(ClassifyImage(ExecutableBase()));
@@ -1073,7 +1117,32 @@ struct PendingFault {
     CONTEXT context;
 };
 
-thread_local PendingFault pendingFault;
+struct PendingFaultSlot {
+    std::atomic<DWORD> thread{0};
+    PendingFault fault;
+};
+
+constinit std::array<PendingFaultSlot, 64> pendingFaults{};
+
+PendingFaultSlot* OwnPendingFault() {
+    const DWORD self = GetCurrentThreadId();
+    for (auto& slot : pendingFaults)
+        if (slot.thread.load(std::memory_order_acquire) == self) return &slot;
+    return nullptr;
+}
+
+PendingFaultSlot* ClaimPendingFault() {
+    const DWORD self = GetCurrentThreadId();
+    for (auto& slot : pendingFaults) {
+        DWORD expected = 0;
+        if (slot.thread.compare_exchange_strong(expected, self, std::memory_order_acq_rel)) return &slot;
+    }
+    return nullptr;
+}
+
+void ReleasePendingFault(PendingFaultSlot& slot) {
+    slot.thread.store(0, std::memory_order_release);
+}
 
 std::int32_t SegvCode(ULONG_PTR address) {
     MEMORY_BASIC_INFORMATION info{};
@@ -1169,8 +1238,10 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     const auto handler = Handler(fault.signum);
     const bool siginfo = handler == nullptr && SiginfoFault(fault);
     if ((handler == nullptr && !siginfo) || !GuestCode(context.Rip)) return false;
-    auto& pending = pendingFault;
-    if (pending.handler != nullptr || pending.siginfo) return false;
+    if (OwnPendingFault() != nullptr) return false;
+    auto* slot = ClaimPendingFault();
+    for (; slot == nullptr; slot = ClaimPendingFault()) SwitchToThread();
+    auto& pending = slot->fault;
     pending.handler = handler;
     pending.raised = false;
     pending.siginfo = siginfo;
@@ -1192,19 +1263,27 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
         const auto kind = CachedKind(image);
         if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
         if (kind != CodeKind::Guest) break;
-        auto& pending = pendingFault;
-        if (pending.handler != nullptr || pending.siginfo) break;
+        if (OwnPendingFault() != nullptr) break;
+        auto* slot = ClaimPendingFault();
+        if (slot == nullptr) break;
+        auto& pending = slot->fault;
         auto* queued = ClaimOwnReturn(entry, self);
-        if (queued == nullptr) continue;
+        if (queued == nullptr) {
+            ReleasePendingFault(*slot);
+            continue;
+        }
         if (entry.at.load(std::memory_order_acquire) != FaultReturn) ClearReturnBreak(context);
         const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
         if (claimed) {
             pending.handler = queued->handler;
             pending.raised = true;
+            pending.siginfo = false;
             pending.signum = queued->signum;
             pending.code = 0;
             pending.trap = {};
             EnterPendingFault(pending, context);
+        } else {
+            ReleasePendingFault(*slot);
         }
         ReleaseQueued(queued);
         if (claimed) break;
@@ -1213,9 +1292,9 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
 }
 
 [[noreturn]] void FaultEntry(const void* vectors) {
-    const PendingFault pending = pendingFault;
-    pendingFault.handler = nullptr;
-    pendingFault.siginfo = false;
+    auto& slot = *OwnPendingFault();
+    const PendingFault pending = slot.fault;
+    ReleasePendingFault(slot);
     CONTEXT context = pending.context;
     if (pending.raised) DeliverRaise(pending.handler, pending.signum, context);
     else Deliver(pending.handler, pending.signum, context, pending.trap, pending.siginfo, pending.code);
@@ -1985,3 +2064,44 @@ int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
 }
 
 }
+
+#ifdef _WIN32
+static void RefreshImageSlots() {
+    auto& images = Images();
+    for (std::size_t slot = 0; slot < ImageKinds::Capacity;) {
+        const auto version = images.versions[slot].load(std::memory_order_acquire);
+        const auto known = ReadImageSlot(slot);
+        DWORD64 base = known.base;
+        if (base == 0 || base == ExecutableBase()) {
+            ++slot;
+            continue;
+        }
+        HMODULE module = nullptr;
+        const bool loaded = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(base), &module) != 0 &&
+            reinterpret_cast<DWORD64>(module) == base;
+        const auto kind = loaded ? LoadedImageKind(base) : CodeKind::Unknown;
+        const auto size = loaded ? LoadedImageSize(base) : 0;
+        if (loaded && known.kind == kind && known.size == size) {
+            ++slot;
+            continue;
+        }
+        if (!images.bases[slot].compare_exchange_strong(base, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
+        if (images.versions[slot].load(std::memory_order_acquire) != version) {
+            images.bases[slot].store(base, std::memory_order_release);
+            continue;
+        }
+        PublishImageSlot(slot, loaded ? ImageKinds::Entry{base, size, kind} : ImageKinds::Entry{});
+        ++slot;
+    }
+}
+
+extern "C" void RefreshRaiseImages_nid_no_patch() {
+    auto& changes = Images().moduleChanges;
+    for (auto seen = changes.fetch_add(1) + 1;;) {
+        RefreshImageSlots();
+        const auto latest = changes.load();
+        if (latest == seen) return;
+        seen = latest;
+    }
+}
+#endif
