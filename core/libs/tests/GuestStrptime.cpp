@@ -216,6 +216,26 @@ static void TestCompoundFormats() {
     Require(tm.tm_min == 15);
 }
 
+static void TestLocalZoneNames() {
+    Require(setenv_nid_postfix("TZ", "EST5EDT", 1) == 0);
+    GuestTm tm{};
+    const char* rem = strptime_nid_postfix("2026-11-01 01:30 EDT", "%F %R %Z", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 1 && tm.tm_min == 30 && tm.tm_isdst == 1);
+
+    rem = strptime_nid_postfix("2026-11-01 01:30 EST", "%F %R %Z", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 1 && tm.tm_min == 30 && tm.tm_isdst == 0);
+
+    Require(setenv_nid_postfix("TZ", "PST8PDT", 1) == 0);
+    rem = strptime_nid_postfix("PDT", "%Z", &tm);
+    Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == 1);
+
+    tm.tm_isdst = -1;
+    rem = strptime_nid_postfix("EST", "%Z", &tm);
+    Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == -1);
+}
+
 static void TestTimezone() {
     Require(setenv_nid_postfix("TZ", "UTC-2", 1) == 0);
     tzset_nid_postfix();
@@ -670,6 +690,7 @@ int main() {
     TestTwelveHourAmPm();
     TestTwoDigitYearAndCentury();
     TestCompoundFormats();
+    TestLocalZoneNames();
     TestTimezone();
     TestWhitespaceAndRemainder();
     TestModifiersAndEscapes();
