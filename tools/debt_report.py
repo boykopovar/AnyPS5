@@ -11,7 +11,7 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_labels
-from debt_fold import FoldError, debt_file, fold, parse, units
+from debt_fold import FoldError, debt_file, fold_origins, parse, units
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -76,6 +76,7 @@ class Entry:
     line: int
     section: Optional[str]
     text: str
+    source: str
 
 
 def _strip_helper(name):
@@ -118,7 +119,7 @@ def _undecodable(root):
 
 def entries(root, libraries=None):
     try:
-        folded, _ = fold(root, write=False)
+        folded, origins = fold_origins(root)
     except FoldError as error:
         message = re.sub(r"(?m)^(docs/dev/[^\s:]+\.md):", lambda match: f"{root / match.group(1)}:", str(error))
         raise ValueError(message) from error
@@ -136,6 +137,7 @@ def entries(root, libraries=None):
             raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()
         items = units(text)
+        moved = origins.get(path.stem, {})
         section = None
         export_table = False
         for number, line in enumerate(text.split("\n"), 1):
@@ -148,7 +150,8 @@ def entries(root, libraries=None):
             elif export_table and TABLE_DELIMITER.fullmatch(line):
                 continue
             if number in items and (export_table or line.startswith("- ")):
-                found.append(Entry(rel, number, section, items[number]))
+                file, written = moved.get(number, (rel, number))
+                found.append(Entry(rel, number, section, items[number], f"{file}:{written}"))
     return found
 
 
@@ -333,7 +336,7 @@ def report(root, libraries=None):
     for entry in found_entries:
         names = entry_names(entry.text, exported)
         found, reason = _entry_labels(entry.text, root, words, exported, names, exists_cache)
-        rows.append({"file": entry.file, "line": entry.line, "section": entry.section, "names": names, "labels": found, "reason": reason})
+        rows.append({"file": entry.file, "line": entry.line, "source": entry.source, "section": entry.section, "names": names, "labels": found, "reason": reason})
     return rows
 
 
@@ -341,7 +344,7 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Label technical debt entries: who can close them (console, firmware, gpu, title or code), no-test when no test names what they name, stale? when they link a file that no longer exists, and the platforms they name. A Labels: trailer on an entry replaces the inferred labels of its family. A valid report exits 0 even when no entries match.")
+    parser = argparse.ArgumentParser(description="Label technical debt entries: who can close them (console, firmware, gpu, title or code), no-test when no test names what they name, stale? when they link a file that no longer exists, and the platforms they name. A Labels: trailer on an entry replaces the inferred labels of its family. Line numbers count the debt file with its pending fragments applied, as debt_fold.py --show prints it; where the entry is written now follows in brackets when that differs, and as source in the JSON. A valid report exits 0 even when no entries match.")
     parser.add_argument("libraries", nargs="*", help="debt file names without .md, such as libkernel or TechnicalDebt (default: all)")
     report_labels = {"stale?"} | {label for family in DEBT_LABELS.values() for label in family if label != "tested"}
     parser.add_argument("--label", action="append", choices=sorted(report_labels), default=[],
@@ -363,7 +366,8 @@ def main(argv=None):
             return 0
         for row in rows:
             reason = f" ({row['reason']})" if row["reason"] else ""
-            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
+            place = f" [{row['source']}]" if row["source"] != f"{row['file']}:{row['line']}" else ""
+            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}{place}")
         counts = Counter(label for row in rows for label in row["labels"])
         print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
         sys.stdout.flush()
