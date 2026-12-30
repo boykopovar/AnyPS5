@@ -2,7 +2,7 @@
 
 ## change - only a user message dialog with button type
 
-- [libSceMsgDialog](../../../core/libs/prx/libSceMsgDialog/Export.cpp) - only a user message dialog with button type 0, 1, 3, 7, 8 or 9 (with both custom labels) shows UI, and only while the video output has a window to draw it. A progress bar, a system message, a user message of any other button type, a dialog opened with no window, one opened while another dialog is shown and one that no flip drew within three seconds show none: `sceMsgDialogOpen` opens them without `sceMsgDialogInitialize` as well, and returns busy only while a message dialog is already running; a progress bar finishes after 30 seconds or on `sceMsgDialogClose`, a system message, another button type or a dialog with no window finishes on the second `sceMsgDialogGetStatus` or `sceMsgDialogUpdateStatus` call, and a dialog that no flip drew finishes when next checked after three seconds; the first 160 characters of a user message are only logged.
+- [libSceMsgDialog](../../../core/libs/prx/libSceMsgDialog/Export.cpp) - the overlay shows user messages with button types 0, 1, 3, 7, 8 and 9 (with both labels). Both libraries read at most 1024 bytes of message text, stopping before a UTF-8 character that would cross that limit. The PS5 text limit is unmeasured. This module logs up to 160 bytes. It accepts Open before Initialize and rejects a second Open while running. Progress bars finish on Close or after 30 seconds without UI. System messages, unsupported buttons and prompts with no available window or a busy overlay finish on the second status poll. A prompt that no frame draws finishes when next checked after three seconds.
 
 ## change [sceMsgDialogGetResult]
 
