@@ -75,6 +75,20 @@ static void CheckSize(FontLibrary library, int headFlags, int width, int height,
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
 
+static void CheckKerning(FontLibrary library, FontRenderer renderer, int headFlags, float expected) {
+    const std::vector<unsigned char> data = SizedFont(headFlags);
+    const FontHandle font = Open(library, data, 30.9f);
+    FontKerning kerning{};
+    Require(sceFontGetKerning(font, 'A', 'V', &kerning) == SCE_FONT_OK && kerning.offsetX == expected);
+    Require(sceFontSetScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
+    Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
+    Require(sceFontSetupRenderScalePixel(font, 30.9f, 30.9f) == SCE_FONT_OK);
+    Require(sceFontGetRenderScaledKerning(font, 'A', 'V', &kerning) == SCE_FONT_OK && kerning.offsetX == expected);
+    Require(sceFontGetKerning(font, 'A', 'V', &kerning) == SCE_FONT_OK && kerning.offsetX == -21.0f);
+    Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+}
+
 int main() {
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
     FontMemory memory{};
@@ -82,8 +96,13 @@ int main() {
     FontLibrary library = nullptr;
     Require(sceFontCreateLibrary(&memory, sceFontSelectLibraryFt(0), &library) == SCE_FONT_OK);
     Require(sceFontSupportExternalFonts(library, 4, 0x52) == SCE_FONT_OK);
+    FontRenderer renderer = nullptr;
+    Require(sceFontCreateRenderer(&memory, sceFontSelectRendererFt(0), &renderer) == SCE_FONT_OK);
     CheckSize(library, 0, 593, 1384, 988, 989, 1582, 1977, 1977);
     CheckSize(library, 8, 596, 1389, 992, 992, 1587, 1984, 1983);
+    CheckKerning(library, renderer, 0, -6.0f);
+    CheckKerning(library, renderer, 8, -7.0f);
+    Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
     std::puts("Font classic metrics tests passed");
