@@ -95,6 +95,7 @@ namespace AgcDriver::Graphics {
         VkDescriptorSet allocateSet(bool image = false);
         VkDescriptorSet allocateFrom(DescriptorRing& ring, VkDescriptorSetLayout layout, const std::vector<VkDescriptorPoolSize>& sizes, const char* createWhat, const char* allocateWhat, const char* resetWhat);
         void resetRing(DescriptorRing& ring, const char* resetWhat);
+        bool releaseMemory(const char* what) const;
         void checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const;
 
         const Context context;

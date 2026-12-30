@@ -10,6 +10,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "SceTypes.hpp"
 
 #include <array>
@@ -269,11 +270,10 @@ int APS5_VABI sceHmd2ReprojectionDisableMirroring() {
 }
 
 int APS5_VABI sceHmd2ReprojectionDisableVrMode() {
-    {
-        std::lock_guard lock(reprojectionMutex);
-        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    }
+    std::lock_guard lock(reprojectionMutex);
+    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
+    AgcDriverHmdSetVrMode_nid_no_patch(false);
     return 0;
 }
 
@@ -292,7 +292,9 @@ int APS5_VABI sceHmd2ReprojectionEnableVrMode(std::uint64_t mode) {
     if (mode != Hmd2::OutputMode89_91Hz && mode != Hmd2::OutputMode119_88Hz) {
         return Hmd2::VideoOutInvalidValue;
     }
-    return AgcDriverOpenXrSessionActive_nid_no_patch() ? 0 : Hmd2::VideoOutNoDevice;
+    if (!AgcDriverOpenXrSessionActive_nid_no_patch()) return Hmd2::VideoOutNoDevice;
+    AgcDriverHmdSetVrMode_nid_no_patch(true);
+    return 0;
 }
 
 Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionGetMirroringDisplayBufferSizeAlign() {
@@ -366,11 +368,10 @@ int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption*
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParam(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionParameter* parameter, std::uint64_t reserved) {
-    (void)bufferSetId;
     (void)frameId;
     (void)reserved;
     if (parameter == nullptr) return Hmd2::VideoOutInvalidAddress;
-    return Hmd2::VideoOutInvalidIndex;
+    return AgcDriverHmdSubmit_nid_no_patch(bufferSetId) ? 0 : Hmd2::VideoOutInvalidIndex;
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParamWithBuffer(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionBufferedParameter* parameter, std::uint64_t reserved) {
@@ -384,12 +385,11 @@ int APS5_VABI sceHmd2ReprojectionSetParamWithBuffer(std::uint32_t bufferSetId, s
 }
 
 int APS5_VABI sceHmd2ReprojectionSetRenderConfig(std::uint64_t flags, std::uint64_t reserved, std::uint64_t reserved2) {
-    {
-        std::lock_guard lock(reprojectionMutex);
-        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    }
+    std::lock_guard lock(reprojectionMutex);
+    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if ((flags & ~(1ull | (1ull << 32))) != 0 || reserved != 0 || reserved2 != 0) return Hmd2::ParameterInvalid;
     if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
+    AgcDriverHmdSetMonoscopic_nid_no_patch((flags & 1ull) != 0);
     return 0;
 }
 
@@ -408,6 +408,8 @@ int APS5_VABI sceHmd2ReprojectionSetTiming(std::int32_t timing) {
 int APS5_VABI sceHmd2ReprojectionTerminate() {
     std::lock_guard lock(reprojectionMutex);
     reprojectionState = nullptr;
+    AgcDriverHmdSetVrMode_nid_no_patch(false);
+    AgcDriverHmdSetMonoscopic_nid_no_patch(false);
     return 0;
 }
 

@@ -4,7 +4,6 @@ namespace {
 using Export = int (APS5_VABI *)();
 
 constexpr Export kExports[] = {
-    &JSRemoteInspectorDisableAutoStart,
     &WKAccessibilityEnableEnhancedAccessibility,
     &WKUserMediaPermissionRequestAudioDeviceUIDs,
     &WKUserMediaPermissionRequestVideoDeviceUIDs,
@@ -114,7 +113,6 @@ constexpr Export kExports[] = {
     &_ZN9Inspector14InspectorAgentdaEPv,
     &_ZN9Inspector14InspectorAgentdlEPv,
     &_ZN9Inspector14InspectorAgentnwEm,
-    &_ZN9Inspector15RemoteInspectorD1Ev,
     &_ZN9Inspector18InspectorHeapAgentdaEPv,
     &_ZN9Inspector18InspectorHeapAgentdlEPv,
     &_ZN9Inspector18InspectorHeapAgentnaEm,
@@ -160,7 +158,6 @@ constexpr Export kExports[] = {
     &_ZN9Inspector22PageFrontendDispatcherdlEPv,
     &_ZN9Inspector22PageFrontendDispatchernaEm,
     &_ZN9Inspector22PageFrontendDispatchernwEm,
-    &_ZN9Inspector22RemoteInspectionTargetD2Ev,
     &_ZN9Inspector24CanvasFrontendDispatcherdaEPv,
     &_ZN9Inspector24CanvasFrontendDispatcherdlEPv,
     &_ZN9Inspector24CanvasFrontendDispatchernaEm,

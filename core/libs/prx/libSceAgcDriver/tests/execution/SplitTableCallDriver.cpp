@@ -65,7 +65,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore };
+enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, Async };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -238,6 +238,16 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
             stages.push_back(std::exchange(entries, {}));
             return stages;
         }
+        case Mode::Async: {
+            std::vector<std::vector<std::uint64_t>> stages;
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
+            stages.push_back(std::exchange(entries, {}));
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(shifted[entry % 3u]);
+            stages.push_back(std::exchange(entries, {}));
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(entry % 3u == 0u ? targets[0] : shifted[entry % 3u]);
+            stages.push_back(std::exchange(entries, {}));
+            return stages;
+        }
         case Mode::ManyTargets: {
             loopEntries(targets);
             auto* code = NewBlock();
@@ -397,11 +407,13 @@ int main(int argc, char** argv) {
         bool cpuRounds = false;
         bool holdBackground = false;
         bool twoQueues = false;
+        bool typedLoads = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
             else if (argument == "--held-background") holdBackground = true;
             else if (argument == "--two-queues") twoQueues = true;
+            else if (argument == "--typed-loads") typedLoads = true;
             else if (argument == "--two-sites") mode = Mode::TwoSites;
             else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
             else if (argument == "--two-sites-scc") mode = Mode::TwoSitesScc;
@@ -413,11 +425,18 @@ int main(int argc, char** argv) {
             else if (argument == "--table-sequence") mode = Mode::TableSequence;
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before]");
+            else if (argument == "--async") mode = Mode::Async;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
+        const bool asynchronous = mode == Mode::Async;
+        if (asynchronous) {
+            setenv("APS5_ASYNC_DRAW_COMPILE", "1", 1);
+            setenv("APS5_ASYNC_COMPUTE_WORDS", "1", 1);
+            setenv("APS5_ASYNC_COMPUTE_WAIT_MS", "0", 1);
+        }
         VkDriverId driver = VK_DRIVER_ID_MAX_ENUM;
         {
             const auto probe = OpenVulkanTestDevice();
@@ -438,7 +457,9 @@ int main(int argc, char** argv) {
         std::array<std::uint64_t, 3> targets{};
         for (std::size_t index = 0; index < Callees().size(); ++index) {
             const auto offset = CalleeOffset + index * 0x100u;
-            std::memcpy(block + offset, Callees()[index].code.data(), Callees()[index].code.size() * sizeof(std::uint32_t));
+            auto code = Callees()[index].code;
+            if (typedLoads && index < 2u) code.insert(code.begin(), {0xbe8303ffu, index == 0u ? 0x91016facu : 0xa1016facu, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbe8303ffu, 0x31016facu});
+            std::memcpy(block + offset, code.data(), code.size() * sizeof(std::uint32_t));
             targets[index] = Address(block + offset);
         }
         std::array<std::uint64_t, 3> shifted{};
@@ -497,10 +518,29 @@ int main(int argc, char** argv) {
                 AppendDispatch(packet, Address(block + WriterOffset), writerData);
                 AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
             }
-            AppendDispatch(packet, Address(callerBlock), userData);
-            Submit(packet);
-            Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
-            AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
+            const auto untouched = [&] {
+                for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+                    if (output[index] != 0xdeadbeefu) return false;
+                }
+                return true;
+            };
+            std::uint32_t skipped = 0;
+            for (std::uint32_t attempt = 0;; ++attempt) {
+                AppendDispatch(packet, Address(callerBlock), userData);
+                Submit(packet);
+                Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
+                AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
+                if (!asynchronous || !untouched()) break;
+                ++skipped;
+                Require(attempt < 600u, "split table call driver: the dispatch was still skipped after 600 attempts");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (asynchronous) {
+                if (stage == 0u) Require(skipped != 0u, "split table call driver: the first dispatch ran before its part pipelines were built");
+                else if (stage == 1u) Require(skipped != 0u, "split table call driver: a dispatch ran its entry part and then built the pipeline of a new callee part that its first round serves in the dispatch");
+                else Require(skipped == 0u, "split table call driver: a new table whose entry, resume and callee part pipelines were all built had its dispatch skipped");
+                std::printf("split table call driver: table %zu: %u dispatches skipped while the part pipelines built\n", stage + 1u, skipped);
+            }
             if (mode == Mode::WrittenBefore) {
                 AgcDriver::GuestMemory::Read(Address(writerOutput), std::as_writable_bytes(std::span(writerOutput, Lanes * Groups)));
                 for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
@@ -521,7 +561,7 @@ int main(int argc, char** argv) {
             }
         }
         AgcDriverShutdown_nid_postfix();
-        std::puts("split table call driver test passed");
+        std::puts(typedLoads ? "split table call driver typed-load test passed" : "split table call driver test passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

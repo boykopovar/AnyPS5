@@ -37,6 +37,7 @@ enum class RuntimeSwitch : std::size_t {
     NoDispatchRelocation,
     NoMovedRecipes,
     NoFinisherPrepare,
+    NoFinisherBatchWake,
     NoWideTableCopyHle,
     NoSampledLookupMemo,
     NoDccMipFastClear,
@@ -59,6 +60,8 @@ enum class RuntimeSwitch : std::size_t {
     NoParallelTableCompare,
     NoTableCompareSkip,
     NoJoinRetiresDirectImports,
+    NoDepthUnitRead,
+    NoBindlessDccKeep,
     NoGpuSingleKeys,
     Count,
 };

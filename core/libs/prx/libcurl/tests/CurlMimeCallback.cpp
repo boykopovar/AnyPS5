@@ -11,15 +11,20 @@
 #include "prx/libcurl/src/CurlHost.hpp"
 #include "prx/libcurl/libcurl.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <set>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -331,6 +336,117 @@ static void TestReadAbortAndSubsequentValidUpload() {
     Require(validSource.frees == 1);
 }
 
+static size_t APS5_VABI SourceReadUpper(char* buffer, size_t size, size_t count, void* opaque) {
+    const auto length = SourceRead(buffer, size, count, opaque);
+    std::transform(buffer, buffer + length, buffer, [](unsigned char value) { return static_cast<char>(std::toupper(value)); });
+    return length;
+}
+
+static void AddStreamPart(guest_curl_httppost** form, guest_curl_httppost** last, const char* name, Source& source) {
+    Require(curl_formadd_nid_postfix(form, last, CURLFORM_COPYNAME, name, CURLFORM_STREAM, &source,
+        CURLFORM_CONTENTLEN, static_cast<std::int64_t>(source.bytes.size()), CURLFORM_END) == CURL_FORMADD_OK);
+}
+
+static void ConfigureLoopbackForm(CURL* easy, guest_curl_httppost* form, const std::string& url) {
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+}
+
+static void TestFormStreamsUseTheirOwnData() {
+    Source first;
+    first.bytes = "first streamed part";
+    Source second;
+    second.bytes = "second streamed part";
+    Source handleData;
+    handleData.bytes = "not part of the form";
+    guest_curl_httppost* form = nullptr;
+    guest_curl_httppost* last = nullptr;
+    AddStreamPart(&form, &last, "one", first);
+
+    Server server({
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    });
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READDATA, &handleData) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, SourceRead) == CURLE_OK);
+    AddStreamPart(&form, &last, "two", second);
+    auto* copy = curl_easy_duphandle_nid_postfix(easy);
+    Require(copy != nullptr);
+    Require(curl_easy_setopt_nid_postfix(copy, CURLOPT_READFUNCTION, SourceReadUpper) == CURLE_OK);
+
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+    curl_easy_cleanup_nid_postfix(easy);
+    first.position = 0;
+    second.position = 0;
+    Require(curl_easy_perform_nid_postfix(copy) == CURLE_OK);
+    curl_easy_cleanup_nid_postfix(copy);
+
+    const auto& requests = server.Requests();
+    Require(requests.size() == 2);
+    Require(requests[0].find("name=\"one\"\r\n\r\nfirst streamed part\r\n--") != std::string::npos);
+    Require(requests[0].find("name=\"two\"\r\n\r\nsecond streamed part\r\n--") != std::string::npos);
+    Require(requests[1].find("name=\"one\"\r\n\r\nFIRST STREAMED PART\r\n--") != std::string::npos);
+    Require(requests[1].find("name=\"two\"\r\n\r\nSECOND STREAMED PART\r\n--") != std::string::npos);
+    Require(first.reads > 0 && second.reads > 0 && handleData.reads == 0);
+    curl_formfree_nid_postfix(form);
+}
+
+static void TestFormStreamAcrossRequests() {
+    Source source;
+    source.bytes = "streamed after the login";
+    guest_curl_httppost* form = nullptr;
+    guest_curl_httppost* last = nullptr;
+    AddStreamPart(&form, &last, "field", source);
+    {
+        Server server({
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        });
+        auto* easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, SourceRead) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPAUTH, static_cast<std::int64_t>(CURLAUTH_DIGEST)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_USERPWD, "user:password") == CURLE_OK);
+        Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+        curl_easy_cleanup_nid_postfix(easy);
+        const auto& requests = server.Requests();
+        Require(requests.size() == 2);
+        Require(requests[0].find("Content-Length: 0\r\n") != std::string::npos);
+        Require(requests[1].find("Authorization: Digest ") != std::string::npos);
+        Require(requests[1].find("\r\n\r\n" + source.bytes + "\r\n--") != std::string::npos);
+    }
+    source.position = 0;
+    {
+        Server server({"HTTP/1.1 307 Temporary Redirect\r\nLocation: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+        auto* easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, SourceRead) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_FOLLOWLOCATION, std::int64_t{1}) == CURLE_OK);
+        Require(curl_easy_perform_nid_postfix(easy) == CURLE_SEND_FAIL_REWIND);
+        curl_easy_cleanup_nid_postfix(easy);
+        Require(server.Requests().size() == 1);
+    }
+    source.position = 0;
+    source.abortOnRead = true;
+    {
+        Server server;
+        auto* easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, SourceRead) == CURLE_OK);
+        Require(curl_easy_perform_nid_postfix(easy) == CURLE_ABORTED_BY_CALLBACK);
+        curl_easy_cleanup_nid_postfix(easy);
+    }
+    curl_formfree_nid_postfix(form);
+}
+
 struct HeaderAllocationTracker {
     std::mutex mutex;
     std::set<const void*> livePointers;
@@ -604,7 +720,68 @@ static void TestMimeHeadersOwned() {
     Require(headerTracker.Snapshot() == baseline);
 }
 
+static size_t APS5_VABI DiscardForm(void*, const char*, size_t length) {
+    return length;
+}
+
+static void TestFormFileThatDoesNotResolve(const std::string& name) {
+    const auto baseline = headerTracker.Snapshot();
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    for (const auto option : {CURLFORM_FILE, CURLFORM_FILECONTENT}) {
+        guest_curl_httppost* form = nullptr;
+        guest_curl_httppost* last = nullptr;
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "file", option, name.c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+        const auto beforeGet = headerTracker.Snapshot();
+        Require(curl_formget_nid_postfix(form, nullptr, DiscardForm) == CURLE_READ_ERROR);
+        Require(headerTracker.Snapshot() == beforeGet);
+        {
+            Server server;
+            ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+            Require(curl_easy_perform_nid_postfix(easy) == CURLE_READ_ERROR);
+            Require(server.Request().empty());
+        }
+        curl_formfree_nid_postfix(form);
+
+        form = nullptr;
+        last = nullptr;
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "field", CURLFORM_COPYCONTENTS, "sent afterwards", CURLFORM_END) == CURL_FORMADD_OK);
+        {
+            Server server;
+            ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+            Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+            Require(server.Request().find("name=\"field\"\r\n\r\nsent afterwards\r\n--") != std::string::npos);
+        }
+        curl_formfree_nid_postfix(form);
+    }
+    curl_easy_cleanup_nid_postfix(easy);
+    Require(headerTracker.Snapshot() == baseline);
+}
+
+static void TestFormFileInArchiveOnly() {
+    const std::string name = "/app0/packed.txt";
+    const auto reported = NotImplementedCalls_nid_no_patch();
+    TestFormFileThatDoesNotResolve(name);
+    Require(NotImplementedCalls_nid_no_patch() == reported + 4);
+
+    auto* mime = curl_mime_init_nid_postfix(nullptr);
+    Require(mime != nullptr);
+    auto* part = curl_mime_addpart_nid_postfix(mime);
+    Require(part != nullptr);
+    bool thrown = false;
+    try {
+        curl_mime_filedata_nid_postfix(part, name.c_str());
+    } catch (const std::runtime_error& error) {
+        thrown = std::string(error.what()).find("not implemented") != std::string::npos;
+    }
+    Require(thrown);
+    curl_mime_free_nid_postfix(mime);
+}
+
 int main() {
+    const auto start = std::filesystem::current_path();
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-curl-form-files");
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"packed.txt", {'z', 'a', 'r'}}});
 #ifdef _WIN32
     WSADATA data;
     Require(WSAStartup(MAKEWORD(2, 2), &data) == 0);
@@ -617,16 +794,23 @@ int main() {
     TestNullReadFunctionKeepsNoCallbacks();
     TestReadAbortAndSubsequentValidUpload();
     Test307RedirectRewindsMimeCallback();
+    TestFormStreamsUseTheirOwnData();
+    TestFormStreamAcrossRequests();
     curl_global_cleanup_nid_postfix();
 
     Require(curl_global_init_mem_nid_postfix(
         CURL_GLOBAL_DEFAULT, TrackMalloc, TrackFree, TrackRealloc, TrackStrdup, TrackCalloc) == CURLE_OK);
     TestMimeHeadersBorrowed();
     TestMimeHeadersOwned();
+    TestFormFileThatDoesNotResolve(std::string(1024, 'n'));
+    TestFormFileInArchiveOnly();
     curl_global_cleanup_nid_postfix();
     Require(headerTracker.Snapshot().empty());
 #ifdef _WIN32
     WSACleanup();
 #endif
+    std::filesystem::current_path(start);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
     return 0;
 }
