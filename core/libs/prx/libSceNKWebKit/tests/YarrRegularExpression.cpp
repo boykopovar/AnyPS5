@@ -250,6 +250,13 @@ void TestStartInsideSurrogatePair() {
     Require(SearchRev(&expression, &textReference) == 0);
     Require(MatchedLength(&expression) == 2);
     Destroy(&expression);
+
+    const std::u16string laterPattern = u"\U0001F600|\\uDE00a";
+    StringImpl laterImpl{2, static_cast<unsigned>(laterPattern.size()), reinterpret_cast<const char*>(laterPattern.data()), 0};
+    const StringReference laterReference{&laterImpl};
+    Construct(&expression, &laterReference, 0, 0, 1);
+    Require(SearchRev(&expression, &textReference) == 1);
+    Destroy(&expression);
 }
 
 void TestGuestPointers() {
