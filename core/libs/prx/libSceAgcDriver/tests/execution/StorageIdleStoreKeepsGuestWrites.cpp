@@ -521,6 +521,7 @@ struct PendingPair {
     std::uint32_t unusedRows = 0;
     bool innerSaved = false;
     bool guestWroteBefore = false;
+    std::uint64_t guestAt = 0x2000;
 };
 
 void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device, const PendingPair& pair, bool together) {
@@ -560,7 +561,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         inner->WriteBack();
     }
     if (pair.innerNewer) writeOuter();
-    const auto guestOffset = pair.innerOffset + 0x2000;
+    const auto guestOffset = pair.innerOffset + pair.guestAt;
     if (pair.guestWroteBefore) FillGuest(surface, guestOffset, std::vector<std::byte>(0x1000, std::byte{GuestPattern}));
     if (pair.innerSaved) inner->MarkDirty();
     else inner->MarkWholeWritten();
@@ -978,6 +979,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"a newer image that leaves 1 KiB of its page unused", UnitBytes + 0x3000, 32, small, true, false, false, false, 8},
         PendingPair{"a newer image with saved guest bytes that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, true, false, false, false, 8, true},
         PendingPair{"a newer image that leaves 4 KiB of its unit unused, over a guest write", UnitBytes, Width, whole, true, false, false, false, 8, false, true},
+        PendingPair{"a newer image that leaves a part of two of its tile blocks unused, over a guest write", UnitBytes, 64, small, true, false, false, false, 8, false, true, 0},
         PendingPair{"a newer image that leaves 4 KiB of its unit unused and a guest write behind the older one's bytes", UnitBytes, Width, whole, true, false, false, true, 8},
         PendingPair{"an older image that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, false, false, false, false, 8},
         PendingPair{"an older image over a whole unit with a guest write behind the stored bytes", UnitBytes, Width, whole, false, false, false, true},

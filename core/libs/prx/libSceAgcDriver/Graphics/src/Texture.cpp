@@ -11027,7 +11027,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
     for (const auto& [begin, end] : unitRuns(unsaved)) {
-        if (drawn.rect) {
+        if (drawn.rect || !under.empty()) {
             GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
             continue;
         }
