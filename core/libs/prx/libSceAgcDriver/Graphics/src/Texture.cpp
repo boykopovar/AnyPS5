@@ -2811,6 +2811,15 @@ using Refreshing = HostThreadSlot<const StorageTexture*, RefreshingTag>;
 struct StoredBehindTag;
 using StoredBehind = HostThreadSlot<const std::vector<const StorageTexture*>*, StoredBehindTag>;
 
+struct StoresBehind {
+    const std::vector<const StorageTexture*>* previous = StoredBehind::Get();
+    std::vector<const StorageTexture*> images;
+    StoresBehind() { StoredBehind::Set(&images); }
+    ~StoresBehind() { StoredBehind::Set(previous); }
+    StoresBehind(const StoresBehind&) = delete;
+    StoresBehind& operator=(const StoresBehind&) = delete;
+};
+
 void FlushHook(std::uint64_t address, std::size_t bytes) {
     StorageTexture::FlushPending(address, bytes);
 }
@@ -7076,17 +7085,23 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     for (const auto& texture : flush) {
         if (texture->guardsReads()) trapped.push_back(texture.get());
     }
+    StoresBehind behind;
+    if (behind.previous != nullptr) behind.images = *behind.previous;
     if (flush.size() > 1) {
         std::lock_guard lock(pending.mutex);
         for (auto it = std::next(flush.begin()); it != flush.end(); ++it) {
             auto& texture = **it;
-            if (!texture.dirty && texture.anyLayerPending() && std::any_of(flush.begin(), it, [&](const auto& earlier) { return earlier->overlaps(texture.descriptor.baseAddress, static_cast<std::size_t>(texture.guestBytes)); })) texture.listPending();
+            if (!texture.dirty && texture.anyLayerPending() && std::any_of(flush.begin(), it, [&](const auto& earlier) { return earlier->overlaps(texture.descriptor.baseAddress, static_cast<std::size_t>(texture.guestBytes)); })) {
+                texture.listPending();
+                behind.images.push_back(&texture);
+            }
         }
         BumpPendingSerial();
     }
     const auto previousReason = std::exchange(flushReason, reason);
     for (const auto& texture : flush) {
         try {
+            std::erase(behind.images, texture.get());
             {
                 std::lock_guard lock(pending.mutex);
                 if (std::exchange(texture->dirty, false)) {
@@ -11002,15 +11017,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         if (drawn.rect) skippedLayer[layer] = true;
     }
     if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::Prepared)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    std::vector<const StorageTexture*> behind;
+    StoresBehind behind;
     for (const auto& range : under) {
-        if (!range.held) behind.push_back(range.image.get());
+        if (!range.held) behind.images.push_back(range.image.get());
     }
-    struct Later {
-        const std::vector<const StorageTexture*>* previous;
-        ~Later() { StoredBehind::Set(previous); }
-    } later{StoredBehind::Get()};
-    StoredBehind::Set(&behind);
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
     for (const auto& [begin, end] : unitRuns(unsaved)) {
