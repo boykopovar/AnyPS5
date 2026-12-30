@@ -63,6 +63,15 @@ def total_count(items, key):
     return sum(counts)
 
 
+def diagnostic_summary(items, key, unit, noun, omitted):
+    if display_count(omitted):
+        if not items:
+            return "no entries retained"
+        noun = f"retained {noun}"
+    total = total_count(items, key)
+    return f"{count_text(total, unit)} across {count_text(len(items), noun)}"
+
+
 def validate_recipe(recipe):
     if (not isinstance(recipe, dict) or recipe.get("format") != "anyps5-recipe"
             or type(recipe.get("version")) is not int or recipe["version"] != 1):
@@ -243,8 +252,8 @@ def render(report, recipe=None):
     if coverage.get("missing"):
         functions = counted_entries(report, "missing", "functions", "calls")
         if "functions" in report["missing"]:
-            calls = total_count(functions, "calls")
-            lines.append(f"Missing functions: {count_text(calls, 'call')} across {count_text(len(functions), 'function')}")
+            summary = diagnostic_summary(functions, "calls", "call", "function", truncated.get("functions"))
+            lines.append(f"Missing functions: {summary}")
         else:
             lines.append("Missing functions: unavailable")
         for item in functions[:DIAGNOSTIC_PREVIEW_LIMIT]:
@@ -266,8 +275,8 @@ def render(report, recipe=None):
     if coverage.get("unsupported"):
         unsupported = counted_entries(report, "shaders", "unsupported", "count")
         if "unsupported" in shaders:
-            total = total_count(unsupported, "count")
-            lines.append(f"Unsupported shader instructions: {count_text(total, 'occurrence')} across {count_text(len(unsupported), 'instruction')}")
+            summary = diagnostic_summary(unsupported, "count", "occurrence", "instruction", truncated.get("unsupported"))
+            lines.append(f"Unsupported shader instructions: {summary}")
         else:
             lines.append("Unsupported shader instructions: unavailable")
         for item in unsupported[:DIAGNOSTIC_PREVIEW_LIMIT]:
@@ -294,7 +303,7 @@ def render(report, recipe=None):
         lines.append("Warning: recovered report; the run ended without writing its normal report")
     if run.get("incomplete"):
         lines.append("Warning: one or more observations were dropped")
-    if any(value for value in truncated.values() if isinstance(value, int) and not isinstance(value, bool)):
+    if any(display_count(value) for value in truncated.values()):
         lines.append("Warning: one or more diagnostic lists were truncated")
     lines.append("This summary uses only the fields present in the local run report; it does not upload data.")
     return "\n".join(lines)

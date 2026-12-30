@@ -207,6 +207,37 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Warning: one or more observations were dropped", summary)
         self.assertIn("Warning: one or more diagnostic lists were truncated", summary)
 
+    def test_truncation_warnings_accept_whole_counts(self):
+        for key in ("functions", "unsupported", "imageFormats", "descriptors"):
+            with self.subTest(key=key):
+                report = self.report("stop-none.json")
+                report["truncated"][key] = 1.0
+                summary = render(report)
+                self.assertIn("Warning: one or more diagnostic lists were truncated", summary)
+                report["truncated"][key] = 1
+                self.assertEqual(render(report), summary)
+
+    def test_truncation_warnings_ignore_invalid_counts(self):
+        report = self.report("stop-none.json")
+        for value in (0.0, -1, True, 0.5, "1", float("inf")):
+            with self.subTest(value=value):
+                report["truncated"]["imageFormats"] = value
+                self.assertNotIn("Warning: one or more diagnostic lists were truncated", render(report))
+
+    def test_truncated_diagnostics_do_not_claim_complete_totals(self):
+        report = self.report("stop-none.json")
+        report["truncated"].update(functions=2, unsupported=1)
+        summary = render(report)
+        self.assertIn("Missing functions: no entries retained", summary)
+        self.assertIn("  - 2 additional functions omitted", summary)
+        self.assertIn("Unsupported shader instructions: no entries retained", summary)
+        self.assertIn("  - 1 additional instruction omitted", summary)
+        report["missing"]["functions"] = [{"calls": 3}]
+        report["shaders"]["unsupported"] = [{"count": 3}, {"count": 1}]
+        summary = render(report)
+        self.assertIn("Missing functions: 3 calls across 1 retained function", summary)
+        self.assertIn("Unsupported shader instructions: 4 occurrences across 2 retained instructions", summary)
+
     def test_rejects_non_boolean_run_lifecycle_flags(self):
         for flag in ("recovered", "incomplete"):
             for value in ("false", "true", 0, 1, None, [], {}):
