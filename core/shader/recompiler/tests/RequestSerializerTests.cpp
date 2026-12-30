@@ -1583,6 +1583,19 @@ void VerifySingleSampleVersion63() {
     }
 }
 
+void VerifyCoherentLoopLoadBarriers() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    const auto without = serializer.Serialize(request);
+    Require(!serializer.Deserialize(without).request.target.coherentLoopLoadBarriers);
+    request.target.coherentLoopLoadBarriers = true;
+    const auto encoded = serializer.Serialize(request);
+    Require(encoded != without);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.coherentLoopLoadBarriers);
+    Require(serializer.Serialize(replay.request) == encoded);
+}
+
 void VerifySplitState() {
     const ShaderRecompiler::RequestSerializer serializer;
     const std::vector<std::uint32_t> state{3u, 7u, 11u};
@@ -2381,6 +2394,7 @@ int main(int argc, char** argv) {
     VerifyFmaFloatField();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
+    VerifyCoherentLoopLoadBarriers();
     VerifySplitState();
     VerifyTexelOffsetLimits();
     VerifySampleContexts();

@@ -4500,6 +4500,10 @@ const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch() {
     return &g_locimpVtable;
 }
 
+bool LibcOwnsLocaleVtable_nid_no_patch(const GuestLocale::FacetVtable* table) {
+    return table == &g_locimpVtable || table == &g_localeVtable || table == &g_copiedLocaleVtable;
+}
+
 GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch() {
     std::lock_guard<std::mutex> lock(g_localeInitMutex);
     GuestLocale::Implementation* global = InitializedGlobalLocale();

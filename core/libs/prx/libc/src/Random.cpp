@@ -107,8 +107,7 @@ std::uint64_t g_rand48Multiplier = DefaultRand48Multiplier;
 std::uint16_t g_rand48Addend = DefaultRand48Addend;
 std::uint16_t g_seed48Result[3]{};
 
-std::uint64_t NextRand48(std::uint16_t* seed, const char* function) {
-    if (seed == nullptr) throw std::invalid_argument(std::string(function) + ": null seed");
+std::uint64_t NextRand48(std::uint16_t (&seed)[3]) {
     constexpr std::uint64_t Mask = (1ull << 48) - 1;
     std::uint64_t value = (static_cast<std::uint64_t>(seed[2]) << 32) | (static_cast<std::uint64_t>(seed[1]) << 16) | seed[0];
     value = (value * g_rand48Multiplier + g_rand48Addend) & Mask;
@@ -118,35 +117,47 @@ std::uint64_t NextRand48(std::uint16_t* seed, const char* function) {
     return value;
 }
 
+std::uint64_t NextGuestRand48(std::uint16_t* seed, const char* function) {
+    if (seed == nullptr) throw std::invalid_argument(std::string(function) + ": null seed");
+    std::uint16_t words[3];
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(words, seed, sizeof(words));
+    const std::uint64_t value = read ? NextRand48(words) : 0;
+    const bool written = read && GuestCopyOut_nid_no_patch(seed, words, sizeof(words));
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(function);
+    return value;
+}
+
 }
 
 extern "C" {
 
 double APS5_VABI erand48_nid_postfix(std::uint16_t* seed) {
-    return std::ldexp(static_cast<double>(NextRand48(seed, __func__) >> 16), -32);
+    return std::ldexp(static_cast<double>(NextGuestRand48(seed, __func__) >> 16), -32);
 }
 
 std::int64_t APS5_VABI nrand48_nid_postfix(std::uint16_t* seed) {
-    return static_cast<std::int64_t>(NextRand48(seed, __func__) >> 17);
+    return static_cast<std::int64_t>(NextGuestRand48(seed, __func__) >> 17);
 }
 
 std::int64_t APS5_VABI jrand48_nid_postfix(std::uint16_t* seed) {
-    return static_cast<std::int64_t>(NextRand48(seed, __func__) >> 16);
+    return static_cast<std::int64_t>(NextGuestRand48(seed, __func__) >> 16);
 }
 
 double APS5_VABI drand48_nid_postfix() {
     std::lock_guard lock(g_randomLock);
-    return std::ldexp(static_cast<double>(NextRand48(g_rand48Seed, __func__) >> 16), -32);
+    return std::ldexp(static_cast<double>(NextRand48(g_rand48Seed) >> 16), -32);
 }
 
 std::int64_t APS5_VABI lrand48_nid_postfix() {
     std::lock_guard lock(g_randomLock);
-    return static_cast<std::int64_t>(NextRand48(g_rand48Seed, __func__) >> 17);
+    return static_cast<std::int64_t>(NextRand48(g_rand48Seed) >> 17);
 }
 
 std::int64_t APS5_VABI mrand48_nid_postfix() {
     std::lock_guard lock(g_randomLock);
-    return static_cast<std::int64_t>(NextRand48(g_rand48Seed, __func__) >> 16);
+    return static_cast<std::int64_t>(NextRand48(g_rand48Seed) >> 16);
 }
 
 void APS5_VABI srand48_nid_postfix(std::int64_t seedval) {
@@ -213,6 +224,7 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
     char* previous = g_random.table;
     int type = MaxTypes - 1;
     while (size < MinimumStateBytes[static_cast<std::size_t>(type)]) --type;
+    if (!GuestWritable_nid_no_patch(state, static_cast<std::size_t>(MinimumStateBytes[static_cast<std::size_t>(type)]))) GuestFault_nid_no_patch(__func__);
     g_random = {state, type, Degrees[static_cast<std::size_t>(type)], Separations[static_cast<std::size_t>(type)], 0, 0};
     SeedLocked(static_cast<std::uint32_t>(seed));
     SaveTypeWordLocked();
@@ -220,9 +232,12 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
 }
 
 char* APS5_VABI setstate_nid_postfix(char* state) {
-    if (state == nullptr) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_randomLock);
-    const std::uint32_t word = LoadWord(state, 0);
+    std::uint32_t word = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&word, state, sizeof(word));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     const int type = static_cast<int>(word % MaxTypes);
     const std::uint32_t rear = word / MaxTypes;
     const int degree = Degrees[static_cast<std::size_t>(type)];

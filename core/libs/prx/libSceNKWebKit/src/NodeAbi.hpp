@@ -68,6 +68,30 @@ struct Element : ContainerNode {
     bool hasDuplicateAttribute;
 };
 
+struct HTMLInputElementMembers {
+    std::uint64_t beforeInputType[16];
+    void* inputType;
+    std::uint64_t afterInputType;
+};
+
+struct HTMLInputElement : Element, HTMLInputElementMembers {};
+
+struct HTMLMediaElementMembers {
+    std::uint32_t beforeNetworkState[155];
+    std::uint32_t networkState;
+    std::uint64_t beforeError[7];
+    void* error;
+    std::uint64_t afterError[67];
+};
+
+struct HTMLMediaElement : Element, HTMLMediaElementMembers {};
+
+struct HTMLVideoElementMembers {
+    std::uint64_t members[9];
+};
+
+struct HTMLVideoElement : HTMLMediaElement, HTMLVideoElementMembers {};
+
 struct TemplateContentDocumentFragment;
 
 struct HTMLTemplateElement : Element {
@@ -118,7 +142,9 @@ constexpr std::uint32_t NodeFlagIsConnected = 1u << 10;
 constexpr std::uint32_t NodeFlagIsInShadowTree = 1u << 11;
 constexpr std::uint32_t NodeFlagIsUnknownElement = 1u << 12;
 constexpr std::uint32_t NodeFlagHasEventTargetData = 1u << 13;
+constexpr std::uint32_t NodeFlagIsLink = 1u << 16;
 constexpr std::uint32_t NodeFlagIsParsingChildrenFinished = 1u << 18;
+constexpr std::uint32_t NodeFlagHasSyntheticAttrChildNodes = 1u << 19;
 constexpr std::uint32_t NodeFlagHasCustomStyleResolveCallbacks = 1u << 21;
 
 constexpr std::uint32_t NodeHasParentBit = 1;
@@ -134,18 +160,24 @@ constexpr std::uint32_t ElementDataFlagCount = 5;
 #define NKWEBKIT_CHECK_ATTRIBUTE(member, offset) static_assert(offsetof(Attribute, member) == offset);
 #define NKWEBKIT_CHECK_ELEMENT_DATA(member, offset) static_assert(offsetof(ElementData, member) == offset);
 #define NKWEBKIT_CHECK_UNIQUE_ELEMENT_DATA(member, offset) static_assert(sizeof(ElementData) + offsetof(UniqueElementDataMembers, member) == offset);
+#define NKWEBKIT_CHECK_INPUT_ELEMENT(member, offset) static_assert(sizeof(Element) + offsetof(HTMLInputElementMembers, member) == offset);
+#define NKWEBKIT_CHECK_MEDIA_ELEMENT(member, offset) static_assert(sizeof(Element) + offsetof(HTMLMediaElementMembers, member) == offset);
 #define NKWEBKIT_CHECK_TREE_SCOPE(member, offset) static_assert(offsetof(TreeScope, member) == offset);
 
 NKWEBKIT_NODE_LAYOUT(NKWEBKIT_CHECK_NODE)
 NKWEBKIT_ATTRIBUTE_LAYOUT(NKWEBKIT_CHECK_ATTRIBUTE)
 NKWEBKIT_ELEMENT_DATA_LAYOUT(NKWEBKIT_CHECK_ELEMENT_DATA)
 NKWEBKIT_UNIQUE_ELEMENT_DATA_LAYOUT(NKWEBKIT_CHECK_UNIQUE_ELEMENT_DATA)
+NKWEBKIT_INPUT_ELEMENT_LAYOUT(NKWEBKIT_CHECK_INPUT_ELEMENT)
+NKWEBKIT_MEDIA_ELEMENT_LAYOUT(NKWEBKIT_CHECK_MEDIA_ELEMENT)
 NKWEBKIT_TREE_SCOPE_LAYOUT(NKWEBKIT_CHECK_TREE_SCOPE)
 
 #undef NKWEBKIT_CHECK_NODE
 #undef NKWEBKIT_CHECK_ATTRIBUTE
 #undef NKWEBKIT_CHECK_ELEMENT_DATA
 #undef NKWEBKIT_CHECK_UNIQUE_ELEMENT_DATA
+#undef NKWEBKIT_CHECK_INPUT_ELEMENT
+#undef NKWEBKIT_CHECK_MEDIA_ELEMENT
 #undef NKWEBKIT_CHECK_TREE_SCOPE
 
 static_assert(sizeof(Node) == WebKitLayouts::NodeSize);
@@ -155,6 +187,9 @@ static_assert(sizeof(ElementData) == WebKitLayouts::ElementDataSize);
 static_assert(sizeof(UniqueElementData) == WebKitLayouts::UniqueElementDataSize);
 static_assert(sizeof(Element) == WebKitLayouts::ElementSize);
 static_assert(sizeof(HTMLTemplateElement) == WebKitLayouts::TemplateElementSize);
+static_assert(sizeof(HTMLInputElement) == WebKitLayouts::InputElementSize);
+static_assert(sizeof(HTMLMediaElement) == WebKitLayouts::MediaElementSize);
+static_assert(sizeof(HTMLVideoElement) == WebKitLayouts::VideoElementSize);
 static_assert(sizeof(TemplateContentDocumentFragment) == WebKitLayouts::TemplateContentSize);
 static_assert(sizeof(CharacterData) == WebKitLayouts::CharacterDataSize);
 static_assert(sizeof(DocumentType) == WebKitLayouts::DocumentTypeSize);

@@ -18,6 +18,14 @@
 #include <utility>
 
 namespace {
+std::chrono::steady_clock::time_point inputTime{};
+}
+
+std::chrono::steady_clock::time_point defaultInputNow() {
+    return inputTime;
+}
+
+namespace {
 const char* defaultName = "Headset microphone";
 const char* listedName = "Headset microphone";
 const char* secondListedName = nullptr;
@@ -195,7 +203,7 @@ void CheckUnnamedDefaultDisconnect() {
             "an unnamed default input did not open successfully");
     unplugged = true;
     defaultName = "Restored microphone";
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    inputTime += std::chrono::seconds(1);
     std::array<std::int16_t, 256 * 2> block{};
     Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 2 && opened == 2
             && openedName == "Restored microphone" && sceAudioInGetSilentState(port) == 0,
@@ -215,7 +223,7 @@ void CheckNamedDeviceDoesNotPollDefault() {
     Require(port > 0 && defaultInfoQueries == queriesBefore,
             "an explicitly named input queried the system default");
     unplugged = true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    inputTime += std::chrono::seconds(1);
     std::array<std::int16_t, 256 * 2> block{};
     Require(sceAudioInInput(port, block.data()) == 256 && defaultInfoQueries == queriesBefore,
             "an explicitly named input began polling the system default after disconnect");
@@ -270,14 +278,21 @@ void CheckMicrophoneThatAppearsLater(bool firstOpenTimesOut) {
     muteState = 1;
     Require(sceAudioInGetSilentState(port) == 5, "a muted port without a microphone did not report both states");
     muteState = 0;
-    Require(openAttempts == 1 || std::chrono::steady_clock::now() - returnedAt >= std::chrono::seconds(1),
+    Require(openAttempts == 1,
         "the failed first open was retried within a second");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    inputTime += std::chrono::seconds(1);
     Require(IsSilent(port) && (openAttempts == 1) == firstOpenTimesOut,
         firstOpenTimesOut ? "a first open that timed out was repeated while no default input was named" : "the failed first open was not retried");
     defaultName = "Late microphone";
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    Require(!IsSilent(port) && opened == 1 && openedName == "Late microphone" && sceAudioInGetSilentState(port) == 0,
+    const auto recoveryEnd = std::chrono::steady_clock::now() + std::chrono::seconds(firstOpenTimesOut ? 10 : 0);
+    inputTime += std::chrono::seconds(1);
+    bool silent = IsSilent(port);
+    while (silent && std::chrono::steady_clock::now() < recoveryEnd) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        inputTime += std::chrono::seconds(1);
+        silent = IsSilent(port);
+    }
+    Require(!silent && opened == 1 && openedName == "Late microphone" && sceAudioInGetSilentState(port) == 0,
         "the port did not capture from a microphone that appeared after it was opened");
     Require(sceAudioInClose(port) == 0 && closed == 1, "the port did not close the microphone that appeared later");
     haveSamples = false;
@@ -362,9 +377,10 @@ int main() {
         const int port = sceAudioInOpen(1, 0, 0, 256, 48000, 2);
         Require(port > 0 && opened == 1 && openedName == "Headset microphone", "the port did not open the default input by name");
         defaultName = "Webcam microphone";
+        inputTime += std::chrono::milliseconds(999);
         sceAudioInInput(port, block.data());
         Require(opened == 1, "the default input was checked again within a second");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        inputTime += std::chrono::milliseconds(1);
         std::future<int> silentState;
         bool completedDuringQuery = false;
         onDefaultQuery = [&] {
@@ -396,7 +412,7 @@ int main() {
             "the port retried the failed reopen within a second");
         defaultName = "Replacement microphone";
         haveSamples = true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        inputTime += std::chrono::seconds(1);
         Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 5 &&
             openedName == "Replacement microphone" && sceAudioInGetSilentState(port) == 0 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
@@ -416,6 +432,7 @@ int main() {
         failNextOpen = true;
         const auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
         do {
+            inputTime += std::chrono::seconds(1);
             block.fill(1);
             Require(sceAudioInInput(deferredPort, block.data()) == 256, "the waiting port did not return a grain");
         } while (openAttempts == 6 && std::chrono::steady_clock::now() < retryDeadline);
@@ -427,7 +444,7 @@ int main() {
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 7,
             "the deferred port retried again within a second");
         defaultName = "Restored microphone";
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        inputTime += std::chrono::seconds(1);
         Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 8 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
             "the timed-out port did not recover after the default input changed");
