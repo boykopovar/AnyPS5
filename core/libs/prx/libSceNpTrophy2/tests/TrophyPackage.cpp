@@ -376,6 +376,20 @@ void testEnumStats() {
     check(removed.problems.empty() && removed.updates.size() == 1 && removed.updates[0].value == 0 && stats.Value(InitialUser, 0, 30) == std::optional<std::uint64_t>(0), "a reverse status set was not cleared");
     const auto inverse = NpTrophy2::ApplyStatRules(rules, event("COLLECT_REVERSE", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
     check(inverse.problems.empty() && inverse.updates.size() == 1 && inverse.updates[0].value == 0 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(0), "a reverse collection did not clear its ids");
+    NpTrophy2::StatStore other("enum");
+    check(other.Value(InitialUser, 0, 20) == 0, "the second writer did not load the empty collection");
+    const auto apply = [&](NpTrophy2::StatStore& writer, const char* action, const char* property, const char* item, std::uint64_t expected) {
+        const auto result = NpTrophy2::ApplyStatRules(rules, event(action, {{property, std::nullopt, std::string("[") + item + "]", false, {item}}}), writer, InitialUser, 0);
+        check(result.updates.size() == 1 && result.updates.front().value == expected, "an enum update lost another writer's changes");
+    };
+    apply(stats, "COLLECT", "items", "red", 2);
+    apply(other, "COLLECT", "items", "blue", 6);
+    apply(stats, "COLLECT_REVERSE", "items", "red", 4);
+    apply(other, "STATUS", "available", "on", 2);
+    apply(stats, "STATUS", "available", "off", 6);
+    apply(other, "STATUS", "unavailable", "on", 4);
+    NpTrophy2::StatStore reloaded("enum");
+    check(reloaded.Value(InitialUser, 0, 20) == 4 && reloaded.Value(InitialUser, 0, 30) == 4, "the merged enum values were not persisted");
     const char numericDefinitions[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"collection"}]})";
     const char emptyRules[] = R"({"statsExtractionRuleArray":[]})";
     const auto numericRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericDefinitions}, {"stats_extraction.json", emptyRules}}));
