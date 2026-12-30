@@ -205,10 +205,14 @@ ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, Emulatio
         rectangle = ShaderRecompiler::BuildRectListShaders(vertexResult, pixelResult, target);
         shaders.push_back({ShaderStage::TessellationControl, &rectangle.control, 0});
         shaders.push_back({ShaderStage::TessellationEvaluation, &rectangle.evaluation, 0});
-    } else if (pixelResult.barycentricEmulation.active && emulation == Emulation::Geometry) {
-        geometry = ShaderRecompiler::BuildBarycentricGeometryShader(vertexResult, pixelResult, target, device.GeometryLimits());
+    } else if (auto built = pixelResult.barycentricEmulation.active && emulation == Emulation::Geometry ? ShaderRecompiler::TryBuildBarycentricGeometryShader(vertexResult, pixelResult, target, device.GeometryLimits()) : std::nullopt) {
+        geometry = std::move(*built);
         shaders.push_back({ShaderStage::Geometry, &geometry, 0});
     } else if (pixelResult.barycentricEmulation.active) {
+        if (emulation == Emulation::Geometry) {
+            Require(ManyInputs, "the geometry stage does not fit the device limits with few inputs");
+            std::puts("the geometry stage does not fit the device limits with many inputs, drawing through the tessellation stages");
+        }
         patches = ShaderRecompiler::BuildBarycentricTessellationShaders(vertexResult, pixelResult, target, device.MaxFragmentInputComponents(), provoking == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 2u : 0u);
         shaders.push_back({ShaderStage::TessellationControl, &patches.control, 0});
         shaders.push_back({ShaderStage::TessellationEvaluation, &patches.evaluation, 0});

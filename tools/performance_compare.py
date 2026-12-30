@@ -88,6 +88,14 @@ def validate(summary):
     if values != sorted(values):
         raise ValueError("frame_ms must satisfy p50 <= p90 <= p99 <= max")
     number(summary.get("gpu_busy_ms_per_present"), "gpu_busy_ms_per_present")
+    if "process_cpu_ms_per_present" in summary:
+        number(summary["process_cpu_ms_per_present"], "process_cpu_ms_per_present")
+    if "thread_cpu_ms_per_present" in summary:
+        threads = summary["thread_cpu_ms_per_present"]
+        if not isinstance(threads, dict):
+            raise ValueError("thread_cpu_ms_per_present must be an object")
+        for name, value in threads.items():
+            number(value, f"thread_cpu_ms_per_present.{name}")
     workers = summary.get("worker_busy_pct")
     if not isinstance(workers, dict):
         raise ValueError("worker_busy_pct must be an object")
@@ -217,6 +225,16 @@ def has_event_loss(summary):
     return summary["trace_dropped"] and (not explained or any(thread.get("events_lost", 0) for thread in threads))
 
 
+def cpu_per_present(baseline, candidate):
+    if not any(field in summary for summary in (baseline, candidate)
+               for field in ("process_cpu_ms_per_present", "thread_cpu_ms_per_present")):
+        return None
+    before = baseline.get("thread_cpu_ms_per_present", {})
+    after = candidate.get("thread_cpu_ms_per_present", {})
+    return {"process": delta(baseline.get("process_cpu_ms_per_present"), candidate.get("process_cpu_ms_per_present")),
+            "threads": {name: delta(before.get(name), after.get(name)) for name in sorted(before.keys() | after.keys())}}
+
+
 def compare(baseline, candidate):
     metrics = {f"frame_ms.{key}": delta(baseline["frame_ms"][key], candidate["frame_ms"][key])
                for key in PERCENTILES}
@@ -272,9 +290,13 @@ def compare(baseline, candidate):
         missing = [key for key in (*CONTEXT, *OPTIONAL_STRINGS, *OPTIONAL_INTEGERS) if not summary.get(key)]
         if missing:
             notes.append(f"{label}: missing configuration: {', '.join(missing)}.")
-    return {"baseline": baseline, "candidate": candidate, "configuration_differences": differences,
-            "metrics_ms": metrics, "top_phases_ms_per_frame": phases, "worker_busy_pct": workers,
-            "graphics_track": graphics, "notes": notes}
+    report = {"baseline": baseline, "candidate": candidate, "configuration_differences": differences,
+              "metrics_ms": metrics, "top_phases_ms_per_frame": phases, "worker_busy_pct": workers,
+              "graphics_track": graphics, "notes": notes}
+    cpu = cpu_per_present(baseline, candidate)
+    if cpu is not None:
+        report["cpu_ms_per_present"] = cpu
+    return report
 
 
 FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
@@ -287,7 +309,7 @@ def load_frame_intervals(path):
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
     parsed_whole_json = False
-    if stripped[0] in "[{" and "[FrameTiming]" not in stripped:
+    if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -321,14 +343,6 @@ def load_frame_intervals(path):
             item = line.strip()
             if not item or item.startswith("#"):
                 continue
-            if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
-                continue
             if item.startswith("{"):
                 try:
                     record = json.loads(item, object_pairs_hook=unique_json_object)
@@ -342,6 +356,15 @@ def load_frame_intervals(path):
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
+                continue
+            if "[FrameTiming]" in item:
+                match = FRAME_TIMING_INTERVAL.search(item)
+                if match:
+                    try:
+                        raw_values.append(float(match.group(1)))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
@@ -399,6 +422,7 @@ def summarize_frame_intervals(intervals_ms):
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
         "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
         "hitches_50ms_per_min": hitches_50ms / minutes,
@@ -454,6 +478,8 @@ def _load_bmp_rgb(data, path):
     dib_size = struct.unpack_from("<I", data, 14)[0]
     if dib_size < 40 or 14 + dib_size > len(data):
         raise ValueError(f"{path}: unsupported BMP DIB header size {dib_size}")
+    if pixel_offset < 14 + dib_size:
+        raise ValueError(f"{path}: BMP pixel data at offset {pixel_offset} starts inside the {14 + dib_size}-byte header")
     width, raw_height, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
     if width <= 0 or raw_height == 0 or planes != 1:
         raise ValueError(f"{path}: invalid BMP dimensions ({width}x{raw_height}, planes={planes})")
@@ -635,6 +661,15 @@ def markdown(report):
             columns = ["n/a" if values[field] is None else format(values[field], "+.3f" if field.startswith("change") else ".3f")
                        for field in ("baseline", "candidate", "change", "change_pct")]
             lines.append(f"| {cell(GRAPHICS_LABELS.get(name, name))} | {' | '.join(columns)} |")
+    if "cpu_ms_per_present" in report:
+        cpu = report["cpu_ms_per_present"]
+        rows = [("process", cpu["process"]), *(("thread " + name, values) for name, values in cpu["threads"].items())]
+        lines.extend(["", "## CPU time per present (ms)", "", "| Metric | Baseline | Candidate | Change | Change (%) |",
+                      "| --- | ---: | ---: | ---: | ---: |"])
+        for name, values in rows:
+            columns = ["n/a" if values[field] is None else format(values[field], "+.3f" if field.startswith("change") else ".3f")
+                       for field in ("baseline", "candidate", "change", "change_pct")]
+            lines.append(f"| {cell(name)} | {' | '.join(columns)} |")
     if "frame_intervals" in report:
         lines.extend(["", "## Frame interval tails & hitches", "", "| Metric | Baseline | Candidate | Change | Change (%) |",
                       "| --- | ---: | ---: | ---: | ---: |"])

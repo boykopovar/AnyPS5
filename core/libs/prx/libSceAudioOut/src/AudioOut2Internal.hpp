@@ -101,7 +101,7 @@ struct AudioOut2Port {
 struct AudioOut2Context {
     std::mutex lock;
     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
-    std::uint32_t queueDepth = 1;
+    std::uint32_t queueCapacity = 2;
     // Fallback hardware queue model for a context without an SDL device: pushes that have not
     // finished playing, and the time the last of them finishes; playback is real time, so the queue
     // drains as the wall clock advances. With a device the unplayed grains are the hardware queue.

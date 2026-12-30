@@ -185,8 +185,8 @@ public:
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
-    static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
-    using RunAccess = std::array<std::uint64_t, 3>;
+    static constexpr std::uint64_t RunAccessWritten = DispatchRunAccess::Written, RunAccessImage = DispatchRunAccess::Image, RunAccessBuffer = DispatchRunAccess::Buffer;
+    using RunAccess = DispatchRunAccess::Access;
     static constexpr RunAccess RunAccessAnyImageRead{0, ~std::uint64_t{0}, RunAccessImage};
     static std::uint32_t PeekUnorderedDispatch();
     VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr);
@@ -385,6 +385,7 @@ public:
         std::uint64_t note;
         int value;
         std::int64_t word = -1;
+        bool finished = false;
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     void PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
@@ -906,7 +907,7 @@ public:
     // The entries with serial in (afterSerial, throughSerial], oldest first; `missing` counts the
     // serials of that range not in the ring (not finished yet, or overwritten by newer batches).
     // An entry is overwritten once the batch CompletedRingSize serials later finishes.
-    static constexpr std::size_t CompletedRingSize = 512;
+    static constexpr std::size_t CompletedRingSize = 4096;
     std::vector<Completed> CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing) const;
     // The newest submitted serial and its vkQueueSubmit time (ring mutex only).
     std::uint64_t NewestSubmitted(std::chrono::steady_clock::time_point* submittedAt = nullptr) const;
@@ -1059,7 +1060,7 @@ private:
         VkPipelineStageFlags coveredStages = 0;
         std::uint32_t deferredDispatchQueue = 0;
         std::vector<const void*> deferredRun;
-        std::vector<RunAccess> runAccess;
+        DispatchRunAccess runAccess;
         std::vector<std::function<void(Recorder&)>> afterRun;
         // The hazard tracker's accesses since its last simulated barrier (see NoteAccess).
         struct Tracker {
@@ -1223,7 +1224,6 @@ private:
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();
-    bool runConflict(std::span<const RunAccess> accesses) const;
     bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
@@ -1353,7 +1353,7 @@ private:
     std::vector<VkQueryPool> sparePools;
     std::uint64_t timingPoolsCreated = 0;
     mutable AgcDriver::Mutex completedMutex;
-    std::array<Completed, CompletedRingSize> completed;
+    std::vector<Completed> completed = std::vector<Completed>(CompletedRingSize);
     std::uint64_t newestSubmitted = 0;
     std::chrono::steady_clock::time_point newestSubmittedAt{};
     using DrawSnapshotKey = std::tuple<std::uint64_t, SnapshotUse, std::size_t>;

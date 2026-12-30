@@ -47,6 +47,7 @@ private:
 };
 
 class StorageTexture;
+class SampleZeroColor;
 struct HostImportCopy;
 
 class StorageImageFormatCache {
@@ -97,7 +98,12 @@ struct SparseLevelBinds {
     VkDeviceSize bytes = 0;
 };
 
-std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel);
+std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t imageLayers = 0);
+bool SparseLayersShareTail(std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t mipLevels, VkImageAspectFlags aspect);
+bool SparseImageSupported(const Context& context, const VkImageCreateInfo& info, VkImageAspectFlags aspect);
+std::vector<VkSparseImageMemoryRequirements> SparseRequirements(const Context& context, VkImage image);
+struct OwnedImage;
+VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, SparseLevelBinds& plan, const VkMemoryRequirements& requirements);
 bool ClearKeepsDenormals(const Context& context, VkFormat format);
 bool IntegerFormat(VkFormat format);
 bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<const std::uint32_t, 4> pattern, VkClearColorValue& clear);
@@ -180,6 +186,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    bool ViewsExternalImage() const { return image == VK_NULL_HANDLE && storageSource == nullptr; }
     const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
@@ -202,6 +209,12 @@ public:
     void MarkReleased() { released.store(true, std::memory_order_release); }
     bool Dormant() const { return dormant.load(std::memory_order_acquire); }
     void SetDormant(bool value) { dormant.store(value, std::memory_order_release); }
+    struct KeptUse {
+        std::uint64_t present;
+        std::chrono::steady_clock::time_point used;
+    };
+    void NoteKept() const;
+    KeptUse LastKept() const { return {keptPresent.load(std::memory_order_relaxed), std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(keptAt.load(std::memory_order_relaxed)))}; }
 
 private:
     Texture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, VkComponentMapping components, std::span<const std::byte> snapshot, std::shared_ptr<Buffer> staging, bool depthCompare, bool layerRows, const VkClearColorValue* clear, std::optional<std::span<const std::uint32_t>> packedSlabs, std::span<const HostImportCopy> sources, bool unormView);
@@ -214,6 +227,8 @@ private:
 
     // Held by value: cached textures outlive the Context of the draw that created them.
     Context context;
+    mutable std::atomic<std::uint64_t> keptPresent{0};
+    mutable std::atomic<std::chrono::steady_clock::rep> keptAt{0};
     mutable DccKeyProof keyProof;
     // The snapshot constructor's image (null for a view of a storage image); `owned` frees it.
     VkImage image = VK_NULL_HANDLE;
@@ -322,14 +337,15 @@ public:
     bool Attachable() const { return attachable; }
     VkImageView AttachmentView(VkFormat format, std::uint32_t mip = 0, std::uint32_t depthSlice = 0, std::uint32_t layers = 1, std::uint32_t layer = 0);
     VkImageView AttachmentProxyView();
+    std::shared_ptr<SampleZeroColor> SampleZeroAttachment(VkFormat format, std::uint32_t mip, std::uint32_t layer, std::uint32_t samples);
     void RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void WriteBack();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
-    void MarkDirty();
+    void MarkDirty(std::optional<std::uint64_t> streamPosition = std::nullopt);
     void RequireDccKeysWritableForFirstWrite() const;
-    void MarkWholeWritten();
-    void MarkUnitsWritten(const std::vector<bool>& units);
+    void MarkWholeWritten(std::optional<std::uint64_t> streamPosition = std::nullopt);
+    void MarkUnitsWritten(const std::vector<bool>& units, std::optional<std::uint64_t> streamPosition = std::nullopt);
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
     std::uint32_t TrackedUnits() const { return trackedLayers; }
@@ -681,6 +697,9 @@ public:
     static std::uint64_t CompletionLabelStores();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
+    std::uint64_t SampleZeroBytes() const;
+    std::uint64_t HeldBytes() const { return BudgetBytes() + SampleZeroBytes(); }
+    std::uint64_t HeldBytesOn(std::uint32_t heap) const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     std::size_t HeldBaselineBytes() const {
         std::size_t bytes = 0;
@@ -746,15 +765,18 @@ private:
     void writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess = false);
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
-    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
+    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage);
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
+    void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped);
     bool changedByPartialStoreOnly(std::uint32_t layer) const;
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
-    bool stampedKeptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
-    bool blockKeptByCpu(std::uint32_t unit, std::uint64_t at) const;
+    bool storedOverByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pagesLeftToGpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    bool keptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    bool unitKeptByCpu(std::uint32_t unit) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     void forgetKeptAtUnwatch(std::uint32_t unit);
     bool keptAtUnwatchHolds(std::uint64_t from, std::uint32_t unit) const;
@@ -873,7 +895,7 @@ private:
     // layer generation (the whole-surface fast check), `dirty` whether any layer is pending.
     std::uint64_t layerBegin(std::uint32_t layer) const { return descriptor.baseAddress + static_cast<std::uint64_t>(layer) * trackedLayerBytes; }
     bool anyLayerPending() const;
-    bool refresh(std::uint32_t firstLayer, std::uint32_t lastLayer);
+    bool refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, bool borrows = true);
     void noteLayersBehind(std::uint32_t firstLayer, std::uint32_t lastLayer, const std::vector<bool>& outside);
     void refreshGeneration();
     std::uint64_t advanceUnchanged(std::uint32_t unit, std::uint64_t to);
@@ -886,7 +908,7 @@ private:
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
-    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
+    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true, std::optional<std::uint64_t> streamPosition = std::nullopt);
     bool hasTiledReadbackEdges() const;
     bool unitUnmapped(std::uint32_t unit) const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
@@ -1075,6 +1097,7 @@ private:
     std::int8_t singlePassState = -1;
     bool attachable = false;
     std::map<std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> attachmentViews;
+    std::map<std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t>, std::shared_ptr<SampleZeroColor>> sampleZeroColors;
     VkImage proxyImage = VK_NULL_HANDLE;
     ImageAllocation proxyAllocation;
     VkImageView proxyView = VK_NULL_HANDLE;
@@ -1101,6 +1124,7 @@ private:
     std::atomic<bool> repeatedWriteThisFlip{false};
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
+    std::uint64_t writePosition = 0;
     std::uint64_t zeroForgetMarks = 0;
     std::uint64_t zeroForgetBegin = 0;
     std::uint64_t zeroForgetEnd = 0;
