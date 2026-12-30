@@ -12,6 +12,7 @@ test('every selectable language supplies the primary interface and English fallb
     required.push('replaceTitle', 'replaceHelp', 'keepEditing', 'discard', 'draftTitle', 'draftHelp', 'restoreDraft', 'draftRestored');
     required.push('profileTitleId', 'profileTitleIdHelp', 'profileTitleIdError');
     required.push('importRejected', 'importRead', 'line', 'preserved', 'imported', 'importFailed', 'fileTooLarge', 'invalidUtf8');
+    required.push('downloaded', 'copied', 'clipboardFailed');
     for (let index = 0; index < 6; index++) required.push(`group${index}`);
     for (let index = 0; index < 4; index++) required.push(`faq${index}Question`, `faq${index}Answer`);
     for (const [key, message] of Object.entries(messages.en)) {
