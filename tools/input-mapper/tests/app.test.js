@@ -76,6 +76,7 @@ class MockElement extends EventTarget {
 function matches(node, selector) {
     if (selector.startsWith('.')) return node.className.split(/\s+/u).includes(selector.slice(1));
     if (selector === '[aria-invalid="true"]') return node.getAttribute('aria-invalid') === 'true';
+    if (selector === '[aria-expanded="true"]') return node.getAttribute('aria-expanded') === 'true';
     if (selector === '[data-view]') return Object.hasOwn(node.dataset, 'view');
     const attr = /^\[data-action="([^"]+)"\]$/u.exec(selector);
     if (attr) return node.dataset.action === attr[1];
@@ -291,6 +292,26 @@ for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
             assert.equal(app.get('status').textContent, 'Imported second.ini.');
             assert.equal(storage.getItem(draftKey), null);
         }
+    });
+}
+
+for (const picker of ['binding', 'language']) {
+    test(`a delayed import with the ${picker} picker open`, async t => {
+        const app = await setup(t, 'import-picker-' + picker);
+        await app.importFile('first.ini', 'Cross = KEY:J\n');
+        const read = Promise.withResolvers();
+        await app.importFile('next.ini', 'Square = KEY:Z\n', read.promise);
+
+        const trigger = picker === 'binding' ? app.get('mappings').querySelectorAll('.dropdown-trigger')[1] : app.get('settings');
+        const dialog = app.get('picker-dialog');
+        trigger.setAttribute('aria-expanded', 'true');
+        dialog.open = true;
+        dialog.close = () => { dialog.open = false; };
+        read.resolve();
+        await setImmediate();
+
+        assert.equal(app.get('preview').value, 'Square = KEY:Z\n');
+        assert.equal(dialog.open, picker === 'language');
     });
 }
 

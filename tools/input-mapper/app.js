@@ -492,6 +492,7 @@ function renderInputSettings() {
 
 function render(focusEntry) {
     const container = byId('mappings');
+    if (container.querySelector('[aria-expanded="true"]')) byId('picker-dialog').close();
     container.replaceChildren();
     for (const group of groups) {
         const section = element('section', undefined, 'group');
