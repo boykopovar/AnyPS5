@@ -2896,7 +2896,7 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool storesOnly, std::vector<std::pair<std::uint64_t, std::uint64_t>>* unproven) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch, std::vector<std::pair<std::uint64_t, std::uint64_t>>* unproven) {
     written.clear();
     if (unproven != nullptr) unproven->clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
@@ -2964,9 +2964,9 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto blockStart = tracker.blockBegin(block);
         const auto noted = tracker.cpuPages.find(block);
         const auto window = tracker.windowPages.find(block);
-        const auto& storedPages = storesOnly && tracker.covers(begin, static_cast<std::size_t>(stop - begin)) ? tracker.cpuStoredPages : tracker.cpuPages;
+        const auto& storedPages = skipRewatch && tracker.covers(begin, static_cast<std::size_t>(stop - begin)) ? tracker.cpuStoredPages : tracker.cpuPages;
         const auto stores = storedPages.find(block);
-        const auto rewatch = storesOnly ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
+        const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
         const bool rewatched = rewatch != tracker.rewatchPages.end();
         if (unproven != nullptr) {
             const auto newest = tracker.newestUnknownMark(block);
