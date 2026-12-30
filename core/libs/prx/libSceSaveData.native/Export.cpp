@@ -2048,6 +2048,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     AddPathAlias_nid_no_patch(mountPoint.c_str(), absolutePath.c_str());
     g_slots[slot].used = true;
     g_slots[slot].user_id = localMount.user_id;
+    g_slots[slot].read_only = open && rdonly && !rdwr;
     g_slots[slot].mount_point = mountPoint;
     g_slots[slot].real_path = real_path;
     g_slots[slot].resource = localMount.resource;
@@ -2158,6 +2159,7 @@ int APS5_VABI sceSaveDataSaveIcon(const SaveDataMountPoint* mount_point, const S
     if (slot == -1) {
         return SAVE_DATA_ERROR_NOT_MOUNTED;
     }
+    if (!g_slots[slot].can_write()) return SAVE_DATA_ERROR_BAD_MOUNTED;
     const std::size_t bytes = std::min(localIcon.buf_size, localIcon.data_size);
     const auto start = reinterpret_cast<std::uintptr_t>(localIcon.buf);
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - start) {
@@ -2191,6 +2193,7 @@ int APS5_VABI sceSaveDataSaveIconByPath(const SaveDataMountPoint* mount_point, c
     const int slot = find_slot_by_mount_point(localPoint.data);
     if (slot == -1) return SAVE_DATA_ERROR_NOT_MOUNTED;
 
+    if (!g_slots[slot].can_write()) return SAVE_DATA_ERROR_BAD_MOUNTED;
     try {
         const auto source = ResolveArchivedPath_nid_no_patch(guestPath.c_str(), false);
         std::vector<char> bytes;
@@ -2235,6 +2238,7 @@ static int setParam(const SaveDataMountPoint* mount_point, uint32_t param_type, 
     if (!param_field(param_type, &field) || param_buf_size == 0 || (!field.text && param_buf_size < field.size)) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
+    if (!g_slots[slot].can_write()) return SAVE_DATA_ERROR_BAD_MOUNTED;
     SaveDataParam param = load_param(g_slots[slot].data_path());
     char* destination = reinterpret_cast<char*>(&param) + field.offset;
     if (field.text) {
