@@ -10758,7 +10758,13 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         GuestRanges written;
         GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
         late = storedPages(written, walked);
-        dropped = dropped || outsideOf(stores, late) != stores;
+        const auto left = outsideOf(stores, outsideOf(stores, late));
+        dropped = dropped || !left.empty();
+        for (const auto& [from, to] : writeBackObserver ? left : GuestRanges{}) {
+            std::vector<std::byte> seen(static_cast<std::size_t>(to - from));
+            GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
+            writeBackObserver->Store(from, seen);
+        }
     }
     const auto leave = [&](const GuestRanges& left) {
         keep = outsideOf(keep, left);

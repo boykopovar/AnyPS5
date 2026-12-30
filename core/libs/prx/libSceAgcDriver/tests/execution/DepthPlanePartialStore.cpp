@@ -414,10 +414,20 @@ constexpr LeftCase LeftCases[]{
         for (int draw = 0; draw < 2; ++draw) Require(plane.ShowsBeyond(0.9f) == LeftTexels, "a draw does not see the depth clear");
     }, true},
     {"clear during the store", [](LeftPlane& plane) {
-        clearedInStore = &plane;
-        plane.StoresBesideGuestWrite(GuestWritesUnitAndClears);
-        plane.Flushes();
-        plane.HoldsClear();
+        using StoreStep = AgcDriver::Graphics::StorageTexture::StoreStep;
+        for (const auto step : {StoreStep::Prepared, StoreStep::RoundTrip}) {
+            plane.FillsHtile(ExpandedHtile);
+            FillUnit(plane.plane, LeftUnit, ClearedDepth);
+            plane.WritesDepth();
+            clearedInStore = &plane;
+            guestWrittenUnit = plane.plane + LeftUnit * UnitTexels;
+            AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(step, GuestWritesUnitAndClears);
+            plane.Flushes(LeftUnit, 1);
+            AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(step, nullptr);
+            Require(guestWrittenUnit == nullptr, "the depth store made no round trip through the CPU");
+            plane.Flushes();
+            plane.HoldsClear();
+        }
     }},
     {"store inside a draw writing depth", [](LeftPlane& plane) { plane.KeepsDrawReadingPlane(); }},
     {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane.base + LeftUnit * Block); }, true, true},
