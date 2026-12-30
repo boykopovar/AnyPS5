@@ -1673,10 +1673,12 @@ void ResolvePublicationOrderTests(AgcDriver::VulkanDevice& device) {
     cleanup.Finish();
 }
 
-#ifndef _WIN32
 const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (context.hostImportAlignment == 0) return "skipped, the device imports no host memory, so no multisampled DCC plane lies in a compared host import";
+#ifdef _WIN32
+    if (context.settleQueue != VK_NULL_HANDLE && context.settleQueueMutex != nullptr) return "skipped, the device has a second queue to settle host imports on, so their comparison is not permanent on Windows";
+#endif
     Require(AgcDriver::GuestMemory::WriteWatched(), "the guest arena is not write-watched");
     const auto decided = AgcDriver::Graphics::PrepareImportWatch(context);
     if (decided != AgcDriver::Graphics::ImportWatch::Unwatch) return "skipped, the device reports host imports that keep write protection, so the write-watch probe compares none of them";
@@ -1835,7 +1837,6 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     }
     return nullptr;
 }
-#endif
 
 int main(int argc, char** argv) {
     try {
@@ -1905,10 +1906,6 @@ int main(int argc, char** argv) {
         if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--dcc-compared-import") {
             const auto samples = argc == 2 ? 0u : std::string_view(argv[2]) == "2" ? 2u : std::string_view(argv[2]) == "4" ? 4u : std::string_view(argv[2]) == "8" ? 8u : 0u;
             Require(argc == 2 || samples != 0, "unknown DCC test sample count");
-#ifdef _WIN32
-            std::puts("skipped, Linux comparison mode only: Windows host imports settle on a second queue or keep their write watch");
-            return VulkanTestSkipped;
-#else
             const char* skipped = nullptr;
             try {
                 skipped = DccComparedImportTests(*device, samples);
@@ -1923,7 +1920,6 @@ int main(int argc, char** argv) {
             }
             std::cout << "Multisampled DCC compared host import tests passed\n";
             return 0;
-#endif
         }
         if (argc == 2) {
             const std::string_view arg(argv[1]);
