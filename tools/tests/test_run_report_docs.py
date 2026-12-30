@@ -1,6 +1,11 @@
 """The run report docs must describe the switch, where the file goes and what the system fields and the privacy filter do."""
+import json
 from pathlib import Path
+import sys
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from run_report_summary import render
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN_REPORT = ROOT / "docs/user/run-report.md"
@@ -10,6 +15,14 @@ USAGE = ROOT / "docs/user/USAGE.md"
 def section(name):
     text = RUN_REPORT.read_text(encoding="utf-8")
     return text.partition(f"\n## {name}\n")[2].partition("\n## ")[0]
+
+
+def report(name):
+    return json.loads((ROOT / "docs/run-report-fixtures" / name).read_text(encoding="utf-8"))
+
+
+def summary_line(data, label):
+    return next(line for line in render(data).splitlines() if line.startswith(label + ":"))
 
 
 def rows(text):
@@ -22,6 +35,12 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_milestone_coverage(self):
+        text = section("Which milestones a system records")
+        for name in ("missing-metadata-gpu.json", "zero-present.json"):
+            with self.subTest(name=name):
+                self.assertIn(summary_line(report(name), "Rendering"), text)
+
     def test_unknown_build_identity(self):
         text = section("Unknown is null")
         self.assertRegex(text, r"`anyps5\.commit`[^.]*`null`")

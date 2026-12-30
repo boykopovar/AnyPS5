@@ -117,7 +117,9 @@ Values pass through the same text filter as the report, so a path or a user name
 | Windows | recorded with a recent relinker and a runtime that supports the report hook | recorded | recorded |
 | macOS | recorded | recorded | recorded |
 
-`coverage.milestones` is true on every system; it means the stage, the milestones the system records and the frame counts were collected. A missing milestone can mean the run ended earlier or that the system or conversion lacks support for it. Linux and older Windows conversions can reach `first-draw` or `presents` with no `loaded` or `started`. `firstDraw` in particular is not set by compute work that is submitted and waited for on its own.
+The current runtime sets `coverage.milestones` to true on every system in the table. A missing milestone can mean the run ended earlier or that the system or conversion lacks support for it. Linux and older Windows conversions can reach `first-draw` or `presents` with no `loaded` or `started`. `firstDraw` in particular is not set by compute work that is submitted and waited for on its own.
+
+Check `coverage.milestones` before interpreting a zero in `run.framesPresented`. When coverage is false, as in `missing-metadata-gpu.json`, the stage is `unknown`, the milestones are empty and the zero is a placeholder. The summary says `Rendering: milestone data was not collected`. With coverage enabled, `zero-present.json` records a measured zero and the summary says `Rendering: 0 frames`.
 
 ## What the runtime counts
 
