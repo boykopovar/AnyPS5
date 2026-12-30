@@ -100,8 +100,6 @@ std::int8_t APS5_VABI utext_hasMetaData_nid_postfix(const UText* text);
 
 }
 
-UText* SetupUText(UText* text, std::int32_t extraSpace, std::int32_t* status, const char* caller);
-
 namespace Icu {
 
 UText* ShallowCloneText_nid_no_patch(UText* destination, const UText* source, std::int32_t* status);

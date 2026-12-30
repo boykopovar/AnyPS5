@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstring>
 
+UText* SetupUText(UText* text, std::int32_t extraSpace, std::int32_t* status, const char* caller);
+
 namespace {
 
 constexpr std::int32_t ProviderStableChunks = 1 << 2;

@@ -28,6 +28,8 @@
 
 #undef utext_close
 
+UText* SetupUText(UText* text, std::int32_t extraSpace, std::int32_t* status, const char* caller);
+
 static_assert(sizeof(UText) == 144);
 static_assert(offsetof(UText, magic) == 0);
 static_assert(offsetof(UText, flags) == 4);
