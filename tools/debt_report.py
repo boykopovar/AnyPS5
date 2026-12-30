@@ -34,10 +34,12 @@ GENERIC = {"int", "void", "char", "bool", "float", "double", "size_t", "ssize_t"
            "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
            "nullptr", "true", "false", "errno", "main", "this"}
 CLOSES = re.compile(r"Closes when:(.*)", re.S)
+SENTENCE = r"(?:[^.]|\.(?!\s|$))*"
+CLAUSE = r"(?:[^.;]|\.(?!\s|$))*"
 ON_CONSOLE = r"\b(?:PS5|console)\b"
-MEASURED_ON_CONSOLE = re.compile(rf"\b(?:measured|measurement)\b[^.]*{ON_CONSOLE}", re.I)
-NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|requires?|closes when)\b[^.,;:()]*\b(?:measured|measurement)\b[^.;]*{ON_CONSOLE}"
-                rf"|(?:measured|measurement)\b[^.;]*\b(?:not|nor) (?:on\b[^.,;:()]*|in |the |an? )?{ON_CONSOLE}"
+MEASURED_ON_CONSOLE = re.compile(rf"\b(?:measured|measurement)\b{SENTENCE}{ON_CONSOLE}", re.I)
+NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|requires?|closes when)\b[^.,;:()]*\b(?:measured|measurement)\b{CLAUSE}{ON_CONSOLE}"
+                rf"|(?:measured|measurement)\b{CLAUSE}\b(?:not|nor) (?:on\b[^.,;:()]*|in |the |an? )?{ON_CONSOLE}"
                 r"|(?:no|not|without)(?: an?| new)? (?:PS5|console)[- ](?:measured|measurement)")
 OPEN_QUESTION = re.compile(r"\b(?:(?:is|are|was|were|stays?|remains?)(?: \w+)? (?:unknown|unverified|unmeasured|unchecked|untested|assumed|inferred)"
                            r"|(?:is|are|was|were|has|have) not(?: been)? (?:known|verified|checked|tested|measured|swept|covered|compared|established)"
@@ -46,11 +48,11 @@ GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeFo
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
     ("firmware", re.compile(r"\b(?:unknown signatures?\b|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
-                            r"|no credible prototype|parameter lists?\b[^.]*\b(?:unverified|unknown)\b|import[- ]resolution\b|declared without parameters\b|parameterless\b"
-                            r"|unidentified export\b|signature\b[^.]*\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
+                            rf"|no credible prototype|parameter lists?\b{SENTENCE}\b(?:unverified|unknown)\b|import[- ]resolution\b|declared without parameters\b|parameterless\b"
+                            rf"|unidentified export\b|signature\b{SENTENCE}\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
     ("console", re.compile(rf"\b(?:{NOT_MEASURED}|unmeasured\b|not (?:been )?measured\b|unverified on (?:a |the )?(?:PS5|console)\b"
                            r"|(?:not|never) (?:confirmed|verified|checked) on (?:a |the )?(?:PS5|console|hardware)\b|nothing is checked on the console\b|no console\b"
-                           r"|console's\b[^.]*\b(?:not known|unknown|unverified)\b|(?:not known|unknown|unresolved|unverified)\b[^.]*\bon (?:a |the )?console\b"
+                           rf"|console's\b{SENTENCE}\b(?:not known|unknown|unverified)\b|(?:not known|unknown|unresolved|unverified)\b{SENTENCE}\bon (?:a |the )?console\b"
                            r"|measured in an emulator\b|neither documented nor measured\b|unverified console\b|uncited assumption\b)", re.I)),
     ("firmware", re.compile(r"\b(?:needs? (?:the |a )?(?:firmware|module|disassembly)\b|firmware (?:module )?readings?\b|from the firmware module\b|read from the module\b)", re.I)),
 )

@@ -111,6 +111,18 @@ class LabelTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
 
+    def test_closer_reads_past_periods_inside_a_sentence(self):
+        cases = {
+            "measured with the [hardware oracle](../HW_ORACLE.md) on RDNA2, not on the console's gfx1013": "console",
+            "the parameter list of `libSceExample.sprx` 13.42 is unknown": "firmware",
+            "the console's answer in libSceExample.sprx 13.42 is unknown": "console",
+            "the console's answer is 0. An unknown flag throws": "code",
+            "the console's answer is 0.\nAn unknown flag throws": "code",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
+
     def test_platforms(self):
         self.assertEqual(debt_report.platforms("on Windows and macOS"), ["windows", "macos"])
         self.assertEqual(debt_report.platforms("on Windows, macOS and Linux"), [])
