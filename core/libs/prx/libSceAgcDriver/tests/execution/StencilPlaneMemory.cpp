@@ -87,11 +87,11 @@ VkStencilOpState Stencil(VkCompareOp compare, VkStencilOp pass, std::uint32_t re
     return {VK_STENCIL_OP_KEEP, pass, VK_STENCIL_OP_KEEP, compare, 0xffu, 0xffu, reference};
 }
 
-bool SampleStencil(AgcDriver::VulkanDevice& device, std::uint64_t stencilBase) {
+bool SampleStencil(AgcDriver::VulkanDevice& device, std::uint64_t stencilBase, VkExtent2D extent = PlaneExtent) {
     AgcDriver::Graphics::GuestTextureResource resource{};
     resource.baseAddress = stencilBase;
-    resource.width = PlaneWidth;
-    resource.height = PlaneHeight;
+    resource.width = extent.width;
+    resource.height = extent.height;
     resource.format = 5u;
     resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
     resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
@@ -762,6 +762,10 @@ constexpr LeftCase LeftCases[]{
     {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(LeftPlane(plane.device, plane.shaders, false)); }},
     {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane); }, true},
     {"newer clear after the store", [](LeftPlane& plane) { plane.KeepsNewerClear(LeftPlane(plane.device, plane.shaders, false)); }},
+    {"sampled before the store", [](LeftPlane& plane) {
+        plane.StoresAround(plane, [&] { Require(SampleStencil(plane.device, plane.stencilBase, LeftExtent), "the plane could not be sampled"); });
+        plane.KeepsGuestWrite(LateGuestStencil);
+    }},
     {"clear during the store", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite([&] { plane.FlushesStencil(); }, [&] { plane.Clears(); });
         plane.HoldsClear();

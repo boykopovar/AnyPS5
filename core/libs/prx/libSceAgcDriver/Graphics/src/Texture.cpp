@@ -10396,7 +10396,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     };
     const auto guestHolds = [&](std::uint64_t from, std::uint64_t to) {
         const auto bytes = static_cast<std::size_t>(to - from);
-        return !GuestMemory::Watched(from, bytes) || GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), bytes));
+        return !GuestMemory::Watched(from, bytes) || (original.size() == guestBytes && GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), bytes)));
     };
     const auto sharedWith = [&](const Adjacent& entry) {
         const auto begin = entry.texture->layerBegin(entry.layer);

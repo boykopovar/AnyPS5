@@ -636,6 +636,51 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     Require(wrong == 0, "overlapping pending images: a newer image behind a queued read kept the older results from that read");
 }
 
+void StoreUnderTwoNewer(GuestSurface& surface, AgcDriver::VulkanDevice& device, bool queuedRead) {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr std::uint32_t partlyHigh = Width - 8;
+    const auto context = device.graphicsContext();
+    const auto create = [&](std::uint32_t height, std::span<const std::byte> texels) {
+        FillGuest(surface, 0, texels);
+        auto texture = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address(), height), 0);
+        device.WaitIdle();
+        return texture;
+    };
+    const auto wholeTexels = Texels(UnitBytes, 16);
+    const auto partTexels = Texels(UnitBytes, 17);
+    const auto oldest = create(Width, Texels(UnitBytes, 15));
+    const auto whole = create(Width, wholeTexels);
+    const auto part = create(partlyHigh, partTexels);
+    FillGuest(surface, 0, Texels(UnitBytes, 3));
+    queuedReadOpen.store(!queuedRead, std::memory_order_release);
+    if (queuedRead) {
+        DrawPipeline::Queue0().Enqueue([] {
+            while (!queuedReadOpen.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }, {}, 0, {}, {{surface.Address(), surface.Address() + UnitBytes}});
+    }
+    const auto dropped = DroppedResults();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (const auto& image : {oldest, whole, part}) image->MarkWholeWritten();
+        oldest->WriteBack();
+    }
+    EndQueuedRead(surface.Address(), UnitBytes);
+    StorageTexture::FlushPending(surface.Address(), UnitBytes);
+    std::vector<std::byte> stored(UnitBytes);
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    auto expected = wholeTexels;
+    const AgcDriver::Graphics::ColorTargetLayout layout(Width, partlyHigh, AgcDriver::Graphics::ColorTileMode::Standard64KB);
+    for (std::uint32_t texel = 0; texel < Width * partlyHigh; ++texel) {
+        const auto at = layout.Offset(texel % Width, texel / Width);
+        std::memcpy(expected.data() + at, partTexels.data() + at, 4);
+    }
+    std::size_t wrong = 0;
+    for (std::size_t at = 0; at < UnitBytes; ++at) wrong += stored[at] != expected[at] ? 1u : 0u;
+    std::printf("overlapping pending images, two newer ones over the stored one%s: %zu of %zu bytes do not hold the newest results\n", queuedRead ? ", behind a queued read" : "", wrong, UnitBytes);
+    Require(wrong == 0, "overlapping pending images: the store of the oldest of three images lost results of the newer ones");
+    Require(DroppedResults() == dropped, "overlapping pending images: results that two newer images replaced count as dropped for the guest");
+}
+
 void StoreBesideNeighbor(GuestSurface& surface, AgcDriver::VulkanDevice& device) {
     const auto context = device.graphicsContext();
     constexpr std::size_t imageBytes = 0x8000;
@@ -809,6 +854,10 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     if (!imported) {
         for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}}) {
             StoreBeforeQueuedRead(surface, *device, queued);
+            device->WaitIdle();
+        }
+        for (const bool queuedRead : {false, true}) {
+            StoreUnderTwoNewer(surface, *device, queuedRead);
             device->WaitIdle();
         }
         for (const bool together : {false, true}) {
