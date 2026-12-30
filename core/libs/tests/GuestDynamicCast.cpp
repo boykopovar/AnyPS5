@@ -138,6 +138,17 @@ void CheckMemberPointerCatch() {
     Require(*static_cast<const std::ptrdiff_t*>(object) == -1);
     Require(catches(&typeid(void (Outer::*)()), &typeid(std::nullptr_t), &object, 0));
     Require(static_cast<const std::ptrdiff_t*>(object)[0] == 0 && static_cast<const std::ptrdiff_t*>(object)[1] == 0);
+    const auto& plain = static_cast<const __cxxabiv1::__pointer_to_member_type_info&>(typeid(void (Outer::*)()));
+    const struct {
+        const void* vtable;
+        const char* name;
+        unsigned flags;
+        const std::type_info* pointee;
+        const std::type_info* context;
+    } record{*reinterpret_cast<const void* const*>(&plain), "M5OuterDoFvvE", 0x40, plain.__pointee, plain.__context};
+    const auto* nothrowing = reinterpret_cast<const std::type_info*>(&record);
+    Require(catches(&typeid(void (Outer::*)()), nothrowing, &object, 0));
+    Require(!catches(nothrowing, &typeid(void (Outer::*)()), &object, 0));
 }
 
 } // namespace

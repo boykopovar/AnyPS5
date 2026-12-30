@@ -518,8 +518,7 @@ static bool MemberPointerMatch(const __cxxabiv1::__pointer_to_member_type_info* 
     }
     if (std::strcmp(Kind(thrown), "N10__cxxabiv129__pointer_to_member_type_infoE") != 0) return false;
     auto* t = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(thrown);
-    if (((t->__flags & 7) & ~(caught->__flags & 7)) || ((caught->__flags & 0x60) & ~(t->__flags & 0x60))) return false;
-    return Equal(caught->__context, t->__context) && Equal(caught->__pointee, t->__pointee);
+    return Equal(caught->__context, t->__context) && Equal(caught->__pointee, t->__pointee) && PointerMatch(caught, t, object, 0, true);
 }
 
 bool Match(const std::type_info* caught, const std::type_info* thrown, void*& object) {
