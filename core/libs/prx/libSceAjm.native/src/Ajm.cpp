@@ -1868,7 +1868,8 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             break;
         }
         const std::size_t frameChannelBytes = instance.aacChannels * sampleBytes;
-        if (pcmOutputs.Room() < (Resampling(instance) ? frameChannelBytes : EmittedSamples(instance, instance.aacFrameSamples) * frameChannelBytes)) {
+        const bool lengthUnknown = instance.aacFrameSamples == 0;
+        if (!lengthUnknown && pcmOutputs.Room() < (Resampling(instance) ? frameChannelBytes : EmittedSamples(instance, instance.aacFrameSamples) * frameChannelBytes)) {
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
@@ -1878,7 +1879,6 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         packet->size = static_cast<int>(frameBytes);
         int status = avcodec_send_packet(instance.aac, packet.get());
         std::size_t received = 0;
-        const bool lengthUnknown = instance.aacFrameSamples == 0;
         bool noRoomForFirstFrame = false;
         while (status >= 0 && (status = avcodec_receive_frame(instance.aac, decoded.get())) == 0) {
             if (++received > 1) throw std::runtime_error("AJM M4AAC: one input frame decoded to more than one output frame (raw input holding several access units is not implemented)");
@@ -2021,16 +2021,17 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
 }
 
 std::int32_t ClearContext(Instance& instance) {
+    if (instance.aac) {
+        OpenAac(instance);
+        instance.aacFrameSamples = 0;
+        instance.aacDelayFrames = AacDelayFrames(instance);
+    }
     instance.totalDecodedSamples = 0;
     instance.segmentSamples = 0;
     instance.gapless.skippedSamples = 0;
     if (HasAt9Decoder(instance) && instance.initialized) ResetDecoder(instance);
     if (instance.mp3) avcodec_flush_buffers(instance.mp3);
     if (instance.opus) opus_multistream_decoder_ctl(instance.opus, OPUS_RESET_STATE);
-    if (instance.aac) {
-        avcodec_flush_buffers(instance.aac);
-        instance.aacDelayFrames = AacDelayFrames(instance);
-    }
     std::int32_t result = 0;
     if (instance.codec == CODEC_SRC && instance.initialized) {
         instance.initialized = false;
