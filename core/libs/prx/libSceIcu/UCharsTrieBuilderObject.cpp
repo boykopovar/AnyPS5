@@ -1268,16 +1268,18 @@ void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErro
         builder.elementsCapacity = static_cast<std::int32_t>(newCapacity);
     }
     Element* element = builder.elements + builder.elementsLength++;
+    std::int32_t error = 0;
     if (text.size() > 0xffff) {
-        Store(status, IndexOutOfBounds);
+        error = IndexOutOfBounds;
     } else {
         Store(element, Element{Length(builder.strings), value});
         const auto length = static_cast<char16_t>(text.size());
         Append(builder.strings, &length, 1);
         Append(builder.strings, text.data(), static_cast<std::int32_t>(text.size()));
-        if (Flags(builder.strings) & IsBogus) Store(status, MemoryAllocationError);
+        if (Flags(builder.strings) & IsBogus) error = MemoryAllocationError;
     }
     Store(self, builder);
+    if (error != 0) Store(status, error);
     return self;
 }
 
@@ -1305,9 +1307,9 @@ void APS5_VABI _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOpti
         uprv_free_nid_postfix(output.uchars);
         output.uchars = static_cast<char16_t*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(capacity) * sizeof(char16_t)));
         if (!output.uchars) {
-            Store(status, MemoryAllocationError);
             output.capacity = 0;
             StoreOutput(self, output);
+            Store(status, MemoryAllocationError);
             return;
         }
         output.capacity = capacity;
