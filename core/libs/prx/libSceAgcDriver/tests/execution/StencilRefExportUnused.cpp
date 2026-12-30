@@ -292,12 +292,12 @@ constexpr std::array<CombineCase, 16> CombineCases{{
 }};
 
 void StencilCombineExport(const CombineCase& selected) {
-    alignas(256) static constexpr std::array<std::uint32_t, 13> positionStencil{
-        0x7e0e1100u, 0xd7650001u, 0x000100c1u, 0x34020282u, 0xdacc0000u, 0x07000701u, 0xbf8cc07fu,
+    alignas(256) static constexpr std::array<std::uint32_t, 15> positionStencil{
+        0x7e0e1100u, 0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x34020282u, 0xdacc0000u, 0x07000701u, 0xbf8cc07fu,
         0xbf960000u, 0x340e0e88u, 0xf8001882u, 0x700u, 0xbf810000u, 0xbf810000u,
     };
-    alignas(256) static constexpr std::array<std::uint32_t, 13> depthPositionStencil{
-        0x7e0e1100u, 0xd7650001u, 0x000100c1u, 0x34020282u, 0xdacc0000u, 0x07000701u, 0xbf8cc07fu,
+    alignas(256) static constexpr std::array<std::uint32_t, 15> depthPositionStencil{
+        0x7e0e1100u, 0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x34020282u, 0xdacc0000u, 0x07000701u, 0xbf8cc07fu,
         0xbf960000u, 0x340e0e88u, 0x7e0002f0u, 0xf8001883u, 0x700u, 0xbf810000u,
     };
     constexpr std::uint32_t Constant = 5u;
