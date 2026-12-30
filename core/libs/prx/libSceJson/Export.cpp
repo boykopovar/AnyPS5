@@ -1795,12 +1795,20 @@ bool APS5_VABI _ZNK3sce4Json5ValuecvbEv_nid_no_patch(const Value* self) {
 APS5_EXPORT("a-aMMUXqrN0", _ZNK3sce4Json5ValuecvbEv_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value4swapERS1__nid_no_patch(Value* self, Value* other) {
-    const ValueType type = self->type;
-    self->type = other->type;
-    other->type = type;
-    const auto payload = self->payload;
-    self->payload = other->payload;
-    other->payload = payload;
+    Value localSelf{};
+    Value localOther{};
+    if (!self || !other || !GuestCopyIn_nid_no_patch(&localSelf, self, sizeof(localSelf)) || !GuestCopyIn_nid_no_patch(&localOther, other, sizeof(localOther))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const ValueType type = localSelf.type;
+    localSelf.type = localOther.type;
+    localOther.type = type;
+    const auto payload = localSelf.payload;
+    localSelf.payload = localOther.payload;
+    localOther.payload = payload;
+    if (!GuestCopyOut_nid_no_patch(self, &localSelf, sizeof(localSelf)) || !GuestCopyOut_nid_no_patch(other, &localOther, sizeof(localOther))) {
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 APS5_EXPORT("9PqrCLfKZZI", _ZN3sce4Json5Value4swapERS1__nid_no_patch);
 
