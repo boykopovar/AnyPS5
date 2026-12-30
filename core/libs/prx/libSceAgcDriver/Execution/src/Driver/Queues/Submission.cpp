@@ -1509,13 +1509,14 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto address = wait.address;
     const std::size_t bytes = wait.bytes;
     if (address % bytes != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
-    if (submission.stores.Overlaps(address, bytes) || OwnStoreRejects(packet, address, bytes, submission.queue) || !Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
+    if (submission.stores.Overlaps(address, bytes)) return;
     if (const auto worker = workers.find(submission.queue); worker != workers.end()) {
         for (const auto& [serial, stores] : worker->second.unfinishedStores) {
             if (serial > submission.serial) break;
             if (stores.Overlaps(address, bytes)) return;
         }
     }
+    if (OwnStoreRejects(packet, address, bytes, submission.queue) || !Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
     submission.heldAtSubmit.insert(cursor);
 }
 
