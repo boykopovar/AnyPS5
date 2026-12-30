@@ -240,6 +240,37 @@ void CheckEarlyAnswers() {
     Require(sceSrcUtilityGetAjmContext(reinterpret_cast<const void*>(0x10), nullptr) == 0, "a null output does not read the handle");
 }
 
+void CheckBufferedResample() {
+    std::array<float, 882> input{};
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(i % 37) / 37.0f;
+    const auto run = [&](bool drain) {
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, handle.data()) == 0, "streaming initialize");
+        std::vector<float> result;
+        std::array<float, 1024> output{};
+        const auto convert = [&](const float* data, int frames, int capacity) {
+            std::uint32_t produced = 0;
+            Require(sceSrcUtilityResample(handle.data(), frames, data, capacity, output.data(), &produced) == 0, "streaming resample");
+            Require(produced > 0 && produced <= static_cast<std::uint32_t>(capacity), "streaming output count");
+            result.insert(result.end(), output.begin(), output.begin() + produced);
+        };
+        convert(input.data(), 441, 128);
+        if (drain) convert(nullptr, 0, 512);
+        convert(input.data() + 441, 441, 1024);
+        std::uint32_t tail = 0;
+        Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &tail) == 0 && tail <= output.size(), "streaming flush");
+        result.insert(result.end(), output.begin(), output.begin() + tail);
+        Require(sceSrcUtilityFinalize(handle.data()) == 0, "streaming finalize");
+        return result;
+    };
+    const auto uninterrupted = run(false);
+    const auto drained = run(true);
+    Require(uninterrupted.size() == drained.size(), "draining changed the resampled length");
+    for (std::size_t i = 0; i < drained.size(); ++i) {
+        Require(std::fabs(uninterrupted[i] - drained[i]) < 1e-5f, "draining changed the resampled audio");
+    }
+}
+
 void CheckResampleAndFlush() {
     constexpr int FLUSHED = static_cast<int>(0x815D000A);
     for (std::uint32_t channels = 1; channels <= 8; ++channels) {
@@ -516,6 +547,8 @@ void CheckOutputRejectedBeforeAllocation() {
     const pid_t probe = fork();
     Require(probe >= 0, "fork must succeed");
     if (probe == 0) {
+        void* reserved = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (reserved == MAP_FAILED) _exit(54);
         struct rusage probeBefore {};
         if (getrusage(RUSAGE_SELF, &probeBefore) != 0) _exit(50);
         std::vector<std::uint8_t> resident;
@@ -559,6 +592,34 @@ void CheckOutputRejectedBeforeAllocation() {
     Require(waitpid(child, &status, 0) == child, "the child must finish");
     Require(WIFEXITED(status), "the output refusal must stay inside the export");
     Require(WEXITSTATUS(status) == 0, "an unwritable output must be refused before the input frame vector is allocated");
+}
+
+void CheckDelayQueryUnderProbeFailure() {
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        const int delay = sceSrcUtilityGetDelaySamples(22050, 44100);
+        if (delay <= 0) _exit(23);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the delay query under probe failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "a valid rate-only query must return a delay when the probe cannot read the host map");
 }
 #endif
 
@@ -615,12 +676,16 @@ int main() {
         std::fprintf(stderr, "the process parameters fixture could not be installed\n");
         return 2;
     }
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckDelayQueryUnderProbeFailure();
+#endif
     CheckDelaySamples();
     CheckHandleSize();
     CheckPriority();
     CheckGuestPointerAccess();
     CheckEarlyAnswers();
     CheckResampleAndFlush();
+    CheckBufferedResample();
     CheckTerminateEx();
     CheckOversizedCounts();
     CheckReadTrapInput();

@@ -46,6 +46,7 @@ int main() {
                 _ZNK3sce4Json6String4findERKS1_m(&missing, &needle, 0) == none && _ZNK3sce4Json6String5rfindERKS1_m(&missing, &needle, none) == none,
             "Missing haystack storage must reject empty and non-empty needles");
     Require(_ZNK3sce4Json6String4findEPKcmm(&text, nullptr, 0, none) == none && _ZNK3sce4Json6String5rfindEPKcmm(&text, nullptr, none, none) == none, "Oversized counts must be rejected before touching the needle");
+    Require(_ZNK3sce4Json6String4findEPKcmm(&text, "X", 0, none - 1) == none && _ZNK3sce4Json6String5rfindEPKcmm(&text, "X", none, none - 1) == none, "Oversized counts with a readable needle must return none without allocating");
     const auto faults = [](auto search) {
         try {
             search();

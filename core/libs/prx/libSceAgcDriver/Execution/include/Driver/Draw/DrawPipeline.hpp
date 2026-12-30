@@ -94,10 +94,10 @@ public:
     void NoteDecodeDrainSkip() { decodeDrainSkips.fetch_add(1, std::memory_order_relaxed); }
     std::uint64_t DecodeDrainSkips() const { return decodeDrainSkips.load(std::memory_order_relaxed); }
     std::optional<std::uint64_t> PendingLabel(std::uint64_t address, std::size_t bytes);
-    static bool HeldReads(std::uint64_t address, std::size_t bytes);
+    static std::uint64_t StreamPosition();
+    static bool HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition = std::numeric_limits<std::uint64_t>::max(), std::uint64_t after = 0);
     std::uint64_t CommitterThread() const { return committerThread.load(std::memory_order_acquire); }
     static std::uint64_t HeldReadQueries();
-    void ReleaseRunningReads();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);
     bool LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten = nullptr);
     static bool HoldsKnownStores() { return knownStores.load(std::memory_order_acquire) != 0; }
@@ -180,6 +180,8 @@ class DrawFinisher {
 public:
     using Job = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
+    static constexpr std::size_t Depth = 16;
+    static constexpr std::size_t ResumeDepth = Depth / 2;
     struct Pending {
         std::uint64_t key = 0;
         std::uint64_t shape = 0;
@@ -219,10 +221,13 @@ public:
     void Drain();
     void Settle();
     void ReleaseRan();
+    std::uint64_t ProducerWaits() const { return producerWaits.load(std::memory_order_acquire); }
+    std::uint64_t DrainWaits() const { return drainWaits.load(std::memory_order_acquire); }
 
 private:
     DrawFinisher() = default;
     void run();
+    void waitUntilEmpty(std::unique_lock<std::mutex>& lock);
     inline static std::atomic<std::size_t> outstanding{0};
     inline static std::atomic<bool> holdJobsUntilDrain{false};
     inline static std::atomic<bool> drainRequested{false};
@@ -241,6 +246,10 @@ private:
     std::exception_ptr failure;
     bool running = false;
     bool sleeping = false;
+    std::uint32_t producersWaiting = 0;
+    std::uint32_t drainersWaiting = 0;
+    std::atomic<std::uint64_t> producerWaits{0};
+    std::atomic<std::uint64_t> drainWaits{0};
     std::thread thread;
 };
 

@@ -373,6 +373,20 @@ void TestUnwritableStringResults() {
     Require(writable->size == 1 && writable->buffer[0] == '1', "getAttribute fills a writable result");
     rejected([&] { _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(unwritable, &document, root, &name); });
 
+    bool badAttrNameFaulted = false;
+    try {
+        _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(writable, &document, root, unwritable);
+    } catch (const std::runtime_error&) {
+        badAttrNameFaulted = true;
+    }
+    Require(badAttrNameFaulted, "getAttribute with an unreadable name descriptor faults");
+
+    XmlHandle list{nullptr};
+    _ZN3sce3Xml3Dom8NodeListC1Ev(&list);
+    Require(_ZN3sce3Xml3Dom8NodeList10initializeEPKNS0_11InitializerE(&list, &f.initializer) == 0, "nodeList init for unreadable name");
+    rejected([&] { _ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(&document, root, unwritable, &list); });
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&list);
+
     bool nodeThrew = false;
     try {
         _ZNK3sce3Xml3Dom8Document7getRootEv(reinterpret_cast<XmlNodeId*>(page.data + page.size), &document);

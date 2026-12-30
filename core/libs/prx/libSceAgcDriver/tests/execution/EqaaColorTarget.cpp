@@ -310,7 +310,13 @@ int main() {
         const auto covered = std::count(eqaaTexels.begin(), eqaaTexels.end(), std::uint8_t{255});
         Require(covered > 0 && covered < static_cast<std::ptrdiff_t>(eqaaTexels.size()), "the EQAA resolve holds no fully covered or no uncovered texels");
 
-        auto sliceDifferences = SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceVolumeAttrib3, "3D target");
+        Block volume(msaaTexels.size() * 2u);
+        std::memset(volume.data, Untouched, volume.bytes);
+        const auto resolved = Resolve(*device, msaa, volume, 0u, TwoSliceVolumeAttrib3);
+        const std::span<const std::uint8_t> slices(resolved);
+        auto sliceDifferences = Differences("3D target slice 0 after a CB resolve into it", slices.first(msaaTexels.size()), msaaTexels);
+        sliceDifferences += Differences("3D target slice 1 after a CB resolve into slice 0", slices.subspan(msaaTexels.size()), std::vector<std::uint8_t>(msaaTexels.size(), Untouched));
+        sliceDifferences += SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceVolumeAttrib3, "3D target");
         sliceDifferences += SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceArrayAttrib3, "2D array target");
         Require(sliceDifferences.empty(), sliceDifferences);
 
@@ -356,6 +362,17 @@ int main() {
         AgcDriver::Graphics::RetireMultisampleColorTargetsOnFmaskWrite(fillFmask.Address(), static_cast<std::size_t>(BlockBytes));
         Require(GuardRefusal(fillFmask.Address(), 256u).empty(), "a write over the whole FMASK of an EQAA target did not retire it");
         Require(GuardRefusal(fillColor.Address(), static_cast<std::size_t>(EqaaBytes)).empty(), "a write over the whole FMASK of an EQAA target left its color plane guarded");
+        Draw(*device, DecodeTarget(fillColor, &fillFmask, CompressedUnorm8x4Info, EqaaAttrib), Lower, red);
+        device->WaitIdle();
+        AgcDriver::Graphics::ClaimMultisampleColorTargetsUnderFill(fillFmask.Address(), static_cast<std::size_t>(BlockBytes));
+        AgcDriver::Graphics::ClaimMultisampleColorTargetsUnderFill(fillColor.Address() + EqaaBytes, static_cast<std::size_t>(MsaaBytes - EqaaBytes));
+        Require(!GuardRefusal(fillColor.Address(), 1u).empty(), "a fill beside an EQAA target's color plane claimed it");
+        AgcDriver::Graphics::ClaimMultisampleColorTargetsUnderFill(fillColor.Address() + BlockBytes, static_cast<std::size_t>(BlockBytes));
+        Require(GuardRefusal(fillColor.Address() + BlockBytes, static_cast<std::size_t>(BlockBytes)).empty(), "a fill over part of an EQAA target's color plane was refused");
+        Require(GuardRefusal(fillFmask.Address(), 256u).empty(), "a fill over part of an EQAA target's color plane left its FMASK guarded");
+        Draw(*device, DecodeTarget(fillColor, &fillFmask, CompressedUnorm8x4Info, EqaaAttrib), Lower, red);
+        device->WaitIdle();
+        Require(!GuardRefusal(fillColor.Address(), 1u).empty(), "a target drawn again after a fill took its memory is not guarded");
         std::printf("EQAA color target tests passed: 4-sample 2-fragment draws resolve like 4x MSAA (%zu bytes), %td quarter-coverage channels, FMASK guarded at the base of the last draw, either plane's removal retires both\n", eqaaTexels.size(), quarter);
         return 0;
     } catch (const std::exception& error) {

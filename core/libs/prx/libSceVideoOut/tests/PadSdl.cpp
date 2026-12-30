@@ -4,9 +4,11 @@
 #include "SDL_gamecontroller.h"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
+#include "prx/libScePad/include/HostAudioInControl.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "tests/VideoOutTestEnvironment.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -15,7 +17,9 @@
 #include <filesystem>
 #include <fstream>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #undef main
@@ -228,7 +232,7 @@ std::uint32_t TitleButtons(bool useRead) {
 void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& window, const std::filesystem::path& commandPath, std::uint64_t sequence, bool useRead) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t Intercepted = 0x80000000;
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    PadAdvanceClockForTests_nid_postfix(500000);
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogSetPresenter_nid_postfix(true);
@@ -240,6 +244,13 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(TitleButtons(useRead) == Intercepted);
     std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 1500 16384\n2000 1000 16384\n";
     const auto written = std::chrono::steady_clock::now();
+    std::chrono::microseconds advanced{0};
+    const auto advanceTo = [&](std::chrono::microseconds target) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - written) + advanced;
+        if (elapsed >= target) return;
+        PadAdvanceClockForTests_nid_postfix(static_cast<std::uint64_t>((target - elapsed).count()));
+        advanced += target - elapsed;
+    };
     std::size_t chosen = 9;
     ModalDialogState state = ModalDialogState::Showing;
     for (int frame = 0; frame < 30 && state == ModalDialogState::Showing; ++frame) {
@@ -251,10 +262,10 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(1500));
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(2500));
+    advanceTo(std::chrono::milliseconds(2500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Cross);
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(3500));
+    advanceTo(std::chrono::milliseconds(3500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogReset_nid_postfix();
@@ -900,9 +911,164 @@ void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& windo
     Require(SDL_JoystickDetachVirtual(device) == 0);
 }
 
+struct SentEffects {
+    std::vector<std::vector<std::uint8_t>> mutes;
+    int result = 0;
+};
+
+int SDLCALL RecordEffect(void* userdata, const void* data, int size) {
+    auto& sent = *static_cast<SentEffects*>(userdata);
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    if (size == 47 && (bytes[1] & 0x02) != 0) sent.mutes.emplace_back(bytes, bytes + size);
+    return sent.result;
 }
 
-int main() {
+void MuteButtonMutesTheMicrophone(PadInput& padInput, DisplayWindow& window, const std::filesystem::path& configPath) {
+    const auto connect = [&](Uint16 vendor, Uint16 product, SentEffects& sent) {
+        SDL_VirtualJoystickDesc desc{};
+        desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+        desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+        desc.naxes = 6;
+        desc.nbuttons = 16;
+        desc.vendor_id = vendor;
+        desc.product_id = product;
+        desc.name = "Virtual Mute Controller";
+        desc.userdata = &sent;
+        desc.SendEffect = RecordEffect;
+        const int device = SDL_JoystickAttachVirtualEx(&desc);
+        Require(device >= 0);
+        SDL_Event event{};
+        event.type = SDL_CONTROLLERDEVICEADDED;
+        event.cdevice.which = device;
+        padInput.HandleEvent(event, window);
+        Require(padInput.SlotOccupied(0));
+        return device;
+    };
+    const auto disconnect = [&](int device) {
+        SDL_Event event{};
+        event.type = SDL_CONTROLLERDEVICEREMOVED;
+        event.cdevice.which = SDL_JoystickGetDeviceInstanceID(device);
+        padInput.HandleEvent(event, window);
+        Require(!padInput.SlotOccupied(0));
+        Require(SDL_JoystickDetachVirtual(device) == 0);
+    };
+    const auto press = [&](int device) {
+        SDL_Event event{};
+        event.type = SDL_CONTROLLERBUTTONDOWN;
+        event.cbutton.which = SDL_JoystickGetDeviceInstanceID(device);
+        event.cbutton.button = SDL_CONTROLLER_BUTTON_MISC1;
+        event.cbutton.state = SDL_PRESSED;
+        padInput.HandleEvent(event, window);
+        Require(Pad::ReadState(0).buttons == 0);
+        event.type = SDL_CONTROLLERBUTTONUP;
+        event.cbutton.state = SDL_RELEASED;
+        padInput.HandleEvent(event, window);
+    };
+    const auto muted = [] { return (HostAudioInMuteState_nid_no_patch() & 1u) != 0; };
+    const auto isMute = [](const std::vector<std::uint8_t>& effect, bool on) {
+        std::vector<std::uint8_t> expected(47);
+        expected[1] = 0x03;
+        expected[8] = on ? 0x01 : 0x00;
+        expected[9] = on ? 0x10 : 0x00;
+        return effect == expected;
+    };
+
+    SentEffects other;
+    int device = connect(0x045e, 0x0b12, other);
+    press(device);
+    Require(other.mutes.empty() && !muted());
+    disconnect(device);
+
+    SentEffects dualSense;
+    device = connect(0x054c, 0x0ce6, dualSense);
+    Require(dualSense.mutes.size() == 1 && isMute(dualSense.mutes[0], false) && !muted());
+    press(device);
+    Require(dualSense.mutes.size() == 2 && isMute(dualSense.mutes[1], true) && muted());
+    press(device);
+    Require(dualSense.mutes.size() == 3 && isMute(dualSense.mutes[2], false) && !muted());
+
+    dualSense.result = -1;
+    press(device);
+    Require(dualSense.mutes.size() == 4 && !muted());
+    dualSense.result = 0;
+    press(device);
+    Require(muted());
+    disconnect(device);
+    Require(isMute(dualSense.mutes.back(), false) && muted());
+
+    device = connect(0x054c, 0x0ce6, dualSense);
+    Require(isMute(dualSense.mutes.back(), false) && !muted());
+    {
+        std::ofstream config(configPath, std::ios::trunc);
+        config << "SDLButton:misc1 = None\n";
+        Require(config.good());
+    }
+    SDL_Event reload{};
+    reload.type = SDL_KEYDOWN;
+    reload.key.keysym.scancode = SDL_SCANCODE_F1;
+    padInput.HandleEvent(reload, window);
+    padInput.Update(window);
+    const auto count = dualSense.mutes.size();
+    press(device);
+    Require(dualSense.mutes.size() == count && !muted());
+    disconnect(device);
+}
+
+int MouseTouchRelease() {
+    VideoOutTestEnvironment environment;
+    const bool displayRequired = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        Require(!displayRequired);
+        std::printf("skipped, no display: %s\n", SDL_GetError());
+        return 77;
+    }
+    DisplayWindow window;
+    try {
+        window.Ensure(960, 540);
+    } catch (const std::runtime_error& error) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        if (displayRequired) throw;
+        std::printf("skipped, no display or Vulkan device: %s\n", error.what());
+        return 77;
+    }
+    int height = 0;
+    SDL_GetWindowSize(window.Handle(), nullptr, &height);
+    Require(height > 1);
+    Pad::Initialize();
+    {
+        PadInput input;
+        std::array<PadData, 8> samples{};
+        input.Update(window);
+        Pad::Read(samples.data(), 8, 0);
+        SDL_Event button{};
+        button.type = SDL_MOUSEBUTTONDOWN;
+        button.button.button = SDL_BUTTON_LEFT;
+        input.HandleEvent(button, window);
+        SDL_Event move{};
+        move.type = SDL_MOUSEMOTION;
+        move.motion.y = height / 2;
+        input.HandleEvent(move, window);
+        move.motion.y = height - 1;
+        input.HandleEvent(move, window);
+        button.type = SDL_MOUSEBUTTONUP;
+        button.button.y = move.motion.y;
+        input.HandleEvent(button, window);
+        input.Update(window);
+        Require(Pad::Read(samples.data(), 8, 0) == 3);
+        Require(samples[0].touch_data_touch_num == 1 && samples[0].touch_data_touch0_y == 0);
+        Require(samples[1].touch_data_touch_num == 1 && samples[1].touch_data_touch0_y == (height - 1) * kTouchPadHeight / height);
+        Require(samples[1].touch_data_touch0_id == samples[0].touch_data_touch0_id);
+        Require(samples[2].touch_data_touch_num == 0 && Pad::ReadState(0).touch_data_touch_num == 0);
+    }
+    window.Destroy();
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return 0;
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "touch-release") return MouseTouchRelease();
     ConfiguredControllerUsesItsPlayerSlot();
     AutomaticControllersSkipReservedPlayerSlots();
     ConnectedSerialCannotClaimAnotherPlayerSlot();
@@ -1067,6 +1233,7 @@ int main() {
     MappingsOutsideTheUsual(padInput, window);
     CreatePressesMissingTouchpadButton(padInput, window, 0x0ce6, SDL_CONTROLLER_TYPE_PS5, nullptr);
     CreatePressesMissingTouchpadButton(padInput, window, 0x09cc, SDL_CONTROLLER_TYPE_PS4, "a:b0,back:b4,touchpad:b5,");
+    MuteButtonMutesTheMicrophone(padInput, window, configPath);
 
     Require(SDL_JoystickDetachVirtual(dev1) == 0);
     Require(SDL_JoystickDetachVirtual(dev0) == 0);

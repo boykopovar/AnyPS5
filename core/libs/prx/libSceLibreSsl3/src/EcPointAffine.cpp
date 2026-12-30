@@ -132,10 +132,10 @@ int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
         return 0;
     if (x && !WritableBignum(x)) GuestFault_nid_no_patch(__func__);
     if (y && !WritableBignum(y)) GuestFault_nid_no_patch(__func__);
-    if (x && !BN_bin2bn_nid_postfix(encoded.data() + 1, static_cast<int>(size),
+    if (x && !LibreSslBinToBignum_nid_no_patch(encoded.data() + 1, static_cast<int>(size),
                  reinterpret_cast<Bignum*>(x)))
         return 0;
-    if (y && !BN_bin2bn_nid_postfix(encoded.data() + 1 + size, static_cast<int>(size),
+    if (y && !LibreSslBinToBignum_nid_no_patch(encoded.data() + 1 + size, static_cast<int>(size),
                  reinterpret_cast<Bignum*>(y)))
         return 0;
     return 1;
