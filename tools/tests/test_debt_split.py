@@ -725,6 +725,16 @@ class ReadPreambleTests(unittest.TestCase):
 
 
 class SplitMarkdownTests(unittest.TestCase):
+    def test_loose_list_continuations_must_reach_the_item_text_column(self):
+        for marker, indent, blank in (("- ", "  ", ""), ("-   ", "    ", " \t")):
+            with self.subTest(marker=marker):
+                entry = marker + A_STUB[2:] + f"\n{blank}\n{indent}Attached detail"
+                paragraph = indent[1:] + "General note"
+                text = f"### Build\n\n{entry}\n{blank}\n{paragraph}\n"
+                index, files, _ = debt_split.split(text)
+                self.assertEqual(debt_split.render_index(index), f"### Build\n\n{paragraph}\n")
+                self.assertEqual(files, {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+
     def test_only_links_outside_code_choose_the_destination(self):
         sample = "[example](../../core/libs/prx/libSceA/Example.cpp)"
         for code in (f"`{sample}`", f"\n\n  ~~~md\n  {sample}\n  ~~~"):

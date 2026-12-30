@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_conventions import DEBT as INDEX, debt_name, fenced_lines, link_syntax
+from check_conventions import DEBT as INDEX, LIST_ITEM, debt_name, fenced_lines, link_syntax
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
@@ -35,21 +35,23 @@ def parse(text):
             items.append(["heading", section, [line]])
         elif line.startswith("- "):
             current = ["entry", section, [line]]
+            width = LIST_ITEM.match(line.expandtabs(4)).end()
+            indent = " " * width if width <= 5 and line[1:].strip() else "  "
             block = None
             items.append(current)
             blanks = []
-        elif current and (line.startswith(" ") or line.startswith("\t")):
+        elif not line.strip():
+            block = None
+            blanks.append(line)
+        elif current and line.expandtabs(4).startswith(indent if blanks else " "):
             current[2] += blanks + [line]
             blanks = []
-        elif line.strip():
+        else:
             current = None
             if block is None:
                 block = ["text", section, []]
                 items.append(block)
             block[2].append(line)
-        else:
-            block = None
-            blanks.append(line)
     return [(kind, section, "\n".join(lines)) for kind, section, lines in items]
 
 
