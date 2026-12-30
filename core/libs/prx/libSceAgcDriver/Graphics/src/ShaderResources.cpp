@@ -420,21 +420,24 @@ void dropTransient(TextureCache& cache, VkDevice device = VK_NULL_HANDLE) {
 
 std::atomic<std::uint64_t> transientExpiryScans{0};
 
-void expireTransient(TextureCache& cache, std::uint64_t present) {
-    if (cache.transientExpiredAt == present) return;
+std::uint64_t expireTransient(TextureCache& cache, std::uint64_t present) {
+    if (cache.transientExpiredAt == present) return 0;
     cache.transientExpiredAt = present;
     transientExpiryScans.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t freed = 0;
     for (auto it = cache.transient.begin(); it != cache.transient.end();) {
         if (present <= it->second.present + 1u) {
             ++it;
             continue;
         }
+        if (it->second.accounted != 0 && it->second.texture != nullptr && it->second.texture.use_count() == 1) freed += it->second.accounted;
         eraseTransient(cache, it++);
     }
+    return freed;
 }
 
-void expireTransient(TextureCache& cache) {
-    expireTransient(cache, Recorder::Presents());
+std::uint64_t expireTransient(TextureCache& cache) {
+    return expireTransient(cache, Recorder::Presents());
 }
 
 void dropUncachedViews(TextureCache& cache) {
@@ -1079,7 +1082,7 @@ std::uint64_t reclaimIdleSampled(const SampledRelease& release) {
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
     const auto present = Recorder::Presents();
-    expireTransient(cache, present);
+    std::uint64_t freed = expireTransient(cache, present);
     const auto idle = [&](const auto& entry) { return entry.present + 1u < present && entry.accounted != 0 && entry.texture.use_count() == 1 && (entry.source == nullptr || !entry.source->Dirty()); };
     const auto transientIdle = [&](const auto& entry) { return entry.present < present && entry.accounted != 0 && entry.texture.use_count() == 1 && (entry.source == nullptr || !entry.source->Dirty()); };
     if (release.unmoved != 0) {
@@ -1089,9 +1092,11 @@ std::uint64_t reclaimIdleSampled(const SampledRelease& release) {
             (void)key;
             releasable += transientIdle(entry) ? entry.accounted : 0u;
         }
-        if (releasable <= release.unmoved) return 0;
+        if (releasable <= release.unmoved) {
+            if (freed != 0) cache.counts.reclaimedBytes += freed;
+            return freed;
+        }
     }
-    std::uint64_t freed = 0;
     for (auto it = cache.transient.begin(); it != cache.transient.end() && freed < release.whole;) {
         if (!transientIdle(it->second)) {
             ++it;
@@ -1260,7 +1265,8 @@ void noteTransientRoom(const Context& context, TextureCache& cache, const VkPhys
     cache.roomOthers = usage > cache.transientAccounted ? usage - cache.transientAccounted : 0u;
     const auto sampled = SampledTextureMemory(context.device)[*heap];
     cache.roomSampled = sampled > cache.transientAccounted ? sampled - cache.transientAccounted : 0u;
-    cache.roomStorage = storageCacheBytes(context.device);
+    const auto retainedSlab = context.bufferPool != nullptr ? context.bufferPool->RetainedImageSlabBytes() : 0u;
+    cache.roomStorage = addBudgetBytes(liveStorageBytes(context, *heap), retainedSlab);
 }
 
 std::uint64_t transientOthersNow(const Context& context, const TextureCache& cache) {
@@ -1273,7 +1279,8 @@ std::uint64_t transientOthersNow(const Context& context, const TextureCache& cac
         const auto shrink = cache.roomSampled - nonTransient;
         others = others > shrink ? others - shrink : 0u;
     }
-    const auto storage = storageCacheBytes(context.device);
+    const auto retainedSlab = context.bufferPool != nullptr ? context.bufferPool->RetainedImageSlabBytes() : 0u;
+    const auto storage = addBudgetBytes(liveStorageBytes(context, cache.roomHeap), retainedSlab);
     if (storage >= cache.roomStorage) {
         others = addBudgetBytes(others, storage - cache.roomStorage);
     } else {
@@ -1299,28 +1306,30 @@ std::uint64_t transientRoomNow(const Context& context, const TextureCache& cache
 
 void trimTransient(const Context& context, TextureCache& cache, const TextureKey* keep = nullptr) {
     if (cache.transient.empty()) return;
-    const auto room = transientRoomNow(context, cache);
-    if (cache.transientAccounted <= room) return;
-    bool protect = keep != nullptr && cache.transient.contains(*keep);
-    while (cache.transientAccounted > room) {
-        auto victim = cache.transient.end();
-        bool victimPinned = true;
-        for (auto it = cache.transient.begin(); it != cache.transient.end(); ++it) {
-            if (protect && it->first == *keep) continue;
-            const bool pinned = it->second.texture != nullptr && it->second.texture.use_count() > 1;
-            if (victim == cache.transient.end() || (victimPinned && !pinned) || (pinned == victimPinned && it->second.used < victim->second.used)) {
-                victim = it;
-                victimPinned = pinned;
-            }
-        }
-        if (victim == cache.transient.end()) {
-            if (!protect) break;
-            protect = false;
-            continue;
-        }
-        eraseTransient(cache, victim);
+    if (cache.transientAccounted <= transientRoomNow(context, cache)) return;
+    struct Candidate {
+        TextureKey key;
+        bool pinned = false;
+        std::chrono::steady_clock::time_point used{};
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(cache.transient.size());
+    for (const auto& [key, entry] : cache.transient) {
+        if (keep != nullptr && key == *keep) continue;
+        candidates.push_back({key, entry.texture != nullptr && entry.texture.use_count() > 1, entry.used});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) {
+        if (left.pinned != right.pinned) return !left.pinned;
+        return left.used < right.used;
+    });
+    for (const auto& candidate : candidates) {
+        if (cache.transientAccounted <= transientRoomNow(context, cache)) return;
+        const auto found = cache.transient.find(candidate.key);
+        if (found == cache.transient.end()) continue;
+        eraseTransient(cache, found);
         ++cache.counts.transientRefused;
     }
+    if (keep != nullptr && cache.transientAccounted > transientRoomNow(context, cache)) trimTransient(context, cache);
 }
 
 std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
@@ -1330,11 +1339,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
             cache.roomDevice = VK_NULL_HANDLE;
             cache.roomReported = false;
         } else if (cache.roomDevice != context.physical || now - cache.roomRead >= std::chrono::seconds(1)) {
-            VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-            properties.pNext = &reported;
-            context.memoryProperties2(context.physical, &properties);
-            noteTransientRoom(context, cache, reported, now);
+            noteTransientRoom(context, cache, context.ReportedBudget(), now);
         }
         return forced;
     }

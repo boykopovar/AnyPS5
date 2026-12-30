@@ -1887,7 +1887,10 @@ void secondUseTests(const Context& context) {
     Block block(context);
     ClearCachedTextures(context.device);
     Recorder::CountPresent();
-    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    auto warm = Sampled(context, block.Surface(0));
+    const auto bytes = warm->AllocationBytes();
+    const std::weak_ptr<Texture> oldest = warm;
+    warm.reset();
     const auto capacity = static_cast<std::size_t>(Budget / bytes);
     Require(capacity >= 2u && capacity < Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
     for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
@@ -1907,6 +1910,7 @@ void secondUseTests(const Context& context) {
     const auto second = Sampled(context, address);
     Require(second == first, "a texture used a second time in a frame whose least recently used entry is from the last frame was rebuilt");
     Require(Sampled(context, address) == second, "a texture used a second time in a frame whose least recently used entry is from the last frame was not cached");
+    Require(oldest.expired(), "a refused texture promoted on its second use did not evict the oldest main-cache entry");
     Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture admitted on its second use left the cache over its budget");
     const auto admitted = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
     ClearCachedTextures(context.device);
@@ -2277,6 +2281,15 @@ void transientRoomTests(Context context) {
         const auto storageBytes = TextureCacheUsage().storageBytes - storageBefore;
         const auto roomAfterStorage = SampledTransientRoomForTest(context);
         Require(storageBytes != 0 && roomAfterStorage < storageRoomStart && roomAfterStorage + storageBytes <= storageRoomStart, "growing the storage cache by " + std::to_string(storageBytes) + " bytes did not reduce the transient room by as much (" + std::to_string(storageRoomStart) + " to " + std::to_string(roomAfterStorage) + ")");
+    }
+    ClearCachedTextures(context.device);
+    const auto liveStorageStart = SampledTransientRoomForTest(context);
+    {
+        auto uncached = StorageTexture::Create(context, *context.detiler, Resource(block.Surface(0)), 0);
+        Require(uncached != nullptr, "the live storage image fixture did not create a storage image");
+        const auto roomWithLive = SampledTransientRoomForTest(context);
+        Require(roomWithLive < liveStorageStart, "a live storage image outside the cache did not reduce the transient room (" + std::to_string(liveStorageStart) + " to " + std::to_string(roomWithLive) + ")");
+        uncached.reset();
     }
     ClearCachedTextures(context.device);
 }
@@ -3055,6 +3068,7 @@ void transientReclaimTests(Context context) {
     TransientTestCleanup cleanup{context.device};
     const auto heap = LargestDeviceLocalHeap(context.memory);
     Require(heap.has_value(), "the transient reclaim fixture needs a device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, ReportedBudget);
     Block block(context);
     const std::uint64_t heapBudget = 8ull << 30u;
     const std::uint64_t floor = 1ull << 20u;
@@ -3091,7 +3105,7 @@ void transientReclaimTests(Context context) {
     const auto grown = StorageTextureCacheBudget(context, before + bytes, true);
     Require(kept.expired(), "reclaiming sampled textures for a storage image did not release an idle kept texture");
     Require(TextureCacheUsage().sampledEntries == capacity, "reclaiming an idle kept texture for a storage image evicted main cache entries used in the current or previous present");
-    Require(grown >= before, "reclaiming an idle kept texture for a storage image did not free its space");
+    Require(grown == before + bytes, "reclaiming an idle kept texture for a storage image grew the budget from " + std::to_string(before) + " to " + std::to_string(grown) + " instead of by its " + std::to_string(bytes) + " bytes");
     ClearCachedTextures(context.device);
 }
 
