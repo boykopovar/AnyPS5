@@ -1719,8 +1719,8 @@ int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
         zone = guestTimezone;
     }
     if (!stored) {
-        const auto now = static_cast<std::int64_t>(std::time(nullptr));
-        zone = KernelTimezone{static_cast<std::int32_t>(HostZoneAt(now).standardEast / 60), static_cast<std::int32_t>(HostDaylightAmount(now) / 60)};
+        const HostZone current = HostZoneAt(static_cast<std::int64_t>(std::time(nullptr)));
+        zone = KernelTimezone{static_cast<std::int32_t>(current.standardEast / 60), static_cast<std::int32_t>(current.daylight / 60)};
     }
     return GuestCopyOut_nid_no_patch(tz, &zone, sizeof(zone)) ? 0 : SceKernelErrorEfault;
 }
