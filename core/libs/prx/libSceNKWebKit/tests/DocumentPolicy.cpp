@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -65,6 +66,11 @@ struct SingleScriptCase {
     Answers answers;
 };
 
+struct EncodingCase {
+    std::u16string_view encoding;
+    Answers answers;
+};
+
 constexpr std::array Programs{0x05000000u, 0x08600000u, 0x09000000u};
 constexpr std::u16string_view PageAddress = u"http://own.example/dir/page";
 constexpr std::u16string_view FileAddress = u"file:///a/b.html";
@@ -77,6 +83,7 @@ constexpr std::u16string_view LinksWithNonces = u"<link id=1 rel=stylesheet href
 constexpr std::u16string_view ElementsWithNonces = u"<p id=1 nonce=abc><p id=2 nonce=''><p id=3 nonce=abc title='<script'><p id=4 nonce=abc nonce=x><svg><g id=5 nonce=abc /></svg><math id=6 nonce=abc></math><script id=7 nonce=abc type=x></script><script id=8 nonce=abc type=x title='<StYle>'></script><script id=9 nonce=abc type=x x<script=1></script><noscript></noscript>";
 constexpr std::u16string_view SandboxedElements = u"<noscript id=1><i id=2></i></noscript><form id=3></form><p id=4 onclick=\"document.documentElement.id='ran'\">";
 constexpr std::u16string_view LinksToSelf = u"<link id=1 rel=stylesheet href=a><link id=2 rel=stylesheet href=https://own.example/><link id=3 rel=stylesheet href=data:,x>";
+constexpr std::u16string_view LinkMovedWithBase = u"<a><p><link id=1 rel=stylesheet href=a><base href=https://a.example/></a>";
 
 constexpr std::u16string_view Scripts[]{
     u"<script>document.documentElement.id='ran'</script>",
@@ -143,6 +150,7 @@ constexpr PageCase PageCases[]{
     {PageAddress, u"style-src-attr 'none'; default-src 'nonce-abc'", u"", u"", StyleElements, {"O010000"}},
     {PageAddress, u"script-src 'none'", u"", u"", StyleElements, {"O111111"}},
     {PageAddress, u"style-src 'none'", u"", u"", u"<style id=1 type=x>a</style><style id=2>a</style>", {"O00"}},
+    {PageAddress, u"style-src 'unsafe-inline' 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"", StyleElements, {"O000000"}},
     {PageAddress, u"", u"style-src 'none'", u"", StyleElements, {"O111111"}},
     {PageAddress, u"style-src 'nonce-abc'", u"", u"", u"<meta http-equiv=content-security-policy content=\"style-src 'none'\"><style id=1 nonce=abc>b{top:1px}</style>", {"O0"}},
     {PageAddress, u"", u"", u"", u"<style id=1>b{top:1px}</style><meta http-equiv=content-security-policy content=\"style-src 'nonce-abc'\"><style id=2>b{top:1px}</style><style id=3 nonce=abc>b{top:1px}</style><link id=4 rel=stylesheet href=a nonce=abc><p id=5 nonce=abc style='top:1px'><p id=6 style='top:1px'><p id=7 style='top:1px' nonce=abc>", {"O1011000", "O1011100"}},
@@ -170,6 +178,11 @@ constexpr PageCase PageCases[]{
     {PageAddress, u"script-src 'strict-dynamic' 'unsafe-inline'", u"", u"", Handlers, {"O111", "O000"}},
     {PageAddress, u"style-src 'none'", u"", u"", Handlers, {"O111"}},
     {PageAddress, u"script-src 'unsafe-inline', script-src 'unsafe-hashes' 'sha256-cOEdeJd8AkI8d/Winr75AZdga9U1ueWE3oSMFVLXeok='", u"", u"", Handlers, {"O000", "O101"}},
+    {PageAddress, u"style-src 'unsafe-inline' 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"", StyleAttributes, {"O000000"}},
+    {PageAddress, u"script-src 'unsafe-inline' 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"", Handlers, {"O000"}},
+    {PageAddress, u"style-src a.example", u"", u"", LinkMovedWithBase, {"O1"}},
+    {PageAddress, u"style-src own.example a.example", u"", u"", LinkMovedWithBase, {"O1"}},
+    {PageAddress, u"style-src 'none'", u"", u"", LinkMovedWithBase, {"O0"}},
     {PageAddress, u"style-src 'nonce-abc'", u"", u"", LinksWithNonces, {"O011011", "O000000", "O011010"}},
     {PageAddress, u"", u"", u"style-src 'nonce-abc'", LinksWithNonces, {"O011011", "O011011", "O011010"}},
     {PageAddress, u"style-src 'none'; style-src-elem 'nonce-abc'", u"", u"", LinksWithNonces, {"O000000", "O000000", "O011010"}},
@@ -298,6 +311,10 @@ constexpr ScriptCase ScriptCases[]{
     {u"style-src 'none'", {"RRRRRRRRRRRR"}},
     {u"script-src 'none'; script-src-attr 'unsafe-inline'; script-src-elem 'strict-dynamic'", {"------------", "-------R----"}},
     {u"script-src 'unsafe-inline' http:, script-src 'nonce-abc'", {"------------", "-R-R-R------"}},
+    {u"script-src 'unsafe-inline' 'sha256-WU5RmuSZMSspQzt92Kl/8Gje/LqXVbbV0A6ExSTWewY='", {"------------"}},
+    {u"script-src http: 'strict-dynamic'", {"----RRRRRR-R", "----RRRRRR-R", "-------R----"}},
+    {u"script-src 'strict-dynamic' *", {"----RRRRRR-R", "----RRRRRR-R", "-------R----"}},
+    {u"script-src 'unsafe-inline', script-src 'strict-dynamic' 'nonce-abc'", {"------------", "-------R----", "-R-R---R----"}},
 };
 
 constexpr SingleScriptCase SingleScriptCases[]{
@@ -324,6 +341,20 @@ constexpr SingleScriptCase SingleScriptCases[]{
     {u"script-src 'sha256-ia9K4GHxvoCCLRUndMcSTBPrgAAPMWfKF/zyXL51iI0='", u"", u"<script>/*\u00e9*/document.documentElement.id='ran'</script>", {"R", "-"}},
     {u"script-src 'sha256-FwU/XHxPOffOtQ3gDGQk0Bi+2esbmICyE0uJ3VDbY48='", u"", u"<script>/*e\u0301*/document.documentElement.id='ran'</script>", {"-"}},
     {u"script-src 'sha256-iLkI7J78QLxkU1kYyYA+bP7oGJhrZErb94zs0zFCGbE='", u"", u"<script>/*e\u0301*/document.documentElement.id='ran'</script>", {"-", "R"}},
+    {u"script-src 'sha256-ia9K4GHxvoCCLRUndMcSTBPrgAAPMWfKF/zyXL51iI0='", u"", u"<script>/*e\u0301*/document.documentElement.id='ran'</script>", {"R", "-"}},
+    {u"script-src 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"<script src=/a integrity=\"sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE!\" onerror=\"document.documentElement.id='ran'\"></script>", {"-"}},
+    {u"script-src 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"<script src=/a integrity=\"sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=!\" onerror=\"document.documentElement.id='ran'\"></script>", {"-"}},
+    {u"script-src 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"<script src=/a integrity=\"sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE==?a\" onerror=\"document.documentElement.id='ran'\"></script>", {"-", "R"}},
+    {u"script-src 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"<script src=/a integrity=\"sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE?a\" onerror=\"document.documentElement.id='ran'\"></script>", {"-", "R"}},
+    {u"script-src 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"<script src=/a integrity=\"sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE?a\u00e9\" onerror=\"document.documentElement.id='ran'\"></script>", {"-"}},
+    {u"script-src 'sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE='", u"", u"<script src=/a integrity=\"sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE? !\" onerror=\"document.documentElement.id='ran'\"></script>", {"-", "R"}},
+};
+
+constexpr EncodingCase EncodingCases[]{
+    {u"UTF-8", {"1000"}},
+    {u"UTF-16LE", {"0100", "1000"}},
+    {u"UTF-16BE", {"0010", "1000"}},
+    {u"windows-1252", {"0001", "1000"}},
 };
 
 Dom::ParserEnvironment PageWith(std::u16string_view policy, std::u16string_view reportOnlyPolicy, std::u16string_view encoding = u"windows-1252") {
@@ -434,7 +465,12 @@ void TestNonces() {
     const auto document = Parse(u"<p id=a nonce=abc><p id=b nonce=abc><p id=c nonce=abc title=x>", PageWith(u"x", {}), PageAddress);
     const bool isHidden = ProgramWebKitVersion() != WebKitVersion::V610;
     Expect(NoncesOf(*document), {"abc/- abc/- abc/-", "/abc /abc /abc"}, u"x");
-    Require(!isHidden || Named(*document, u"a").elementData != Named(*document, u"b").elementData);
+    Require(!isHidden || Named(*document, u"a").elementData->arraySizeAndFlags & WebCoreAbi::ElementDataFlagIsUnique);
+
+    const auto unusable = Parse(u"<p id=a nonce=abc title='<script'>", PageWith(u"x", {}), PageAddress);
+    const Element& element = Named(*unusable, u"a");
+    WtfAbi::Release(std::exchange(const_cast<Dom::Attribute*>(AttributeStarting(element, u"title"))->value, WtfAbi::EmptyStringImpl()));
+    Expect(NoncesOf(*unusable), {"abc/-", "/-"}, u"x");
 }
 
 void TestSandbox() {
@@ -464,6 +500,17 @@ void TestScripts() {
     for (const auto& test : SingleScriptCases) Expect(std::string(1, ResultOf(test.page, PageWith(test.policy, test.reportOnlyPolicy))), test.answers, test.policy);
 }
 
+void TestEncodedTexts() {
+    constexpr std::u16string_view policy = u"style-src 'sha256-Nm8EMmbBefdZ/Pz68UCDJhSgEfkCkeYmvVM0BzPX/Os=' 'sha256-lZ42clotB9SxEAwMfDPdHFZcW0FH9RWlbCcFpB93STg=' 'sha256-H9tKTG54VYzIzdiljvbmy5IAy5Vb5oy8ol7dVbZa3oY=' 'sha256-r95In9uk72MLUBaXG8rUXCnbR5AI+yK+exLlk4Jmn/4='";
+    constexpr std::u16string_view page = u"<svg><style id=1>/*1&#19968;&#233;&#128512;*/</style><style id=2>/*2&#19968;&#233;&#128512;*/</style><style id=3>/*3&#19968;&#233;&#128512;*/</style><style id=4>/*4&#19968;&#233;&#128512;*/</style></svg>";
+    for (const auto& test : EncodingCases) Expect(StylesAndHandlersOf(*Parse(page, PageWith(policy, {}, test.encoding), PageAddress)), test.answers, test.encoding);
+}
+
+void TestSheetAllowedBeforeItMoved() {
+    constexpr std::u16string_view policy = u"style-src own.example";
+    Expect(StylesAndHandlersOf(*Parse(LinkMovedWithBase, PageWith(policy, {}), PageAddress)), {"1"}, policy);
+}
+
 void TestUnknownOrigin() {
     const auto document = [](std::u16string_view policy, std::u16string_view page) { return Parse(page, PageWith(policy, {}), BlobAddress); };
     constexpr std::u16string_view links = u"<link id=a rel=stylesheet href=http://own.example/a><link id=b rel=stylesheet href=ftp://a.example/>";
@@ -471,6 +518,7 @@ void TestUnknownOrigin() {
     Expect(StylesAndHandlersOf(*document(u"style-src own.example", links)), {"11"}, u"style-src own.example");
     Expect(StylesAndHandlersOf(*document(u"style-src http:", links)), {"10"}, u"style-src http:");
     Expect(StylesAndHandlersOf(*document(u"style-src 'none'", links)), {"00"}, u"style-src 'none'");
+    Expect(StylesAndHandlersOf(*document(u"style-src 'self', style-src 'none'", links)), {"00"}, u"style-src 'self', style-src 'none'");
 
     constexpr std::u16string_view base = u"<base href=http://a.example/>";
     Require(Dom::UnsupportedStateOf(*document(u"base-uri 'self'", base)).isBaseUrlUnknown);
@@ -505,6 +553,8 @@ void RunAll() {
         TestSandbox();
         TestBaseAddresses();
         TestScripts();
+        TestEncodedTexts();
+        TestSheetAllowedBeforeItMoved();
         TestUnknownOrigin();
         TestStyleText();
     }

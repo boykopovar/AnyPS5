@@ -256,6 +256,7 @@ void TestSecurityPolicies() {
     RequireText(loads(scripts, type + reportOnly + "script-src 'none'\r\n"), script);
     RequireText(loads("<title>Shown</title><body onload=go()>", type), "NKWebKit page load: a document with the attribute onload not implemented");
     RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "script-src 'self'\r\n"), "Shown");
+    RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "sandbox\r\n"), "Shown");
     RequireText(loads("<title>Shown</title><style>@import 'x'</style><p style='background:url(x)'>", type + header + "style-src 'self'\r\n"), "Shown");
     RequireText(loads(sheet, type), link);
     RequireText(loads(sheet, type + header + "style-src *\r\n"), "Shown");
