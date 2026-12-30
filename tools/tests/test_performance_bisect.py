@@ -429,6 +429,24 @@ class ReportTests(unittest.TestCase):
 
 
 class EndpointValidationTests(unittest.TestCase):
+    def test_endpoint_error_preserves_threshold(self):
+        baseline = {"median_fps": 50, "identity": IDENTITY}
+        endpoint = {"median_fps": 49.9995, "identity": IDENTITY}
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.validate_regression_endpoints(baseline, endpoint, 0.002)
+        self.assertIn("not at least 0.002% slower", str(caught.exception))
+        self.assertIn("FPS change -0.001%", str(caught.exception))
+        performance_bisect.validate_regression_endpoints(baseline, endpoint, 0.001)
+
+    def test_regression_errors_display_actual_percentage(self):
+        baseline = {"median_fps": 100, "identity": IDENTITY}
+        for fps, expected in ((96, "-4.00%"), (100, "0.00%"), (102, "2.00%")):
+            endpoint = {"median_fps": fps, "identity": IDENTITY}
+            with self.subTest(fps=fps):
+                with self.assertRaises(ValueError) as caught:
+                    performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+                self.assertIn(f"FPS change {expected}", str(caught.exception))
+
     def test_endpoint_compares_unrounded_sample_medians(self):
         for good, bad in (([60.0] * 4, [56.999, 57.001000000000005] * 2),
                           ([59.998, 60.001999999999995] * 2, [57.0] * 4)):

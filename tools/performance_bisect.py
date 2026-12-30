@@ -409,9 +409,13 @@ def save_checkpoint(path, context, measurements):
 
 def validate_regression_endpoints(baseline, endpoint, threshold_pct):
     require_same_identity(baseline, endpoint)
-    if not is_regression(measurement_median(endpoint), measurement_median(baseline), threshold_pct):
-        raise ValueError(f"bad endpoint is not at least {threshold_pct:.2f}% slower than the good endpoint")
-
+    comparison = classify_against_good(measurement_median(endpoint), measurement_median(baseline), threshold_pct)
+    if comparison["verdict"] != "regression":
+        change = comparison["fps_change_pct_from_good"]
+        detail = ""
+        if change is not None and change > -threshold_pct:
+            detail = f" (FPS change {percent_text(change)}%)"
+        raise ValueError(f"bad endpoint is not at least {percent_text(threshold_pct)}% slower than the good endpoint{detail}")
 
 
 def find_first_bad_commit(good_sha, baseline_fps, commits, threshold_pct, measure):
