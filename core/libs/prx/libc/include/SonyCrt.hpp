@@ -205,8 +205,15 @@ inline char* SonyStrtokS(char* str, std::size_t* remaining, const char* delimite
     return token;
 }
 
-inline int SonyAsctimeViolation(const char* message, char* buffer) {
-    if (buffer) buffer[0] = '\0';
+inline void SonyCopyTimeText(char* buffer, const char* text, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(buffer, text, std::strlen(text) + 1);
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+inline int SonyAsctimeViolation(const char* message, char* buffer, const char* function) {
+    if (buffer) SonyCopyTimeText(buffer, "", function);
     SonyInvokeConstraintHandler(message, nullptr, EINVAL);
     return EINVAL;
 }
@@ -215,7 +222,7 @@ inline bool SonyAsctimeDestination(const char* buffer, std::size_t size) {
     return buffer && size != 0 && size <= (SIZE_MAX >> 3);
 }
 
-inline int SonyFormatAsctime(char* buffer, std::size_t size, const GuestTm& time, const char* badArgument) {
+inline int SonyFormatAsctime(char* buffer, std::size_t size, const GuestTm& time, const char* badArgument, const char* function) {
     static const char* const days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const std::int64_t year = std::int64_t{time.tm_year} + 1900;
@@ -223,28 +230,35 @@ inline int SonyFormatAsctime(char* buffer, std::size_t size, const GuestTm& time
         time.tm_mday < 1 || time.tm_mday > 31 || time.tm_hour < 0 || time.tm_hour > 23 ||
         time.tm_min < 0 || time.tm_min > 59 || time.tm_sec < 0 || time.tm_sec > 60 ||
         time.tm_yday < 0 || time.tm_yday > 365 || year < 0 || year > 9999) {
-        return SonyAsctimeViolation(badArgument, buffer);
+        return SonyAsctimeViolation(badArgument, buffer, function);
     }
-    std::snprintf(buffer, 26, "%.3s %.3s %2d %.2d:%.2d:%.2d %04d\n", days[time.tm_wday], months[time.tm_mon],
+    char text[26];
+    std::snprintf(text, sizeof(text), "%.3s %.3s %2d %.2d:%.2d:%.2d %04d\n", days[time.tm_wday], months[time.tm_mon],
         time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec, static_cast<int>(year));
+    SonyCopyTimeText(buffer, text, function);
     return 0;
 }
 
 inline int SonyCtimeS(char* buffer, std::size_t size, const std::int64_t* time) {
-    if (!SonyAsctimeDestination(buffer, size)) return SonyAsctimeViolation("ctime_s: bad destination argument", nullptr);
-    if (size < 26 || !time) return SonyAsctimeViolation("ctime_s: bad argument", buffer);
+    if (!SonyAsctimeDestination(buffer, size)) return SonyAsctimeViolation("ctime_s: bad destination argument", nullptr, "ctime_s");
+    if (size < 26 || !time) return SonyAsctimeViolation("ctime_s: bad argument", buffer, "ctime_s");
     GuestTm parts{};
     if (!localtime_s_nid_postfix(time, &parts)) {
-        buffer[0] = '\0';
+        SonyCopyTimeText(buffer, "", "ctime_s");
         return EINVAL;
     }
-    return SonyFormatAsctime(buffer, size, parts, "ctime_s: bad argument");
+    return SonyFormatAsctime(buffer, size, parts, "ctime_s: bad argument", "ctime_s");
 }
 
 inline int SonyAsctimeS(char* buffer, std::size_t size, const GuestTm* time) {
-    if (!SonyAsctimeDestination(buffer, size)) return SonyAsctimeViolation("asctime_s: bad destination argument", nullptr);
-    if (!time) return SonyAsctimeViolation("asctime_s: bad argument", buffer);
-    return SonyFormatAsctime(buffer, size, *time, "asctime_s: bad argument");
+    if (!SonyAsctimeDestination(buffer, size)) return SonyAsctimeViolation("asctime_s: bad destination argument", nullptr, "asctime_s");
+    if (!time) return SonyAsctimeViolation("asctime_s: bad argument", buffer, "asctime_s");
+    GuestTm parts{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&parts, time, offsetof(GuestTm, tm_isdst));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch("asctime_s");
+    return SonyFormatAsctime(buffer, size, parts, "asctime_s: bad argument", "asctime_s");
 }
 
 constexpr std::size_t SonyRsizeMax = (std::size_t{1} << 61) - 1;
