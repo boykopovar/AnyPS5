@@ -198,7 +198,7 @@ void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
 void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
-bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
+bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
 std::uint64_t IndirectRecordCheckCountForTest();
 
 struct DrawPassCounts {
