@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -138,6 +139,25 @@ int Run() {
         holder.join();
         Require(!imported, "the block was imported while a host store over it was open");
         Require(deferredHeld != 0, "no import was deferred while a host store was held open over the block");
+    }
+    {
+        std::lock_guard gpu(Memory::GpuMutex());
+        const auto build = [&] {
+            GuestBufferMemory memory(context);
+            memory.AcquireRegistered();
+            memory.Upload(true);
+            memory.WriteBack();
+        };
+        const auto imported = [&] { return ExistingHostImportFor(context, base, BlockBytes) != nullptr; };
+        {
+            GuestArena::HostWrite write(counter.base, StoreBytes);
+            Require(write.Open(), "the host store held over a build was refused");
+            build();
+            Require(!imported(), "a build imported the block while a host store over it was open");
+        }
+        build();
+        Require(imported(), "the build after the host store ended did not import the deferred block");
+        ClearHostImports(context.device);
     }
 #endif
     const auto deferredBefore = Deferred();

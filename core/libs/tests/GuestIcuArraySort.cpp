@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -26,8 +27,8 @@ void Require(bool condition, const char* message) {
 template<typename F> bool Throws(F function) {
     try {
         function();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("called with an input the console module faults on") != std::string_view::npos;
     }
     return false;
 }

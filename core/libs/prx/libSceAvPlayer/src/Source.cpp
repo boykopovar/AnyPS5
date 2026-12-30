@@ -589,9 +589,10 @@ private:
 
     bool finishedLocked() const {
         if (!started || reposition || demuxBusy) return false;
+        const bool atEnd = demuxState == DemuxState::End || (demuxState == DemuxState::Reading && cancelledLoop(demuxEpoch));
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
-            if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && demuxState == DemuxState::End &&
+            if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && atEnd &&
                 !looping && followsClockLocked() && duration != 0 && clockMillis() >= duration) continue;
             if (pendingLocked(*decoder, minEpoch)) return false;
         }
