@@ -1442,7 +1442,7 @@ class PreparationTests(unittest.TestCase):
 
     def make_directory_link(self, link, target):
         if os.name == "nt":
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, encoding="oem", errors="replace")
             if made.returncode != 0:
                 self.skipTest("cannot create a junction: " + made.stderr.strip())
             self.addCleanup(link.rmdir)
@@ -2608,6 +2608,36 @@ class PadTests(unittest.TestCase):
                     self.assertEqual(title_run.pad_paths_match(external, target, work), expected)
             self.assertTrue(title_run.pad_paths_match(external, saved))
 
+    def test_replay_reset_recognizes_short_windows_names(self):
+        from pathlib import PureWindowsPath
+
+        short, full = "C:/Users/RUNNER~1", "C:/Users/runneradmin"
+
+        class WindowsPath(PureWindowsPath):
+            def is_symlink(self):
+                return self.resolve() in links
+
+            def readlink(self):
+                return links[self.resolve()]
+
+            def resolve(self):
+                return type(self)(str(self).replace("RUNNER~1", "runneradmin"))
+
+            def samefile(self, other):
+                return self.resolve() == other.resolve()
+
+        work = WindowsPath(full, "work")
+        saved = WindowsPath(short, "saved.txt")
+        links = {work / "record.txt": saved, WindowsPath(full, "external"): WindowsPath(short, "work/record.txt")}
+        for name in ("work", "Work"):
+            record = WindowsPath(short, name, "record.txt")
+            with self.subTest(name=name):
+                self.assertTrue(title_run.pad_paths_match(saved, record))
+                self.assertFalse(title_run.pad_paths_match(saved, record, work))
+                self.assertTrue(title_run.pad_paths_match(work / "record.txt", record, work))
+        self.assertFalse(title_run.pad_paths_match(WindowsPath(short, "external"), saved, work))
+        self.assertFalse(title_run.pad_paths_match(WindowsPath(full, "work~1/other.txt"), work / "other.txt", work))
+
     def test_replay_parent_traversal_follows_the_host(self):
         work = self.work.resolve()
         sibling = work.parent / "sibling"
@@ -2945,7 +2975,7 @@ class SessionTests(unittest.TestCase):
         link = directory / "python"
         session = None
         try:
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, encoding="oem", errors="replace")
             if made.returncode != 0:
                 self.skipTest("cannot create a junction: " + made.stderr.strip())
             child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time, sys; time.sleep(1); sys.exit(7)'])"
