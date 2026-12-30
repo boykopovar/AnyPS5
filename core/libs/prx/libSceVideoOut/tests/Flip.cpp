@@ -1565,6 +1565,96 @@ void testLabels(bool overlay) {
     LibcRunShutdown_nid_postfix();
 }
 
+void testEopRenderingWait() {
+    const int handle = sceVideoOutOpen(255, VIDEO_OUT_BUS_TYPE_MAIN, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::vector<std::byte> allocation(2 * 65536 + 65535);
+    const auto storage = alignedBuffer(allocation);
+    std::array<VideoOutBuffers, 2> buffers{};
+    buffers[0].data = storage.data();
+    buffers[1].data = storage.data() + 65536;
+    VideoOutBufferAttribute2 attribute{};
+    attribute.width = 64;
+    attribute.height = 64;
+    attribute.pixel_format = 0x8000000000000000ull;
+    check(sceVideoOutRegisterBuffers2(handle, 0, 0, buffers.data(), 2, &attribute, 0, nullptr) == 0, "rendering-wait buffers failed to register");
+    alignas(8) std::array<std::uint64_t, 2> labels{};
+    const auto reserve = [&](int index) {
+        std::uint32_t token = 0;
+        check(sceVideoOutSubmitEopFlip(handle, index, 1, 0, &token) == 0, "rendering-wait EOP reservation failed");
+        return token;
+    };
+    const auto wait = [&](std::vector<std::uint32_t>& commands, int index) {
+        std::array<std::uint32_t, 4> packet{};
+        auto* cursor = packet.data();
+        check(sceAgcDriverWaitUntilSafeForRendering(&cursor, static_cast<std::uint32_t>(packet.size()), 0, handle, index) == 0, "the rendering wait was not built");
+        commands.insert(commands.end(), packet.begin(), packet.end());
+    };
+    const auto release = [&](std::vector<std::uint32_t>& commands, std::size_t label, std::uint32_t value, std::uint32_t token) {
+        const auto target = reinterpret_cast<std::uintptr_t>(&labels[label]);
+        commands.insert(commands.end(), {0xc0064900u, 0x06200504u, 0x42010000u, static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(target >> 32u), value, 0u, token});
+    };
+    const auto submit = [](std::vector<std::uint32_t>& commands) {
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        check(sceAgcDriverSubmitDcb(&packet) == 0, "the rendering-wait commands were rejected");
+    };
+    const auto flipped = [&](std::uint64_t count) {
+        std::unique_lock lock(cfg->mutex);
+        const bool done = cfg->vblankCond.wait_for(lock, std::chrono::seconds(5), [&] { return cfg->failure || cfg->flipStatus.count == count; });
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+        return done;
+    };
+    std::vector<std::uint32_t> own;
+    const auto ownToken = reserve(0);
+    wait(own, 0);
+    release(own, 0, 1, ownToken);
+    submit(own);
+    check(flipped(1), "a rendering wait waited for the EOP flip that its own submission releases");
+    std::vector<std::uint32_t> first, second;
+    const auto laterToken = reserve(1);
+    wait(first, 1);
+    submit(first);
+    release(second, 0, 2, laterToken);
+    submit(second);
+    check(flipped(2), "a rendering wait waited for an EOP flip that a later submission releases");
+    std::vector<std::uint32_t> between;
+    const auto behind = reserve(0);
+    const auto ahead = reserve(0);
+    release(between, 0, 3, ahead);
+    wait(between, 0);
+    release(between, 1, 1, behind);
+    submit(between);
+    check(flipped(4), "a rendering wait between two EOP flips of its buffer did not end");
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::atomic_ref(labels[0]).load() == 3 && std::atomic_ref(labels[1]).load() == 1, "a release around a rendering wait lost its label");
+    std::vector<std::uint32_t> held;
+    const auto heldToken = reserve(0);
+    std::uint64_t ticket = 0;
+    {
+        std::lock_guard lock(cfg->mutex);
+        ticket = cfg->bufferReuse[0].Reserve();
+    }
+    release(held, 1, 2, 0);
+    wait(held, 0);
+    release(held, 0, 4, heldToken);
+    submit(held);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::atomic_ref(labels[1]).load() != 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(std::atomic_ref(labels[1]).load() == 2, "the queue did not reach the rendering wait");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    check(std::atomic_ref(labels[0]).load() == 3, "a rendering wait ignored an earlier flip of its buffer");
+    {
+        std::lock_guard lock(cfg->mutex);
+        cfg->bufferReuse[0].Complete(ticket);
+        cfg->vblankCond.notify_all();
+    }
+    check(flipped(5), "a rendering wait did not end with the earlier flip of its buffer");
+    AgcDriverWaitIdle_nid_postfix();
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+}
+
 void testUnopenedEventRegistration() {
     KernelEqueue eq = 0;
     check(sceKernelCreateEqueue(&eq, "unopened") == 0, "the event queue was not created");
@@ -2060,6 +2150,7 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "onedevice") testOneDevice();
         else if (argc == 2 && std::string(argv[1]) == "unopened") testUnopenedEventRegistration();
         else if (argc == 2 && std::string(argv[1]) == "eop_aftergpu") testFlipAfterGpuWork(true);
+        else if (argc == 2 && std::string(argv[1]) == "eop_wait") testEopRenderingWait();
         else if (argc == 2 && std::string(argv[1]) == "eop") testEop(true);
         else if (argc == 2 && std::string(argv[1]) == "eop_main") testEop(false);
         else if (argc == 2 && std::string(argv[1]) == "overlay") testOverlay();

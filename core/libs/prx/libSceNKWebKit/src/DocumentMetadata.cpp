@@ -181,11 +181,18 @@ void ProcessBaseElement(Document& document) {
 }
 
 void ProcessMetaElement(const Element& meta) {
-    const StringImpl* content = AttributeValue(meta, NodeName::contentAttr);
+    StringImpl* content = AttributeValue(meta, NodeName::contentAttr);
     if (!content) return;
     Document& document = DocumentOf(meta);
     if (WtfAbi::EqualsLettersIgnoringAsciiCase(AttributeValue(meta, NodeName::nameAttr), "viewport")) ProcessViewport(document, *content);
-    const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(AttributeValue(meta, NodeName::http_equivAttr), "content-security-policy");
+    const LoadedPage* page = LoadedPageOf(document);
+    if (page && !page->isHttpEquivEnabled) return;
+    const StringImpl* header = AttributeValue(meta, NodeName::http_equivAttr);
+    if (WtfAbi::EqualsIgnoringAsciiCase(header, "content-language")) {
+        content->refCount += 2;
+        document.contentLanguage = String(content);
+    }
+    const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(header, "content-security-policy");
     if (isPolicy && IsDescendantOf(meta, HeadOf(document))) UnsupportedStateOf(document).hasContentSecurityPolicy = true;
 }
 

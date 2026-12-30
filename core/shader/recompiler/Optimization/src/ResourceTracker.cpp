@@ -3410,7 +3410,7 @@ private:
         resource.read = resource.read || !write || atomic;
         resource.written = resource.written || write;
         resource.atomic = resource.atomic || atomic;
-        resource.lds = resource.lds || memory.lds;
+        resource.ignoresPrevious = resource.ignoresPrevious || memory.ignoresPrevious;
         resource.returnsData = resource.returnsData || !write || (atomic && inst.HasUses());
         resource.formatted = resource.formatted || memory.formatted;
         resource.descriptorFormatted = resource.descriptorFormatted || (memory.formatted && !memory.typed);
