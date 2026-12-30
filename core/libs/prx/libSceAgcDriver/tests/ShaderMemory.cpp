@@ -13735,6 +13735,7 @@ void verifyHostInterpolationFirst() {
         require(guarded.size() == 1u && guarded[0].first == 3u && guarded[0].second == refuseExpected, (std::string(label) + (refuseExpected ? ": inexact-constants guard did not fall back to per-vertex" : ": inexact-constants guard refused a safe shader")).c_str());
     };
     static constexpr std::array<std::uint32_t, 6> interpFloor{0xc8100000u, 0xc8110001u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpRoundEven{0xc8100000u, 0xc8110001u, 0x7e084704u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 8> interpSelectFloor{0xc8100000u, 0xc8110001u, 0xd5010004u, 0x00020880u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 6> interpTrunc{0xc8100000u, 0xc8110001u, 0x7e084304u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 6> interpFract{0xc8100000u, 0xc8110001u, 0x7e084104u, 0xf800180fu, 0x04040404u, 0xbf810000u};
@@ -13749,6 +13750,7 @@ void verifyHostInterpolationFirst() {
     static constexpr std::array<std::uint32_t, 6> interpExp{0xc8100000u, 0xc8110001u, 0x7e084b04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 6> interpLog{0xc8100000u, 0xc8110001u, 0x7e084f04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
     requirePerVertexOnInexact(interpFloor, true, "v_floor_f32");
+    requirePerVertexOnInexact(interpRoundEven, true, "v_rndne_f32");
     requirePerVertexOnInexact(interpSelectFloor, true, "v_cndmask+v_floor_f32");
     requirePerVertexOnInexact(interpTrunc, true, "v_trunc_f32");
     requirePerVertexOnInexact(interpFract, true, "v_fract_f32");

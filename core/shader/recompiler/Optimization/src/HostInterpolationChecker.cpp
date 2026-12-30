@@ -258,6 +258,8 @@ bool isExactOperation(const IrValue& user) {
         case IrOpcode::FCeil32:
         case IrOpcode::FPCeil32:
         case IrOpcode::FPCeil64:
+        case IrOpcode::FPRoundEven32:
+        case IrOpcode::FPRoundEven64:
         case IrOpcode::ConvertFToI32:
         case IrOpcode::ConvertFToU32:
         case IrOpcode::ConvertS32F32:
