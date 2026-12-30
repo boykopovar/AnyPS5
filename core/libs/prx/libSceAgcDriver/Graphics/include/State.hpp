@@ -201,6 +201,7 @@ struct State {
     VkStencilOpState stencilFront{};
     VkStencilOpState stencilBack{};
     std::optional<std::uint32_t> stencilReplayReference;
+    bool stencilOperandExported = false;
     bool countsSamples = true;
     ColorTarget color;
     std::vector<ColorTarget> colors;
@@ -451,6 +452,7 @@ inline constexpr std::array<DrawKeyRange, 55> DrawKeyRegisters{{
 }};
 bool SplitsAlternateAlpha(const State& state);
 bool StencilOperationValueReplaces(const Registers& context);
+bool StencilOperationValueCombines(const Registers& context);
 bool StencilReferenceUnused(const State& state);
 // Whether DrawKeyRegisters holds the read.
 bool DrawKeyCovers(RegisterRead read);
