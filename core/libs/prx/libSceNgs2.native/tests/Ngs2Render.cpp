@@ -2682,7 +2682,7 @@ static uintptr_t CustomMastering(uintptr_t system, std::uint32_t channels) {
     Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &query) == SCE_NGS2_OK);
     const auto info = Buffer(query);
     uintptr_t rack = 0;
-    Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &info, &rack) == SCE_NGS2_OK);
+    Require(TestRackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &info, &rack) == SCE_NGS2_OK);
     const auto voice = Voice(rack);
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, channels, 0});
 #ifdef APS5_NGS2_PS4_LIBRARY

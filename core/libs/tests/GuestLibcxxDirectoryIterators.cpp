@@ -103,7 +103,7 @@ void RequireError(const ErrorCode& error, int expected, const std::string& opera
             "unexpected error_code from", operation + ": " + std::to_string(error.value));
 }
 
-struct Entry {
+struct alignas(16) Entry {
     std::array<unsigned char, 24> path;
     std::uint64_t padding;
     std::uint64_t size;
@@ -155,14 +155,16 @@ std::string ReadString(const std::array<unsigned char, 24>& bytes) {
 }
 
 std::string Describe(const void* object) {
-    const auto& entry = *static_cast<const Entry*>(object);
+    Require(object != nullptr && reinterpret_cast<std::uintptr_t>(object) % alignof(Entry) == 0, "misaligned directory_entry");
+    Entry entry;
+    std::memcpy(&entry, object, sizeof(entry));
     const auto path = ReadString(entry.path);
     Require(entry.size == UINT64_MAX && entry.links == UINT64_MAX && entry.writeTime[0] == 0 && entry.writeTime[1] == std::uint64_t{1} << 63u &&
                 entry.symlinkPermissions == 0xffff && entry.permissions == 0xffff, "cached attributes of", path);
     Require(entry.cache == (entry.type == 3 ? 1 : 2), "cache kind of", path);
     std::array<unsigned char, 8> status{};
     ErrorCode code;
-    Status(&status, entry.path.data(), &code);
+    Status(&status, object, &code);
     RequireError(code, 0, "__status of an entry path");
     return path + "=" + std::to_string(entry.type);
 }

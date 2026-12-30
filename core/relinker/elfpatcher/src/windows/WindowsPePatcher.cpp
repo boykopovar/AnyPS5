@@ -1,5 +1,3 @@
-#include <elfpatcher/general/ElfConstants.hpp>
-#include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <elfpatcher/windows/WindowsElfPatcher.hpp>
 #include <elfpatcher/windows/WindowsEntryStubBuilder.hpp>
 #include <elfpatcher/windows/WindowsExportBuilder.hpp>
@@ -12,7 +10,6 @@
 #include <domain/ImportModule.hpp>
 #include <io/BufferUtils.hpp>
 #include <filesystem>
-#include <limits>
 #include <set>
 
 
@@ -146,31 +143,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
-    std::vector<PeRelroRange> relroRanges;
-    if (!lazyBinding) {
-        constexpr auto pageMask = static_cast<std::uint64_t>(SectionAlignment - 1);
-        for (const auto& header : originalHeaders) {
-            if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
-            if (!HasWritableLoadCoverage(originalHeaders, header)) continue;
-            if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
-                throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
-            if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - pageMask) continue;
-            const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
-            const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
-            if (relroEnd <= relroStart) continue;
-            for (const auto& load : originalHeaders) {
-                if (load.Type != PT_LOAD || load.MemorySize == 0 || (load.Flags & PF_W) == 0) continue;
-                if (load.MemorySize > std::numeric_limits<std::uint64_t>::max() - pageMask - load.MappedAddress) continue;
-                const auto loadStart = load.MappedAddress & ~pageMask;
-                const auto loadEnd = (load.MappedAddress + load.MemorySize + pageMask) & ~pageMask;
-                const auto start = std::max(relroStart, loadStart);
-                const auto end = std::min(relroEnd, loadEnd);
-                if (end <= start) continue;
-                const auto mapped = std::max(start, load.MappedAddress);
-                relroRanges.push_back({CheckedRva(image.GetRva(mapped) - (mapped - start)), CheckedRva(end - start)});
-            }
-        }
-    }
+    const auto relroRanges = lazyBinding ? std::vector<PeRelroRange>{} : image.CollectRelroRanges(originalHeaders);
     report(8500);
     auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout, relroRanges);
     report(9000);

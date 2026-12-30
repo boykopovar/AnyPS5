@@ -55,6 +55,11 @@ def render_csv(report, spreadsheet_safe=False):
         for name, values in graphics.items():
             unit = "MiB/present" if name == "copy_mib" else "count/present"
             writer.writerow(("graphics", cell(name), unit, *(cell(values[field]) for field in ("baseline", "candidate", "change", "change_pct"))))
+    cpu = report.get("cpu_ms_per_present")
+    if cpu is not None:
+        rows = [("process", cpu["process"]), *(("thread " + name, values) for name, values in cpu["threads"].items())]
+        for name, values in rows:
+            writer.writerow(("cpu", cell(name), "ms/present", *(cell(values[field]) for field in ("baseline", "candidate", "change", "change_pct"))))
     intervals = report.get("frame_intervals")
     if intervals is not None:
         for name, values in intervals["deltas"].items():

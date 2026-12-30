@@ -244,9 +244,9 @@ void FillWritingMetricsFromGlyph(FontWritingData& writing, const FontGlyphMetric
     writing.step.Positioning.y = writing.step.y;
 }
 
-bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
+const FontTextCharacter* PopulateWritingStep(FontWritingData& writing, std::size_t index) {
     const FontStringData* data = GetStringData(writing.string);
-    if (!data || index >= writing.glyphCount) return false;
+    if (!data || index >= writing.glyphCount) return nullptr;
     const auto& entry = writing.glyphs[index];
     const FontTextCharacter& character = data->visual && writing.glyphs == data->characters
         ? *static_cast<const FontTextCharacter*>(entry.shapeEntry) : entry;
@@ -273,7 +273,7 @@ bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
     }
     writing.penX += writing.step.advanceX;
     writing.penY += writing.step.advanceY;
-    return true;
+    return &character;
 }
 
 void AccumulateWritingMetrics(FontWritingData& writing) {
@@ -859,11 +859,14 @@ int APS5_VABI sceFontWritingGetRenderMetrics(FontWriting* fontWriting, FontWriti
 
 const FontWritingStep* APS5_VABI sceFontWritingRefersRenderStep(FontWriting* fontWriting) {
     auto* writing = GetWritingData(fontWriting);
-    if (!writing || !PopulateWritingStep(*writing, writing->nextIndex)) return nullptr;
+    if (!writing) return nullptr;
+    const auto* character = PopulateWritingStep(*writing, writing->nextIndex);
+    if (!character) return nullptr;
     writing->currentIndex = writing->nextIndex;
     writing->hasCurrentStep = true;
     writing->hasCurrentCharacter = true;
-    AccumulateWritingMetrics(*writing);
+    const bool placeholder = character->characterCode == 0 && (character->flags & CHARACTER_FLAG_FORMAT) != 0;
+    if (!placeholder) AccumulateWritingMetrics(*writing);
     ++writing->nextIndex;
     return &writing->step;
 }

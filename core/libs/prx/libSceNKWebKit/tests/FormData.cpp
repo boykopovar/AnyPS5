@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,9 +16,13 @@
 
 using NKWebKit::WebCoreAbi::FormData;
 using NKWebKit::WebCoreAbi::FormDataElement;
+using NKWebKit::WebCoreAbi::LegacyFormData;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
+using ResourceRequestPrograms::IsWebKit610;
+using ResourceRequestPrograms::ModificationTime;
+using ResourceRequestPrograms::SetModificationTime;
 
 static void Check(bool value, const char* name, int line) {
     if (!value) {
@@ -71,6 +76,18 @@ static FormData* Create() {
 static FormData* Create(const void* data, std::size_t size) {
     auto ref = _ZN7WebCore8FormData6createEPKvm(data, size);
     return std::exchange(ref.m_ptr, nullptr);
+}
+
+static std::size_t SizeOfFormData() {
+    return IsWebKit610() ? 80 : 72;
+}
+
+static std::uint64_t& Length(FormData* formData) {
+    return IsWebKit610() ? static_cast<LegacyFormData*>(formData)->lengthInBytes : formData->lengthInBytes;
+}
+
+static bool ContainsPasswordData(const FormData* formData) {
+    return IsWebKit610() && *(reinterpret_cast<const unsigned char*>(formData) + 56) != 0;
 }
 
 static void Free(FormData* formData) {
@@ -134,8 +151,7 @@ static void PushFile(FormData* formData, const String& filename, std::int64_t st
     filename.impl->refCount += 2;
     element.storage.file.fileStart = start;
     element.storage.file.fileLength = length;
-    element.storage.file.hasExpectedFileModificationTime = hasTime;
-    element.storage.file.expectedFileModificationTime = time;
+    SetModificationTime(element, hasTime, time);
     element.index = 1;
 }
 
@@ -162,18 +178,18 @@ static void PushValueless(FormData* formData, StringImpl* garbage) {
 static void TestLayout() {
     FormData* formData = Create();
     Require(guestAllocations.empty());
-    Require(_ZN3WTF14fastMallocSizeEPKv(formData) == 72);
+    Require(_ZN3WTF14fastMallocSizeEPKv(formData) == SizeOfFormData());
     Require(sizeof(FormDataElement) == 48);
     Require(offsetof(FormDataElement, index) == 40);
     Free(formData);
 
     formData = Create("abc", 3);
     Require(guestAllocations.empty());
-    Require(_ZN3WTF14fastMallocSizeEPKv(formData) == 72);
+    Require(_ZN3WTF14fastMallocSizeEPKv(formData) == SizeOfFormData());
     auto copy = _ZNK7WebCore8FormData12isolatedCopyEv(formData);
     Require(guestAllocations.empty());
     Require(copy.m_ptr != formData);
-    Require(_ZN3WTF14fastMallocSizeEPKv(copy.m_ptr) == 72);
+    Require(_ZN3WTF14fastMallocSizeEPKv(copy.m_ptr) == SizeOfFormData());
     copy.m_ptr->deref();
     copy.m_ptr = nullptr;
     Free(formData);
@@ -191,7 +207,7 @@ static void TestCreate() {
     Require(formData->boundary.buffer == nullptr);
     Require(formData->boundary.capacity == 0);
     Require(formData->boundary.size == 0);
-    Require(!formData->hasLengthInBytes);
+    Require(!formData->hasLengthInBytes && !ContainsPasswordData(formData));
     Free(formData);
 
     formData = Create("abc", 3);
@@ -248,7 +264,7 @@ static void TestRefCounting() {
 static void TestAppendData() {
     FormData* formData = Create();
     formData->hasLengthInBytes = true;
-    formData->lengthInBytes = 99;
+    Length(formData) = 99;
     _ZN7WebCore8FormData10appendDataEPKvm(formData, "a", 1);
     Require(!formData->hasLengthInBytes);
     Require(formData->elements.size == 1);
@@ -469,7 +485,7 @@ static void TestLengthInBytes() {
     _ZN7WebCore8FormData10appendDataEPKvm(formData, "x", 1);
     Require(_ZNK7WebCore8FormData13lengthInBytesEv(formData) == 104);
     Require(formData->hasLengthInBytes);
-    Require(formData->lengthInBytes == 104);
+    Require(Length(formData) == 104 && !ContainsPasswordData(formData));
     formData->elements.buffer[0].storage.bytes.size = 1;
     PushFile(formData, file, 0, 1000);
     Require(_ZNK7WebCore8FormData13lengthInBytesEv(formData) == 104);
@@ -515,7 +531,8 @@ static void TestIsolatedCopy() {
     source->boundary.capacity = 4;
     source->boundary.size = 4;
     source->hasLengthInBytes = true;
-    source->lengthInBytes = 5;
+    Length(source) = 5;
+    Require(_ZNK7WebCore8FormData13lengthInBytesEv(source) == 5);
     const unsigned fileRefs = file.impl->refCount;
     const unsigned nameRefs = name.impl->refCount;
 
@@ -546,14 +563,13 @@ static void TestIsolatedCopy() {
     Require(f.storage.file.filename->refCount == 2);
     Require(f.storage.file.fileStart == 7);
     Require(f.storage.file.fileLength == 9);
-    Require(f.storage.file.hasExpectedFileModificationTime);
-    Require(f.storage.file.expectedFileModificationTime == 12.5);
+    Require(ModificationTime(f) == 12.5);
 
     const auto& g = copy->elements.buffer[2];
     Require(g.index == 1);
     Require(g.storage.file.fileStart == 1);
     Require(g.storage.file.fileLength == -1);
-    Require(!g.storage.file.hasExpectedFileModificationTime);
+    Require(!ModificationTime(g));
 
     const auto& b = copy->elements.buffer[3];
     Require(b.index == 2);
@@ -750,23 +766,26 @@ int main() {
         reinterpret_cast<void*>(&Calloc_nid_no_patch), reinterpret_cast<void*>(&Reallocate_nid_no_patch),
         reinterpret_cast<void*>(&Align_nid_no_patch), reinterpret_cast<void*>(&Realign_nid_no_patch), reinterpret_cast<void*>(&PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api);
-    TestLayout();
-    TestCreate();
-    TestRefCounting();
-    TestAppendData();
-    TestElementGrowth();
-    TestAppendBlob();
-    TestAppendBlobFromOwnElement();
-    TestFlatten();
-    TestAsBlobURL();
-    TestLengthInBytes();
-    TestIsolatedCopy();
-    TestIsolatedCopyFailure();
-    TestDestructor();
-    TestDestructorSharedString();
-    TestDestructorSubstringOwner();
-    TestDestructorValueless();
-    TestNullPointers();
+    for (const std::uint32_t version : {0x09000000u, 0x03000000u, 0x05000000u, 0x08000000u, 0u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestLayout();
+        TestCreate();
+        TestRefCounting();
+        TestAppendData();
+        TestElementGrowth();
+        TestAppendBlob();
+        TestAppendBlobFromOwnElement();
+        TestFlatten();
+        TestAsBlobURL();
+        TestLengthInBytes();
+        TestIsolatedCopy();
+        TestIsolatedCopyFailure();
+        TestDestructor();
+        TestDestructorSharedString();
+        TestDestructorSubstringOwner();
+        TestDestructorValueless();
+        TestNullPointers();
+    }
     Require(guestAllocations.empty());
     return 0;
 }
