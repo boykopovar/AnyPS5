@@ -1,10 +1,14 @@
 #include "prx/libSceLibcInternal/include/FloatDigits.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -58,6 +62,79 @@ void Check(const char* name, Narrow narrow, Wide wide, std::initializer_list<Cas
             Require(wideWords[index] == words[index], label + " wide word " + std::to_string(index));
         }
     }
+}
+
+template<typename TCall>
+bool Rejects(TCall call) {
+    errno = 73;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return errno == 73;
+    }
+    return false;
+}
+
+template<typename TChar>
+TChar* PlaceBeforeGuard(GuardedBuffer& pages, const std::string& text, bool terminated) {
+    TChar* const start = pages.At<TChar>(text.size() + (terminated ? 1 : 0));
+    for (std::size_t index = 0; index < text.size(); ++index) start[index] = static_cast<TChar>(text[index]);
+    if (terminated) start[text.size()] = 0;
+    return start;
+}
+
+template<typename TChar, typename TScan>
+void CheckScanMemory(TScan scan, const std::string& name) {
+    TChar* end = nullptr;
+    std::int64_t words[6];
+    for (const std::size_t zeros : {std::size_t{0}, std::size_t{127}, std::size_t{128}, std::size_t{255}, std::size_t{256}, std::size_t{700}}) {
+        GuardedBuffer pages;
+        const std::string text = std::string(zeros, '0') + "25";
+        TChar* const start = PlaceBeforeGuard<TChar>(pages, text, true);
+        Require(scan(start, start, &end, words, 5) == 1 && words[1] == (name.find("xflt") == std::string::npos ? 25 : 0x25), name + " reads a field before an unreadable page");
+        Require(end == start + text.size(), name + " ends a long field at its terminator");
+    }
+    {
+        GuardedBuffer pages;
+        TChar* const start = PlaceBeforeGuard<TChar>(pages, "25", false);
+        end = nullptr;
+        words[0] = -7;
+        Require(Rejects([&] { scan(start, start, &end, words, 5); }) && end == nullptr && words[0] == -7, name + " rejects a field that runs into an unreadable page");
+    }
+    const TChar number[] = {'2', '5', 0};
+    const TChar letter[] = {'z', 0};
+    for (const TChar* const text : {number, letter}) {
+        GuardedBuffer pages;
+        auto* const last = pages.At<std::int64_t>(2);
+        Require(scan(text, text, nullptr, last, 5) == (text == number ? 1 : 0), name + " stores two words before an unwritable page");
+        Require(Rejects([&] { scan(text, text, nullptr, last + 1, 5); }), name + " rejects words that run into an unwritable page");
+        auto** const endSlot = reinterpret_cast<TChar**>(last);
+        pages.ReadOnly();
+        Require(Rejects([&] { scan(text, text, nullptr, last, 5); }), name + " rejects read-only words");
+        Require(Rejects([&] { scan(text, text, endSlot, words, 5); }), name + " rejects a read-only end pointer");
+    }
+}
+
+template<typename TFloat>
+void CheckScaledMemory(TFloat (APS5_VABI *parse)(const char16_t*, char16_t**, std::int64_t, int*), const std::string& name) {
+    char16_t* end = nullptr;
+    int error = -1;
+    for (const std::size_t zeros : {std::size_t{0}, std::size_t{125}, std::size_t{126}, std::size_t{127}, std::size_t{128}, std::size_t{700}}) {
+        GuardedBuffer pages;
+        const std::string text = std::string(zeros, '0') + "2.5";
+        char16_t* const start = PlaceBeforeGuard<char16_t>(pages, text, true);
+        Require(parse(start, &end, 0, &error) == TFloat(2.5) && end == start + text.size() && error == 0, name + " reads a field before an unreadable page");
+    }
+    {
+        GuardedBuffer pages;
+        char16_t* const start = PlaceBeforeGuard<char16_t>(pages, "2.5", false);
+        Require(Rejects([&] { parse(start, &end, 0, &error); }), name + " rejects a field that runs into an unreadable page");
+    }
+    GuardedBuffer pages;
+    auto* const slot = pages.At<char16_t*>(1);
+    pages.ReadOnly();
+    Require(Rejects([&] { parse(u"2.5", slot, 0, &error); }), name + " rejects a read-only end pointer");
+    Require(Rejects([&] { parse(u"2.5", &end, 0, reinterpret_cast<int*>(slot)); }), name + " rejects a read-only error output");
 }
 
 }
@@ -124,6 +201,14 @@ int main() {
 
     const std::u16string empty = u"x";
     Require(_WStodx_nid_postfix(empty.c_str(), &end, 0, nullptr) == 0.0 && end == empty.c_str(), "_WStodx leaves a non-number unread");
+
+    CheckScanMemory<char>(_Stoflt_nid_postfix, "_Stoflt");
+    CheckScanMemory<char>(_Stoxflt_nid_postfix, "_Stoxflt");
+    CheckScanMemory<char16_t>(_WStoflt_nid_postfix, "_WStoflt");
+    CheckScanMemory<char16_t>(_WStoxflt_nid_postfix, "_WStoxflt");
+    CheckScaledMemory(_WStodx_nid_postfix, "_WStodx");
+    CheckScaledMemory(_WStofx_nid_postfix, "_WStofx");
+    CheckScaledMemory(_WStoldx_nid_postfix, "_WStoldx");
 
     std::puts("libc internal float digit checks passed");
     return 0;

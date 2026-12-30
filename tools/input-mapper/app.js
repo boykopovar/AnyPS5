@@ -58,7 +58,7 @@ const groupLabel = name => t(`group${groups.findIndex(group => group.name === na
 
 function setStatus(key, values = {}) {
     currentStatus = {key, values};
-    byId('status').textContent = t(key, values);
+    byId('status').textContent = t(key, typeof values === 'function' ? values() : values);
 }
 
 function showView(view, focus = true, updateHash = true) {
@@ -97,6 +97,13 @@ function renderHelp() {
         question.append(element('summary', t(`faq${index}Question`)), element('p', t(`faq${index}Answer`)));
         byId('help').append(question);
     }
+}
+
+function importFailed({key, message}) {
+    importReport = undefined;
+    byId('import-report').hidden = true;
+    saveRequest++;
+    setStatus('importFailed', () => ({message: key ? t(key) : diagnostic(locale, message)}));
 }
 
 function renderImportReport() {
@@ -660,7 +667,7 @@ byId('file').addEventListener('change', async event => {
     event.target.value = '';
     const request = ++replacementRequest;
     try {
-        if (file.size > 1024 * 1024) throw new Error(t('fileTooLarge'));
+        if (file.size > 1024 * 1024) return importFailed({key: 'fileTooLarge'});
         const bytes = await file.arrayBuffer();
         if (request !== replacementRequest) return;
         const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
@@ -695,10 +702,7 @@ byId('file').addEventListener('change', async event => {
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
-        importReport = undefined;
-        byId('import-report').hidden = true;
-        saveRequest++;
-        setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
+        importFailed(error instanceof TypeError ? {key: 'invalidUtf8'} : {message: error.message});
     }
 });
 byId('download').addEventListener('click', () => {

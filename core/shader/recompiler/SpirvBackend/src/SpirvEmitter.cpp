@@ -281,6 +281,16 @@ std::uint32_t SpirvValueEmitContext::Label(const IrBlock* block) const {
     throw std::runtime_error(FailureText(state.program) + " opcode=" + std::string(IrOpcodeName(inst.Opcode())) + " reason=" + reason);
 }
 
+static bool ReadsLaneWithoutSubgroupOperation(std::span<const std::uint32_t> words) {
+    bool lane = false;
+    for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+        const auto op = words[cursor] & 0xffffu;
+        if (op >= spv::OpGroupNonUniformElect && op <= spv::OpGroupNonUniformQuadSwap) return false;
+        lane = lane || (op == spv::OpDecorate && words[cursor + 2u] == spv::DecorationBuiltIn && words[cursor + 3u] == spv::BuiltInSubgroupLocalInvocationId);
+    }
+    return lane;
+}
+
 std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const CompiledBindingLayout& bindings, const SpirvTargetOptions& target) const {
     return Emit(program, ShaderStageInputInfo {}, bindings, target);
 }
@@ -300,6 +310,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.supportedCapabilities = target.supportedCapabilities;
     state.supportedExtensions = target.supportedExtensions;
     state.nonConstantImageOffsets = target.nonConstantImageOffsets;
+    state.texelOffsetLimits = target.texelOffsetLimits;
     state.shaderImageMinLod = target.shaderImageMinLod;
     state.narrowSubgroupClock = target.narrowSubgroupClock;
     state.float64DenormPreserve = target.float64DenormPreserve;
@@ -313,6 +324,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.barycentricLinearLocation = target.barycentricLinearLocation;
     state.barycentricPositionsLocation = target.barycentricPositionsLocation;
     state.meshExportedLocations = target.meshExportedLocations;
+    state.meshLayerLocation = target.meshLayerLocation;
     state.meshPerVertexLocations = target.meshPerVertexLocations;
     state.float16DenormPreserve = target.float16DenormPreserve;
     state.coupledF16F64Denorms = target.coupledF16F64Denorms;
@@ -322,6 +334,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.waveLdsMemoryBarriers = target.waveLdsMemoryBarriers;
     state.float32DenormPreserve = target.float32DenormPreserve;
     state.fusedExactArithmetic = target.fusedExactArithmetic;
+    state.fmaFloat16 = target.fmaFloat16;
+    state.fmaFloat32 = target.fmaFloat32;
     state.deviceScopeLdsMemoryBarriers = target.deviceScopeLdsMemoryBarriers;
     state.ldsLockFences = target.ldsLockFences;
     state.deviceAtomicWorkgroupMemoryBarriers = target.deviceAtomicWorkgroupMemoryBarriers;
@@ -418,6 +432,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.requirements.subgroupBallot = true;
         state.requirements.subgroupShuffle = true;
     }
+    state.laneFromInvocationIndex = target.laneFromInvocationIndex;
+    if (state.laneFromInvocationIndex) state.requirements.subgroupLocalInvocationId = false;
     if (state.laneCount == 2u) state.sharedLaneValues = WaveUniformValues(program);
     if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr) {
         // The key comes from a subgroup ballot (ReadFirstLane), so the slot is uniform over the
@@ -457,6 +473,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     }
     state.module.AllowInliningSingleCalls(outlined);
     auto words = state.module.Finalize();
+    if (program.Resources().stage == IrShaderStage::Compute && !target.laneFromInvocationIndex && std::has_single_bit(state.hostSubgroupSize) && ReadsLaneWithoutSubgroupOperation(words)) {
+        auto indexed = target;
+        indexed.laneFromInvocationIndex = true;
+        return Emit(program, inputInfo, bindings, indexed, info);
+    }
     if (info != nullptr) info->keptPastUnreachable.clear();
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
@@ -486,7 +507,9 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         info->meshWindowBuffer = state.meshWindowBuffer;
         info->splitStateLanes = state.splitState ? state.laneCount * MeshWindowInvocations(state) : 0u;
         info->scratchPoolSlotDwords = ScratchPoolActive(state) ? ScratchPoolSlotDwords(state) : 0u;
+        info->orderedAppend = state.requirements.orderedAppend;
         info->anySubgroupSize = state.spannedAnySubgroup;
+        info->meshLayerLocation = state.meshLayerVariable != 0u ? state.meshLayerLocation : 0xffffffffu;
     }
     VerifyScratchPoolReturns(state, words);
     return words;

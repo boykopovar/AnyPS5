@@ -68,10 +68,6 @@ void ClearVerticalLayout(std::uint8_t* outWords) {
     std::memset(outWords + 0x14, 0, 0x0C);
 }
 
-const StyleStateBlock* ResolveSurfaceStyleState(const StyleStateBlock* cachedState, const FontRenderSurface* surface, StyleStateBlock& temporary) {
-    return ApplyStyleFrame(cachedState, SurfaceStyleFrame(surface), temporary);
-}
-
 void FillImageMetrics(FontRenderOutput* result, const FontGlyphMetrics* metrics, float x, float y) {
     const float leftF = x + metrics->Horizontal.bearingX;
     const float topF = y + metrics->Horizontal.bearingY;
@@ -169,10 +165,10 @@ void BlitCoverageToSurface(std::uint8_t* targetBase, int widthByte, int bytesPer
     }
 }
 
-int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slantRatio, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result, FontState* state = nullptr) {
+int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slantRatio, const FontRenderSurface& surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result, FontState* state = nullptr) {
     ClearRenderOutputs(metrics, result);
-    if (!surface->buffer || surface->width < 0 || surface->height < 0 || surface->widthByte < 0 || surface->pixelSizeByte <= 0) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
-    const int bytesPerPixel = surface->pixelSizeByte;
+    if (!surface.buffer || surface.width < 0 || surface.height < 0 || surface.widthByte < 0 || surface.pixelSizeByte <= 0) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
+    const int bytesPerPixel = surface.pixelSizeByte;
     if (bytesPerPixel != 1 && bytesPerPixel != 4) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
     const auto face = static_cast<FT_Face>(obj.ft_face);
     if (!face || !face->size) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
@@ -242,16 +238,16 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
     }
     const int destX = static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(x)) + bitmapLeft, -0x40000000, std::numeric_limits<int>::max()));
     const int destY = static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(y)) - bitmapTop, -0x40000000, std::numeric_limits<int>::max()));
-    const int clipX0 = std::clamp(static_cast<int>(surface->sc_x0), 0, surface->width);
-    const int clipY0 = std::clamp(static_cast<int>(surface->sc_y0), 0, surface->height);
-    const int clipX1 = std::clamp(static_cast<int>(surface->sc_x1), 0, surface->width);
-    const int clipY1 = std::clamp(static_cast<int>(surface->sc_y1), 0, surface->height);
+    const int clipX0 = std::clamp(static_cast<int>(surface.sc_x0), 0, surface.width);
+    const int clipY0 = std::clamp(static_cast<int>(surface.sc_y0), 0, surface.height);
+    const int clipX1 = std::clamp(static_cast<int>(surface.sc_x1), 0, surface.width);
+    const int clipY1 = std::clamp(static_cast<int>(surface.sc_y1), 0, surface.height);
     int updateX = destX;
     int updateY = destY;
     int updateW = 0;
     int updateH = 0;
     if (glyphW > 0 && glyphH > 0 && clipX1 > clipX0 && clipY1 > clipY0) {
-        auto* targetBase = static_cast<std::uint8_t*>(surface->buffer);
+        auto* targetBase = static_cast<std::uint8_t*>(surface.buffer);
         const int startRow = std::max(destY, clipY0);
         const int endRow = static_cast<int>(std::min<std::int64_t>(std::int64_t{destY} + glyphH, clipY1));
         const int startColumn = std::max(destX, clipX0);
@@ -261,19 +257,19 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
         updateW = std::max(0, endColumn - startColumn);
         updateH = std::max(0, endRow - startRow);
         if (updateW > 0 && updateH > 0 && blitSource) {
-            BlitCoverageToSurface(targetBase, surface->widthByte, bytesPerPixel, blitSource, blitPitch, blitMono, destX, destY, startRow, endRow, startColumn, endColumn);
+            BlitCoverageToSurface(targetBase, surface.widthByte, bytesPerPixel, blitSource, blitPitch, blitMono, destX, destY, startRow, endRow, startColumn, endColumn);
         }
     }
     result->stage = nullptr;
-    result->SurfaceImage.widthByte = static_cast<std::uint32_t>(surface->widthByte);
-    result->SurfaceImage.pixelSizeByte = static_cast<std::uint8_t>(surface->pixelSizeByte);
+    result->SurfaceImage.widthByte = static_cast<std::uint32_t>(surface.widthByte);
+    result->SurfaceImage.pixelSizeByte = static_cast<std::uint8_t>(surface.pixelSizeByte);
     result->SurfaceImage.pixelFormat = 0;
     result->SurfaceImage.pad16 = 0;
     result->UpdateRect.x = static_cast<std::uint32_t>(std::max(updateX, 0));
     result->UpdateRect.y = static_cast<std::uint32_t>(std::max(updateY, 0));
     result->UpdateRect.w = static_cast<std::uint32_t>(std::max(updateW, 0));
     result->UpdateRect.h = static_cast<std::uint32_t>(std::max(updateH, 0));
-    result->SurfaceImage.address = static_cast<std::uint8_t*>(surface->buffer) + static_cast<std::size_t>(result->UpdateRect.y) * static_cast<std::size_t>(surface->widthByte) + static_cast<std::size_t>(result->UpdateRect.x) * static_cast<std::size_t>(bytesPerPixel);
+    result->SurfaceImage.address = static_cast<std::uint8_t*>(surface.buffer) + static_cast<std::size_t>(result->UpdateRect.y) * static_cast<std::size_t>(surface.widthByte) + static_cast<std::size_t>(result->UpdateRect.x) * static_cast<std::size_t>(bytesPerPixel);
     FillImageMetrics(result, metrics, x, y);
     return SCE_FONT_OK;
 }
@@ -528,33 +524,35 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     return finish(SCE_FONT_OK);
 }
 
-const FontStyleFrame* Font::SurfaceStyleFrame(const FontRenderSurface* surface) {
-    const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(surface->reserved_q);
-    if ((surface->styleFlag & 0x1) == 0 || !ValidStyleFrame(systemUse->styleframe)) return nullptr;
-    return systemUse->styleframe;
+bool Font::ReadStyleFramePrefix(const FontStyleFrame* frame, FontStyleFrame& out) {
+    if (!frame) return false;
+    out = {};
+    constexpr std::size_t PrefixSize = offsetof(FontStyleFrame, slantRatio) + sizeof(frame->slantRatio);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&out, frame, PrefixSize);
+    errno = savedErrno;
+    return copied;
 }
 
-const StyleStateBlock* Font::ApplyStyleFrame(const StyleStateBlock* base, const FontStyleFrame* frame, StyleStateBlock& temporary) {
-    if (!frame) return base;
+void Font::ApplyStyleFrameCopy(const StyleStateBlock* base, const FontStyleFrame& localFrame, StyleStateBlock& temporary) {
     temporary = *base;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
-        temporary.scale_unit = frame->scaleUnit;
-        temporary.scale_w = frame->scalePixelW;
-        temporary.scale_h = frame->scalePixelH;
-        temporary.dpi_x = frame->hDpi ? frame->hDpi : 0x48;
-        temporary.dpi_y = frame->vDpi ? frame->vDpi : 0x48;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
+        temporary.scale_unit = localFrame.scaleUnit;
+        temporary.scale_w = localFrame.scalePixelW;
+        temporary.scale_h = localFrame.scalePixelH;
+        temporary.dpi_x = localFrame.hDpi ? localFrame.hDpi : 0x48;
+        temporary.dpi_y = localFrame.vDpi ? localFrame.vDpi : 0x48;
     } else {
-        const std::uint32_t wantX = frame->hDpi == 0 ? temporary.dpi_x : frame->hDpi;
-        const std::uint32_t wantY = frame->vDpi == 0 ? temporary.dpi_y : frame->vDpi;
+        const std::uint32_t wantX = localFrame.hDpi == 0 ? temporary.dpi_x : localFrame.hDpi;
+        const std::uint32_t wantY = localFrame.vDpi == 0 ? temporary.dpi_y : localFrame.vDpi;
         temporary.dpi_x = wantX;
         temporary.dpi_y = wantY;
     }
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SLANT) != 0) temporary.slant_ratio = frame->slantRatio;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
-        temporary.effect_weight_x = frame->effectWeightX;
-        temporary.effect_weight_y = frame->effectWeightY;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_SLANT) != 0) temporary.slant_ratio = localFrame.slantRatio;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
+        temporary.effect_weight_x = localFrame.effectWeightX;
+        temporary.effect_weight_y = localFrame.effectWeightY;
     }
-    return &temporary;
 }
 
 int Font::RenderCharGlyphImageCore(FontHandle handle, std::uint32_t code, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result) {
@@ -568,11 +566,25 @@ int Font::RenderCharGlyphImageCore(FontHandle handle, std::uint32_t code, FontRe
     auto* font = GetNativeFont(handle);
     if (font->magic != HANDLE_MAGIC) return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     if (!font->renderer) return fail(SCE_FONT_ERROR_NOT_BOUND_RENDERER);
+    FontRenderSurface localSurface{};
+    if (!CopyInGuest(localSurface, surface)) return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    const StyleStateBlock* style = &font->cached_style.state;
     StyleStateBlock surfaceStyle{};
-    return RenderCodeWithStyle(handle, code, ResolveSurfaceStyleState(&font->cached_style.state, surface, surfaceStyle), surface, x, y, metrics, result);
+    if ((localSurface.styleFlag & 0x1) != 0) {
+        const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(localSurface.reserved_q);
+        if (systemUse->styleframe != nullptr) {
+            FontStyleFrame localFrame{};
+            if (!ReadStyleFramePrefix(systemUse->styleframe, localFrame)) return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+            if (localFrame.magic == STYLE_FRAME_MAGIC) {
+                ApplyStyleFrameCopy(&font->cached_style.state, localFrame, surfaceStyle);
+                style = &surfaceStyle;
+            }
+        }
+    }
+    return RenderCodeWithStyle(handle, code, style, localSurface, x, y, metrics, result);
 }
 
-int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const StyleStateBlock* style, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result) {
+int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const StyleStateBlock* style, const FontRenderSurface& surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result) {
     const auto fail = [&](int rc) {
         ClearRenderOutputs(metrics, result);
         return rc;
