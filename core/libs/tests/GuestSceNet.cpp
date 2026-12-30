@@ -3346,6 +3346,13 @@ static void CheckTcpFlagOptions() {
 static bool ipv6Unavailable = false;
 
 static bool HostIpv6LoopbackUnavailable() {
+#ifdef _WIN32
+    static const bool winsockReady = [] {
+        WSADATA data{};
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    Require(winsockReady);
+#endif
     const auto hostSocket = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
 #ifdef _WIN32
     if (hostSocket == INVALID_SOCKET) {
