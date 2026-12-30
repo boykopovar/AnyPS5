@@ -798,8 +798,9 @@ private:
         std::uint32_t layer;
         std::pair<std::uint64_t, std::uint64_t> bytes;
         bool held;
+        bool partly = false;
     };
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers, std::vector<PendingRange>& under) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers, std::vector<PendingRange>& under);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped);
@@ -1088,6 +1089,9 @@ private:
     void stampStored(std::uint64_t from, std::uint64_t to);
     std::vector<std::uint64_t> layerPendingSince;
     std::vector<std::uint64_t> layerRecorded;
+    std::vector<std::uint64_t> layerCovers;
+    std::vector<bool> layerBeneath;
+    void noteWholeWrite(std::uint32_t first, std::uint32_t count);
     std::vector<std::uint64_t> gpuWrittenAt;
     std::vector<std::byte> pendingSnapshot;
     std::vector<bool> pendingSnapshotHeld;
