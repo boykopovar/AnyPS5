@@ -676,9 +676,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     const auto load = [&](std::uint32_t word) {
         const auto value = state.module.AllocateId();
         const auto pointer = EmitMemoryElementPointer(state, access, word);
-        static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
-        if (access.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
-        else if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, access.memoryAccess);
+        if (access.memoryAccess != 0u) EmitCoherentLoad(state, value, pointer, access.memoryAccess);
         else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
         return value;
     };
@@ -1475,7 +1473,8 @@ std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instr
     const auto resultType = store ? state.module.Type(spv::OpTypeVoid) : valueType;
     const auto element = ResourceForDescriptor(state, DescriptorBindingKind::Buffers, memory.resource);
     const bool shared = sharedFormattedHelper(state, memory.resource);
-    const std::array<std::uint32_t, 7> key{shared ? SharedFormattedResource : memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), memory.idxen ? 1u : 0u};
+    const bool loadBarrier = !store && memory.coherent && CoherentLoadNeedsBarrier(state);
+    const std::array<std::uint32_t, 8> key{shared ? SharedFormattedResource : memory.resource, components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), memory.idxen ? 1u : 0u, loadBarrier ? 1u : 0u};
     auto function = state.formattedBufferFunctions.find(key);
     if (function == state.formattedBufferFunctions.end()) {
         const auto id = state.module.AllocateId();
@@ -1577,7 +1576,8 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     const bool reportsFault = state.bdaStopsInvocations || masksWrites;
     const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
     const auto resultType = reportsFault ? (store ? u32 : state.module.Type(spv::OpTypeStruct, valueType, u32)) : (store ? state.module.Type(spv::OpTypeVoid) : valueType);
-    const std::array<std::uint32_t, 7> key{components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), masksWrites ? 2u : reportsFault ? 1u : 0u, memory.idxen ? 1u : 0u};
+    const bool loadBarrier = !store && memory.coherent && CoherentLoadNeedsBarrier(state);
+    const std::array<std::uint32_t, 8> key{components, store ? 1u : 0u, memory.d16 ? 1u : 0u, memory.coherent ? 1u : 0u, static_cast<std::uint32_t>(memory.kind), masksWrites ? 2u : reportsFault ? 1u : 0u, memory.idxen ? 1u : 0u, loadBarrier ? 1u : 0u};
     auto function = state.formattedGpuBufferFunctions.find(key);
     if (function == state.formattedGpuBufferFunctions.end()) {
         const auto id = state.module.AllocateId();

@@ -262,6 +262,21 @@ std::uint64_t StatStore::Raise(std::int32_t userId, std::uint32_t serviceLabel, 
     return value;
 }
 
+std::uint64_t StatStore::UpdateBits(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t mask, bool clear) {
+    std::lock_guard lock(mutex);
+    const RecordLock writer(directory);
+    auto& stats = record({userId, serviceLabel}, true);
+    const auto found = stats.find(statId);
+    const auto previous = found == stats.end() ? initial : found->second;
+    const auto value = clear ? previous & ~mask : previous | mask;
+    if (found != stats.end() && previous == value) return value;
+    auto updated = stats;
+    updated[statId] = value;
+    writeRecord(RecordPath(userId, serviceLabel), updated, "stat record");
+    stats = std::move(updated);
+    return value;
+}
+
 std::uint64_t StatStore::Increment(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t maximum) {
     std::lock_guard lock(mutex);
     const RecordLock writer(directory);
