@@ -19713,14 +19713,6 @@ int APS5_VABI _ZN9Inspector21createScriptCallStackEPN3JSC14JSGlobalObjectEm() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN9Inspector22ContentSearchUtilities19searchInTextByLinesERKN3WTF6StringES4_bb() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN9Inspector22ContentSearchUtilities26findStylesheetSourceMapURLERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI _ZN9Inspector22InspectorDebuggerAgent11didContinueEv() {
     NotImplemented_nid_no_patch(__func__);

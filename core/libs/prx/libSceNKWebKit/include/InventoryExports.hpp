@@ -3484,8 +3484,6 @@ int APS5_VABI _ZN9Inspector21InspectorRuntimeAgentnwEm();
 int APS5_VABI _ZN9Inspector21RemoteInspectorServer5startEPKct();
 int APS5_VABI _ZN9Inspector21createScriptArgumentsEPN3JSC14JSGlobalObjectEPNS0_9CallFrameEj();
 int APS5_VABI _ZN9Inspector21createScriptCallStackEPN3JSC14JSGlobalObjectEm();
-int APS5_VABI _ZN9Inspector22ContentSearchUtilities19searchInTextByLinesERKN3WTF6StringES4_bb();
-int APS5_VABI _ZN9Inspector22ContentSearchUtilities26findStylesheetSourceMapURLERKN3WTF6StringE();
 int APS5_VABI _ZN9Inspector22HeapFrontendDispatcherdaEPv();
 int APS5_VABI _ZN9Inspector22HeapFrontendDispatcherdlEPv();
 int APS5_VABI _ZN9Inspector22HeapFrontendDispatchernaEm();

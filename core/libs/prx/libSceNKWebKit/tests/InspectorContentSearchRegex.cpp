@@ -3,14 +3,23 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
+
+#include "prx/libSceNKWebKit/tests/CutGuest.hpp"
+
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <optional>
 #include <set>
+#include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -26,6 +35,7 @@ using Jsc::YarrAbi::StringReference;
 namespace {
 
 const auto Create = &_ZN9Inspector22ContentSearchUtilities38createRegularExpressionForSearchStringERKN3WTF6StringEbNS0_16SearchStringTypeE;
+const auto SearchLines = &_ZN9Inspector22ContentSearchUtilities19searchInTextByLinesERKN3WTF6StringES4_bb;
 const auto Count = &_ZN9Inspector22ContentSearchUtilities29countRegularExpressionMatchesERKN3JSC4Yarr17RegularExpressionERKN3WTF6StringE;
 const auto Match = &_ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi;
 const auto IsValid = &_ZNK3JSC4Yarr17RegularExpression7isValidEv;
@@ -121,6 +131,56 @@ int CountIn(const RegularExpression& expression, const StringImpl& impl) {
 
 int CountIn(const RegularExpression& expression, const std::string& text) {
     return CountIn(expression, Latin1(text));
+}
+
+struct ExpectedLine {
+    unsigned number;
+    std::u16string_view content;
+};
+
+void CheckLines(StringImpl text, StringImpl query, bool sensitive, bool regex, std::initializer_list<ExpectedLine> expected) {
+    using namespace NKWebKit::JsonAbi;
+    const StringReference source{&text};
+    const StringReference pattern{&query};
+    const auto matches = SearchLines(&source, &pattern, sensitive, regex);
+    Require(matches.Get() && matches->valueType == ValueType::Array && matches->refCount == 1);
+    Require(matches->elements.size == expected.size());
+    unsigned index = 0;
+    for (const auto& line : expected) {
+        const auto& item = matches->elements.buffer[index++];
+        Require(item.Get() && item->valueType == ValueType::Object);
+        const auto& object = static_cast<const ObjectBase&>(*item);
+        Require(object.order.size == 2);
+        const auto number = GetValue(object, MakeString({"lineNumber"}));
+        const auto content = GetValue(object, MakeString({"lineContent"}));
+        Require(number && number->valueType == ValueType::Double && number->data.number == line.number);
+        Require(content && content->valueType == ValueType::String && content->data.string);
+        const auto view = NKWebKit::WtfAbi::ViewOf(content->data.string);
+        Require(view.length == line.content.size());
+        for (unsigned i = 0; i < view.length; ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, i) == line.content[i]);
+    }
+}
+
+void TestSearchLines() {
+    const std::string text = "skip\nA.B a.b\r\naxb\na.b";
+    CheckLines(Latin1(text), Latin1("A.B"), true, false, {{1, u"A.B a.b\r\n"}});
+    CheckLines(Latin1(text), Latin1("A.B"), false, false, {{1, u"A.B a.b\r\n"}, {3, u"a.b"}});
+    CheckLines(Latin1(text), Latin1("^a.b"), false, true, {{1, u"A.B a.b\r\n"}, {2, u"axb\n"}, {3, u"a.b"}});
+    CheckLines(Latin1(text), Latin1("("), true, true, {});
+    CheckLines(Latin1("a\nb"), Latin1("a\\nb"), true, true, {});
+    CheckLines(Latin1("a\n\nb"), Latin1("^"), true, true, {{0, u"a\n"}, {1, u"\n"}, {2, u"b"}, {3, u""}});
+    CheckLines(Latin1("x\n"), Latin1(""), true, false, {{0, u"x\n"}, {1, u""}});
+    CheckLines(Latin1(""), Latin1("^"), true, true, {});
+    CheckLines(Utf16(u"x\n\u4e2d\r\u2028\u4e2d\nz"), Utf16(u"\u4e2d"), true, false, {{1, u"\u4e2d\r\u2028\u4e2d\n"}});
+    CheckLines(Latin1(std::string("a\0b\n", 4)), Utf16(u"b"), true, false, {{0, std::u16string_view(u"a\0b\n", 4)}});
+    const StringReference empty{nullptr};
+    Require(SearchLines(&empty, &empty, true, false)->elements.size == 0);
+    StringImpl missing{2, 1, nullptr, 4};
+    const StringReference broken{&missing};
+    Require(ThrowsInvalid([&] { SearchLines(&broken, &empty, true, false); }));
+    Require(ThrowsInvalid([&] { SearchLines(&empty, &broken, true, true); }));
+    Require(ThrowsInvalid([&] { SearchLines(nullptr, &empty, true, false); }));
+    Require(ThrowsInvalid([&] { SearchLines(&empty, nullptr, true, false); }));
 }
 
 void TestSearchStringTypes() {
@@ -375,6 +435,93 @@ void RequireNotImplemented(TCall&& call) {
     Require(NotImplementedCalls_nid_no_patch() == before + 1);
 }
 
+const auto Find = &_ZN9Inspector22ContentSearchUtilities26findStylesheetSourceMapURLERKN3WTF6StringE;
+
+void RequireMap(bool condition, std::source_location location = std::source_location::current()) {
+    if (condition) return;
+    std::fprintf(stderr, "Stylesheet source map check failed at line %u\n", location.line());
+    std::abort();
+}
+
+template<typename Character, std::size_t N>
+void CheckSourceMap(const Character (&text)[N], std::optional<std::u16string_view> expected = std::nullopt,
+           std::source_location location = std::source_location::current()) {
+    constexpr bool narrow = sizeof(Character) == 1;
+    StringImpl input{2, static_cast<unsigned>(N - 1), text, narrow ? 4u : 0u};
+    const StringReference source{&input};
+    const auto result = Find(&source);
+    RequireMap(source.impl == &input && input.refCount == 2 && input.data == text, location);
+    RequireMap((result.impl != nullptr) == expected.has_value(), location);
+    if (!expected) return;
+    const auto view = NKWebKit::WtfAbi::ViewOf(result.impl);
+    RequireMap(view.length == expected->size(), location);
+    if (view.length) RequireMap(view.is8Bit == narrow && result.impl->refCount == 2, location);
+    for (unsigned i = 0; i < view.length; ++i)
+        RequireMap(NKWebKit::WtfAbi::CodeUnitAt(view, i) == (*expected)[i], location);
+}
+
+void TestSourceMaps() {
+    CheckSourceMap("body{} /*# sourceMappingURL=style.css.map */", u"style.css.map");
+    CheckSourceMap("/*@\tsourceMappingURL=  \tdata:application/json;base64,YQ==\t*/", u"data:application/json;base64,YQ==");
+    CheckSourceMap("/*# sourceMappingURL=a*/ /*# sourceMappingURL=b*/", u"a");
+    CheckSourceMap("/*# sourceMappingURL=a*/b*/", u"a*/b");
+    CheckSourceMap("/*# sourceMappingURL=a*/b  */", u"a*/b");
+    CheckSourceMap("/*# sourceMappingURL=bad value */\n/*@ sourceMappingURL=good*/", u"good");
+    CheckSourceMap("/*# sourceMappingURL= */ /*# sourceMappingURL=b*/", u"");
+    CheckSourceMap("/*# sourceMappingURL=*/", u"");
+    CheckSourceMap("/*# sourceMappingURL=a\0b*/", std::u16string_view(u"a\0b", 3));
+    CheckSourceMap("/*# sourceMappingURL=caf\xe9.map*/", u"caf\u00e9.map");
+    CheckSourceMap(u"\u4e2d/*# sourceMappingURL=ascii.map*/", u"ascii.map");
+    CheckSourceMap(u"/*# sourceMappingURL=\u4e2d/\U0001f600.map */", u"\u4e2d/\U0001f600.map");
+    CheckSourceMap(u"/*# sourceMappingURL=a\u0085\u200bb*/", u"a\u0085\u200bb");
+    CheckSourceMap("");
+    CheckSourceMap("//# sourceMappingURL=ignored");
+    CheckSourceMap("/*#  sourceMappingURL=ignored */");
+    CheckSourceMap("/*#\nsourceMappingURL=ignored */");
+    CheckSourceMap("/*# sourcemappingURL=ignored */");
+    CheckSourceMap("/*# sourceMappingURL =ignored */");
+    CheckSourceMap("/*# sourceMappingURL='ignored' */");
+    CheckSourceMap("/*# sourceMappingURL=\"ignored\" */");
+    CheckSourceMap("/*# sourceMappingURL=a\n*/");
+    CheckSourceMap("/*# sourceMappingURL=unterminated");
+    CheckSourceMap("/*# sourceMappingURL=a\xa0" "b*/");
+    CheckSourceMap(u"/*# sourceMappingURL=a\u2028b*/");
+    CheckSourceMap(u"/*# sourceMappingURL=a\ufeffb*/");
+}
+
+void TestSourceMapGuestReads() {
+    const StringReference empty{};
+    RequireMap(!Find(&empty).impl);
+    StringImpl missing{2, 1, nullptr, 4};
+    const StringReference broken{&missing};
+    for (const auto* input : std::initializer_list<const StringReference*>{nullptr, &broken}) {
+        bool rejected = false;
+        try {
+            Find(input);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        RequireMap(rejected);
+    }
+
+    GuestPages pages;
+    constexpr char16_t text[] = u"/*# sourceMappingURL=x*/";
+    constexpr auto length = sizeof(text) / sizeof(char16_t) - 1;
+    auto* data = pages.LastBytes(length * sizeof(char16_t));
+    std::memcpy(data, text, length * sizeof(char16_t));
+    pages.MakeReadOnly();
+    StringImpl wide{2, length, data, 0};
+    const StringReference source{&wide};
+    const auto result = Find(&source);
+    RequireMap(result.impl && result.impl->length == 1);
+    RequireMap(NKWebKit::WtfAbi::CodeUnitAt(NKWebKit::WtfAbi::ViewOf(result.impl), 0) == u'x');
+    ++wide.length;
+    RequireMap(RefusesGuest([&] { Find(&source); }));
+    const StringReference badImpl{reinterpret_cast<StringImpl*>(pages.LastBytes(0))};
+    RequireMap(RefusesGuest([&] { Find(&badImpl); }));
+    RequireMap(RefusesGuest([&] { Find(reinterpret_cast<const StringReference*>(pages.LastBytes(0))); }));
+}
+
 void TestGuestPointers() {
     GuardedPages pages;
     const std::string text = "a.b";
@@ -469,6 +616,11 @@ void TestGuestPointers() {
         Count(&valid, &splitContentCharsRef);
     });
 
+    const auto* unreadable = reinterpret_cast<const StringReference*>(pages.Guard());
+    for (const auto* bad : {unreadable, &badContentImplRef, &splitContentCharsRef}) {
+        RequireNotImplemented([&] { SearchLines(bad, &ref, true, false); });
+        RequireNotImplemented([&] { SearchLines(&ref, bad, true, true); });
+    }
     Destroy(&valid);
     Require(live.empty());
 }
@@ -481,6 +633,7 @@ int main() {
         reinterpret_cast<void*>(&TestCalloc), reinterpret_cast<void*>(&TestReallocate),
         reinterpret_cast<void*>(&TestAlign), reinterpret_cast<void*>(&TestRealign),
         reinterpret_cast<void*>(&TestPosixAlign), nullptr, nullptr, nullptr};
+    ProgramSdk::Install();
     ApplicationHeapRegister_nid_no_patch(api.data());
     TestSearchStringTypes();
     TestCaseSensitivity();
@@ -489,6 +642,13 @@ int main() {
     TestCreateRejectsBadArguments();
     TestCount();
     TestCountEmptyAndBadArguments();
+    for (const auto sdk : {0x01000000u, ProgramSdk::Sdk300, ProgramSdk::Sdk800, ProgramSdk::Sdk900, 0u}) {
+        ProgramSdk::Use(sdk);
+        TestSearchLines();
+        TestSourceMaps();
+        Require(live.empty());
+    }
+    TestSourceMapGuestReads();
     TestGuestPointers();
     Require(live.empty());
     return 0;

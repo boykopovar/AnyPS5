@@ -1,4 +1,4 @@
-// Derived from Source/JavaScriptCore/inspector/ContentSearchUtilities.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/JavaScriptCore/inspector/ContentSearchUtilities.cpp
 /*
  * Copyright (C) 2011 Google Inc. All rights reserved.
  *
@@ -28,6 +28,8 @@
  */
 
 #include "prx/libSceNKWebKit/include/InspectorContentSearchRegexExports.hpp"
+#include "prx/libSceNKWebKit/include/JsonExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -38,6 +40,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include <cstddef>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -150,9 +153,76 @@ struct RegularExpressionGuard {
     }
 };
 
+template<typename Unit>
+void SearchLines(NKWebKit::JsonAbi::Array& result, const RegularExpression& regex, const std::vector<Unit>& text) {
+    using NKWebKit::JsonAbi::MakeString;
+    using NKWebKit::JsonAbi::PushValue;
+    using NKWebKit::JsonAbi::SetValue;
+
+    if (text.empty()) return;
+    constexpr bool is8Bit = sizeof(Unit) == 1;
+    std::size_t start = 0;
+    std::size_t lineNumber = 0;
+    const auto searchTo = [&](std::size_t end) {
+        const auto length = static_cast<unsigned>(end - start);
+        StringImpl impl{2, length, text.data() + start, is8Bit ? StringImplFlag8Bit : 0u};
+        const StringReference line{&impl};
+        if (JscRegularExpressionMatch_nid_no_patch(&regex, &line, 0, nullptr) != -1) {
+            void* characters = nullptr;
+            NKWebKit::WtfAbi::String content(NKWebKit::WtfAbi::CreateUninitialized(length, is8Bit, characters));
+            if (length) std::memcpy(characters, impl.data, length * sizeof(Unit));
+            auto match = _ZN3WTF8JSONImpl6Object6createEv();
+            SetValue(*match, MakeString({"lineNumber"}), _ZN3WTF8JSONImpl5Value6createEd(static_cast<double>(lineNumber)));
+            SetValue(*match, MakeString({"lineContent"}), _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(content));
+            PushValue(result, std::move(match));
+        }
+        start = end;
+        ++lineNumber;
+    };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n') searchTo(i + 1);
+    }
+    if (start < text.size()) searchTo(text.size());
+    searchTo(text.size());
+}
+
 }
 
 extern "C" {
+
+NKWebKit::WtfAbi::String APS5_VABI _ZN9Inspector22ContentSearchUtilities26findStylesheetSourceMapURLERKN3WTF6StringE(const StringReference* content) {
+    if (!content) throw std::invalid_argument("Inspector::ContentSearchUtilities::findStylesheetSourceMapURL: null content");
+    auto source = CopyGuestString(content, __func__, "Inspector::ContentSearchUtilities::findStylesheetSourceMapURL: null characters");
+    if (!source.Length()) return {};
+
+    constexpr char pattern[] = R"(/\*[#@][ \t]sourceMappingURL=[ \t]*([^\s'"]*)[ \t]*\*/)";
+    StringImpl patternImpl{2, sizeof(pattern) - 1, pattern, StringImplFlag8Bit};
+    const StringReference patternRef{&patternImpl};
+    RegularExpressionGuard expression{};
+    JscRegularExpressionConstruct_nid_no_patch(&expression.regex, &patternRef, 0, Jsc::YarrAbi::MultilineEnabled, 0);
+    const auto input = source.Reference();
+    int matchLength = 0;
+    const int start = JscRegularExpressionMatch_nid_no_patch(&expression.regex, &input, 0, &matchLength);
+    if (start < 0) return {};
+
+    const auto isPadding = [&](std::size_t index) {
+        const auto unit = source.is8Bit ? source.narrow[index] : source.wide[index];
+        return unit == ' ' || unit == '\t';
+    };
+    std::size_t begin = static_cast<std::size_t>(start) + (sizeof("/*# sourceMappingURL=") - 1);
+    std::size_t end = static_cast<std::size_t>(start) + static_cast<std::size_t>(matchLength) - (sizeof("*/") - 1);
+    while (begin < end && isPadding(begin)) ++begin;
+    while (begin < end && isPadding(end - 1)) --end;
+
+    const auto length = static_cast<unsigned>(end - begin);
+    void* characters = nullptr;
+    NKWebKit::WtfAbi::String result(NKWebKit::WtfAbi::CreateUninitialized(length, source.is8Bit, characters));
+    if (length) {
+        if (source.is8Bit) std::memcpy(characters, source.narrow.data() + begin, length);
+        else std::memcpy(characters, source.wide.data() + begin, length * sizeof(char16_t));
+    }
+    return result;
+}
 
 RegularExpression* APS5_VABI _ZN9Inspector22ContentSearchUtilities38createRegularExpressionForSearchStringERKN3WTF6StringEbNS0_16SearchStringTypeE(RegularExpression* result, const StringReference* searchString, bool caseSensitive, int type) {
     if (!result) throw std::invalid_argument("Inspector::ContentSearchUtilities::createRegularExpressionForSearchString: null result");
@@ -222,6 +292,19 @@ int APS5_VABI _ZN9Inspector22ContentSearchUtilities29countRegularExpressionMatch
         if (matchLength > 0) ++result;
         start = position + 1;
     }
+    return result;
+}
+
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Array> APS5_VABI _ZN9Inspector22ContentSearchUtilities19searchInTextByLinesERKN3WTF6StringES4_bb(const StringReference* text, const StringReference* query, bool caseSensitive, bool isRegex) {
+    if (!text || !query) throw std::invalid_argument("Inspector::ContentSearchUtilities::searchInTextByLines requires text and query");
+    auto result = _ZN3WTF8JSONImpl5Array6createEv();
+    RegularExpressionGuard expression;
+    const int type = isRegex ? NKWebKit::InspectorAbi::SearchStringTypeRegex : NKWebKit::InspectorAbi::SearchStringTypeContainsString;
+    _ZN9Inspector22ContentSearchUtilities38createRegularExpressionForSearchStringERKN3WTF6StringEbNS0_16SearchStringTypeE(
+        &expression.regex, query, caseSensitive, type);
+    const auto source = CopyGuestString(text, __func__, "Inspector::ContentSearchUtilities::searchInTextByLines: null text characters");
+    if (source.is8Bit) SearchLines(*result, expression.regex, source.narrow);
+    else SearchLines(*result, expression.regex, source.wide);
     return result;
 }
 
