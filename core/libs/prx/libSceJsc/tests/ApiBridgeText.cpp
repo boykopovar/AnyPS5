@@ -126,6 +126,7 @@ void RequireUnbridged() {
     constructed.queryEnd = 9;
     const URL constructedBefore = constructed;
     const StringStorage relative{};
+    Require(Throws<std::runtime_error>([&] { _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE(&url, Handle(relative)); }));
     const char password[] = "pw";
     const Calls calls{};
 
@@ -147,6 +148,8 @@ void RequireNullArgumentsThrow() {
     const URL base{};
     const StringStorage relative{};
     const Calls calls{};
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE(nullptr, Handle(relative)); }));
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE(&url, nullptr); }));
     Require(Throws<std::invalid_argument>([] { _ZN3WTF3URL24removeFragmentIdentifierEv(nullptr); }));
     Require(Throws<std::invalid_argument>([] { _ZN3WTF11writeIndentERNS_10TextStreamEi(nullptr, 1); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(nullptr, &number); }));

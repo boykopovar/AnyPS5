@@ -14,6 +14,8 @@ const Jsc::ApiBridge& Bridge(const char* function) {
     return *bridge;
 }
 
+std::atomic<Jsc::PageNavigationClearedCallback> pageNavigationCleared{nullptr};
+
 template<typename Entry> Entry Bridged(Entry Jsc::ApiBridge::* member, const char* function) {
     const Entry entry = Bridge(function).*member;
     if (!entry) NotImplemented_nid_no_patch(function);
@@ -41,6 +43,17 @@ bool APS5_VABI JSObjectHasPropertyForKey(const void* context, const void* object
 void* APS5_VABI JSWeakObjectMapCreate(const void* context, void* privateData, Jsc::WeakMapDestroyedCallback callback) {
     if (!context) throw std::invalid_argument("JSWeakObjectMapCreate: null context");
     return Bridge(__func__).createWeakObjectMap(context, privateData, callback);
+}
+
+void RegisterPageNavigationCleared_nid_no_patch(Jsc::PageNavigationClearedCallback callback) {
+    pageNavigationCleared.store(callback, std::memory_order_release);
+}
+
+void APS5_VABI _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE(const void* self, const Jsc::WtfAbi::String* frameId) {
+    if (!self || !frameId) throw std::invalid_argument(__func__);
+    const auto send = pageNavigationCleared.load(std::memory_order_acquire);
+    if (!send) NotImplemented_nid_no_patch(__func__);
+    send(self, frameId);
 }
 
 void APS5_VABI _ZN3WTF13StringBuilder6resizeEj(Jsc::WtfAbi::StringBuilder* self, unsigned newSize) {

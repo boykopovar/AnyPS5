@@ -27,6 +27,7 @@
 
 #include "prx/libSceNKWebKit/include/InspectorFrontendDispatcherExports.hpp"
 
+#include "prx/libSceJsc/include/ApiBridgeExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorFrontendRouterExports.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
@@ -79,6 +80,53 @@ using NKWebKit::InspectorAbi::FrontendDispatcher;
 using NKWebKit::InspectorAbi::RecordingInitiator;
 using NKWebKit::InspectorAbi::SendEvent;
 using NKWebKit::WtfAbi::String;
+
+String CopyFrameId(const Jsc::WtfAbi::String* frameId) {
+    const NKWebKit::WtfAbi::StringImpl* impl = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&impl, frameId, sizeof(impl))) throw std::invalid_argument("unreadable frame identifier");
+    if (!impl) return {};
+    NKWebKit::WtfAbi::StringImpl header{};
+    if (!GuestCopyIn_nid_no_patch(&header, impl, sizeof(header))) throw std::invalid_argument("unreadable frame string");
+    const auto view = NKWebKit::WtfAbi::ViewOf(&header);
+    if (!view.length) return {};
+    const std::size_t bytes = view.length * (view.is8Bit ? 1 : sizeof(char16_t));
+    if (!GuestReadable_nid_no_patch(view.data, bytes)) throw std::invalid_argument("unreadable frame characters");
+    void* data = nullptr;
+    String copy(NKWebKit::WtfAbi::CreateUninitialized(view.length, view.is8Bit, data));
+    if (!GuestCopyIn_nid_no_patch(data, view.data, bytes)) throw std::invalid_argument("unreadable frame characters");
+    return copy;
+}
+
+template<typename T>
+bool Aligned(const T* pointer) {
+    return reinterpret_cast<std::uintptr_t>(pointer) % alignof(T) == 0;
+}
+
+void FrameClearedScheduledNavigation(const void* self, const Jsc::WtfAbi::String* frameId) {
+    FrontendDispatcher dispatcher{};
+    NKWebKit::InspectorAbi::FrontendRouter router{};
+    if (!GuestCopyIn_nid_no_patch(&dispatcher, self, sizeof(dispatcher)) ||
+        !Aligned(dispatcher.router) || !GuestCopyIn_nid_no_patch(&router, dispatcher.router, sizeof(router)) ||
+        router.size > router.capacity || !Aligned(router.buffer) ||
+        !GuestReadable_nid_no_patch(router.buffer, router.size * sizeof(*router.buffer)))
+        throw std::invalid_argument("invalid Inspector page frontend");
+    for (unsigned i = 0; i < router.size; ++i) {
+        NKWebKit::InspectorAbi::FrontendChannel channel{};
+        void* slots[4]{};
+        if (!Aligned(router.buffer[i]) || !GuestCopyIn_nid_no_patch(&channel, router.buffer[i], sizeof(channel)) ||
+            !Aligned(channel.vtable) || !GuestCopyIn_nid_no_patch(slots, channel.vtable, sizeof(slots)) ||
+            !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(slots[3])))
+            throw std::invalid_argument("invalid Inspector page channel");
+    }
+    SendEvent(&dispatcher, "Page.frameClearedScheduledNavigation", {{"frameId", CopyFrameId(frameId)}});
+}
+
+struct PageEventRegistration {
+    PageEventRegistration() { RegisterPageNavigationCleared_nid_no_patch(&FrameClearedScheduledNavigation); }
+    ~PageEventRegistration() { RegisterPageNavigationCleared_nid_no_patch(nullptr); }
+};
+
+const PageEventRegistration pageEventRegistration{};
 
 constexpr std::array<int, 3> CustomElementStateStarts = {90, static_cast<int>(CustomElementState::Builtin), 112};
 constexpr std::array<int, 3> RecordingInitiatorStarts = {185, static_cast<int>(RecordingInitiator::Frontend), 222};

@@ -8,6 +8,8 @@
 #include <limits>
 #include <vector>
 
+namespace Jsc::WtfAbi { struct String; }
+
 struct GuestJSString {
     std::atomic<std::uint32_t> references{1};
     std::vector<std::uint16_t> characters;
@@ -113,7 +115,7 @@ int APS5_VABI _ZN3JSC6Config23enableRestrictedOptionsEv();
 int APS5_VABI _ZN3JSC2VM22boundFunctionSpaceSlowEv();
 int APS5_VABI _ZN9Inspector15RemoteInspector9singletonEv();
 int APS5_VABI _ZN3JSC19numberOfDFGCompilesEPNS_14JSGlobalObjectEPNS_9CallFrameE();
-int APS5_VABI _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE();
+void APS5_VABI _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE(const void* self, const Jsc::WtfAbi::String* frameId);
 int APS5_VABI _ZN9Inspector21HeapBackendDispatcher6createERNS_17BackendDispatcherEPNS_28HeapBackendDispatcherHandlerE();
 int APS5_VABI _ZN3JSC21MarkedJSValueRefArrayD2Ev();
 int APS5_VABI _ZN3WTF11ThreadGroupD1Ev();

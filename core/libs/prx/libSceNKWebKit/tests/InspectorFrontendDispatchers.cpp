@@ -1,4 +1,8 @@
 #include "InspectorTestSupport.hpp"
+#include "GuestPages.hpp"
+
+#include "prx/libSceJsc/include/Api.hpp"
+#include "prx/libSceNKWebKit/include/FieldSettersExports.hpp"
 
 #include "prx/libSceNKWebKit/include/InspectorFrontendDispatcherExports.hpp"
 
@@ -169,6 +173,67 @@ void TestValues() {
     RequireText(started(std::numeric_limits<double>::quiet_NaN()), "{\"method\":\"Timeline.recordingStarted\",\"params\":{\"startTime\":null}}");
 }
 
+void TestClearedNavigation() {
+    Channel second{{ChannelVtable}, {}};
+    Session session(false);
+    FrontendDispatcher dispatcher{};
+    _ZN9Inspector22PageFrontendDispatcherC1ERNS_14FrontendRouterE(&dispatcher, reinterpret_cast<std::uintptr_t>(session.router));
+    const auto clear = [&](const String& id) {
+        _ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE(&dispatcher, reinterpret_cast<const Jsc::WtfAbi::String*>(&id));
+    };
+    const String id = Make(std::string_view("a\"\n\0b", 5));
+    const auto references = id.impl->refCount;
+    clear(id);
+    Require(session.channel.messages.empty());
+    _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(session.router, &session.channel.base);
+    _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(session.router, &second.base);
+    clear(id);
+    constexpr auto expected = R"({"method":"Page.frameClearedScheduledNavigation","params":{"frameId":"a\"\n\u0000b"}})";
+    RequireText(session.TakeMessage(), expected);
+    Require(second.messages.size() == 1 && second.messages.front() == expected);
+    Require(id.impl->refCount == references && dispatcher.router == session.router);
+    _ZN9Inspector14FrontendRouter18disconnectFrontendERNS_15FrontendChannelE(session.router, &second.base);
+    _ZN9Inspector22PageFrontendDispatcherC2ERNS_14FrontendRouterE(&dispatcher, reinterpret_cast<std::uintptr_t>(session.router));
+    const String wide = MakeWide(u"Frame-\u03b1");
+    _ZN9Inspector22PageFrontendDispatcher24frameScheduledNavigationERKN3WTF6StringEd(&dispatcher, wide, 2);
+    RequireText(session.TakeMessage(), R"({"method":"Page.frameScheduledNavigation","params":{"frameId":"Frame-\u03B1","delay":2}})");
+    clear(wide);
+    RequireText(session.TakeMessage(), R"({"method":"Page.frameClearedScheduledNavigation","params":{"frameId":"Frame-\u03B1"}})");
+    clear(String{});
+    RequireText(session.TakeMessage(), R"({"method":"Page.frameClearedScheduledNavigation","params":{"frameId":""}})");
+    Require(second.messages.size() == 1);
+}
+
+void TestInvalidNavigation() {
+    GuestPages pages;
+    Session session;
+    FrontendDispatcher dispatcher{session.router};
+    const auto send = &_ZN9Inspector22PageFrontendDispatcher31frameClearedScheduledNavigationERKN3WTF6StringE;
+    const String id = Make("x");
+    const auto* valid = reinterpret_cast<const Jsc::WtfAbi::String*>(&id);
+    const auto* guard = pages.LastBytes(0);
+    RequireThrows<std::invalid_argument>([&] { send(guard, valid); });
+    RequireThrows<std::invalid_argument>([&] { send(&dispatcher, reinterpret_cast<const Jsc::WtfAbi::String*>(guard)); });
+    const StringImpl* impl = reinterpret_cast<const StringImpl*>(guard);
+    const auto* bad = reinterpret_cast<const Jsc::WtfAbi::String*>(&impl);
+    RequireThrows<std::invalid_argument>([&] { send(&dispatcher, bad); });
+    const StringImpl unreadable{2, 1, guard, 4};
+    impl = &unreadable;
+    RequireThrows<std::invalid_argument>([&] { send(&dispatcher, bad); });
+    const FrontendDispatcher noRouter{};
+    RequireThrows<std::invalid_argument>([&] { send(&noRouter, valid); });
+    FrontendRouter oversized = *session.router;
+    oversized.size = oversized.capacity + 1;
+    const FrontendDispatcher badRouter{&oversized};
+    RequireThrows<std::invalid_argument>([&] { send(&badRouter, valid); });
+    void* const missingSlot[4]{};
+    FrontendChannel invalid{missingSlot};
+    _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(session.router, &invalid);
+    RequireThrows<std::invalid_argument>([&] { send(&dispatcher, valid); });
+    _ZN9Inspector14FrontendRouter18disconnectFrontendERNS_15FrontendChannelE(session.router, &invalid);
+    Require(session.channel.messages.empty());
+}
+
 void TestFrontends() {
     Session session(false);
     const FrontendDispatcher dispatcher{session.router};
@@ -188,5 +253,5 @@ void TestFrontends() {
 }  // namespace
 
 int main() {
-    RunTests({&TestEveryEvent, &TestValues, &TestFrontends});
+    RunTests({&TestEveryEvent, &TestValues, &TestClearedNavigation, &TestInvalidNavigation, &TestFrontends});
 }

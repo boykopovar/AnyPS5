@@ -5,12 +5,6 @@
 #include "prx/libSceJsc/src/WtfTextStreamAbi.hpp"
 #include "prx/libSceJsc/src/WtfUrlAbi.hpp"
 
-namespace Jsc::WtfAbi {
-
-struct String;
-
-} // namespace Jsc::WtfAbi
-
 namespace Jsc {
 
 using WeakMapDestroyedCallback = void (APS5_VABI*)(void* map, void* privateData);
@@ -27,9 +21,13 @@ struct ApiBridge {
     void* (*createWeakObjectMap)(const void* context, void* privateData, WeakMapDestroyedCallback callback);
 };
 
+using PageNavigationClearedCallback = void (*)(const void* dispatcher, const WtfAbi::String* frameId);
+
 }
 
 extern "C" {
+
+void RegisterPageNavigationCleared_nid_no_patch(Jsc::PageNavigationClearedCallback callback);
 
 const void* APS5_VABI JSValueMakeString(const void* context, const GuestJSString* string);
 bool APS5_VABI JSObjectHasPropertyForKey(const void* context, const void* object, const void* key, const void** exception);
