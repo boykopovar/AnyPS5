@@ -1101,6 +1101,21 @@ class DiagnosticsTableTests(unittest.TestCase):
         window.filter.set("unmatched")
         self.assertFalse(window.table.get_children() or window.extra.get_children())
 
+    def test_gui_filter_keeps_sort(self):
+        window = self.window
+        names = ["item B", "item C", "item A", "other"]
+        window.report = {"findings": [dict(subject=name) for name in names]}
+        window.tools = [dict(name=name, status="available") for name in names]
+        window.populate()
+        window.sort(window.table, "subject")
+        window.sort(window.extra, "name")
+        window.sort(window.extra, "name")
+        for query in ("item", ""):
+            window.filter.set(query)
+            expected = sorted(name for name in names if query in name)
+            self.assertEqual([window.table.set(k, "subject") for k in window.table.get_children()], expected)
+            self.assertEqual([window.extra.set(k, "name") for k in window.extra.get_children()], expected[::-1])
+
 
 if __name__ == "__main__":
     unittest.main()

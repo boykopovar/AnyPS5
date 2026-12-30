@@ -115,6 +115,7 @@ class Window:
         frame = ttk.Frame(self.tabs)
         self.tabs.add(frame, text=name)
         tree = ttk.Treeview(frame, columns=columns, show="headings")
+        tree.order = None
         scroll = ttk.Scrollbar(frame, command=tree.yview)
         scroll.pack(side="right", fill="y")
         tree.configure(yscrollcommand=scroll.set)
@@ -125,12 +126,14 @@ class Window:
         tree.bind("<Control-c>", lambda _: self.copy_row())
         return tree
 
-    def sort(self, tree, column):
-        reverse = getattr(tree, "order", None) == column
-        tree.order = None if reverse else column
+    def sort(self, tree, column=None):
+        if column is not None:
+            tree.order = column, tree.order == (column, False)
+        if tree.order is None:
+            return
+        column, reverse = tree.order
         keys = sorted(tree.get_children(), key=lambda k: str(tree.data[k].get(column, "")), reverse=reverse)
-        for n, key in enumerate(keys):
-            tree.move(key, "", n)
+        tree.set_children("", *keys)
 
     def populate(self):
         query = self.filter.get().casefold()
@@ -145,6 +148,7 @@ class Window:
                         continue
                 key = tree.insert("", "end", values=[value[:500] for value in values])
                 tree.data[key] = row
+            self.sort(tree)
 
     def selection(self):
         if self.tabs.index("current") == 2:
