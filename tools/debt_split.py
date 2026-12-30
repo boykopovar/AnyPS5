@@ -12,7 +12,7 @@ from pathlib import Path
 from check_conventions import DEBT as INDEX, debt_name
 
 DEBT_DIR = "docs/dev/debt"
-HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
+HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
 LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
 
 

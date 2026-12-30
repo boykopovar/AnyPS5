@@ -724,6 +724,17 @@ class ReadPreambleTests(unittest.TestCase):
             self.assertEqual(debt_split.read_preamble(Path(name), "lib"), [])
 
 
+class SplitMarkdownTests(unittest.TestCase):
+    def test_decorated_headings_group_entries_by_their_visible_title(self):
+        first = "###  C# support\t###  "
+        text = f"{first}\n\n{A_STUB}\n\n### C# support\n\n{A_FUNCTIONAL}\n"
+        index, files, order = debt_split.split(text)
+        self.assertEqual(debt_split.render_index(index), first + "\n\n### C# support\n")
+        self.assertEqual(order, ["C# support", "C# support"])
+        self.assertEqual(debt_split.render("# A", files["libSceA"], order),
+                         "# A\n\n### C# support\n\n" + (A_STUB + "\n" + A_FUNCTIONAL).replace("../../", "../../../") + "\n")
+
+
 class RenderTests(unittest.TestCase):
     def test_render_orders_sections_and_separates_entries(self):
         out = debt_split.render("# T", {"B": ["- b"], "A": ["- a"]}, ["A", "B"])
