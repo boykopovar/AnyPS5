@@ -532,6 +532,15 @@ void CheckDsaSignature() {
         "             00:80:01:02:03:04:05:06:07:08:09:0a:0b\n";
     Require(printed == expectedDsa, "DSA DER signature r/s literal mismatch");
 
+    printed.clear();
+    Require(LibreSslX509PrintEx_nid_no_patch(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly, nullptr, true) == 1);
+    Require(printed ==
+        "    Signature Algorithm: dsaWithSHA1\n"
+        "         r:    4660 (0x1234)\n"
+        "         s:    (Negative)\n"
+        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n",
+        "4.0.0 reads DSA signature integers signed");
+
     const unsigned char badDsaSig[] = {0x01, 0x02, 0x03};
     std::memcpy(fixture.signatureBytes, badDsaSig, sizeof(badDsaSig));
     fixture.signature.length = sizeof(badDsaSig);

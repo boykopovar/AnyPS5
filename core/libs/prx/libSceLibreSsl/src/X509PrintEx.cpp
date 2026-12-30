@@ -616,7 +616,7 @@ bool PrintSignatureDump(LibreSsl::Bio* bio, const Asn1String* guestSignature) {
     return WriteBytes(bio, "\n");
 }
 
-bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestSig) {
+bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestSig, bool libressl4) {
     if (!guestAlg) throw std::invalid_argument("X509_print_ex: null signature algorithm");
     const X509Algor algor = CopyIn(static_cast<const X509Algor*>(guestAlg), __func__);
     if (!WriteBytes(bio, "    Signature Algorithm: ")) return false;
@@ -641,7 +641,7 @@ bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestS
         std::vector<unsigned char> sBytes;
         bool rNeg = false;
         bool sNeg = false;
-        if (DecodeDerTwoIntegers(der, rBytes, rNeg, sBytes, sNeg, false)) {
+        if (DecodeDerTwoIntegers(der, rBytes, rNeg, sBytes, sNeg, libressl4)) {
             if (!WriteBytes(bio, "\n")) return false;
             if (!WriteAsn1Bn(bio, "r:   ", rBytes, rNeg, 9)) return false;
             return WriteAsn1Bn(bio, "s:   ", sBytes, sNeg, 9);
@@ -906,7 +906,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!PrintSerial(bio, info.serialNumber, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSigName)) {
-        if (!PrintSignature(bio, cert.signatureAlgorithm, nullptr)) return 0;
+        if (!PrintSignature(bio, cert.signatureAlgorithm, nullptr, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoIssuer)) {
         if (!PrintNameSection(bio, info.issuer, "        Issuer:", mlch, nameIndent, nameFlags)) return 0;
@@ -924,7 +924,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!PrintExtensions(bio, info.extensions, certFlags, writeObject, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSigDump)) {
-        if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature)) return 0;
+        if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature, libressl4)) return 0;
     }
     static_cast<void>(X509FlagNoAux);
     return 1;
