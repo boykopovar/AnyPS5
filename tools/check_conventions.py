@@ -993,39 +993,48 @@ def links(path, text):
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
-HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
-                             r"|(?<=\]\()(?P<destination><[^<>\r\n]*>)(?=[ \t)])"
+HEADING_LITERAL = re.compile(r"(?<=\]\()(?P<destination>[ \t]*(?:<[^<>\r\n]*>|(?:\\.|[^\s()\\]|\([^()]*\))+)"
+                             r"""(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?)(?=[ \t]*\))"""
+                             r"|\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
                              r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
                              r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
                              r"(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
                              r"|(?P<marker>[\ue000\ue001])|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
 
 
-def drop_underscore_emphasis(text):
+def drop_emphasis(text):
     def edge(ch):
         return ch.isspace() or unicodedata.category(ch)[0] in "PS" or ch in "\ue000\ue001"
 
-    openers, dropped = [], set()
-    for run in re.finditer("_+", text):
+    openers, dropped, rejected = [], set(), {}
+    for run in re.finditer(r"_+|\*+", text):
         start, end = run.span()
+        marker, size = text[start], end - start
         before, after = text[start - 1:start] or " ", text[end:end + 1] or " "
-        opens, closes = not after.isspace() and edge(before), not before.isspace() and edge(after)
-        both, index = opens and closes, len(openers) - 1
+        opens = not after.isspace() and (edge(before) or marker == "*" and not edge(after))
+        closes = not before.isspace() and (edge(after) or marker == "*" and not edge(before))
+        both = opens and closes
+        key = marker, both, size % 3
+        floor = rejected.get(key, 0)
+        index = len(openers) - 1
         while closes and start < end and index >= 0:
-            left, right, size, opener_both = openers[index]
-            if (both or opener_both) and (size + len(run[0])) % 3 == 0 and size % 3:
+            left, right, length, opener_both = openers[index]
+            if left < floor:
+                break
+            if text[left] != marker or ((both or opener_both) and (length + size) % 3 == 0 and length % 3):
                 index -= 1
                 continue
-            width = min(2, right - left, end - start)
+            width = min(right - left, end - start)
             dropped.update(range(right - width, right), range(start, start + width))
             start += width
             del openers[index:]
             if right - width > left:
-                openers.append((left, right - width, size, opener_both))
-            else:
-                index -= 1
+                openers.append((left, right - width, length, opener_both))
+            index -= 1
+        if closes and start < end:
+            rejected[key] = run.start()
         if opens and start < end:
-            openers.append((start, end, len(run[0]), both))
+            openers.append((start, end, size, both))
     return "".join(ch for position, ch in enumerate(text) if position not in dropped)
 
 
@@ -1046,7 +1055,7 @@ def heading_text(title):
         return protect(match["escaped"] or code or match["destination"] or match["autolink"] or match["marker"] or entity or "")
 
     def render_heading_text(text):
-        return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], drop_underscore_emphasis(text))
+        return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], drop_emphasis(text))
 
     title = MARKDOWN_LINK.sub(lambda match: protect(render_heading_text(match[1])), HEADING_LITERAL.sub(literal, title))
     return render_heading_text(title).strip(" \t")

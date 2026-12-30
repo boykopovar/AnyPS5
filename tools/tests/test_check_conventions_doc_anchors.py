@@ -75,6 +75,27 @@ class HeadingAnchorTests(unittest.TestCase):
                          {"italics-in-names", "setup-draft", "snake_case-_private_-_literal_", "zn3fooe",
                           "_zn3bar-zn3baze", "guides"})
 
+    def test_crossing_emphasis(self):
+        text = ("## *foo _bar* baz_\n\n## **foo __bar** baz__\n\n## *foo _bar_* baz_\n\n"
+                "## _foo *bar_ baz*\n\n## a*b _c*d e_\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"foo-_bar-baz_", "foo-__bar-baz__", "foo-bar-baz_", "foo-bar-baz", "ab-_cd-e_"})
+
+    def test_rejected_emphasis_openers(self):
+        text = "## " + "_a!__!" * 4000 + "_\n"
+        self.assertEqual(feature("heading_anchors")(text), {"_a" * 3998 + "a_a"})
+
+    def test_link_title_backticks(self):
+        text = ('## [Guide](guide.md "a ` character") and `code`\n\n'
+                "## [Guide](docs/`path) and `code`\n\n"
+                "## [Guide](`path) and `code`\n\n"
+                "## [Guide]( x(y).md (a ` title)) and `code`\n\n"
+                '## [Guide](<x (a)> "a ) ` title") and `_code_`\n\n'
+                "## [`array[0]`](a 'a ` title') and `x`\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"guide-and-code", "guide-and-code-1", "guide-and-code-2", "guide-and-code-3",
+                          "guide-and-_code_", "array0-and-x"})
+
     def test_formatting_does_not_make_a_repeated_heading_different(self):
         self.assertEqual(feature("heading_anchors")("## _Notes_\n\n## Notes\n"), {"notes", "notes-1"})
 
