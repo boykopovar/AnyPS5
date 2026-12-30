@@ -1707,16 +1707,19 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
     source.context.linkedCallFallbacks = {};
     if (program->shared && source.context.compute.has_value()) source.context.compute->ldsSizeDwords = 0;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
-    {
+    while (handle == nullptr) {
+        {
+            std::lock_guard lock(parts.mutex);
+            source.context.convertedSamples = parts.samples[part].first;
+            source.context.layerRowSamples = parts.samples[part].second;
+            handle = parts.handles[part];
+        }
+        if (handle != nullptr) break;
+        auto prepared = PrepareShaderWithDiagnostics(source);
         std::lock_guard lock(parts.mutex);
-        source.context.convertedSamples = parts.samples[part].first;
-        source.context.layerRowSamples = parts.samples[part].second;
+        if (parts.samples[part] != std::pair{source.context.convertedSamples, source.context.layerRowSamples}) continue;
+        if (parts.handles[part] == nullptr) parts.handles[part] = std::move(prepared);
         handle = parts.handles[part];
-    }
-    if (handle == nullptr) {
-        handle = PrepareShaderWithDiagnostics(source);
-        std::lock_guard lock(parts.mutex);
-        parts.handles[part] = handle;
     }
     auto invocationRequest = source;
     invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
@@ -1795,15 +1798,13 @@ SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCal
             auto capture = memory.Capture(invocation);
             return {capture, invocation.Materialize(*capture)};
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
+            if (invocation.Request().context.convertedSamples) throw;
             std::lock_guard lock(parts.mutex);
-            if (parts.samples[part].first) throw;
-            parts.samples[part].first = true;
-            parts.handles[part] = nullptr;
+            if (!std::exchange(parts.samples[part].first, true)) parts.handles[part] = nullptr;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
+            if (invocation.Request().context.layerRowSamples) throw;
             std::lock_guard lock(parts.mutex);
-            if (parts.samples[part].second) throw;
-            parts.samples[part].second = true;
-            parts.handles[part] = nullptr;
+            if (!std::exchange(parts.samples[part].second, true)) parts.handles[part] = nullptr;
         }
     }
 }
