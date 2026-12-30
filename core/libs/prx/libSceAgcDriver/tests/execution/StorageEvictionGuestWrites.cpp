@@ -117,7 +117,7 @@ Surfaces ChooseSurfaces(const AgcDriver::Graphics::Context& context) {
 #ifndef _WIN32
     if (AgcDriver::Graphics::DmaBufImportSelected(context)) return Surfaces::Direct;
     const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
-    if (probe.failure != nullptr || probe.writtenAtImport != 0 || probe.writtenAfterSubmit != 0) return Surfaces::Unavailable;
+    if (probe.failure != nullptr || probe.writtenAfterSubmit != 0 || probe.writtenAfterFill != 0) return Surfaces::Unavailable;
 #endif
     AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
     return Surfaces::Private;
@@ -191,7 +191,7 @@ int main() {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         const auto surfaces = ChooseSurfaces(context);
         if (surfaces == Surfaces::Unavailable) {
-            std::puts("skipped, the device reports watched host memory written when it imports or reads it and selects no dma-buf imports");
+            std::puts("skipped, the device reports watched host memory written after a GPU read or write and selects no dma-buf imports");
             return VulkanTestSkipped;
         }
         std::vector<std::unique_ptr<CaseSurfaces>> cases;
