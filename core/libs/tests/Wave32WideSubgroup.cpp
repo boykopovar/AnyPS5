@@ -141,6 +141,8 @@ public:
                     break;
                 case spv::OpULessThan: value[0] = arg(3)[0] < arg(4)[0]; break;
                 case spv::OpLogicalAnd: value[0] = arg(3)[0] && arg(4)[0]; break;
+                case spv::OpLogicalOr: value[0] = arg(3)[0] || arg(4)[0]; break;
+                case spv::OpLogicalNot: value[0] = !arg(3)[0]; break;
                 case spv::OpSelect: value = arg(3)[0] ? arg(4) : arg(5); break;
                 case spv::OpCompositeExtract: value[0] = arg(3).at(words[4]); break;
                 case spv::OpVectorExtractDynamic: value[0] = arg(3).at(arg(4)[0]); break;
@@ -328,6 +330,99 @@ void CheckOrderedWriteExchange(std::uint32_t size, const Value& masks) {
     Require(subgroup.GetShared(state.ldsVariable) == expected, "the write exchanges of independent wave32s left wrong LDS contents");
 }
 
+void CheckOrderedWriteExchangeFaults(const std::array<std::uint32_t, 2>& masks, const std::array<std::uint32_t, 2>& faults) {
+    constexpr std::uint32_t HostLanes = 32;
+    constexpr std::uint32_t Dwords = 80;
+    IrProgram program;
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Compute;
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Lds;
+    memory.orderedWriteExchange = true;
+    program.Resources().memoryInfo = {memory, memory};
+    program.Resources().memoryInfo[1].offset = 4u;
+    ShaderComputeInputInfo compute;
+    compute.threadsNum[0] = 128u;
+    compute.threadsNum[1] = 1u;
+    compute.threadsNum[2] = 1u;
+    compute.ldsSizeDwords = Dwords;
+    compute.hostSubgroupSize = HostLanes;
+    compute.waveSize = 64u;
+    ShaderStageInputInfo input;
+    input.compute = &compute;
+    SpirvEmitterState state(program, input);
+    state.hostSubgroupSize = HostLanes;
+    state.laneCount = 2u;
+    state.waveLdsScope = spv::ScopeSubgroup;
+    state.waveLdsMemoryBarriers = true;
+    state.bdaFaultMasksWrites = true;
+    state.subgroupLocalInvocationIdVariable = state.module.AllocateId();
+    for (auto& variable : state.bdaFaultedVariables) variable = state.module.AllocateId();
+    SpirvValueEmitContext lower(state);
+    SpirvValueEmitContext upper(state);
+    lower.otherHalf = &upper;
+    upper.otherHalf = &lower;
+    IrValue address(IrOpcode::GetAttribute, IrType::U32, 1);
+    IrValue firstData(IrOpcode::GetAttribute, IrType::U32, 2);
+    IrValue secondData(IrOpcode::GetAttribute, IrType::U32, 3);
+    IrValue predicate(IrOpcode::GetExec, IrType::Bool, 4);
+    IrValue first(IrOpcode::SharedAtomicSwap32, IrType::U32, 5);
+    IrValue second(IrOpcode::SharedAtomicSwap32, IrType::U32, 6);
+    for (auto* exchange : {&first, &second}) {
+        exchange->AddArgument(&address);
+        exchange->AddArgument(exchange == &first ? &firstData : &secondData);
+        exchange->AddArgument(&predicate);
+        exchange->SetFlags(MemoryFlags{exchange == &first ? 0u : 1u, 0u});
+    }
+    const std::array<SpirvValueEmitContext*, 2> halves{&lower, &upper};
+    Subgroup subgroup(HostLanes);
+    std::vector<std::uint32_t> initial(Dwords);
+    for (std::uint32_t dword = 0; dword < Dwords; ++dword) initial[dword] = 0x4000u + dword;
+    auto expected = initial;
+    std::array<Lanes, 2> firstOld{Lanes(HostLanes), Lanes(HostLanes)};
+    auto secondOld = firstOld;
+    const auto swaps = [&](std::uint32_t half, std::uint32_t lane) { return ((masks[half] & ~faults[half]) >> lane & 1u) != 0u; };
+    Lanes host(HostLanes);
+    for (std::uint32_t lane = 0; lane < HostLanes; ++lane) host[lane][0] = lane;
+    subgroup.Set(state.subgroupLocalInvocationIdVariable, host);
+    for (std::uint32_t half = 0; half < 2u; ++half) {
+        Lanes addresses(HostLanes), firstValues(HostLanes), secondValues(HostLanes), predicates(HostLanes), faulted(HostLanes);
+        for (std::uint32_t lane = 0; lane < HostLanes; ++lane) {
+            const auto guestLane = half * HostLanes + lane;
+            addresses[lane][0] = guestLane * 4u;
+            firstValues[lane][0] = 0x1000u + guestLane;
+            secondValues[lane][0] = 0x2000u + guestLane;
+            predicates[lane][0] = (masks[half] >> lane) & 1u;
+            faulted[lane][0] = (faults[half] >> lane) & 1u;
+            if (swaps(half, lane)) firstOld[half][lane][0] = std::exchange(expected[guestLane], firstValues[lane][0]);
+        }
+        subgroup.Set(halves[half]->Def(&address), addresses);
+        subgroup.Set(halves[half]->Def(&firstData), firstValues);
+        subgroup.Set(halves[half]->Def(&secondData), secondValues);
+        subgroup.Set(halves[half]->Def(&predicate), predicates);
+        subgroup.Set(state.bdaFaultedVariables[half], faulted);
+    }
+    for (std::uint32_t half = 0; half < 2u; ++half) {
+        for (std::uint32_t lane = 0; lane < HostLanes; ++lane) {
+            const auto guestLane = half * HostLanes + lane;
+            if (swaps(half, lane)) secondOld[half][lane][0] = std::exchange(expected[guestLane + 1u], 0x2000u + guestLane);
+        }
+    }
+    EmitLabel(state, state.module.AllocateId());
+    Require(IsOrderedWriteExchangePair(state, first, second), "the split wave64 write exchange pair is not ordered");
+    EmitOrderedWriteExchangePair(lower, first, second);
+    subgroup.SetShared(state.ldsVariable, initial);
+    subgroup.Execute(state.module.Finalize());
+    for (std::uint32_t half = 0; half < 2u; ++half) {
+        for (std::uint32_t lane = 0; lane < HostLanes; ++lane) {
+            const std::string where = " with a faulted wave64 half, lane " + std::to_string(half * HostLanes + lane);
+            Require(subgroup.Get(halves[half]->Def(&first))[lane][0] == firstOld[half][lane][0], ("the first write exchange returned a wrong value" + where).c_str());
+            Require(subgroup.Get(halves[half]->Def(&second))[lane][0] == secondOld[half][lane][0], ("the second write exchange returned a wrong value" + where).c_str());
+        }
+    }
+    Require(subgroup.GetShared(state.ldsVariable) == expected, "the write exchanges with a faulted wave64 half left wrong LDS contents");
+}
+
 }
 
 int main() {
@@ -337,6 +432,10 @@ int main() {
                 Check(size, masks);
                 CheckOrderedWriteExchange(size, masks);
             }
+        }
+        for (const auto& faults : {std::array{0u, 0u}, std::array{0xffffffffu, 0u}, std::array{0u, 0xffffffffu}, std::array{0x0000ff01u, 0x80f00000u}, std::array{0xffffffffu, 0xffffffffu}}) {
+            CheckOrderedWriteExchangeFaults({0xffffffffu, 0xffffffffu}, faults);
+            CheckOrderedWriteExchangeFaults({0x55555555u, 0xfedcba98u}, faults);
         }
         std::puts("wave32 wide subgroup tests passed");
         return 0;

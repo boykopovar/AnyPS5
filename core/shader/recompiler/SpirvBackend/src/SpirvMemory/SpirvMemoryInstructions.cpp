@@ -2550,14 +2550,11 @@ void EmitOrderedWriteExchangePair(SpirvValueEmitContext& ctx, const IrValue& fir
         resVars[half][0] = definePrivate(slots[0], is64 ? "wrxchg_res64_0" : "wrxchg_res32_0");
         resVars[half][1] = definePrivate(slots[1], is64 ? "wrxchg_res64_1" : "wrxchg_res32_1");
     }
-    std::uint32_t skipWrites = 0u;
-    if (state.bdaFaultMasksWrites) skipWrites = BdaInvocationFaulted(state);
+    std::uint32_t ended = 0u;
     if (state.endedWavesStay) {
-        const auto ended = state.module.AllocateId();
+        ended = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, boolType, ended, state.endedWaveVariable);
-        skipWrites = skipWrites == 0u ? ended : Binary(state, spv::OpLogicalOr, boolType, skipWrites, ended);
     }
-    const std::uint32_t notSkipped = skipWrites == 0u ? 0u : Unary(state, spv::OpLogicalNot, boolType, skipWrites);
     std::array<std::uint32_t, 2> effActive{};
     std::array<std::uint32_t, 2> addresses{};
     std::array<std::uint32_t, 2> firstValues{};
@@ -2566,7 +2563,12 @@ void EmitOrderedWriteExchangePair(SpirvValueEmitContext& ctx, const IrValue& fir
         SpirvValueEmitContext& lane = half == 0u ? ctx : *ctx.otherHalf;
         state.laneHalf = half;
         const auto rawActive = ActiveArgument(lane, first);
-        effActive[half] = skipWrites == 0u ? rawActive : Binary(state, spv::OpLogicalAnd, boolType, rawActive, notSkipped);
+        auto skipWrites = ended;
+        if (state.bdaFaultMasksWrites) {
+            const auto faulted = BdaInvocationFaulted(state);
+            skipWrites = ended == 0u ? faulted : Binary(state, spv::OpLogicalOr, boolType, faulted, ended);
+        }
+        effActive[half] = skipWrites == 0u ? rawActive : Binary(state, spv::OpLogicalAnd, boolType, rawActive, Unary(state, spv::OpLogicalNot, boolType, skipWrites));
         addresses[half] = lane.Arg(first, 0u);
         firstValues[half] = lane.Arg(first, 1u);
         secondValues[half] = lane.Arg(second, 1u);
