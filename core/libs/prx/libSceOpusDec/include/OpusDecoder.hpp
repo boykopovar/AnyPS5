@@ -328,13 +328,15 @@ public:
         return 0;
     }
 
-    int CreateMultistreamEx(const std::uint32_t* context, void* state, int sampleRate, int channels, std::uint32_t, int streams, int coupledStreams) {
+    int CreateMultistreamEx(const std::uint32_t* context, void* state, int sampleRate, int channels, std::uint32_t mappingFamily, int streams, int coupledStreams, const std::uint8_t* mapping) {
         if (!context || !state) return error(0);
         if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
         if (channels < 1 || channels > 12) return error(3);
         if (streams < 1 || streams > 12) return error(0x16);
         if (coupledStreams < 0 || coupledStreams > streams) return error(0x17);
         if (streams + coupledStreams > 12) return error(3);
+        std::array<std::uint8_t, 12> table{0, 1};
+        if (const int result = readChannelMapping(channels, mappingFamily, streams, coupledStreams, mapping, table)) return result;
         std::uint32_t contextId = 0;
         const int savedErrno = errno;
         const bool copied = GuestCopyIn_nid_no_patch(&contextId, context, sizeof(contextId));
@@ -343,21 +345,19 @@ public:
         std::lock_guard lock(mutex);
         if (!contexts.contains(contextId)) fail("unknown context");
         if (multistreamDecoders.contains(state)) fail("state already owns a decoder");
-        if (channels > 2 || streams != 1 || coupledStreams != channels - 1) NotImplemented_nid_no_patch(__func__);
-        unsigned char mapping[2]{0u, 1u};
         auto decoder = std::make_shared<MultistreamDecoder>();
         decoder->context = contextId;
         decoder->channels = channels;
         decoder->sampleRate = sampleRate;
         int opusError = OPUS_OK;
-        decoder->codec.reset(opus_multistream_decoder_create(sampleRate, channels, streams, coupledStreams, mapping, &opusError));
+        decoder->codec.reset(opus_multistream_decoder_create(sampleRate, channels, streams, coupledStreams, table.data(), &opusError));
         if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
         if (!decoder->codec || opusError != OPUS_OK) fail("cannot create libopus multistream decoder");
         registerDecoder(multistreamDecoders, state, std::move(decoder), MultistreamContextOffset);
         return 0;
     }
 
-    int CreateMultistream(void* state, int sampleRate, int channels, std::uint32_t argument4, int streams, int coupledStreams) {
+    int CreateMultistream(void* state, int sampleRate, int channels, std::uint32_t mappingFamily, int streams, int coupledStreams, const std::uint8_t* mapping) {
         if (!state) return error(0);
         if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
         if (channels < 1 || channels > 12) return error(3);
@@ -374,7 +374,7 @@ public:
             }
             contextId = moduleContext;
         }
-        return CreateMultistreamEx(&contextId, state, sampleRate, channels, argument4, streams, coupledStreams);
+        return CreateMultistreamEx(&contextId, state, sampleRate, channels, mappingFamily, streams, coupledStreams, mapping);
     }
 
     int DecodeMultistream(void* state, const void* data, std::uint32_t bytes, void* pcm, int capacity, bool asFloat) {
@@ -536,6 +536,21 @@ public:
     }
 
 private:
+    int readChannelMapping(int channels, std::uint32_t family, int streams, int coupledStreams, const std::uint8_t* mapping, std::array<std::uint8_t, 12>& table) const {
+        constexpr std::uint8_t silentChannel = 255;
+        const bool monoOrStereo = channels <= 2 && streams == 1 && coupledStreams == channels - 1;
+        const bool supported = family == 0 ? monoOrStereo : mapping && (family == 1 ? channels <= 8 : family == 255);
+        if (!supported) NotImplemented_nid_no_patch(__func__);
+        if (mapping) {
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(table.data(), mapping, static_cast<std::size_t>(channels));
+            errno = savedErrno;
+            if (!copied) GuestFault_nid_no_patch(__func__);
+        }
+        const bool valid = std::all_of(table.begin(), table.begin() + channels, [&](std::uint8_t source) { return source < streams + coupledStreams || source == silentChannel; });
+        return valid ? 0 : error(0x18);
+    }
+
     std::uintptr_t contextAddress(const void* state, std::size_t offset) const {
         const auto base = reinterpret_cast<std::uintptr_t>(state);
         if (base > UINTPTR_MAX - offset) fail("invalid context address");

@@ -412,6 +412,18 @@ private:
     std::uint64_t ticket;
 };
 
+class ReachedFlipsWait final : public AgcDriver::IRenderingWait {
+public:
+    ReachedFlipsWait(std::shared_ptr<Tickets> tickets, std::uint32_t index) : tickets(std::move(tickets)), index(index) {}
+    void Wait() override {
+        std::lock_guard lock(tickets->mutex);
+        tickets->waited.push_back(tickets->completed[index]);
+    }
+private:
+    std::shared_ptr<Tickets> tickets;
+    std::uint32_t index;
+};
+
 class TicketFlip final : public AgcDriver::IFlipRequest {
 public:
     TicketFlip(std::shared_ptr<Tickets> tickets, std::uint32_t index, std::uint64_t ticket) : tickets(std::move(tickets)), index(index), ticket(ticket) {}
@@ -437,6 +449,7 @@ public:
         std::lock_guard lock(tickets->mutex);
         return std::make_shared<TicketWait>(tickets, index, tickets->issued.at(index));
     }
+    std::shared_ptr<AgcDriver::IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) override { return std::make_shared<ReachedFlipsWait>(tickets, index); }
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo& info) override {
         std::lock_guard lock(tickets->mutex);
         return std::make_shared<TicketFlip>(tickets, info.index, ++tickets->issued.at(info.index));
@@ -484,6 +497,47 @@ void RewrittenWaitBeforeOwnFlip(const GuestBlock& block) {
     Require(waited == std::vector<std::uint64_t>{0, 1}, "the rendering waits did not wait for the first submission's ticket 0 and then the rewritten wait's ticket 1 of the first flip; they waited for {" + tickets + "}");
 }
 
+enum class FlippedBy { Nobody, SameSubmission, NextSubmission, SameSubmissionTwice };
+
+void RewrittenFirstWait(const GuestBlock& block, FlippedBy flippedBy) {
+    constexpr std::uint32_t Handle = 9;
+    const auto buffer = static_cast<std::uint32_t>(flippedBy);
+    constexpr std::array<const char*, 4> Flips{"nothing flips", "its own submission flips behind it", "the next submission flips", "its own submission flips before and behind it"};
+    const std::string name = std::string("a rendering wait a dispatch wrote on a buffer that none waited for before and ") + Flips.at(buffer);
+    std::vector<std::uint32_t> flip{0xc004105cu, Handle, buffer, 1, 0, 0};
+    auto output = std::make_shared<TicketOutput>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    std::array<std::uint32_t, CommandWords> fillers{};
+    fillers.fill(Filler);
+    std::memcpy(block.Bytes(CommandsOffset), fillers.data(), sizeof(fillers));
+    Store(block, GateOffset, 0);
+    auto words = Pm4(0x3c, {0x13, Low(block.At(GateOffset)), High(block.At(GateOffset)), 1, 0xffffffffu, 0x19});
+    if (flippedBy == FlippedBy::SameSubmissionTwice) words.insert(words.begin(), flip.begin(), flip.end());
+    const auto dispatch = Dispatching(block, {0xc0021018u, Handle, buffer, 0, Filler});
+    words.insert(words.end(), dispatch.begin(), dispatch.end());
+    const auto branch = CalledBranch(block);
+    words.insert(words.end(), branch.begin(), branch.end());
+    if (flippedBy == FlippedBy::SameSubmission || flippedBy == FlippedBy::SameSubmissionTwice) words.insert(words.end(), flip.begin(), flip.end());
+    Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Packet next{flip.data(), static_cast<std::uint32_t>(flip.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&dcb) == 0 && (flippedBy != FlippedBy::NextSubmission || sceAgcDriverSubmitDcb(&next) == 0), "GPU-written indirect buffer: the submissions of " + name + " failed");
+    Store(block, GateOffset, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    int timedOut = 0;
+    int ready = 0;
+    std::vector<std::uint64_t> waited;
+    {
+        std::lock_guard lock(output->tickets->mutex);
+        timedOut = output->tickets->timedOut;
+        ready = output->tickets->ready;
+        waited = output->tickets->waited;
+    }
+    AgcDriverUnregisterVideoOutput_nid_postfix(Handle, output);
+    Require(timedOut == 0, name + ": it waited for that flip");
+    Require(ready == (flippedBy == FlippedBy::Nobody ? 0 : flippedBy == FlippedBy::SameSubmissionTwice ? 2 : 1), name + ": " + std::to_string(ready) + " flips completed");
+    Require(waited == std::vector<std::uint64_t>{flippedBy == FlippedBy::SameSubmissionTwice ? 1u : 0u}, name + ": it ran " + std::to_string(waited.size()) + " times, or not for the flips before it");
+}
+
 void NestedRewriteBeforeFlip(const GuestBlock& block, std::uint32_t marker) {
     constexpr std::uint32_t Handle = 8;
     auto output = std::make_shared<TicketOutput>();
@@ -521,6 +575,7 @@ int main() {
         LandedWriteBeforeRun(block, 0x5eed0004u, true);
         LandedWriteBeforeRun(block, 0x5eed0005u, false);
         WriteBeforeCopyLandedBeforeRun(block, 0x5eed0006u);
+        for (const auto flippedBy : {FlippedBy::NextSubmission, FlippedBy::SameSubmission, FlippedBy::Nobody, FlippedBy::SameSubmissionTwice}) RewrittenFirstWait(block, flippedBy);
         RewrittenWaitBeforeOwnFlip(block);
         NestedRewriteBeforeFlip(block, 0x5eed0007u);
         AgcDriverShutdown_nid_postfix();

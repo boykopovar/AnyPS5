@@ -287,6 +287,7 @@ function(add_shader_recompiler target runtimeTarget)
             BdaAbi::WrittenBufferBytes
             BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
+            TryBuildBarycentricGeometryShader
             BuildStereoGeometryShader
             StereoGeometryRoute
             SharedStereoGeometryShader
