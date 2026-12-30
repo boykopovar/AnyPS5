@@ -1444,6 +1444,33 @@ void CheckNewSaveDoesNotInheritOrphanedBlocks() {
     Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the reopened save");
 }
 
+void CheckRecreatedSaveParams() {
+    SceSaveDataDirName name{"reused"};
+    SaveDataMount3 request{};
+    request.dir_name = &name;
+    request.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult mounted{};
+    Check(sceSaveDataMount3(&request, &mounted) == 0, "create the original save");
+    for (const auto mode : {MountCreate, MountCreate2}) {
+        const std::int64_t oldTime = 12345;
+        Check(sceSaveDataSetParam(&mounted.mount_point, 1, "old", 4) == 0, "set the old save title");
+        Check(sceSaveDataSetParam(&mounted.mount_point, 5, &oldTime, sizeof(oldTime)) == 0, "set the old save time");
+        Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "close the old save");
+        request.mount_mode = MountReadWrite | MountCreate2;
+        Check(sceSaveDataMount3(&request, &mounted) == 0 && mounted.mount_status == 0, "reopen the existing save");
+        SaveDataParam param{};
+        Check(sceSaveDataGetParam(&mounted.mount_point, 0, &param, sizeof(param), nullptr) == 0 &&
+              std::strcmp(param.title, "old") == 0 && param.mtime == oldTime, "CREATE2 preserves existing save parameters");
+        Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "close the reopened save");
+        Check(std::filesystem::remove("_sd/reused"), "leave only the old parameter file");
+        request.mount_mode = MountReadWrite | mode;
+        Check(sceSaveDataMount3(&request, &mounted) == 0 && mounted.mount_status == 1, "reuse the save name");
+        Check(sceSaveDataGetParam(&mounted.mount_point, 0, &param, sizeof(param), nullptr) == 0 &&
+              param.title[0] == '\0' && param.mtime > oldTime, "a new save inherited the old title or time with mode " + std::to_string(mode));
+    }
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "close the replacement save");
+}
+
 void CheckHostMountFailures() {
     const auto previous = std::filesystem::current_path();
     const auto root = previous / "mount-host-failures";
@@ -1497,6 +1524,11 @@ void CheckHostMountFailures() {
     Check(!std::filesystem::exists("_sd/metadata"), "failed size persistence removes the newly created empty save");
     Check(std::filesystem::is_regular_file("_sd/metadata.blocks/keep"), "failed size persistence preserves the blocking directory");
     std::filesystem::remove_all("_sd/metadata.blocks");
+    std::filesystem::create_directory("_sd/metadata.param");
+    checkFailure("metadata", MountReadWrite | MountCreate2, 96, "parameter path is a directory");
+    Check(std::filesystem::is_directory("_sd/metadata.param") && !std::filesystem::exists("_sd/metadata") &&
+          !std::filesystem::exists("_sd/metadata.blocks"), "a parameter conflict must leave the other directory intact and create no save");
+    std::filesystem::remove("_sd/metadata.param");
     MountAndCheck("metadata", MountReadWrite | MountCreate2, 1u, "mount after repairing host storage");
 
     const auto refuseResult = [&](const char* name, std::uint32_t mode) {
@@ -1554,6 +1586,7 @@ int main() {
     Check(mounted == 0x5a5a5a5a, "mounted count writes nothing before throwing");
     CheckHostMountFailures();
     CheckNewSaveDoesNotInheritOrphanedBlocks();
+    CheckRecreatedSaveParams();
     CheckMountCapacityAndLifecycle();
     {
         SceSaveDataDirName dirName{};

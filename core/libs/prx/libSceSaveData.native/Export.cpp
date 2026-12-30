@@ -2020,10 +2020,19 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     }
     errno = savedErrno;
     if (!resultWritable) return SAVE_DATA_ERROR_PARAMETER;
+    bool orphanedParam = false;
+    if (newSave) {
+        const auto status = std::filesystem::symlink_status(param_path(real_path), error);
+        if (error == std::errc::no_such_file_or_directory) error.clear();
+        if (error) return SAVE_DATA_ERROR_INTERNAL;
+        orphanedParam = std::filesystem::exists(status);
+        if (orphanedParam && !std::filesystem::is_regular_file(status)) return SAVE_DATA_ERROR_INTERNAL;
+    }
     const bool created = (create || create2) && std::filesystem::create_directories(real_path, error);
     if (error) return SAVE_DATA_ERROR_INTERNAL;
     const auto blocksToStore = defaultNewSave ? SAVE_DATA_BLOCKS_MAX : localMount.blocks;
-    if (keepSize && !keep_save_blocks(real_path, blocksToStore)) {
+    if ((keepSize && !keep_save_blocks(real_path, blocksToStore)) ||
+        (created && orphanedParam && !std::filesystem::remove(param_path(real_path), error))) {
         if (created) {
             std::error_code ignored;
             std::filesystem::remove(real_path, ignored);
