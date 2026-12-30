@@ -131,6 +131,35 @@ class RunReportSummaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 render(report)
 
+    def test_graphics_warning_kinds_count_distinct_ids(self):
+        report = self.report("stop-none.json")
+        report["graphics"]["warnings"] = [
+            {"id": "draw-skipped", "count": 3, "firstSeconds": 0.5},
+            {"id": "draw-skipped", "count": 1, "firstSeconds": 2},
+        ]
+        lines = render(report).splitlines()
+        self.assertIn("Graphics warnings: 1 kind", lines)
+        self.assertIn("  - draw-skipped (3 times, first after 0.5 seconds)", lines)
+        self.assertIn("  - draw-skipped (1 time, first after 2 seconds)", lines)
+
+    def test_graphics_warning_counts_and_times(self):
+        report = self.report("stop-none.json")
+        for first in (1, 1.0):
+            with self.subTest(first=first):
+                report["graphics"]["warnings"] = [{"id": "draw-skipped", "count": 1.0, "firstSeconds": first}]
+                self.assertIn("  - draw-skipped (1 time, first after 1 second)", render(report))
+        for first in (-0.25, True, None):
+            with self.subTest(first=first):
+                report["graphics"]["warnings"] = [{"id": "draw-skipped", "firstSeconds": first}]
+                self.assertIn("  - draw-skipped (unknown times, first after unknown seconds)", render(report))
+
+    def test_unknown_graphics_counts(self):
+        report = self.report("stop-none.json")
+        report["graphics"]["warnings"] = [{"id": "draw-skipped", "count": 0, "firstSeconds": 0}, {}]
+        summary = render(report)
+        self.assertIn("Graphics warnings: unknown kinds", summary)
+        self.assertIn("  - draw-skipped (unknown times, first after 0 seconds)", summary)
+
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
         report["coverage"]["milestones"] = False

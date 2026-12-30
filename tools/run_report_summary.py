@@ -292,10 +292,16 @@ def render(report, recipe=None):
         lines.append("Unsupported shader instructions: not collected")
 
     if "graphics" in report:
-        warnings = diagnostic_entries(report, "graphics", "warnings")
-        lines.append(f"Graphics warnings: {count_text(len(warnings), 'kind') if warnings else 'none'}")
+        warnings = counted_entries(report, "graphics", "warnings", "count")
+        identifiers = [item.get("id") for item in warnings]
+        kinds = len(set(identifiers)) if all(isinstance(name, str) and name for name in identifiers) else None
+        lines.append(f"Graphics warnings: {count_text(kinds, 'kind') if warnings else 'none'}")
         for item in warnings:
-            lines.append(f"  - {text(item.get('id'))} ({count_text(item.get('count', 0), 'time')}, first after {number_text(item.get('firstSeconds'))} seconds)")
+            first = item.get("firstSeconds")
+            if not is_finite_number(first) or first < 0:
+                first = None
+            elapsed = "1 second" if first == 1 else f"{number_text(first)} seconds"
+            lines.append(f"  - {text(item.get('id'))} ({count_text(item['count'], 'time')}, first after {elapsed})")
 
     if recipe is not None:
         lines.extend(render_recipe(recipe, run.get("id")))
