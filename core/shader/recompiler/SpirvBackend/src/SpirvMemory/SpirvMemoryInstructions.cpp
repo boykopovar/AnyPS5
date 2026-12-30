@@ -2166,9 +2166,13 @@ std::uint32_t AggregatedLdsAtomic(SpirvValueEmitContext& ctx, const IrValue& ins
         const auto leaderPending = halves == 2u ? Select(state, boolean, leaderHigh, current.pending[1], current.pending[0]) : current.pending[0];
         const auto leads = AndCondition(state, leaderPending, Binary(state, spv::OpIEqual, boolean, hostLane, leader));
         const auto own = EmitValueIfElse(state, leads, u32, [&] {
-            const auto old = state.module.AllocateId();
-            state.module.AddFunction(reduction.atomic, u32, old, EmitMemoryElementPointer(state, resource, address), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), sum);
-            return old;
+            const auto update = [&] {
+                const auto old = state.module.AllocateId();
+                state.module.AddFunction(reduction.atomic, u32, old, EmitMemoryElementPointer(state, resource, address), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), sum);
+                return old;
+            };
+            if (!state.requirements.ldsSharedInt64Atomics) return update();
+            return LdsSharedAtomic32OrFallback(state, address, [&](std::uint32_t old) { return reduction.atomic == spv::OpAtomicISub ? Binary(state, spv::OpISub, u32, old, sum) : CombineReduction(state, reduction.scan, old, sum); }, update);
         }, [&] { return ConstantU32(state, 0u); });
         const auto old = HostShuffle(state, u32, own, leader);
         LaneOrderedValues next;

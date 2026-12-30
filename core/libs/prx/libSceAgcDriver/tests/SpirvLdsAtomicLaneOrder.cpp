@@ -625,6 +625,18 @@ void CheckFaultedAndEndedLanes() {
     Require(failures.empty(), "lane-ordered atomics beside lanes that must not write:" + failures);
 }
 
+void CheckMixedWidthsShareOneAtomicSize() {
+    Options options;
+    options.loads = true;
+    options.sharedInt64 = true;
+    std::vector<std::uint32_t> body(ReturningAdd64);
+    body.insert(body.end(), ReturningAdd.begin(), ReturningAdd.end());
+    const auto usage = Compile(body, options);
+    CheckDefinitions(usage, "ds_add_rtn_u64 beside ds_add_rtn_u32");
+    Require(GroupArithmetic(usage) != 0u, "ds_add_rtn_u32 beside a native ds_add_rtn_u64 is not aggregated");
+    Require(Count(usage, spv::OpAtomicIAdd) == 0u, "an aggregated ds_add_rtn_u32 updates LDS with a 32-bit atomic while ds_add_rtn_u64 updates it with 64-bit atomics");
+}
+
 void CheckAddAggregates() {
     const auto unordered = Compile({DsAddRtnU32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn}, {64u, false});
     Require(Count(unordered, spv::OpAtomicIAdd) == 2u && GroupArithmetic(unordered) == 0u, "without lane order, a wave64 ds_add_rtn_u32 on a 32-lane host does not emit one OpAtomicIAdd per half: " + std::to_string(Count(unordered, spv::OpAtomicIAdd)));
@@ -883,6 +895,7 @@ int main(int argc, char** argv) {
         CheckDivergentGuestFlow();
         CheckLoadedCondition();
         CheckFaultedAndEndedLanes();
+        CheckMixedWidthsShareOneAtomicSize();
         std::puts("SPIR-V LDS atomic lane order tests passed");
         return 0;
     } catch (const std::exception& error) {
