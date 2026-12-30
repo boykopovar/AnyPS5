@@ -556,6 +556,16 @@ class DiagnosticsTests(unittest.TestCase):
         item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
         self.assertEqual(item["gpu"], {"descriptors": []})
 
+    def test_unrecorded_milestones_are_not_zero_presents(self):
+        uncovered = FIXTURES / "missing-metadata-gpu.json"
+        measured = FIXTURES / "zero-present.json"
+        item = self.cli("summary", uncovered)["artifacts"][0]
+        self.assertIsNone(item["outcome"]["framesPresented"])
+        self.assertIn("Milestone data was not collected", item["quality"]["unavailable"])
+        self.assertNotIn("startup", self.cli("guide", "--input", uncovered)["suggested_topics"])
+        self.assertEqual(self.cli("summary", measured)["artifacts"][0]["outcome"]["framesPresented"], 0)
+        self.assertIn("startup", self.cli("guide", "--input", measured)["suggested_topics"])
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))

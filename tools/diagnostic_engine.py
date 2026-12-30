@@ -302,7 +302,10 @@ def run_data(item, data):
             "crash", "assert", "missing-function", "unsupported-format", "unsupported-shader"):
         finding(item, "stop", "stop", str(stop.get("kind")), {"exit": run.get("exit"), "stop": stop},
                 "high", "Stop site may be downstream of the cause", "Inspect the last log and stack")
-    if data["coverage"]["milestones"] and type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
+    if not data["coverage"]["milestones"]:
+        item["outcome"]["framesPresented"] = None
+        item["quality"].setdefault("unavailable", []).append("Milestone data was not collected")
+    elif type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
         if run.get("averageFps") is not None:
             item["performance"] = {"average_fps": performance.number(run["averageFps"], "averageFps")}
     coverage, shaders = data["coverage"], data["shaders"]
