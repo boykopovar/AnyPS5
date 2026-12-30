@@ -961,13 +961,9 @@ static void PollsIgnoringEofByWhatIsQueued() {
     const int datagramLowWater = 2;
     Require(setsockopt_nid_postfix(receiver, SocketLevel, ReceiveLowWater, &datagramLowWater, sizeof(datagramLowWater)) == 0);
     Require(sendto_nid_postfix(sender, "y", 1, 0, address.data(), size) == 1);
-    bool threw = false;
-    try {
-        poll_nid_postfix(&datagram, 1, 1000);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'y');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
     for (const int descriptor : {receiver, sender}) Require(close_nid_postfix(descriptor) == 0);
 
     const int listener = socket_nid_postfix(2, Stream, 0);
@@ -996,6 +992,126 @@ static void PollsIgnoringEofByWhatIsQueued() {
     for (const int descriptor : {server, listener}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+static void PollsLowWaterOnRecordSockets() {
+    constexpr int Inet = 2, Datagram = 2;
+    constexpr int SocketLevel = 0xffff, ReceiveLowWater = 0x1004;
+    constexpr short IgnoreEof = 0x2000;
+    const short readable = static_cast<short>(In | ReadNormal | IgnoreEof);
+    auto setLowWater = [](int descriptor, int mark) {
+        Require(setsockopt_nid_postfix(descriptor, SocketLevel, ReceiveLowWater, &mark, sizeof(mark)) == 0);
+    };
+    const int receiver = socket_nid_postfix(Inet, Datagram, 0);
+    const int sender = socket_nid_postfix(Inet, Datagram, 0);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<unsigned char, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(receiver, address.data(), &size) == 0);
+    GuestPollDescriptor datagram{receiver, readable, -1};
+    char byte = 0;
+    setLowWater(receiver, 2);
+    Require(sendto_nid_postfix(sender, "a", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'a');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    setLowWater(receiver, 16);
+    Require(sendto_nid_postfix(sender, "", 0, 0, address.data(), size) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+#ifdef __linux__
+    setLowWater(receiver, 20);
+    Require(sendto_nid_postfix(sender, "a", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    const auto unreadyStart = std::chrono::steady_clock::now();
+    Require(poll_nid_postfix(&datagram, 1, 30) == 0 && datagram.revents == 0);
+    Require(std::chrono::steady_clock::now() - unreadyStart >= std::chrono::milliseconds(25));
+    Require(sendto_nid_postfix(sender, "b", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'a');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'b');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    setLowWater(receiver, 17);
+    Require(sendto_nid_postfix(sender, "", 0, 0, address.data(), size) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(sendto_nid_postfix(sender, "z", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'z');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(sendto_nid_postfix(sender, "p", 1, 0, address.data(), size) == 1);
+    void* page = nullptr;
+    Require(sceKernelMapFlexibleMemory(&page, 0x4000, 3, 0) == 0 && page != nullptr);
+    auto* readOnly = static_cast<GuestPollDescriptor*>(page);
+    *readOnly = {receiver, readable, 7};
+    Require(sceKernelMprotect(page, 0x4000, 1) == 0);
+    *__error_nid_postfix() = 0;
+    Require(poll_nid_postfix(readOnly, 1, 0) == -1 && *__error_nid_postfix() == 14);
+    Require(readOnly->descriptor == receiver && readOnly->events == readable && readOnly->revents == 7);
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'p');
+#else
+    setLowWater(receiver, 17);
+    Require(sendto_nid_postfix(sender, "q", 1, 0, address.data(), size) == 1);
+    bool datagramThrew = false;
+    try {
+        poll_nid_postfix(&datagram, 1, 0);
+    } catch (const std::runtime_error&) {
+        datagramThrew = true;
+    }
+    Require(datagramThrew);
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'q');
+#endif
+    Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0);
+#ifndef __APPLE__
+    constexpr int SequencedPacket = 5;
+    int pair[2];
+    Require(socketpair_nid_postfix(1, SequencedPacket, 0, pair) == 0);
+    setLowWater(pair[0], 2);
+    GuestPollDescriptor record{pair[0], readable, -1};
+    Require(send_nid_postfix(pair[1], "s", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 1000) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 's');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+#ifdef __linux__
+    setLowWater(pair[0], 20);
+    Require(send_nid_postfix(pair[1], "n", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(send_nid_postfix(pair[1], "o", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 1000) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 'n');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 'o');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    setLowWater(pair[0], 17);
+    const char none = 0;
+    Require(send_nid_postfix(pair[1], &none, 0, 0) == 0);
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(send_nid_postfix(pair[1], "t", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 1000) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 0);
+    Require(poll_nid_postfix(&record, 1, 0) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 't');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+#elif defined(_WIN32)
+    setLowWater(pair[0], 17);
+    Require(send_nid_postfix(pair[1], "w", 1, 0) == 1);
+    bool recordThrew = false;
+    try {
+        poll_nid_postfix(&record, 1, 0);
+    } catch (const std::runtime_error&) {
+        recordThrew = true;
+    }
+    Require(recordThrew);
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 'w');
+#endif
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+#endif
+}
+
 int main() {
     Require(RaiseProcessPriority());
     for (const int descriptor : {0, 1, 2}) StandardDescriptorFile(descriptor);
@@ -1019,6 +1135,7 @@ int main() {
     IgnoresEventBitsSocketsPipesAndKqueuesDoNotKnow();
     PollsIgnoringEof();
     PollsIgnoringEofByWhatIsQueued();
+    PollsLowWaterOnRecordSockets();
     const int listener = socket_nid_postfix(2, 1, 0);
     Require(listener >= 0 && listener < 1024);
     std::array<unsigned char, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
