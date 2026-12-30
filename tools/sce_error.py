@@ -16,6 +16,7 @@ PRX_DIR = ROOT / "core" / "libs" / "prx"
 SOURCE_EXTENSIONS = (".cpp", ".hpp", ".h", ".c")
 SKIP_DIRS = {"test", "tests", "build", ".git", "3rdparty"}
 
+DECIMAL_CODE = re.compile(r"([+-]?)([0-9]+)")
 ERROR_VALUE = r"(0[xX]8[0-9A-Fa-f]{7}|-[1-9][0-9]{9}|SceKernelError\([0-9]{1,5}\)|SCE_KERNEL_ERROR_[A-Z0-9_]+)[uUlL]*"
 VALUE_EXPR = rf"(?:static_cast<[^>]+>\s*\(\s*|\(\s*(?:unsigned\s+|signed\s+|std::)?(?:int|int32_t|uint32_t|long)\s*\)\s*|\(\s*)?{ERROR_VALUE}\s*\)?"
 
@@ -98,15 +99,13 @@ def parse_error_code(text):
         return int(raw, 16)
     if re.fullmatch(r"8[0-9A-Fa-f]{7}", raw):
         return int(raw, 16)
-    if re.fullmatch(r"-?[0-9]+", raw):
-        negative = raw.startswith("-")
-        digits = raw[1:] if negative else raw
+    decimal = DECIMAL_CODE.fullmatch(raw)
+    if decimal:
+        sign, digits = decimal.groups()
         significant = digits.lstrip("0") or "0"
         if len(significant) > 10:
             return None
-        value = int(significant, 10)
-        if negative:
-            value = -value
+        value = int(sign + significant, 10)
         if -(1 << 31) <= value < (1 << 32):
             return value & 0xFFFFFFFF
     return None
@@ -472,7 +471,7 @@ def main(argv=None):
     results = []
     for query in args.queries:
         code = parse_error_code(query)
-        if code is None and re.fullmatch(r"-?[0-9]+", query):
+        if code is None and DECIMAL_CODE.fullmatch(query.strip()):
             parser.error("decimal error code must fit in a signed or unsigned 32-bit integer")
         if code is not None:
             results.append(query_code(definitions, code))

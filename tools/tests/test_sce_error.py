@@ -54,6 +54,42 @@ class SceErrorParserTests(unittest.TestCase):
         self.assertFalse(sce_error.is_error_identifier("SignBitMask"))
 
 
+class SceErrorQueryTests(unittest.TestCase):
+    definitions = (
+        sce_error.ErrorDefinition(0x81230041, "BadCafe1", "ToyNorth", "north.h", 7),
+        sce_error.ErrorDefinition(0x81230041, "kErrorRetry", "ToySouth", "south.h", 3),
+        sce_error.ErrorDefinition(0x81240001, "kErrorBusy", "ToyWest", "west.h", 5),
+    )
+
+    def run_lookup(self, *args):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(output):
+            with patch.object(sce_error, "scan_definitions", return_value=self.definitions):
+                self.assertEqual(sce_error.main(["--root", root, *args]), 0)
+        return output.getvalue()
+
+    def test_explicit_positive_decimal_queries(self):
+        results = json.loads(self.run_lookup("--json", "0x81230041", "-2128412607", "2166554689",
+                                             "+2166554689", " +" + "0" * 5000 + "2166554689 "))
+        self.assertEqual(results[0]["decoded"]["signed"], -2128412607)
+        self.assertEqual(results[0]["decoded"]["unsigned"], 2166554689)
+        for result in results[1:]:
+            self.assertEqual(result, results[0])
+        self.assertEqual(sce_error.parse_error_code("+81230041"), 81230041)
+        self.assertEqual(sce_error.parse_error_code("81230041"), 0x81230041)
+
+    def test_out_of_range_decimals_retain_numeric_diagnostics(self):
+        from contextlib import redirect_stderr
+
+        for query in (" 4294967296 ", " -2147483649 ", "+4294967296", "+" + "9" * 5000):
+            with self.subTest(query=query[:16]):
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    self.run_lookup(query)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("decimal error code must fit", errors.getvalue())
+
+
 class SceErrorScanAndCliTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
