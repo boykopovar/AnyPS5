@@ -1294,6 +1294,7 @@ int main() try {
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);
     CheckTargetRecordedBeforeFusedFma();
     CheckOlderRecordVersions(root / "older-record-versions");
     CheckBothFamilies(root);

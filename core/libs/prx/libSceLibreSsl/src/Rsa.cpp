@@ -1665,13 +1665,29 @@ LibreSslRsa* APS5_VABI RSA_new_nid_postfix(void) {
 
 void LibreSslRsaFree_nid_no_patch(LibreSslRsa* rsa) {
     if (!rsa) return;
+    LibreSslRsa local{};
+    int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&local, rsa, sizeof(local));
+    const bool writable = readable && GuestWritable_nid_no_patch(reinterpret_cast<std::byte*>(rsa) + offsetof(LibreSslRsa, references), sizeof(local.references));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch("RSA_free_nid_postfix");
     if (std::atomic_ref<int>(rsa->references).fetch_sub(1) - 1 > 0) return;
-    if (!rsa->meth) GuestFault_nid_no_patch("RSA_free_nid_postfix");
-    if (rsa->engine) NotImplemented_nid_no_patch("RSA_free: releasing an ENGINE");
-    if (rsa->exData) NotImplemented_nid_no_patch("RSA_free: freeing ex_data");
-    if (rsa->blinding || rsa->mtBlinding) NotImplemented_nid_no_patch("RSA_free: freeing blinding");
-    if (const auto finish = Operation<RsaCallback>(*rsa->meth, OperationFinish)) finish(rsa);
-    for (void* number : {rsa->n, rsa->e, rsa->d, rsa->p, rsa->q, rsa->dmp1, rsa->dmq1, rsa->iqmp})
+    savedErrno = errno;
+    const bool reloadedBefore = GuestCopyIn_nid_no_patch(&local, rsa, sizeof(local));
+    errno = savedErrno;
+    if (!reloadedBefore) GuestFault_nid_no_patch("RSA_free_nid_postfix");
+    if (!local.meth) GuestFault_nid_no_patch("RSA_free_nid_postfix");
+    if (local.engine) NotImplemented_nid_no_patch("RSA_free: releasing an ENGINE");
+    if (local.exData) NotImplemented_nid_no_patch("RSA_free: freeing ex_data");
+    if (local.blinding || local.mtBlinding) NotImplemented_nid_no_patch("RSA_free: freeing blinding");
+    if (const auto finish = Operation<RsaCallback>(*local.meth, OperationFinish)) {
+        finish(rsa);
+        savedErrno = errno;
+        const bool reloadedAfter = GuestCopyIn_nid_no_patch(&local, rsa, sizeof(local));
+        errno = savedErrno;
+        if (!reloadedAfter) GuestFault_nid_no_patch("RSA_free_nid_postfix");
+    }
+    for (void* number : {local.n, local.e, local.d, local.p, local.q, local.dmp1, local.dmq1, local.iqmp})
         ClearFreeBignum(static_cast<LibreSslBignum*>(number));
     free_nid_postfix(rsa);
 }

@@ -387,7 +387,9 @@ if(BUILD_TESTING)
     set_tests_properties(guest_sce_net PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     if(WIN32)
         target_link_libraries(guest_sce_net_tests PRIVATE ws2_32)
-        set_tests_properties(guest_sce_net guest_sce_net_connect_timeout guest_net_thread PROPERTIES ENVIRONMENT_MODIFICATION
+        add_test(NAME guest_sce_net_connect_abort COMMAND guest_sce_net_tests --connect-abort)
+        set_tests_properties(guest_sce_net_connect_abort PROPERTIES TIMEOUT 20)
+        set_tests_properties(guest_sce_net guest_sce_net_connect_timeout guest_sce_net_connect_abort guest_net_thread PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
     endif()
     add_test_executable(guest_net_nodelay_readback_tests ${LIBS_INCLUDE_DIR}/tests/GuestNetNodelayReadback.cpp)
