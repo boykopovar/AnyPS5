@@ -1748,7 +1748,7 @@ void rescanTests(const Context& context) {
     const std::weak_ptr<Texture> newest = all.back();
     all.pop_back();
     all.push_back(small(capacity + 1u));
-    AgeSampledCacheForTest(std::chrono::milliseconds(1100));
+    AgeSampledRescanForTest(std::chrono::milliseconds(1100));
     all.push_back(small(capacity + 2u));
     Require(newest.expired(), "a released texture behind held ones was still cached a second later");
     Require(TextureCacheUsage().sampledEntries == capacity + 2u, "the rescan left " + std::to_string(TextureCacheUsage().sampledEntries) + " entries, not the " + std::to_string(capacity + 2u) + " textures still held");
@@ -1928,7 +1928,7 @@ bool staleFrameTests(const Context& context) {
             continue;
         }
         Require(early.expired() && !made[0].expired(), "a texture first used in a frame whose least recently used entry was used just before was cached in place of it");
-        AgeSampledCacheForTest(RecentUse * 2);
+        std::this_thread::sleep_for(RecentUse * 2);
         Require(Sampled(context, block.Surface(capacity - 1u)) == made[capacity - 1u].lock(), "the last texture of the frame was not found cached 400 ms later");
         const std::weak_ptr<Texture> late = Sampled(context, block.Surface(capacity + 1u));
         Require(!late.expired(), "a texture first used in the same frame 400 ms later, when the least recently used entry had not been used for longer than APS5_TEXTURE_RECENT_USE_MS (200), was not cached");

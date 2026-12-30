@@ -98,7 +98,7 @@ struct TextureCacheUse {
 };
 TextureCacheUse TextureCacheUsage();
 void RechargeCachedStorageImage(const StorageTexture& image);
-void AgeSampledCacheForTest(std::chrono::steady_clock::duration age);
+void AgeSampledRescanForTest(std::chrono::steady_clock::duration age);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
