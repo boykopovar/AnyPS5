@@ -10673,7 +10673,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     };
     const auto guestHolds = [&](std::uint64_t from, std::uint64_t to) {
         const auto bytes = static_cast<std::size_t>(to - from);
-        return !GuestMemory::Watched(from, bytes) || (original.size() == guestBytes && GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), bytes)));
+        return (!writeBackObserver && !GuestMemory::Watched(from, bytes)) || (original.size() == guestBytes && GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), bytes)));
     };
     const auto sharedWith = [&](const Adjacent& entry) {
         const auto begin = entry.texture->layerBegin(entry.layer);
@@ -10711,11 +10711,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
                 if (!memoizedCollect && !guestHolds(layerBegin(layer), layerBegin(layer) + layerBytes(layer))) {
                     layerOriginal[layer] = false;
                     guestWroteInStore = true;
-                    if (writeBackObserver) {
-                        std::vector<std::byte> seen(static_cast<std::size_t>(layerBytes(layer)));
-                        GuestMemory::ReadCommittedCheckedUnsynced(layerBegin(layer), seen);
-                        writeBackObserver->Store(layerBegin(layer), seen);
-                    }
                     continue;
                 }
                 layerGeneration[layer] = collected;
@@ -11030,6 +11025,15 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         }
     }
     GuestRanges late;
+    GuestRanges leftToGuest;
+    const auto reportGuest = [&](const GuestRanges& ranges) {
+        for (const auto& [from, to] : writeBackObserver ? ranges : GuestRanges{}) {
+            std::vector<std::byte> seen(static_cast<std::size_t>(to - from));
+            GuestMemory::CollectWatchedParts(from, seen.size());
+            GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
+            writeBackObserver->Store(from, seen);
+        }
+    };
     if (byPage) {
         constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
         const auto from = besideCpuWrites ? firstStored : (firstStored + page - 1) / page * page;
@@ -11037,13 +11041,8 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         GuestRanges written;
         GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
         late = storedPages(written, walked);
-        const auto left = outsideOf(stores, outsideOf(stores, late));
-        dropped = dropped || !left.empty();
-        for (const auto& [from, to] : writeBackObserver ? left : GuestRanges{}) {
-            std::vector<std::byte> seen(static_cast<std::size_t>(to - from));
-            GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
-            writeBackObserver->Store(from, seen);
-        }
+        leftToGuest = outsideOf(stores, outsideOf(stores, late));
+        dropped = dropped || !leftToGuest.empty();
     }
     const auto leave = [&](const GuestRanges& left) {
         keep = outsideOf(keep, left);
@@ -11071,6 +11070,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     std::sort(newer.begin(), newer.end());
     leave(newer);
     if (stores.empty()) {
+        reportGuest(leftToGuest);
         forgetStored();
         settle(true);
         return;
@@ -11157,9 +11157,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
         const auto length = static_cast<std::size_t>(to - from);
         GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
-        if (writeBackObserver) writeBackObserver->Store(from, current.subspan(offset, length));
+        reportGuest({{from, to}});
         for (const auto& [begin, end] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (begin - descriptor.baseAddress), current.data() + (begin - descriptor.baseAddress), static_cast<std::size_t>(end - begin));
     }
+    reportGuest(leftToGuest);
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
     traceKeyStore("cpu write-back", descriptor, guestBytes);
