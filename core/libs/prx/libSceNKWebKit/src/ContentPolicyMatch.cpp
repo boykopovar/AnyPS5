@@ -304,7 +304,7 @@ bool PolicySet::bypasses(const Address& address) const {
 }
 
 Answer PolicySet::match(const SourceList& list, const Address& address) const {
-    if (address.isEmpty) return Answer::Blocked;
+    if (address.isEmpty || (address.scheme.empty() && ProgramWebKitVersion() == WebKitVersion::V616)) return Answer::Blocked;
     if (list.allowsStar && (IsHttpFamily(address.scheme) || address.scheme == "ws" || address.scheme == "wss")) return Answer::Allowed;
 
     const auto needsOwnAddress = [&](const Source& source) { return source.scheme.empty(); };
