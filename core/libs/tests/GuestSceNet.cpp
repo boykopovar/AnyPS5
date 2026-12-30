@@ -3603,6 +3603,7 @@ static bool CheckRecvmsgControlMessages(int family) {
     constexpr int SoBintime = 0x2000;
     constexpr int MsgCtrunc = 0x20;
     constexpr int MsgPeek = 2;
+    constexpr int MsgWaitAll = 0x40;
     const std::uint32_t addressSize = family == 2 ? 16u : 28u;
     const int receiver = sceNetSocket("recvmsg-control-receiver", family, 2, 17);
     const int sender = sceNetSocket("recvmsg-control-sender", family, 2, 17);
@@ -3647,30 +3648,52 @@ static bool CheckRecvmsgControlMessages(int family) {
             Require(message.control_length == copied);
             Require(message.flags == (capacity < expected ? MsgCtrunc : 0));
             Require(std::all_of(control.begin() + copied, control.end(), [](std::uint8_t byte) { return byte == 0xa5; }));
-            if (copied >= 8) {
-                std::uint32_t length = 0;
-                int level = 0;
-                std::memcpy(&length, control.data(), sizeof(length));
-                std::memcpy(&level, control.data() + 4, sizeof(level));
-                Require(length == 32 && level == SolSocket);
-            }
+            constexpr std::uint64_t BintimeFractionPerNanosecond = 18446744073ull;
             std::uint32_t at = 0;
             for (const int type : {4, 2}) {
                 if ((type == 4 && !binary) || (type == 2 && !micro)) continue;
-                if (at + 32 > copied) break;
-                std::uint32_t length = 0;
-                int level = 0;
-                int kind = 0;
-                std::int64_t seconds = 0;
-                std::uint64_t fraction = 0;
-                std::memcpy(&length, control.data() + at, sizeof(length));
-                std::memcpy(&level, control.data() + at + 4, sizeof(level));
-                std::memcpy(&kind, control.data() + at + 8, sizeof(kind));
-                std::memcpy(&seconds, control.data() + at + 16, sizeof(seconds));
-                std::memcpy(&fraction, control.data() + at + 24, sizeof(fraction));
-                Require(length == 32 && level == SolSocket && kind == type);
-                Require(seconds >= before.tv_sec && seconds <= after.tv_sec);
-                if (type == 2) Require(fraction < 1000000);
+                if (at >= copied) break;
+                const std::uint32_t record = std::min(copied - at, std::uint32_t{32});
+                if (record >= 4) {
+                    std::uint32_t length = 0;
+                    std::memcpy(&length, control.data() + at, sizeof(length));
+                    Require(length == 32);
+                }
+                if (record >= 8) {
+                    int level = 0;
+                    std::memcpy(&level, control.data() + at + 4, sizeof(level));
+                    Require(level == SolSocket);
+                }
+                if (record >= 12) {
+                    int kind = 0;
+                    std::memcpy(&kind, control.data() + at + 8, sizeof(kind));
+                    Require(kind == type);
+                }
+                if (record >= 16) {
+                    Require(std::all_of(control.begin() + at + 12, control.begin() + at + 16,
+                        [](std::uint8_t byte) { return byte == 0; }));
+                }
+                if (record >= 24) {
+                    std::int64_t seconds = 0;
+                    std::memcpy(&seconds, control.data() + at + 16, sizeof(seconds));
+                    Require(seconds >= before.tv_sec && seconds <= after.tv_sec);
+                    if (record >= 32) {
+                        std::uint64_t fraction = 0;
+                        std::memcpy(&fraction, control.data() + at + 24, sizeof(fraction));
+                        if (type == 4) {
+                            const auto beforeFraction = static_cast<std::uint64_t>(before.tv_nsec) * BintimeFractionPerNanosecond;
+                            const auto afterFraction = static_cast<std::uint64_t>(after.tv_nsec) * BintimeFractionPerNanosecond;
+                            Require(seconds > before.tv_sec || fraction >= beforeFraction);
+                            Require(seconds < after.tv_sec || fraction <= afterFraction);
+                        } else {
+                            Require(fraction < 1000000);
+                            const auto beforeFraction = static_cast<std::uint64_t>(before.tv_nsec) / 1000;
+                            const auto afterFraction = static_cast<std::uint64_t>(after.tv_nsec) / 1000;
+                            Require(seconds > before.tv_sec || fraction >= beforeFraction);
+                            Require(seconds < after.tv_sec || fraction <= afterFraction);
+                        }
+                    }
+                }
                 at += 32;
             }
         }
@@ -3734,8 +3757,8 @@ static bool CheckRecvmsgControlMessages(int family) {
         streamControl.fill(0xa5);
         NetMsghdr streamMessage{nullptr, 0, &streamVector, 1, streamControl.data(), static_cast<std::uint32_t>(streamControl.size()), -1};
         Require(sceNetSend(client, payload, sizeof(payload), 0) == sizeof(payload));
-        Require(sceNetRecvmsg(accepted, &streamMessage, 0) == static_cast<std::int64_t>(sizeof(payload)));
-        Require(streamMessage.control_length == 0 && streamMessage.flags == 0);
+        Require(sceNetRecvmsg(accepted, &streamMessage, MsgWaitAll) == static_cast<std::int64_t>(sizeof(payload)));
+        Require(streamMessage.control_length == 0 && streamMessage.flags == MsgWaitAll);
         Require(std::all_of(streamControl.begin(), streamControl.end(), [](std::uint8_t byte) { return byte == 0xa5; }));
         Require(std::memcmp(streamPayload, payload, sizeof(payload)) == 0);
         for (const int descriptor : {accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
