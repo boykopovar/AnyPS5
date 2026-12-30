@@ -517,9 +517,9 @@ void RestoreAfterRefusedStore(AgcDriver::VulkanDevice& device, const DepthFastCl
     Require(DepthFastClearHarness::Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, Extent, pixels) == Width * Height, "the draw before a refused store did not cover the plane");
     static std::uint64_t refusedUnit;
     refusedUnit = memory.Address();
-    StorageTexture::SetStoreRoundTripHookForTest([](std::uint64_t, std::size_t) { std::fill_n(reinterpret_cast<float*>(refusedUnit), UnitTexels, 0.75f); });
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, [](std::uint64_t, std::size_t) { std::fill_n(reinterpret_cast<float*>(refusedUnit), UnitTexels, 0.75f); });
     FlushDepthPlanes(memory.Address(), Bytes);
-    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
     device.WaitIdle();
     memory.RequireUnit(0, 0.75f, "a store replaced the unit the guest wrote during it");
     memory.RequireUnit(1, 0.5f, "a store with one refused unit lost the other");
@@ -546,9 +546,9 @@ void WriteDuringStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     const auto stencil = [](VkCompareOp compare, VkStencilOp pass, std::uint32_t reference) { return VkStencilOpState{VK_STENCIL_OP_KEEP, pass, VK_STENCIL_OP_KEEP, compare, 0xffu, 0xffu, reference}; };
     const auto store = [&](std::uint64_t plane, std::size_t bytes, const std::string& name) {
         planeWrittenDuringStore = plane;
-        StorageTexture::SetStoreRoundTripHookForTest(&WritePageDuringStore);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &WritePageDuringStore);
         const bool stored = !FlushDepthPlanes(plane, bytes).empty();
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
         device.WaitIdle();
         Require(stored && std::exchange(planeWrittenDuringStore, 0) == 0, "the shared " + name + " plane was not stored through the CPU");
         Require(std::memcmp(reinterpret_cast<const void*>(plane), bytesWrittenDuringStore.data(), Page) == 0, "a store of the shared " + name + " plane replaced what the guest wrote during it");

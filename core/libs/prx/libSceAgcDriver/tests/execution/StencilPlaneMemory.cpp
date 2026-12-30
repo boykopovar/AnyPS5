@@ -481,9 +481,9 @@ int CheckGuestWriteDuringStore(AgcDriver::VulkanDevice& device) {
     const auto draw = [&](const DrawOptions& options) { return Draw(device, shaders, surface, options, PlaneExtent, Colors); };
     Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)}) == PlaneTexels, "the draw writing stencil before a guest write during its store did not cover the plane");
     guestWrittenStencil = stencil;
-    AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(GuestWritesStencilDuringStore);
+    AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, GuestWritesStencilDuringStore);
     Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "a read of the drawn stencil plane stored nothing");
-    AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
     Require(guestWrittenStencil == nullptr, "the stencil store made no round trip through the CPU");
     device.WaitIdle();
     Require(Holding(stencil, 0x05u) == StencilBytes, "a stencil store replaced the guest's write made during it");
@@ -575,9 +575,9 @@ struct LeftPlane {
             std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil);
             if (then) then();
         };
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(RunDuringLeftStore);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, RunDuringLeftStore);
         store();
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
         Require(!duringLeftStore, "the stencil store made no round trip through the CPU");
         device.WaitIdle();
         Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) >= Block, "a stencil store did not keep the guest's write made during it beside its own results");
@@ -589,9 +589,9 @@ struct LeftPlane {
 
     void ShowsGuestWriteInsideStore(void (*hook)(std::uint64_t, std::size_t, bool)) const {
         duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(hook);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(hook);
         FlushesStencil();
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         Require(!duringLeftStore, "the stencil store stored no bytes from the CPU");
         Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) == LeftStencilBytes - LateGuestBytes, "a stencil store did not keep the guest's write made inside it beside its own results");
         const auto shown = Shows(LateGuestStencil);
@@ -602,9 +602,9 @@ struct LeftPlane {
         const auto begin = std::min(stencilBase, gap.stencilBase);
         const auto bytes = std::max(stencilBase, gap.stencilBase) + LeftStencilBytes - begin;
         duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(RunDuringLeftStore);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, RunDuringLeftStore);
         StoreGap::Around(gap.stencilBase, work, [&] { Flushes(begin, bytes); });
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
         Require(!duringLeftStore, "the stencil store made no round trip through the CPU");
     }
 
@@ -843,8 +843,8 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
             std::printf("%s: %s\n", name, error.what());
             ++failed;
         }
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         StoreGap::Reset();
         duringLeftStore = nullptr;
     }

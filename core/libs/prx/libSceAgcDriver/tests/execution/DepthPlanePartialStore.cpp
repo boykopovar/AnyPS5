@@ -142,6 +142,13 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::Vulkan
     return stored;
 }
 
+constexpr std::size_t PageTexels = 4096u / sizeof(float);
+
+void GuestWritesPageDuringStore(std::uint64_t, std::size_t) {
+    if (guestWrittenUnit != nullptr) std::fill_n(guestWrittenUnit, PageTexels, 0.75f);
+    guestWrittenUnit = nullptr;
+}
+
 constexpr VkExtent2D LeftExtent{384, 256};
 constexpr std::size_t LeftTexels = Units * UnitTexels;
 constexpr std::size_t LeftUnit = 2;
@@ -198,9 +205,9 @@ struct LeftPlane {
 
     void StoresBesideGuestWrite(void (*hook)(std::uint64_t, std::size_t), const std::function<void()>& store) const {
         guestWrittenUnit = plane + LeftUnit * UnitTexels;
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(hook);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, hook);
         store();
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
         Require(guestWrittenUnit == nullptr, "the depth store made no round trip through the CPU");
         Require(Holds(LateGuestDepth) == UnitTexels, "a depth store did not keep the guest's write made during it");
     }
@@ -212,9 +219,9 @@ struct LeftPlane {
 
     void StoresAround(std::uint64_t gap, const std::function<void()>& work, std::size_t units = Units - LeftUnit + LeftStencilBytes / Block) const {
         guestWrittenUnit = plane + LeftUnit * UnitTexels;
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(GuestWritesUnitDuringStore);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, GuestWritesUnitDuringStore);
         StoreGap::Around(gap, work, [&] { Flushes(LeftUnit, units); });
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
         Require(guestWrittenUnit == nullptr, "the depth store made no round trip through the CPU");
     }
 
@@ -315,6 +322,20 @@ constexpr LeftCase LeftCases[]{
     {"draw", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         Require(plane.ShowsBeyond(0.6f) == UnitTexels, "a draw does not see the guest's write");
+    }},
+    {"draw behind a guest write of one page", [](LeftPlane& plane) {
+        using StoreStep = AgcDriver::Graphics::StorageTexture::StoreStep;
+        for (const auto step : {StoreStep::Prepared, StoreStep::RoundTrip}) {
+            FillUnit(plane.plane, LeftUnit, ClearedDepth);
+            plane.WritesDepth();
+            guestWrittenUnit = plane.plane + LeftUnit * UnitTexels;
+            AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(step, GuestWritesPageDuringStore);
+            plane.Flushes(LeftUnit, 1);
+            AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(step, nullptr);
+            Require(guestWrittenUnit == nullptr, "the depth store made no round trip through the CPU");
+            Require(plane.Holds(LateGuestDepth) == PageTexels && plane.Holds(DrawnDepth) == UnitTexels - PageTexels, "a depth store did not keep one page of the guest beside its own results");
+            Require(plane.ShowsBeyond(0.6f) == PageTexels, "a draw does not see the page the guest wrote");
+        }
     }},
     {"draw through another surface", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
@@ -486,7 +507,7 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
             std::printf("%s: %s\n", name, error.what());
             ++failed;
         }
-        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
         StoreGap::Reset();
         guestWrittenUnit = nullptr;
     }
@@ -702,9 +723,9 @@ int main(int argc, char** argv) {
             levels.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
             levels.format = 22;
             guestWrittenUnit = plane + UnitTexels;
-            StorageTexture::SetStoreRoundTripHookForTest(GuestWritesUnitDuringStore);
+            StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, GuestWritesUnitDuringStore);
             Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device), words, levels, {}) == nullptr, "a view with two levels of a plane the guest wrote was served by the depth surface");
-            StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+            StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
             Require(guestWrittenUnit == nullptr, "the retire of a depth surface did not store its plane through the CPU");
             Require(!AgcDriver::Graphics::DepthSurfaceAt(base), "a view with two levels of a plane the guest wrote left the depth surface live");
             device->WaitIdle();
@@ -781,11 +802,10 @@ int main(int argc, char** argv) {
                 Fill(plane, 1.0f);
                 Require(draw(depth, writeHalf) == PlaneTexels, "the draw writing depth 0.5 before " + when + " did not cover the plane");
                 guestWrittenUnit = plane + 2u * UnitTexels;
-                if (late) StorageTexture::SetStoreRoundTripHookForTest(GuestWritesUnitDuringStore);
-                else StorageTexture::SetStoreSnapshotHookForTest(GuestWritesUnitDuringStore);
+                const auto step = late ? StorageTexture::StoreStep::RoundTrip : StorageTexture::StoreStep::Prepared;
+                StorageTexture::SetStoreHookForTest(step, GuestWritesUnitDuringStore);
                 Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "a read of the drawn plane during " + when + " stored nothing");
-                StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-                StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+                StorageTexture::SetStoreHookForTest(step, nullptr);
                 Require(guestWrittenUnit == nullptr, "the depth store did not reach " + when);
                 device->WaitIdle();
                 for (const std::size_t unit : {0u, 1u, 3u, 4u, 5u}) RequireUnit(plane, unit, 0.5f, Texels(unit), "after " + when);

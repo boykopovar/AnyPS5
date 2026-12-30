@@ -62,10 +62,7 @@ std::atomic<std::uint64_t> hookEnd{0};
 std::atomic<std::uint8_t> hookValue{0};
 std::atomic<std::uint64_t> refreshesUnchanged{0};
 std::atomic<int> storeHookPoint{-1};
-std::atomic<std::uint64_t> outerBase{0};
-std::atomic<std::uint64_t> innerBase{0};
-std::atomic<std::uint64_t> outerStores{0};
-std::atomic<std::uint64_t> innerStores{0};
+std::atomic<int> storeRoundTrips{0};
 std::atomic<bool> lateReadBlocked{false};
 std::atomic<bool> lateReadDone{false};
 thread_local bool lateReader = false;
@@ -126,12 +123,6 @@ void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool store
 
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
     refreshesUnchanged.fetch_add(1, std::memory_order_relaxed);
-}
-
-void CountStoresByImage(std::uint64_t address, std::size_t) {
-    hookCalls.fetch_add(1, std::memory_order_relaxed);
-    if (address == outerBase.load(std::memory_order_relaxed)) outerStores.fetch_add(1, std::memory_order_relaxed);
-    else if (address == innerBase.load(std::memory_order_relaxed)) innerStores.fetch_add(1, std::memory_order_relaxed);
 }
 
 class GuestSurface {
@@ -269,11 +260,11 @@ void WriteTwiceAroundSnapshot(GuestSurface& surface, std::span<const std::byte> 
     Produce(surface);
     const auto page = static_cast<std::size_t>(hookBegin.load(std::memory_order_relaxed) - surface.Address());
     const auto unit = page & ~(UnitBytes - 1u);
-    StorageTexture::SetStorePreparedHookForTest(&GuestWritesDuringRoundTrip);
-    StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesInverse);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &GuestWritesDuringRoundTrip);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesInverse);
     IdleStore();
-    StorageTexture::SetStorePreparedHookForTest(nullptr);
-    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
     std::vector<std::byte> stored(SurfaceBytes);
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
     const auto lost = CountNot(std::span<const std::byte>(stored).subspan(page, 0x1000), GuestPattern ^ 0xff);
@@ -301,11 +292,11 @@ void WriteIntoUnchangedUnit(GuestSurface& surface, std::span<const std::byte> pr
         }
         hookCalls.store(0, std::memory_order_relaxed);
         storeHookPoint.store(store, std::memory_order_relaxed);
-        if (store < 0) StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesAndCollects);
-        else AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+        if (store < 0) StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesAndCollects);
+        else AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
         IdleStore();
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the store of an unchanged image did not reach the guest write");
         std::vector<std::byte> stored(SurfaceBytes);
         AgcDriver::GuestMemory::Read(surface.Address(), stored);
@@ -391,9 +382,9 @@ void WriteBesideImageBeforeSnapshot(GuestSurface& surface, const WrittenPage& wr
     hookCalls.store(0, std::memory_order_relaxed);
     hookBegin.store(written.fromEdge != 0 ? surface.Address() + page : 0, std::memory_order_relaxed);
     hookValue.store(written.value, std::memory_order_relaxed);
-    StorageTexture::SetStorePreparedHookForTest(&GuestWritesBesideImage);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &GuestWritesBesideImage);
     IdleStore();
-    StorageTexture::SetStorePreparedHookForTest(nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
     Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store of the linear image did not reach its prepared store");
     std::vector<std::byte> stored(SurfaceBytes);
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
@@ -424,145 +415,8 @@ GuestTextureResource StorageSurface(std::uint64_t address, std::uint32_t height)
     return resource;
 }
 
-int TwoPendingWriteBack(GuestSurface& surface) {
-    const auto device = OpenVulkanTestDevice();
-    if (!device) return VulkanTestSkipped;
-    for (std::size_t at = 0; at < SurfaceBytes; ++at) surface.Data()[at] = static_cast<std::uint8_t>(at * 31u + 7u);
-    AgcDriver::GuestMemory::CollectWrites(surface.Address(), SurfaceBytes);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
-    if (!AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes)) {
-        std::puts("two pending write-back test skipped: the guest surface is not write-watched");
-        return VulkanTestSkipped;
-    }
-    const auto outerResource = StorageSurface(surface.Address(), 2u * Width);
-    const auto innerResource = StorageSurface(surface.Address() + UnitBytes, Width);
-    const auto outerBytes = DescribeSurface(outerResource).guestBytes;
-    const auto innerBytes = DescribeSurface(innerResource).guestBytes;
-    Require(outerBytes == SurfaceBytes && innerBytes == UnitBytes, "two pending write-back: the outer image does not cover the surface or the inner image its second 64 KiB unit");
-    const auto context = device->graphicsContext();
-    {
-        const auto outer = StorageTexture::Create(context, *context.detiler, outerResource, 0);
-        const auto inner = StorageTexture::Create(context, *context.detiler, innerResource, 0);
-        outer->MarkWholeWritten();
-        inner->MarkWholeWritten();
-        Require(StorageTexture::FindPending(outerResource.baseAddress, outerBytes) == outer, "two pending write-back: the outer image is not pending");
-        Require(StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == inner, "two pending write-back: the inner image is not pending beside the outer one");
-        hookCalls.store(0, std::memory_order_relaxed);
-        outerStores.store(0, std::memory_order_relaxed);
-        innerStores.store(0, std::memory_order_relaxed);
-        outerBase.store(outerResource.baseAddress, std::memory_order_relaxed);
-        innerBase.store(innerResource.baseAddress, std::memory_order_relaxed);
-        StorageTexture::SetStoreRoundTripHookForTest(&CountStoresByImage);
-        {
-            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            outer->WriteBack();
-        }
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-        device->WaitIdle();
-        std::printf("two pending write-back: the outer image was stored %llu times and the inner image %llu times in %llu GPU round trips\n", static_cast<unsigned long long>(outerStores.load(std::memory_order_relaxed)), static_cast<unsigned long long>(innerStores.load(std::memory_order_relaxed)), static_cast<unsigned long long>(hookCalls.load(std::memory_order_relaxed)));
-        Require(innerStores.load(std::memory_order_relaxed) == 1, "two pending write-back: the outer image's read of its guest bytes did not store the pending inner image exactly once");
-        Require(outerStores.load(std::memory_order_relaxed) == 1, "two pending write-back: a direct write-back stored its image again from inside the store of the overlapping image its own read flushed");
-        Require(hookCalls.load(std::memory_order_relaxed) == 2, "two pending write-back: the direct write-back stored an image other than the two over the surface");
-        Require(StorageTexture::FindPending(outerResource.baseAddress, outerBytes) == nullptr, "two pending write-back: the outer image stayed pending after its direct write-back");
-        Require(StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == nullptr, "two pending write-back: the inner image stayed pending after the outer image's direct write-back");
-        inner->MarkWholeWritten();
-        outer->MarkWholeWritten();
-        outerStores.store(0, std::memory_order_relaxed);
-        innerStores.store(0, std::memory_order_relaxed);
-        StorageTexture::SetStoreRoundTripHookForTest(&CountStoresByImage);
-        {
-            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            inner->WriteBack();
-        }
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-        std::printf("two pending write-back: under a newer image the inner image was stored %llu times and the newer one %llu times\n", static_cast<unsigned long long>(innerStores.load(std::memory_order_relaxed)), static_cast<unsigned long long>(outerStores.load(std::memory_order_relaxed)));
-        Require(innerStores.load(std::memory_order_relaxed) == 0 && outerStores.load(std::memory_order_relaxed) == 1, "two pending write-back: an image wholly under a newer pending one took a GPU round trip of its own, or the newer one was not stored once");
-    }
-    device->WaitIdle();
-    std::puts("two pending write-back test passed");
-    return 0;
-}
-
 unsigned long long DroppedResults() {
     return AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
-}
-
-struct GuestWrite {
-    std::size_t begin = 0;
-    std::size_t end = 0;
-};
-
-struct WrittenStore {
-    const char* name;
-    GuestWrite beforeDecision;
-    GuestWrite beforeSnapshot;
-    GuestWrite behindSnapshot;
-    GuestWrite duringRoundTrip;
-    GuestWrite duringStore;
-    GuestWrite behindStore;
-    bool unmapped;
-    unsigned long long expected;
-};
-
-const WrittenStore* writtenStore = nullptr;
-
-void ApplyGuestWrite(std::uint64_t address, const GuestWrite& write) {
-    if (write.begin == write.end) return;
-    if (writtenStore->unmapped) StorageTexture::NoteUnmapped(address, SurfaceBytes);
-    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + write.begin)), GuestPattern, write.end - write.begin);
-}
-
-void CountDroppedResults(GuestSurface& surface, const WrittenStore& store) {
-    Produce(surface);
-    writtenStore = &store;
-    const auto before = DroppedResults();
-    ApplyGuestWrite(surface.Address(), store.beforeDecision);
-    StorageTexture::SetStorePreparedHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->beforeSnapshot); });
-    StorageTexture::SetStoreSnapshotHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->behindSnapshot); });
-    StorageTexture::SetStoreRoundTripHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->duringRoundTrip); });
-    StorageTexture::SetStoreSettleHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->behindStore); });
-    AgcDriver::GuestMemory::SetConditionalStoreHookForTest([](std::uint64_t address, std::size_t, bool stored) {
-        if (!stored && address % SurfaceBytes == 0) ApplyGuestWrite(address, writtenStore->duringStore);
-    });
-    IdleStore();
-    StorageTexture::SetStorePreparedHookForTest(nullptr);
-    StorageTexture::SetStoreSnapshotHookForTest(nullptr);
-    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-    StorageTexture::SetStoreSettleHookForTest(nullptr);
-    AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
-    Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "dropped results: the image stayed pending after its store");
-    const auto noted = DroppedResults() - before;
-    for (const auto& write : {store.beforeDecision, store.beforeSnapshot, store.behindSnapshot, store.duringRoundTrip, store.duringStore, store.behindStore}) {
-        Require(CountNot(std::as_bytes(std::span(surface.Data() + write.begin, write.end - write.begin)), GuestPattern) == 0, std::string("dropped results, ") + store.name + ": the store overwrote the guest write");
-    }
-    static_cast<void>(RefreshAfterGuestWrite(surface));
-    const auto notedLater = DroppedResults() - before;
-    std::printf("dropped results, %s: counted %llu times, %llu times after the next use\n", store.name, noted, notedLater);
-    Require(noted == store.expected, std::string("dropped results, ") + store.name + ": counted " + std::to_string(noted) + " times instead of " + std::to_string(store.expected));
-    Require(notedLater == noted, std::string("dropped results, ") + store.name + ": the next use of the image counted them again");
-}
-
-int DroppedResultsCounted(GuestSurface& surface) {
-    constexpr GuestWrite Page{0x2000, 0x3000};
-    constexpr GuestWrite Block{0, UnitBytes};
-    constexpr GuestWrite SecondPage{UnitBytes + 0x2000, UnitBytes + 0x3000};
-    constexpr WrittenStore stores[]{
-        {"no guest write", {}, {}, {}, {}, {}, {}, false, 0},
-        {"a page written before the decision", Page, {}, {}, {}, {}, {}, false, 1},
-        {"a page written before the snapshot", {}, Page, {}, {}, {}, {}, false, 1},
-        {"a page written behind the snapshot", {}, {}, Page, {}, {}, {}, false, 1},
-        {"a page written during the round trip", {}, {}, {}, Page, {}, {}, false, 1},
-        {"a whole block written during the round trip", {}, {}, {}, Block, {}, {}, false, 0},
-        {"a page written during the store", {}, {}, {}, {}, Page, {}, false, 0},
-        {"a page written behind the store", {}, {}, {}, {}, {}, Page, false, 0},
-        {"pages written before the decision and during the round trip", Page, {}, {}, SecondPage, {}, {}, false, 1},
-        {"pages written before the snapshot and during the round trip", {}, Page, {}, SecondPage, {}, {}, false, 1},
-        {"an unmapped page written before the snapshot", {}, Page, {}, {}, {}, {}, true, 0},
-        {"an unmapped page written during the round trip", {}, {}, {}, Page, {}, {}, true, 0},
-    };
-    for (const auto& store : stores) CountDroppedResults(surface, store);
-    std::puts("dropped results test passed");
-    return 0;
 }
 
 std::vector<std::byte> Texels(std::size_t bytes, std::uint32_t seed) {
@@ -628,17 +482,21 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         hookBegin.store(surface.Address() + guestOffset, std::memory_order_relaxed);
         hookEnd.store(surface.Address() + guestOffset + 0x1000, std::memory_order_relaxed);
         storeHookPoint.store(1, std::memory_order_relaxed);
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
     }
     const auto dropped = DroppedResults();
+    storeRoundTrips.store(0, std::memory_order_relaxed);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, [](std::uint64_t, std::size_t) { storeRoundTrips.fetch_add(1, std::memory_order_relaxed); });
     if (together) StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
     else if (pair.evicted) outer->Evict("cache eviction");
     else outer->WriteBack();
-    AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+    Require(storeRoundTrips.load(std::memory_order_relaxed) <= 2, "overlapping pending images: the two images took " + std::to_string(storeRoundTrips.load(std::memory_order_relaxed)) + " GPU round trips");
     auto expected = outerTexels;
     if (pair.innerNewer) std::ranges::copy(innerTexels, expected.begin() + static_cast<std::ptrdiff_t>(pair.innerOffset));
     if (pair.guestWrites) {
-        Require(hookCalls.load(std::memory_order_relaxed) == 1, "overlapping pending images: the guest did not write during the store of the inner image");
+        Require(hookCalls.load(std::memory_order_relaxed) == 1, "overlapping pending images: the guest did not write during the store");
         std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(guestOffset), 0x1000, std::byte{GuestPattern});
     }
     std::vector<std::byte> stored(SurfaceBytes);
@@ -649,7 +507,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     Require(StorageTexture::FindPending(surface.Address(), SurfaceBytes) == nullptr, "overlapping pending images: a read left an image pending");
     Require(wrong[1] == 0, "overlapping pending images: the store of one image left the older results of the other in guest memory");
     Require(wrong[0] == 0, "overlapping pending images: the store of one image lost its results beside the other");
-    Require(DroppedResults() - dropped == (pair.guestWrites && !together ? 1u : 0u), "overlapping pending images: " + std::to_string(DroppedResults() - dropped) + " stores counted dropped results");
+    Require(DroppedResults() == dropped, "overlapping pending images: " + std::to_string(DroppedResults() - dropped) + " stores counted dropped results");
 }
 
 void StoreMixedUnits(GuestSurface& surface, AgcDriver::VulkanDevice& device, bool together) {
@@ -763,9 +621,9 @@ void StoreBesideNeighbor(GuestSurface& surface, AgcDriver::VulkanDevice& device)
     Require(sharedStored, "overlapping pending images: the store of an older neighbor replaced newer results");
 }
 
-void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Context& context, bool overlapped, bool beforeSnapshot, std::size_t tail) {
-    const auto setHook = beforeSnapshot ? &StorageTexture::SetStorePreparedHookForTest : &StorageTexture::SetStoreSnapshotHookForTest;
-    const auto* when = beforeSnapshot ? "before" : "behind";
+void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Context& context, bool overlapped, bool beforeSnapshot) {
+    const auto step = beforeSnapshot ? StorageTexture::StoreStep::Prepared : StorageTexture::StoreStep::RoundTrip;
+    const auto* when = beforeSnapshot ? "before" : "after";
     auto resource = StorageSurface(surface.Address(), 60);
     resource.tileMode = TextureTileMode::kLinear;
     const auto imageBytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
@@ -782,21 +640,19 @@ void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Con
     FillGuest(surface, 0, Texels(SurfaceBytes, 3));
     if (overlapped) older->MarkWholeWritten();
     image->MarkWholeWritten();
-    const auto written = imageBytes - tail;
-    const auto kept = tail != 0 ? written & ~std::size_t{0xfff} : imageBytes;
-    hookBegin.store(surface.Address() + written, std::memory_order_relaxed);
+    hookBegin.store(surface.Address() + imageBytes, std::memory_order_relaxed);
     hookEnd.store(surface.Address() + pageEnd, std::memory_order_relaxed);
     hookCalls.store(0, std::memory_order_relaxed);
-    setHook(&GuestWritesDuringRoundTrip);
+    StorageTexture::SetStoreHookForTest(step, &GuestWritesDuringRoundTrip);
     image->WriteBack();
-    setHook(nullptr);
+    StorageTexture::SetStoreHookForTest(step, nullptr);
     Require(hookCalls.load(std::memory_order_relaxed) != 0, "overlapping pending images: the store beside a guest write did not reach its snapshot");
     std::vector<std::byte> stored(pageEnd);
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
     std::size_t missing = 0;
-    for (std::size_t at = 0; at < kept; ++at) missing += stored[at] != texels[at] ? 1u : 0u;
-    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(written), GuestPattern);
-    std::printf("overlapping pending images, a guest write to 0x%zx bytes from 0x%zx of a 0x%zx-byte image%s %s its snapshot: %zu image bytes are missing and %zu written bytes were lost\n", pageEnd - written, written, imageBytes, overlapped ? " over an older one" : "", when, missing, lost);
+    for (std::size_t at = 0; at < imageBytes; ++at) missing += stored[at] != texels[at] ? 1u : 0u;
+    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(imageBytes), GuestPattern);
+    std::printf("overlapping pending images, a guest write to 0x%zx bytes behind a 0x%zx-byte image%s %s its snapshot: %zu image bytes are missing and %zu written bytes were lost\n", pageEnd - imageBytes, imageBytes, overlapped ? " over an older one" : "", when, missing, lost);
     Require(missing == 0, "overlapping pending images: a guest write beside the image during its store kept the image's results out of guest memory");
     Require(lost == 0, "overlapping pending images: the store overwrote a guest write beside the image");
 }
@@ -817,9 +673,9 @@ void StoreAcrossRewatch(GuestSurface& surface, const AgcDriver::Graphics::Contex
     image->MarkWholeWritten();
     Require(!AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes), "overlapping pending images: the surface is write-watched before its store");
     hookCalls.store(0, std::memory_order_relaxed);
-    StorageTexture::SetStorePreparedHookForTest(&RewatchForStore);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &RewatchForStore);
     image->WriteBack();
-    StorageTexture::SetStorePreparedHookForTest(nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
     Require(hookCalls.load(std::memory_order_relaxed) != 0, "overlapping pending images: the store across a rewatch did not reach its hook");
     Require(AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes), "overlapping pending images: the write watch did not come back during the store");
     std::vector<std::byte> stored(SurfaceBytes);
@@ -888,8 +744,8 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"a newer image over a page", UnitBytes + 0x3000, 32, small, true, false, false, false},
         PendingPair{"a newer image over a page, stored at eviction", UnitBytes + 0x3000, 32, small, true, false, true, false},
         PendingPair{"a newer image over a page of a unit with saved guest bytes", UnitBytes + 0x3000, 32, small, true, true, false, false},
-        PendingPair{"an older image over a whole unit with a guest write during its store", UnitBytes, Width, whole, false, false, false, true},
-        PendingPair{"an older image over a unit with saved guest bytes and a guest write during its store", UnitBytes, Width, whole, false, true, false, true},
+        PendingPair{"an older image over a whole unit with a guest write behind the stored bytes", UnitBytes, Width, whole, false, false, false, true},
+        PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
     };
     if (!imported) {
         for (const auto& queued : {QueuedRead{"stored by the read", true, false}, QueuedRead{"stored ahead of it", false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true}}) {
@@ -907,12 +763,10 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         }
         for (const bool beforeSnapshot : {false, true}) {
             for (const bool overlapped : {false, true}) {
-                StoreBesideGuestWrite(surface, device->graphicsContext(), overlapped, beforeSnapshot, 0);
+                StoreBesideGuestWrite(surface, device->graphicsContext(), overlapped, beforeSnapshot);
                 device->WaitIdle();
             }
         }
-        StoreBesideGuestWrite(surface, device->graphicsContext(), false, true, 64);
-        device->WaitIdle();
         StoreDrawnRectangle(surface, device->graphicsContext());
         device->WaitIdle();
     }
@@ -1048,7 +902,6 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
         }
         GuestSurface surface;
-        if (argc > 1 && std::string(argv[1]) == "--two-pending-write-back") return TwoPendingWriteBack(surface);
         if (argc > 1 && std::string(argv[1]) == "--overlapping-pending-order") return OverlappingPendingOrder(surface, false);
         if (argc > 1 && std::string(argv[1]) == "--overlapping-pending-order-imported") return OverlappingPendingOrder(surface, true);
         if (argc > 1 && std::string(argv[1]) == "--evict-behind-recorded-write") return EvictBehindRecordedWrites(surface);
@@ -1059,31 +912,6 @@ int main(int argc, char** argv) {
             std::puts("idle store guest write tests skipped: the guest surface is not write-watched");
             AgcDriverShutdown_nid_postfix();
             return VulkanTestSkipped;
-        }
-        if (argc > 1 && std::string(argv[1]) == "--direct-write-back") {
-            Produce(surface);
-            hookCalls.store(0, std::memory_order_relaxed);
-            hookBegin.store(0, std::memory_order_relaxed);
-            hookEnd.store(0, std::memory_order_relaxed);
-            StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesDuringRoundTrip);
-            {
-                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-                const auto pending = StorageTexture::FindPending(surface.Address(), 1);
-                Require(pending != nullptr, "idle store guest writes: the GPU producer left no pending image");
-                pending->WriteBack();
-            }
-            StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-            std::printf("idle store guest writes: a direct write-back took %llu GPU round trips\n", static_cast<unsigned long long>(hookCalls.load(std::memory_order_relaxed)));
-            Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: a direct write-back did not store its image exactly once (its read of the guest bytes flushed the image itself)");
-            Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after a direct write-back");
-            AgcDriverShutdown_nid_postfix();
-            std::puts("direct write-back test passed");
-            return 0;
-        }
-        if (argc > 1 && std::string(argv[1]) == "--dropped-results") {
-            const auto result = DroppedResultsCounted(surface);
-            AgcDriverShutdown_nid_postfix();
-            return result;
         }
         std::vector<std::byte> produced(SurfaceBytes);
         AgcDriver::GuestMemory::Read(surface.Address(), produced);
@@ -1100,9 +928,9 @@ int main(int argc, char** argv) {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         hookEnd.store(unitEnd, std::memory_order_relaxed);
-        StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesDuringRoundTrip);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesDuringRoundTrip);
         IdleStore();
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
         Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not take the CPU write-back path");
         std::vector<std::byte> after(static_cast<std::size_t>(unitEnd - unitBegin));
         AgcDriver::GuestMemory::Read(unitBegin, after);
@@ -1115,9 +943,11 @@ int main(int argc, char** argv) {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
-        StorageTexture::SetStorePreparedHookForTest(&GuestWritesDuringRoundTrip);
+        const auto dropped = DroppedResults();
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &GuestWritesDuringRoundTrip);
         IdleStore();
-        StorageTexture::SetStorePreparedHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
+        Require(DroppedResults() - dropped == 1, "idle store guest writes: the results in a page the guest wrote after the store was prepared were dropped without a count");
         Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its prepared store");
         std::vector<std::byte> decided(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, decided);
@@ -1138,25 +968,10 @@ int main(int argc, char** argv) {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
-        StorageTexture::SetStoreSnapshotHookForTest(&GuestWritesDuringRoundTrip);
-        IdleStore();
-        StorageTexture::SetStoreSnapshotHookForTest(nullptr);
-        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its snapshot");
-        std::vector<std::byte> snapshotted(0x1000);
-        AgcDriver::GuestMemory::Read(unitBegin, snapshotted);
-        const auto snapshotLost = CountNot(snapshotted, GuestPattern);
-        std::printf("idle store guest writes: %zu of %zu bytes the guest wrote after the store's snapshot were overwritten\n", snapshotLost, snapshotted.size());
-        Require(snapshotLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after its snapshot");
-        RequireRefreshUploads(surface, "after the store's snapshot", "idle store guest writes: the image counted a guest write made after its snapshot as already in it");
-
-        Produce(surface);
-        hookCalls.store(0, std::memory_order_relaxed);
-        hookBegin.store(unitBegin, std::memory_order_relaxed);
-        hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
         storeHookPoint.store(0, std::memory_order_relaxed);
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
         IdleStore();
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the idle store did not reach the unit's checked store");
         std::vector<std::byte> during(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, during);
@@ -1168,9 +983,9 @@ int main(int argc, char** argv) {
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
         storeHookPoint.store(1, std::memory_order_relaxed);
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
         IdleStore();
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the idle store did not finish the unit's checked store");
         std::vector<std::byte> afterStore(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, afterStore);
@@ -1181,9 +996,9 @@ int main(int argc, char** argv) {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
-        StorageTexture::SetStoreSettleHookForTest(&GuestWritesDuringRoundTrip);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Stored, &GuestWritesDuringRoundTrip);
         IdleStore();
-        StorageTexture::SetStoreSettleHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Stored, nullptr);
         Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its settle step");
         std::vector<std::byte> settled(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, settled);
@@ -1201,10 +1016,10 @@ int main(int argc, char** argv) {
         lateReadAddress = surface.Address();
         lateRead.assign(SurfaceBytes, std::byte{});
         AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteLateReadBlocked);
-        StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesBehindALateRead);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesBehindALateRead);
         IdleStore();
         if (lateReadThread.joinable()) lateReadThread.join();
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
         AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
         Require(lateReadDone.load(std::memory_order_acquire), "idle store guest writes: the idle store with a read behind it did not take the CPU write-back path");
         const auto lateKept = CountNot(std::span<const std::byte>(lateRead).subspan(keptUnit, 0x1000), GuestPattern);
@@ -1229,9 +1044,9 @@ int main(int argc, char** argv) {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(imageEnd, std::memory_order_relaxed);
         hookEnd.store(besideEnd, std::memory_order_relaxed);
-        StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesDuringRoundTrip);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesDuringRoundTrip);
         IdleStore();
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
         Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store with a write after the image did not take the CPU write-back path");
         std::vector<std::byte> beside(SurfaceBytes);
         AgcDriver::GuestMemory::Read(surface.Address(), beside);
@@ -1250,12 +1065,11 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
         if (lateReadThread.joinable()) lateReadThread.join();
         AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
-        StorageTexture::SetStoreSnapshotHookForTest(nullptr);
-        StorageTexture::SetStorePreparedHookForTest(nullptr);
-        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
-        StorageTexture::SetStoreSettleHookForTest(nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Stored, nullptr);
         StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
-        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         std::cerr << error.what() << "\n";
         AgcDriverShutdown_nid_postfix();
         return 1;

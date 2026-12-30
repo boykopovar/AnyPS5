@@ -18,6 +18,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -295,6 +296,10 @@ void WriteDuringStore(std::uint64_t, std::size_t) {
     if (const auto address = writtenDuringStore.exchange(0)) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), GuestByte, ReadBytes);
 }
 
+void WriteInsideStore(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (!stored) WriteDuringStore(address, bytes);
+}
+
 void TakeBackDuringStore(std::uint64_t, std::size_t) {
     if (const auto address = takenBackDuringStore.exchange(0)) std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), bytesBeforeStore.data(), ReadBytes);
 }
@@ -303,17 +308,19 @@ enum class TakenBack { Never, BehindTheBytes, BeforeTheRest };
 
 struct LateWrite {
     const char* name;
-    void (*setHook)(void (*)(std::uint64_t, std::size_t));
+    std::optional<StorageTexture::StoreStep> step;
     bool storedBefore;
     TakenBack takenBack;
 };
 
 constexpr LateWrite LateWrites[] = {
-    {"during its round trip", &StorageTexture::SetStoreRoundTripHookForTest, false, TakenBack::Never},
-    {"behind its bytes", &StorageTexture::SetStoreSettleHookForTest, false, TakenBack::Never},
-    {"during its round trip, taken back behind its bytes", &StorageTexture::SetStoreRoundTripHookForTest, false, TakenBack::BehindTheBytes},
-    {"during its round trip, taken back before the rest is stored", &StorageTexture::SetStoreRoundTripHookForTest, false, TakenBack::BeforeTheRest},
-    {"during the round trip of a second one, taken back before the rest is stored", &StorageTexture::SetStoreRoundTripHookForTest, true, TakenBack::BeforeTheRest},
+    {"during its round trip", StorageTexture::StoreStep::RoundTrip, false, TakenBack::Never},
+    {"behind its bytes", StorageTexture::StoreStep::Stored, false, TakenBack::Never},
+    {"during its round trip, taken back behind its bytes", StorageTexture::StoreStep::RoundTrip, false, TakenBack::BehindTheBytes},
+    {"during its round trip, taken back before the rest is stored", StorageTexture::StoreStep::RoundTrip, false, TakenBack::BeforeTheRest},
+    {"while its bytes are written", std::nullopt, false, TakenBack::Never},
+    {"while the bytes of a second one are written", std::nullopt, true, TakenBack::Never},
+    {"during the round trip of a second one, taken back before the rest is stored", StorageTexture::StoreStep::RoundTrip, true, TakenBack::BeforeTheRest},
 };
 
 std::string CheckLateWrite(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape, const LateWrite& late) {
@@ -330,14 +337,16 @@ std::string CheckLateWrite(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, 
     device.WaitIdle();
     std::memcpy(bytesBeforeStore.data(), named, ReadBytes);
     writtenDuringStore.store(image);
-    late.setHook(&WriteDuringStore);
+    if (late.step) StorageTexture::SetStoreHookForTest(*late.step, &WriteDuringStore);
+    else AgcDriver::GuestMemory::SetWriteChangedHookForTest(&WriteInsideStore);
     if (late.takenBack == TakenBack::BehindTheBytes) {
         takenBackDuringStore.store(image);
-        StorageTexture::SetStoreSettleHookForTest(&TakeBackDuringStore);
+        StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Stored, &TakeBackDuringStore);
     }
     StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
-    late.setHook(nullptr);
-    StorageTexture::SetStoreSettleHookForTest(nullptr);
+    if (late.step) StorageTexture::SetStoreHookForTest(*late.step, nullptr);
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Stored, nullptr);
     device.WaitIdle();
     if (writtenDuringStore.exchange(0) != 0) return name + ": the store made no round trip through the CPU";
     if (StorageTexture::FindPending(image, SurfaceBytes) == nullptr) return name + ": the store left no part of the image pending";
