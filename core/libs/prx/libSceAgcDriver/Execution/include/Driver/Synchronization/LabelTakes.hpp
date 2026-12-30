@@ -25,13 +25,15 @@ public:
         return passCounts[slot(queueDword(queue, dword))].load(std::memory_order_relaxed) != 0;
     }
 
-    void Take(std::uint32_t queue, std::uint64_t dword) {
+    bool Take(std::uint32_t queue, std::uint64_t dword) {
         const auto key = queueDword(queue, dword);
         const auto found = entries.find(key);
-        if (found == entries.end() || found->second.passed == 0) return;
+        if (found == entries.end() || found->second.passed == 0) return false;
+        const bool changed = found->second.taken != found->second.passed;
         found->second.taken = found->second.passed;
         found->second.passed = 0;
         passCounts[slot(key)].fetch_sub(1, std::memory_order_relaxed);
+        return changed;
     }
 
     std::uint64_t Taken(std::uint32_t queue, std::uint64_t dword) const {
@@ -39,9 +41,10 @@ public:
         return found == entries.end() ? 0 : found->second.taken;
     }
 
-    void Retire(std::uint32_t queue, std::uint64_t received) {
+    bool Retire(std::uint32_t queue, std::uint64_t received) {
         const auto queued = passes.find(queue);
-        if (queued == passes.end()) return;
+        if (queued == passes.end()) return false;
+        bool changed = false;
         auto& order = queued->second;
         while (!order.empty() && order.front().first <= received) {
             const auto [serial, key] = order.front();
@@ -52,10 +55,14 @@ public:
                 found->second.passed = 0;
                 passCounts[slot(key)].fetch_sub(1, std::memory_order_relaxed);
             }
-            if (found->second.taken == serial) found->second.taken = 0;
+            if (found->second.taken == serial) {
+                found->second.taken = 0;
+                changed = true;
+            }
             if (found->second.passed == 0 && found->second.taken == 0) entries.erase(found);
         }
         if (order.empty()) passes.erase(queued);
+        return changed;
     }
 
     bool Empty() const {
