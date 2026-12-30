@@ -3,8 +3,11 @@
 
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
+#include "RuntimeAbi.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <vector>
+#include <limits>
 #include <optional>
 #include <memory>
 #include <array>
@@ -16,6 +19,10 @@
 namespace AgcDriver::Pm4 {
 
 constexpr std::size_t GdsBytes = 0x10000;
+constexpr std::size_t GdsOrderedTurnOffset = GdsBytes;
+constexpr std::size_t GdsOrderedTimeoutsOffset = GdsBytes + sizeof(std::uint32_t);
+constexpr std::size_t GdsBindingBytes = GdsBytes + ShaderRecompiler::RuntimeAbi::GdsMetadataDwords * sizeof(std::uint32_t);
+constexpr std::size_t GdsAllocationBytes = (GdsBindingBytes + 0xffffu) & ~std::size_t{0xffffu};
 std::uint64_t GdsAddress();
 void RequestImportableGds(bool requested);
 bool ImportableGdsRequested();
@@ -75,6 +82,9 @@ struct DrawParameters {
         std::uint32_t InstanceDwordOffset() const { return recordBytes == 20 ? 16u : 12u; }
     };
     std::optional<IndirectDraw> indirect;
+    std::uint32_t indexLimit = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t GuestIndexCount() const { return std::min(indexCount, indexLimit); }
+    std::uint32_t PatchIndexCount(std::uint32_t controlPoints) const { return indexCount % controlPoints == 0 ? indexCount : GuestIndexCount(); }
 };
 
 // One indirect draw record as the CP reads it (firstVertexOrIndex is startVertex for the

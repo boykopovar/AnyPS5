@@ -491,6 +491,61 @@ void CheckExplicitBackup() {
     Check(Snapshot(live) == original, "restoring the explicit backup restores the original files and metadata");
 }
 
+void CheckPlayerSlots() {
+    constexpr int first = 0x10000000;
+    constexpr int second = first + 1;
+    SceSaveDataDirName name{"shared-slot"};
+    const auto search = [&](int user, const char* expected) {
+        SaveDataDirNameSearchCond cond{};
+        cond.user_id = user;
+        cond.dir_name = &name;
+        SceSaveDataDirName found{};
+        SaveDataParam param{};
+        SaveDataDirNameSearchResult result{};
+        result.dir_names = &found;
+        result.dir_names_num = 1;
+        result.params = &param;
+        Check(sceSaveDataDirNameSearch(&cond, &result) == 0, "search a player's slots");
+        if (!expected) Check(result.hit_num == 0, "the other player's slot is absent");
+        else Check(result.hit_num == 1 && result.set_num == 1 && std::strcmp(found.data, name.data) == 0 &&
+                   std::strcmp(param.title, expected) == 0, "each player sees their own slot and metadata");
+    };
+    for (int user : {first, second}) {
+        search(user, nullptr);
+        SaveDataMount3 mount{};
+        mount.user_id = user;
+        mount.dir_name = &name;
+        mount.mount_mode = MountReadWrite | MountCreate2;
+        mount.blocks = 96;
+        SaveDataMountResult result{};
+        if (sceSaveDataMount3(&mount, &result) != 0) {
+            Check(false, "create a player slot");
+            return;
+        }
+        Check(result.mount_status == 1, "same slot name starts a new save for each player");
+        const char* title = user == first ? "one" : "two";
+        Check(sceSaveDataSetParam(&result.mount_point, 1, title, 4) == 0, "write player metadata");
+        Check(sceSaveDataUmountWithBackup(&result.mount_point) == 0, "back up the player's slot");
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.error_code == 0 && event.user_id == user &&
+              std::strcmp(event.dir_name.data, name.data) == 0, "the backup event keeps the original slot name");
+    }
+    search(first, "one");
+    search(second, "two");
+    SaveDataDelete del{};
+    del.user_id = second;
+    del.dir_name = &name;
+    Check(sceSaveDataDelete(&del) == 0, "delete the second player's slot");
+    search(second, nullptr);
+    SaveDataRestoreBackupData restore{};
+    restore.user_id = first;
+    restore.dir_name = &name;
+    Check(sceSaveDataRestoreBackupData(&restore) == 0, "the first player's backup survives");
+    search(first, "one");
+    del.user_id = first;
+    Check(sceSaveDataDelete(&del) == 0, "remove the first player's slot");
+}
+
 void CheckBackups() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     std::filesystem::create_directories(paramJson.parent_path());
@@ -1522,6 +1577,7 @@ int main() {
     CheckEquivalentMounts();
     CheckInvalidNamesAreRejected();
     CheckBackups();
+    CheckPlayerSlots();
     CheckExplicitBackup();
     CheckCorruptBackups();
     CheckStagedRestore();

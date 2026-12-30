@@ -198,7 +198,7 @@ void testReopenUnrelated() {
     LibcRunShutdown_nid_postfix();
 }
 
-void testReopenMemoryWait(bool overlaps) {
+void testReopenMemoryWait(bool overlaps, bool chained = false) {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     const auto oldConfig = VideoOutDriver::Get().GetConfig(handle);
     std::uintptr_t oldLabels = 0;
@@ -211,7 +211,9 @@ void testReopenMemoryWait(bool overlaps) {
     const auto high = static_cast<std::uint32_t>(address >> 32u);
     std::array<std::uint32_t, 9> wait64{0xc0079300u, 0x13u, low, high, 1u, 0u, 0xffffffffu, 0xffffffffu, 0x19u};
     std::array<std::uint32_t, 7> wait32{0xc0053c00u, 0x13u, low, high, 1u, 0xffffffffu, 0x19u};
-    Packet packet{overlaps ? wait64.data() : wait32.data(), overlaps ? 9u : 7u, 0, {}};
+    const auto target = reinterpret_cast<std::uint64_t>(wait32.data());
+    std::array<std::uint32_t, 4> chain{0xc0023f00u, static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(target >> 32u), 7u | 1u << 20u};
+    Packet packet{chained ? chain.data() : overlaps ? wait64.data() : wait32.data(), chained ? 4u : overlaps ? 9u : 7u, 0, {}};
     check(sceAgcDriverSubmitDcb(&packet) == 0, "memory wait was not submitted");
 
     const auto release = [&] {
@@ -307,7 +309,10 @@ void testPs4Buffers() {
     ps5.pitch_in_pixel = 64;
     ps5.pixel_format = 0x8000000000000000ull;
     check(expectFailure([&] { sceVideoOutRegisterBuffers2(handle, 3, 5, &second, 1, &ps5, 0, nullptr); }).find("64 KiB alignment") != std::string::npos, "a PS5 buffer was accepted at 4 KiB alignment");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "flip rate 3 was refused before PS4 buffers were registered");
     check(sceVideoOutRegisterBuffers(handle, 0, pair, 2, &attribute) == 0, "the first PS4 set index is not 0");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "registering PS4 buffers changed the range of the flip rate");
+    check(sceVideoOutSetFlipRate(handle, 0) == 0, "flip rate 0 was refused after PS4 buffers were registered");
     void* const third[1] = {storage.data() + 49152};
     auto neighbour = attribute;
     neighbour.width = 48;
@@ -630,6 +635,8 @@ void testUnregisteredBuffer() {
     check(sceVideoOutUnregisterBuffers(handle, -1) == VIDEO_OUT_ERROR_INVALID_VALUE, "a negative set was unregistered");
     check(sceVideoOutUnregisterBuffers(handle, 1) == VIDEO_OUT_ERROR_INVALID_VALUE, "an unused set was unregistered");
     check(sceVideoOutUnregisterBuffers(handle, 0) == 0, "buffer unregistration failed");
+    ReachedFlipsWait_nid_no_patch(cfg, 0)->Wait();
+    check(expectFailure([&] { static_cast<void>(ReachedFlipsWait_nid_no_patch(cfg, 1)); }).find("never registered") != std::string::npos, "a wait for the reached flips of a buffer that was never registered was accepted");
     VideoOutBufferAttribute2 changed = attribute;
     changed.width = 32;
     for (const int set : {0, 3, 4, 100, -1}) {
@@ -2048,6 +2055,7 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "labels_main") testLabels(false);
         else if (argc == 2 && std::string(argv[1]) == "reopen_unrelated") testReopenUnrelated();
         else if (argc == 2 && std::string(argv[1]) == "reopen_wait_unrelated") testReopenMemoryWait(false);
+        else if (argc == 2 && std::string(argv[1]) == "reopen_wait_chained") testReopenMemoryWait(false, true);
         else if (argc == 2 && std::string(argv[1]) == "reopen_wait_label") testReopenMemoryWait(true);
         else if (argc == 2 && std::string(argv[1]) == "onedevice") testOneDevice();
         else if (argc == 2 && std::string(argv[1]) == "unopened") testUnopenedEventRegistration();

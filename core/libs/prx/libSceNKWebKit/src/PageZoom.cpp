@@ -4,14 +4,30 @@
 
 extern "C" {
 
+double APS5_VABI WKPageGetBackingScaleFactor(const void* pageRef) {
+    const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    return page->customDeviceScaleFactor.value_or(1.0f);
+}
+
 double APS5_VABI WKPageGetPageZoomFactor(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     return page->pageZoomFactor;
 }
 
+double APS5_VABI WKPageGetScaleFactor(const void* pageRef) {
+    const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    return page->pageScaleFactor;
+}
+
 double APS5_VABI WKPageGetTextZoomFactor(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     return page->textZoomFactor;
+}
+
+void APS5_VABI WKPageSetCustomBackingScaleFactor(const void* pageRef, double customScaleFactor) {
+    auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const auto scaleFactor = static_cast<float>(customScaleFactor);
+    page->customDeviceScaleFactor = scaleFactor != 0.0f ? std::optional(scaleFactor) : std::nullopt;
 }
 
 void APS5_VABI WKPageSetPageAndTextZoomFactors(const void* pageRef, double pageZoomFactor, double textZoomFactor) {
@@ -33,7 +49,7 @@ void APS5_VABI WKPageSetTextZoomFactor(const void* pageRef, double zoomFactor) {
 
 bool APS5_VABI WKPageSupportsTextZoom(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
-    return page->supportsTextZoom;
+    return page->mainFrame && !page->mainFrame->isDisplayingStandaloneImageDocument;
 }
 
 double APS5_VABI WKBundlePageGetPageZoomFactor(const void* pageRef) {
