@@ -1385,6 +1385,7 @@ int main() try {
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckRecordedOptionalTarget("laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle);
+    CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);
     CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);

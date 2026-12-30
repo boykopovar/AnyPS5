@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -73,6 +76,32 @@ int main() {
     Require(mkdir_nid_postfix((root + "/source").c_str(), 0755) == 0, "mkdir source again failed");
     Require(renameat_nid_postfix(directory, "source", directory, "target") == -1 && *__error_nid_postfix() == 66,
         "renameat over a directory with entries must return ENOTEMPTY");
+
+#ifdef _WIN32
+    Require(mkdir_nid_postfix((root + "/empty").c_str(), 0755) == 0, "mkdir empty failed");
+    const auto countEntries = [&root] {
+        return std::distance(std::filesystem::directory_iterator(root), std::filesystem::directory_iterator{});
+    };
+    const auto before = countEntries();
+    const HANDLE blocker = CreateFileW(std::filesystem::path(root + "/source").c_str(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    Require(blocker != INVALID_HANDLE_VALUE, "hold the source directory failed");
+    Require(renameat_nid_postfix(directory, "source", directory, "empty") == -1, "renameat of a held directory succeeded");
+    Require(std::filesystem::is_directory(root + "/empty"), "a failed renameat removed the destination directory");
+    CloseHandle(blocker);
+    Write(root + "/source/item", "own");
+    const int inside = open_nid_postfix((root + "/source/item").c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Require(inside >= 0, "open a file of the source failed");
+    if (renameat_nid_postfix(directory, "source", directory, "empty") != 0) {
+        Require(std::filesystem::is_directory(root + "/empty") && std::filesystem::is_directory(root + "/source"), "a refused renameat lost a directory");
+        Require(countEntries() == before, "a refused renameat left another entry behind");
+        Require(close_nid_postfix(inside) == 0, "close the file of the source failed");
+        Require(renameat_nid_postfix(directory, "source", directory, "empty") == 0, "renameat after the release failed");
+    } else {
+        Require(close_nid_postfix(inside) == 0, "close the file of the source failed");
+    }
+    Require(ReadPath(root + "/empty/item") == "own" && countEntries() == before - 1, "renameat after the release lost the contents");
+#endif
 
     Require(close_nid_postfix(directory) == 0, "close root failed");
     std::error_code error;

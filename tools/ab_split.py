@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 DESCRIPTION = """Per-phase means of an in-run A/B (APS5_AB) log. The driver prints "[ab] phase <arm> <k> begins at present
@@ -40,7 +41,7 @@ KINDS = (("present", re.compile(r"\[present\] \d+ presents")), ("gputime", re.co
 
 
 def finite(value):
-    if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, (float, Decimal)) and not math.isfinite(value):
         raise ValueError("non-finite A/B statistic")
     if isinstance(value, dict):
         for item in value.values():
@@ -114,9 +115,13 @@ def read_log(lines):
             raise ValueError(f"line {line_number}: profiling output dropped chunks; A/B phase boundaries and measurements may be incomplete")
         if not text.startswith(("[ab]", "[present]", "[gputime]", "[draw]", "[syncwait]", "[frame-replay] pass ")):
             continue
-        ran = REPLAY_PASS.fullmatch(text.rstrip())
-        if ran is not None:
-            index, start, end = int(ran[1]), finite(float(ran[2])), finite(float(ran[3]))
+        if text.startswith("[frame-replay] pass "):
+            ran = REPLAY_PASS.fullmatch(text.rstrip())
+            if ran is None:
+                raise ValueError(f"line {line_number}: invalid replay pass marker")
+            index, start, end = int(ran[1]), finite(Decimal(ran[2])), finite(Decimal(ran[3]))
+            if end < start:
+                raise ValueError(f"line {line_number}: replay pass {index} ended before it started")
             if last_pass is not None:
                 if index != last_pass["index"] + 1 or start < last_pass["end"]:
                     raise ValueError(f"line {line_number}: replay pass {index} does not follow pass {last_pass['index']}")
@@ -129,8 +134,6 @@ def read_log(lines):
                 settled_phase["breaks"].append(None)
             passes_seen += 1
             continue
-        if text.startswith("[frame-replay] pass "):
-            continue
         if text.startswith("[ab] in-run A/B:"):
             if config is not None or phases:
                 raise ValueError("multiple A/B runs in one log; split the captures before comparing phases")
@@ -141,7 +144,7 @@ def read_log(lines):
             if marker is None or (marker[3] == "settled" and marker[6] is not None):
                 raise ValueError(f"line {line_number}: invalid A/B phase marker")
             kind, raw_index, event, raw_present, raw_seconds, _ = marker.groups()
-            index, present, seconds = int(raw_index), int(raw_present), finite(float(raw_seconds))
+            index, present, seconds = int(raw_index), int(raw_present), finite(Decimal(raw_seconds))
             point = (present, seconds)
 
             if event == "begins":
@@ -204,9 +207,10 @@ def weighted(rows, value, weight):
 def metrics(phase, programs, classes):
     out = {}
     if phase["settled"] is not None and phase["end"] is not None and phase["end"][1] > phase["settled"][1] and None not in phase["breaks"]:
-        presents, seconds = phase["end"][0] - phase["settled"][0], phase["end"][1] - phase["settled"][1] - finite_sum(phase["breaks"])
+        presents = phase["end"][0] - phase["settled"][0]
+        seconds = float(phase["end"][1] - phase["settled"][1] - finite_sum(phase["breaks"]))
         if seconds <= 0:
-            raise ValueError(f"the breaks between replay passes are longer than phase {phase['kind']} {phase['index']}")
+            raise ValueError(f"the breaks between replay passes are as long as or longer than phase {phase['kind']} {phase['index']}")
         out["presents/10s"] = presents / seconds * 10
         if presents > 0:
             out["frame ms"] = seconds / presents * 1000

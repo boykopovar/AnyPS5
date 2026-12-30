@@ -127,6 +127,7 @@ static void CheckTypes() {
     table.onZeroShared(NewCountingState(0));
     REQUIRE(deletes == 1);
     LibcxxAssocSubState* state = NewCountingState(0);
+    REQUIRE(FutureErrorCode([&] { _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix(state); }) == 3);
     REQUIRE(FutureErrorCode([&] { table.execute(state); }) == 3);
     table.deleteObject(state);
     REQUIRE(deletes == 1);
@@ -164,6 +165,7 @@ static void CheckFutureError() {
     std::memset(&object, 0xcd, sizeof(object));
     _ZNSt3__112future_errorC1ENS_10error_codeE_nid_postfix(&object, {3, 0, _ZNSt3__115future_categoryEv_nid_postfix()});
     REQUIRE(TypeOf(object.base.vtable) == &_ZTINSt3__112future_errorE_nid_postfix);
+    REQUIRE(object.base.vtable == &_ZTVNSt3__112future_errorE_nid_postfix.destroy && _ZTVNSt3__112future_errorE_nid_postfix.offset == 0);
     REQUIRE(WhatOf(&object) == NoStateText && object.code.value == 3);
     _ZNSt3__112future_errorD1Ev_nid_postfix(&object);
     REQUIRE(object.base.message == nullptr);
@@ -334,6 +336,90 @@ static void CheckDeferred() {
     _ZNSt3__17promiseIvED1Ev_nid_postfix(&promise);
 }
 
+static void CheckGet() {
+    LibcxxPromiseVoid promise {};
+    promise.state = NewCountingState(0);
+    LibcxxAssocSubState* state = promise.state;
+    LibcxxFutureVoid future {};
+    _ZNSt3__17promiseIvE10get_futureEv_nid_postfix(&future, &promise);
+    std::atomic<bool> set {false};
+    const auto waiting = [state] {
+        REQUIRE(pthread_mutex_lock_nid_postfix(&state->mutex) == 0);
+        const bool entered = state->condition != nullptr;
+        REQUIRE(pthread_mutex_unlock_nid_postfix(&state->mutex) == 0);
+        return entered;
+    };
+    REQUIRE(!waiting());
+    std::thread worker([&] {
+        while (!waiting()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        set.store(true);
+        _ZNSt3__17promiseIvE9set_valueEv_nid_postfix(&promise);
+    });
+    _ZNSt3__16futureIvE3getEv_nid_postfix(&future);
+    REQUIRE(set.load() && !future.state);
+    worker.join();
+    deletes = 0;
+    REQUIRE(state->sharedOwners == 0);
+    REQUIRE(pthread_mutex_trylock_nid_postfix(&state->mutex) == 0);
+    REQUIRE(pthread_mutex_unlock_nid_postfix(&state->mutex) == 0);
+    _ZNSt3__17promiseIvED1Ev_nid_postfix(&promise);
+    REQUIRE(deletes == 1);
+
+    promise.state = NewCountingState(0);
+    _ZNSt3__17promiseIvE10get_futureEv_nid_postfix(&future, &promise);
+    state = promise.state;
+    void* object = __cxa_allocate_exception_nid_postfix(sizeof(int));
+    *static_cast<int*>(object) = 43;
+    __cxa_init_primary_exception_nid_postfix(object, const_cast<std::type_info*>(&typeid(int)), nullptr);
+    GuestLibcxxExceptionPointer owner {};
+    REQUIRE(_ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(&owner, object) == &owner && owner.object == object);
+    const auto references = [&] { return LibcException::AllocationOf(LibcException::FromObject(object))->references.load(); };
+    REQUIRE(references() == 1);
+    _ZNSt3__17promiseIvE13set_exceptionESt13exception_ptr_nid_postfix(&promise, &owner);
+    int copied = 0;
+    try { _ZNSt3__117__assoc_sub_state4copyEv_nid_postfix(state); }
+    catch (int value) { copied = value; }
+    REQUIRE(copied == 43 && references() == 2 && state->sharedOwners == 1);
+    REQUIRE(pthread_mutex_trylock_nid_postfix(&state->mutex) == 0);
+    REQUIRE(pthread_mutex_unlock_nid_postfix(&state->mutex) == 0);
+    _ZNSt3__17promiseIvED1Ev_nid_postfix(&promise);
+    deletes = 0;
+    int got = 0;
+    try { _ZNSt3__16futureIvE3getEv_nid_postfix(&future); }
+    catch (int value) { got = value; }
+    REQUIRE(got == 43 && deletes == 1 && !future.state && references() == 1);
+    _ZNSt13exception_ptrD1Ev_nid_postfix(&owner);
+
+    bool rejected = false;
+    try { _ZNSt3__16futureIvE3getEv_nid_postfix(&future); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    REQUIRE(rejected);
+}
+
+static void CheckGetDeferred() {
+    LibcxxFutureVoid future {};
+    future.state = NewCountingState(8);
+    executes = 0;
+    deletes = 0;
+    _ZNSt3__16futureIvE3getEv_nid_postfix(&future);
+    REQUIRE(executes == 1 && deletes == 1 && !future.state);
+}
+
+static void CheckSharedFuture() {
+    LibcxxFutureVoid first {NewCountingState(0)};
+    const LibcxxFutureVoid second = first;
+    first.state->sharedOwners = 1;
+    deletes = 0;
+    _ZNSt3__113shared_futureIvED1Ev_nid_postfix(&first);
+    REQUIRE(deletes == 0 && second.state->sharedOwners == 0);
+    LibcxxFutureVoid last = second;
+    _ZNSt3__113shared_futureIvED1Ev_nid_postfix(&last);
+    REQUIRE(deletes == 1);
+    LibcxxFutureVoid none {nullptr};
+    _ZNSt3__113shared_futureIvED1Ev_nid_postfix(&none);
+    REQUIRE(deletes == 1);
+}
+
 int main() {
     const std::array<void*, 10> api {};
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -345,6 +431,9 @@ int main() {
     CheckBrokenPromise();
     CheckNoState();
     CheckDeferred();
+    CheckGet();
+    CheckGetDeferred();
+    CheckSharedFuture();
     std::puts("libc++ promise<void>, future<void> and __assoc_sub_state checks passed");
     return 0;
 }

@@ -71,13 +71,20 @@ struct CmapCacheEntry {
     FT_UInt glyphIndex = 0;
 };
 
-struct GlyphMetricsCacheEntry {
-    bool valid = false;
+struct GlyphMetricsKey {
     bool useCachedStyle = false;
     std::uint32_t code = 0;
     FT_F26Dot6 charW = 0;
     FT_F26Dot6 charH = 0;
+    FT_UInt dpiX = 72;
+    FT_UInt dpiY = 72;
     std::uint32_t slantBits = 0;
+    bool operator==(const GlyphMetricsKey&) const = default;
+};
+
+struct GlyphMetricsCacheEntry {
+    bool valid = false;
+    GlyphMetricsKey key{};
     FontGlyphMetrics metrics{};
 };
 
@@ -185,8 +192,8 @@ FT_Face FaceForCode(FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
 FT_Face FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
 int SetStateFaceCharSize(FontState& state, FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 charH, FT_UInt dpiX, FT_UInt dpiY, FT_F26Dot6* usedW = nullptr, FT_F26Dot6* usedH = nullptr);
 void InvalidateStateFaceSizeCache(FontState& state, FT_Face face);
-bool LookupGlyphMetrics(const FontState& state, std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle, FontGlyphMetrics* metrics);
-void StoreGlyphMetrics(FontState& state, std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle, const FontGlyphMetrics& metrics);
+bool LookupGlyphMetrics(const FontState& state, const GlyphMetricsKey& key, FontGlyphMetrics* metrics);
+void StoreGlyphMetrics(FontState& state, const GlyphMetricsKey& key, const FontGlyphMetrics& metrics);
 const RenderedGlyphCacheEntry* FindRenderedGlyph(const FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY);
 RenderedGlyphCacheEntry& AcquireRenderedGlyphSlot(FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY);
 
@@ -212,9 +219,9 @@ int StyleStateGetSlantRatio(const StyleStateBlock* style, float* slantRatio);
 int StyleStateSetWeightScale(StyleStateBlock* style, float weightXScale, float weightYScale);
 int StyleStateGetWeightScale(const StyleStateBlock* style, float* weightXScale, float* weightYScale, std::uint32_t* mode);
 bool ValidStyleFrame(const FontStyleFrame* frame);
-const FontStyleFrame* SurfaceStyleFrame(const FontRenderSurface* surface);
-const StyleStateBlock* ApplyStyleFrame(const StyleStateBlock* base, const FontStyleFrame* frame, StyleStateBlock& temporary);
-int RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const StyleStateBlock* style, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result);
+bool ReadStyleFramePrefix(const FontStyleFrame* frame, FontStyleFrame& out);
+void ApplyStyleFrameCopy(const StyleStateBlock* base, const FontStyleFrame& frame, StyleStateBlock& temporary);
+int RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const StyleStateBlock* style, const FontRenderSurface& surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result);
 
 std::uint8_t CachedStyleCacheFlags(const CachedStyle& style);
 void CachedStyleSetCacheFlags(CachedStyle& style, std::uint8_t flags);

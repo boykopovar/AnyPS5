@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -16,6 +17,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -34,6 +36,7 @@ constexpr std::uint32_t OutputLane = 64;
 constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::size_t SmallBlockBytes = 65536;
 constexpr std::size_t LargeBlockBytes = std::size_t{32} << 20u;
+constexpr std::size_t BudgetBlockBytes = std::size_t{64} << 20u;
 
 std::size_t BlockBytes = SmallBlockBytes;
 constexpr std::uint32_t PromoteAfter = 8;
@@ -129,6 +132,17 @@ void StoreAfterStamp(std::uint64_t begin, std::uint64_t end, bool copied) {
     RacedStores.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Budget(std::uint64_t fitting) {
+    for (std::uint64_t block = 1; block <= fitting + 1; ++block) {
+        Data = NewBlock();
+        SetInputs(100);
+        const auto name = "block " + std::to_string(block);
+        for (std::uint32_t build = 1; build <= PromoteAfter; ++build) Build(100, name + ", build " + std::to_string(build) + " before promotion");
+        const auto counts = Build(100, name + ", the promoting build");
+        check(counts.resident == std::min(block, fitting) && counts.promoted == (block <= fitting ? 1u : 0u), name + " of 64 MiB left " + std::to_string(counts.resident) + " resident ranges with " + std::to_string(counts.promoted) + " promoted, but the budget has room for " + std::to_string(fitting));
+    }
+}
+
 std::atomic<std::uint32_t> SkippedStores = 0;
 
 void StoreAfterSkip(std::uint64_t begin, std::uint64_t end, bool copied) {
@@ -151,8 +165,11 @@ void StoreUncollected(std::uint64_t begin, std::uint64_t end, bool copied) {
 int main(int argc, char** argv) {
     try {
         const bool large = argc == 2 && std::string(argv[1]) == "--large";
+        const std::uint64_t budgetBlocks = argc == 3 && std::string(argv[1]) == "--budget" ? std::strtoull(argv[2], nullptr, 10) : 0;
         if (large) BlockBytes = LargeBlockBytes;
+        if (budgetBlocks != 0) BlockBytes = BudgetBlockBytes;
         bool discrete = false;
+        std::uint64_t deviceLocal = 0;
 #ifdef _WIN32
         _putenv_s("APS5_NO_ADAPTIVE_STAGING", "1");
         _putenv_s("APS5_NO_RESOURCE_CACHE", "1");
@@ -168,13 +185,30 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
             discrete = probe->graphicsContext().memoryPolicy.residentOnlyStaging;
+            const auto memory = probe->graphicsContext().BudgetMemory();
+            if (const auto heap = AgcDriver::Graphics::LargestDeviceLocalHeap(memory)) deviceLocal = memory.memoryHeaps[*heap].size;
         }
         if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoResidentRanges)) {
             std::puts("skipped, resident ranges are disabled: resident ranges not tested");
             return VulkanTestSkipped;
         }
 
+        if (budgetBlocks != 0 && !discrete) {
+            std::puts("skipped, the device has no separate VRAM: the resident budget not tested");
+            return VulkanTestSkipped;
+        }
+        if (budgetBlocks != 0 && deviceLocal / 16u < budgetBlocks * BlockBytes) {
+            std::puts("skipped, the GPU has too little VRAM: the resident budget not tested");
+            return VulkanTestSkipped;
+        }
+
         Register(CopySelfCode.data(), sizeof(CopySelfCode));
+        if (budgetBlocks != 0) {
+            Budget(budgetBlocks);
+            LibcRunShutdown_nid_postfix();
+            std::puts("resident ranges budget tests passed");
+            return 0;
+        }
         Data = NewBlock();
 
         SetInputs(100);
@@ -253,8 +287,9 @@ int main(int argc, char** argv) {
         SetInputs(400);
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(Data), BlockBytes);
         counts = Build(400, "the build after the pages were forgotten");
-        check(counts.skipped == 0 && counts.promoted == 1 && counts.copied == 1, "the build after ForgetPages reported skipped " + std::to_string(counts.skipped) + ", promoted " + std::to_string(counts.promoted) + ", copied " + std::to_string(counts.copied) + ", expected 0 / 1 / 1");
-        std::puts("resident ranges: forgetting the range's pages dropped the resident copy");
+        const bool deferred = large && AgcDriver::Graphics::ResidentDeferEnabled();
+        check(counts.skipped == 0 && counts.promoted == (deferred ? 0u : 1u) && counts.copied == 1, "the build after ForgetPages reported skipped " + std::to_string(counts.skipped) + ", promoted " + std::to_string(counts.promoted) + ", copied " + std::to_string(counts.copied) + (deferred ? ", expected 0 / 0 / 1" : ", expected 0 / 1 / 1"));
+        std::puts(deferred ? "resident ranges: forgetting the range's pages copied it into its deferred buffer again" : "resident ranges: forgetting the range's pages dropped the resident copy");
 
         LibcRunShutdown_nid_postfix();
         counts = AgcDriver::Graphics::ResidentCounts();
