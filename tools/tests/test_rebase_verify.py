@@ -1554,6 +1554,18 @@ class BinaryRebase(unittest.TestCase):
 
 
 class DefaultOntoTests(unittest.TestCase):
+    def test_missing_component_before_parent_is_not_resolved_away(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            run_git(root, "init", "-q", "-b", "feature")
+            missing = root / "missing" / ".."
+            with self.assertRaises(ValueError) as raised:
+                rebase_verify.default_onto(missing)
+            message = str(raised.exception)
+            self.assertIn(str(missing), message)
+            self.assertNotIn("no base branch found", message)
+
     def test_missing_default_base_names_the_repository(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

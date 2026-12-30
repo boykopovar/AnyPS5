@@ -23,7 +23,18 @@ def git(root, *arguments, raw=False):
 def default_onto(root, name=None):
     if name:
         return name
-    location = Path(root).resolve()
+    original = Path(root)
+    current = Path.cwd()
+    for index, part in enumerate(original.parts):
+        if index == 0 and original.anchor:
+            current = Path(original.anchor)
+        elif part == "..":
+            current = current.parent
+        elif part not in ("", "."):
+            current = current / part
+            if not current.is_dir():
+                raise ValueError(f"{original}: repository directory does not exist")
+    location = original.resolve()
     for candidate in CANDIDATES:
         found = subprocess.run(["git", "-C", str(location), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
                                capture_output=True, encoding="utf-8", errors="replace")
