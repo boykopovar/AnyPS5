@@ -1032,7 +1032,10 @@ def heading_text(title):
     literals = []
 
     def literal(match):
-        literals.append(match["escaped"] or match["code"] or match["autolink"] or html.unescape(match["entity"] or ""))
+        code = match["code"]
+        if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
+            code = code[1:-1]
+        literals.append(match["escaped"] or code or match["autolink"] or html.unescape(match["entity"] or ""))
         return f"\ue000{len(literals) - 1}\ue001"
 
     title = drop_underscore_emphasis(MARKDOWN_LINK.sub(r"[\1]", HEADING_LITERAL.sub(literal, title)))

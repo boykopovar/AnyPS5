@@ -87,6 +87,12 @@ class HeadingAnchorTests(unittest.TestCase):
         self.assertEqual(feature("heading_anchors")(text),
                          {"press-enter-now", "change-ctype-widen", "vectorint--amp", "a--b--c", "httpsexampletesta", "setup"})
 
+    def test_heading_code_padding(self):
+        text = ("## Use ` foo_bar ` now\n\n## Use `foo_bar` now\n\n## Use `` `key` `` now\n\n"
+                "## Use `  padded  ` now\n\n## Use `  ` now\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"use-foo_bar-now", "use-foo_bar-now-1", "use-key-now", "use--padded--now", "use----now"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})
