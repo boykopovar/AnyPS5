@@ -64,6 +64,7 @@ test('setting diagnostics keep the rejected name and action verbatim', () => {
     const name = 'LeftStickDeadzone and RightStickDeadzone';
     const [setting] = validateSettings([{name, value: '10'}]).errors;
     const [action] = parseIni('ToggleActions = Cross and Circle').errors;
+    assert.equal(diagnostic('sv', setting.message), `${name}: okänd inmatningsinställning.`);
     for (const {code} of locales) {
         assert.ok(diagnostic(code, action.message).includes('Cross and Circle'), code);
         assert.ok(diagnostic(code, setting.message).includes(name), code);
@@ -88,6 +89,42 @@ test('setting errors translate the complete range or keep the English fallback',
     assert.equal(diagnostic('sv', sensitivity.message), 'MouseSensitivity måste vara ett tal större än 0 och högst 10.');
     const [settings] = validateSettings(null).errors;
     for (const code of ['ar-EG', 'pt-BR', 'sv']) assert.equal(diagnostic(code, settings.message), settings.message);
+});
+
+test('Swedish setting errors distinguish whole percentages, numeric ranges and duplicate settings', () => {
+    const {errors} = parseIni([
+        'LeftStickDeadzone = 80.5', 'RightStickSaturation = 80.5', 'rightsticksaturation = 90',
+        'LeftStickSaturation = 49.9', 'StickModifierScale = 0.04'
+    ].join('\n'));
+    assert.deepEqual(errors.map(({line, message}) => translate('sv', 'line', {line, message: diagnostic('sv', message)})), [
+        'Rad 1: LeftStickDeadzone måste anges i hela procent från 0 till 90.',
+        'Rad 3: RightStickSaturation anges mer än en gång.',
+        'Rad 4: LeftStickSaturation måste vara ett tal från 50 till 100.',
+        'Rad 5: StickModifierScale måste vara ett tal från 0.05 till 1.'
+    ]);
+});
+
+test('stick target errors keep both accepted INI values', () => {
+    const [error] = parseIni('MouseStickTarget = MIDDLE').errors;
+    for (const code of controllerLocales) {
+        const message = diagnostic(code, error.message);
+        assert.notEqual(message, error.message, code);
+        assert.match(message, /MouseStickTarget.*LEFT.*RIGHT/u, code);
+    }
+});
+
+test('Swedish and Egyptian Arabic explain each ToggleActions error and keep the rejected action', () => {
+    const {errors} = parseIni('ToggleActions = Cross,,Circle\nToggleActions = Cross and Circle\nToggleActions = ToggleMouse');
+    assert.deepEqual(errors.map(({message}) => diagnostic('sv', message)), [
+        'ToggleActions innehåller ett tomt åtgärdsnamn.',
+        "ToggleActions: okänd åtgärd 'Cross and Circle'.",
+        "ToggleActions får bara innehålla knappar på handkontrollen, inte 'ToggleMouse'."
+    ]);
+    assert.deepEqual(errors.map(({message}) => diagnostic('ar-EG', message)), [
+        'ToggleActions فيه اسم حركة فاضي.',
+        "ToggleActions: الحركة 'Cross and Circle' مش معروفة.",
+        "ToggleActions بيقبل أزرار دراع التحكم بس، مش 'ToggleMouse'."
+    ]);
 });
 
 test('shared input warnings translate all owners and mark built-in bindings', () => {
