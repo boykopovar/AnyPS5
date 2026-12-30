@@ -4880,7 +4880,7 @@ static void CheckPeerSocketRecvfrom() {
     sourceSize = source.size();
     Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, source.data(), reinterpret_cast<std::uint32_t*>(0x10)), 14));
     sourceSize = source.size();
-    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, reinterpret_cast<void*>(0x10), &sourceSize), 14));
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), DontWait, reinterpret_cast<void*>(0x10), &sourceSize), 35));
     Require(sourceSize == source.size() && Untouched(source, 0));
     sourceSize = source.size();
     Require(sceNetRecvfrom(receiver, buffer, 0, DontWait, source.data(), &sourceSize) == 0 && sourceSize == 0);
@@ -4892,6 +4892,10 @@ static void CheckPeerSocketRecvfrom() {
     Require(sceNetSocketClose(unbound) == 0);
     const char payload[] = "peer";
     Require(sceNetSendto(sender, payload, sizeof(payload), 0, destination.data(), destination.size()) == sizeof(payload));
+    source.fill(0xa5);
+    sourceSize = source.size();
+    Require(Failed(sceNetRecvfrom(receiver, buffer, sizeof(buffer), Peek | DontWait, reinterpret_cast<void*>(0x10), &sourceSize), 14));
+    Require(sourceSize == source.size() && Untouched(source, 0));
     std::array<std::uint8_t, 16> expected{};
     source.fill(0xa5);
     sourceSize = source.size();
