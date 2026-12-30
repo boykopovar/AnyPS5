@@ -421,7 +421,9 @@ void EnforceSandbox(Document& document, std::uint32_t flags) {
     ScriptExecutionContext& context = document.context;
     context.sandboxFlags |= static_cast<std::int32_t>(flags);
     if (flags & ContentPolicy::SandboxScripts) DisableScripting(document);
-    if (!(flags & ContentPolicy::SandboxOrigin) || ViewSecurityOrigin(SecurityOriginOf(document)).isUnique) return;
+    bool& isOriginUnknown = UnsupportedStateOf(document).isOriginUnknown;
+    if (!(flags & ContentPolicy::SandboxOrigin) || (!isOriginUnknown && ViewSecurityOrigin(SecurityOriginOf(document)).isUnique)) return;
+    isOriginUnknown = false;
     ReleasePolicy(std::exchange(context.securityOriginPolicy, CreateOriginPolicy(_ZN7WebCore14SecurityOrigin12createUniqueEv())));
 }
 
