@@ -57,12 +57,10 @@ int CurrentOutputMode(std::uint64_t bus, VideoOutCurrentOutputMode& record) {
     auto& driver = VideoOutDriver::Get();
     std::uint64_t refreshRate = VIDEO_OUT_REFRESH_RATE_59_94HZ;
     const int mainHandle = VIDEO_OUT_BUS_TYPE_MAIN + 1;
-    if (driver.HasConfig(mainHandle)) {
-        auto cfg = driver.GetConfig(mainHandle);
+    if (auto cfg = driver.FindConfig(mainHandle)) {
         std::lock_guard lock(cfg->mutex);
-        if (cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN && cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ) {
-            refreshRate = VIDEO_OUT_REFRESH_RATE_119_88HZ;
-        }
+        cfg->CheckAlive();
+        refreshRate = cfg->OutputModeRefreshRate();
     }
     const bool hdr = AgcDriver::CurrentHostHdr().available;
     const bool uhd = driver.GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
@@ -273,12 +271,14 @@ int APS5_VABI sceVideoOutGetCoredumpOutputMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetCurrentOutputMode_(std::uint64_t bus, void* mode) {
+int APS5_VABI sceVideoOutGetCurrentOutputMode_(std::uint64_t bus, void* mode) try {
     if (mode == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     VideoOutCurrentOutputMode record{};
     if (const int result = CurrentOutputMode(bus, record); result != 0) return result;
     if (!GuestBytes(mode).CopyOut(&record, sizeof(record))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutGetDeviceInfoExOts_() {

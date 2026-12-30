@@ -91,6 +91,7 @@ static int Run() {
     Require(sceVideoOutGetCurrentOutputMode_(MAIN_OUTPUT, mode.data()) == 0, "the main output bus after close did not answer a mode");
     std::memcpy(&output, mode.data(), sizeof(output));
     Require(output.size == 0x20, "the main output mode after close has the wrong size");
+    Require(output.refreshRate == 3, "the main output mode after close did not keep the default refresh rate");
     std::puts("sceVideoOutGetCurrentOutputMode_ tests passed");
     return 0;
 }
