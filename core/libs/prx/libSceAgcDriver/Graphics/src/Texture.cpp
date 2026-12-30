@@ -10632,7 +10632,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
                 continue;
             }
             if (written && drawn.rect) skippedLayer[layer] = true;
-            if (resolved) continue;
+            if (resolved) {
+                if (completionKept.empty() || completionKept[blockOf(at)] == 0) skippedLayer[layer] = true;
+                continue;
+            }
             if (unnamed) {
                 leftPending = true;
                 skippedLayer[layer] = true;
