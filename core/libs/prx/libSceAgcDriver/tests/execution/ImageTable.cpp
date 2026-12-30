@@ -2585,6 +2585,8 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
     std::vector<std::uint32_t> extra;
     std::vector<std::uint32_t> wideRoots;
     std::uint32_t rootBytes = 64u;
+    std::uint32_t rootLowBits = 0u;
+    std::uint32_t keyLowBits = 0u;
     const std::array images{Image(FloatTexels.data(), Format32Float), Image(UintTexels.data(), Format32UInt), Image(SintTexels.data(), Format32SInt)};
     const std::array<std::function<std::uint32_t(std::uint32_t)>, 3> texels{
         [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); },
@@ -2616,8 +2618,10 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
             table[1] |= 16u << 16u;
             table[3] = 0x00005204u;
         }
-        const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+        auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
         const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+        table[0] |= rootLowBits;
+        keys[0] |= keyLowBits;
         std::copy(table.begin(), table.end(), Srt.begin());
         std::copy(keys.begin(), keys.end(), Srt.begin() + 4u);
         std::copy(output.begin(), output.end(), Srt.begin() + 8u);
@@ -2757,6 +2761,35 @@ void RunNestedRecordTests(AgcDriver::VulkanDevice& device, NestedCase selected) 
     };
     for (std::uint32_t parent = 0; parent < 2u; ++parent) {
         Require(covers(records[parent].data() + 40u, 16u) && covers(palettes[parent].data(), 64u), "nested image table: a V# or its palette is absent from the write-overlap ranges");
+    }
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        const auto with = " with a base " + std::to_string(lowBits) + " bytes past a dword";
+        const auto check = [&](const std::string& what) {
+            const auto unaligned = run();
+            Require(!Faulted(unaligned), "nested image table: " + what + with + " faulted:\n" + unaligned.log);
+            Require(unaligned.words == original.words, "nested image table: " + what + with + " was not read from the dword below");
+        };
+        for (auto& record : records) record[40] |= lowBits;
+        check("a nested V#");
+        for (auto& record : records) record[40] &= ~3u;
+        rootLowBits = lowBits;
+        check("the record table");
+        rootLowBits = 0u;
+        keyLowBits = lowBits;
+        check("the key buffer");
+        keyLowBits = 0u;
+        const auto mapped = records[0];
+        records[0][40] = 0xfffff000u | lowBits;
+        records[0][41] |= 0xffffu;
+        for (std::uint32_t group = 0; group < 4u; ++group) Keys[group * 2u] = 1u;
+        const auto unselected = run();
+        Require(!Faulted(unselected), "nested image table: an unselected unmapped nested V#" + with + " faulted:\n" + unselected.log);
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(unselected, group, Lanes, texels[1u + Keys[group * 2u + 1u]], "nested image table: beside an unmapped nested V#" + with);
+        std::copy(keys.begin(), keys.end(), Keys.begin());
+        const auto selectedUnmapped = run();
+        Require(Faulted(selectedUnmapped) && selectedUnmapped.log.find("unmapped") != std::string::npos, "nested image table: a selected unmapped nested V#" + with + " did not fault:\n" + selectedUnmapped.log);
+        Require(std::all_of(selectedUnmapped.words.begin(), selectedUnmapped.words.end(), [](auto word) { return word == 0xdeadbeefu; }), "nested image table: a selected unmapped nested V#" + with + " published copied output");
+        records[0] = mapped;
     }
     auto loop = std::vector<std::uint32_t>(NestedRecordCode.begin(), NestedRecordCode.end() - 1u);
     const auto secondLow = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(records[1].data()));

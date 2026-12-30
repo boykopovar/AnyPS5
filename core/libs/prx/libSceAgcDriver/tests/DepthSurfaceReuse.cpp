@@ -1,5 +1,6 @@
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -89,6 +90,7 @@ std::array<std::uint8_t, 1u << 20u> mappedMemory{};
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageReads;
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageWrites;
 std::vector<VkImage> destroyedImages;
+std::vector<VkBuffer> stagedBuffers;
 
 VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* image) {
     if (failNextImageCreation) {
@@ -203,7 +205,8 @@ VKAPI_ATTR void VKAPI_CALL cmdCopyImage(VkCommandBuffer, VkImage source, VkImage
     for (std::uint32_t i = 0; i < count; ++i) imageCopies.emplace_back(source, destination, regions[i].dstSubresource.aspectMask);
 }
 
-VKAPI_ATTR void VKAPI_CALL cmdCopyImageToBuffer(VkCommandBuffer, VkImage source, VkImageLayout, VkBuffer, std::uint32_t count, const VkBufferImageCopy* regions) {
+VKAPI_ATTR void VKAPI_CALL cmdCopyImageToBuffer(VkCommandBuffer, VkImage source, VkImageLayout, VkBuffer destination, std::uint32_t count, const VkBufferImageCopy* regions) {
+    stagedBuffers.push_back(destination);
     for (std::uint32_t i = 0; i < count; ++i) imageReads.emplace_back(source, regions[i].imageSubresource.aspectMask);
 }
 
@@ -1805,6 +1808,60 @@ void TestRetireStaleSurfaceWithoutWrittenUnits(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestSupersededDepthReturnsItsBuffers(const Context& context) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    ClearDepthSurfaces(context.device);
+    static int storageTag = 0;
+    auto owned = context;
+    owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    owned.formatProperties = formatPropertiesWithStorage;
+    owned.bufferPool = std::make_shared<BufferPool>(owned);
+    TextureDetiler detiler(owned);
+    owned.detiler = &detiler;
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::size_t stagingBytes = 256u * 256u * 4u;
+    constexpr VkBufferUsageFlags stagingUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto depthBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 4u));
+    for (const bool recorded : {false, true}) {
+        const std::string which = recorded ? " with an open batch" : " without a recorder";
+        GuestBlock block(depthBytes + 65536u);
+        DepthTarget first{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        first.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+        auto second = first;
+        second.address += 65536u;
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        std::unique_ptr<Recorder> recorder;
+        if (recorded) {
+            recorder = std::make_unique<Recorder>(owned);
+            recorder->Activate();
+        }
+        DepthSurfaceView(owned, first);
+        block.Write(0);
+        stagedBuffers.clear();
+        const auto keptBefore = recorder != nullptr ? recorder->OpenKeptBytes() : 0u;
+        DepthSurfaceView(owned, first);
+        Require(stagedBuffers.size() == 1u, "a guest write to a depth plane did not load it through one staging buffer" + which);
+        if (recorder != nullptr) Require(recorder->OpenKeptBytes() - keptBefore == stagingBytes, "the open batch did not count the bytes of the staging buffer a depth plane was loaded through, but " + std::to_string(recorder->OpenKeptBytes() - keptBefore));
+        const auto staging = stagedBuffers.front();
+        const auto handedOut = [&] {
+            std::vector<std::unique_ptr<DeviceBuffer>> taken;
+            while (taken.size() < 16u) {
+                taken.push_back(std::make_unique<DeviceBuffer>(owned, stagingBytes, stagingUsage));
+                if (taken.back()->Handle() == staging) return true;
+            }
+            return false;
+        };
+        DepthSurfaceView(owned, second);
+        if (recorder != nullptr) {
+            Require(!handedOut(), "the staging buffer of a superseded depth surface was handed out while the open batch still copies through it");
+            recorder->Sync();
+            Recorder::DestroyThreadDeferred();
+        }
+        Require(handedOut(), "the staging buffer of a superseded depth surface did not return to the device's buffer pool" + which);
+        ClearDepthSurfaces(owned.device);
+    }
+}
+
 void TestD16DepthConvertEdgeCases(const Context& context) {
     shaderModulesCreated = 0;
     shaderModulesDestroyed = 0;
@@ -2285,6 +2342,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
+    TestSupersededDepthReturnsItsBuffers(context);
     TestUnmappedStalePlaneFlush(context);
     for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) TestReadOnlyStalePlaneFlush(context, format);
     TestPartiallyResidentPlanes(context);

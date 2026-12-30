@@ -344,5 +344,6 @@ int main() {
         if (!program.holdsReferences) TestShrinkingRegistry();
         TestManyAtoms();
     }
+    ProgramSdk::Use(Programs[0].version);
     return 0;
 }
