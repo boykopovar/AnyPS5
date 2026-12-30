@@ -1,13 +1,22 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using Jsc::WtfAbi::ASCIILiteral;
 using Jsc::WtfAbi::String;
@@ -294,13 +303,6 @@ void TestAppend() {
     String nullLatin;
     _ZN3WTF6String6appendEPKhj(&nullLatin, Latin1("zz"), 0);
     Check(IsEmptyStatic(nullLatin), __LINE__);
-
-    String atom = Make8("atom");
-    atom.impl->hashAndFlags |= Jsc::WtfAbi::StringImplFlagAtom;
-    StringImpl* atomImpl = atom.impl;
-    Check(Throws<std::logic_error>([&] { _ZN3WTF6String6appendEh(&atom, 's'); }), __LINE__);
-    Check(atom.impl == atomImpl && Equals8(atom, "atom") && atom.impl->refCount == 2, __LINE__);
-    atom.impl->hashAndFlags &= ~Jsc::WtfAbi::StringImplFlagAtom;
 }
 
 struct DestroyCall {
@@ -318,14 +320,27 @@ void RecordDestroy(StringImpl* impl) {
     destroyCall.replacedBy = destroyTarget->impl;
 }
 
+template<typename Function> bool StopsWithoutNKWebKit(Function function) {
+    try {
+        function();
+    } catch (const std::logic_error& error) {
+        return std::string_view(error.what()).ends_with("require libSceNKWebKit");
+    }
+    return false;
+}
+
 void TestRegisteredDestroy() {
-    for (const unsigned flags : {Jsc::WtfAbi::StringImplFlagSymbol, Jsc::WtfAbi::StringImplMaskBufferOwnership}) {
+    for (const unsigned flags : {Jsc::WtfAbi::StringImplFlagAtom, Jsc::WtfAbi::StringImplFlagSymbol, Jsc::WtfAbi::StringImplMaskBufferOwnership}) {
         String text = Make8("text");
         StringImpl* const impl = text.impl;
         const unsigned plainFlags = impl->hashAndFlags;
         impl->hashAndFlags |= flags;
-        Check(Throws<std::logic_error>([&] { _ZN3WTF6String6appendEh(&text, 's'); }), __LINE__);
-        Check(text.impl == impl && impl->refCount == 2, __LINE__);
+        _ZN3WTF6String8truncateEj(&text, 4);
+        Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
+        _ZN3WTF6String8truncateEj(&text, 10);
+        Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
+        Check(StopsWithoutNKWebKit([&] { _ZN3WTF6String6appendEh(&text, 's'); }), __LINE__);
+        Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
 
         destroyCall = {};
         destroyTarget = &text;
@@ -527,6 +542,159 @@ void TestStatics() {
     Check(empty.impl == emptyString.impl, __LINE__);
 }
 
+template<typename Function> bool GuestFaults(Function function) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        return message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestGuestPointerGuards() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Check(pages != nullptr, __LINE__);
+    DWORD previous = 0;
+    Check(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, __LINE__);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Check(mapped != MAP_FAILED, __LINE__);
+    auto* const pages = static_cast<unsigned char*>(mapped);
+    Check(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0, __LINE__);
+#endif
+    const auto* const unmapped8 = reinterpret_cast<const unsigned char*>(static_cast<std::uintptr_t>(0x10));
+    const auto* const unmappedChar = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
+    const auto* const unmapped16 = reinterpret_cast<const char16_t*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedImpl = reinterpret_cast<StringImpl*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedString = reinterpret_cast<String*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedBool = reinterpret_cast<bool*>(static_cast<std::uintptr_t>(0x10));
+
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl6createEPKh(unmapped8); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl17createFromLiteralEPKc(unmappedChar); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl20create8BitIfPossibleEPKDs(unmapped16); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6String23make16BitFrom8BitSourceEPKhm(unmapped8, 4); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6String23make8BitFrom16BitSourceEPKDsm(unmapped16, 4); }) && errno == 73, __LINE__);
+
+    std::memcpy(pages + pageSize - 2, "ab", 2);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl6createEPKh(pages + pageSize - 2); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl17createFromLiteralEPKc(reinterpret_cast<const char*>(pages + pageSize - 2)); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6String23make16BitFrom8BitSourceEPKhm(pages + pageSize - 2, 4); }) && errno == 73, __LINE__);
+
+    std::memcpy(pages + pageSize - 3, "ab", 3);
+    errno = 73;
+    Check(Equals8(_ZN3WTF10StringImpl6createEPKh(pages + pageSize - 3), "ab") && errno == 73, __LINE__);
+    errno = 73;
+    Check(Equals8(_ZN3WTF10StringImpl17createFromLiteralEPKc(reinterpret_cast<const char*>(pages + pageSize - 3)), "ab") && errno == 73, __LINE__);
+
+    const char16_t wideStr[3] = {u'x', u'y', 0};
+    std::memcpy(pages + pageSize - 4, wideStr, 4);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl20create8BitIfPossibleEPKDs(reinterpret_cast<const char16_t*>(pages + pageSize - 4)); }) && errno == 73, __LINE__);
+    std::memcpy(pages + pageSize - 6, wideStr, 6);
+    errno = 73;
+    Check(Equals8(_ZN3WTF10StringImpl20create8BitIfPossibleEPKDs(reinterpret_cast<const char16_t*>(pages + pageSize - 6)), "xy") && errno == 73, __LINE__);
+
+    String valid = Make8("abc");
+    String pat = Make8("b");
+    String rep = Make8("z");
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEDsPS0_(unmappedImpl, u'b', rep.impl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEDsPS0_(valid.impl, u'b', unmappedImpl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEPS0_S1_(unmappedImpl, pat.impl, rep.impl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEPS0_S1_(valid.impl, unmappedImpl, rep.impl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEPS0_S1_(valid.impl, pat.impl, unmappedImpl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEjjPS0_(unmappedImpl, 0, 1, rep.impl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEjjPS0_(valid.impl, 0, 1, unmappedImpl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl18simplifyWhiteSpaceEv(unmappedImpl); }) && errno == 73, __LINE__);
+
+    StringImpl badDataImpl{2, 4, unmapped8, Jsc::WtfAbi::StringImplFlag8Bit};
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEDsPS0_(&badDataImpl, u'a', rep.impl); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF10StringImpl7replaceEDsPS0_(valid.impl, u'b', &badDataImpl); }) && errno == 73, __LINE__);
+
+    String num = Make8("42");
+    const String nullString;
+    auto* const readOnlyPage = pages + pageSize * 2;
+    auto* const readOnlyBool = reinterpret_cast<bool*>(readOnlyPage);
+    *readOnlyBool = true;
+    auto* const readOnlyString = reinterpret_cast<String*>(readOnlyPage + 16);
+    readOnlyString->impl = valid.impl;
+#ifdef _WIN32
+    Check(VirtualProtect(readOnlyPage, pageSize, PAGE_READONLY, &previous) != 0, __LINE__);
+#else
+    Check(mprotect(readOnlyPage, pageSize, PROT_READ) == 0, __LINE__);
+#endif
+    errno = 73;
+    Check(GuestFaults([&] { _ZNK3WTF6String12toUIntStrictEPbi(unmappedString, nullptr, 10); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZNK3WTF6String12toUIntStrictEPbi(&nullString, unmappedBool, 10); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZNK3WTF6String12toUIntStrictEPbi(&nullString, readOnlyBool, 10); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZNK3WTF6String12toUIntStrictEPbi(&num, unmappedBool, 10); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZNK3WTF6String12toUIntStrictEPbi(&num, readOnlyBool, 10); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZNK3WTF6String12toUIntStrictEPbi(&num, readOnlyBool, -1); }) && errno == 73, __LINE__);
+    Check(*readOnlyBool == true, __LINE__);
+
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6StringC1EPKh(unmappedString, Latin1("hi")); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6StringC1EPKh(readOnlyString, Latin1("hi")); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6String6appendEh(readOnlyString, 'x'); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6String6removeEjj(readOnlyString, 0, 1); }) && errno == 73, __LINE__);
+    errno = 73;
+    Check(GuestFaults([&] { _ZN3WTF6String8truncateEj(readOnlyString, 1); }) && errno == 73, __LINE__);
+    Check(readOnlyString->impl == valid.impl, __LINE__);
+
+    {
+        String nullTarget;
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKDsj(&nullTarget, unmapped16, MaxLength); }), __LINE__);
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKhj(&nullTarget, unmapped8, 0x80000000u); }), __LINE__);
+        String nonEmpty = Make8("ab");
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKhj(&nonEmpty, unmapped8, MaxLength); }), __LINE__);
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKDsj(&nonEmpty, unmapped16, MaxLength); }), __LINE__);
+        errno = 73;
+        Check(GuestFaults([&] { _ZN3WTF6String23make16BitFrom8BitSourceEPKhm(unmapped8, 2147483635u); }) && errno == 73, __LINE__);
+        std::memcpy(pages + pageSize - 4, "abcd", 4);
+        StringImpl tailGuarded{2, 8, pages + pageSize - 4, Jsc::WtfAbi::StringImplFlag8Bit};
+        String sliceSource(&tailGuarded);
+        Check(Equals8(_ZNK3WTF6String9substringEjj(&sliceSource, 0, 4), "abcd"), __LINE__);
+        sliceSource.Release();
+    }
+
+#ifdef _WIN32
+    Check(VirtualFree(pages, 0, MEM_RELEASE) != 0, __LINE__);
+#else
+    Check(munmap(mapped, pageSize * 3) == 0, __LINE__);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -541,6 +709,7 @@ int main() {
     TestSplit();
     TestToUIntStrict();
     TestStatics();
+    TestGuestPointerGuards();
     std::puts("WTF string create tests passed");
     return 0;
 }
