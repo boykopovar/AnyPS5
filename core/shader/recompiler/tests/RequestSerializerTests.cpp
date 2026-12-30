@@ -1684,6 +1684,26 @@ void VerifyBindlessTargetFlags() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifyFmaFloatField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool half : {false, true}) {
+        for (const bool single : {false, true}) {
+            for (const bool heap : {false, true}) {
+                RecompileRequest request{};
+                request.target.fmaFloat16 = half;
+                request.target.fmaFloat32 = single;
+                request.target.bindlessImages = heap;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (half || single));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.fmaFloat16 == half && replay.request.target.fmaFloat32 == single && replay.request.target.bindlessImages == heap);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 void VerifyGcnGuestShadersOption() {
     const ShaderRecompiler::RequestSerializer serializer;
     {
@@ -2642,6 +2662,7 @@ int main(int argc, char** argv) {
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
+    VerifyFmaFloatField();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifySplitState();

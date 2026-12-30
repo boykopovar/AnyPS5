@@ -69,7 +69,7 @@ void RequireSharedAddressTermsEvaluatedOnce() {
     for (std::uint32_t i = 0; i < SharedSubtractions; ++i) zero = &builder.Emit(IrOpcode::ISub32, IrType::U32, {zero, zero});
     auto& scaled = builder.Emit(IrOpcode::IMul32, IrType::U32, {&vertex, &builder.Constant(4u)});
     auto& offset = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&scaled, zero});
-    auto& loaded = builder.Emit(IrOpcode::LoadBufferU32, IrType::U32, {&shader.resource(), &builder.Constant(0u), &offset, &builder.Constant(256u), &builder.ConstantBool(true)}, MemoryFlags{RingMemory, 0x40u});
+    auto& loaded = builder.Emit(IrOpcode::LoadBufferU32, IrType::U32, {&shader.resource(), &builder.Constant(0u), &offset, &builder.Constant(256u), &builder.Constant(0u), &builder.ConstantBool(true)}, MemoryFlags{RingMemory, 0x40u});
     static_cast<void>(builder.Emit(IrOpcode::StoreBufferU32, IrType::Void, {&shader.resource(), &builder.Constant(0u), &builder.Constant(0u), &builder.Constant(0u), &loaded, &builder.ConstantBool(true)}, MemoryFlags{OutputMemory, 0x48u}));
     GeometryLowering{}.Lower(shader.program, Points());
     const IrValue* read = nullptr;
