@@ -1126,7 +1126,7 @@ void CheckTransactionPerFile() {
     SaveDataMountResult mounted{};
     Check(MountSave(&name, MountCreate2, &mounted), "the save with one transaction per file mounts");
     const auto live = std::filesystem::path("_sd") / name.data;
-    const std::array<std::uint32_t, 5> modes{0, 0, 1, 2, 3};
+    const std::array<std::uint32_t, 11> modes{0, 0, 1, 2, 3, 4, 5, 6, 7, 0x80000000u, 0xffffffffu};
     int result = 0;
     for (std::size_t index = 0; index < modes.size(); ++index) {
         const std::string file = "file" + std::to_string(index);
@@ -1164,12 +1164,6 @@ void CheckTransactionPerFile() {
         keepsMount("a transaction whose last commit failed");
         Check(commits(prepare.resource) == 0, "the last commit succeeds" + what);
         Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the resource releases" + what);
-    }
-    for (const std::uint32_t mode : {4u, 5u, 0x80000000u}) {
-        SaveDataPrepareParam unknown{};
-        unknown.resource = sceSaveDataCreateTransactionResource(0);
-        unknown.prepare_mode = mode;
-        Check(PrepareThrows(&mounted.mount_point, unknown, &result), "prepare throws on unknown mode " + std::to_string(mode));
     }
     Check(sceSaveDataUmount2(1, &mounted.mount_point) == 0, "the save with one transaction per file unmounts");
     for (std::size_t index = 0; index < modes.size(); ++index) {
