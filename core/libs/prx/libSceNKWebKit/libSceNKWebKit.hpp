@@ -79,6 +79,7 @@
 #include "prx/libSceNKWebKit/include/BmallocPerProcessExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
+#include "prx/libSceNKWebKit/include/JscBigIntExports.hpp"
 #include "prx/libSceNKWebKit/include/NoOpExports.hpp"
 #include "prx/libSceNKWebKit/include/ProtoCallFrameExports.hpp"
 #include "prx/libSceNKWebKit/include/JscBytecodeCacheErrorExports.hpp"
