@@ -17,6 +17,8 @@ namespace AgcDriver::DriverDetail {
 namespace {
 
 bool indirectRecordsDraw(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    Graphics::FlushGpuWritesAtEveryView(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes()));
+    if (indirect.countIndirect) Graphics::FlushGpuWritesAtEveryView(indirect.countAddress, sizeof(std::uint32_t));
     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
     for (std::uint32_t record = 0; record < count; ++record) {
         const auto arguments = Pm4::ReadDrawArguments(indirect, record);

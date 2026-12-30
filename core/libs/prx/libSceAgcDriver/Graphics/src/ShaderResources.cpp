@@ -465,6 +465,12 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t inco
     const auto ceiling = budget + budget / 4u;
     while (!cache.entries.empty() && cache.bytes + incoming > budget) {
         const auto back = std::prev(cache.entries.end());
+        if (const auto kept = back->texture->LastKept(); kept.used > back->used) {
+            cache.entries.splice(cache.entries.begin(), cache.entries, back);
+            back->present = std::max(back->present, kept.present);
+            back->used = kept.used;
+            continue;
+        }
         const bool over = cache.bytes + incoming > ceiling;
         const bool inFrame = firstUse ? back->present + 1u >= present : back->present == present;
         if (scan && !over && inFrame && (recent.count() == 0 || now - back->used < recent)) {
@@ -3263,6 +3269,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
     // buffers need (a synchronous draw's use would not).
     guestMemory.AllowDeviceStaging();
+    guestMemory.AllowResidentDefer();
     static const std::uint64_t addressStagingMinThreads = [] {
         const char* value = std::getenv("APS5_BDA_STAGING_MIN_THREADS");
         return value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull;
@@ -3911,7 +3918,8 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const std::uint32_t extent = element < binding.bufferExtent.size() ? binding.bufferExtent[element] : 0u;
                         const auto index = addGuestBuffer(binding, element, target, indexAddress, indexBytes, written, atomic, read, extent);
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
-                        allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
+                        allocations[index].stored = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element];
+                        allocations[index].writeOnly = allocations[index].stored && !read && !atomic;
                         const auto& push = shader.program->pushConstants;
                         const auto pushDataBytes = shader.program->stencilReferences.empty() ? push.size() : shader.program->stencilReferenceDword * sizeof(std::uint32_t);
                         if (pushDataBytes != 0u) {
@@ -3996,7 +4004,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        requireGuestBuffers();
+        requireGuestBuffers({}, !unlockedPrepare);
         guestMemory.UploadPrepare(usesBda);
         timing.uploadMs = phase(BuildPhase::Upload);
         splitSets = SplitsSets(context, shaders);
@@ -6435,7 +6443,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         const auto mappings = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const bool remapped = proved.epoch != 0 && imagesRemapped(mappings);
         const bool stalePlanes = proved.epoch != 0 && stalePlanesRead();
-        const bool matched = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk));
+        const bool matched = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk)) && !guestMemory.ResidentUseUnfinished();
         const bool copies = matched && !refreshPerUseCopies();
         if (matched && !copies) {
             if (verifyingExits()) {
@@ -10129,6 +10137,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         if (override != moved.end() && override->inPlace != VK_NULL_HANDLE) {
             const auto begin = override->address - override->adjustment;
             const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(override->size, override->adjustment));
+            LandResidentOwed(recorder, begin, bytes, ResidentOwed::Landing::Command);
             recorder.NotePendingRead(begin, bytes, Recorder::ReadKind::DispatchElement);
             keep({index, begin, nullptr, override->inPlaceOffset, bytes, override->inPlace});
             continue;
@@ -10477,17 +10486,29 @@ void ShaderResources::prepareFaultSlot() const {
     }
 }
 
-void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) const {
-    for (std::size_t index = 0; index < allocations.size(); ++index) {
-        const auto& item = allocations[index];
-        if (!item.guest) continue;
-        const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
-        const auto address = override != moved.end() ? override->address : item.address;
-        const auto bytes = override != moved.end() ? override->size : item.size;
+void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved, bool claim) const {
+    const auto visit = [&](auto&& check) {
+        for (std::size_t index = 0; index < allocations.size(); ++index) {
+            const auto& item = allocations[index];
+            if (!item.guest) continue;
+            const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
+            if (override != moved.end()) check(item, override->address, override->size);
+            else check(item, item.address, item.size);
+        }
+    };
+    bool claimed = false;
+    visit([&](const Allocation& item, std::uint64_t address, std::size_t bytes) {
         RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : DepthReadCause::Access);
         PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
+        if (item.stored && StoreClaimsMultisampleTargets(address, bytes)) claimed = true;
+        else RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
+    });
+    if (!claimed || !claim) return;
+    visit([&](const Allocation& item, std::uint64_t address, std::size_t bytes) {
+        if (!item.stored) return;
+        ClaimMultisampleTargetsUnderStore(address, bytes);
         RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
-    }
+    });
 }
 
 void ShaderResources::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const {
@@ -10646,6 +10667,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
+    guestMemory.DeferResidentCopyBacks(recorder);
     const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
     if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });

@@ -46,6 +46,18 @@ struct DispatchCompletion;
 // The module, layout and pipeline a compute dispatch binds (VulkanDevice::createComputePipeline).
 struct ComputePipelineObjects;
 
+class PipelineBuildClockPause {
+public:
+    explicit PipelineBuildClockPause(bool wanted);
+    ~PipelineBuildClockPause();
+    PipelineBuildClockPause(const PipelineBuildClockPause&) = delete;
+    PipelineBuildClockPause& operator=(const PipelineBuildClockPause&) = delete;
+    static bool Enabled();
+
+private:
+    const bool paused;
+};
+
 struct DeviceQueuePlan {
     std::uint32_t mainCount = 1;
     bool settle = false;
@@ -216,7 +228,7 @@ public:
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
-    bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
+    bool CpuReadSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
     // Recorded GPU stores over the range are ordered before the fill by its barrier; finished
