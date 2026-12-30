@@ -193,11 +193,6 @@ void APS5_VABI _ZNSt6_WinitC2Ev_nid_no_patch(void* self) {
 }
 APS5_EXPORT("57mMrw0l-40", _ZNSt6_WinitC2Ev_nid_no_patch);
 
-int APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("K-5mtupQZ4g", _ZNSt6locale5emptyEv_nid_no_patch);
-
 int APS5_VABI _ZNSt6locale7_Locimp8_MakelocERKSt8_LocinfoiPS0_PKS__nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -212,21 +207,6 @@ int APS5_VABI _ZNSt6locale7_Locimp9_MakexlocERKSt8_LocinfoiPS0_PKS__nid_no_patch
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("fkFGlPdquqI", _ZNSt6locale7_Locimp9_MakexlocERKSt8_LocinfoiPS0_PKS__nid_no_patch);
-
-int APS5_VABI _ZNSt6locale7_LocimpD1Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("aD-iqbVlHmQ", _ZNSt6locale7_LocimpD1Ev_nid_no_patch);
-
-int APS5_VABI _ZNSt6locale7_LocimpD2Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("So6gSmJMYDs", _ZNSt6locale7_LocimpD2Ev_nid_no_patch);
-
-int APS5_VABI _ZNSt6localeD1Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("pMWnITHysPc", _ZNSt6localeD1Ev_nid_no_patch);
 
 void APS5_VABI _ZNSt7codecvtIDic9_MbstatetED0Ev_nid_no_patch(void* self) {
     CodecvtUtf32Delete_nid_no_patch(self);
