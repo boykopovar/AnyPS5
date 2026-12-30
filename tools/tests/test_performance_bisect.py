@@ -220,6 +220,23 @@ class MeasurementStabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             performance_bisect.summarize(samples, 3.0)
 
+    def test_spread_error_distinguishes_the_limit(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (39.4, 40.0, 40.6)]
+        limit = math.nextafter(3.0, 0.0)
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.summarize(samples, limit)
+        self.assertIn(f"3.00% exceeds the {limit}% limit", str(caught.exception))
+        samples = [{"fps": value, "identity": IDENTITY} for value in (60, 60, 60.01)]
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.summarize(samples, 1 / 60)
+        self.assertIn(f"measurement spread exceeds the {1 / 60}% limit", str(caught.exception))
+
+    def test_spread_error_retains_small_percentages(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (50, 50, 50.001)]
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.summarize(samples, 0.001)
+        self.assertIn("0.002% exceeds the 0.001% limit", str(caught.exception))
+
     def test_rejects_noisy_samples_and_identity_drift(self):
         for samples, limit in (([], 5), ([{"fps": value, "identity": IDENTITY} for value in (50, 60, 70)], 5),
                                ([{"fps": 60, "identity": IDENTITY}, {"fps": 60, "identity": dict(IDENTITY, gpu="Other")}], 5)):

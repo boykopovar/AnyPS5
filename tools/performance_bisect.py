@@ -152,6 +152,11 @@ def fps_fraction(value):
     return value if isinstance(value, Fraction) else Fraction(str(value))
 
 
+def percent_text(value):
+    rounded = f"{value:.2f}"
+    return rounded if float(rounded) == value else str(value)
+
+
 def summarize(samples, max_spread_pct):
     values = [fps_fraction(sample["fps"]) for sample in samples]
     if not values:
@@ -159,8 +164,9 @@ def summarize(samples, max_spread_pct):
     median = statistics.median(values)
     spread_pct = (max(values) - min(values)) * 100 / median if median > 0 else math.inf
     if spread_pct > Fraction(str(max_spread_pct)):
-        detail = f" {float(spread_pct):.2f}%" if spread_pct <= sys.float_info.max else ""
-        raise ValueError(f"measurement spread{detail} exceeds the {max_spread_pct:.2f}% limit")
+        measured = float(spread_pct) if spread_pct <= sys.float_info.max else None
+        detail = f" {percent_text(measured)}%" if measured is not None and measured > max_spread_pct else ""
+        raise ValueError(f"measurement spread{detail} exceeds the {percent_text(max_spread_pct)}% limit")
     identity = samples[0]["identity"]
     if any(sample["identity"] != identity for sample in samples[1:]):
         raise ValueError("machine, title, or content identity changed between repeated measurements")
