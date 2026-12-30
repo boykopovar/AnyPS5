@@ -286,6 +286,7 @@ struct HeapReuse {
 constexpr HeapReuse DuringRoundTrip{"during its GPU round trip", &GuestReusesAsHeap, nullptr};
 constexpr HeapReuse BeforeBytes{"before its bytes were stored", nullptr, &GuestReusesAsHeapBeforeBytes};
 constexpr HeapReuse BetweenBytes{"while its bytes were stored", nullptr, &GuestReusesAsHeapBetweenBytes};
+constexpr HeapReuse BetweenBlocks{"while its 64 KiB block before was stored", nullptr, &GuestReusesAsHeapBetweenBytes};
 
 void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, bool watched, const HeapReuse& reuse) {
     const std::string when = std::string(watched ? "watched" : "unwatched") + " memory " + reuse.name;
@@ -312,7 +313,7 @@ void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, boo
     std::printf("idle store guest writes: over %s the store tore %zu of %zu pointers, and replaced %zu of %zu zeroes beside them and %zu of %zu in a page of zeroes\n", when.c_str(), lost[0], PageWords / 2, lost[1], PageWords / 2, lost[2], PageWords);
     Require(lost[0] == 0, "idle store guest writes: the idle store tore pointers the guest wrote into " + when);
     Require(lost[1] == 0, "idle store guest writes: the idle store replaced zeroes the guest wrote beside pointers into " + when);
-    Require(!watched || reuse.roundTrip == nullptr || lost[2] == 0, "idle store guest writes: the idle store replaced a page of zeroes the guest wrote over zeroes into " + when);
+    Require(!watched || &reuse == &BeforeBytes || &reuse == &BetweenBytes || lost[2] == 0, "idle store guest writes: the idle store replaced a page of zeroes the guest wrote over zeroes into " + when);
     RequireRefreshUploads(surface, "that reused its memory", ("idle store guest writes: the image counted as its own what the guest wrote into " + when).c_str());
 }
 
@@ -1143,6 +1144,8 @@ int main(int argc, char** argv) {
         ReuseAsHeap(surface, produced, true, BeforeBytes);
         hookBegin.store(unitBegin + 0x2000, std::memory_order_relaxed);
         ReuseAsHeap(surface, produced, true, BetweenBytes);
+        hookBegin.store(surface.Address() + UnitBytes, std::memory_order_relaxed);
+        ReuseAsHeap(surface, produced, true, BetweenBlocks);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         WriteTwiceAroundSnapshot(surface, produced);
         WriteIntoUnchangedUnit(surface, produced);

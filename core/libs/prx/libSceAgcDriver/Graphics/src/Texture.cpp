@@ -11061,17 +11061,17 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         leave(written);
         return left;
     };
+    const auto writtenSinceWalk = [&](std::uint64_t first, std::uint64_t last) {
+        if (!byPage) return GuestRanges{};
+        constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+        const auto from = besideCpuWrites ? first : (first + page - 1) / page * page;
+        const auto to = besideCpuWrites ? last : std::max(from, last / page * page);
+        GuestRanges written;
+        GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
+        return storedPages(written, walked);
+    };
     const auto storesLeft = [&] {
-        GuestRanges late;
-        if (byPage) {
-            constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
-            const auto from = besideCpuWrites ? firstStored : (firstStored + page - 1) / page * page;
-            const auto to = besideCpuWrites ? lastStored : std::max(from, lastStored / page * page);
-            GuestRanges written;
-            GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
-            late = storedPages(written, walked);
-        }
-        const auto left = leaveWritten(late);
+        const auto left = leaveWritten(writtenSinceWalk(firstStored, lastStored));
         leftToGuest.insert(leftToGuest.end(), left.begin(), left.end());
         adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
         std::erase_if(adjacent, [&](const Adjacent& entry) {
@@ -11174,17 +11174,31 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // Store only the kept ranges' blocks that changed, so concurrent CPU writes to untouched texels
     // survive; `original` follows for the stored layers (the others' guest bytes are unchanged).
     const auto current = host.Bytes();
-    GuestRanges written;
+    GuestRanges pieces;
     for (const auto& [from, to] : discardedRanges.empty() ? stores : withoutDiscarded(stores)) {
-        const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
-        const auto length = static_cast<std::size_t>(to - from);
-        appendRanges(written, GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length)));
-        reportGuest({{from, to}});
-        for (const auto& [begin, end] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (begin - descriptor.baseAddress), current.data() + (begin - descriptor.baseAddress), static_cast<std::size_t>(end - begin));
+        for (auto at = from; at < to; at = pieces.back().second) pieces.emplace_back(at, std::min(to, (at / block + 1) * block));
+    }
+    GuestRanges written;
+    for (auto next = pieces.cbegin(); next != pieces.cend();) {
+        const auto begin = next->first / block * block;
+        const auto end = begin + block;
+        const auto last = std::find_if(next, pieces.cend(), [&](const auto& piece) { return piece.first >= end; });
+        const GuestRanges held(next, last);
+        next = last;
+        const auto late = writtenSinceWalk(std::max(begin, firstStored), std::min(end, lastStored));
+        written.insert(written.end(), late.begin(), late.end());
+        for (const auto& [from, to] : outsideOf(held, late)) {
+            const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
+            const auto length = static_cast<std::size_t>(to - from);
+            appendRanges(written, GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length)));
+            for (const auto& [first, stop] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (first - descriptor.baseAddress), current.data() + (first - descriptor.baseAddress), static_cast<std::size_t>(stop - first));
+        }
+        reportGuest(held);
     }
     reportGuest(leftToGuest);
     if (!written.empty()) {
         guestWroteInStore = true;
+        std::sort(written.begin(), written.end());
         leaveWritten(written);
         if (stores.empty()) {
             forgetStored();
