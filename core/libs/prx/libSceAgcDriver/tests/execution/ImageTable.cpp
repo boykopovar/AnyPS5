@@ -5839,7 +5839,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--mesh-pixel") == 0) {
-            if (!device->Target().mesh.has_value() || device->DeviceName().starts_with("llvmpipe")) {
+            if (!device->Target().mesh.has_value()) {
                 std::puts("mesh image table: skipped, the device has no mesh shader path for these programs");
                 return VulkanTestSkipped;
             }
