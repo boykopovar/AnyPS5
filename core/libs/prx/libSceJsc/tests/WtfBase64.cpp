@@ -156,6 +156,14 @@ void CheckGuestPointerGuards() {
     }) && errno == 73, __LINE__);
     Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
 
+    Text unmappedHuge{{1, 0x7fffffffu, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), StringImplFlag8Bit}, {}};
+    unmappedHuge.string.impl = &unmappedHuge.impl;
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&unmappedHuge.string, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
     std::memcpy(pages + pageSize - 2, "Zm", 2);
     Text straddle8{{1, 4, pages + pageSize - 2, StringImplFlag8Bit}, {}};
     straddle8.string.impl = &straddle8.impl;

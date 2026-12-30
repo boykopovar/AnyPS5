@@ -127,6 +127,29 @@ void CopyGuestInOrFault(void* destination, const void* source, std::size_t size,
     }
 }
 
+template<typename T>
+void AppendGuestElements(std::vector<T>& destination, const T* source, std::size_t count, const char* function) {
+    if (count == 0) return;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) GuestFault_nid_no_patch(function);
+    const std::size_t totalBytes = count * sizeof(T);
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0 || totalBytes - 1 > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(function);
+    T chunk[4096 / sizeof(T)];
+    for (std::size_t elements = 0; elements < count;) {
+        const auto current = base + elements * sizeof(T);
+        const std::size_t pageRemaining = std::size_t{4096} - current % std::size_t{4096};
+        std::size_t step = pageRemaining / sizeof(T);
+        if (step == 0) step = 1;
+        step = std::min(step, std::min(std::size(chunk), count - elements));
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), step * sizeof(T));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+        destination.insert(destination.end(), chunk, chunk + step);
+        elements += step;
+    }
+}
+
 bool CopyGuestOutPreservingErrno(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, size);
@@ -189,13 +212,12 @@ bool APS5_VABI _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVe
     bool decoded = true;
     if (length) {
         if (impl.hashAndFlags & StringImplFlag8Bit) {
-            std::vector<std::uint8_t> source(length);
-            CopyGuestInOrFault(source.data(), impl.data, length, __func__);
+            std::vector<std::uint8_t> source;
+            AppendGuestElements(source, static_cast<const std::uint8_t*>(impl.data), length, __func__);
             decoded = DecodeInternal(source.data(), length, bytes);
         } else {
-            if (length > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) throw std::bad_alloc();
-            std::vector<char16_t> source(length);
-            CopyGuestInOrFault(source.data(), impl.data, std::size_t{length} * sizeof(char16_t), __func__);
+            std::vector<char16_t> source;
+            AppendGuestElements(source, static_cast<const char16_t*>(impl.data), length, __func__);
             decoded = DecodeInternal(source.data(), length, bytes);
         }
     }
