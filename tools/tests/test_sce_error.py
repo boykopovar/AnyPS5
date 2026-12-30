@@ -68,6 +68,34 @@ class SceErrorQueryTests(unittest.TestCase):
                 self.assertEqual(sce_error.main(["--root", root, *args]), 0)
         return output.getvalue()
 
+    def test_interleaved_queries(self):
+        for first, option, second in (
+            ("BadCafe1", ("--exact-name",), "kErrorBusy"),
+            ("0x81230041", ("--json",), "-2128412607"),
+            ("kErrorRetry", ("--library", "ToySouth"), "kErrorBusy"),
+            ("kErrorBusy", ("--facility", "-2128412607"), "kErrorRetry"),
+        ):
+            with self.subTest(option=option):
+                expected = self.run_lookup(*option, first, second)
+                self.assertEqual(self.run_lookup(first, second, *option), expected)
+                self.assertEqual(self.run_lookup(first, *option, second), expected)
+
+    def test_end_of_options(self):
+        literals = ["--exact-name", "--", "--unknown"]
+        for prefix in ([], ["kErrorBusy"]):
+            with self.subTest(prefix=prefix):
+                results = json.loads(self.run_lookup(*prefix, "--json", "--", *literals))
+                self.assertEqual([row["query"] for row in results], prefix + literals)
+
+    def test_unknown_option(self):
+        from contextlib import redirect_stderr
+
+        errors = io.StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            self.run_lookup("kErrorRetry", "--unknown", "kErrorBusy")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--unknown", errors.getvalue())
+
     def test_explicit_positive_decimal_queries(self):
         results = json.loads(self.run_lookup("--json", "0x81230041", "-2128412607", "2166554689",
                                              "+2166554689", " +" + "0" * 5000 + "2166554689 "))
