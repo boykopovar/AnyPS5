@@ -428,6 +428,7 @@ private:
         append(key, value.deviceAtomicWorkgroupMemoryBarriers);
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
+        append(key, value.hostInterpolationInexactConstants);
         append(key, value.shaderImageMinLod);
         append(key, value.nullDescriptor);
         append(key, value.float16WidenNans);

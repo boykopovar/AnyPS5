@@ -1,8 +1,10 @@
 #include "Optimization/HostInterpolationChecker.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "IntermediateRepresentation/IrMetadata/StageIO.hpp"
 #include "Optimization/DeadCodeEliminator.hpp"
 #include "Optimization/MaskedSelectEliminator.hpp"
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -184,6 +186,126 @@ std::uint32_t withoutSharedSlots(std::uint32_t host, std::uint32_t used, const I
     return kept;
 }
 
+bool isImmediate(const IrValue* value, std::uint32_t bits) {
+    return value->HasImmediate() && value->ImmediateU32() == bits;
+}
+
+const IrValue* maskedOperand(const IrValue* value, IrOpcode opcode, std::uint32_t bits) {
+    if (value->Opcode() != opcode || value->ArgumentCount() != 2u) return nullptr;
+    const IrValue* lhs = value->Argument(0)->Resolve();
+    const IrValue* rhs = value->Argument(1)->Resolve();
+    if (isImmediate(rhs, bits)) return lhs;
+    if (isImmediate(lhs, bits)) return rhs;
+    return nullptr;
+}
+
+const IrValue* bitsOf(const IrValue* value) {
+    value = value->Resolve();
+    while ((value->Opcode() == IrOpcode::BitCastU32F32 || value->Opcode() == IrOpcode::BitCastF32U32) && value->ArgumentCount() == 1u) value = value->Argument(0)->Resolve();
+    return value;
+}
+
+bool testsForNan(const IrValue* condition, const IrValue* arm) {
+    condition = condition->Resolve();
+    const IrValue* bits = bitsOf(arm);
+    if (const IrValue* quieted = maskedOperand(bits, IrOpcode::BitwiseOr32, 0x00400000u)) bits = bitsOf(quieted);
+    if (condition->Opcode() == IrOpcode::FPIsNan32 && condition->ArgumentCount() == 1u) return bitsOf(condition->Argument(0)) == bits;
+    if (condition->Opcode() != IrOpcode::UGreaterThan32 || condition->ArgumentCount() != 2u || !isImmediate(condition->Argument(1)->Resolve(), 0x7f800000u)) return false;
+    const IrValue* magnitude = maskedOperand(condition->Argument(0)->Resolve(), IrOpcode::BitwiseAnd32, 0x7fffffffu);
+    return magnitude != nullptr && bitsOf(magnitude) == bits;
+}
+
+bool isNanGuardSelect(const IrValue& user, std::size_t operand) {
+    if (operand != 1u || user.ArgumentCount() != 3u) return false;
+    const IrValue* condition = user.Argument(0)->Resolve();
+    return testsForNan(condition, user.Argument(1)) || testsForNan(condition, user.Argument(2));
+}
+
+bool isLog2OneCheck(const IrValue& user) {
+    if (user.Opcode() != IrOpcode::IEqual32 || user.ArgumentCount() != 2u || maskedOperand(&user, IrOpcode::IEqual32, 0x3f800000u) == nullptr) return false;
+    return user.HasUses() && std::ranges::all_of(user.OperandUses(), [](const auto& use) {
+        return use.operand == 0u && use.user->Opcode() == IrOpcode::SelectU32 && use.user->ArgumentCount() == 3u && isImmediate(use.user->Argument(1)->Resolve(), 0u);
+    });
+}
+
+bool isExactOperation(const IrValue& user) {
+    switch (user.Opcode()) {
+        case IrOpcode::FFloor32:
+        case IrOpcode::FPFloor32:
+        case IrOpcode::FPFloor64:
+        case IrOpcode::FPTrunc32:
+        case IrOpcode::FPTrunc64:
+        case IrOpcode::FFract32:
+        case IrOpcode::FPFract32:
+        case IrOpcode::FPFract64:
+        case IrOpcode::FCeil32:
+        case IrOpcode::FPCeil32:
+        case IrOpcode::FPCeil64:
+        case IrOpcode::ConvertFToI32:
+        case IrOpcode::ConvertFToU32:
+        case IrOpcode::ConvertS32F32:
+        case IrOpcode::ConvertU32F32:
+        case IrOpcode::ConvertS32F64:
+        case IrOpcode::ConvertU32F64:
+        case IrOpcode::FPOrdEqual32:
+        case IrOpcode::FPUnordEqual32:
+        case IrOpcode::FPOrdNotEqual32:
+        case IrOpcode::FPUnordNotEqual32:
+        case IrOpcode::CompareEqual:
+        case IrOpcode::CompareNotEqual:
+            return true;
+        case IrOpcode::IEqual32:
+        case IrOpcode::INotEqual32:
+            return !isLog2OneCheck(user);
+        default:
+            return false;
+    }
+}
+
+bool reachesExactOperation(const IrValue& root) {
+    std::vector<const IrValue*> worklist;
+    IdMap<IrValue, bool> visited;
+    const auto push = [&](const IrValue* value) {
+        value = value->Resolve();
+        if (visited.Emplace(value, true)) worklist.push_back(value);
+    };
+    push(&root);
+    while (!worklist.empty()) {
+        const IrValue* current = worklist.back();
+        worklist.pop_back();
+        for (const auto& use : current->OperandUses()) {
+            const IrValue& user = *use.user;
+            if (isExactOperation(user)) return true;
+            if (user.IsIdentity() || user.Opcode() == IrOpcode::BitCastU32F32 || user.Opcode() == IrOpcode::BitCastF32U32 ||
+                user.Opcode() == IrOpcode::Phi || user.Opcode() == IrOpcode::FPAbs32 || user.Opcode() == IrOpcode::FPNeg32 ||
+                user.Opcode() == IrOpcode::ConvertF64F32) {
+                push(&user);
+            } else if ((user.Opcode() == IrOpcode::Select || user.Opcode() == IrOpcode::SelectU32 || user.Opcode() == IrOpcode::SelectF32) &&
+                       (use.operand == 1u || use.operand == 2u) && !isNanGuardSelect(user, use.operand)) {
+                push(&user);
+            } else if ((user.Opcode() == IrOpcode::ReadFirstLane || user.Opcode() == IrOpcode::ReadLane) && use.operand == 0u) {
+                push(&user);
+            } else if (maskedOperand(&user, IrOpcode::BitwiseXor32, 0x80000000u) == current) {
+                push(&user);
+            } else if (maskedOperand(&user, IrOpcode::BitwiseAnd32, 0x7fffffffu) == current) {
+                for (const auto& absUse : user.OperandUses()) {
+                    const IrValue& absUser = *absUse.user;
+                    if (absUser.Opcode() == IrOpcode::BitCastF32U32) {
+                        push(&absUser);
+                    } else if (absUser.Opcode() == IrOpcode::SelectU32 && absUser.ArgumentCount() == 3u && absUse.operand == 2u) {
+                        const IrValue* arm1 = absUser.Argument(1)->Resolve();
+                        const bool denormOrder = arm1->Opcode() == IrOpcode::ISub32 && arm1->ArgumentCount() == 2u &&
+                                                 isImmediate(arm1->Argument(0)->Resolve(), 0u) && arm1->Argument(1)->Resolve() == &user;
+                        const bool denormFlush = isImmediate(arm1, 0u) || maskedOperand(arm1, IrOpcode::BitwiseAnd32, 0x80000000u) == &user;
+                        if (denormOrder || denormFlush) push(&absUser);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool removeHostInterpolation(IrProgram& program, const std::vector<IrValue*>& selects) {
     for (auto* select : selects) select->ReplaceAllUsesWith(select->Argument(2));
     for (const auto& block : program.Blocks()) {
@@ -211,7 +333,7 @@ bool removeHostInterpolation(IrProgram& program, const std::vector<IrValue*>& se
 
 }
 
-bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat) const {
+bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat, bool refuseExactUses) const {
     if ((program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs) != 0u) return false;
     const auto firstVertex = firstVertexFlat ? firstVertexInputs(program, pixel) : 0u;
     std::vector<IrValue*> selects;
@@ -220,6 +342,13 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
         for (const IrValue* inst : block->Instructions()) {
             if (!exact(*inst, program, pixel, firstVertex, selects)) return false;
             if (inst->Opcode() == IrOpcode::InterpolateHostP2) addPosition(*inst, positions);
+            if (refuseExactUses && inst->Opcode() == IrOpcode::GetAttribute) {
+                const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
+                if (input < pixel.inputNum && !pixel.InputIsDefault(input) && !pixel.InputIsFlat(input) &&
+                    !(input < 32u && (firstVertex >> input & 1u) != 0u) && reachesExactOperation(*inst)) {
+                    return false;
+                }
+            }
         }
     }
     if (positions.Several() != 0u) return false;
@@ -241,7 +370,7 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
     return true;
 }
 
-std::uint32_t HostInterpolationChecker::HostInputs(const IrProgram& program, const ShaderPixelInputInfo& pixel) const {
+std::uint32_t HostInterpolationChecker::HostInputs(const IrProgram& program, const ShaderPixelInputInfo& pixel, bool refuseExactUses) const {
     std::uint32_t interpolated = 0;
     const auto bothPairs = program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs;
     std::uint32_t perVertex = bothPairs;
@@ -250,6 +379,12 @@ std::uint32_t HostInterpolationChecker::HostInputs(const IrProgram& program, con
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
             if (inst->Opcode() == IrOpcode::GetInterpolationParameter || inst->Opcode() == IrOpcode::GetInterpolationParameterF16) perVertex |= inputBit(*inst);
+            if (refuseExactUses && inst->Opcode() == IrOpcode::GetAttribute) {
+                const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
+                if (input < pixel.inputNum && !pixel.InputIsDefault(input) && !pixel.InputIsFlat(input) && reachesExactOperation(*inst)) {
+                    perVertex |= inputBit(*inst);
+                }
+            }
             if (!isHostInterpolation(*inst)) continue;
             interpolated |= inputBit(*inst);
             if ((bothPairs & inputBit(*inst)) == 0u && exact(*inst, program, pixel, 0u, selects)) {

@@ -33,5 +33,12 @@ int main() {
         std::fprintf(stderr, "host interpolation must be preferred on RADV and NVIDIA only\n");
         ++failures;
     }
+    for (const auto& item : Cases) {
+        const bool expected = item.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        if (AgcDriver::HostInterpolationInexactConstants(item.driver) != expected) {
+            std::fprintf(stderr, "driver %d: expected %s host interpolation constants\n", static_cast<int>(item.driver), expected ? "inexact" : "exact");
+            ++failures;
+        }
+    }
     return failures == 0 ? 0 : 1;
 }

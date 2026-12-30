@@ -9,8 +9,8 @@ namespace ShaderRecompiler {
 
 class HostInterpolationChecker {
 public:
-    [[nodiscard]] bool Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat) const;
-    [[nodiscard]] std::uint32_t HostInputs(const IrProgram& program, const ShaderPixelInputInfo& pixel) const;
+    [[nodiscard]] bool Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat, bool refuseExactUses = false) const;
+    [[nodiscard]] std::uint32_t HostInputs(const IrProgram& program, const ShaderPixelInputInfo& pixel, bool refuseExactUses = false) const;
     [[nodiscard]] bool LowerHostInputs(IrProgram& program, const ShaderPixelInputInfo& pixel) const;
 };
 
