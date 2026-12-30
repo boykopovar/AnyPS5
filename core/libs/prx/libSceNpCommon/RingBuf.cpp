@@ -366,7 +366,7 @@ int APS5_VABI _ZN3sce2np13RingBufMemory4InitEm(NpRingBufMemory* self, std::size_
     const int savedErrno = errno;
     const bool writable = GuestWritable_nid_no_patch(self, sizeof(NpRingBufMemory));
     errno = savedErrno;
-    if (!writable) throw std::invalid_argument("sce::np::RingBufMemory::Init: the guest memory is not writable");
+    if (!writable) GuestFault_nid_no_patch(Function);
     auto* buf = static_cast<std::uint8_t*>(allocator.allocator.allocate(bufSize, allocator.allocator.context));
     if (buf == nullptr) return allocator.outOfMemoryError;
     try {
@@ -398,20 +398,19 @@ int APS5_VABI _ZN3sce2np13RingBufMemory6ExpandEm(NpRingBufMemory* self, std::siz
     constexpr const char* Function = "sce::np::RingBufMemory::Expand";
     NpRingBufMemory memory = Load(self, Function);
     NpRingBuf& ringBuf = memory.ringBuf;
-    Require(ringBuf.buf != nullptr, "sce::np::RingBufMemory::Expand: the ring buffer has no buffer");
     Require(extraSize <= SIZE_MAX - ringBuf.bufSize, "sce::np::RingBufMemory::Expand: the new size overflows");
     const NpAllocatorEx allocator = Load(memory.allocator, Function);
     const int savedErrno = errno;
     const bool writable = GuestWritable_nid_no_patch(self, sizeof(NpRingBufMemory));
     errno = savedErrno;
-    if (!writable) throw std::invalid_argument("sce::np::RingBufMemory::Expand: the guest memory is not writable");
+    if (!writable) GuestFault_nid_no_patch(Function);
     auto* buf = static_cast<std::uint8_t*>(allocator.allocator.reallocate(ringBuf.buf, ringBuf.bufSize + extraSize,
         allocator.allocator.context));
     if (buf == nullptr) return NP_RING_BUF_ERROR_OUT_OF_MEMORY;
-    const std::size_t readOffset = static_cast<std::size_t>(ringBuf.readPointer - ringBuf.buf);
-    const std::size_t writeOffset = static_cast<std::size_t>(ringBuf.writePointer - ringBuf.buf);
+    const std::size_t readOffset = ringBuf.buf == nullptr ? 0 : static_cast<std::size_t>(ringBuf.readPointer - ringBuf.buf);
+    const std::size_t writeOffset = ringBuf.buf == nullptr ? 0 : static_cast<std::size_t>(ringBuf.writePointer - ringBuf.buf);
     std::size_t newReadOffset = readOffset;
-    if (ringBuf.writePointer < ringBuf.readPointer) {
+    if (ringBuf.buf != nullptr && ringBuf.writePointer < ringBuf.readPointer) {
         std::vector<std::uint8_t> moved(ringBuf.bufSize - readOffset);
         CopyIn(moved.data(), buf + readOffset, moved.size(), Function);
         CopyOut(buf + readOffset + extraSize, moved.data(), moved.size(), Function);

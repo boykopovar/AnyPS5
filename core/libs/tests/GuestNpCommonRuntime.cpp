@@ -986,18 +986,10 @@ void TestRingBufInitCleanup() {
     NpAllocatorEx allocator {{RingBufferAllocate, RingBufferReallocate, RingBufferRelease, &tracker}, 0x1234};
     NpRingBufMemory memory {};
     _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&memory, &allocator);
-    bool refused = false;
-    try {
-        _ZN3sce2np13RingBufMemory6ExpandEm(&memory, 4);
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    Require(refused && tracker.allocations == 0 && tracker.releases == 0 && memory.ringBuf.buf == nullptr,
-        "expanding an uninitialized memory ring buffer is refused without touching the allocator");
     Require(_ZN3sce2np13RingBufMemory4InitEm(&memory, 4) == 0 && tracker.live.size() == 1
             && tracker.live.front() == memory.ringBuf.buf,
         "a memory ring buffer records its allocated storage");
-    refused = false;
+    bool refused = false;
     try {
         _ZN3sce2np13RingBufMemory4InitEm(&memory, 8);
     } catch (const std::invalid_argument&) {
@@ -1018,6 +1010,23 @@ void TestRingBufInitCleanup() {
     _ZN3sce2np13RingBufMemory7DestroyEv(&memory);
     Require(tracker.releases == 3 && tracker.live.empty() && memory.ringBuf.buf == nullptr,
         "destroying the memory ring buffer releases its original storage");
+
+    RingBufferAllocator expandTracker;
+    NpAllocatorEx expandAllocator {{RingBufferAllocate, RingBufferReallocate, RingBufferRelease, &expandTracker}, 0x1234};
+    NpRingBufMemory expanded {};
+    _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&expanded, &expandAllocator);
+    Require(_ZN3sce2np13RingBufMemory6ExpandEm(&expanded, 4) == 0 && expandTracker.allocations == 0 && expandTracker.releases == 0
+            && expandTracker.live.size() == 1 && expandTracker.live.front() == expanded.ringBuf.buf
+            && expanded.ringBuf.buf != nullptr && expanded.ringBuf.bufSize == 4 && expanded.ringBuf.readPointer == expanded.ringBuf.buf
+            && expanded.ringBuf.writePointer == expanded.ringBuf.buf,
+        "expanding an uninitialized memory ring buffer allocates usable storage");
+    Require(_ZN3sce2np7RingBuf5WriteEPKvm(&expanded.ringBuf, "abc", 3) == 0, "expanded storage accepts a write");
+    char readBack[4] = {};
+    Require(_ZN3sce2np7RingBuf4ReadEPvm(&expanded.ringBuf, readBack, 3) == 0 && std::memcmp(readBack, "abc", 3) == 0,
+        "expanded storage returns its queued bytes");
+    _ZN3sce2np13RingBufMemory7DestroyEv(&expanded);
+    Require(expandTracker.releases == 1 && expandTracker.live.empty() && expanded.ringBuf.buf == nullptr,
+        "destroying the expanded memory ring buffer releases its storage");
 }
 
 void TestRingBufBounds() {
@@ -2361,15 +2370,13 @@ void TestRingBufMemoryReadOnlyBoundary() {
     const NpRingBufMemory before = *memory;
     pages.ReadOnlyTail();
     errno = 71;
-    bool refused = false;
-    try {
-        _ZN3sce2np13RingBufMemory4InitEm(memory, 4);
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    Require(refused && tracker.allocations == 0 && tracker.releases == 0 && errno == 71
-            && std::memcmp(memory, &before, sizeof(before)) == 0,
-        "a memory ring buffer crossing into a read-only page is refused without allocating");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); }) && tracker.allocations == 0 && tracker.releases == 0
+            && errno == 71 && std::memcmp(memory, &before, sizeof(before)) == 0,
+        "a memory ring buffer crossing into a read-only page faults on init without allocating");
+    errno = 71;
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }) && tracker.allocations == 0 && tracker.releases == 0
+            && errno == 71 && std::memcmp(memory, &before, sizeof(before)) == 0,
+        "a memory ring buffer crossing into a read-only page faults on expand without reallocating");
 }
 
 template <class Call>
