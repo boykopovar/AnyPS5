@@ -682,10 +682,17 @@ def replay_comparison_report(report, markdown=False):
     for arm, observation in observations.items():
         cells = [_comparison_metric_cell(metric, observation["healthy_trials"]) for metric in observation["metrics"].values()]
         lines.append(f"| {arm} | {observation['healthy_trials']} / {observation['attempted_trials']} | " + " | ".join(cells) + " |")
-    lines.extend(["", "| Run | Arm | Phase | Exit | Evidence issues |", "| --- | --- | --- | --- | --- |"])
+    lines.extend(["", "| Run | Arm | Phase | Iteration | Exit | Evidence issues |", "| --- | --- | --- | --- | --- | --- |"])
     for index, row in enumerate(result["runs"], 1):
-        issues = row.get("assessment", {}).get("issues", [])
-        lines.append("| " + " | ".join(escape(value) for value in (index, row.get("arm", "unavailable"), row.get("phase", "unavailable"), row.get("returncode", "unavailable"), "; ".join(issues) or "none recorded")) + " |")
+        code = row.get("returncode")
+        status = str(code) if code is not None else "unavailable"
+        if row["timed_out"]:
+            status += " (timeout)"
+        if row["log_limit"]:
+            status += " (log limit)"
+        issues = "; ".join(row["assessment"]["issues"]) or "none recorded"
+        cells = (index, row["arm"], row["phase"], row["iteration"], status, issues)
+        lines.append("| " + " | ".join(escape(value) for value in cells) + " |")
     lines.extend(["", "| Trial pair | Replay seconds change | Throughput change | Ready-frame p50 change | Warm ms per frame change | Warm GPU ms per frame change | Evidence issues |",
                   "| --- | --- | --- | --- | --- | --- | --- |"])
     for pair in pairs:

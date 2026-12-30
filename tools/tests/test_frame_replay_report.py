@@ -242,6 +242,16 @@ class ReplayComparisonReportTests(unittest.TestCase):
         both = comparison_report(first, comparison_trial("baseline", 2, replay_s=0.2, frame_ms=ready), markdown=True)
         self.assertNotIn("(n=1)", both)
 
+    def test_run_outcomes_identify_the_affected_iterations(self):
+        timeout = {**comparison_trial("candidate", 8), "returncode": None, "timed_out": True}
+        limited = {**comparison_trial("candidate", 3), "returncode": 0, "log_limit": True}
+        missing = {**comparison_trial("baseline", 3), "returncode": None}
+        text = comparison_report(timeout, limited, missing, markdown=True)
+        self.assertIn("| Run | Arm | Phase | Iteration | Exit | Evidence issues |", text)
+        self.assertIn("| 1 | candidate | trial | 8 | unavailable (timeout) |", text)
+        self.assertIn("| 2 | candidate | trial | 3 | 0 (log limit) |", text)
+        self.assertIn("| 3 | baseline | trial | 3 | unavailable |", text)
+
 
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):
