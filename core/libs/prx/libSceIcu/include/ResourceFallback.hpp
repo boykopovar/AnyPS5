@@ -11,6 +11,10 @@ void APS5_VABI ures_resetIterator_nid_postfix(UResourceBundle* bundle);
 UResourceBundle* APS5_VABI ures_getNextResource_nid_postfix(UResourceBundle* bundle, UResourceBundle* fillIn, std::int32_t* status);
 const char16_t* APS5_VABI ures_getNextString_nid_postfix(UResourceBundle* bundle, std::int32_t* length, const char** key,
     std::int32_t* status);
+UResourceBundle* APS5_VABI ures_getByKey_nid_postfix(const UResourceBundle* bundle, const char* key,
+    UResourceBundle* fillIn, std::int32_t* status);
+const char16_t* APS5_VABI ures_getStringByKey_nid_postfix(const UResourceBundle* bundle, const char* key,
+    std::int32_t* length, std::int32_t* status);
 UResourceBundle* APS5_VABI ures_getByKeyWithFallback_nid_postfix(const UResourceBundle* bundle, const char* key,
     UResourceBundle* fillIn, std::int32_t* status);
 void APS5_VABI ures_getValueWithFallback_nid_postfix(const UResourceBundle* bundle, const char* path, UResourceBundle* fillIn,
