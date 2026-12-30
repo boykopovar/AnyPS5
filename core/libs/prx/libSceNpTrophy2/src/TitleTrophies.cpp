@@ -236,11 +236,12 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
                 changes.updates.push_back({rule.statId, first, rule.input});
                 continue;
             }
-            const auto current = stats.Value(userId, serviceLabel, rule.statId).value_or(definition.initial);
             std::uint64_t next = mask;
-            if (definition.aggregation == StatAggregation::Collection) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
-            else if (definition.aggregation == StatAggregation::EachLatest) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
-            stats.Set(userId, serviceLabel, rule.statId, next);
+            if (definition.aggregation == StatAggregation::Collection || definition.aggregation == StatAggregation::EachLatest) {
+                next = stats.UpdateBits(userId, serviceLabel, rule.statId, definition.initial, mask, rule.convert == StatConvert::Reverse);
+            } else {
+                stats.Set(userId, serviceLabel, rule.statId, next);
+            }
             changes.updates.push_back({rule.statId, next, rule.input});
             continue;
         }

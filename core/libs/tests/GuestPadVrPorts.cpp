@@ -55,11 +55,11 @@ void ClosedGate() {
 
 void OpenGate() {
     EnterTitle(kVillageAttribute3, "guest_pad_vr_ports_open_");
-    const int early = scePadOpen_nid_postfix(kUser, 3, 0, nullptr);
-    Require(early > 0);
+    Require(scePadOpen_nid_postfix(kUser, 3, 0, nullptr) == kNotInitialized);
+    Require(scePadGetHandle(kUser, 3, 0) == kNotInitialized);
     PadVrControllerData earlyState;
-    Require(scePadVrControllerReadState(early, &earlyState) == kNotInitialized);
-    Require(scePadClose_nid_postfix(early) == PAD_OK);
+    Require(scePadVrControllerReadState(PAD_VR_HANDLE, &earlyState) == kNotInitialized);
+    Require(scePadClose_nid_postfix(PAD_VR_HANDLE) == kNotInitialized);
     Require(scePadInit_nid_postfix() == PAD_OK);
     for (const int type : {3, 4}) {
         Require(scePadGetHandle(kUser, type, 0) == kNoHandle);

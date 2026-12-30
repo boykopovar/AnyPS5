@@ -72,17 +72,15 @@ private:
     void increaseSize(std::size_t newSize);
 };
 
-enum class UTF8ConversionError : std::uint8_t { OutOfMemory, IllegalSource, SourceExhausted };
-
 struct ExpectedString {
     union {
         WtfAbi::String value;
-        UTF8ConversionError error;
+        std::uint32_t error;
     };
     bool has;
 
     explicit ExpectedString(WtfAbi::String&& string) : value(std::move(string)), has(true) {}
-    explicit ExpectedString(UTF8ConversionError code) : error(code), has(false) {}
+    explicit ExpectedString(std::uint32_t code) : error(code), has(false) {}
     ExpectedString(const ExpectedString&) = delete;
     ExpectedString(ExpectedString&& other) noexcept : has(other.has) {
         if (has) new (&value) WtfAbi::String(std::move(other.value));

@@ -47,6 +47,7 @@ constexpr int AUDIO_IN_ERROR_INVALID_STATE = static_cast<int>(0x80260109);
 constexpr int AUDIO_IN_ERROR_BUSY = static_cast<int>(0x8026010A);
 constexpr int AUDIO_IN_ERROR_INVALID_DEVICE = static_cast<int>(0x8026010F);
 constexpr int AUDIO_IN_SILENT_STATE_DEVICE_NONE = 1;
+constexpr int AUDIO_IN_SILENT_STATE_MUTED = 4;
 constexpr std::uint32_t HANDLE_BASE = 0x30000000;
 constexpr std::uint32_t MAX_QUEUED_BLOCKS = 4;
 constexpr std::size_t MAX_CAPTURE_BYTES = 0x100u * 2u * sizeof(float);
@@ -156,6 +157,9 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         if (timedOutDefaultInput && (selectedName.empty() || selectedName == *timedOutDefaultInput))
             return {0, {}, 0, std::move(timedOutDefaultInput)};
     }
+    const std::string openName = named || selectedName.empty() ? selectedName :
+        audioin::detail::listedDefaultName(selectedName, SDL_GetNumAudioDevices(1),
+            [](int index) { return SDL_GetAudioDeviceName(index, 1); });
     std::chrono::milliseconds delay{};
     if (const char* stall = std::getenv("ANYPS5_TEST_AUDIO_IN_OPEN_STALL_MS")) {
         const char* end = stall + std::strlen(stall);
@@ -167,10 +171,10 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
     }
     const auto muteState = HostAudioInMuteState_nid_no_patch();
     const auto opened = audioin::detail::openWithin(OPEN_LIMIT,
-        [selectedName, desired, delay]() mutable {
+        [openName, desired, delay]() mutable {
             SDL_AudioSpec obtained{};
             if (delay.count() != 0) std::this_thread::sleep_for(delay);
-            const char* deviceName = !selectedName.empty() ? selectedName.c_str() : nullptr;
+            const char* deviceName = !openName.empty() ? openName.c_str() : nullptr;
             const SDL_AudioDeviceID device = SDL_OpenAudioDevice(deviceName, 1, &desired, &obtained, 0);
             if (device != 0) SDL_PauseAudioDevice(device, 0);
             return static_cast<std::uint32_t>(device);
@@ -369,7 +373,9 @@ int APS5_VABI sceAudioInGetSilentState(int handle) {
     std::lock_guard lock(g_mutex);
     Port* port;
     if (const int error = findPort(handle, &port)) return error;
-    return port->device != 0 ? 0 : AUDIO_IN_SILENT_STATE_DEVICE_NONE;
+    const int deviceState = port->device != 0 ? 0 : AUDIO_IN_SILENT_STATE_DEVICE_NONE;
+    const bool muted = (HostAudioInMuteState_nid_no_patch() & 1u) != 0;
+    return deviceState | (muted ? AUDIO_IN_SILENT_STATE_MUTED : 0);
 }
 
 int APS5_VABI sceAudioInInput(int handle, void* dest) {

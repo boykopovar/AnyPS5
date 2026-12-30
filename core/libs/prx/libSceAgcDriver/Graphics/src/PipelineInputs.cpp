@@ -293,7 +293,7 @@ bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputSta
         if (!validShaderStage(shaderStage)) return false;
         stage.stage = static_cast<ShaderRecompiler::ShaderStage>(shaderStage);
         const auto generator = cursor.Raw<std::uint32_t>();
-        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::TessellationCaptureGeometry)) return false;
+        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::StereoGeometry)) return false;
         stage.generator = static_cast<PipelineInputGenerator>(generator);
         const auto substitution = cursor.Raw<std::uint8_t>();
         if (substitution > static_cast<std::uint8_t>(PipelineInputSubstitution::Copied)) return false;

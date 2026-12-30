@@ -130,7 +130,7 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         }
         if (test.kind == ResourceKind::ScalarBuffer) emit(test.opcode, test.type, {&handle, byteOffset});
         else if (test.store || test.atomic) emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &constant(0x12345678u), &enabled});
-        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
+        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
@@ -338,6 +338,7 @@ private:
             if (invocation) {
                 const auto name = rootName(instruction[3]);
                 if (name == "gl_WorkGroupID") return invocation->hostGroup.at(value(definition(instruction[3]).back()));
+                if (name == "gl_LocalInvocationIndex") return invocation->lane;
                 if (name == "gl_SubgroupID") return invocation->lane / 32u;
                 if (name == "gl_SubgroupInvocationID") return invocation->lane % 32u;
             }

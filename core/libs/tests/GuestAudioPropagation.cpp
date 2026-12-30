@@ -2758,6 +2758,25 @@ int main() {
                 "calculated paths are not committed to the source path slots");
         Require(sceAudioPropagationSystemDestroy(direct.system) == 0, "direct render system destroy");
 
+        std::array<std::vector<float>, 2> directionOutputs;
+        for (const std::size_t aimless : {std::size_t{0}, std::size_t{1}}) {
+            MeasuredRig rig;
+            make(rig, none);
+            rig.pcm[0] = 1.0f;
+            const float direction[4]{aimless != 0 ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f};
+            const AudioPropagation::Attribute attribute{1, 0, direction, sizeof(direction), 0, 0};
+            Require(sceAudioPropagationSourceSetAttributes(rig.source, &attribute, 1) == 0, "source direction");
+            attributes(rig);
+            setPath(rig, 1.0f, 0.5f, 0.0f, 1.0f);
+            for (int frame = 0; frame < 3; ++frame) {
+                render(rig);
+                directionOutputs[aimless].insert(directionOutputs[aimless].end(), rig.out.begin(), rig.out.end());
+            }
+            Require(sceAudioPropagationSystemDestroy(rig.system) == 0, "direction render system destroy");
+        }
+        Require(std::any_of(directionOutputs[0].begin(), directionOutputs[0].end(), [](float sample) { return sample != 0.0f; }), "the source with a direction is audible");
+        Require(directionOutputs[1] == directionOutputs[0], "a source without a direction renders as one inside its inner cone");
+
         MeasuredRig atomicCalc;
         make(atomicCalc, none);
         atomicCalc.pcm[0] = 1.0f;
@@ -3062,6 +3081,26 @@ int main() {
         outA.fill(0.0f);
         Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-ramp-down silent render");
         Require(std::all_of(outA.begin(), outA.end(), [](float v) { return v == 0.0f; }), "deactivated path is silent after ramp-down");
+
+        std::array<float, 1024> tonePcm{};
+        for (std::size_t i = 0; i < tonePcm.size(); ++i) tonePcm[i] = std::sin(static_cast<float>(i % 8) * 0.78539816f);
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recTone{tonePcm.data(), sizeof(tonePcm), 0, {}};
+        const AudioPropagation::Attribute attrTone{4, 0, &recTone, 24, 0, 0};
+        Require(sceAudioPropagationSourceSetAudioPath(pathA, &fracPath, 1.0f) == 0, "reactivate filtered path");
+        for (int frame = 0; frame < 6; ++frame) {
+            if (frame == 5) Require(sceAudioPropagationSourceSetAudioPath(pathA, &invalidPath, 0.0f) == 0, "deactivate filtered path during a tone");
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrTone, 1) == 0 && sceAudioPropagationSourceSetAttributes(srcB, &attrTone, 1) == 0, "tone pcm");
+            outA.fill(0.0f);
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0, "tone render");
+        }
+        float tonePeak = 0.0f;
+        for (std::size_t i = 0; i < 1024; ++i) tonePeak = std::max(tonePeak, std::fabs(outB[i]));
+        Require(tonePeak > 0.0f, "the filtered tone is audible");
+        for (std::size_t i = 0; i < 1024; ++i) {
+            const float faded = outB[i] * (1.0f - static_cast<float>(i) / 1024.0f);
+            Require(std::fabs(outA[i] - faded) <= tonePeak * 0.01f, "a deactivated path fades out with its material filter");
+        }
 
         const auto nanPath = makeThreePoint(nanMat, 10.0f, 5.0f, 0.0f);
         Require(sceAudioPropagationSourceSetAudioPath(pathB, &nanPath, 1.0f) == 0, "nan material path");

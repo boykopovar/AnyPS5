@@ -3914,6 +3914,12 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
     return 0;
 }
 
+static const Resolver* UnreportedLookup(int eid, const EpollRegistrations::Entry& registration) {
+    const auto resolver = g_resolvers.find(registration.first);
+    if (resolver == g_resolvers.end() || (registration.second->events & NET_EPOLLIN) == 0) return nullptr;
+    return g_epoll_resolvers_reported[eid][registration.first] == resolver->second.completions ? nullptr : &resolver->second;
+}
+
 int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int timeout) {
     if (!events || maxevents <= 0) return fail(NET_EINVAL);
     const auto output = reinterpret_cast<std::uintptr_t>(events);
@@ -3937,26 +3943,18 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
     for (;;) {
         std::vector<Watch> watches;
         std::vector<Watch> kernelWatches;
+        bool lookupCompleted = false;
         {
             std::lock_guard lk(g_mutex);
             if (g_epolls.count(eid) == 0) return fail(NET_EBADF);
             if (g_epoll_aborted.erase(eid) != 0) return fail(NET_ECONNABORTED);
             const auto registration = g_epoll_socks.find(eid);
             if (registration != g_epoll_socks.end()) {
-                int count = 0;
-                auto& reported = g_epoll_resolvers_reported[eid];
                 for (const auto& entry : registration->second) {
-                    const auto resolver = g_resolvers.find(entry.first);
-                    if (resolver == g_resolvers.end() || count >= maxevents) continue;
-                    if ((entry.second->events & NET_EPOLLIN) == 0 || reported[entry.first] == resolver->second.completions) continue;
-                    const auto flags = NET_EPOLLIN | NET_EPOLLDESCID | (resolver->second.hangup ? NET_EPOLLHUP : 0u);
-                    if (!copyReady(count, *entry.second, entry.first, flags)) return count != 0 ? count : fail(NET_EFAULT);
-                    reported[entry.first] = resolver->second.completions;
-                    ++count;
-                }
-                if (count > 0) return count;
-                for (const auto& entry : registration->second) {
-                    if (g_resolvers.count(entry.first) != 0) continue;
+                    if (g_resolvers.count(entry.first) != 0) {
+                        if (UnreportedLookup(eid, entry) != nullptr) lookupCompleted = true;
+                        continue;
+                    }
                     const auto socket = g_socks.find(entry.first);
                     if (socket == g_socks.end()) kernelWatches.push_back({entry.first, entry.second, Sock{}, nullptr, INVALID_NATIVE_SOCKET});
                     else watches.push_back({entry.first, entry.second, socket->second, nullptr, socket->second.native->value});
@@ -3984,7 +3982,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
                 }
             }
         }
-        if (watches.empty()) {
+        if (watches.empty() && !lookupCompleted) {
             if (timeout == 0) return 0;
             std::unique_lock lk(g_mutex);
             const auto now = std::chrono::steady_clock::now();
@@ -4018,20 +4016,20 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
-        if (timeout > 0 && now >= deadline) return 0;
+        const bool expired = timeout == 0 || (timeout > 0 && now >= deadline);
         int wait_ms = 10;
-        if (timeout == 0) wait_ms = 0;
+        if (expired || lookupCompleted) wait_ms = 0;
         else if (timeout > 0) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
             wait_ms = static_cast<int>(std::min<std::int64_t>(10, (remaining + 999) / 1000));
         }
 #ifdef _WIN32
-        const int ready_count = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
+        const int ready_count = descriptors.empty() ? 0 : WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (!watches[index].kernelOwner)
                 descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
 #else
-        const int ready_count = ::poll(descriptors.data(), descriptors.size(), wait_ms);
+        const int ready_count = descriptors.empty() ? 0 : ::poll(descriptors.data(), descriptors.size(), wait_ms);
 #ifdef __APPLE__
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (!watches[index].kernelOwner)
@@ -4043,42 +4041,51 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             std::lock_guard lk(g_mutex);
             if (g_epolls.count(eid) == 0) return fail(NET_EBADF);
             if (g_epoll_aborted.erase(eid) != 0) return fail(NET_ECONNABORTED);
-            if (ready_count > 0) {
-                int count = 0;
-                const auto& registrations = g_epoll_socks.at(eid);
-                auto& lastReported = g_epoll_last_reported[eid];
-                std::vector<std::size_t> order;
-                for (std::size_t index = 0; index < descriptors.size(); ++index)
-                    if (descriptors[index].revents) order.push_back(index);
-                std::sort(order.begin(), order.end(), [&, last = lastReported](std::size_t left, std::size_t right) {
-                    const int first = watches[left].descriptor;
-                    const int second = watches[right].descriptor;
-                    return std::pair(first <= last, first) < std::pair(second <= last, second);
-                });
-                for (const std::size_t index : order) {
-                    if (count >= maxevents) break;
-                    const auto registration = registrations.find(watches[index].descriptor);
-                    if (registration == registrations.end() || registration->second != watches[index].registration) continue;
-                    const auto native_events = descriptors[index].revents;
-                    std::uint32_t guest_events = 0;
+            struct Ready {
+                int descriptor;
+                std::shared_ptr<const NetEpollEvent> registration;
+                std::uint32_t events;
+            };
+            std::vector<Ready> ready;
+            const auto& registrations = g_epoll_socks.at(eid);
+            for (std::size_t index = 0; index < descriptors.size(); ++index) {
+                const auto native_events = descriptors[index].revents;
+                if (!native_events) continue;
+                const auto registration = registrations.find(watches[index].descriptor);
+                if (registration == registrations.end() || registration->second != watches[index].registration) continue;
+                std::uint32_t guest_events = 0;
 #ifdef _WIN32
-                    if (native_events & (POLLRDNORM | POLLPRI)) guest_events |= 1;
-                    if (native_events & POLLWRNORM) guest_events |= 2;
+                if (native_events & (POLLRDNORM | POLLPRI)) guest_events |= 1;
+                if (native_events & POLLWRNORM) guest_events |= 2;
 #else
-                    if (native_events & (POLLIN | POLLPRI)) guest_events |= 1;
-                    if (native_events & POLLOUT) guest_events |= 2;
+                if (native_events & (POLLIN | POLLPRI)) guest_events |= 1;
+                if (native_events & POLLOUT) guest_events |= 2;
 #endif
-                    if (native_events & POLLERR) guest_events |= 8;
-                    if (native_events & POLLHUP) guest_events |= 16;
-                    if (!copyReady(count, *watches[index].registration, watches[index].descriptor, guest_events))
-                        return count != 0 ? count : fail(NET_EFAULT);
-                    lastReported = watches[index].descriptor;
-                    ++count;
-                }
-                if (count > 0) return count;
+                if (native_events & POLLERR) guest_events |= 8;
+                if (native_events & POLLHUP) guest_events |= 16;
+                ready.push_back({registration->first, registration->second, guest_events});
             }
+            for (const auto& entry : registrations) {
+                const Resolver* const resolver = UnreportedLookup(eid, entry);
+                if (resolver == nullptr) continue;
+                ready.push_back({entry.first, entry.second, NET_EPOLLIN | NET_EPOLLDESCID | (resolver->hangup ? NET_EPOLLHUP : 0u)});
+            }
+            auto& lastReported = g_epoll_last_reported[eid];
+            std::sort(ready.begin(), ready.end(), [last = lastReported](const Ready& left, const Ready& right) {
+                return std::pair(left.descriptor <= last, left.descriptor) < std::pair(right.descriptor <= last, right.descriptor);
+            });
+            int count = 0;
+            for (const Ready& event : ready) {
+                if (count >= maxevents) break;
+                if (!copyReady(count, *event.registration, event.descriptor, event.events)) return count != 0 ? count : fail(NET_EFAULT);
+                const auto resolver = g_resolvers.find(event.descriptor);
+                if (resolver != g_resolvers.end()) g_epoll_resolvers_reported[eid][event.descriptor] = resolver->second.completions;
+                lastReported = event.descriptor;
+                ++count;
+            }
+            if (count > 0) return count;
         }
-        if (timeout == 0) return 0;
+        if (expired) return 0;
 #ifdef _WIN32
         KernelReapRaisedDeliveries_nid_no_patch();
 #endif
