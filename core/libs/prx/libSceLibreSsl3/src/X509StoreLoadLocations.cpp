@@ -403,9 +403,14 @@ void FreeCertificateInfo(LibreSsl3CertificateInfo* info) {
 
 void FreeCertificate(CertificateObject* certificate) {
     if (!certificate) return;
-    FreeCertificateInfo(certificate->certInfo);
-    FreeAlgor(certificate->sigAlg);
-    FreeString(reinterpret_cast<Asn1String*>(certificate->signature));
+    CertificateObject local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, certificate, sizeof(local));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    FreeCertificateInfo(local.certInfo);
+    FreeAlgor(local.sigAlg);
+    FreeString(reinterpret_cast<Asn1String*>(local.signature));
     free_nid_postfix(certificate);
 }
 

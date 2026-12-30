@@ -11,6 +11,8 @@
 #include "prx/libc/include/General.hpp"
 
 static constexpr int SCE_NP_ERROR_SIGNED_OUT = static_cast<int>(0x80550006);
+static constexpr int SCE_NP_COMMUNITY_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x80550701);
+static constexpr int SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED = static_cast<int>(0x80550702);
 static constexpr int SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80550704);
 static constexpr int SCE_NP_COMMUNITY_ERROR_TOO_MANY_OBJECTS = static_cast<int>(0x80550706);
 static constexpr int SCE_NP_COMMUNITY_ERROR_ABORTED = static_cast<int>(0x80550707);
@@ -56,6 +58,11 @@ std::unordered_set<int> titleContexts;
 std::unordered_map<int, Request> requests;
 int nextTitleContext = 1;
 int nextRequest = 1;
+bool tusInitialized = false;
+
+struct TusHostStart {
+    TusHostStart() { tusInitialized = true; }
+} tusHostStart;
 
 bool AreSlotsValid(const std::int32_t* slotIds, int arrayLen) {
     if (arrayLen <= 0) return true;
@@ -191,6 +198,18 @@ int CreateTitleContext() {
 
 extern "C" {
 
+int NpTusModuleStart_nid_no_patch(void) {
+    if (tusInitialized) return SCE_NP_COMMUNITY_ERROR_ALREADY_INITIALIZED;
+    tusInitialized = true;
+    return 0;
+}
+
+int NpTusModuleStop_nid_no_patch(void) {
+    if (!tusInitialized) return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
+    tusInitialized = false;
+    return 0;
+}
+
 int APS5_VABI sceNpTusCreateNpTitleCtxA(std::uint32_t serviceLabel, int userId) {
     (void)serviceLabel;
     (void)userId;
@@ -274,6 +293,7 @@ int APS5_VABI sceNpTusAddAndGetVariableAAsync(int reqId, std::uint64_t targetAcc
 }
 
 int APS5_VABI sceNpTusSetThreadParam(int priority, std::uint64_t affinity) {
+    if (!tusInitialized) return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
     (void)priority;
     (void)affinity;
     return 0;
