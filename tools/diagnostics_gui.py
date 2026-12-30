@@ -178,7 +178,11 @@ class Window:
     def display(self, widget, data):
         widget.configure(state="normal")
         widget.delete("1.0", "end")
-        widget.insert("end", json.dumps(data, indent=2, ensure_ascii=False)[:250000])
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        limit = 250_000
+        if len(text) > limit:
+            text = f"Showing the first {limit:,} of {len(text):,} characters.\n\n{text[:limit]}"
+        widget.insert("end", text)
         widget.configure(state="disabled")
 
     def copy(self, data):

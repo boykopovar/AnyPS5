@@ -1154,6 +1154,22 @@ class DiagnosticsTableTests(unittest.TestCase):
                 if region == "cell":
                     self.assertEqual(json.loads(window.details.get("1.0", "end")), [window.tools[1]])
 
+    def test_gui_reports_shortened_details(self):
+        window = self.window
+        row = dict(name="sample", status="output", value="")
+        padding = 250000 - len(json.dumps([row], indent=2))
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                row["value"] = "é" * (padding + extra)
+                window.tools = [row]
+                window.populate()
+                window.tabs.select(3)
+                window.extra.selection_set(window.extra.get_children())
+                window.show_selection()
+                full = json.dumps([row], indent=2, ensure_ascii=False)
+                notice = "Showing the first 250,000 of 250,001 characters.\n\n" if extra else ""
+                self.assertEqual(window.details.get("1.0", "end-1c"), notice + full[:250000])
+
 
 if __name__ == "__main__":
     unittest.main()
