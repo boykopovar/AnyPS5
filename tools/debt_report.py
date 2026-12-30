@@ -35,7 +35,7 @@ GENERIC = {"int", "void", "char", "bool", "float", "double", "size_t", "ssize_t"
            "nullptr", "true", "false", "errno", "main", "this"}
 CLOSES = re.compile(r"Closes when:(.*)", re.S)
 SENTENCE = r"(?:[^.]|\.(?!\s|$))*"
-CLAUSE = r"(?:[^.;]|\.(?!\s|$))*"
+CLAUSE = r"(?:[^.;:]|[.:](?!\s|$))*"
 ON_CONSOLE = r"\b(?:PS5|console)\b"
 MEASURED_ON_CONSOLE = re.compile(rf"\b(?:measured|measurement)\b{SENTENCE}{ON_CONSOLE}", re.I)
 NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|requires?|closes when)\b[^.,;:()]*\b(?:measured|measurement)\b{CLAUSE}{ON_CONSOLE}"
@@ -44,13 +44,19 @@ NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|re
 OPEN_QUESTION = re.compile(r"\b(?:(?:is|are|was|were|stays?|remains?)(?: \w+)? (?:unknown|unverified|unmeasured|unchecked|untested|assumed|inferred)"
                            r"|(?:is|are|was|were|has|have) not(?: been)? (?:known|verified|checked|tested|measured|swept|covered|compared|established)"
                            r"|(?:is|are) not(?=[.;,])|(?:an unknown|unverified) (?:layout|signature|meaning)|argument unknown|may differ)\b", re.I)
+_CHECKED = r"(?:compared|run|checked|verified|confirmed|validated|tested|exercised|known|established)"
+NOT_CHECKED = (rf"(?:not|never|nor)(?: (?:yet|been|independently|separately|directly))* {_CHECKED}\b{CLAUSE}{ON_CONSOLE}"
+               rf"|(?:unchecked|unverified|untested|unconfirmed) (?:on|against|with) (?:a |the |any )?{ON_CONSOLE}"
+               rf"|(?:PS5|console)\b{CLAUSE}\b(?:is|are|remains?|has|have)(?: \w+)? (?:unverified|unchecked|unknown|unconfirmed|untested|not (?:been )?{_CHECKED})\b"
+               r"|(?:no|without)(?: \w+)? (?:PS5|console)(?: \w+)? (?:check|comparison|verification|validation|execution|run|test)s?\b")
+SIGNATURE = r"(?:signatures?|prototypes?)(?:,? (?:and |or )?[\w-]+){0,5}? (?:are|is|remains?) (?:unknown|unverified)\b"
 GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeForce|RDNA ?\d?|GCN)"
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
-    ("firmware", re.compile(r"\b(?:unknown signatures?\b|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
+    ("firmware", re.compile(rf"\b(?:unknown signatures?\b|{SIGNATURE}|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
                             rf"|no credible prototype|parameter lists?\b{SENTENCE}\b(?:unverified|unknown)\b|import[- ]resolution\b|declared without parameters\b|parameterless\b"
                             rf"|unidentified export\b|signature\b{SENTENCE}\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
-    ("console", re.compile(rf"\b(?:{NOT_MEASURED}|unmeasured\b|not (?:been )?measured\b|unverified on (?:a |the )?(?:PS5|console)\b"
+    ("console", re.compile(rf"\b(?:{NOT_MEASURED}|unmeasured\b|not (?:been )?measured\b|{NOT_CHECKED}"
                            r"|(?:not|never) (?:confirmed|verified|checked) on (?:a |the )?(?:PS5|console|hardware)\b|nothing is checked on the console\b|no console\b"
                            rf"|console's\b{SENTENCE}\b(?:not known|unknown|unverified)\b|(?:not known|unknown|unresolved|unverified)\b{SENTENCE}\bon (?:a |the )?console\b"
                            r"|measured in an emulator\b|neither documented nor measured\b|unverified console\b|uncited assumption\b)", re.I)),

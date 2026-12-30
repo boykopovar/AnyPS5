@@ -123,6 +123,25 @@ class LabelTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
 
+    def test_closer_finds_unverified_console_behaviour(self):
+        cases = {
+            "not compared with a console module": "console",
+            "read from disassembly and not run on a console: a null handle returns 0": "console",
+            "have not been verified against a running PS5 module": "console",
+            "is unverified against the PS5 module": "console",
+            "console fault behavior for invalid guest pointers is unverified": "console",
+            "what a console returns for another title's saves is not known": "console",
+            "follows upstream, without console verification": "console",
+            "the console signature and behavior remain unverified": "firmware",
+            "signatures, parameter layouts and behaviour are unknown": "firmware",
+            "the console returns 0; macOS is untested": "code",
+            "the console returns 0: the host path is untested": "code",
+            "is not run when the handle is closed": "code",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
+
     def test_platforms(self):
         self.assertEqual(debt_report.platforms("on Windows and macOS"), ["windows", "macos"])
         self.assertEqual(debt_report.platforms("on Windows, macOS and Linux"), [])
