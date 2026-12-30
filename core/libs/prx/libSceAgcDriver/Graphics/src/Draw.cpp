@@ -4204,16 +4204,24 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         wholeDwordWrites.insert(wholeDwordWrites.end(), passWrites.begin(), passWrites.end());
         passWrites = wholeDwordWrites;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
-    const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const bool heap = serveBindlessTables(context, *recorder, shaders);
     if (heap) resources.RetainDrawBindings(*recorder, drawBindings, drawUse.get());
+    const auto ownImages = static_cast<std::ptrdiff_t>(passImages.size());
+    bool heapNeedsBarrier = heap && !context.textureService->AppendStorageImages(passImages);
+    const auto heapTargets = std::remove_if(passImages.begin() + ownImages, passImages.end(), [&](const auto& read) {
+        const auto attachments = passAttachments.Span();
+        return std::any_of(attachments.begin(), attachments.end(), [&](const PassAttachment& attachment) { return attachment.image == read.first; });
+    });
+    heapNeedsBarrier = heapNeedsBarrier || heapTargets != passImages.end();
+    passImages.erase(heapTargets, passImages.end());
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const bool fenced = state.depth.has_value() || !record.proxies.empty() || heapNeedsBarrier;
     const auto indirectArguments = gpuIndirect ? PlanIndirectArguments(recorder, *record.indirect) : IndirectArgumentsPlan{};
     const bool meshArgumentsGpu = meshIndirect && MeshArgumentsNeedGpuCommands(recorder, *record.indirect);
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heap || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
+    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heapNeedsBarrier || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -4462,7 +4470,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     timer.phase(PhaseRecord);
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get(), shaders);
     timer.phase(PhaseKeep);
-    if (heap || !record.staged.empty()) {
+    if (heapNeedsBarrier || !record.staged.empty()) {
         const auto merged = recorder->Commands(PassBreak::Draw);
         for (auto& write : record.staged) {
             RecordStagedMerge(context, merged, *write.temporary, write.target, write.mask, write.samples, write.area);
