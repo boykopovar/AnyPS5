@@ -1545,7 +1545,7 @@ void TestHtileClearFollowsBinding(const Context& context) {
     repaired.stencilAddress = 0x37800000;
     auto array = first;
     array.layers = 2;
-    const auto handsClearOver = [&](const std::array<DepthTarget, 2>& targets, std::size_t taking, bool takingExists, const std::string& taker) {
+    const auto handsClearOver = [&](const std::array<DepthTarget, 2>& targets, std::size_t taking, bool takingExists, bool oneImage, const std::string& taker) {
         start(targets[0]);
         std::array<VkImage, 2> images{image, VK_NULL_HANDLE};
         const auto bind = [&](std::size_t index) {
@@ -1565,16 +1565,20 @@ void TestHtileClearFollowsBinding(const Context& context) {
         bind(taking);
         Require(images[1] != VK_NULL_HANDLE && images[0] != images[1], taker + " has no image of its own");
         Require(imageCopies.empty(), taker + " took the depth from before a shader cleared the HTILE that it shares with the owner of the depth plane");
-        Require(cleared(taking), taker + " lost a shader clear of the HTILE that it shares with the owner of the depth plane");
+        Require(cleared(oneImage ? 1u : taking), taker + " lost a shader clear of the HTILE that it shares with the owner of the depth plane");
         bind(owning);
+        if (oneImage) {
+            Require(clearedImages.empty() && imageCopies.empty(), "a shader clear that " + taker + " had taken was applied again or copied, although both surfaces draw into one image");
+            return;
+        }
         Require(!cleared(owning), "a shader clear that " + taker + " had taken was applied again to the surface that owned the depth plane before");
         Require(imageCopies.size() == 1u && imageCopies[0] == std::make_tuple(images[taking], images[owning], static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT)), "the depth that " + taker + " held after a shader clear was not carried over");
     };
-    handsClearOver({paired, repaired}, 0u, true, "a surface with another stencil plane");
-    handsClearOver({paired, repaired}, 1u, false, "a new surface with another stencil plane");
-    handsClearOver({first, array}, 1u, true, "a layer of an array view");
-    handsClearOver({first, array}, 1u, false, "a layer of a new array view");
-    handsClearOver({first, array}, 0u, true, "a surface under an array view");
+    handsClearOver({paired, repaired}, 0u, true, false, "a surface with another stencil plane");
+    handsClearOver({paired, repaired}, 1u, false, false, "a new surface with another stencil plane");
+    handsClearOver({first, array}, 1u, true, true, "a layer of an array view");
+    handsClearOver({first, array}, 1u, false, true, "a layer of a new array view");
+    handsClearOver({first, array}, 0u, true, true, "a surface under an array view");
 
     auto sharerElsewhere = sharer;
     sharerElsewhere.htileAddress = second.htileAddress;
