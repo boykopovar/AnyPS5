@@ -9,7 +9,7 @@ import re
 import sys
 import unicodedata
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation, localcontext
 from itertools import chain, islice
 from pathlib import Path
@@ -151,13 +151,17 @@ def svg(laid):
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{laid["width"]}" height="{laid["height"]}">']
     if laid["presents"]:
         parts.append('<text x="2" y="13" font-size="11">Presents</text>')
+    markers = defaultdict(list)
     for x, ts, number in laid["presents"]:
         name = "Present" if number is None else f"Present {number}"
-        title = escape_text(f"{name} at {format_ms(ts / 1000.0)} ms")
-        parts.append(f'<line x1="{x:.2f}" x2="{x:.2f}" y1="2" y2="{ROW_HEIGHT - 2}" stroke="#a34425" stroke-width="2"><title>{title}</title></line>')
+        markers[f"{x:.2f}"].append(f"{name} at {format_ms(ts / 1000.0)} ms")
+    for x, labels in markers.items():
+        title = escape_text("\n".join(labels))
+        parts.append(f'<line x1="{x}" x2="{x}" y1="2" y2="{ROW_HEIGHT - 2}" stroke="#a34425" stroke-width="2"><title>{title}</title></line>')
     for name, y in laid["threads"]:
         parts.append(f'<text x="2" y="{y + 13}" font-size="11" font-family="monospace" '
                      f'textLength="{label_width(name)}" lengthAdjust="spacingAndGlyphs">{escape_text(name)}</text>')
+    rectangles = defaultdict(list)
     for bar in laid["bars"]:
         duration = format_ms(bar["ms"])
         if bar["clipped"] is None:
@@ -166,8 +170,11 @@ def svg(laid):
             edge = {"left": "its left edge", "right": "its right edge", "both": "both edges"}[bar["clipped"]]
             label = (f'{bar["name"]} ({duration} ms visible of {format_ms(bar["full_ms"])} ms, '
                      f'clipped at {edge}), tid {bar["tid"]}')
-        title = escape_text(label)
-        parts.append(f'<rect x="{bar["x"]:.2f}" y="{bar["y"] + 2}" width="{bar["w"]:.2f}" height="{ROW_HEIGHT - 4}" fill="#4a7fc1"><title>{title}</title></rect>')
+        bounds = (f'{bar["x"]:.2f}', bar["y"] + 2, f'{bar["w"]:.2f}')
+        rectangles[bounds].append(label)
+    for (x, y, width), labels in rectangles.items():
+        title = escape_text("\n".join(labels))
+        parts.append(f'<rect x="{x}" y="{y}" width="{width}" height="{ROW_HEIGHT - 4}" fill="#4a7fc1"><title>{title}</title></rect>')
     parts.append("</svg>")
     return "".join(parts)
 

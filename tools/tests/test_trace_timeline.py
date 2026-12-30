@@ -108,9 +108,24 @@ class TimelineTests(unittest.TestCase):
                 self.assertEqual(trace_timeline.main([str(path), "--from-ms", start, "--to-ms", end]), 0)
                 page = path.with_suffix(".html").read_text(encoding="utf-8")
                 self.assertIn(f", {bars} bars", page)
-                self.assertEqual(page.count("<line "), len(markers))
-                for number in markers:
-                    self.assertIn(f"<title>Present {number} at ", page)
+                root = ElementTree.fromstring(page[page.index("<svg"):page.index("</svg>") + len("</svg>")])
+                titles = [label for title in root.findall("{*}line/{*}title") for label in title.text.splitlines()]
+                self.assertEqual([label.split(" at ")[0] for label in titles], [f"Present {n}" for n in markers])
+
+    def test_coincident_present_markers_share_a_tooltip(self):
+        laid = trace_timeline.layout([], 100, 100, 800, presents=[(99, 4), (100, 5), (100, None), (101, 6)])
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        self.assertEqual([title.text for title in root.findall("{*}line/{*}title")],
+                         ["Present 5 at 0.100 ms\nPresent at 0.100 ms"])
+
+    def test_coincident_nested_bars_share_a_tooltip_only_on_the_same_row(self):
+        items = [complete(1, "outer", 0, 10000), complete(1, "first", 9998, 1),
+                 complete(1, "second", 9999, 1), complete(2, "other", 9999, 1)]
+        laid = trace_timeline.layout(trace_timeline_slices(items), 0, 10000, 100)
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        self.assertEqual([title.text for title in root.findall("{*}rect/{*}title")],
+                         ["outer (10.000 ms), tid 1", "first (0.001 ms), tid 1\nsecond (0.001 ms), tid 1",
+                          "other (0.001 ms), tid 2"])
 
     def test_cli_ranks_clipped_durations_before_applying_the_slice_cap(self):
         path = Path(self.tmp.name) / "capture.json"
