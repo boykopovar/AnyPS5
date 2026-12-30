@@ -58,6 +58,7 @@ constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::uint32_t Even = 0x12345678u;
 constexpr std::uint32_t Odd = 0x0abc0defu;
 constexpr std::uint32_t Written = 0x0badf00du;
+constexpr std::uint32_t ComputeQueue = 0x30;
 constexpr int Skipped = 77;
 constexpr int PromoteAfter = 3;
 
@@ -642,19 +643,20 @@ void QueuedReadKeepsThePromotedImageTrapped() {
     std::vector<std::uint32_t> words;
     Store(words, surface.Texels(), frame);
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    AgcDriver::Submit(&packet, 0);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!Pending(surface.Texels())) {
-        Require(std::chrono::steady_clock::now() < deadline, Frame("queued read", frame) + ": the dispatch never left the image pending");
-        std::this_thread::yield();
-    }
-    const auto before = ReadbackRings::Counts();
     std::binary_semaphore release{0};
     auto& pipeline = DrawPipeline::Queue0();
     pipeline.Enqueue([&] { release.acquire(); }, {}, 0, {}, {{begin, begin + Block}});
+    ReadbackRings::Totals before{};
     bool held = false;
     bool trapped = false;
     try {
+        AgcDriver::Submit(&packet, ComputeQueue);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!Pending(surface.Texels())) {
+            Require(std::chrono::steady_clock::now() < deadline, Frame("queued read", frame) + ": the dispatch never left the image pending");
+            std::this_thread::yield();
+        }
+        before = ReadbackRings::Counts();
         held = DrawPipeline::HeldReads(begin, Block);
         StorageTexture::StoreReadbackBeforeLabel("label");
         trapped = Trapped(surface.Texels());
