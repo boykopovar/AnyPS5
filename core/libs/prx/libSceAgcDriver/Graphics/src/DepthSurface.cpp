@@ -3389,7 +3389,7 @@ private:
         const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
         if (recorder != nullptr) {
             recorder->Keep(storage);
-            recorder->Keep(plane.staging);
+            if (plane.staging != nullptr) recorder->Keep(plane.staging, plane.staging->Size());
         } else {
             batch->Keep(storage);
         }

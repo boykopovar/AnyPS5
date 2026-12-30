@@ -1817,8 +1817,10 @@ void TestSupersededDepthReturnsItsBuffers(const Context& context) {
         DepthSurfaceView(owned, first);
         block.Write(0);
         stagedBuffers.clear();
+        const auto keptBefore = recorder != nullptr ? recorder->OpenKeptBytes() : 0u;
         DepthSurfaceView(owned, first);
         Require(stagedBuffers.size() == 1u, "a guest write to a depth plane did not load it through one staging buffer" + which);
+        if (recorder != nullptr) Require(recorder->OpenKeptBytes() - keptBefore == stagingBytes, "the open batch did not count the bytes of the staging buffer a depth plane was loaded through, but " + std::to_string(recorder->OpenKeptBytes() - keptBefore));
         const auto staging = stagedBuffers.front();
         const auto handedOut = [&] {
             std::vector<std::unique_ptr<DeviceBuffer>> taken;
