@@ -23,6 +23,9 @@ namespace AgcDriver::Graphics {
 
 std::uint64_t GuestAliasSerial();
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestViewsOf(std::uint64_t address, std::size_t bytes);
+void FlushGpuWritesAtEveryView(std::uint64_t address, std::size_t bytes);
+
 void ShutdownGuestBufferWorkers();
 
 struct GuestMemorySnapshot {

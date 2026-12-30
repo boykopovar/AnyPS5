@@ -290,7 +290,17 @@ void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Grap
 
 namespace {
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> IndirectRecordViews(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    auto views = Graphics::GuestViewsOf(indirect.arguments, static_cast<std::size_t>(std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes)));
+    if (indirect.countIndirect) {
+        const auto count = Graphics::GuestViewsOf(indirect.countAddress, sizeof(std::uint32_t));
+        views.insert(views.end(), count.begin(), count.end());
+    }
+    return views;
+}
+
 std::vector<Pm4::DrawArguments> ReadIndirectRecords(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    for (const auto& [begin, end] : IndirectRecordViews(indirect)) GuestMemory::FlushGpuWrites(begin, static_cast<std::size_t>(end - begin));
     const auto count = indirect.countIndirect ? std::min(Pm4::ReadDrawCount(indirect), indirect.count) : indirect.count;
     std::vector<Pm4::DrawArguments> records;
     records.reserve(count);
@@ -509,13 +519,11 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.pipelined = DrawPipeline::Active();
     const bool pipelined = tail.pipelined;
     static const bool pipelinedIndirect = std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
+    const auto recordViews = drawParameters.indirect ? IndirectRecordViews(*drawParameters.indirect) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     if (pipelined && drawParameters.indirect) {
-        const auto& indirect = *drawParameters.indirect;
         auto& pipeline = DrawPipeline::Queue0();
-        const std::uint64_t argumentBytes = std::max<std::uint64_t>(indirect.RangeBytes(), indirect.recordBytes);
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> records{{{indirect.arguments, indirect.arguments + argumentBytes}, {indirect.countAddress, indirect.countAddress + (indirect.countIndirect ? sizeof(std::uint32_t) : 0u)}}};
-        const bool overlaps = pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(argumentBytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)));
-        const bool underImage = !overlaps && (pipeline.Busy() || DrawFinisher::Busy()) && Graphics::StorageTexture::AnyPendingOverlaps(records);
+        const bool overlaps = pipeline.Busy() && pipeline.OverlapsAny(recordViews);
+        const bool underImage = !overlaps && (pipeline.Busy() || DrawFinisher::Busy()) && Graphics::StorageTexture::AnyPendingOverlaps(recordViews);
         if (!pipelinedIndirect || overlaps || underImage) pipeline.Drain(DrawPipeline::DrainReason::Indirect, 0x100, overlaps ? "arguments_queued" : underImage ? "arguments_under_image" : "unpipelined");
     }
     auto& traceIndirect = tail.traceIndirect;
@@ -719,10 +727,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         const auto bytes = indirect.RangeBytes();
         if (!settledReads || bytes == 0 || bytes > std::numeric_limits<std::size_t>::max()) return false;
         if (bytes > UINT64_MAX - indirect.arguments || (indirect.countIndirect && indirect.countAddress > UINT64_MAX - 4u)) return false;
-        const auto labelOver = [](std::uint64_t address, std::uint64_t length) { return std::ranges::any_of(deferredLabels().labels, [&](const DeferredLabel& label) { return label.address < address + length && address < label.address + label.size; }); };
-        if (labelOver(indirect.arguments, bytes) || (indirect.countIndirect && labelOver(indirect.countAddress, 4))) return false;
+        const auto labelOver = [](const auto& view) { return std::ranges::any_of(deferredLabels().labels, [&](const DeferredLabel& label) { return label.address < view.second && view.first < label.address + label.size; }); };
+        if (std::ranges::any_of(recordViews, labelOver)) return false;
         auto& pipeline = DrawPipeline::Queue0();
-        if (DrawPipeline::Active() && pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(bytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)))) return false;
+        if (DrawPipeline::Active() && pipeline.Busy() && pipeline.OverlapsAny(recordViews)) return false;
         return !DrawFinisher::Busy();
     };
     const bool checkEmpty = emptyIndirectSkip && drawParameters.indirect && !programs.empty();
@@ -731,16 +739,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const bool readOnCpu = known != cpuIndirectPrograms.end() && !classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant);
     if (checkEmpty && !(readOnCpu && AnyRecordSeemsToDraw(*drawParameters.indirect, recordDraws))) {
         const auto settledRecords = [&] {
-            const auto& records = *drawParameters.indirect;
-            const auto& context = localDevice->graphicsContext();
-            const auto argumentBytes = static_cast<std::size_t>(std::max<std::uint64_t>(records.RangeBytes(), records.recordBytes));
-            if (DrawFinisher::Busy()) {
-                auto& finisher = DrawFinisher::Get();
-                if (finisher.PendingOverlaps(records.arguments, records.arguments + argumentBytes)) return false;
-                if (records.countIndirect && finisher.PendingOverlaps(records.countAddress, records.countAddress + 4)) return false;
-            }
-            if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
-            return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
+            if (DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlapsAny(recordViews)) return false;
+            return !Graphics::IndirectRecordsPending(localDevice->graphicsContext(), recordViews);
         };
         const bool learned = readOnCpu && settledRecords();
         if (!classified && !learned) {
@@ -749,7 +749,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (recordsUnqueued()) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
                 std::unique_lock settledLock(GuestMemory::GpuMutex(), std::try_to_lock);
-                if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
+                if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(recordViews)) {
                     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
                     bool any = count > SettledScanRecords;
                     for (std::uint32_t record = 0; record < count && !any; ++record) {
