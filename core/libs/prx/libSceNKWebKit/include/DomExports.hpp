@@ -44,6 +44,7 @@ unsigned APS5_VABI _ZNK7WebCore4Node16computeNodeIndexEv(const NKWebKit::WebCore
 bool APS5_VABI _ZNK7WebCore4Node14isDescendantOfERKS0_(const NKWebKit::WebCoreAbi::Node* self, const NKWebKit::WebCoreAbi::Node* other);
 bool APS5_VABI _ZNK7WebCore4Node26containsIncludingShadowDOMEPKS0_(const NKWebKit::WebCoreAbi::Node* self, const NKWebKit::WebCoreAbi::Node* node);
 NKWebKit::WebCoreAbi::Document* APS5_VABI _ZNK7WebCore4Node13ownerDocumentEv(const NKWebKit::WebCoreAbi::Node* self);
+const NKWebKit::WtfAbi::URL& APS5_VABI _ZNK7WebCore4Node7baseURIEv(const NKWebKit::WebCoreAbi::Node* self);
 NKWebKit::WebCoreAbi::Element* APS5_VABI _ZNK7WebCore4Node10shadowHostEv(const NKWebKit::WebCoreAbi::Node* self);
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore4Node11textContentEb(const NKWebKit::WebCoreAbi::Node* self, bool convertBreaksToNewlines);
 bool APS5_VABI _ZNK7WebCore4Node11isEqualNodeEPS0_(const NKWebKit::WebCoreAbi::Node* self, NKWebKit::WebCoreAbi::Node* other);

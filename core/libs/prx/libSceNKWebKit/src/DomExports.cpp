@@ -207,6 +207,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
@@ -446,6 +447,21 @@ Document* APS5_VABI _ZNK7WebCore4Node13ownerDocumentEv(const Node* self) {
     const Node& node = Checked(self, __func__);
     Document& document = Dom::DocumentOf(node);
     return static_cast<const Node*>(&document) == &node ? nullptr : &document;
+}
+
+const WtfAbi::URL& APS5_VABI _ZNK7WebCore4Node7baseURIEv(const Node* self) {
+    Dom::RequireWebKit613(__func__);
+    const auto read = [function = __func__]<typename T>(const T* pointer) -> const T& {
+        if (reinterpret_cast<std::uintptr_t>(pointer) % alignof(T)) throw std::invalid_argument(std::string(function) + ": unaligned pointer");
+        return Checked(pointer, function);
+    };
+    const Node& node = read(self);
+    const TreeScope& scope = read(node.treeScope);
+    const Document& document = read(scope.documentScope);
+    if (Dom::DocumentByIdentifier(document.context.identifier) != &document) NotImplemented_nid_no_patch("WebCore::Node::baseURI on an unregistered document");
+    if (Dom::UnsupportedStateOf(document).isBaseUrlUnknown) NotImplemented_nid_no_patch("WebCore::ContentSecurityPolicy::allowBaseURI");
+    const WtfAbi::URL& base = document.baseURL;
+    return base.impl ? base : _ZN3WTF13aboutBlankURLEv();
 }
 
 Element* APS5_VABI _ZNK7WebCore4Node10shadowHostEv(const Node* self) {

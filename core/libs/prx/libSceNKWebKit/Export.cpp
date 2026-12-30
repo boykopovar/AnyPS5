@@ -22000,10 +22000,6 @@ int APS5_VABI _ZNK7WebCore4Node21isRootEditableElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore4Node7baseURIEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore4Node9renderBoxEv() {
     NotImplemented_nid_no_patch(__func__);
 }

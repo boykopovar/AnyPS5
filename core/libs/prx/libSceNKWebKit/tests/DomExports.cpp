@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -231,6 +232,56 @@ void TestTextInsideTheNode() {
     Require(Is(_ZNK7WebCore4Node11textContentEb(p, true).impl, "a\nb"));
 }
 
+void TestBaseUri() {
+    const auto blank = Parse(u"<p>text");
+    Require(!blank->baseURL.impl);
+    Require(&_ZNK7WebCore4Node7baseURIEv(blank.Get()) == &_ZN3WTF13aboutBlankURLEv());
+    blank->baseURL.impl = WtfAbi::EmptyStringImpl();
+    Require(&_ZNK7WebCore4Node7baseURIEv(blank->documentElement) == &blank->baseURL);
+
+    const auto document = Parse(u"<base href='https://example.org/assets/'><p id=p>text");
+    const Element* element = ById(*document, "p");
+    Require(element && element->firstChild && Is(document->baseURL.impl, "https://example.org/assets/"));
+    const auto refs = document->baseURL.impl->refCount;
+    Require(&_ZNK7WebCore4Node7baseURIEv(document.Get()) == &document->baseURL);
+    Require(&_ZNK7WebCore4Node7baseURIEv(element) == &document->baseURL);
+    Require(&_ZNK7WebCore4Node7baseURIEv(element->firstChild) == &document->baseURL);
+    Require(document->baseURL.impl->refCount == refs);
+
+    const auto relative = Html::ParseDocument(u"<base href='../images/'><p>", {}, document->baseURL);
+    const auto& resolved = _ZNK7WebCore4Node7baseURIEv(relative->documentElement);
+    Require(&resolved == &relative->baseURL && Is(resolved.impl, "https://example.org/images/"));
+
+    const auto policyOnly = Html::ParseDocument(uR"(<meta http-equiv='Content-Security-Policy' content="base-uri 'none'">)", {}, document->baseURL);
+    Require(Dom::UnsupportedStateOf(*policyOnly).hasContentSecurityPolicy);
+    const String data = WtfAbi::MakeString(u"detached");
+    const auto detached = _ZN7WebCore8Document14createTextNodeERKN3WTF6StringE(policyOnly.Get(), &data);
+    Require(detached && !detached->parentNode);
+    const auto& borrowed = _ZNK7WebCore4Node7baseURIEv(detached.Get());
+    Require(&borrowed == &policyOnly->baseURL && Is(borrowed.impl, "https://example.org/assets/"));
+    Dom::SetDocumentUrl(*policyOnly, relative->baseURL);
+    Require(Is(borrowed.impl, "https://example.org/images/") && &borrowed == &_ZNK7WebCore4Node7baseURIEv(detached.Get()));
+
+    const auto blocked = Parse(uR"(<meta http-equiv='Content-Security-Policy' content="base-uri 'none'"><base href='https://example.org/'>)");
+    RequireThrows<std::runtime_error>([&] { _ZNK7WebCore4Node7baseURIEv(blocked.Get()); });
+    RequireThrows<std::invalid_argument>([] { _ZNK7WebCore4Node7baseURIEv(nullptr); });
+    Node node{};
+    RequireThrows<std::invalid_argument>([&] { _ZNK7WebCore4Node7baseURIEv(&node); });
+    node.treeScope = reinterpret_cast<TreeScope*>(std::uintptr_t{8});
+    RequireThrows<std::invalid_argument>([&] { _ZNK7WebCore4Node7baseURIEv(&node); });
+    TreeScope scope{};
+    node.treeScope = &scope;
+    RequireThrows<std::invalid_argument>([&] { _ZNK7WebCore4Node7baseURIEv(&node); });
+    scope.documentScope = reinterpret_cast<Dom::Document*>(std::uintptr_t{0x1000});
+    RequireThrows<std::invalid_argument>([&] { _ZNK7WebCore4Node7baseURIEv(&node); });
+    Dom::Document foreign{};
+    foreign.context.identifier = document->context.identifier;
+    scope.documentScope = &foreign;
+    RequireThrows<std::runtime_error>([&] { _ZNK7WebCore4Node7baseURIEv(&node); });
+    scope.documentScope = reinterpret_cast<Dom::Document*>(std::uintptr_t{9});
+    RequireThrows<std::invalid_argument>([&] { _ZNK7WebCore4Node7baseURIEv(&node); });
+}
+
 void TestNamespaces() {
     const auto document = Parse(u"<p id=p>x</p><svg id=s xmlns:xlink=http://www.w3.org/1999/xlink xlink:href=u><g id=g></g></svg>");
     Element* p = ById(*document, "p");
@@ -360,6 +411,7 @@ void TestScopes() {
     Require(inTemplate && inTemplate == content->firstChild);
     Require(!_ZNK7WebCore16DocumentFragment14getElementByIdERKN3WTF10AtomStringE(content, &a));
     Require(_ZNK7WebCore4Node13ownerDocumentEv(inTemplate) != document.Get());
+    Require(document->templateDocument && &_ZNK7WebCore4Node7baseURIEv(inTemplate) == &document->templateDocument->baseURL);
 
     Require(_ZNK7WebCore9TreeScope23ancestorNodeInThisScopeEPNS_4NodeE(scope, first->firstChild) == first->firstChild);
     Require(!_ZNK7WebCore9TreeScope23ancestorNodeInThisScopeEPNS_4NodeE(scope, inTemplate));
@@ -600,11 +652,13 @@ void TestOtherWebKits() {
         ProgramSdkVersion::Set(version);
         RequireThrows<std::runtime_error>([&] { _ZNK7WebCore4Node11isEqualNodeEPS0_(a, nullptr); });
         RequireThrows<std::runtime_error>([&] { ById(*document, "a"); });
+        RequireThrows<std::runtime_error>([&] { _ZNK7WebCore4Node7baseURIEv(a); });
         RequireThrows<std::runtime_error>([&] { _ZNK7WebCore8Document4bodyEv(document.Get()); });
     }
     for (const std::uint32_t version : {0x08ffffffu, 0u, 0x06000000u}) {
         ProgramSdkVersion::Set(version);
         Require(ById(*document, "a") == a);
+        Require(&_ZNK7WebCore4Node7baseURIEv(a) == &_ZN3WTF13aboutBlankURLEv());
     }
 }
 
@@ -621,6 +675,7 @@ int main() {
         TestEquality();
         TestEqualityOfShapes();
         TestTextInsideTheNode();
+        TestBaseUri();
         TestNamespaces();
         TestCharacterData();
         TestAttributes();

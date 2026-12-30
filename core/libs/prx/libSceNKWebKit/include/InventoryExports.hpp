@@ -4188,7 +4188,6 @@ int APS5_VABI _ZNK7WebCore4File12lastModifiedEv();
 int APS5_VABI _ZNK7WebCore4Node18computeEditabilityENS0_22UserSelectAllTreatmentENS0_17ShouldUpdateStyleE();
 int APS5_VABI _ZNK7WebCore4Node19rootEditableElementEv();
 int APS5_VABI _ZNK7WebCore4Node21isRootEditableElementEv();
-int APS5_VABI _ZNK7WebCore4Node7baseURIEv();
 int APS5_VABI _ZNK7WebCore4Node9renderBoxEv();
 int APS5_VABI _ZNK7WebCore4Page15forEachDocumentERKN3WTF8FunctionIFvRNS_8DocumentEEEE();
 int APS5_VABI _ZNK7WebCore4Page15visibilityStateEv();
