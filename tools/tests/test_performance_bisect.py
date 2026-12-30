@@ -412,6 +412,18 @@ class ReportTests(unittest.TestCase):
 
 
 class EndpointValidationTests(unittest.TestCase):
+    def test_endpoint_compares_unrounded_sample_medians(self):
+        for good, bad in (([60.0] * 4, [56.999, 57.001000000000005] * 2),
+                          ([59.998, 60.001999999999995] * 2, [57.0] * 4)):
+            with self.subTest(good=good, bad=bad):
+                baseline, endpoint = [
+                    performance_bisect.summarize([{"fps": fps, "identity": IDENTITY} for fps in values], 3)
+                    for values in (good, bad)
+                ]
+                self.assertEqual((baseline["median_fps"], endpoint["median_fps"]), (60.0, 57.0))
+                with self.assertRaisesRegex(ValueError, "bad endpoint"):
+                    performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+
     def test_requires_slow_endpoint_and_matching_measurement_identity(self):
         baseline = {"median_fps": 60.0, "identity": IDENTITY}
         self.assertIsNone(performance_bisect.validate_regression_endpoints(
@@ -425,6 +437,13 @@ class EndpointValidationTests(unittest.TestCase):
 
 
 class BisectSearchTests(unittest.TestCase):
+    def test_binary_search_uses_unrounded_medians(self):
+        samples = [{"fps": fps, "identity": IDENTITY} for fps in [56.999, 57.001000000000005] * 2]
+        results = {"good": {"median_fps": 60}, "middle": performance_bisect.summarize(samples, 3),
+                   "bad": {"median_fps": 56}}
+        bracket = performance_bisect.find_first_bad_commit("good", 60, ["middle", "bad"], 5, results.__getitem__)
+        self.assertEqual(bracket, ("bad", "middle"))
+
     def test_binary_search_returns_the_first_bad_and_previous_good_commit(self):
         commits = [f"commit-{index}" for index in range(1, 8)]
         values = {commit: 60.0 for commit in commits}
@@ -444,6 +463,23 @@ class BisectSearchTests(unittest.TestCase):
 
 
 class BisectReportTests(unittest.TestCase):
+    def test_report_uses_exact_median_changes(self):
+        runs = {"good": [60.0] * 4, "faster": [59.999, 60.001000000000005] * 2,
+                "near": [56.999, 57.001000000000005] * 2, "bad": [57.0] * 4}
+        measurements = {
+            commit: performance_bisect.summarize([{"fps": fps, "identity": IDENTITY} for fps in values], 3)
+            for commit, values in runs.items()
+        }
+        report = performance_bisect.make_report("good", "bad", ["faster", "near", "bad"], "bad", "near",
+                                                measurements, {"regression_pct": 5, "max_spread_pct": 3})
+        faster, near, bad = report["measurements"]
+        self.assertEqual(faster["verdict"], "improvement")
+        self.assertGreater(faster["fps_change_pct_from_good"], 0)
+        self.assertEqual(near["verdict"], "within_threshold")
+        self.assertGreater(near["fps_change_pct_from_good"], -5)
+        self.assertEqual((bad["verdict"], bad["fps_change_pct_from_good"]), ("regression", -5))
+        json.dumps(report, allow_nan=False)
+
     def test_report_documents_assumption_and_orders_measured_commits(self):
         good, first_bad, previous_good, bad = "good", "bad-2", "bad-1", "bad-3"
         commits = ["bad-1", "bad-2", "bad-3"]
