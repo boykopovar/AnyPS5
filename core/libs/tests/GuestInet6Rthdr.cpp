@@ -85,8 +85,10 @@ static void CheckGuardedBuffers() {
     GuardedBuffer exact;
     auto* const header = exact.At(40);
     Require(inet6_rth_init_nid_postfix(header, 40, 0, 2) == header);
-    Require(inet6_rth_add_nid_postfix(header, &address) == 0 && inet6_rth_add_nid_postfix(header, &address) == 0);
+    const GuestInAddr6 second{{9}};
+    Require(inet6_rth_add_nid_postfix(header, &address) == 0 && inet6_rth_add_nid_postfix(header, &second) == 0);
     Require(inet6_rth_reverse_nid_postfix(header, header) == 0 && inet6_rth_segments_nid_postfix(header) == 2);
+    Require(std::memcmp(header + 8, &second, sizeof(second)) == 0 && std::memcmp(header + 24, &address, sizeof(address)) == 0);
     GuardedBuffer truncated;
     auto* const partial = truncated.At(24);
     std::memcpy(partial, header, 24);
@@ -105,6 +107,12 @@ static void CheckGuardedBuffers() {
     std::memset(control, 0xee, sizeof(control));
     Require(inet6_rthdr_init_nid_postfix(control, 1) == nullptr);
     Require(control[0] == 0xee && control[4] == 41 && control[8] == 51 && control[12] == 0xee && control[16] == 0xee);
+
+    std::memset(control, 0, sizeof(control));
+    auto* const cmsg = reinterpret_cast<GuestCmsghdr*>(control);
+    Require(inet6_rthdr_init_nid_postfix(control, 0) == cmsg);
+    Require(inet6_rthdr_add_nid_postfix(cmsg, reinterpret_cast<const GuestInAddr6*>(control + 8), 0) == 0);
+    Require(control[19] == 1 && control[35] == 1);
 }
 
 int main() {

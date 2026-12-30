@@ -126,9 +126,10 @@ extern "C" int APS5_VABI inet6_rthdr_add_nid_postfix(GuestCmsghdr* cmsg, const G
         if (flags != Ipv6RthdrLoose && flags != Ipv6RthdrStrict) return -1;
         if (rthdr.ip6r_segleft == MaximumRthdr0Segments) return -1;
         if (flags != Ipv6RthdrLoose) return -1;
+        rthdr.ip6r_segleft++;
+        Store(cmsg, CmsgHeaderBytes + offsetof(GuestRthdr, ip6r_segleft), &rthdr.ip6r_segleft, sizeof(rthdr.ip6r_segleft), __func__);
         const auto address = Load<GuestInAddr6>(addr, 0, __func__);
         Store(cmsg, CmsgHeaderBytes + ((rthdr.ip6r_len + 1u) << 3), &address, sizeof(address), __func__);
-        rthdr.ip6r_segleft++;
         rthdr.ip6r_len += static_cast<std::uint8_t>(InAddr6Bytes >> 3);
         const std::uint32_t length = CmsgLen((rthdr.ip6r_len + 1u) << 3);
         Store(cmsg, CmsgHeaderBytes, &rthdr, sizeof(rthdr), __func__);
