@@ -6,6 +6,8 @@
 
 extern "C" {
 
+bool APS5_VABI _ZNK7WebCore25BackForwardItemIdentifier7isValidEv(const NKWebKit::WebCoreAbi::LegacyBackForwardItemIdentifier* self);
+
 const NKWebKit::WtfAbi::String& APS5_VABI _ZNK7WebCore11HistoryItem9urlStringEv(const NKWebKit::WebCoreAbi::HistoryItem* self);
 const NKWebKit::WtfAbi::String& APS5_VABI _ZNK7WebCore11HistoryItem17originalURLStringEv(const NKWebKit::WebCoreAbi::HistoryItem* self);
 const NKWebKit::WtfAbi::String& APS5_VABI _ZNK7WebCore11HistoryItem5titleEv(const NKWebKit::WebCoreAbi::HistoryItem* self);

@@ -464,6 +464,13 @@ HistoryItemChangedHook historyItemChangedHook = &HistoryItemChangedNoOp;
 
 extern "C" {
 
+bool APS5_VABI _ZNK7WebCore25BackForwardItemIdentifier7isValidEv(const NKWebKit::WebCoreAbi::LegacyBackForwardItemIdentifier* self) {
+    const auto id = ReadGuestValue<NKWebKit::WebCoreAbi::LegacyBackForwardItemIdentifier>(self, __func__);
+    const bool empty = id.processIdentifier == 0 && id.itemIdentifier == 0;
+    const bool deleted = id.processIdentifier == std::numeric_limits<std::uint64_t>::max();
+    return !empty && !deleted;
+}
+
 const String& APS5_VABI _ZNK7WebCore11HistoryItem9urlStringEv(const HistoryItem* self) {
     return RequireReadableHistoryItem(self, __func__)->urlString;
 }

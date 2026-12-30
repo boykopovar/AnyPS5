@@ -19,6 +19,15 @@ struct CachedPage {
     double expirationTime;
 };
 
+struct LegacyBackForwardItemIdentifier {
+    std::uint64_t processIdentifier{};
+    std::uint64_t itemIdentifier{};
+};
+
+static_assert(sizeof(LegacyBackForwardItemIdentifier) == 16);
+static_assert(offsetof(LegacyBackForwardItemIdentifier, processIdentifier) == 0);
+static_assert(offsetof(LegacyBackForwardItemIdentifier, itemIdentifier) == 8);
+
 struct BackForwardItemIdentifier {
     std::uint64_t objectIdentifier{};
     std::uint64_t processIdentifier{};
