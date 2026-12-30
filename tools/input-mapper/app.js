@@ -768,9 +768,14 @@ for (const link of document.querySelectorAll('[data-view]')) {
 byId('back-controls').addEventListener('click', () => showView('controls'));
 byId('controller-remap-scope').addEventListener('change', renderControllerRemaps);
 function restoreView() {
-    const view = location.hash.slice(1);
-    if (['controls', 'configuration', 'help'].includes(view)) showView(view, false, false);
-    else if (!view) showView('controls', false, false);
+    const view = location.hash.slice(1) || 'controls';
+    if (!['controls', 'configuration', 'help'].includes(view)) return;
+    showView(view, false, false);
+    const picker = byId('picker-dialog');
+    if (!picker.open) return;
+    window.requestAnimationFrame(() => {
+        if (picker.open && document.activeElement === document.body) byId('picker-search').focus({preventScroll: true});
+    });
 }
 window.addEventListener('popstate', restoreView);
 window.addEventListener('hashchange', restoreView);

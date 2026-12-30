@@ -124,7 +124,7 @@ async function setup(t, name, storage) {
             querySelector: selector => root.querySelector(selector),
             querySelectorAll: selector => selector.startsWith('[data-i18n') ? [] : root.querySelectorAll(selector)
         },
-        window: Object.assign(new EventTarget(), {scrollTo() {}}),
+        window: Object.assign(new EventTarget(), {scrollTo() {}, requestAnimationFrame: queueMicrotask}),
         navigator: {clipboard: {}},
         location: {hash: ''},
         history: {pushState() {}},
@@ -805,6 +805,42 @@ for (const [event, view, editor, staysOpen] of [
             assert.equal(window.dispatchEvent(key), !staysOpen);
             assert.equal(app.get('preview').value, staysOpen ? 'Cross = KEY:J\n' : 'Cross = KEY:K\n');
         }
+    });
+}
+
+for (const [event, view, state] of [
+    ['hashchange', 'help', 'lost focus'],
+    ['popstate', 'configuration', 'lost focus'],
+    ['hashchange', 'configuration', 'focused option'],
+    ['popstate', 'help', 'closed picker']
+]) {
+    test(`language search after ${event} to ${view} with ${state}`, async t => {
+        const app = await setup(t, `language-search-${view}-${state}`);
+        const picker = app.get('picker-dialog');
+        const search = app.get('picker-search');
+        app.get('settings').setAttribute('aria-expanded', 'true');
+        picker.open = true;
+        search.value = 'e';
+        search.focus();
+
+        location.hash = '#' + view;
+        window.dispatchEvent(new Event(event));
+        let expected = search;
+        if (state === 'focused option') {
+            expected = document.createElement('button');
+            app.get('picker-options').append(expected);
+            expected.focus();
+        } else {
+            document.body.focus();
+            if (state === 'closed picker') {
+                picker.open = false;
+                expected = document.body;
+            }
+        }
+        await setImmediate();
+
+        assert.ok(document.activeElement === expected);
+        assert.equal(search.value, 'e');
     });
 }
 
