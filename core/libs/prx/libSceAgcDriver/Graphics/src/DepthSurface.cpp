@@ -7102,8 +7102,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", publish);
         entry.generation = GuestMemory::TrackerGeneration();
         for (auto* other : beside) {
-            const auto bytes = static_cast<std::size_t>(other->end - other->begin);
-            if (GuestMemory::CollectWritesUncached(other->begin, bytes) != 0 && GuestMemory::UnchangedSince(other->begin, bytes, other->generation)) other->generation = entry.generation;
+            if (GuestMemory::UnchangedSinceCollected(other->begin, static_cast<std::size_t>(other->end - other->begin), other->generation)) other->generation = entry.generation;
         }
     }
     for (const auto& entry : storedStencils) {
