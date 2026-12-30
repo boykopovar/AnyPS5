@@ -62,8 +62,14 @@ function setStatus(key, values = {}) {
 }
 
 function showView(view, focus = true, updateHash = true) {
-    activeView = view;
     const controls = view === 'controls';
+    const leavingControls = activeView === 'controls' && !controls;
+    const picker = byId('picker-dialog');
+    const dismissPicker = leavingControls && picker.open && byId('mappings').querySelector('[aria-expanded="true"]');
+    const dismissCapture = leavingControls && captureTarget;
+    if (dismissPicker) picker.close();
+    if (dismissCapture) cancelCapture('captureCancelled');
+    activeView = view;
     byId('categories').hidden = !controls;
     byId('toolbar').hidden = !controls;
     byId('mappings').hidden = !controls;
@@ -82,10 +88,8 @@ function showView(view, focus = true, updateHash = true) {
         else link.removeAttribute('aria-current');
     }
     if (updateHash && location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
-    if (focus) {
-        byId('content').focus({preventScroll: true});
-        window.scrollTo({top: 0, behavior: 'auto'});
-    }
+    if (focus || dismissPicker || dismissCapture) byId('content').focus({preventScroll: true});
+    if (focus) window.scrollTo({top: 0, behavior: 'auto'});
 }
 
 function renderHelp() {

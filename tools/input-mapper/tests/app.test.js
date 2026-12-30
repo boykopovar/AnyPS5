@@ -76,6 +76,7 @@ class MockElement extends EventTarget {
 function matches(node, selector) {
     if (selector.startsWith('.')) return node.className.split(/\s+/u).includes(selector.slice(1));
     if (selector === '[aria-invalid="true"]') return node.getAttribute('aria-invalid') === 'true';
+    if (selector === '[aria-expanded="true"]') return node.getAttribute('aria-expanded') === 'true';
     if (selector === '[data-view]') return Object.hasOwn(node.dataset, 'view');
     const attr = /^\[data-action="([^"]+)"\]$/u.exec(selector);
     if (attr) return node.dataset.action === attr[1];
@@ -761,6 +762,50 @@ for (const [failure, detail, size, read] of [
             assert.equal(preview.value, 'Cross = KEY:F\n');
         });
     }
+}
+
+for (const [event, view, editor, staysOpen] of [
+    ['hashchange', 'help', 'binding picker', false],
+    ['popstate', 'configuration', 'binding picker', false],
+    ['hashchange', 'controls', 'binding picker', true],
+    ['popstate', 'help', 'language picker', true],
+    ['hashchange', 'configuration', 'key capture', false],
+    ['popstate', 'help', 'key capture', false],
+    ['popstate', 'controls', 'key capture', true]
+]) {
+    test(`${event} to ${view} with ${editor} open`, async t => {
+        const app = await setup(t, `view-${view}-${editor}`);
+        const mappings = app.get('mappings');
+        mappings.querySelector('[data-action="Cross"] .add-binding').click();
+        const cross = mappings.querySelector('[data-action="Cross"]');
+        changeValue(cross.querySelectorAll('select')[1], 'K');
+        const capture = editor === 'key capture';
+        const dialog = app.get(capture ? 'capture-dialog' : 'picker-dialog');
+        const field = app.get(capture ? 'cancel-capture' : 'picker-search');
+        if (capture) {
+            cross.querySelectorAll('button').find(button => button.textContent === 'Capture').click();
+        } else {
+            const trigger = editor === 'language picker' ? app.get('settings') : cross.querySelectorAll('.dropdown-trigger')[1];
+            trigger.setAttribute('aria-expanded', 'true');
+            dialog.open = true;
+            dialog.close = () => { dialog.open = false; };
+        }
+        assert.equal(dialog.open, true);
+        field.focus();
+
+        location.hash = '#' + view;
+        window.dispatchEvent(new Event(event));
+
+        assert.equal(viewLink(view).getAttribute('aria-current'), 'page');
+        assert.equal(dialog.open, staysOpen);
+        assert.equal(document.activeElement, staysOpen ? field : app.get('content'));
+        assert.equal(app.get('preview').value, 'Cross = KEY:K\n');
+        if (capture) {
+            const key = Object.assign(new Event('keydown', {cancelable: true}), {code: 'KeyJ'});
+            assert.equal(window.dispatchEvent(key), !staysOpen);
+            assert.equal(app.get('preview').value, staysOpen ? 'Cross = KEY:J\n' : 'Cross = KEY:K\n');
+        }
+    });
 }
 
 test('skip to content focuses the current view without navigating away from it', async t => {
