@@ -960,8 +960,10 @@ private:
     int seek(std::uint64_t milliseconds) {
         const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
         const auto origin = SourceStart(*format);
-        const auto target = av_sat_add64(origin, position);
-        const auto result = avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0);
+        const int reference = position == 0 ? audio.stream.load() : -1;
+        auto target = position == 0 ? av_sat_sub64(origin, AV_TIME_BASE) : av_sat_add64(origin, position);
+        if (reference >= 0) target = av_rescale_q(target, AVRational{1, AV_TIME_BASE}, format->streams[reference]->time_base);
+        const auto result = avformat_seek_file(format, reference, std::numeric_limits<std::int64_t>::min(), target, target, 0);
         if (result >= 0) return result;
         return avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
     }
