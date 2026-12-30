@@ -1128,6 +1128,7 @@ static void PollsLowWaterOnRecordSockets() {
 #ifdef __linux__
 extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)());
 extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)());
 
 static void PeeksOnRecordSocketsDoNotBlockEachOther() {
     constexpr int Peek = 0x2, DontWait = 0x80;
@@ -1204,10 +1205,15 @@ static void PollsRecordScanConsistently() {
 
 static std::atomic<bool> receiveHeldEntered{false};
 static std::atomic<bool> receiveHeldRelease{false};
+static std::atomic<bool> scanBlockedEntered{false};
 
 static void PauseRecordReceive() {
     if (receiveHeldEntered.exchange(true)) return;
     while (!receiveHeldRelease.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+static void RecordScanBlocked() {
+    scanBlockedEntered.store(true);
 }
 
 static void PollsRecordLowWaterDuringReceive() {
@@ -1230,7 +1236,9 @@ static void PollsRecordLowWaterDuringReceive() {
     Require(poll_nid_postfix(&entry, 1, 0) == 1 && entry.revents == (In | ReadNormal));
     receiveHeldEntered.store(false);
     receiveHeldRelease.store(false);
+    scanBlockedEntered.store(false);
     GuestSocketReceiveHeldForTests_nid_no_patch(&PauseRecordReceive);
+    GuestSocketPollScanBlockedForTests_nid_no_patch(&RecordScanBlocked);
     std::int64_t received = -1;
     char byte = 0;
     std::thread receiving([&] {
@@ -1243,10 +1251,14 @@ static void PollsRecordLowWaterDuringReceive() {
     auto scanning = std::async(std::launch::async, [&entry] {
         return poll_nid_postfix(&entry, 1, 0);
     });
-    Require(scanning.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout);
+    const auto contended = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!scanBlockedEntered.load() && std::chrono::steady_clock::now() < contended)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(scanBlockedEntered.load());
     receiveHeldRelease.store(true);
     receiving.join();
     GuestSocketReceiveHeldForTests_nid_no_patch(nullptr);
+    GuestSocketPollScanBlockedForTests_nid_no_patch(nullptr);
     const int ready = scanning.get();
     Require(received == 1 && byte == 'a');
     Require(ready == 1 && entry.revents == (In | ReadNormal));

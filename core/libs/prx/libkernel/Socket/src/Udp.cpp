@@ -446,6 +446,7 @@ std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
 std::atomic<void (*)(int)> g_closingForTests{nullptr};
 std::atomic<void (*)()> g_waitEnteredForTests{nullptr};
 std::atomic<void (*)()> g_pollRecordScanForTests{nullptr};
+std::atomic<void (*)()> g_pollRecordScanBlockedForTests{nullptr};
 std::atomic<void (*)()> g_receiveHeldForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
@@ -4271,7 +4272,12 @@ static bool PollPeekRecord(const Socket& socket, int offset, ssize_t& length, in
 }
 
 static bool PollScannedDataQueued(Socket& socket, int lowWater) {
-    std::lock_guard<std::mutex> peekLock(socket.peekMutex);
+    std::unique_lock<std::mutex> peekLock(socket.peekMutex, std::defer_lock);
+    if (const auto hook = g_pollRecordScanBlockedForTests.load()) {
+        while (!peekLock.try_lock()) hook();
+    } else {
+        peekLock.lock();
+    }
     int savedOffset = -1;
     socklen_t savedLength = sizeof(savedOffset);
     if (::getsockopt(socket.value, SOL_SOCKET, HostPeekOffset, &savedOffset, &savedLength) != 0)
@@ -4779,6 +4785,10 @@ extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
 
 extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)()) {
     g_pollRecordScanForTests.store(hook);
+}
+
+extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)()) {
+    g_pollRecordScanBlockedForTests.store(hook);
 }
 
 extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)()) {
