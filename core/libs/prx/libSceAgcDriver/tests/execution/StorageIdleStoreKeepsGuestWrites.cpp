@@ -143,6 +143,11 @@ void GuestReusesAsHeapBetweenBytes(std::uint64_t address, std::size_t bytes, boo
     if (stored && address + bytes <= hookBegin.load(std::memory_order_relaxed)) GuestReusesAsHeap(address, bytes);
 }
 
+void GuestReusesAsHeapAfterBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    const auto page = hookBegin.load(std::memory_order_relaxed);
+    if (stored && address <= page && page < address + bytes) GuestReusesAsHeap(address, bytes);
+}
+
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
     refreshesUnchanged.fetch_add(1, std::memory_order_relaxed);
 }
@@ -286,6 +291,7 @@ struct HeapReuse {
 constexpr HeapReuse DuringRoundTrip{"during its GPU round trip", &GuestReusesAsHeap, nullptr};
 constexpr HeapReuse BeforeBytes{"before its bytes were stored", nullptr, &GuestReusesAsHeapBeforeBytes};
 constexpr HeapReuse BetweenBytes{"while its bytes were stored", nullptr, &GuestReusesAsHeapBetweenBytes};
+constexpr HeapReuse AfterBytes{"right after its bytes were stored", nullptr, &GuestReusesAsHeapAfterBytes};
 constexpr HeapReuse BetweenBlocks{"while its 64 KiB block before was stored", nullptr, &GuestReusesAsHeapBetweenBytes};
 
 void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, bool watched, const HeapReuse& reuse) {
@@ -899,6 +905,45 @@ void StoreDrawnRectangle(GuestSurface& surface, const AgcDriver::Graphics::Conte
     Require(!reused && refreshesUnchanged.load(std::memory_order_relaxed) == 0, "overlapping pending images: the drawn image counted the older results outside its rectangle as already in it");
 }
 
+void StoreDrawnRectangleOutsideWatch(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
+    constexpr std::size_t pitch = Width * 4u;
+    constexpr std::uint32_t rows = 16;
+    constexpr float drawnValue = 2.0f;
+    auto resource = StorageSurface(surface.Address(), Height);
+    resource.tileMode = TextureTileMode::kLinear;
+    auto expected = Texels(SurfaceBytes, 18);
+    FillGuest(surface, 0, expected);
+    const auto image = StorageTexture::Create(context, *context.detiler, resource, 0);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::Graphics::CommandBatch batch(context);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue color{{drawnValue, 0.0f, 0.0f, 1.0f}};
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(batch.Handle(), image->Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+    batch.SubmitAndWait();
+    for (std::size_t texel = 0; texel < std::size_t{Width} * rows; ++texel) {
+        if (texel % Width != 0 && texel % Width != Width - 1u) std::memcpy(expected.data() + texel * 4u, &drawnValue, 4);
+    }
+    Require(image->MarkDrawn(0, 1, {{1, 0}, {Width - 2u, rows}}), "overlapping pending images: the drawn image does not track its rectangle");
+    AgcDriver::GuestMemory::Unwatch(surface.Address(), SurfaceBytes);
+    Require(!AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes), "overlapping pending images: the surface is still write-watched");
+    hookBegin.store(surface.Address() + 3u * pitch, std::memory_order_relaxed);
+    hookEnd.store(surface.Address() + 3u * pitch + 4u, std::memory_order_relaxed);
+    hookCalls.store(0, std::memory_order_relaxed);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &GuestWritesDuringRoundTrip);
+    image->WriteBack();
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
+    Require(hookCalls.load(std::memory_order_relaxed) == 1, "overlapping pending images: the store of a drawn rectangle outside the write watch did not reach its hook");
+    std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(3u * pitch), 4, std::byte{GuestPattern});
+    std::vector<std::byte> stored(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    std::size_t wrong = 0;
+    for (std::size_t at = 0; at < SurfaceBytes; ++at) wrong += stored[at] != expected[at] ? 1u : 0u;
+    const bool reused = image->Refresh();
+    std::printf("overlapping pending images, a guest write beside a drawn rectangle outside the write watch: %zu bytes are wrong, the next refresh reused the image: %s\n", wrong, reused ? "yes" : "no");
+    Require(wrong == 0, "overlapping pending images: a guest write beside a drawn rectangle kept its results out of guest memory");
+    Require(!reused, "overlapping pending images: the drawn image counted a guest write beside its rectangle as already in it");
+}
+
 int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     const auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
@@ -973,6 +1018,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         StoreAcrossRewatch(surface, device->graphicsContext());
         device->WaitIdle();
     }
+    if (!imported) StoreDrawnRectangleOutsideWatch(surface, device->graphicsContext());
     std::puts("overlapping pending images test passed");
     return 0;
 }
@@ -1269,6 +1315,7 @@ int main(int argc, char** argv) {
             hookBegin.store(unitBegin, std::memory_order_relaxed);
             ReuseAsHeap(surface, produced, false, DuringRoundTrip);
             ReuseAsHeap(surface, produced, false, BeforeBytes);
+            ReuseAsHeap(surface, produced, false, AfterBytes);
         }
 
         AgcDriverShutdown_nid_postfix();
