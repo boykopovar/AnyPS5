@@ -60,6 +60,23 @@ class ProgressRenderSliverTests(unittest.TestCase):
         self.assertNotIn("Medium system libraries", svg)
         self.assertNotIn("Small system libraries", svg)
 
+    DEJAVU_WIDTHS = {"C": 8.4, "D": 9.2, "G": 9.3, "M": 10.4, "W": 11.9, "a": 7.4, "b": 7.6, "d": 7.6, "e": 7.4, "g": 7.6,
+                     "i": 3.3, "l": 3.3, "m": 11.7, "n": 7.6, "o": 7.3, "r": 4.9, "w": 9.8, ".": 3.8}
+
+    def test_library_labels_end_inside_their_tiles(self):
+        names = ("CommonGame", "WebWindow", "CommonDialogModeWindow", "illegalmodel", "ModeCommonGame", "MiddlewareCommon")
+        for copies in (1, 6, 12):
+            data = progress.summarize([{"name": f"{name}{i}", "label": name, "done": 1, "todo": 1}
+                                       for name in names for i in range(copies)])
+            grid, _ = progress.tile_grid("Small", data, 0)
+            for drawn in (progress.render(data, self.SHADERS).split(">GPU shader")[0], "\n".join(grid)):
+                tiles = re.findall(r'<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="[\d.]+" fill="none"[^>]*>\n'
+                                   r'<text x="([\d.]+)"[^>]*>([^<]+)<', drawn)
+                self.assertEqual(len(tiles), len(names) * copies)
+                for left, width, start, label in tiles:
+                    end = float(start) + sum(self.DEJAVU_WIDTHS[c] for c in label)
+                    self.assertLessEqual(end, float(left) + float(width) - 1, label)
+
     def test_cells_without_area(self):
         self.assertEqual(progress.cells(5, 0, 0, 0, 10), [])
         self.assertEqual(progress.cells(5, 0, 0, -1, 10), [])
