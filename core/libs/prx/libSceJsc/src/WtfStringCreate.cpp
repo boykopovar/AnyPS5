@@ -235,19 +235,44 @@ bool Is8Bit(const StringImpl& impl) {
     return impl.hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit;
 }
 
-OwnedText CopyImplText(const StringImpl& impl, const char* function) {
+template<typename T> void AppendGuestElements(std::vector<T>& destination, const T* source, std::size_t count, const char* function) {
+    if (count == 0) return;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) GuestFault_nid_no_patch(function);
+    const std::size_t totalBytes = count * sizeof(T);
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0 || totalBytes - 1 > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(function);
+    T chunk[4096 / sizeof(T)];
+    for (std::size_t elements = 0; elements < count;) {
+        const auto current = base + elements * sizeof(T);
+        const std::size_t pageRemaining = std::size_t{4096} - current % std::size_t{4096};
+        std::size_t step = pageRemaining / sizeof(T);
+        if (step == 0) step = 1;
+        step = std::min(step, std::min(std::size(chunk), count - elements));
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), step * sizeof(T));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+        destination.insert(destination.end(), chunk, chunk + step);
+        elements += step;
+    }
+}
+
+OwnedText CopyImplSlice(const StringImpl& impl, unsigned start, unsigned count, const char* function) {
     OwnedText result;
     result.is8Bit = Is8Bit(impl);
-    if (!impl.length) return result;
+    if (!count) return result;
     if (!impl.data) GuestFault_nid_no_patch(function);
-    if (result.is8Bit) {
-        result.narrow.resize(impl.length);
-        CopyGuestBytes(result.narrow.data(), impl.data, impl.length, function);
-    } else {
-        result.wide.resize(impl.length);
-        CopyGuestBytes(result.wide.data(), impl.data, std::size_t{impl.length} * sizeof(char16_t), function);
-    }
+    const auto base = reinterpret_cast<std::uintptr_t>(impl.data);
+    const std::size_t byteOffset = std::size_t{start} * (result.is8Bit ? 1 : sizeof(char16_t));
+    if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(function);
+    const auto* const slice = reinterpret_cast<const void*>(base + byteOffset);
+    if (result.is8Bit) AppendGuestElements(result.narrow, static_cast<const unsigned char*>(slice), count, function);
+    else AppendGuestElements(result.wide, static_cast<const char16_t*>(slice), count, function);
     return result;
+}
+
+OwnedText CopyImplText(const StringImpl& impl, const char* function) {
+    return CopyImplSlice(impl, 0, impl.length, function);
 }
 
 std::vector<unsigned char> CopyGuestCString(const unsigned char* source, std::size_t limit, const char* limitMessage, const char* function) {
@@ -482,8 +507,17 @@ String Substring(StringImpl* implPtr, const StringImpl& implCopy, unsigned start
         if (!start) return String(RefChecked(implPtr, function));
         length = maxLength;
     }
-    const OwnedText owned = CopyImplText(implCopy, function);
-    const Text text = owned.View();
+    const OwnedText owned = CopyImplSlice(implCopy, start, length, function);
+    return CreateCopy(owned.View());
+}
+
+String SubstringFromSnapshot(StringImpl* implPtr, Text text, unsigned start, unsigned length, const char* function) {
+    if (start >= text.length) return Empty();
+    const unsigned maxLength = text.length - start;
+    if (length >= maxLength) {
+        if (!start) return String(RefChecked(implPtr, function));
+        length = maxLength;
+    }
     return CreateCopy({static_cast<const unsigned char*>(text.data) + std::size_t(start) * (text.is8Bit ? 1 : 2), length, text.is8Bit});
 }
 
@@ -525,7 +559,9 @@ String ReplaceCharacter(StringImpl* implPtr, const StringImpl& implCopy, char16_
 }
 
 void Assign(String* target, StringImpl* oldImpl, const StringImpl& oldCopy, String&& value, const char* function) {
-    if (oldCopy.refCount == 2) RequiredDestroy(oldCopy);
+    unsigned liveRefCount = 0;
+    CopyGuestBytes(&liveRefCount, &oldImpl->refCount, sizeof(liveRefCount), function);
+    if (liveRefCount == 2) RequiredDestroy(oldCopy);
     const int savedErrno = errno;
     const bool writableRef = GuestWritable_nid_no_patch(&oldImpl->refCount, sizeof(oldImpl->refCount));
     errno = savedErrno;
@@ -578,8 +614,9 @@ template<bool AllowEmptyEntries> StringVector Split(const String* self, const St
     StringImpl sepCopy{};
     if (selfImplPtr) selfCopy = ReadStringImpl(selfImplPtr, function);
     if (sepImplPtr) sepCopy = ReadStringImpl(sepImplPtr, function);
-    if (selfImplPtr) CopyImplText(selfCopy, function);
+    const OwnedText selfOwned = selfImplPtr ? CopyImplText(selfCopy, function) : OwnedText{};
     if (sepImplPtr) CopyImplText(sepCopy, function);
+    const Text selfText = selfOwned.View();
     std::vector<StringImpl*> parts;
     try {
         const unsigned length = selfImplPtr ? selfCopy.length : 0;
@@ -589,7 +626,7 @@ template<bool AllowEmptyEntries> StringVector Split(const String* self, const St
             std::size_t end;
             while ((end = _ZN3WTF10StringImpl4findEPS0_j(selfImplPtr, sepImplPtr, start)) != NotFound) {
                 if (AllowEmptyEntries || start != end) {
-                    String part = Substring(selfImplPtr, selfCopy, start, static_cast<unsigned>(end) - start, function);
+                    String part = SubstringFromSnapshot(selfImplPtr, selfText, start, static_cast<unsigned>(end) - start, function);
                     parts.push_back(part.impl);
                     part.Release();
                 }
@@ -597,7 +634,7 @@ template<bool AllowEmptyEntries> StringVector Split(const String* self, const St
             }
         }
         if (AllowEmptyEntries || start != length) {
-            String part = selfImplPtr ? Substring(selfImplPtr, selfCopy, start, MaxLength, function) : String();
+            String part = selfImplPtr ? SubstringFromSnapshot(selfImplPtr, selfText, start, MaxLength, function) : String();
             parts.push_back(part.impl);
             part.Release();
         }
@@ -852,8 +889,9 @@ String APS5_VABI _ZN3WTF6String23make16BitFrom8BitSourceEPKhm(const unsigned cha
     if (!length) return String();
     RequireCharacters(source, __func__);
     if (length > MaxLength) throw std::length_error("WTF::String::make16BitFrom8BitSource: length above the maximum");
-    std::vector<unsigned char> copied(length);
-    CopyGuestBytes(copied.data(), source, length, __func__);
+    if (length > MaxInternalLength(false)) throw std::length_error("WTF::StringImpl: length above the maximum internal length");
+    std::vector<unsigned char> copied;
+    AppendGuestElements(copied, source, length, __func__);
     void* data;
     String result = CreateUninitialized(length, false, data);
     CopyText(data, false, 0, {copied.data(), static_cast<unsigned>(length), true}, 0, static_cast<unsigned>(length));
@@ -864,8 +902,8 @@ String APS5_VABI _ZN3WTF6String23make8BitFrom16BitSourceEPKDsm(const char16_t* s
     if (!length) return String();
     RequireCharacters(source, __func__);
     if (length > MaxLength) throw std::length_error("WTF::String::make8BitFrom16BitSource: length above the maximum");
-    std::vector<char16_t> copied(length);
-    CopyGuestBytes(copied.data(), source, length * sizeof(char16_t), __func__);
+    std::vector<char16_t> copied;
+    AppendGuestElements(copied, source, length, __func__);
     void* data;
     String result = CreateUninitialized(length, true, data);
     CopyText(data, true, 0, {copied.data(), static_cast<unsigned>(length), false}, 0, static_cast<unsigned>(length));
@@ -892,8 +930,9 @@ void APS5_VABI _ZN3WTF6String6appendEPKDsj(String* self, const char16_t* charact
     RequireWritableSlot(self, __func__);
     if (!implPtr) {
         if (characters) {
-            std::vector<char16_t> copied(length);
-            if (length) CopyGuestBytes(copied.data(), characters, std::size_t{length} * sizeof(char16_t), __func__);
+            if (length > MaxInternalLength(false)) throw std::length_error("WTF::StringImpl: length above the maximum internal length");
+            std::vector<char16_t> copied;
+            AppendGuestElements(copied, characters, length, __func__);
             StringImpl* created = CreateCopy({copied.data(), length, false}).Release();
             WriteGuestValue(&self->impl, created, __func__);
         }
@@ -903,9 +942,10 @@ void APS5_VABI _ZN3WTF6String6appendEPKDsj(String* self, const char16_t* charact
     RequireCharacters(characters, __func__);
     const StringImpl implCopy = ReadStringImpl(implPtr, __func__);
     if (length > MaxLength - implCopy.length) throw std::length_error("WTF::String::append: result length above the maximum");
+    if (std::size_t(implCopy.length) + length > MaxInternalLength(false)) throw std::length_error("WTF::StringImpl: length above the maximum internal length");
     const OwnedText owned = CopyImplText(implCopy, __func__);
-    std::vector<char16_t> copied(length);
-    CopyGuestBytes(copied.data(), characters, std::size_t{length} * sizeof(char16_t), __func__);
+    std::vector<char16_t> copied;
+    AppendGuestElements(copied, characters, length, __func__);
     const Text text = owned.View();
     void* data;
     String result = CreateUninitialized(std::size_t(text.length) + length, false, data);
@@ -919,8 +959,9 @@ void APS5_VABI _ZN3WTF6String6appendEPKhj(String* self, const unsigned char* cha
     RequireWritableSlot(self, __func__);
     if (!implPtr) {
         if (characters) {
-            std::vector<unsigned char> copied(length);
-            if (length) CopyGuestBytes(copied.data(), characters, length, __func__);
+            if (length > MaxInternalLength(true)) throw std::length_error("WTF::StringImpl: length above the maximum internal length");
+            std::vector<unsigned char> copied;
+            AppendGuestElements(copied, characters, length, __func__);
             StringImpl* created = CreateCopy({copied.data(), length, true}).Release();
             WriteGuestValue(&self->impl, created, __func__);
         }
@@ -929,8 +970,10 @@ void APS5_VABI _ZN3WTF6String6appendEPKhj(String* self, const unsigned char* cha
     if (!length) return;
     RequireCharacters(characters, __func__);
     const StringImpl implCopy = ReadStringImpl(implPtr, __func__);
-    std::vector<unsigned char> copied(length);
-    CopyGuestBytes(copied.data(), characters, length, __func__);
+    if (length > MaxLength - implCopy.length) throw std::length_error("WTF::String::append: result length above the maximum");
+    if (std::size_t(implCopy.length) + length > MaxInternalLength(Is8Bit(implCopy))) throw std::length_error("WTF::StringImpl: length above the maximum internal length");
+    std::vector<unsigned char> copied;
+    AppendGuestElements(copied, characters, length, __func__);
     AppendText(self, implPtr, implCopy, {copied.data(), length, true}, __func__);
 }
 

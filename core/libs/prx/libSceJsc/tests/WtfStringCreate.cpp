@@ -335,6 +335,10 @@ void TestRegisteredDestroy() {
         StringImpl* const impl = text.impl;
         const unsigned plainFlags = impl->hashAndFlags;
         impl->hashAndFlags |= flags;
+        _ZN3WTF6String8truncateEj(&text, 4);
+        Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
+        _ZN3WTF6String8truncateEj(&text, 10);
+        Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
         Check(StopsWithoutNKWebKit([&] { _ZN3WTF6String6appendEh(&text, 's'); }), __LINE__);
         Check(text.impl == impl && Equals8(text, "text") && impl->refCount == 2, __LINE__);
 
@@ -667,6 +671,22 @@ void TestGuestPointerGuards() {
     errno = 73;
     Check(GuestFaults([&] { _ZN3WTF6String8truncateEj(readOnlyString, 1); }) && errno == 73, __LINE__);
     Check(readOnlyString->impl == valid.impl, __LINE__);
+
+    {
+        String nullTarget;
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKDsj(&nullTarget, unmapped16, MaxLength); }), __LINE__);
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKhj(&nullTarget, unmapped8, 0x80000000u); }), __LINE__);
+        String nonEmpty = Make8("ab");
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKhj(&nonEmpty, unmapped8, MaxLength); }), __LINE__);
+        Check(Throws<std::length_error>([&] { _ZN3WTF6String6appendEPKDsj(&nonEmpty, unmapped16, MaxLength); }), __LINE__);
+        errno = 73;
+        Check(GuestFaults([&] { _ZN3WTF6String23make16BitFrom8BitSourceEPKhm(unmapped8, 2147483635u); }) && errno == 73, __LINE__);
+        std::memcpy(pages + pageSize - 4, "abcd", 4);
+        StringImpl tailGuarded{2, 8, pages + pageSize - 4, Jsc::WtfAbi::StringImplFlag8Bit};
+        String sliceSource(&tailGuarded);
+        Check(Equals8(_ZNK3WTF6String9substringEjj(&sliceSource, 0, 4), "abcd"), __LINE__);
+        sliceSource.Release();
+    }
 
 #ifdef _WIN32
     Check(VirtualFree(pages, 0, MEM_RELEASE) != 0, __LINE__);
