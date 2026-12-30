@@ -106,6 +106,11 @@ class HeadingAnchorTests(unittest.TestCase):
         self.assertEqual(feature("heading_anchors")(text),
                          {"use-copycat-or--here", "shortcut-1-menu", "more-0-and-code", "a-_-b"})
 
+    def test_underscores_in_link_labels(self):
+        text = ('## _em_Notes[A_b_](<p q.md>)foo_bar\n\n## [_Build_](<a (b).md> "Usage") steps\n\n'
+                '## _See [`_x_`](guide.md) now_\n')
+        self.assertEqual(feature("heading_anchors")(text), {"_em_notesa_b_foo_bar", "build-steps", "see-_x_-now"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})

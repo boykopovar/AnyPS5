@@ -994,7 +994,7 @@ def links(path, text):
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
-                             r"|(?<=\]\()(?P<destination><[^<>\r\n]*>)(?=\s*\))"
+                             r"|(?<=\]\()(?P<destination><[^<>\r\n]*>)(?=[ \t)])"
                              r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
                              r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
                              r"(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
@@ -1032,6 +1032,10 @@ def drop_underscore_emphasis(text):
 def heading_text(title):
     literals = []
 
+    def protect(value):
+        literals.append(value)
+        return f"\ue000{len(literals) - 1}\ue001"
+
     def literal(match):
         code = match["code"]
         if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
@@ -1039,11 +1043,13 @@ def heading_text(title):
         entity = match["entity"]
         if entity:
             entity = html.unescape(entity) if entity.startswith("&#") else html.entities.html5.get(entity[1:], entity)
-        literals.append(match["escaped"] or code or match["destination"] or match["autolink"] or match["marker"] or entity or "")
-        return f"\ue000{len(literals) - 1}\ue001"
+        return protect(match["escaped"] or code or match["destination"] or match["autolink"] or match["marker"] or entity or "")
 
-    title = drop_underscore_emphasis(MARKDOWN_LINK.sub(r"[\1]", HEADING_LITERAL.sub(literal, title)))
-    return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], title).strip(" \t")
+    def render_heading_text(text):
+        return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], drop_underscore_emphasis(text))
+
+    title = MARKDOWN_LINK.sub(lambda match: protect(render_heading_text(match[1])), HEADING_LITERAL.sub(literal, title))
+    return render_heading_text(title).strip(" \t")
 
 
 def heading_anchors(text):
