@@ -141,6 +141,7 @@ static void TestParsePartialFinalFrame() {
 static void TestParseManyFrames() {
     auto data = Vag(1, 300);
     Unit(data, 1, 0, 0)[1] = 6;
+    Unit(data, 1, 1, 0)[1] = 2;
     Unit(data, 1, 299, 0)[1] = 3;
     Ngs2WaveformInfo info{};
     Require(sceNgs2ParseWaveformData(data.data(), data.size(), &info) == SCE_NGS2_OK);
