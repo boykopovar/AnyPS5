@@ -344,15 +344,29 @@ void CheckedPrivate(const RegularExpression* self, RegularExpressionPrivate*& ou
     outPtr = expr.d;
 }
 
+bool IsInsideSurrogatePair(const std::uint8_t* buffer, unsigned length, int index) {
+    if (index <= 0 || static_cast<unsigned>(index) >= length) return false;
+    char16_t pair[2];
+    std::memcpy(pair, buffer + static_cast<std::size_t>(index - 1) * 2, sizeof(pair));
+    return pair[0] >= 0xD800 && pair[0] <= 0xDBFF && pair[1] >= 0xDC00 && pair[1] <= 0xDFFF;
+}
+
 int MatchBuffer(RegularExpressionPrivate& d, const std::uint8_t* buffer, unsigned length, bool is8Bit,
                 int startFrom, int* matchLength) {
     if (!d.regExpByteCode) return -1;
     const auto* bytecode = static_cast<const std::uint8_t*>(d.regExpByteCode);
     bool matched = false;
     std::uint8_t* captures[2 * 255] = {};
+    std::vector<char16_t> split;
     if (length <= static_cast<unsigned>(INT_MAX) && static_cast<unsigned>(startFrom) <= length) {
         EngineState state{static_cast<const char*>(__builtin_frame_address(0)), 0};
         const int type = is8Bit ? 0 : 1;
+        if (!is8Bit && (lre_get_flags(bytecode) & LRE_FLAG_UNICODE) && IsInsideSurrogatePair(buffer, length, startFrom)) {
+            split.resize(length);
+            std::memcpy(split.data(), buffer, std::size_t{length} * 2);
+            split[static_cast<std::size_t>(startFrom - 1)] = u'\uFFFD';
+            buffer = reinterpret_cast<const std::uint8_t*>(split.data());
+        }
         const int result = lre_exec(captures, bytecode, buffer, startFrom, static_cast<int>(length), type, &state);
         if (result == LRE_RET_MEMORY_ERROR) throw std::bad_alloc();
         if (result == 1) matched = true;
