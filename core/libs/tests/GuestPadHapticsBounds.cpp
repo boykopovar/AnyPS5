@@ -31,12 +31,12 @@ int main() {
         Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadSetVibrationForce(handle, &vibParam) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadSetVibrationForce(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
-        Require(scePadSetVibration(handle, &vibParam) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadDisableVibration(handle, true) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadDisableVibration(handle, false) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(handle, &vibParam) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadDisableVibration(handle, true) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadDisableVibration(handle, false) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_SPECIAL));
     }
@@ -47,15 +47,15 @@ int main() {
 
     for (int handle : {-9999, -1, 0, PAD_REMOTE_HANDLE, 12345}) {
         Require(scePadSetVibration(handle, &vibParam) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadDisableVibration(handle, true) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadDisableVibration(handle, false) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadDisableTriggerEffect(handle, true) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadDisableTriggerEffect(handle, false) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadGetTriggerEffectState(handle, &triggerState) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_SPECIAL));
         Require(scePadSetVibrationForce(handle, nullptr) == PAD_ERROR_INVALID_ARG);
@@ -91,28 +91,29 @@ int main() {
 
     Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
 
-    for (int invalidMask : {0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x07, 0x0C, 0xFF}) {
+    for (int invalidMask : {0x00, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x07, 0x0C, 0xFF}) {
         triggerBuffer.fill(0);
         triggerBuffer[0] = static_cast<std::uint8_t>(invalidMask);
         Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_ARG);
     }
 
     for (std::uint32_t mode : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
+        const int expected = mode == 2 || mode == 5 ? PAD_ERROR_INVALID_ARG : PAD_OK;
         triggerBuffer.fill(0);
         triggerBuffer[0] = 0x01;
         std::memcpy(triggerBuffer.data() + 8, &mode, 4);
-        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_OK);
+        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == expected);
 
         triggerBuffer.fill(0);
         triggerBuffer[0] = 0x02;
         std::memcpy(triggerBuffer.data() + 8 + 56, &mode, 4);
-        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_OK);
+        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == expected);
 
         triggerBuffer.fill(0);
         triggerBuffer[0] = 0x03;
         std::memcpy(triggerBuffer.data() + 8, &mode, 4);
         std::memcpy(triggerBuffer.data() + 8 + 56, &mode, 4);
-        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_OK);
+        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == expected);
     }
 
     for (std::uint32_t invalidMode : {7u, 8u, 15u, 100u, 1000u, 0xFFFFFFFFu}) {

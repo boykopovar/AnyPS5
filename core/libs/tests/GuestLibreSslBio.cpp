@@ -827,6 +827,26 @@ void TestPkcs12BioReadErrors() {
     bio->initialized = 1;
     Require(BIO_free_nid_postfix(bio) == 1, "free empty PKCS12 BIO");
 
+    Bio customBio{};
+    BioMethod customMethod{};
+    customMethod.read = [](Bio* target, char*, int) APS5_VABI -> int {
+        target->bytesRead = 100;
+        return 3;
+    };
+    customBio.method = &customMethod;
+    customBio.initialized = 0;
+    customBio.bytesRead = 5;
+    customBio.callback = [](Bio* target, int operation, const char*, int, std::int64_t, std::int64_t result) APS5_VABI -> std::int64_t {
+        if (operation == 2) target->initialized = 1;
+        if (operation == 0x82) return 0;
+        return result;
+    };
+    ERR_clear_error_nid_postfix();
+    Require(d2i_PKCS12_bio_nid_postfix(&customBio, nullptr) == nullptr, "short custom PKCS12 BIO returns null");
+    Require(customBio.initialized == 1, "callback can initialize BIO before read");
+    Require(customBio.bytesRead == 103, "bytesRead re-read after custom read returns");
+    Require(ERR_get_error_nid_postfix() == headerTooLong && ERR_get_error_nid_postfix() == 0, "short custom read publishes HEADER_TOO_LONG");
+
 }
 
 int passwordCallbackCalls = 0;
