@@ -396,6 +396,7 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     std::memset(surface.Data() + WrittenPageOffset, CpuByte, PageBytes);
     if (use == NextUse::Dispatch) Dispatch(surface.Data(), image, 1, 1);
     if (late) {
+        if (*late < WrittenPageOffset || *late >= WrittenPageOffset + PageBytes) std::fill_n(expected.begin() + *late / PageBytes * PageBytes, PageBytes, std::uint8_t{0});
         std::fill_n(expected.begin() + *late, LateBytes, LateByte);
         lateOffset = *late;
         lateBytes = LateBytes;

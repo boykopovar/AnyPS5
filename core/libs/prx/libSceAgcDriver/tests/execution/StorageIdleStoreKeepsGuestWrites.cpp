@@ -129,10 +129,18 @@ std::uint64_t HeapWord(std::size_t index) {
 }
 
 void GuestReusesAsHeap(std::uint64_t, std::size_t) {
-    hookCalls.fetch_add(1, std::memory_order_relaxed);
+    if (hookCalls.fetch_add(1, std::memory_order_relaxed) != 0) return;
     auto* words = reinterpret_cast<volatile std::uint64_t*>(static_cast<std::uintptr_t>(hookBegin.load(std::memory_order_relaxed)));
     for (std::size_t index = 0; index < PageWords; ++index) words[index] = HeapWord(index);
     for (std::size_t index = PageWords; index < 2 * PageWords; ++index) words[index] = 0;
+}
+
+void GuestReusesAsHeapBeforeBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (!stored) GuestReusesAsHeap(address, bytes);
+}
+
+void GuestReusesAsHeapBetweenBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (stored && address + bytes <= hookBegin.load(std::memory_order_relaxed)) GuestReusesAsHeap(address, bytes);
 }
 
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
@@ -270,15 +278,30 @@ std::size_t CountNot(std::span<const std::byte> bytes, std::uint8_t value) {
     return static_cast<std::size_t>(std::count_if(bytes.begin(), bytes.end(), [value](std::byte byte) { return byte != std::byte{value}; }));
 }
 
-void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced) {
+struct HeapReuse {
+    const char* name;
+    void (*roundTrip)(std::uint64_t, std::size_t);
+    void (*store)(std::uint64_t, std::size_t, bool);
+};
+constexpr HeapReuse DuringRoundTrip{"during its GPU round trip", &GuestReusesAsHeap, nullptr};
+constexpr HeapReuse BeforeBytes{"before its bytes were stored", nullptr, &GuestReusesAsHeapBeforeBytes};
+constexpr HeapReuse BetweenBytes{"while its bytes were stored", nullptr, &GuestReusesAsHeapBetweenBytes};
+
+void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, bool watched, const HeapReuse& reuse) {
+    const std::string when = std::string(watched ? "watched" : "unwatched") + " memory " + reuse.name;
     Produce(surface);
     const auto page = static_cast<std::size_t>(hookBegin.load(std::memory_order_relaxed) - surface.Address());
     Require(CountNot(produced.subspan(page, 0x1000), 0) != 0 && CountNot(produced.subspan(page + 0x1000, 0x1000), 0) != 0, "idle store guest writes: the image has no results in the pages the guest reuses");
+    if (!watched) AgcDriver::GuestMemory::Unwatch(surface.Address(), SurfaceBytes);
+    Require(AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes) == watched, "idle store guest writes: the surface is not watched as the test needs it for " + when);
+    if (&reuse == &BetweenBytes) std::memset(surface.Data() + page - 0x1000, GuestPattern, 0x1000);
     hookCalls.store(0, std::memory_order_relaxed);
-    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestReusesAsHeap);
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(reuse.store);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, reuse.roundTrip);
     IdleStore();
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
     StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
-    Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the store over memory the guest reuses did not take the CPU write-back path");
+    Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the guest did not reuse " + when);
     std::vector<std::uint64_t> words(2 * PageWords);
     AgcDriver::GuestMemory::Read(surface.Address() + page, std::as_writable_bytes(std::span(words)));
     std::array<std::size_t, 3> lost{};
@@ -286,11 +309,11 @@ void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced) {
         const auto expected = index < PageWords ? HeapWord(index) : 0u;
         if (words[index] != expected) ++lost[index >= PageWords ? 2 : index % 2];
     }
-    std::printf("idle store guest writes: the store tore %zu of %zu pointers, and replaced %zu of %zu zeroes beside them and %zu of %zu in a page of zeroes\n", lost[0], PageWords / 2, lost[1], PageWords / 2, lost[2], PageWords);
-    Require(lost[0] == 0, "idle store guest writes: the idle store tore pointers the guest wrote during its GPU round trip");
-    Require(lost[1] == 0, "idle store guest writes: the idle store replaced zeroes the guest wrote beside pointers during its GPU round trip");
-    Require(lost[2] == 0, "idle store guest writes: the idle store replaced a page of zeroes the guest wrote over zeroes during its GPU round trip");
-    RequireRefreshUploads(surface, "that reused its memory during the round trip", "idle store guest writes: the image counted memory the guest reused during the round trip as its own");
+    std::printf("idle store guest writes: over %s the store tore %zu of %zu pointers, and replaced %zu of %zu zeroes beside them and %zu of %zu in a page of zeroes\n", when.c_str(), lost[0], PageWords / 2, lost[1], PageWords / 2, lost[2], PageWords);
+    Require(lost[0] == 0, "idle store guest writes: the idle store tore pointers the guest wrote into " + when);
+    Require(lost[1] == 0, "idle store guest writes: the idle store replaced zeroes the guest wrote beside pointers into " + when);
+    Require(!watched || reuse.roundTrip == nullptr || lost[2] == 0, "idle store guest writes: the idle store replaced a page of zeroes the guest wrote over zeroes into " + when);
+    RequireRefreshUploads(surface, "that reused its memory", ("idle store guest writes: the image counted as its own what the guest wrote into " + when).c_str());
 }
 
 void WriteTwiceAroundSnapshot(GuestSurface& surface, std::span<const std::byte> produced) {
@@ -1116,7 +1139,11 @@ int main(int argc, char** argv) {
         Require(decidedLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after it was prepared");
         RequireRefreshUploads(surface, "after the store was prepared", "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
 
-        ReuseAsHeap(surface, produced);
+        ReuseAsHeap(surface, produced, true, DuringRoundTrip);
+        ReuseAsHeap(surface, produced, true, BeforeBytes);
+        hookBegin.store(unitBegin + 0x2000, std::memory_order_relaxed);
+        ReuseAsHeap(surface, produced, true, BetweenBytes);
+        hookBegin.store(unitBegin, std::memory_order_relaxed);
         WriteTwiceAroundSnapshot(surface, produced);
         WriteIntoUnchangedUnit(surface, produced);
         for (const bool beforeDispatch : {false, true}) {
@@ -1221,6 +1248,12 @@ int main(int argc, char** argv) {
         Require(missing == 0, "idle store guest writes: a guest write after the image kept the image's results out of guest memory");
         Require(besideLost == 0, "idle store guest writes: the idle store overwrote a guest write after the image");
         Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after the idle store with a write after it");
+
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+            hookBegin.store(unitBegin, std::memory_order_relaxed);
+            ReuseAsHeap(surface, produced, false, DuringRoundTrip);
+            ReuseAsHeap(surface, produced, false, BeforeBytes);
+        }
 
         AgcDriverShutdown_nid_postfix();
         std::puts("idle store guest write tests passed");

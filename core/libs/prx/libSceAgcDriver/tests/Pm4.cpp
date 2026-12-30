@@ -1508,6 +1508,42 @@ void testWriteChangedKeepingGuestKeepsCpuWrites() {
     for (std::size_t i = 0; i < sizeof(guest); ++i) check(guest[i] == static_cast<std::uint8_t>(current[i]), "write-back skipped a changed byte although the guest still held the upload");
 }
 
+void testWriteChangedCommittedLeavesCpuPages() {
+    constexpr std::size_t Page = 4096, Lead = 3;
+    alignas(Page) static std::uint8_t guest[3 * Page + 13];
+    std::vector<std::byte> original(sizeof(guest)), current(sizeof(guest));
+    for (std::size_t i = 0; i < sizeof(guest); ++i) {
+        original[i] = static_cast<std::byte>(i * 7u);
+        current[i] = i % 3 == 0 ? original[i] : static_cast<std::byte>(i * 7u + 1u);
+        guest[i] = static_cast<std::uint8_t>(original[i]);
+    }
+    const auto begin = reinterpret_cast<std::uintptr_t>(guest);
+    guest[0] ^= 1u;
+    guest[Page + 5] ^= 1u;
+    const std::vector<std::uint8_t> cpu(guest, guest + sizeof(guest));
+    const auto left = AgcDriver::GuestMemory::WriteChangedCommitted(begin + Lead, std::span(current).subspan(Lead), std::span(original).subspan(Lead));
+    check(left.size() == 1 && left.front() == std::pair<std::uint64_t, std::uint64_t>{begin + Page, begin + 2 * Page}, "an image write-back did not name exactly the page the CPU changed");
+    for (std::size_t i = 0; i < sizeof(guest); ++i) check(guest[i] == (i < Lead || i / Page == 1 ? cpu[i] : static_cast<std::uint8_t>(current[i])), "an image write-back did not store exactly the pages the CPU left alone");
+}
+
+void testWriteChangedCommittedDuringCpuWrites() {
+    constexpr std::uint64_t Old = 0x309764a70u;
+    static std::array<std::uint64_t, 1u << 17> guest;
+    std::vector<std::uint64_t> original(guest.size(), Old), current(guest.size(), 0x7fffeeeeddddccccu);
+    for (int round = 0; round < 8; ++round) {
+        guest.fill(Old);
+        std::atomic<bool> started{false};
+        std::thread cpu([&] {
+            started.store(true, std::memory_order_release);
+            for (std::size_t i = guest.size(); i-- != 0;) std::atomic_ref(guest[i]).store(Old + 0x100u * (1u + i % 7u), std::memory_order_relaxed);
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        static_cast<void>(AgcDriver::GuestMemory::WriteChangedCommitted(reinterpret_cast<std::uintptr_t>(guest.data()), std::as_bytes(std::span(current)), std::as_bytes(std::span(original))));
+        cpu.join();
+        for (std::size_t i = 0; i < guest.size(); ++i) check(guest[i] == Old + 0x100u * (1u + i % 7u), "an image write-back tore or replaced a pointer the CPU wrote meanwhile");
+    }
+}
+
 void testWriteChangedChunksOfEveryDensity() {
     alignas(64) static std::uint8_t guest[128];
     constexpr std::size_t Tail = 5;
@@ -4259,6 +4295,8 @@ int main(int argc, char** argv) {
         testWriteChangedChunksOfEveryDensity();
         testWriteChangedStoresExactlyTheChangedRuns();
         testWriteChangedKeepingGuestKeepsCpuWrites();
+        testWriteChangedCommittedLeavesCpuPages();
+        testWriteChangedCommittedDuringCpuWrites();
         testRegisters();
         testValidationMessages();
         testContextRegRmw();

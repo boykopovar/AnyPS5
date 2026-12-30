@@ -498,6 +498,7 @@ constexpr std::size_t LeftTexels = static_cast<std::size_t>(LeftExtent.width) * 
 constexpr std::size_t LeftStencilBytes = 2u * Block;
 constexpr std::size_t LeftDepthBytes = 8u * Block;
 constexpr std::size_t LateGuestBytes = 256;
+constexpr std::size_t LeftPageBytes = 4096;
 constexpr std::uint8_t DrawnStencil = 0x18;
 constexpr std::uint8_t LateGuestStencil = 0x01;
 constexpr std::uint8_t ClearedStencil = 0x7f;
@@ -588,13 +589,13 @@ struct LeftPlane {
         StoresBesideGuestWrite([this] { FlushesStencil(); });
     }
 
-    void ShowsGuestWriteInsideStore(void (*hook)(std::uint64_t, std::size_t, bool)) const {
+    void ShowsGuestWriteInsideStore(void (*hook)(std::uint64_t, std::size_t, bool), std::size_t left) const {
         duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
         AgcDriver::GuestMemory::SetWriteChangedHookForTest(hook);
         FlushesStencil();
         AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
         Require(!duringLeftStore, "the stencil store stored no bytes from the CPU");
-        Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) == LeftStencilBytes - LateGuestBytes, "a stencil store did not keep the guest's write made inside it beside its own results");
+        Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) == LeftStencilBytes - left, "a stencil store did not keep the guest's write made inside it beside its own results");
         const auto shown = Shows(LateGuestStencil);
         Require(shown == LateGuestBytes, "a draw sees " + std::to_string(shown) + " of the " + std::to_string(LateGuestBytes) + " bytes the guest wrote");
     }
@@ -682,8 +683,8 @@ constexpr LeftCase LeftCases[]{
         plane.StoresBesideGuestWrite();
         Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw does not see the guest's write");
     }},
-    {"draw after a guest write before the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBeforeLeftBytes); }},
-    {"draw after a guest write behind the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBehindLeftBytes); }},
+    {"draw after a guest write before the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBeforeLeftBytes, LeftPageBytes); }},
+    {"draw after a guest write behind the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBehindLeftBytes, LateGuestBytes); }},
     {"draw writing stencil", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.WritesStencil();

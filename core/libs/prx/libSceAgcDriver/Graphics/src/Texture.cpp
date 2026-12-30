@@ -11055,6 +11055,12 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (std::any_of(left.begin(), left.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
         }
     };
+    const auto leaveWritten = [&](const GuestRanges& written) {
+        const auto left = outsideOf(stores, outsideOf(stores, written));
+        dropped = dropped || !left.empty();
+        leave(written);
+        return left;
+    };
     const auto storesLeft = [&] {
         GuestRanges late;
         if (byPage) {
@@ -11064,11 +11070,9 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             GuestRanges written;
             GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
             late = storedPages(written, walked);
-            const auto left = outsideOf(stores, outsideOf(stores, late));
-            dropped = dropped || !left.empty();
-            leftToGuest.insert(leftToGuest.end(), left.begin(), left.end());
         }
-        leave(late);
+        const auto left = leaveWritten(late);
+        leftToGuest.insert(leftToGuest.end(), left.begin(), left.end());
         adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
         std::erase_if(adjacent, [&](const Adjacent& entry) {
             const auto shared = sharedWith(entry);
@@ -11170,14 +11174,24 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // Store only the kept ranges' blocks that changed, so concurrent CPU writes to untouched texels
     // survive; `original` follows for the stored layers (the others' guest bytes are unchanged).
     const auto current = host.Bytes();
+    GuestRanges written;
     for (const auto& [from, to] : discardedRanges.empty() ? stores : withoutDiscarded(stores)) {
         const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
         const auto length = static_cast<std::size_t>(to - from);
-        GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
+        appendRanges(written, GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length)));
         reportGuest({{from, to}});
         for (const auto& [begin, end] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (begin - descriptor.baseAddress), current.data() + (begin - descriptor.baseAddress), static_cast<std::size_t>(end - begin));
     }
     reportGuest(leftToGuest);
+    if (!written.empty()) {
+        guestWroteInStore = true;
+        leaveWritten(written);
+        if (stores.empty()) {
+            forgetStored();
+            settle(false);
+            return;
+        }
+    }
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
     traceKeyStore("cpu write-back", descriptor, guestBytes);
