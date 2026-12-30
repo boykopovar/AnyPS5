@@ -170,6 +170,7 @@ struct Scene {
     Answer onAction;
     Answer onResponse;
     std::function<void(Scene& scene)> onStart;
+    std::function<void(Scene& scene)> onFail;
     std::string events;
     std::string response;
 };
@@ -203,7 +204,11 @@ inline std::string TextOfError(const void* error) {
         + TextOf(Owned(WKErrorCopyLocalizedDescription(error))) + "' " + AddressOf(Owned(WKErrorCopyFailingURL(error)));
 }
 
-inline void APS5_VABI Failed(const void*, const void*, const void* error, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("fail " + TextOfError(error)); }
+inline void APS5_VABI Failed(const void*, const void*, const void* error, const void*, const void* clientInfo) {
+    auto& scene = SceneOf(clientInfo);
+    scene.Add("fail " + TextOfError(error));
+    if (const auto hook = std::exchange(scene.onFail, nullptr)) hook(scene);
+}
 inline void APS5_VABI Broken(const void*, const void*, const void* error, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("broken " + TextOfError(error)); }
 inline void APS5_VABI Redirected(const void*, const void*, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("redirect"); }
 

@@ -153,6 +153,20 @@ private:
     std::optional<std::chrono::steady_clock::time_point> lastNotice;
 };
 
+enum class LoadType : std::uint8_t { Standard, BackForward, Same, Reload, ReloadFromOrigin, ReloadExpiredOnly };
+
+constexpr bool IsReload(LoadType type) {
+    return type == LoadType::Reload || type == LoadType::ReloadFromOrigin || type == LoadType::ReloadExpiredOnly;
+}
+
+struct RequestFields {
+    std::string firstPartyURL;
+    std::vector<std::string> cacheHeaders;
+    std::vector<std::string> keptHeaders;
+    std::vector<std::string> reloadHeaders;
+    bool asksForUpgrade = false;
+};
+
 struct DocumentLoad {
     Retained<Navigation> navigation;
     std::string url;
@@ -165,10 +179,14 @@ struct DocumentLoad {
     bool usesNetwork = false;
     bool readsAddress = false;
     bool readsFile = false;
-    bool reloadsCurrentItem = false;
+    LoadType type = LoadType::Standard;
     Retained<BackForwardListItem> targetItem;
+    Retained<BackForwardListItem> reloadedItem;
+    std::string failedURL;
     bool isFirstPageOfProcess = false;
     bool isBlobOfShownDocument = false;
+    std::string originalURL;
+    std::string originalFirstPartyURL;
     bool isErrorPage = false;
     HttpResponse response;
     LoadProgress progress;
@@ -176,6 +194,7 @@ struct DocumentLoad {
     int redirects = 0;
     bool isRedirecting = false;
     bool hasSignIn = false;
+    RequestFields fields;
     std::string userAgent;
     bool hasToldTitle = false;
     bool isTitleArriving = false;
@@ -186,6 +205,8 @@ struct DocumentLoad {
 
     const std::string& CurrentURL() const { return readsAddress ? requestURL : url; }
     bool IsAlternate() const { return unreachableURL && !unreachableURL->empty(); }
+    bool AddsItem() const { return type == LoadType::Standard && (readsAddress || IsAlternate()); }
+    bool SavesScaleOfItem() const { return type == LoadType::Reload || type == LoadType::ReloadFromOrigin; }
 };
 
 class PageLoader {
@@ -214,6 +235,7 @@ public:
     void LoadURL(const std::string& address, const char* function);
     void LoadFile(const std::string& address, const std::optional<std::string>& resourceDirectory, const char* function);
     void GoToItem(const Retained<BackForwardListItem>& item, const char* function);
+    void Reload(LoadType type, const char* function);
     void StopLoading();
     void SetPageScaleFactor(double scale);
     void CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context);
@@ -297,7 +319,7 @@ private:
         Load load;
         std::string address;
         std::uint64_t navigationID;
-        bool isOfItem;
+        Retained<BackForwardListItem> item;
         bool isBlobOfShownDocument;
         bool needsUserAgent;
     };
@@ -326,6 +348,8 @@ private:
     void endQuestionsWithCommit();
     Load loadOfData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
     static Message startOf(const Load& load, const std::string& address, const char* function);
+    void setPendingReload(std::uint64_t navigationID, const std::string& address);
+    void postLoadOfItem(const Load& load);
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
@@ -335,7 +359,9 @@ private:
     bool swapsProcess(const PolicyQuestion& question) const;
     void requireNoProcessSwap(const PolicyQuestion& question) const;
     void assumeReadAccess(const std::string& address);
-    void assumeReadAccessForFile(const std::string& address);
+    void assumeReadAccessForFile(const std::string& address, const std::optional<std::string>& resourceDirectory);
+    std::string currentURL() const;
+    std::optional<std::string> currentResourceDirectory() const;
     bool mayLoad(const std::string& address) const;
     void setUpPolicyListener(FramePolicyListener& listener, std::function<void(PageLoader&, const FramePolicyListener&)> receive);
     void receivedPolicyDecision(const PolicyQuestion& question, const FramePolicyListener& listener);
@@ -371,15 +397,18 @@ private:
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoad(const Load& load);
+    void webPageReload(const Retained<Navigation>& navigation, const Retained<BackForwardListItem>& item, LoadType type);
     void webPageGoToItem(const Load& load);
     void webPageLoadItem(const Load& load);
+    void webPageAskPolicy(const Load& load);
+    void webPageRequireNoFragmentOfShownPage(const DocumentLoad& load) const;
     void webPageMoveList(const Retained<BackForwardListItem>& item, Message next);
     void webPageIgnorePolicyLoad(Message next);
     void webPageStopLoading(Message next);
     void webPageCancelProvisionalLoad();
     void webPageCancelArrivingLoad();
     void webPageEndProvisionalLoad(const LoadError& reason, bool isNetworkFailure = false);
-    void webPageLoadErrorPage(const std::string& address, const LoadError& reason);
+    void webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason);
     void webPageReceivedPolicyDecision(const Load& load, bool use);
     void webPageReceiveRedirect(const Load& load, const std::string& address);
     void webPageReceivedRedirectPolicyDecision(const Load& load, bool use);
@@ -398,6 +427,7 @@ private:
     void webPageTellWhatParsingFinds(const Load& load);
     void webPageTellTitle(const Load& load);
     void webPageSetPageScaleFactor(double scale);
+    void webPageRestorePageScaleFactor(const DocumentLoad& load);
     void webPageUpdateTitle(const Load& load);
     void webPageTellWaitingTitle();
 
@@ -428,6 +458,7 @@ private:
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
     bool isHandlingFailedLoad = false;
+    std::string failingURL;
     bool isLoadingAlternateHTMLForFailedLoad = false;
 
     Load policyLoad;
@@ -435,7 +466,9 @@ private:
     Load arrivingLoad;
     Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
-    bool webPageReloads = false;
+    Retained<BackForwardListItem> provisionalItem;
+    LoadType askedLoadType = LoadType::Standard;
+    LoadType webPageLoadType = LoadType::Standard;
     float webPageScaleFactor = 1.0f;
 };
 

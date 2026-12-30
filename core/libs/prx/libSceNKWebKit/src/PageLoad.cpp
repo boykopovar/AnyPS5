@@ -357,6 +357,22 @@ bool APS5_VABI WKPageTryClose(const void* pageRef) {
     return true;
 }
 
+void APS5_VABI WKPageReload(const void* pageRef) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__).Reload(NKWebKit::LoadType::Reload, __func__);
+}
+
+void APS5_VABI WKPageReloadFromOrigin(const void* pageRef) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__).Reload(NKWebKit::LoadType::ReloadFromOrigin, __func__);
+}
+
+void APS5_VABI WKPageReloadExpiredOnly(const void* pageRef) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__).Reload(NKWebKit::LoadType::ReloadExpiredOnly, __func__);
+}
+
+void APS5_VABI WKPageReloadWithoutContentBlockers(const void* pageRef) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__).Reload(NKWebKit::LoadType::Reload, __func__);
+}
+
 void APS5_VABI WKPageStopLoading(const void* pageRef) {
     NKWebKit::PageLoader::OfMutable(pageRef, __func__).StopLoading();
 }

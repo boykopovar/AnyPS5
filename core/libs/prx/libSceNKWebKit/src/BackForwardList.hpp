@@ -26,7 +26,10 @@ public:
     Retained<String> title;
     std::optional<std::string> url;
     std::optional<std::string> originalURL;
+    std::weak_ptr<WebProcess> lastProcess;
     std::weak_ptr<WebProcess> processWithCachedPage;
+    std::optional<std::string> resourceDirectory;
+    std::optional<float> pageScaleFactor;
 
 private:
     class Registration {

@@ -65,6 +65,7 @@ public:
     void CommitChanges();
     void Reset();
 
+    const std::optional<std::string>& ActiveURL() const { return activeURL(committed); }
     const std::optional<std::string>& CommittedURL() const { return committed.url; }
     const std::optional<std::string>& PendingAPIRequestURL() const { return committed.pendingAPIRequest.url; }
     std::uint64_t PendingAPIRequestID() const { return committed.pendingAPIRequest.navigationID; }
