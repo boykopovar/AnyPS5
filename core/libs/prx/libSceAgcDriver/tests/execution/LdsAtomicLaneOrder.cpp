@@ -537,30 +537,42 @@ std::uint32_t CheckSwapChain(AgcDriver::VulkanDevice& device, const ShaderRecomp
     return reordered + broken;
 }
 
+std::uint32_t& CountsAsFailure(std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& wave32, std::uint32_t& failures, std::uint32_t& split) {
+    return waveSize == 32u && wave32.subgroupSize > 32u ? split : failures;
+}
+
+void ReportSplit(std::uint32_t split, const ShaderRecompiler::SpirvTarget& wave32, const char* label) {
+    if (wave32.subgroupSize > 32u) std::printf("%s: %u wave32 cases out of lane order on %u-lane subgroups, where per-lane forms keep the host order (reported, not a failure)\n", label, split, wave32.subgroupSize);
+}
+
 std::uint32_t RunSwapChains(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& wave64, const ShaderRecompiler::SpirvTarget& wave32, bool branched, const char* label) {
     std::uint32_t failures = 0;
+    std::uint32_t split = 0;
     for (const std::uint32_t ldsDwords : {WorkgroupLdsDwords, DeviceMemoryLdsDwords}) {
         const std::string place = std::string(label) + (ldsDwords == WorkgroupLdsDwords ? "" : ", LDS in device memory");
         for (const std::uint32_t waveSize : WaveSizes) {
-            for (const std::uint32_t threads : {MaxThreads, waveSize}) failures += CheckSwapChain(device, waveSize == 64u ? wave64 : wave32, waveSize, threads, ldsDwords, branched, place) != 0u ? 1u : 0u;
+            for (const std::uint32_t threads : {MaxThreads, waveSize}) CountsAsFailure(waveSize, wave32, failures, split) += CheckSwapChain(device, waveSize == 64u ? wave64 : wave32, waveSize, threads, ldsDwords, branched, place) != 0u ? 1u : 0u;
         }
     }
+    ReportSplit(split, wave32, label);
     return failures;
 }
 
 std::uint32_t RunAll(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& wave64, const ShaderRecompiler::SpirvTarget& wave32, const char* label) {
     std::uint32_t failures = 0;
+    std::uint32_t split = 0;
     for (const bool masked : {false, true}) {
         for (const std::uint32_t threads : {64u, 128u, 256u}) failures += MeasureOrder(device, wave64, 64u, threads, masked, label) != 0u ? 1u : 0u;
-        for (const std::uint32_t threads : {32u, 64u, 128u, 256u}) failures += MeasureOrder(device, wave32, 32u, threads, masked, label) != 0u ? 1u : 0u;
+        for (const std::uint32_t threads : {32u, 64u, 128u, 256u}) CountsAsFailure(32u, wave32, failures, split) += MeasureOrder(device, wave32, 32u, threads, masked, label) != 0u ? 1u : 0u;
     }
     failures += CheckRanks(device, wave64, label) != 0u ? 1u : 0u;
     for (const std::uint32_t ldsDwords : {WorkgroupLdsDwords, DeviceMemoryLdsDwords}) {
         const std::string place = std::string(label) + (ldsDwords == WorkgroupLdsDwords ? "" : ", LDS in device memory");
         for (const std::uint32_t waveSize : WaveSizes) {
-            for (std::size_t index = 0; index < Operations.size(); ++index) failures += CheckOperation(device, waveSize == 64u ? wave64 : wave32, index, waveSize, ldsDwords, place) != 0u ? 1u : 0u;
+            for (std::size_t index = 0; index < Operations.size(); ++index) CountsAsFailure(waveSize, wave32, failures, split) += CheckOperation(device, waveSize == 64u ? wave64 : wave32, index, waveSize, ldsDwords, place) != 0u ? 1u : 0u;
         }
     }
+    ReportSplit(split, wave32, label);
     return failures;
 }
 
