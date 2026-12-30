@@ -35,6 +35,16 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_shader_coverage(self):
+        text = section("Lists, coverage and truncation")
+        data = report("missing-metadata-gpu.json")
+        for covered in (True, False):
+            with self.subTest(covered=covered):
+                data["coverage"]["shaders"] = covered
+                self.assertIn(summary_line(data, "Shaders"), text)
+        for field in ("coverage.shaders", "compileMs", "slowCompiles", "cacheHits"):
+            self.assertIn(f"`{field}`", text)
+
     def test_recovered_run_fields(self):
         text = section("Run")
         data = report("killed-recovered.json")

@@ -162,7 +162,8 @@ Check `coverage.milestones` before interpreting a zero in `run.framesPresented`.
 ## Lists, coverage and truncation
 
 - `missing.functions[]`: `library` can be null. `calls` counts calls that reached the missing function. The first one usually ends the run, so 1 is common; this is not a list of everything unimplemented.
-- `shaders.compiled` and `failed` count real compilations; cache hits are not compilations (`cacheHits` is optional). `unsupported[]` has `encoding`, `opcode` (name) and `modifiers`, each null when the failure can't be pinned to one guest instruction. An unknown numeric opcode keeps its number in `opcodeValue` with a null `opcode`.
+- When `coverage.shaders` is true, `shaders.compiled` and `failed` count compilations, excluding cache hits. In `missing-metadata-gpu.json` the summary shows `Shaders: 0 compiled, 0 failures` even though the optional fields `cacheHits`, `compileMs` and `slowCompiles` are absent. When coverage is false, both counts are zero placeholders and the summary says `Shaders: compilation data was not collected`.
+- `shaders.unsupported[]` has `encoding`, `opcode` (name) and `modifiers`, each null when the failure can't be pinned to one guest instruction. An unknown numeric opcode keeps its number in `opcodeValue` with a null `opcode`.
 - `shaders.imageFormats[]` and `descriptors[]` have `status` (`accepted`, `rejected` or `unknown`), `usage` and `count`. `count` counts checks, not pixels. Accepted does not prove every use works.
   - Image format `usage`: `sampled`, `storage`, `color-target`, `depth-target`, `transfer`, `other`.
   - Descriptor `usage` is the access: `read`, `write`, `atomic`, `other`.
