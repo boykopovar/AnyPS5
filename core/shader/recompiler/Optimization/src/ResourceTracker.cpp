@@ -3521,7 +3521,7 @@ private:
         image.flatLineCompatible = image.flatLineCompatible && flatLineAccess && !memory.imagePacked && memory.imageByElements == 0u;
         const auto volumeLineLod = memory.imageSampleFlags & ~(RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset | RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLodClamp | RdnaImageSampleGradientCountMask);
         const bool volumeLineSample = op == IrOpcode::ImageSampleRaw && (volumeLineLod == 0u || volumeLineLod == RdnaImageSampleFlagLevelZero || volumeLineLod == RdnaImageSampleFlagLod);
-        const bool volumeLineGather = op == IrOpcode::ImageGatherRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
+        const bool volumeLineGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & ~RdnaImageSampleFlagOffset) == RdnaImageSampleFlagLevelZero;
         image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || volumeLineSample || volumeLineGather) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool layerRowsSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags == RdnaImageSampleFlagLevelZero || memory.imageSampleFlags == RdnaImageSampleFlagLod);
         image.layerRowsCompatible = image.layerRowsCompatible && layerRowsSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
