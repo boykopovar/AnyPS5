@@ -712,8 +712,11 @@ void RunBdaContractTests() {
         }
     }
     const auto loadsAtomically = [](const std::vector<std::uint32_t>& words) {
+        std::unordered_set<std::uint32_t> addressPointers;
         for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
-            if ((words[offset] & 0xffffu) == spv::OpAtomicLoad) return true;
+            const auto opcode = words[offset] & 0xffffu;
+            if (opcode == spv::OpConvertUToPtr) addressPointers.insert(words[offset + 2]);
+            if (opcode == spv::OpAtomicLoad && addressPointers.contains(words[offset + 3])) return true;
         }
         return false;
     };
