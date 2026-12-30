@@ -5264,16 +5264,18 @@ void dropTargetMemo() {
     targetMemoOwner.store(nullptr, std::memory_order_relaxed);
 }
 
-bool colorOverlapsDepth(const State& state, const TargetBinding& binding) {
+bool colorTargetOverlapsDepth(const State& state, const ColorTarget& color, const StorageTexture& resident) {
     if (!state.depth) return false;
-    const auto& color = binding.color;
-    const auto& resident = *binding.resident;
     const auto& descriptor = resident.Descriptor();
-    return DepthTargetOverlaps(*state.depth, resident.Descriptor().baseAddress, resident.GuestBytes()) ||
+    return DepthTargetOverlaps(*state.depth, descriptor.baseAddress, resident.GuestBytes()) ||
         (descriptor.dccAddress != 0 && DepthTargetOverlaps(*state.depth, descriptor.dccAddress, std::max<std::uint64_t>(resident.GuestBytes() / 256u, 1u))) ||
         (color.dccAddress != 0 && DepthTargetOverlaps(*state.depth, color.dccAddress, std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u))) ||
         (color.chainDccAddress != 0 && DepthTargetOverlaps(*state.depth, color.chainDccAddress, std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u))) ||
         (color.cmaskAddress != 0 && DepthTargetOverlaps(*state.depth, color.cmaskAddress, color.cmaskBytes));
+}
+
+bool colorOverlapsDepth(const State& state, const TargetBinding& binding) {
+    return colorTargetOverlapsDepth(state, binding.color, *binding.resident);
 }
 
 bool metadataProved(const ColorTarget& color) {
@@ -5325,6 +5327,93 @@ bool sameColorTargetSurface(const ColorTarget& a, const ColorTarget& b) {
     adjusted.depthSlice = a.depthSlice;
     adjusted.layers = a.layers;
     return a == adjusted;
+}
+
+void rememberRecipeTargets(const State& state, std::span<const std::shared_ptr<StorageTexture>> residents, std::span<const VkImageView> views, const TargetProof& proof) {
+    ++targetMemoBuilds;
+    noteTargetMemo(TargetMemoEvent::Build);
+    auto& colors = ThreadTargetMemo().colors;
+    auto& depth = ThreadTargetMemo().depth;
+    const bool enabled = TargetMemoEnabled() && proof.epoch != 0;
+    colors.valid = enabled && !residents.empty() && residents.size() == state.colors.size();
+    for (std::size_t index = 0; colors.valid && index < residents.size(); ++index) {
+        const auto& resident = residents[index];
+        const auto& color = state.colors[index];
+        colors.valid = resident != nullptr && resident->Cached() && color.fmaskAddress == 0 && !resident->OtherPendingOverlaps() && !colorTargetOverlapsDepth(state, color, *resident) && metadataProved(color);
+    }
+    if (colors.valid) {
+        colors.proof = proof;
+        colors.clearOfDepth = depthFootprint(state.depth);
+        colors.descriptors.assign(state.colors.begin(), state.colors.end());
+        colors.attachments.resize(residents.size());
+        colors.allocationRanges.clear();
+        for (std::size_t index = 0; index < residents.size(); ++index) {
+            appendColorTargetRanges(colors.allocationRanges, state.colors[index]);
+            const auto& image = residents[index]->Descriptor();
+            appendTargetRange(colors.allocationRanges, image.baseAddress, residents[index]->GuestBytes());
+            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::uint64_t>(residents[index]->GuestBytes() / 256u, 1u));
+        }
+        if (state.depth) appendDepthTargetRanges(colors.allocationRanges, *state.depth);
+        for (std::size_t index = 0; index < residents.size(); ++index) colors.attachments[index] = {residents[index], false, views[index]};
+    }
+    depth.valid = enabled && (!state.depth || state.depth->samples == 1u);
+    if (depth.valid) {
+        depth.proof = proof;
+        depth.descriptor = state.depth;
+        depth.allocationRanges.clear();
+        if (state.depth) appendDepthTargetRanges(depth.allocationRanges, *state.depth);
+    }
+}
+
+bool repeatRecipeColors(const State& state, const TargetProof& proof, std::span<const std::weak_ptr<StorageTexture>> recipeTargets, std::span<const VkImageView> recipeViews, InlineList<std::shared_ptr<StorageTexture>, 8>& targets) {
+    auto& memo = ThreadTargetMemo().colors;
+    thread_local std::uint32_t lookups = 0;
+    if (targetMemoProfiled && (++lookups & 4095u) == 0u) reportTargetMemo();
+    if (state.colors.empty()) return false;
+    noteTargetMemo(TargetMemoEvent::Lookup);
+    if (!memo.valid || !TargetMemoEnabled()) {
+        noteTargetMemo(TargetMemoEvent::Invalid);
+        return false;
+    }
+    if (!memoProofMatches(memo.proof, proof, memo.allocationRanges, true)) return false;
+    memo.proof = proof;
+    auto& depth = ThreadTargetMemo().depth;
+    if (depth.valid && !depth.descriptor && memoProofMatches(depth.proof, proof, depth.allocationRanges, false)) depth.proof = proof;
+    if (memo.descriptors.size() != state.colors.size()) {
+        noteTargetMemo(TargetMemoEvent::Descriptor);
+        return false;
+    }
+    for (std::size_t index = 0; index < state.colors.size(); ++index) {
+        if (!sameColorTargetSurface(memo.descriptors[index], state.colors[index]) || memo.attachments[index].proxied || memo.attachments[index].view != recipeViews[index]) {
+            noteTargetMemo(TargetMemoEvent::Descriptor);
+            return false;
+        }
+    }
+    const auto footprint = depthFootprint(state.depth);
+    const bool overlapKnown = footprint == memo.clearOfDepth && !RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemoOverlapCache);
+    InlineList<std::shared_ptr<StorageTexture>, 8> matched;
+    for (std::size_t index = 0; index < state.colors.size(); ++index) {
+        auto resident = memo.attachments[index].resident.lock();
+        if (resident == nullptr || !resident->Cached()) {
+            noteTargetMemo(resident == nullptr ? TargetMemoEvent::ResidentGone : TargetMemoEvent::ResidentEvicted);
+            return false;
+        }
+        if (resident != recipeTargets[index].lock()) {
+            noteTargetMemo(TargetMemoEvent::Descriptor);
+            return false;
+        }
+        if (VerifyTargetMemo()) Require(overlapKnown ? !colorTargetOverlapsDepth(state, state.colors[index], *resident) : true, "APS5_VERIFY_TARGET_MEMO: a cached depth overlap differs from its computation");
+        if (!overlapKnown && colorTargetOverlapsDepth(state, state.colors[index], *resident)) {
+            noteTargetMemo(TargetMemoEvent::DepthOverlap);
+            return false;
+        }
+        matched.EmplaceBack(std::move(resident));
+    }
+    targets = std::move(matched);
+    noteTargetMemo(TargetMemoEvent::Hit);
+    noteTargetMemo(overlapKnown ? TargetMemoEvent::OverlapCached : TargetMemoEvent::OverlapComputed);
+    if (!overlapKnown) memo.clearOfDepth = footprint;
+    return true;
 }
 
 bool repeatColors(const Context& context, const State& state, const TargetProof& proof, std::vector<TargetBinding>& targets, std::vector<VkImageView>& views) {
@@ -6836,9 +6925,6 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     // what the lookup would return, and Refresh brings it up to date exactly as the lookup's does
     // (FlushPending, the whole-surface collect and UnchangedSince, the key scan). An image gone
     // from the cache is a miss: the ordinary path looks up anew.
-    auto& memo = ThreadTargetMemo();
-    if (ownsTargetMemo(memo) && (memo.colors.valid || memo.depth.valid)) noteTargetMemo(TargetMemoEvent::RecipeInvalidated);
-    memo.Invalidate();
     const bool passAttachments = PassAttachmentMemoEnabled();
     std::vector<std::shared_ptr<void>> multisampleOwners;
     std::vector<VkImage> multisampleImages;
@@ -6852,43 +6938,160 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     }();
     InlineList<std::shared_ptr<StorageTexture>, 8> targets;
     const bool attachmentsFromMemo = passAttachments && !multisampled && !VerifyPassAttachments() && matchAttachmentMemo(context, state, targets, recipe.targetViews);
-    if (attachmentsFromMemo) {
-        noteAttachments(AttachmentEvent::Hit);
-        for (std::size_t index = 0; index < state.colors.size(); ++index) {
-            if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
+    const bool memoActive = TargetMemoEnabled();
+    if (!memoActive) dropTargetMemo();
+    else if (multisampled) {
+        auto& memo = ThreadTargetMemo();
+        if (ownsTargetMemo(memo) && (memo.colors.valid || memo.depth.valid)) noteTargetMemo(TargetMemoEvent::RecipeInvalidated);
+        memo.Invalidate();
+    }
+    const bool memoConsulted = memoActive && !multisampled && !attachmentsFromMemo;
+    const bool memoServes = memoConsulted && (!verifyAttachments || VerifyTargetMemo());
+    TargetProof targetProof;
+    TargetProof admissionProof;
+    bool repeatedColors = false;
+    bool repeatedDepth = false;
+    if (memoConsulted) {
+        static_cast<void>(ownsTargetMemo(ThreadTargetMemo()));
+        targetProof = currentTargetProof(context);
+        admissionProof = targetProof;
+    }
+    if (memoServes && !state.colors.empty()) {
+        repeatedColors = repeatRecipeColors(state, targetProof, recipe.targets, recipe.targetViews, targets);
+    }
+    const auto resolveRecipeColors = [&](InlineList<std::shared_ptr<StorageTexture>, 8>& resolved, std::vector<std::shared_ptr<void>>& msOwners, std::vector<VkImage>& msImages) -> bool {
+        resolved = {};
+        if (multisampled) {
+            msOwners.clear();
+            msImages.clear();
         }
-    } else {
         for (std::size_t index = 0; index < colorCount; ++index) {
             timer.phase(PhaseSetup);
             if (multisampled) {
                 const auto& color = state.colors[index];
                 const auto& attachment = recipe.multisampleAttachments[index];
                 auto owner = attachment.owner.lock();
-                if (!RepeatMultisampleTargetView(context, color, owner, attachment.image, recipe.targetViews[index])) return miss(DrawRecipeMiss::TargetGone);
-                multisampleOwners.push_back(std::move(owner));
-                multisampleImages.push_back(attachment.image);
-                targets.EmplaceBack(nullptr);
+                if (!RepeatMultisampleTargetView(context, color, owner, attachment.image, recipe.targetViews[index])) return false;
+                msOwners.push_back(std::move(owner));
+                msImages.push_back(attachment.image);
+                resolved.EmplaceBack(nullptr);
                 timer.phase(PhaseReadTarget);
                 continue;
             }
             ClaimMultisampleTargetMemory(state.colors[index].MemoryAddress(), colorViewBytes(state.colors[index], state.colors[index].bytes));
             if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
             auto stored = recipe.targets[index].lock();
-            if (stored == nullptr || !StorageImageCached(context, stored.get()) || !StorageImageServesMetadata(*stored, SurfaceForTarget(state.colors[index]))) return miss(DrawRecipeMiss::TargetGone);
+            if (stored == nullptr || !StorageImageCached(context, stored.get()) || !StorageImageServesMetadata(*stored, SurfaceForTarget(state.colors[index]))) return false;
             auto resident = refreshResidentTarget(context, state, state.colors[index], outcome, profile, [&] {
                 if (state.colors[index].arrayLastSlice != 0) stored->RefreshLayers(state.colors[index].arraySlice, state.colors[index].layers);
                 else stored->Refresh();
                 return stored;
             });
             timer.phase(PhaseReadTarget);
-            if (resident == nullptr) return miss(DrawRecipeMiss::TargetGone);
-            targets.EmplaceBack(std::move(resident));
+            if (resident == nullptr) return false;
+            resolved.EmplaceBack(std::move(resident));
         }
+        return true;
+    };
+    const auto prepareRecipeDepth = [&] {
+        noteTargetMemo(TargetMemoEvent::DepthFallback);
+        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+    };
+    if (attachmentsFromMemo) {
+        noteAttachments(AttachmentEvent::Hit);
+        for (std::size_t index = 0; index < state.colors.size(); ++index) {
+            if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
+        }
+    } else {
+        if (!repeatedColors && !resolveRecipeColors(targets, multisampleOwners, multisampleImages)) return miss(DrawRecipeMiss::TargetGone);
+        VkImageView depthView = VK_NULL_HANDLE;
         if (recipe.hasDepth) {
-            timer.phase(PhaseSetup);
-            const auto depthView = DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
-            timer.phase(PhaseReadTarget);
-            if (recipe.targetViews.back() != depthView) return miss(DrawRecipeMiss::TargetGone);
+            if (memoServes && state.depthAnchorSamples == 0 && !overwrittenStencil(state)) {
+                const auto repeatedView = repeatDepth(context, state, repeatedColors ? &targetProof : nullptr);
+                if (repeatedView != VK_NULL_HANDLE && repeatedView == recipe.targetViews.back()) {
+                    depthView = repeatedView;
+                    repeatedDepth = true;
+                    noteTargetMemo(TargetMemoEvent::DepthHit);
+                }
+            }
+            if (!repeatedDepth) {
+                timer.phase(PhaseSetup);
+                depthView = prepareRecipeDepth();
+                timer.phase(PhaseReadTarget);
+                if (recipe.targetViews.back() != depthView) return miss(DrawRecipeMiss::TargetGone);
+            }
+        }
+        if (repeatedColors && (targetMemoOwner.load(std::memory_order_relaxed) != &ThreadTargetMemo() || !colorProofMatches(targetProof, currentTargetProof(context)) || !std::ranges::all_of(targets.Span(), [](const std::shared_ptr<StorageTexture>& resident) { return resident != nullptr && resident->Cached(); }))) {
+            noteTargetMemo(TargetMemoEvent::PostDepthInvalidated);
+            repeatedColors = false;
+            repeatedDepth = false;
+            admissionProof = currentTargetProof(context);
+            if (!resolveRecipeColors(targets, multisampleOwners, multisampleImages)) return miss(DrawRecipeMiss::TargetGone);
+            if (recipe.hasDepth) {
+                timer.phase(PhaseSetup);
+                depthView = prepareRecipeDepth();
+                timer.phase(PhaseReadTarget);
+                if (recipe.targetViews.back() != depthView) return miss(DrawRecipeMiss::TargetGone);
+            }
+        }
+        if (repeatedColors) {
+            for (const auto& resident : targets.Span()) {
+                resident->NoteProved();
+                resident->NoteUsed(Recorder::SubmittedBatches());
+            }
+            noteTargetMemo(TargetMemoEvent::Accept);
+            if (recipe.hasDepth && !repeatedDepth) noteTargetMemo(TargetMemoEvent::AcceptWithDepthMiss);
+            if (!VerifyTargetMemo()) noteTargetMemo(TargetMemoEvent::AvoidedRefreshLookups, state.colors.size());
+        }
+        if ((repeatedColors || repeatedDepth) && VerifyTargetMemo()) {
+            noteTargetMemo(TargetMemoEvent::VerifyChecked);
+            const auto verifyProof = currentTargetProof(context);
+            const auto ownProofBreaks = GuestMemory::OwnProofBreaks();
+            const auto ownPendingMoves = StorageTexture::OwnPendingMoves();
+            const auto ownRefreshWork = StorageTexture::OwnRefreshWork();
+            std::vector<TargetBinding> verifyTargets;
+            if (repeatedColors) {
+                const auto span = targets.Span();
+                verifyTargets.reserve(span.size());
+                for (std::size_t index = 0; index < span.size(); ++index) {
+                    TargetBinding binding{};
+                    binding.color = state.colors[index];
+                    binding.resident = span[index];
+                    verifyTargets.push_back(std::move(binding));
+                }
+            }
+            const auto* owed = targetObligation(context, state, verifyTargets, repeatedDepth);
+            Require(owed == nullptr, std::string("APS5_VERIFY_TARGET_MEMO: a repeated recipe target skipped ") + (owed != nullptr ? owed : ""));
+            if (repeatedColors) {
+                InlineList<std::shared_ptr<StorageTexture>, 8> checkedTargets;
+                std::vector<std::shared_ptr<void>> ignoredOwners;
+                std::vector<VkImage> ignoredImages;
+                const bool resolved = resolveRecipeColors(checkedTargets, ignoredOwners, ignoredImages);
+                const auto repeatedSpan = targets.Span();
+                const auto checkedSpan = checkedTargets.Span();
+                Require(resolved && std::ranges::equal(repeatedSpan, checkedSpan), "APS5_VERIFY_TARGET_MEMO: a repeated recipe color differs from its lookup");
+            }
+            if (repeatedDepth) {
+                const auto fullDepth = prepareRecipeDepth();
+                Require(fullDepth == depthView, "APS5_VERIFY_TARGET_MEMO: a repeated recipe depth differs from its lookup");
+            }
+            const auto* moved = StorageTexture::OwnRefreshWork() != ownRefreshWork ? "image content" : GuestMemory::OwnProofBreaks() != ownProofBreaks ? "proofs" : StorageTexture::OwnPendingMoves() != ownPendingMoves ? "pending" : verifyProof.MovedBefore(currentTargetProof(context));
+            Require(moved == nullptr, std::string("APS5_VERIFY_TARGET_MEMO: a repeated recipe target's lookup moved ") + (moved != nullptr ? moved : ""));
+        }
+        if (memoConsulted) {
+            const bool retainedOwner = ownsTargetMemo(ThreadTargetMemo());
+            const auto preparedProof = currentTargetProof(context);
+            const bool unchangedColors = state.colors.empty() ? !ThreadTargetMemo().colors.valid : (repeatedColors && ThreadTargetMemo().colors.valid && ThreadTargetMemo().colors.proof == preparedProof);
+            const bool unchangedDepth = (ThreadTargetMemo().depth.valid && ThreadTargetMemo().depth.proof == preparedProof &&
+                (repeatedDepth || (!recipe.hasDepth && !ThreadTargetMemo().depth.descriptor))) ||
+                (recipe.hasDepth && state.depth->samples != 1u && !ThreadTargetMemo().depth.valid);
+            const bool unchanged = retainedOwner && unchangedColors && unchangedDepth;
+            if (admissionProof == preparedProof) {
+                if (!unchanged) rememberRecipeTargets(state, targets.Span(), recipe.targetViews, preparedProof);
+            } else {
+                noteTargetMemo(TargetMemoEvent::Admission);
+                ThreadTargetMemo().Invalidate();
+            }
         }
         if (verifyAttachments) {
             const auto matchedTargets = targets.Span();

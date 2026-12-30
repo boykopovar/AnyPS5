@@ -1771,7 +1771,7 @@ void recipeViews(AgcDriver::VulkanDevice& device) {
         Require(outcome == AgcDriver::RecipeOutcome::Recorded, what + ": recipe draw did not record");
         if (pass) {
             Require((lookups() == before) == expectMemoHit, what + ": unexpected full lookup count");
-            requireMemoEvent(events, TargetMemoEvent::Lookup, 0u, what);
+            requireMemoEvent(events, TargetMemoEvent::Lookup, !expectMemoHit && memoServes() ? 1u : 0u, what);
         }
     };
     replay(stateA, recipeA, true, "first recipe repeat on initial views");
@@ -1785,6 +1785,69 @@ void recipeViews(AgcDriver::VulkanDevice& device) {
     replay(stateB, recipeB, true, "recipe repeat after switching to second target views");
     replay(stateA, recipeA, false, "recipe draw after memo views changed");
     replay(stateA, recipeA, true, "second recipe draw hitting reused memo after view change");
+    if (memoServes()) {
+        const bool verifyTarget = std::getenv("APS5_VERIFY_TARGET_MEMO") != nullptr;
+        DrawOptions depthOpts{};
+        depthOpts.depth = depthTarget(false);
+        auto stateADepth = drawState(colorA, depthOpts);
+        std::shared_ptr<const AgcDriver::DrawRecipe> recipeADepth;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            for (int attempt = 0; attempt < 3 && recipeADepth == nullptr; ++attempt) {
+                device.Draw(stateADepth, params, shaders, {}, &recipeADepth);
+            }
+        }
+        Require(recipeADepth != nullptr, "color+depth recipe was not built");
+        breakPass();
+        {
+            const auto before = lookups();
+            const MemoEvents events;
+            AgcDriver::RecipeOutcome outcome;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                outcome = device.DrawFromRecipe(stateADepth, params, shaders, {}, recipeADepth);
+            }
+            Require(outcome == AgcDriver::RecipeOutcome::Recorded, "color+depth recipe repeat after pass break did not record");
+            Require((lookups() == before) == !verifyTarget, "color+depth recipe repeat after pass break did not use TargetMemo");
+            requireMemoEvent(events, TargetMemoEvent::Hit, 1u, "color+depth recipe repeat after pass break");
+            requireMemoEvent(events, TargetMemoEvent::DepthHit, 1u, "color+depth recipe repeat after pass break");
+        }
+        AgcDriver::GuestMemory::BreakProofs();
+        {
+            const MemoEvents events;
+            AgcDriver::RecipeOutcome outcome;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                outcome = device.DrawFromRecipe(stateADepth, params, shaders, {}, recipeADepth);
+            }
+            Require(outcome == AgcDriver::RecipeOutcome::Recorded, "color+depth recipe after proof break did not record");
+            requireMemoEvent(events, TargetMemoEvent::Hit, 0u, "color+depth recipe after proof break");
+        }
+        auto depthOnly = stateADepth;
+        depthOnly.colors.clear();
+        depthOnly.hasColorTarget = false;
+        depthOnly.color = {};
+        depthOnly.blends.clear();
+        std::shared_ptr<const AgcDriver::DrawRecipe> recipeDepthOnly;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            for (int attempt = 0; attempt < 3 && recipeDepthOnly == nullptr; ++attempt) {
+                device.Draw(depthOnly, params, shaders, {}, &recipeDepthOnly);
+            }
+        }
+        Require(recipeDepthOnly != nullptr, "depth-only recipe was not built");
+        breakPass();
+        {
+            const MemoEvents events;
+            AgcDriver::RecipeOutcome outcome;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                outcome = device.DrawFromRecipe(depthOnly, params, shaders, {}, recipeDepthOnly);
+            }
+            Require(outcome == AgcDriver::RecipeOutcome::Recorded, "depth-only recipe repeat after pass break did not record");
+            requireMemoEvent(events, TargetMemoEvent::DepthHit, 1u, "depth-only recipe repeat after pass break");
+        }
+    }
     std::cout << "recipe views: pass attachment memo " << (pass ? "on" : "off") << '\n';
     expect(device, colorA, [](std::uint32_t x) { return leftOver(x, Old); }, "recipe draw after view change");
 }
