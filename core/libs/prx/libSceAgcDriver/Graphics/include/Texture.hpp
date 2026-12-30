@@ -201,6 +201,12 @@ public:
     static ReuseLookupCounts TakeReuseLookupCounts();
     bool Released() const { return released.load(std::memory_order_acquire); }
     void MarkReleased() { released.store(true, std::memory_order_release); }
+    struct KeptUse {
+        std::uint64_t present;
+        std::chrono::steady_clock::time_point used;
+    };
+    void NoteKept() const;
+    KeptUse LastKept() const { return {keptPresent.load(std::memory_order_relaxed), std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(keptAt.load(std::memory_order_relaxed)))}; }
 
 private:
     Texture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, VkComponentMapping components, std::span<const std::byte> snapshot, std::shared_ptr<Buffer> staging, bool depthCompare, bool layerRows, const VkClearColorValue* clear, std::optional<std::span<const std::uint32_t>> packedSlabs, std::span<const HostImportCopy> sources, bool unormView);
@@ -213,6 +219,8 @@ private:
 
     // Held by value: cached textures outlive the Context of the draw that created them.
     Context context;
+    mutable std::atomic<std::uint64_t> keptPresent{0};
+    mutable std::atomic<std::chrono::steady_clock::rep> keptAt{0};
     mutable DccKeyProof keyProof;
     // The snapshot constructor's image (null for a view of a storage image); `owned` frees it.
     VkImage image = VK_NULL_HANDLE;

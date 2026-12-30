@@ -8001,6 +8001,11 @@ bool StorageTexture::PendingClearOnThread(std::uint64_t address, std::size_t byt
     return true;
 }
 
+void Texture::NoteKept() const {
+    keptPresent.store(Recorder::Presents(), std::memory_order_relaxed);
+    keptAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+}
+
 void StorageTexture::NoteProved() const {
     provedPresent.store(Recorder::Presents(), std::memory_order_relaxed);
 }
