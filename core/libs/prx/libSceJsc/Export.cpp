@@ -43,19 +43,24 @@ bool CopyGuestText(const char* text, std::string& result) {
     }
 }
 
-bool CopyGuestBytes(void* destination, const void* source, std::size_t size) {
-    if (size == 0) return true;
+bool AppendGuestCharacters(std::vector<std::uint16_t>& destination, const std::uint16_t* source, std::size_t count) {
+    if (count == 0) return true;
+    const std::size_t totalBytes = count * sizeof(std::uint16_t);
     const auto base = reinterpret_cast<std::uintptr_t>(source);
-    if (size - 1 > std::numeric_limits<std::uintptr_t>::max() - base) return false;
-    auto* target = static_cast<char*>(destination);
-    for (std::size_t offset = 0; offset < size;) {
-        const auto current = base + offset;
-        const std::size_t step = std::min(std::size_t{4096} - current % std::size_t{4096}, size - offset);
+    if (base == 0 || totalBytes - 1 > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+    std::uint16_t chunk[2048];
+    for (std::size_t units = 0; units < count;) {
+        const auto current = base + units * sizeof(std::uint16_t);
+        const std::size_t pageRemaining = std::size_t{4096} - current % std::size_t{4096};
+        std::size_t stepUnits = pageRemaining / sizeof(std::uint16_t);
+        if (stepUnits == 0) stepUnits = 1;
+        stepUnits = std::min(stepUnits, std::min(std::size(chunk), count - units));
         const int savedErrno = errno;
-        const bool read = GuestCopyIn_nid_no_patch(target + offset, reinterpret_cast<const void*>(current), step);
+        const bool read = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), stepUnits * sizeof(std::uint16_t));
         errno = savedErrno;
         if (!read) return false;
-        offset += step;
+        destination.insert(destination.end(), chunk, chunk + stepUnits);
+        units += stepUnits;
     }
     return true;
 }
@@ -183,9 +188,8 @@ GuestJSString* APS5_VABI JSStringCreateWithCharacters_nid_postfix(const std::uin
     if (!characters) return NullString().release();
     if (!GuestJSStringValidLength<char16_t>(count)) throw std::length_error("JSStringCreateWithCharacters: length above the string limit");
     auto string = std::make_unique<GuestJSString>();
-    string->characters.resize(count + 1);
-    if (count && !CopyGuestBytes(string->characters.data(), characters, count * sizeof(std::uint16_t))) return NullString().release();
-    string->characters[count] = 0;
+    if (count && !AppendGuestCharacters(string->characters, characters, count)) return NullString().release();
+    string->characters.push_back(0);
     return string.release();
 }
 

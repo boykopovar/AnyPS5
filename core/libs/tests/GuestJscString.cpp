@@ -216,8 +216,11 @@ static void NullText() {
     Require(!JSStringIsEqualToUTF8CString(text, unmapped));
     auto* unmappedChars = JSStringCreateWithCharacters_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10), 10);
     Require(JSStringGetLength_nid_postfix(unmappedChars) == 0 && JSStringGetCharactersPtr_nid_postfix(unmappedChars) == nullptr);
+    auto* unmappedHugeChars = JSStringCreateWithCharacters_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10), 2147483635);
+    Require(JSStringGetLength_nid_postfix(unmappedHugeChars) == 0 && JSStringGetCharactersPtr_nid_postfix(unmappedHugeChars) == nullptr);
     JSStringRelease_nid_postfix(unmappedText);
     JSStringRelease_nid_postfix(unmappedChars);
+    JSStringRelease_nid_postfix(unmappedHugeChars);
     for (auto* string : {nullText, malformed, nullCharacters, empty, emptyCharacters, text}) JSStringRelease_nid_postfix(string);
 }
 
