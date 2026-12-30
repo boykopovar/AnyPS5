@@ -219,6 +219,24 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertTrue(any("no recorded frame intervals" in warning for warning in result["warnings"]))
         self.assertFalse(any("serialization precision" in warning for warning in result["warnings"]))
 
+    def test_raw_duration_warning_respects_microsecond_truncation(self):
+        for excess_us, warn in ((999, False), (1001, True), (-1099, False), (-1101, True)):
+            with self.subTest(excess_us=excess_us):
+                frames = [12000] * 99 + [12000 + excess_us]
+                interval = benchmark_interval(frames, start=2.4, end=3.6, first=200)
+                result = self.summarize(benchmark_capture([interval]))
+                self.assertEqual(any("serialization precision" in warning for warning in result["warnings"]), warn)
+
+    def test_pooled_duration_warning_uses_shared_boundaries(self):
+        first = benchmark_interval([12006] * 100, start=2.4, end=3.6, first=200)
+        second = benchmark_interval([12006] * 100, start=3.6, end=4.8, first=300)
+        capture = benchmark_capture([first, second])
+        for selected in ((0, 1), (1, 1)):
+            self.assertFalse(self.summarize(capture, selected)["warnings"])
+        self.assertTrue(any("serialization precision" in warning for warning in self.summarize(capture)["warnings"]))
+        second["frame_us"] = [11994] * 100
+        self.assertFalse(self.summarize(capture)["warnings"])
+
     def test_zero_microsecond_frames_are_legal_without_infinite_throughput(self):
         metrics = self.summarize(benchmark_capture([benchmark_interval([0, 0], end=0.001)]))["metrics"]
         self.assertEqual(metrics["zero_frames"], 2)
