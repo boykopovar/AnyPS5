@@ -136,6 +136,9 @@ ShaderRecompiler::RecompileResult RegenerateStage(const AgcDriver::Graphics::Pip
             if (!recipe.state.stages.tessellationGeometry) throw std::runtime_error("the recipe has no tessellation geometry configuration");
             result = ShaderRecompiler::BuildTessellationCaptureGeometryShader(*recipe.state.stages.tessellationGeometry, target, limits);
             break;
+        case PipelineInputGenerator::StereoGeometry:
+            result = ShaderRecompiler::BuildStereoGeometryShader(vertex, parameter(stage, PipelineInputGeneratorParameter::StereoViewport), target, limits);
+            break;
         case PipelineInputGenerator::Guest:
             throw std::runtime_error("a guest stage is not generated");
     }
@@ -184,7 +187,9 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
     std::optional<DecodedPipelineInput> decodedVertex;
     for (std::size_t index = 0; index < input.stages.size(); ++index) {
         if (!input.stages[index].Generated()) continue;
-        const bool needsFragment = input.stages[index].generator != PipelineInputGenerator::TessellationCaptureGeometry;
+        const auto generator = input.stages[index].generator;
+        const bool needsFragment = generator != PipelineInputGenerator::TessellationCaptureGeometry && generator != PipelineInputGenerator::StereoGeometry;
+        if (generator == PipelineInputGenerator::StereoGeometry) recipe.state.stereoViewport = parameter(input.stages[index], PipelineInputGeneratorParameter::StereoViewport);
         if (!vertex || (needsFragment && !fragment)) {
             return {BuildOutcome::Refused, needsFragment ? "a generated stage needs its vertex and fragment input requests" : "a generated stage needs its vertex input request"};
         }

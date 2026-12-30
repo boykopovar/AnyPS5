@@ -59,6 +59,9 @@ void parse() {
     Require(config.arms.size() == 2 && config.arms[0].name == "A" && config.arms[0].switches.empty() && config.arms[1].name == "B" && config.arms[1].switches.size() == 1, "the legacy form is not the two arms A and B");
     const auto bySeconds = AbSchedule::Parse("60:APS5_NO_BARRIER_BATCH", "90s", "");
     Require(bySeconds.startSeconds == 90.0 && bySeconds.settleSeconds == 2 && bySeconds.startPresent == 0, "a start in seconds was not parsed");
+    const auto byPresents = AbSchedule::Parse(" 10p :APS5_NO_BARRIER_BATCH", "20", "40");
+    Require(byPresents.phasePresents == 10 && byPresents.startPresent == 20 && byPresents.settleSeconds == 40 && config.phasePresents == 0, "a phase length in presents was not parsed");
+    Require(!Refusal("0p:APS5_NO_BARRIER_BATCH").empty() && Refusal("1p:APS5_NO_BARRIER_BATCH").find("at least 2 presents") != std::string::npos && !Refusal("p:APS5_NO_BARRIER_BATCH").empty() && !Refusal("1.5p:APS5_NO_BARRIER_BATCH").empty(), "a bad phase length in presents was not refused");
     Require(Refusal("60:APS5_FULL_BARRIERS").find("APS5_FULL_BARRIERS cannot change while the title runs; switches the A/B can change: APS5_NO_BARRIER_BATCH") != std::string::npos, "a startup-only variable was not refused with the list of switches");
     Require(Refusal("60:APS5_NO_BARRIER_BATCH+APS5_NO_BARRIER_BATCH").find("listed twice") != std::string::npos, "a duplicate switch was not refused");
     Require(Refusal("60:+APS5_NO_BARRIER_BATCH").find("empty switch name") != std::string::npos && Refusal("60:APS5_NO_BARRIER_BATCH+").find("empty switch name") != std::string::npos, "an empty switch name was not refused");
@@ -118,6 +121,14 @@ void schedule() {
     Require(timed.AtPresent(501, 1089.0).event == Event::None, "a start in seconds began early");
     const auto begin = timed.AtPresent(502, 1090.0);
     Require(begin.event == Event::Begin && begin.phase == 0 && begin.arm == 0, "a start in seconds did not begin phase A");
+
+    AbSchedule counted(AbSchedule::Parse("10p:APS5_NO_BARRIER_BATCH", "20", ""));
+    for (std::uint64_t present = 1; present < 45; ++present) {
+        const auto step = counted.AtPresent(present, 0.1 * static_cast<double>(present * present));
+        const bool begins = present == 20 || present == 30 || present == 40;
+        const bool settles = present == 21 || present == 31 || present == 41;
+        Require((step.event == Event::Begin) == begins && (step.event == Event::Settled) == settles && (!begins || step.phase == present / 10 - 2), "a phase counted in presents did not begin at its present and settle at the next one, present " + std::to_string(present));
+    }
 
     AbSchedule cycle(AbSchedule::Parse("60:A|X=APS5_NO_BARRIER_BATCH|A|Y=APS5_NO_OWNED_DRAW_INPUTS", "", "2"));
     const auto arm0 = cycle.AtPresent(1, 0.0);
