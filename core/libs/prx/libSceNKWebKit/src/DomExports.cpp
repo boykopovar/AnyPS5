@@ -595,7 +595,7 @@ Element* APS5_VABI _ZNK7WebCore16DocumentFragment14getElementByIdERKN3WTF10AtomS
     if (Dom::HasFlag(fragment, NodeFlagIsShadowRoot)) NotImplemented_nid_no_patch("WebCore::ShadowRoot");
     for (const Node* node = fragment.firstChild; node; node = Dom::NextInTree(*node, &fragment)) {
         const Element* element = Dom::As<Element>(node);
-        if (element && WtfAbi::EqualStrings(Dom::AttributeValue(*element, Dom::NodeName::idAttr), wanted)) return const_cast<Element*>(element);
+        if (element && WtfAbi::EqualStrings(Dom::IdAttributeOf(*element), wanted)) return const_cast<Element*>(element);
     }
     return nullptr;
 }

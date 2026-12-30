@@ -121,6 +121,7 @@ struct UnsupportedState {
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
     bool hasUncertainFormAction{};
+    bool hasSanitizedInputValue{};
     InsecureContent insecureContent{};
 };
 
@@ -177,7 +178,10 @@ bool IgnoresAttributeCase(const Element& element);
 const Attribute* FindAttribute(const Element& element, const WebCore::QualifiedNameImpl& name);
 const Attribute* FindAttribute(const Element& element, const String& qualifiedName);
 bool IsAttributeNamed(const Attribute& attribute, NodeName attributeName);
+bool HasExactName(const Attribute& attribute, NodeName attributeName);
 StringImpl* AttributeValue(const Element& element, NodeName attributeName);
+StringImpl* IdAttributeOf(const Element& element);
+StringImpl* NameAttributeOf(const Element& element);
 bool HaveEquivalentAttributes(const Element& left, const Element& right);
 
 struct NewAttribute {
@@ -188,6 +192,7 @@ struct NewAttribute {
 Ref<Document> CreateDocument(bool isHtmlDocument, const ParserEnvironment& environment, const WtfAbi::URL& url);
 Ref<Element> CreateElement(Document& document, const Name& name);
 Ref<Attr> CreateAttributeNode(Element& element, const Name& name);
+Ref<Attr> CreateAttributeNode(Document& document, const Name& name, const String& value);
 Ref<CharacterData> CreateTextNode(Document& document, const String& data);
 Ref<CharacterData> CreateComment(Document& document, const String& data);
 Ref<DocumentType> CreateDocumentType(Document& document, const String& name, const String& publicId, const String& systemId);
@@ -201,6 +206,10 @@ bool InQuirksMode(const Document& document);
 
 void ParserSetAttributes(Element& element, std::span<const NewAttribute> attributes);
 void MergeAttributes(Element& element, std::span<const NewAttribute> attributes);
+void ChangeAttribute(Element& element, Name name, String value);
+void WithAttributes(Element& element, std::span<const NewAttribute> changes, const std::function<void()>& check);
+void AttachToElement(Attr& node, Element& element);
+void DetachFromElement(Attr& node, const String& value);
 void ParserAppendChild(ContainerNode& parent, Node& child);
 void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild);
 void ParserRemoveChild(ContainerNode& parent, Node& child);

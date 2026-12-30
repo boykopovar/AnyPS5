@@ -46,6 +46,7 @@ Document& EnsureTemplateDocument(Document& document);
 
 void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_t documentClasses);
 void DestroyDocumentMembers(Document& document);
+void RaiseTreeVersion(Document& document);
 
 inline bool IsValid(const WtfAbi::URL& url) { return (url.bits & 1) != 0; }
 void SetDocumentUrl(Document& document, const WtfAbi::URL& url);

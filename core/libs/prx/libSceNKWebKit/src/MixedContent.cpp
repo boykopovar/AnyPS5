@@ -132,6 +132,22 @@ bool MayHaveHttpsOrigin(const Document& document) {
     return UnsupportedStateOf(document).isOriginUnknown || WtfAbi::EqualsLiteral(ViewSecurityOrigin(SecurityOriginOf(document)).data.protocol.impl, "https");
 }
 
+Security SecurityOfAction(const Element& form) {
+    const Document& document = DocumentOf(form);
+    const auto* page = LoadedPageOf(document);
+    if (!page || !MayHaveHttpsOrigin(document)) return Security::Secure;
+    const String action = _ZN7WebCore33stripLeadingAndTrailingHTMLSpacesERKN3WTF6StringE(ValueOf(form, NodeName::actionAttr).string);
+    if (!action.impl || !action.impl->length) return Security::Secure;
+
+    const auto& state = UnsupportedStateOf(document);
+    if (state.isBaseUrlUnknown) return Security::Unknown;
+    const OwnedUrl url = CompleteUrl(document, action, false);
+    if (_ZNK3WTF3URL20protocolIsJavaScriptEv(&url)) return Security::Secure;
+    const auto security = SecurityOf(*page, url);
+    const bool mayHaveUniqueOrigin = page->hasContentSecurityPolicy && ProgramWebKitVersion() != WebKitVersion::V616;
+    return security == Security::Insecure && (state.isOriginUnknown || mayHaveUniqueOrigin) ? Security::Unknown : security;
+}
+
 bool HasTitleText(const Document& document) {
     for (const Node* node = document.firstChild; node; node = NextInTree(*node, nullptr))
         if (HasElementName(*node, ElementName::HTML_title)) return FirstChild(*node);
@@ -142,22 +158,15 @@ bool HasTitleText(const Document& document) {
 
 void CheckFormAction(const Element& form) {
     Document& document = DocumentOf(form);
-    const auto* page = LoadedPageOf(document);
-    if (!page || !MayHaveHttpsOrigin(document)) return;
-    const String action = _ZN7WebCore33stripLeadingAndTrailingHTMLSpacesERKN3WTF6StringE(ValueOf(form, NodeName::actionAttr).string);
-    if (!action.impl || !action.impl->length) return;
-
     auto& state = UnsupportedStateOf(document);
-    auto security = Security::Unknown;
-    if (!state.isBaseUrlUnknown) {
-        const OwnedUrl url = CompleteUrl(document, action, false);
-        if (_ZNK3WTF3URL20protocolIsJavaScriptEv(&url)) return;
-        security = SecurityOf(*page, url);
-    }
-    if (security == Security::Secure) return;
-    const bool mayHaveUniqueOrigin = page->hasContentSecurityPolicy && ProgramWebKitVersion() != WebKitVersion::V616;
-    if (security == Security::Unknown || state.isOriginUnknown || mayHaveUniqueOrigin) state.hasUncertainFormAction = true;
-    else if (state.insecureContent == InsecureContent::None) state.insecureContent = HasTitleText(document) ? InsecureContent::ShownAfterTitle : InsecureContent::ShownBeforeTitle;
+    const auto security = SecurityOfAction(form);
+    if (security == Security::Unknown) state.hasUncertainFormAction = true;
+    else if (security == Security::Insecure && state.insecureContent == InsecureContent::None)
+        state.insecureContent = HasTitleText(document) ? InsecureContent::ShownAfterTitle : InsecureContent::ShownBeforeTitle;
+}
+
+bool HasSecureAction(const Element& form) {
+    return SecurityOfAction(form) == Security::Secure;
 }
 
 }

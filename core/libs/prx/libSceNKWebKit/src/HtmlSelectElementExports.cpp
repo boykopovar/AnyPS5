@@ -274,8 +274,8 @@ Element* APS5_VABI _ZN7WebCore17HTMLSelectElement9namedItemERKN3WTF10AtomStringE
     const String& wanted = Checked(name, __func__).string;
     if (!wanted.impl || !wanted.impl->length) return nullptr;
     const std::vector<Element*> options = OptionsOf(select);
-    for (const NodeName attributeName : {NodeName::idAttr, NodeName::nameAttr}) {
-        const auto found = std::ranges::find_if(options, [&](const Element* option) { return WtfAbi::EqualStrings(Dom::AttributeValue(*option, attributeName), wanted.impl); });
+    for (const auto keyOf : {Dom::IdAttributeOf, Dom::NameAttributeOf}) {
+        const auto found = std::ranges::find_if(options, [&](const Element* option) { return WtfAbi::EqualStrings(keyOf(*option), wanted.impl); });
         if (found != options.end()) return *found;
     }
     return nullptr;

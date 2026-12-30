@@ -149,8 +149,11 @@ bool IsPreventedByAttributes(const Dom::Element& script) {
 }
 
 void PrepareScript(const Dom::Element& script) {
+    PrepareScript(script, Dom::ParserEnvironmentOf(Dom::DocumentOf(script)));
+}
+
+void PrepareScript(const Dom::Element& script, const Dom::ParserEnvironment& environment) {
     const Dom::Document& document = Dom::DocumentOf(script);
-    const Dom::ParserEnvironment& environment = Dom::ParserEnvironmentOf(document);
     const bool isHtml = Dom::NamespaceOf(script) == Namespace::HTML;
     const StringImpl* source = Dom::AttributeValue(script, isHtml ? NodeName::srcAttr : NodeName::hrefAttr);
     if (!source && !isHtml) source = Dom::AttributeValue(script, NodeName::XLink_hrefAttr);

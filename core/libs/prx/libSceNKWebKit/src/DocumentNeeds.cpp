@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -108,6 +109,18 @@ public:
         }
         if (Dom::UnsupportedStateOf(document).hasUncertainFormAction) stop(u"a form action that may be insecure");
         if (hasForm && hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
+    }
+
+    void CheckChanged(const Element& changed) {
+        assumesXLink = true;
+        checkAttributes(changed);
+        if (Dom::HasElementName(changed, ElementName::HTML_html)) return;
+        if (!isInPicture(changed)) {
+            checkElement(changed);
+            return;
+        }
+        for (const Node* child = changed.parentNode->firstChild; child; child = child->next)
+            if (const auto* element = Dom::As<Element>(child)) checkElement(*element);
     }
 
 private:
@@ -259,8 +272,8 @@ private:
         return address ? address : Dom::AttributeValue(element, NodeName::XLink_hrefAttr);
     }
 
-    static bool namesAddress(const Element& animation, std::u16string_view attributeName) {
-        return attributeName == u"href" || (attributeName == u"xlink:href" && isXLinkDeclaredFor(animation));
+    bool namesAddress(const Element& animation, std::u16string_view attributeName) const {
+        return attributeName == u"href" || (attributeName == u"xlink:href" && (assumesXLink || isXLinkDeclaredFor(animation)));
     }
 
     static bool isXLinkDeclaredFor(const Element& animation) {
@@ -338,12 +351,28 @@ private:
     std::unordered_set<const Node*> picturesWithSource;
     bool hasForm = false;
     bool hasControl = false;
+    bool assumesXLink = false;
 };
 
 }  // namespace
 
+std::optional<ChangeRules> ChangeRulesOf(const Dom::Document& document, const std::string& caller) {
+    const Dom::LoadedPage* page = Dom::LoadedPageOf(document);
+    if (!page || !page->mimeType.impl) return std::nullopt;
+    ChangeRules rules{{}, Dom::ParserEnvironmentOf(document)};
+    rules.environment.caller = caller;
+    rules.environment.isScriptingEnabled |= document.settings && document.settings->IsScriptEnabled();
+    rules.settings.isScriptingEnabled = rules.environment.isScriptingEnabled;
+    rules.settings.isHttpEquivEnabled = page->isHttpEquivEnabled;
+    return rules;
+}
+
 void CheckStyle(std::u16string_view style, const std::string& caller) {
     CheckStyleText(style, caller, LoadsFragmentAsImage() || Lowered(style).find(u"@font-face") != kNotFound);
+}
+
+void CheckChangedElement(const Dom::Element& element, const DocumentSettings& settings, const std::string& caller) {
+    DocumentCheck(settings, caller).CheckChanged(element);
 }
 
 void CheckDocument(const Dom::Document& document, const DocumentSettings& settings, const std::string& caller) {

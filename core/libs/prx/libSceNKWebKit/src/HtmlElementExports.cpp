@@ -107,6 +107,7 @@
 
 #include "prx/libSceNKWebKit/include/HtmlElementExports.hpp"
 
+#include "prx/libSceNKWebKit/src/AttributeChange.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
@@ -115,6 +116,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <string_view>
 
@@ -129,6 +131,8 @@ using WtfAbi::EqualLettersIgnoringASCIICase;
 using WtfAbi::String;
 using WtfAbi::StringImpl;
 using WtfAbi::ViewOf;
+
+constexpr const char* EditableStates[] = {"true", "false", "plaintext-only"};
 
 template <typename TValue>
 struct Keyword {
@@ -196,6 +200,32 @@ InputMode APS5_VABI _ZNK7WebCore11HTMLElement18canonicalInputModeEv(const Elemen
 
 EnterKeyHint APS5_VABI _ZNK7WebCore11HTMLElement21canonicalEnterKeyHintEv(const Element* self) {
     return ValueNamed(EnterKeyHints, Dom::AttributeValue(Checked(self, __func__), NodeName::enterkeyhintAttr));
+}
+
+void APS5_VABI _ZN7WebCore11HTMLElement6setDirERKN3WTF10AtomStringE(Element* self, const AtomString* value) {
+    Dom::SetAttribute(Checked(self, __func__), NodeName::dirAttr, Checked(value, __func__).string);
+}
+
+void APS5_VABI _ZN7WebCore11HTMLElement12setTranslateEb(Element* self, bool isTranslated) {
+    Dom::SetAttribute(Checked(self, __func__), NodeName::translateAttr, WtfAbi::AtomFrom(isTranslated ? "yes" : "no"));
+}
+
+void APS5_VABI _ZN7WebCore11HTMLElement13setSpellcheckEb(Element* self, bool isChecked) {
+    Dom::SetAttribute(Checked(self, __func__), NodeName::spellcheckAttr, WtfAbi::AtomFrom(isChecked ? "true" : "false"));
+}
+
+void APS5_VABI _ZN7WebCore11HTMLElement12setDraggableEb(Element* self, bool isDraggable) {
+    Dom::SetAttribute(Checked(self, __func__), NodeName::draggableAttr, WtfAbi::AtomFrom(isDraggable ? "true" : "false"));
+}
+
+ExceptionOrVoid APS5_VABI _ZN7WebCore11HTMLElement18setContentEditableERKN3WTF6StringE(Element* self, const String* state) {
+    Element& element = Checked(self, __func__);
+    const StringImpl* wanted = Checked(state, __func__).impl;
+    const auto isWanted = [&](std::string_view name) { return WtfAbi::EqualsLettersIgnoringAsciiCase(wanted, name); };
+    const auto found = std::ranges::find_if(EditableStates, isWanted);
+    if (found == std::end(EditableStates) && !isWanted("inherit")) return ExceptionOrVoid(DomException{static_cast<std::int32_t>(Dom::ExceptionCode::Syntax), nullptr});
+    Dom::SetAttribute(element, NodeName::contenteditableAttr, found == std::end(EditableStates) ? String() : WtfAbi::AtomFrom(*found));
+    return ExceptionOrVoid();
 }
 
 Element* APS5_VABI _ZNK7WebCore11HTMLElement4formEv(const Element* self) {
