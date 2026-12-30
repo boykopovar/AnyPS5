@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -151,6 +152,7 @@ private:
 }
 
 void PollSleep() {
+    Graphics::Recorder::NoteParkSleep();
 #ifdef _WIN32
     PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), 2000);
 #else
@@ -473,13 +475,15 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     };
 
     const bool reapAll = pollReapAll() || !labelShortcut || queue == 0;
+    const auto parkedSince = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastTry{};
     const auto pollService = [&](bool sleeping) {
         if (pollProfile) ++poll.ticks;
         const auto generation = Graphics::Recorder::WriteGeneration();
         const bool changed = generation != seenGeneration || recheck;
         const bool labelDue = labelFlushDue();
-        const bool reap = sleeping && (behindCompletion || ownStoreUnlanded || ((reapAll || queue0Dormant.load(std::memory_order_relaxed)) && completionsPending()));
+        const bool parkedPastFlush = std::chrono::steady_clock::now() - parkedSince >= labelFlushDeadline();
+        const bool reap = sleeping && (behindCompletion || ownStoreUnlanded || ((reapAll || queue0Dormant.load(std::memory_order_relaxed)) && completionsPending()) || (parkedPastFlush && completionsPending()));
         if (!changed && !labelDue && !reap) return false;
 
         if (!changed && !pollTryEach()) {
@@ -539,11 +543,19 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 submitted = true;
             }
         }
-        if (labelDue && !submitted && Graphics::Recorder::PendingLabelSince().has_value()) {
-            const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
-            localDevice->SubmitRecorded(false);
-            submitted = true;
+        const auto pendingLabel = Graphics::Recorder::PendingLabelSince();
+        if (labelDue && !submitted && pendingLabel.has_value()) {
+            const bool overlaps = localDevice->OpenWriteOverlaps(awaited, awaitedBytes) || localDevice->PendingLabelIn(awaited, awaitedBytes);
+            const bool conservative = localDevice->OpenCompletionPending();
+            const bool idleDue = std::chrono::steady_clock::now() - *pendingLabel >= labelIdleFallbackDeadline();
+            if (overlaps || conservative || idleDue) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
+                localDevice->SubmitRecorded(false);
+                submitted = true;
+            }
         }
+        const bool strandedDue = behindCompletion || ownStoreUnlanded || parkedPastFlush;
+        if (reap && strandedDue && !submitted) submitted = submitStrandedWork(*localDevice);
         if (submitted) {
             ++outcomes.pollSubmits;
             if (pollProfile) ++poll.submits;
@@ -563,6 +575,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
 
     if (entryTryFailed && pollService(false)) return;
 
+    const ActiveLabelWaiter activeWaiter;
     noteWaitFields(queue, packet);
     noteWaitBlocked(queue, awaited, true);
     attribution.Blocked();
@@ -718,6 +731,77 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     ++outcomes.polled;
     orderByStore();
     passedByMemory();
+}
+
+void Driver::waitSemaphore(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+    WaitAttribution attribution(false);
+    GuestMemory::TagGpuLockThread(queue);
+    while (!Pm4::TakeSemaphore(packet)) {
+        attribution.Blocked();
+        parkOnSemaphore(packet, queue);
+    }
+    attribution.Exit("semaphore");
+    bumpEpoch(&EpochBumps::waits);
+}
+
+void Driver::parkOnSemaphore(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
+    const auto awaited = Pm4::DecodeWait(packet).address;
+    const auto signalled = [&] { return Pm4::LoadLabel(awaited, sizeof(std::uint64_t)) != 0; };
+    bool submitted = false;
+    std::chrono::steady_clock::time_point lastTry{};
+    const auto service = [&] {
+        const bool labelDue = labelFlushDue();
+        const bool reap = completionsPending();
+        const auto now = std::chrono::steady_clock::now();
+        if (submitted && ((!labelDue && !reap) || now - lastTry < PollTryInterval)) return;
+        lastTry = now;
+        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::try_to_lock);
+        if (!gpuLock.owns_lock()) {
+            ++triesFailed[TryPoll];
+            return;
+        }
+        const auto localDevice = device.Load();
+        recordDeferredLabels(localDevice.get(), queue);
+        const bool first = !std::exchange(submitted, true);
+        if (localDevice == nullptr) return;
+        const auto pendingLabel = Graphics::Recorder::PendingLabelSince();
+        if (first || (labelDue && pendingLabel.has_value() && (localDevice->OpenCompletionPending() || now - *pendingLabel >= labelIdleFallbackDeadline()))) {
+            const PerformanceTrace::SubmitCauseScope cause(first ? SubmitCause::GuestWait : SubmitCause::LabelDeadline);
+            localDevice->SubmitRecorded(false);
+        }
+        if (reap) localDevice->ReapRecorded();
+    };
+    noteWaitFields(queue, packet);
+    noteWaitBlocked(queue, awaited, true);
+    struct BlockedWait {
+        Driver& driver;
+        std::uint32_t queue;
+        ~BlockedWait() { driver.noteWaitBlocked(queue, 0, false); }
+    } blocked{*this, queue};
+    static const bool pauseSpin = std::getenv("APS5_NO_PAUSE_SPIN") == nullptr;
+    const auto parkedSince = std::chrono::steady_clock::now();
+    const auto spinLimit = queue == 0 ? std::chrono::microseconds(1500) : std::chrono::microseconds(100);
+    while (pauseSpin && !signalled() && std::chrono::steady_clock::now() - parkedSince < spinLimit) PreciseSpinPause();
+    StallWatch stall(queue);
+    bool warned = false;
+    auto lastDone = packetsDone.load();
+    for (std::uint32_t polls = 1; !signalled(); ++polls) {
+        PollSleep();
+        CheckFailure();
+        service();
+        if ((polls & 31u) == 0) GuestMemory::FlushGpuWrites(awaited, sizeof(std::uint64_t));
+        noteAwaitingTitle(queue, awaited);
+        if (const auto done = packetsDone.load(); done != lastDone || packetsInFlight.load() != 0) {
+            lastDone = done;
+            stall.Progressed();
+        }
+        stall.Check("MEM_SEMAPHORE at", awaited);
+        if (!warned && std::chrono::steady_clock::now() - parkedSince > std::chrono::seconds(5)) {
+            warned = true;
+            WriteLogLine(stderr, "[gpu] queue 0x%x MEM_SEMAPHORE wait at 0x%llx still waiting after 5s\n", queue, static_cast<unsigned long long>(awaited));
+        }
+    }
 }
 
 }

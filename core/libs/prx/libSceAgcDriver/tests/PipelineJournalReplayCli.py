@@ -8,13 +8,28 @@ import sys
 import tempfile
 
 
+STAGING_FILE_LIMIT = 64 * 1024 * 1024
+PRIORITY_FLAGS = getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
+
+
+def show(output, stream):
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    print(output or "", end="", file=stream)
+
+
 def run(command, cwd, env=None, before_exec=None):
-    result = subprocess.run(
-        command, cwd=cwd, env=env, preexec_fn=before_exec, capture_output=True,
-        encoding="utf-8", errors="replace", timeout=25,
-    )
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
+    try:
+        result = subprocess.run(
+            command, cwd=cwd, env=env, preexec_fn=before_exec, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=25, creationflags=PRIORITY_FLAGS,
+        )
+    except subprocess.TimeoutExpired as error:
+        show(error.stdout, sys.stdout)
+        show(error.stderr, sys.stderr)
+        raise
+    show(result.stdout, sys.stdout)
+    show(result.stderr, sys.stderr)
     return result
 
 
@@ -33,7 +48,7 @@ def limit_staged_file():
     import signal
 
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (STAGING_FILE_LIMIT, STAGING_FILE_LIMIT))
 
 
 def check_existing_root(tool, work):
@@ -72,17 +87,19 @@ def check_cache_lifecycle(tool, fixture, work):
     require(not root.exists(), "fingerprint failure left the private cache behind")
 
     if sys.platform == "linux":
-        source_path.write_bytes(header + bytes(8192))
+        with source_path.open("wb") as source_file:
+            source_file.write(header)
+            source_file.truncate(STAGING_FILE_LIMIT + 1)
         reject(run(command, work, env=env, before_exec=limit_staged_file), 1, "could not write staged journal")
         require(not root.exists(), "staging failure left the private cache behind")
 
     source_path.write_bytes(header)
     reject(run(command, work, env=env), 2, "replay failed or produced no useful pipelines")
-    staged = list(root.rglob("pipelines.journal"))
+    staged = list(root.rglob("pipelines*.journal"))
     require(len(staged) == 1 and staged[0].read_bytes() == header, "replay failure did not preserve the staged journal")
-    require(not list(root.rglob("pipelines.journal.tmp")), "a partial staged file remained")
+    require(not list(root.rglob("pipelines*.journal.tmp")), "a partial staged file remained")
 
-    journal, = producer_root.rglob("pipelines.journal")
+    journal, = producer_root.rglob("pipelines*.journal")
     original = journal.read_bytes()
     success_root = work / "success-cache"
     result = run([tool, journal, success_root, "0", "1", "1"], work, env=env)
@@ -92,7 +109,7 @@ def check_cache_lifecycle(tool, fixture, work):
             f"expected one replayed compute pipeline, got {summary}")
     require(summary["loaded_recipes"] == 1 and summary["loaded_modules"] == 1,
             f"expected one recipe and its shader module, got {summary}")
-    staged, = success_root.rglob("pipelines.journal")
+    staged, = success_root.rglob("pipelines*.journal")
     require(staged.read_bytes() == original and journal.read_bytes() == original,
             "successful replay changed the journal contents")
     return 0

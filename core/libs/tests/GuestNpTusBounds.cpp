@@ -1,4 +1,5 @@
 #include "prx/libSceNpTus/include/Api.hpp"
+#include "ProcessParametersFixture.hpp"
 
 #include <array>
 #include <cerrno>
@@ -500,6 +501,8 @@ void CheckGuardPageBoundaries() {
 }
 
 int main() {
+    alignas(16) static std::byte processParameters[0x40]{};
+    Require(ProcessParametersFixture::Install(processParameters, sizeof(processParameters)));
     CheckTitleContextBoundaries();
     CheckRequestLifecycleAndSettings();
     CheckSlotUserFriendsAndTssBounds();

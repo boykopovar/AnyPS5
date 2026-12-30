@@ -1,4 +1,6 @@
+#include <elfpatcher/general/ElfConstants.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
+#include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <limits>
@@ -163,6 +165,33 @@ void WindowsLoadImage::RequireWritable(const std::uint64_t address, const std::u
         if ((pageFlags[page] & SectionWrite) == 0)
             throw Domain::RelinkerException("Runtime import target is not writable", address);
     }
+}
+
+std::vector<Domain::GuestRelroRange> WindowsLoadImage::CollectRelroRanges(const std::vector<Domain::ProgramHeader>& headers) const {
+    std::vector<Domain::GuestRelroRange> ranges;
+    constexpr auto pageMask = static_cast<std::uint64_t>(SectionAlignment - 1);
+    for (const auto& header : headers) {
+        if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
+        if (!HasWritableLoadCoverage(headers, header)) continue;
+        if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
+            throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
+        if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - pageMask) continue;
+        const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
+        const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
+        if (relroEnd <= relroStart) continue;
+        for (const auto& load : headers) {
+            if (load.Type != PT_LOAD || load.MemorySize == 0 || (load.Flags & PF_W) == 0) continue;
+            if (load.MemorySize > std::numeric_limits<std::uint64_t>::max() - pageMask - load.MappedAddress) continue;
+            const auto loadStart = load.MappedAddress & ~pageMask;
+            const auto loadEnd = (load.MappedAddress + load.MemorySize + pageMask) & ~pageMask;
+            const auto start = std::max(relroStart, loadStart);
+            const auto end = std::min(relroEnd, loadEnd);
+            if (end <= start) continue;
+            const auto mapped = std::max(start, load.MappedAddress);
+            ranges.push_back({CheckedRva(GetRva(mapped) - (mapped - start)), CheckedRva(end - start)});
+        }
+    }
+    return ranges;
 }
 
 std::vector<PeSection> WindowsLoadImage::BuildSections() const {

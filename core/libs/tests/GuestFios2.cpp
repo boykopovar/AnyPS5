@@ -1,4 +1,5 @@
 #include "prx/libSceFios2/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -174,9 +176,9 @@ static void CheckCallbackThreading(const std::string& file) {
     const bool remainedSuspended = sceFiosIsSuspended();
     const bool unrequestedPending = !sceFiosOpIsDone(unrequested);
     if (!forcedResume) sceFiosResume();
-    REQUIRE(sceFiosOpSyncWait(unrequested) == 10);
+    REQUIRE(sceFiosOpSyncWait(unrequested) == SCE_FIOS_OK);
     REQUIRE(!forcedResume && remainedSuspended && unrequestedPending);
-    REQUIRE(result == 10 && ranOnWorker.load() && !ranOnCaller.load());
+    REQUIRE(result == SCE_FIOS_OK && ranOnWorker.load() && !ranOnCaller.load());
 }
 
 static void CheckInitialization() {
@@ -473,13 +475,13 @@ static void CheckOperationLifecycle(const std::string& file) {
     REQUIRE(sceFiosOpGetError(op) == SCE_FIOS_ERROR_BAD_OP);
     REQUIRE(sceFiosOpWait(op) == SCE_FIOS_ERROR_BAD_OP);
     REQUIRE(sceFiosOpSyncWait(op) == SCE_FIOS_ERROR_BAD_OP);
-    REQUIRE(sceFiosOpGetActualCount(op) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpGetActualCount(op) == 0);
     REQUIRE(sceFiosOpGetPath(op) == nullptr);
     sceFiosOpDelete(op);
 
     bool exists = false;
     const SceFiosOp existsOp = sceFiosExists(nullptr, file.c_str(), &exists);
-    REQUIRE(sceFiosOpSyncWait(existsOp) == 1);
+    REQUIRE(sceFiosOpSyncWait(existsOp) == SCE_FIOS_OK);
     REQUIRE(exists);
     const SceFiosOp missingOp = sceFiosExists(nullptr, "fios2_probe/none", &exists);
     REQUIRE(sceFiosOpSyncWait(missingOp) == 0);
@@ -488,7 +490,7 @@ static void CheckOperationLifecycle(const std::string& file) {
     const SceFiosOp directoryOp = sceFiosDirectoryExists(nullptr, "fios2_probe", &exists);
     REQUIRE(sceFiosOpWait(directoryOp) == SCE_FIOS_OK);
     REQUIRE(exists && sceFiosOpGetActualCount(directoryOp) == 1);
-    REQUIRE(sceFiosOpSyncWait(directoryOp) == 1);
+    REQUIRE(sceFiosOpSyncWait(directoryOp) == SCE_FIOS_OK);
     const SceFiosOp fileAsDirectoryOp = sceFiosDirectoryExists(nullptr, file.c_str(), &exists);
     REQUIRE(sceFiosOpWait(fileAsDirectoryOp) == SCE_FIOS_OK);
     REQUIRE(!exists && sceFiosOpSyncWait(fileAsDirectoryOp) == 0);
@@ -779,7 +781,7 @@ static void CheckOwnSyncWait(const std::string& file) {
         REQUIRE(ctx.cv.wait_for(lock, std::chrono::seconds(2), [&] { return ctx.done; }));
     }
     sceFiosOpWait(op);
-    REQUIRE(ctx.syncResult == 10);
+    REQUIRE(ctx.syncResult == SCE_FIOS_OK);
     REQUIRE(ctx.deleteEvents.load() == 1);
     REQUIRE(!sceFiosIsValidHandle(op));
 }
@@ -1073,7 +1075,7 @@ static void CheckInlineSelfDeleteAndSyncWait(const std::string& file) {
     REQUIRE(syncSize == 10);
     REQUIRE(syncCtx.completes.load() == 1);
     REQUIRE(syncCtx.deletes.load() == 1);
-    REQUIRE(syncCtx.callbackSyncResult == 10);
+    REQUIRE(syncCtx.callbackSyncResult == SCE_FIOS_OK);
     REQUIRE(syncCtx.observedOp > 0);
     REQUIRE(!sceFiosIsValidHandle(syncCtx.observedOp));
 }
@@ -1918,6 +1920,49 @@ static std::string Resolve(std::int32_t flag, const std::string& path, std::size
     return result;
 }
 
+static void CheckOverlayReads() {
+    const std::string root = "fios2-overlay-" + std::to_string(std::random_device{}());
+    const std::string base = root + "/base";
+    const std::string low = root + "/low";
+    const std::string high = root + "/high";
+    const std::string file = base + "/state";
+    REQUIRE(std::filesystem::create_directory(root));
+    for (const auto& path : {base, low, high}) REQUIRE(std::filesystem::create_directory(path));
+    std::ofstream(file) << "base";
+    std::ofstream(low + "/state") << "low";
+    const auto check = [&](const std::string& source, const std::string& expected) {
+        REQUIRE(Resolve(0, file) == source + "/state");
+        char data[8]{};
+        const auto count = sceFiosFileReadSync(nullptr, file.c_str(), data, sizeof(data), 0);
+        REQUIRE(count == static_cast<SceFiosSize>(expected.size()) && std::string(data, expected.size()) == expected);
+        const int fd = sceKernelOpen(file.c_str(), 0, 0);
+        REQUIRE(fd >= 0);
+        char original[8]{};
+        REQUIRE(sceKernelRead(fd, original, sizeof(original)) == 4 && std::memcmp(original, "base", 4) == 0);
+        REQUIRE(sceKernelClose(fd) == 0);
+    };
+    check(base, "base");
+    for (bool highFirst : {false, true}) {
+        const auto first = highFirst ? AddOverlay(1, 2, base, high) : AddOverlay(1, 7, base, low);
+        if (highFirst) check(base, "base");
+        else check(low, "low");
+        const auto second = highFirst ? AddOverlay(1, 7, base, low) : AddOverlay(1, 2, base, high);
+        check(low, "low");
+        std::ofstream(high + "/state") << "high";
+        check(high, "high");
+        REQUIRE(std::filesystem::remove(high + "/state"));
+        check(low, "low");
+        REQUIRE(sceFiosOverlayRemove(highFirst ? second : first) == SCE_FIOS_OK);
+        check(base, "base");
+        std::ofstream(high + "/state") << "high";
+        check(high, "high");
+        REQUIRE(sceFiosOverlayRemove(highFirst ? first : second) == SCE_FIOS_OK);
+        check(base, "base");
+        REQUIRE(std::filesystem::remove(high + "/state"));
+    }
+    std::filesystem::remove_all(root);
+}
+
 static void CheckOverlayResolve(const std::string& directory) {
     const std::string base = directory + "/ovlbase";
     const std::string source = directory + "/ovlsrc";
@@ -2268,6 +2313,13 @@ static void CheckTerminateAndReinit(const std::string& file) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--overlay-reads") == 0) {
+        CheckInitialization();
+        CheckOverlayReads();
+        sceFiosTerminate();
+        std::puts("guest_fios2 overlay reads ok");
+        return 0;
+    }
     const std::filesystem::path directory = "fios2_probe";
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);

@@ -20,7 +20,53 @@ enum class ReadStatus {
     Fault,
 };
 
-ReadStatus ReadGuestPath(const char* path, std::size_t pathSize, std::string& result) {
+struct PathNormalizer {
+    std::string normalized;
+    std::string component;
+    int error = 0;
+
+    void FinishComponent(bool last) {
+        if (component == "..") {
+            const auto slash = normalized.rfind('/');
+            if (slash != std::string::npos) normalized.resize(slash);
+        } else if (component != "." && (last || !component.empty())) {
+            if (normalized.size() + 1 + component.size() > MaxNormalizedLength) {
+                error = SCE_KERNEL_ERROR_ENAMETOOLONG;
+                return;
+            }
+            normalized.push_back('/');
+            normalized.append(component);
+        }
+        component.clear();
+    }
+
+    void Consume(std::string_view chunk, bool first, bool last) {
+        if (error != 0) return;
+        if (first) {
+            if (!chunk.starts_with('/')) {
+                error = SCE_KERNEL_ERROR_EINVAL;
+                return;
+            }
+            chunk.remove_prefix(1);
+        }
+        while (!chunk.empty()) {
+            const auto slash = chunk.find('/');
+            const auto part = chunk.substr(0, slash);
+            if (component.size() + part.size() >= MaxNormalizedLength) {
+                error = SCE_KERNEL_ERROR_ENAMETOOLONG;
+                return;
+            }
+            component.append(part);
+            if (slash == std::string_view::npos) break;
+            FinishComponent(false);
+            if (error != 0) return;
+            chunk.remove_prefix(slash + 1);
+        }
+        if (last) FinishComponent(true);
+    }
+};
+
+ReadStatus ReadGuestPath(const char* path, std::size_t pathSize, PathNormalizer& result) {
     if (pathSize == 0) return ReadStatus::Unterminated;
     const auto base = reinterpret_cast<std::uintptr_t>(path);
     constexpr auto maxAddress = std::numeric_limits<std::uintptr_t>::max();
@@ -35,10 +81,10 @@ ReadStatus ReadGuestPath(const char* path, std::size_t pathSize, std::string& re
             return ReadStatus::Fault;
         }
         if (const auto* terminator = static_cast<const char*>(std::memchr(chunk, '\0', bytes))) {
-            result.append(chunk, static_cast<std::size_t>(terminator - chunk));
+            result.Consume({chunk, static_cast<std::size_t>(terminator - chunk)}, offset == 0, true);
             return ReadStatus::Ok;
         }
-        result.append(chunk, bytes);
+        result.Consume({chunk, bytes}, offset == 0, false);
         offset += bytes;
     }
     return ReadStatus::Unterminated;
@@ -51,13 +97,12 @@ extern "C" {
 int APS5_VABI sceKernelNormalizePath(const char* path, std::size_t pathSize, char* normalizedPath, std::size_t normalizedSize) {
     if (path == nullptr) return SCE_KERNEL_ERROR_EINVAL;
 
-    std::string input;
+    PathNormalizer input;
     const ReadStatus readStatus = ReadGuestPath(path, pathSize, input);
-    if (readStatus == ReadStatus::Fault) return SCE_KERNEL_ERROR_EFAULT;
+    if (readStatus == ReadStatus::Fault) GuestFault_nid_no_patch(__func__);
     if (readStatus == ReadStatus::Unterminated) return SCE_KERNEL_ERROR_EINVAL;
 
     if (normalizedSize < 2 || normalizedPath == nullptr) return SCE_KERNEL_ERROR_EINVAL;
-    if (input.empty() || input[0] != '/') return SCE_KERNEL_ERROR_EINVAL;
 
     const auto inputAddress = reinterpret_cast<std::uintptr_t>(path);
     const auto outputAddress = reinterpret_cast<std::uintptr_t>(normalizedPath);
@@ -71,37 +116,12 @@ int APS5_VABI sceKernelNormalizePath(const char* path, std::size_t pathSize, cha
         return SCE_KERNEL_ERROR_EINVAL;
     }
 
-    std::string normalized;
-    normalized.reserve(MaxNormalizedLength);
-    std::size_t cursor = 0;
-    while (cursor < input.size()) {
-        const std::size_t componentStart = cursor + 1;
-        const std::size_t nextSlash = input.find('/', componentStart);
-        const bool hasMore = nextSlash != std::string::npos;
-        const std::size_t componentEnd = hasMore ? nextSlash : input.size();
-        const std::size_t componentLength = componentEnd - componentStart;
-        cursor = componentEnd;
-
-        if (componentLength == 0 && hasMore) continue;
-
-        const std::string_view component(input.data() + componentStart, componentLength);
-        if (component == ".") continue;
-        if (component == "..") {
-            const std::size_t lastSlash = normalized.rfind('/');
-            if (lastSlash != std::string::npos) normalized.resize(lastSlash);
-            continue;
-        }
-        if (componentLength >= MaxNormalizedLength || normalized.size() > MaxNormalizedLength - 1 - componentLength) {
-            return SCE_KERNEL_ERROR_ENAMETOOLONG;
-        }
-        normalized.push_back('/');
-        normalized.append(component);
-    }
-
+    if (input.error != 0) return input.error;
+    auto& normalized = input.normalized;
     if (normalized.empty()) normalized = "/";
     if (normalized.size() + 1 > normalizedSize) return SCE_KERNEL_ERROR_EINVAL;
     if (!GuestCopyOut_nid_no_patch(normalizedPath, normalized.c_str(), normalized.size() + 1)) {
-        return SCE_KERNEL_ERROR_EFAULT;
+        GuestFault_nid_no_patch(__func__);
     }
     return 0;
 }

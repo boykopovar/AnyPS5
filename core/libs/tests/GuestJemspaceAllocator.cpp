@@ -598,9 +598,36 @@ void CheckUnreadableCreateName() {
     Require(thrown, "Create must fault on an unreadable name");
 }
 
+void RequireHandleFault(const char* name, auto call) {
+    bool thrown = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        thrown = std::string(error.what()).starts_with(name);
+    }
+    Require(thrown, name);
+}
+
+void CheckUnreadableHandle() {
+    void* const unreadable = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    RequireHandleFault("sceJemspaceDestroy", [&] { sceJemspaceDestroy(unreadable); });
+    RequireHandleFault("sceJemspaceMalloc", [&] { sceJemspaceMalloc(unreadable, 64); });
+    RequireHandleFault("sceJemspaceCalloc", [&] { sceJemspaceCalloc(unreadable, 1, 64); });
+    RequireHandleFault("sceJemspaceMemalign", [&] { sceJemspaceMemalign(unreadable, 16, 64); });
+    RequireHandleFault("sceJemspaceRealloc", [&] { sceJemspaceRealloc(unreadable, nullptr, 64); });
+    RequireHandleFault("sceJemspaceReallocalign", [&] { sceJemspaceReallocalign(unreadable, nullptr, 16, 64); });
+    void* result = nullptr;
+    RequireHandleFault("sceJemspacePosixMemalign", [&] { sceJemspacePosixMemalign(unreadable, &result, 16, 64); });
+    Require(result == nullptr, "An unreadable POSIX arena must leave the result unchanged");
+    RequireHandleFault("sceJemspacePurge", [&] { sceJemspacePurge(unreadable); });
+    std::array<std::byte, 40> stats{};
+    RequireHandleFault("sceJemspaceGetStats", [&] { sceJemspaceGetStats(unreadable, stats.data()); });
+}
+
 int main() {
     InitializeGuestHeap();
     CheckUnreadableCreateName();
+    CheckUnreadableHandle();
     Require(sceJemspaceCreate("invalid", 0, 1) == nullptr, "Create must reject nonzero flags");
     Require(sceJemspaceCreate("tiny", 1, 0) == nullptr, "A limit below arena metadata must reject creation");
     Require(sceJemspaceDestroy(nullptr) == 22, "Destroy must reject a null arena");

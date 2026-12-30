@@ -34,6 +34,17 @@ struct Space {
 };
 static_assert(sizeof(Space) == 152);
 static_assert(offsetof(Space, limit) == 104);
+static_assert(offsetof(Space, arena) == 144);
+static_assert(offsetof(Space, flags) == 148);
+bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+bool ReadArena(const void* space, unsigned& arena) {
+    return CopyGuestIn(&arena, static_cast<const std::byte*>(space) + offsetof(Space, arena), sizeof(arena));
+}
 struct StatsOutput {
     StatsWriter write;
     void* opaque;
@@ -163,8 +174,15 @@ extent_hooks_t Hooks() {
     return {AllocateExtent, DeallocateExtent, DestroyExtent, CommitExtent, DecommitExtent,
             nullptr,        nullptr,          nullptr,       nullptr};
 }
-int Flags(void* space) {
-    return space ? static_cast<Space*>(space)->flags : 0;
+int Flags(void* space, const char* function) {
+    if (!space) {
+        return 0;
+    }
+    unsigned flags = 0;
+    if (!CopyGuestIn(&flags, static_cast<const std::byte*>(space) + offsetof(Space, flags), sizeof(flags))) {
+        GuestFault_nid_no_patch(function);
+    }
+    return static_cast<int>(flags);
 }
 int Alignment(std::size_t a) {
     const auto m = a - 1;
@@ -223,9 +241,13 @@ int APS5_VABI sceJemspaceDestroy(void* p) {
     if (!p) {
         return 22;
     }
+    unsigned arena = 0;
+    if (!ReadArena(p, arena)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     auto* s = static_cast<Space*>(p);
     char command[64];
-    std::snprintf(command, sizeof(command), "arena.%u.destroy", s->arena);
+    std::snprintf(command, sizeof(command), "arena.%u.destroy", arena);
     const int error = anyps5_jemspace_mallctl(command, nullptr, nullptr, nullptr, 0);
     if (error) {
         std::fprintf(stderr, "jemallctl() with arenas.destroy failed. error = %s\n", std::strerror(error));
@@ -236,7 +258,7 @@ int APS5_VABI sceJemspaceDestroy(void* p) {
 }
 void* APS5_VABI sceJemspaceMalloc(void* p, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    return anyps5_jemspace_mallocx(size, Flags(p));
+    return anyps5_jemspace_mallocx(size, Flags(p, __func__));
 }
 int APS5_VABI sceJemspaceFree(void*, void* allocation) {
     std::lock_guard lock(apiMutex);
@@ -245,20 +267,20 @@ int APS5_VABI sceJemspaceFree(void*, void* allocation) {
 }
 void* APS5_VABI sceJemspaceCalloc(void* p, std::size_t count, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    return anyps5_jemspace_mallocx(count * size, Flags(p) | MALLOCX_ZERO);
+    return anyps5_jemspace_mallocx(count * size, Flags(p, __func__) | MALLOCX_ZERO);
 }
 void* APS5_VABI sceJemspaceMemalign(void* p, std::size_t alignment, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    return anyps5_jemspace_mallocx(size, Flags(p) | Alignment(alignment));
+    return anyps5_jemspace_mallocx(size, Flags(p, __func__) | Alignment(alignment));
 }
 void* APS5_VABI sceJemspaceRealloc(void* p, void* allocation, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    const auto flags = Flags(p);
+    const auto flags = Flags(p, __func__);
     return allocation ? anyps5_jemspace_rallocx(allocation, size, flags) : anyps5_jemspace_mallocx(size, flags);
 }
 void* APS5_VABI sceJemspaceReallocalign(void* p, void* allocation, std::size_t alignment, std::size_t size) {
     std::lock_guard lock(apiMutex);
-    const auto flags = Flags(p) | Alignment(alignment);
+    const auto flags = Flags(p, __func__) | Alignment(alignment);
     return allocation ? anyps5_jemspace_rallocx(allocation, size, flags) : anyps5_jemspace_mallocx(size, flags);
 }
 int APS5_VABI sceJemspacePosixMemalign(void* p, void** allocation, std::size_t alignment, std::size_t size) {
@@ -266,7 +288,7 @@ int APS5_VABI sceJemspacePosixMemalign(void* p, void** allocation, std::size_t a
     if (!std::has_single_bit(alignment)) {
         return 22;
     }
-    std::unique_ptr<void, JemspaceDeleter> owner(anyps5_jemspace_mallocx(size, Flags(p) | Alignment(alignment)));
+    std::unique_ptr<void, JemspaceDeleter> owner(anyps5_jemspace_mallocx(size, Flags(p, __func__) | Alignment(alignment)));
     if (!owner) {
         return 12;
     }
@@ -288,7 +310,11 @@ std::size_t APS5_VABI sceJemspaceMallocUsableSize(const void* allocation) {
 int APS5_VABI sceJemspacePurge(void* p) {
     std::lock_guard lock(apiMutex);
     char command[64];
-    std::snprintf(command, sizeof(command), "arena.%u.purge", p ? static_cast<Space*>(p)->arena : 4096U);
+    unsigned arena = 4096U;
+    if (p && !ReadArena(p, arena)) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    std::snprintf(command, sizeof(command), "arena.%u.purge", arena);
     const int error = anyps5_jemspace_mallctl(command, nullptr, nullptr, nullptr, 0);
     if (error) {
         std::fprintf(stderr, "jemallctl() with arenas.purge failed. error = %s\n", std::strerror(error));
@@ -310,9 +336,9 @@ void APS5_VABI sceJemspaceGetStats(const void* p, void* stats) {
     }
     std::byte first[32];
     std::byte second[8];
-    std::memcpy(first, static_cast<const std::byte*>(p) + 104, sizeof(first));
+    if (!CopyGuestIn(first, static_cast<const std::byte*>(p) + 104, sizeof(first))) GuestFault_nid_no_patch(__func__);
     if (!GuestCopyOut_nid_no_patch(stats, first, sizeof(first))) GuestFault_nid_no_patch(__func__);
-    std::memcpy(second, static_cast<const std::byte*>(p) + 136, sizeof(second));
+    if (!CopyGuestIn(second, static_cast<const std::byte*>(p) + 136, sizeof(second))) GuestFault_nid_no_patch(__func__);
     if (!GuestCopyOut_nid_no_patch(static_cast<std::byte*>(stats) + 32, second, sizeof(second))) GuestFault_nid_no_patch(__func__);
 }
 }

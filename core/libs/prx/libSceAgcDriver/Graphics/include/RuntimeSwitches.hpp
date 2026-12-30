@@ -12,7 +12,9 @@ namespace AgcDriver::Graphics {
 
 enum class RuntimeSwitch : std::size_t {
     NoBarrierBatch,
+    NoEpochProofs,
     NoGuardSpans,
+    ArmResident,
     NoOwnedDrawInputs,
     NoPassAttachmentMemo,
     NoImportSegmentMemo,
@@ -27,10 +29,15 @@ enum class RuntimeSwitch : std::size_t {
     NoAliasViews,
     NoTargetMemo,
     NoTargetMemoOverlapCache,
+    NoOwnedDrawSnapshots,
+    ArmBlocks,
     NoStagePoolReuse,
     IndexInPlaceBehindWriter,
     WideLibraryKeys,
+    NoDispatchRelocation,
+    NoMovedRecipes,
     NoFinisherPrepare,
+    NoFinisherBatchWake,
     NoWideTableCopyHle,
     NoSampledLookupMemo,
     NoDccMipFastClear,
@@ -40,11 +47,21 @@ enum class RuntimeSwitch : std::size_t {
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
+    AsyncSubmit,
+    NoDigestAliasMemo,
     NoResidentRanges,
     NoHashedRecordIndices,
     WindowSelects,
     BindlessKeepRecent,
     SplitWaveGroups,
+    NoShadowOverlayCache,
+    KeepInputMirrors,
+    NoHtileHiZAfterState,
+    NoParallelTableCompare,
+    NoTableCompareSkip,
+    NoJoinRetiresDirectImports,
+    NoDepthUnitRead,
+    NoBindlessDccKeep,
     Count,
 };
 
@@ -54,6 +71,8 @@ const char* Name(RuntimeSwitch id);
 bool Set(RuntimeSwitch id);
 void Assign(RuntimeSwitch id, bool set);
 std::optional<RuntimeSwitch> Find(std::string_view name);
+void AssignFromProfile(RuntimeSwitch id);
+bool SetByProfile(RuntimeSwitch id);
 
 }
 
@@ -66,6 +85,7 @@ public:
 
     struct Config {
         double phaseSeconds = 0;
+        std::uint64_t phasePresents = 0;
         double settleSeconds = 2;
         std::uint64_t startPresent = 0;
         std::optional<double> startSeconds;
@@ -97,6 +117,7 @@ private:
     bool started = false;
     bool settled = false;
     std::uint64_t phase = 0;
+    std::uint64_t phaseFirst = 0;
     double phaseStart = 0;
     std::optional<double> firstSeconds;
 };

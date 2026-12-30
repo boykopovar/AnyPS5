@@ -1,8 +1,11 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/ProtectionSpaceCompareExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -412,12 +415,121 @@ void TestGuardedPointers() {
     Require(errno == EAGAIN);
 }
 
+constexpr std::uint32_t Sdk300 = 0x03000000;
+constexpr std::uint32_t Sdk400 = 0x04000000;
+constexpr std::uint32_t Sdk550 = 0x05500000;
+constexpr std::uint32_t Sdk800 = 0x08000000;
+constexpr std::uint32_t Sdk900 = 0x09000000;
+
+template<bool HasKey>
+struct LegacyGuestSpace {
+    static constexpr std::size_t Size = HasKey ? 88 : 64;
+    ProtectionDriver::Space source;
+    std::vector<ByteVector> chain;
+    String host;
+    String realm;
+    String description;
+    alignas(8) std::array<std::byte, Size + 8> bytes;
+
+    explicit LegacyGuestSpace(const ProtectionDriver::Space& fields) : source(fields), host(Make(source.host)), realm(Make(source.realm)), description(Make(source.password)) {
+        bytes.fill(std::byte{source.privateKey.empty() ? std::uint8_t{0xa5} : source.privateKey[0]});
+        for (auto& certificate : source.chain) chain.push_back(View(certificate));
+        Put(0, host.impl);
+        Put(8, source.port);
+        Put(12, std::uint32_t{source.serverType});
+        Put(16, realm.impl);
+        Put(24, std::uint32_t{source.authenticationScheme});
+        Put(28, false);
+        Put(32, source.verificationError);
+        Put(40, description.impl);
+        Put(48, NKWebKit::WebCoreAbi::CertificateChain{chain.empty() ? nullptr : chain.data(), static_cast<unsigned>(chain.size()), static_cast<unsigned>(chain.size())});
+        if constexpr (HasKey) {
+            Put(40, String{}.impl);
+            Put(64, View(source.privateKey));
+            Put(80, description.impl);
+        }
+    }
+    LegacyGuestSpace(const LegacyGuestSpace&) = delete;
+    LegacyGuestSpace& operator=(const LegacyGuestSpace&) = delete;
+
+    template<typename T>
+    void Put(std::size_t offset, const T& value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    }
+    const ProtectionSpace* Get() const {
+        return reinterpret_cast<const ProtectionSpace*>(bytes.data());
+    }
+};
+
+template<bool HasKey>
+struct LegacyGuest {
+    bool Compare(const ProtectionDriver::Space& a, const ProtectionDriver::Space& b) {
+        const LegacyGuestSpace<HasKey> x(a);
+        const LegacyGuestSpace<HasKey> y(b);
+        return _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(x.Get(), y.Get());
+    }
+};
+
+template<bool HasKey>
+void TestLegacyLayout(std::uint32_t sdk) {
+    ProgramSdkVersion::Set(sdk);
+    LegacyGuest<HasKey> guest;
+    ProtectionDriver::Space a;
+    a.host = Ascii("example.com");
+    a.realm = Ascii("realm");
+    a.port = 443;
+    a.serverType = 2;
+    a.authenticationScheme = 2;
+    a.verificationError = 1;
+    a.chain = {{1, 2}, {3}};
+    a.privateKey = {4};
+    a.password = Ascii("first");
+    Require(guest.Compare(a, a));
+
+    const auto differs = [&](auto change) {
+        ProtectionDriver::Space b = a;
+        change(b);
+        return !guest.Compare(a, b) && !guest.Compare(b, a);
+    };
+    Require(differs([](auto& space) { space.host = Ascii("example.org"); }));
+    Require(differs([](auto& space) { space.port = 80; }));
+    Require(differs([](auto& space) { space.serverType = 1; }));
+    Require(differs([](auto& space) { space.realm = Ascii("other"); }));
+    Require(differs([](auto& space) { space.authenticationScheme = 3; }));
+    Require(differs([](auto& space) { space.verificationError = 0; }));
+    Require(differs([](auto& space) { space.chain[1] = {4}; }));
+    Require(differs([](auto& space) { space.password = Ascii("second"); }) == HasKey);
+    Require(differs([](auto& space) { space.privateKey = {5}; }) == HasKey);
+    a.serverType = 6;
+    Require(!differs([](auto& space) { space.realm = Ascii("other"); }));
+
+    if constexpr (HasKey) {
+        LegacyGuestSpace<HasKey> described(a);
+        const LegacyGuestSpace<HasKey> plain(a);
+        described.Put(40, described.host.impl);
+        Require(_ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(described.Get(), plain.Get()));
+    }
+    const LegacyGuestSpace<HasKey> space(a);
+    RequireThrowsInvalidArgument([&] { _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(nullptr, space.Get()); });
+    GuardedPages pages;
+    RequireThrowsInvalidArgument([&] { _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(space.Get(), reinterpret_cast<const ProtectionSpace*>(pages.Guard())); });
+    const LegacyGuestSpace<HasKey> last(a);
+    std::memcpy(pages.Guard() - last.Size, last.bytes.data(), last.Size);
+    Require(_ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(space.Get(), reinterpret_cast<const ProtectionSpace*>(pages.Guard() - last.Size)));
+}
+
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(Sdk900);
+    TestTranscripts();
+    ProgramSdkVersion::Set(Sdk800);
     TestTranscripts();
     TestKnownCases();
     TestNullArguments();
     TestGuardedPointers();
+    TestLegacyLayout<false>(Sdk300);
+    TestLegacyLayout<true>(Sdk400);
+    TestLegacyLayout<true>(Sdk550);
     return 0;
 }

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,17 @@ constexpr int UserServiceAlreadyInitialized = static_cast<int>(0x80960003);
 constexpr std::int32_t InitialUser = 0x10000000;
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void TestWithoutCache() {
     Require(sceHttpCacheTerm(1) == NotFound);
@@ -448,6 +460,230 @@ void TestRevalidation() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestReplacementReadsFromStart() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://replace/a", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "old"}}, "stale body");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/a") == 0 && exchange.result == 2);
+    Require(ReadAll(exchange.request) == "stale body");
+    Require(exchange.Revalidate(200, {{"Cache-Control", "max-age=60"}, {"ETag", "new"}}) == 0 && exchange.result == 0);
+    Require(sceHttpCacheSetData(exchange.request, "new", 3) == 0);
+    Require(sceHttpCacheCompleteRequest(exchange.request) == 0);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=60"}}) == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 3);
+    char buffer[8]{};
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 3 && std::string_view(buffer, 3) == "new");
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 0);
+    exchange.Done();
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
+void TestDropAndReplaceState() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    const auto requireRepeatMiss = [&](int request, const char* url) {
+        Request query{0, 0, url, 0, nullptr};
+        Response response{};
+        Request next{};
+        std::int32_t result = -1;
+        Require(sceHttpCacheRetrieve(request, &query, &response, &next, &result) == 0 && result == 0);
+        Require(response.headers == nullptr && next.url == nullptr);
+    };
+    const Header plain[]{{"Content-Type", "text/plain"}};
+    const ResponseHeader uncacheable{200, 0, 1, plain};
+
+    Cached(exchange, "http://drop/swr", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d1"}}, "stale body");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/swr") == 0 && exchange.result == 2);
+    Require(exchange.Revalidate(200, {{"Cache-Control", "no-store"}}) == 0 && exchange.result == 0);
+    Require(ReadAll(exchange.request).empty());
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(exchange.request, "http://drop/swr");
+    exchange.Done();
+
+    Cached(exchange, "http://drop/304-empty", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d1b"}}, "empty304");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/304-empty") == 0 && exchange.result == 2);
+    Require(exchange.Revalidate(304, {}) == 0 && exchange.result == 0);
+    Require(ReadAll(exchange.request).empty());
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(exchange.request, "http://drop/304-empty");
+    exchange.Done();
+
+    Cached(exchange, "http://drop/404", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d2"}}, "gone");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/404") == 0 && exchange.result == 2);
+    const int droppedRequest = exchange.request;
+    Require(exchange.Revalidate(404, {{"Cache-Control", "max-age=60"}}) == 0 && exchange.result == 0);
+    Require(ReadAll(droppedRequest).empty());
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(droppedRequest, "http://drop/404");
+    Cached(exchange, "http://drop/404", {{"Cache-Control", "max-age=600"}}, "reborn");
+    {
+        Request query{0, 0, "http://drop/404", 0, nullptr};
+        Response response{};
+        Request next{};
+        std::int32_t result = -1;
+        Require(sceHttpCacheRetrieve(droppedRequest, &query, &response, &next, &result) == 0 && result == 1);
+        Require(response.contentLength == 6 && ReadAll(droppedRequest) == "reborn");
+    }
+    Require(sceHttpCacheDeleteRequest(droppedRequest) == 0);
+
+    Cached(exchange, "http://drop/rollback", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d3"}}, "kept");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/rollback") == 0 && exchange.result == 2);
+    {
+        Response response{};
+        const Header noStore[]{{"Cache-Control", "no-store"}};
+        const ResponseHeader dropHeader{200, 0, 1, noStore};
+        errno = 71;
+        Require(sceHttpCacheRevalidate(exchange.request, &dropHeader, &response,
+                                       reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(0x10))) == InvalidValue &&
+                errno == 71);
+        const Header maxAge[]{{"Cache-Control", "max-age=60"}};
+        const ResponseHeader notFoundHeader{404, 0, 1, maxAge};
+        errno = 71;
+        Require(sceHttpCacheRevalidate(exchange.request, &notFoundHeader, &response,
+                                       reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(0x10))) == InvalidValue &&
+                errno == 71);
+        std::size_t requiredSize = 0;
+        errno = 71;
+        Require(sceHttpCacheRevalidateWithMemoryPool(exchange.request, &dropHeader, &response,
+                                                     reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(0x10)),
+                                                     nullptr, &requiredSize, 0) == InvalidValue &&
+                errno == 71);
+    }
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 1);
+    Require(ReadAll(exchange.request) == "kept");
+    exchange.Done();
+    Require(exchange.Retrieve("http://drop/rollback") == 0 && exchange.result == 1);
+    Require(ReadAll(exchange.request) == "kept");
+    exchange.Done();
+
+    Cached(exchange, "http://drop/reval-pool-null", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d4"}}, "nullhdr");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/reval-pool-null") == 0 && exchange.result == 2);
+    {
+        Response response{};
+        std::int32_t result = -1;
+        std::size_t requiredSize = 0;
+        Require(sceHttpCacheRevalidateWithMemoryPool(exchange.request, nullptr, &response, &result, nullptr, &requiredSize, 0) == 0 && result == 0);
+    }
+    Require(ReadAll(exchange.request).empty());
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(exchange.request, "http://drop/reval-pool-null");
+    exchange.Done();
+
+    Cached(exchange, "http://drop/hit", {{"Cache-Control", "max-age=600"}}, "cached");
+    Require(exchange.Retrieve("http://drop/hit") == 0 && exchange.result == 1);
+    Require(sceHttpCacheSetResponseHeader(exchange.request, &uncacheable) == 0);
+    Require(ReadAll(exchange.request).empty());
+    Require(sceHttpCacheSetData(exchange.request, "x", 1) == 0);
+    Require(sceHttpCacheCompleteRequest(exchange.request) == 0);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(exchange.request, "http://drop/hit");
+    exchange.Done();
+    RequireMiss(exchange, "http://drop/hit");
+
+    Require(exchange.Retrieve("http://drop/pending") == 0 && exchange.result == 0);
+    {
+        const Header maxAge[]{{"Cache-Control", "max-age=600"}};
+        const ResponseHeader storable{200, 0, 1, maxAge};
+        Require(sceHttpCacheSetResponseHeader(exchange.request, &storable) == 0);
+        Require(sceHttpCacheSetData(exchange.request, "partial", 7) == 0);
+        Require(sceHttpCacheSetResponseHeader(exchange.request, &uncacheable) == 0);
+        Require(sceHttpCacheCompleteRequest(exchange.request) == 0);
+    }
+    exchange.Done();
+    RequireMiss(exchange, "http://drop/pending");
+
+    Cached(exchange, "http://drop/swr-hdr", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d5"}}, "stalehdr");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/swr-hdr") == 0 && exchange.result == 2);
+    Require(sceHttpCacheSetResponseHeader(exchange.request, &uncacheable) == 0);
+    Require(ReadAll(exchange.request).empty());
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(exchange.request, "http://drop/swr-hdr");
+    exchange.Done();
+
+    Cached(exchange, "http://drop/validated-hdr", {{"Cache-Control", "max-age=60"}, {"ETag", "d6"}}, "valhdr");
+    Advance(120);
+    Require(exchange.Retrieve("http://drop/validated-hdr") == 0 && exchange.result == 2);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 1);
+    Require(sceHttpCacheSetResponseHeader(exchange.request, &uncacheable) == 0);
+    Require(ReadAll(exchange.request).empty());
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    requireRepeatMiss(exchange.request, "http://drop/validated-hdr");
+    exchange.Done();
+
+    Cached(exchange, "http://replace/reval", {{"Cache-Control", "max-age=60"}, {"ETag", "r1"}}, "old");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/reval") == 0 && exchange.result == 2);
+    exchange.Store(200, {{"Cache-Control", "max-age=600"}}, "fresh");
+    Require(ReadAll(exchange.request).empty());
+    requireRepeatMiss(exchange.request, "http://replace/reval");
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    exchange.Done();
+    Require(exchange.Retrieve("http://replace/reval") == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 5 && ReadAll(exchange.request) == "fresh");
+    exchange.Store(200, {{"Cache-Control", "max-age=600"}}, "newer");
+    Require(ReadAll(exchange.request).empty());
+    requireRepeatMiss(exchange.request, "http://replace/reval");
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    exchange.Done();
+    Require(exchange.Retrieve("http://replace/reval") == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 5 && ReadAll(exchange.request) == "newer");
+    exchange.Done();
+
+    Cached(exchange, "http://replace/swr", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "rs"}}, "oldswr");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/swr") == 0 && exchange.result == 2);
+    exchange.Store(200, {{"Cache-Control", "max-age=600"}}, "newswr");
+    Require(ReadAll(exchange.request).empty());
+    requireRepeatMiss(exchange.request, "http://replace/swr");
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    exchange.Done();
+    Require(exchange.Retrieve("http://replace/swr") == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 6 && ReadAll(exchange.request) == "newswr");
+    exchange.Done();
+
+    Cached(exchange, "http://replace/validated", {{"Cache-Control", "max-age=60"}, {"ETag", "rv"}}, "oldval");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/validated") == 0 && exchange.result == 2);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 1);
+    exchange.Store(200, {{"Cache-Control", "max-age=600"}}, "newval");
+    Require(ReadAll(exchange.request).empty());
+    requireRepeatMiss(exchange.request, "http://replace/validated");
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    exchange.Done();
+    Require(exchange.Retrieve("http://replace/validated") == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 6 && ReadAll(exchange.request) == "newval");
+    exchange.Done();
+
+    Cached(exchange, "http://replace/drop", {{"Cache-Control", "max-age=60"}, {"ETag", "r2"}}, "v1");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/drop") == 0 && exchange.result == 2);
+    Require(exchange.Revalidate(404, {{"Cache-Control", "max-age=60"}}) == 0 && exchange.result == 0);
+    exchange.Store(200, {{"Cache-Control", "max-age=600"}}, "v2");
+    Require(ReadAll(exchange.request).empty());
+    requireRepeatMiss(exchange.request, "http://replace/drop");
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 0);
+    exchange.Done();
+    Require(exchange.Retrieve("http://replace/drop") == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 2 && ReadAll(exchange.request) == "v2");
+    exchange.Done();
+
+    Cached(exchange, "http://replace/keep", {{"Cache-Control", "max-age=60"}, {"ETag", "r3"}}, "v1");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/keep") == 0 && exchange.result == 2);
+    Require(exchange.Revalidate(200, {{"Cache-Control", "max-age=60"}, {"ETag", "r4"}}) == 0 && exchange.result == 0);
+    exchange.Store(200, {{"Cache-Control", "max-age=60"}, {"ETag", "r5"}}, "v5");
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=600"}}) == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 2 && ReadAll(exchange.request) == "v5");
+    exchange.Done();
+
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
 void TestRevalidationPrefixExclusions() {
     Exchange exchange{sceHttpCacheInit(0)};
     Cached(exchange,
@@ -758,6 +994,164 @@ void TestMemoryPool() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestMemoryPoolWriteValidation() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = static_cast<std::size_t>(info.dwPageSize);
+    auto* guardBase = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* roBase = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(guardBase != nullptr && roBase != nullptr);
+    DWORD oldProtect = 0;
+    std::memset(guardBase, 0xa5, pageSize);
+    std::memset(roBase, 0xa5, pageSize);
+    Require(VirtualProtect(guardBase + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+    Require(VirtualProtect(roBase, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = rawPageSize > 0 ? static_cast<std::size_t>(rawPageSize) : 4096;
+    auto* guardBase = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* roBase = static_cast<std::uint8_t*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardBase != MAP_FAILED && roBase != MAP_FAILED);
+    std::memset(guardBase, 0xa5, pageSize);
+    std::memset(roBase, 0xa5, pageSize);
+    Require(mprotect(guardBase + pageSize, pageSize, PROT_NONE) == 0);
+    Require(mprotect(roBase, pageSize, PROT_READ) == 0);
+#endif
+    auto* guard = guardBase + pageSize;
+    auto* roReq = reinterpret_cast<Request*>(roBase);
+    auto* roResp = reinterpret_cast<Response*>(roBase);
+    auto* roSize = reinterpret_cast<std::size_t*>(roBase);
+    const auto allSentinel = [](const std::uint8_t* ptr, std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ptr[i] != 0xa5) return false;
+        }
+        return true;
+    };
+
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://pool-guard/hit", {{"Cache-Control", "max-age=600"}}, "body");
+    const Request hitQuery{0, 0, "http://pool-guard/hit", 0, nullptr};
+    std::size_t hitSize = 0;
+    std::int32_t result = -1;
+    Response response{};
+    Request next{};
+    const int hitReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(hitReq > 0);
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitReq, &hitQuery, nullptr, nullptr, &result, nullptr, &hitSize, 0) == 0 && result == 1);
+    Require(hitSize > 0 && hitSize <= pageSize);
+    Require(sceHttpCacheDeleteRequest(hitReq) == 0);
+
+    std::array<std::uint8_t, 512> pool{};
+    pool.fill(0xa5);
+    const int hitRoRespReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(hitRoRespReq > 0);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitRoRespReq, &hitQuery, roResp, nullptr, &result, pool.data(), nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && ReadAll(hitRoRespReq).empty());
+    Require(sceHttpCacheDeleteRequest(hitRoRespReq) == 0);
+
+    const int hitGuardReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(hitGuardReq > 0);
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitGuardReq, &hitQuery, &response, nullptr, &result, guard - 8, nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - 8, 8) && ReadAll(hitGuardReq).empty());
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitGuardReq, &hitQuery, &response, nullptr, &result, guard - hitSize, nullptr, hitSize + 16) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - hitSize, hitSize) && ReadAll(hitGuardReq).empty());
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitGuardReq, &hitQuery, &response, nullptr, &result, pool.data(), nullptr, hitSize) == 0 && result == 1 && response.contentLength == 4);
+    Require(sceHttpCacheDeleteRequest(hitGuardReq) == 0);
+
+    Cached(exchange, "http://pool-guard/reval", {{"Cache-Control", "no-cache, max-age=60"}, {"ETag", "\"r1\""}}, "rev");
+    const Request revalQuery{0, 0, "http://pool-guard/reval", 0, nullptr};
+    const int revalRoReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(revalRoReq > 0);
+    pool.fill(0xa5);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(revalRoReq, &revalQuery, nullptr, roReq, &result, pool.data(), nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()));
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(revalRoReq, &revalQuery, nullptr, &next, &result, guard - 8, nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - 8, 8) && next.url == nullptr);
+    Require(sceHttpCacheRetrieveWithMemoryPool(revalRoReq, &revalQuery, nullptr, &next, &result, pool.data(), nullptr, pool.size()) == 0 && result == 2 && next.url != nullptr);
+    Require(sceHttpCacheDeleteRequest(revalRoReq) == 0);
+
+    Cached(exchange, "http://pool-guard/swr", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "\"s1\""}}, "swr");
+    Cached(exchange, "http://pool-guard/reval-ro", {{"Cache-Control", "max-age=60"}, {"ETag", "\"o1\""}}, "old");
+    Advance(120);
+
+    const Request swrQuery{0, 0, "http://pool-guard/swr", 0, nullptr};
+    const int swrSizeRoReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(swrSizeRoReq > 0);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrSizeRoReq, &swrQuery, nullptr, nullptr, &result, nullptr, roSize, 0) == InvalidValue && errno == 71);
+    Require(ReadAll(swrSizeRoReq).empty());
+    std::size_t swrTotalSize = 0;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrSizeRoReq, &swrQuery, nullptr, nullptr, &result, nullptr, &swrTotalSize, 0) == 0 && result == 2);
+    Require(swrTotalSize > 16 && swrTotalSize <= pool.size() && swrTotalSize <= pageSize);
+    Require(sceHttpCacheDeleteRequest(swrSizeRoReq) == 0);
+
+    const int swrShortReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(swrShortReq > 0);
+    pool.fill(0xa5);
+    next = Request{};
+    response = Response{};
+    std::size_t untouchedSize = 7;
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrShortReq, &swrQuery, &response, &next, &result, pool.data(), &untouchedSize, swrTotalSize - 1) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && next.url == nullptr && next.headerCount == 0 && response.headers == nullptr && untouchedSize == 7);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrShortReq, &swrQuery, nullptr, &next, &result, pool.data(), &untouchedSize, swrTotalSize) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && next.url == nullptr && next.headerCount == 0);
+    Require(sceHttpCacheDeleteRequest(swrShortReq) == 0);
+
+    const int swrReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(swrReq > 0);
+    pool.fill(0xa5);
+    next = Request{};
+    response = Response{};
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrReq, &swrQuery, roResp, &next, &result, pool.data(), &untouchedSize, swrTotalSize) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && next.url == nullptr && next.headerCount == 0 && ReadAll(swrReq).empty());
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrReq, &swrQuery, &response, &next, &result, guard - (swrTotalSize - 1), &untouchedSize, swrTotalSize) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - (swrTotalSize - 1), swrTotalSize - 1) && next.url == nullptr && next.headerCount == 0 && ReadAll(swrReq).empty());
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrReq, &swrQuery, &response, &next, &result, pool.data(), &untouchedSize, swrTotalSize) == 0 && result == 2);
+    Require(next.headerCount == 1 && response.headerCount == 4);
+    Require(sceHttpCacheDeleteRequest(swrReq) == 0);
+
+    const Request revalRoQuery{0, 0, "http://pool-guard/reval-ro", 0, nullptr};
+    const int revalPoolReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(revalPoolReq > 0);
+    Require(sceHttpCacheRetrieve(revalPoolReq, &revalRoQuery, &response, &next, &result) == 0 && result == 2);
+    const Header refreshed[]{{"Cache-Control", "max-age=3600"}};
+    const ResponseHeader notModified{304, 0, 1, refreshed};
+    pool.fill(0xa5);
+    errno = 71;
+    Require(sceHttpCacheRevalidateWithMemoryPool(revalPoolReq, &notModified, roResp, &result, pool.data(), nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()));
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRevalidateWithMemoryPool(revalPoolReq, &notModified, &response, &result, guard - 8, nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - 8, 8));
+    Require(exchange.Retrieve("http://pool-guard/reval-ro") == 0 && exchange.result == 2);
+    exchange.Done();
+    Require(sceHttpCacheRevalidateWithMemoryPool(revalPoolReq, &notModified, &response, &result, pool.data(), nullptr, pool.size()) == 0 && result == 1);
+    Require(sceHttpCacheDeleteRequest(revalPoolReq) == 0);
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+
+#ifdef _WIN32
+    Require(VirtualFree(guardBase, 0, MEM_RELEASE) != 0);
+    Require(VirtualFree(roBase, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardBase, pageSize * 2) == 0);
+    Require(munmap(roBase, pageSize) == 0);
+#endif
+}
+
 void TestTrailingEqualsDirective() {
     Exchange exchange{sceHttpCacheInit(0)};
     Cached(exchange, "http://trailing-eq/hit", {{"Cache-Control", "max-age=60="}, {"ETag", "\"t1\""}}, "ok");
@@ -819,12 +1213,15 @@ int main() {
     TestStoreAndHit();
     TestLifetimeOrder();
     TestRevalidation();
+    TestReplacementReadsFromStart();
+    TestDropAndReplaceState();
     TestRevalidationPrefixExclusions();
     TestSystemLifecycle();
     TestSystemPathMemory();
     TestPublicResponses();
     TestTags();
     TestMemoryPool();
+    TestMemoryPoolWriteValidation();
     TestTrailingEqualsDirective();
     TestCacheInfoAndPoolRequest();
     {
@@ -843,6 +1240,13 @@ int main() {
         badUrlRequest.url = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
         errno = 71;
         Require(sceHttpCacheRetrieve(request, &badUrlRequest, &response, &next, &result) == InvalidValue && errno == 71);
+        Request nullUrlRequest{};
+        nullUrlRequest.method = 0;
+        result = 7;
+        errno = 71;
+        Require(Faults([&] { sceHttpCacheRetrieve(request, &nullUrlRequest, &response, &next, &result); }, "sceHttpCacheRetrieve"));
+        Require(errno == 71 && result == 7);
+        result = 0;
         Request goodRequest{};
         goodRequest.method = 0;
         goodRequest.url = "https://example.com/item";

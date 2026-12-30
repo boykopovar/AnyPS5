@@ -1,4 +1,5 @@
 #include "FontFixture.hpp"
+#include "GuardedBuffer.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
@@ -7,7 +8,9 @@
 #include FT_PARAMETER_TAGS_H
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +23,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -52,6 +60,63 @@ static std::uint64_t APS5_VABI ReadStream(GuestStreamRec* stream, std::uint64_t 
 
 static void APS5_VABI CloseStream(GuestStreamRec*) {
     ++streamCloses;
+}
+
+static void AllowFollowingPage(unsigned char* lastByte) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(lastByte + 1, 4096, PAGE_READWRITE, &previous) != 0);
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 0);
+    Require(mprotect(lastByte + 1, static_cast<std::size_t>(page), PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+static bool FaultsAs(const char* function, auto call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+static void CheckLibraryPointers(GuestLibrary& library, const GuestOpenArgs& memory) {
+    GuestFaceRec* face = reinterpret_cast<GuestFaceRec*>(1);
+    auto* const unmapped = reinterpret_cast<GuestLibrary*>(std::uintptr_t{0x10});
+    Require(FaultsAs("FT_Open_Face", [&] { FT_Open_Face_nid_postfix(unmapped, &memory, 0, &face); }));
+    Require(face == reinterpret_cast<GuestFaceRec*>(1));
+    Require(FT_Open_Face_nid_postfix(nullptr, &memory, 0, &face) == FT_Err_Invalid_Library_Handle);
+
+    {
+        GuardedBuffer guarded;
+        auto* placed = guarded.Front<unsigned char>();
+        std::memcpy(placed, &library.host, sizeof(library.host));
+        auto* handle = reinterpret_cast<GuestLibrary*>(placed);
+        std::array<unsigned char, 64> before{};
+        std::memcpy(before.data(), placed, before.size());
+        guarded.ReadOnly();
+        face = nullptr;
+        Require(FT_Open_Face_nid_postfix(handle, &memory, 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(std::memcmp(before.data(), placed, before.size()) == 0);
+        Require(face == nullptr);
+    }
+
+    {
+        GuardedBuffer guarded;
+        auto* hostBytes = guarded.At<unsigned char>(4);
+        std::memcpy(hostBytes, &library.host, 4);
+        auto* handle = reinterpret_cast<GuestLibrary*>(hostBytes);
+        std::array<unsigned char, 4> before{};
+        std::memcpy(before.data(), hostBytes, before.size());
+        Require(FaultsAs("FT_Open_Face", [&] { FT_Open_Face_nid_postfix(handle, &memory, 0, nullptr); }));
+        Require(std::memcmp(before.data(), hostBytes, before.size()) == 0);
+        AllowFollowingPage(guarded.At<unsigned char>(1));
+        std::memcpy(hostBytes, &library.host, sizeof(library.host));
+        Require(FT_Open_Face_nid_postfix(handle, &memory, 0, nullptr) == FT_Err_Invalid_Argument);
+    }
 }
 
 static void CheckUnsupportedOpen(GuestLibrary& library, const std::vector<unsigned char>& font) {
@@ -115,6 +180,77 @@ static void CheckOpenParameters(GuestLibrary& library, FT_Library native) {
     invalid.num_params = -1;
     Require(FT_Open_Face_nid_postfix(&library, &invalid, 0, &face) == FT_Err_Invalid_Argument);
     Require(!face && errno == 71);
+}
+
+struct SeekScript {
+    int seeks = 0;
+    int reads = 0;
+    int rejected = -1;
+    std::uint64_t failure = 1;
+};
+
+static std::uint64_t ScriptedRead(SeekScript& script, const unsigned char* data, std::uint64_t size, std::uint64_t offset, unsigned char* output, std::uint64_t count) {
+    if (!count) return script.seeks++ == script.rejected ? script.failure : 0;
+    ++script.reads;
+    if (offset >= size) return 0;
+    const auto length = std::min(count, size - offset);
+    std::memcpy(output, data + offset, static_cast<std::size_t>(length));
+    return length;
+}
+
+static std::uint64_t APS5_VABI GuestScriptedRead(GuestStreamRec* stream, std::uint64_t offset, unsigned char* output, std::uint64_t count) {
+    return ScriptedRead(*static_cast<SeekScript*>(stream->descriptor), static_cast<const unsigned char*>(stream->pathname), stream->size, offset, output, count);
+}
+
+static unsigned long NativeScriptedRead(FT_Stream stream, unsigned long offset, unsigned char* output, unsigned long count) {
+    return static_cast<unsigned long>(ScriptedRead(*static_cast<SeekScript*>(stream->descriptor.pointer), static_cast<const unsigned char*>(stream->pathname.pointer),
+                                                   stream->size, offset, output, count));
+}
+
+static bool OpensWithSameSeekResult(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font, int rejected, std::uint64_t failure, int& seeks) {
+    SeekScript guestScript{0, 0, rejected, failure};
+    SeekScript nativeScript{0, 0, rejected, 1};
+    GuestStreamRec guestStream{};
+    guestStream.size = font.size();
+    guestStream.descriptor = &guestScript;
+    guestStream.pathname = const_cast<unsigned char*>(font.data());
+    guestStream.read = GuestScriptedRead;
+    FT_StreamRec nativeStream{};
+    nativeStream.size = static_cast<unsigned long>(font.size());
+    nativeStream.descriptor.pointer = &nativeScript;
+    nativeStream.pathname.pointer = const_cast<unsigned char*>(font.data());
+    nativeStream.read = NativeScriptedRead;
+    GuestOpenArgs guestArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &guestStream, nullptr, 0, nullptr};
+    FT_Open_Args nativeArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &nativeStream, nullptr, 0, nullptr};
+    GuestFaceRec* face = nullptr;
+    FT_Face expected = nullptr;
+    const FT_Error error = FT_Open_Face(native, &nativeArgs, 0, &expected);
+    Require(FT_Open_Face_nid_postfix(&library, &guestArgs, 0, &face) == error);
+    Require((face != nullptr) == (expected != nullptr) && (error == 0) == (face != nullptr));
+    if (face) {
+        SameFace(face, expected, true);
+        const FT_Error loadError = FT_Load_Glyph(expected, 1, FT_LOAD_NO_SCALE);
+        Require(rejected >= 0 || loadError == 0);
+        Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == loadError);
+        Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
+    }
+    Require(guestScript.seeks == nativeScript.seeks && guestScript.reads == nativeScript.reads && guestScript.reads > 0);
+    seeks = nativeScript.seeks;
+    return error == 0;
+}
+
+static void CheckStreamSeeks(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font) {
+    int total = 0;
+    Require(OpensWithSameSeekResult(library, native, font, -1, 1, total) && total > 0);
+    for (const std::uint64_t failure : {std::uint64_t{1}, std::uint64_t{1} << 32, ~std::uint64_t{0}}) {
+        int openFailures = 0;
+        for (int rejected = 0; rejected < total; ++rejected) {
+            int seeks = 0;
+            if (!OpensWithSameSeekResult(library, native, font, rejected, failure, seeks)) ++openFailures;
+            Require(seeks > rejected);
+        }
+        Require(openFailures > 0);
+    }
 }
 
 int main() {
@@ -230,6 +366,7 @@ int main() {
     }
     Require(faulted && errno == 71 && face == nullptr);
     Require(FT_Open_Face_nid_postfix(nullptr, &memory, 0, &face) == FT_Open_Face(nullptr, &nativeMemory, 0, &expected));
+    CheckLibraryPointers(library, memory);
     const FT_Long maskedIndex = static_cast<FT_Long>(0x80000000ll);
     GuestFaceRec* masked = nullptr;
     FT_Face nativeMasked = nullptr;
@@ -239,6 +376,7 @@ int main() {
 
     CheckOpenParameters(library, native);
     CheckUnsupportedOpen(library, font);
+    CheckStreamSeeks(library, native, font);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);

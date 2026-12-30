@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <span>
 #include <unordered_map>
@@ -96,6 +97,7 @@ public:
     [[nodiscard]] std::size_t Size() const { return _size; }
     [[nodiscard]] std::uint64_t Done() const { return _stamp; }
     [[nodiscard]] std::uint64_t Visiting() const { return _stamp + 1u; }
+    [[nodiscard]] std::uint64_t Failed() const { return _stamp + 2u; }
 
 private:
     std::vector<Slot>* _array = nullptr;
@@ -207,10 +209,28 @@ public:
     void SetDescriptorBytes(std::size_t bytes) { _descriptorBytes = bytes; }
 
 private:
+    struct FailedReads {
+        std::uint64_t cycles = 0;
+        std::uint64_t refused = 0;
+        std::uint64_t inaccessible = 0;
+        void Add(const FailedReads& after, const FailedReads& before) {
+            cycles += after.cycles - before.cycles;
+            refused += after.refused - before.refused;
+            inaccessible += after.inaccessible - before.inaccessible;
+        }
+    };
+    struct Failure {
+        std::optional<std::uint64_t> refusedWalk;
+        InaccessibleRead inaccessible;
+    };
+
     static bool MayEvaluate(const IrResourcePlan& program, IrValue* value, const IrValue* activeMask, std::unordered_set<const IrValue*>& firstLanes);
     static float Float32(std::uint64_t bits);
     static std::uint64_t Float32Bits(float value);
 
+    std::uint64_t RecordFailure(const FailedReads& before);
+    bool FailsAgain(std::uint64_t recorded);
+    void NoteInaccessible(const InaccessibleRead& read);
     bool Arg(const TNode& inst, std::size_t index, std::uint64_t& result);
     bool EvaluatePhi(const TNode& inst, std::uint64_t& result);
     bool EvaluateExtract(const TNode& inst, std::uint64_t& result);
@@ -229,6 +249,9 @@ private:
     std::uint32_t* _nullRoots = nullptr;
     std::uint32_t _addressDepth = 0;
     std::size_t _descriptorBytes = 0;
+    std::uint64_t _walk = 0;
+    FailedReads _failed;
+    std::vector<Failure> _failures;
     EvaluatedValues _cache;
     std::vector<const void*> _visiting;
     DenseValues _dense;

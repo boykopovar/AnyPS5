@@ -1,5 +1,6 @@
 #include "prx/libSceJsc/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using namespace Jsc::WtfAbi;
 
@@ -155,6 +162,43 @@ void TestCapacity() {
     Require(large.values[1000] == 2001 && large.values[1001] == 2001);
 }
 
+std::uintptr_t g_watchedStart = 0;
+std::size_t g_watchedBytes = 0;
+std::size_t g_watchedTotal = 0;
+
+void CountReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (address >= g_watchedStart && address < g_watchedStart + g_watchedBytes) g_watchedTotal += bytes;
+}
+
+void TestChunkCopies() {
+    std::string text;
+    for (unsigned index = 0; index < 5000; ++index) text += "x\n";
+    StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), StringImplFlag8Bit};
+    BorrowedString string{&impl};
+    SizeVector vector = Garbage();
+    g_watchedStart = reinterpret_cast<std::uintptr_t>(impl.data);
+    g_watchedBytes = text.size();
+    g_watchedTotal = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&CountReadHook);
+    const bool completed = _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string.value) == &vector;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(completed);
+    Require(g_watchedTotal == text.size());
+    TestDeallocate(vector.buffer);
+}
+
+void TestChunkBoundary() {
+    std::string text(4098, 'a');
+    text[4096] = '\n';
+    text[4097] = 'b';
+    StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), StringImplFlag8Bit};
+    BorrowedString string{&impl};
+    SizeVector vector = Garbage();
+    Require(_ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string.value) == &vector);
+    Require(vector.size == 3 && vector.buffer[0] == 4097 && vector.buffer[1] == 4098 && vector.buffer[2] == 4098);
+    TestDeallocate(vector.buffer);
+}
+
 void TestFailures() {
     const std::string text = "a\nb";
     StringImpl impl{2, 3, text.data(), StringImplFlag8Bit};
@@ -167,6 +211,34 @@ void TestFailures() {
     StringImpl missing{2, 3, nullptr, StringImplFlag8Bit};
     BorrowedString missingString{&missing};
     Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &missingString.value); }));
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, reinterpret_cast<const String*>(std::uintptr_t{0x10})); }));
+    StringImpl* const badImplementation = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
+    alignas(String) unsigned char rawString[sizeof(String)]{};
+    std::memcpy(rawString, &badImplementation, sizeof(badImplementation));
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, reinterpret_cast<const String*>(rawString)); }));
+    StringImpl badCharacters{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), StringImplFlag8Bit};
+    BorrowedString badCharactersString{&badCharacters};
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &badCharactersString.value); }));
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xa5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xa5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(reinterpret_cast<SizeVector*>(page), &string.value); }));
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+    Require(vector.buffer == Garbage().buffer && vector.capacity == 77 && vector.size == 99);
 
     const unsigned allocations = allocateCalls;
     failNext = true;
@@ -187,6 +259,8 @@ int main() {
     RegisterPersistenceAllocator_nid_no_patch(&allocator);
     TestEndings();
     TestCapacity();
+    TestChunkCopies();
+    TestChunkBoundary();
     TestFailures();
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     Require(liveAllocations.empty());

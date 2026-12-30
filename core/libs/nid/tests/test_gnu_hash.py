@@ -1,5 +1,7 @@
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -99,6 +101,32 @@ class GnuHashTests(unittest.TestCase):
         result, after = patch(PATCHER, image, "empty.so")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(struct.unpack_from("<I", after, HASH_OFFSET)[0], 0)
+
+    def test_gnu_ld_table_without_hashed_symbols_is_supported(self):
+        names = ("sceKernelUsleep", "sceKernelGetProcessTime", "puts")
+        entries = symbols(False)[:1] + [(name, 1, 0, 0, 0) for name in names]
+        image = build_image(entries, False)
+        table = struct.pack("<IIIIQI", 1, 1, 1, 0, 0, 0)
+        image[HASH_OFFSET:HASH_OFFSET + 0x40] = table + bytes(0x40 - len(table))
+        struct.pack_into("<Q", image, SHOFF + 3 * 64 + 32, len(table))
+        for name, arguments in (("exec", ["--exec", "--only-sce"]), ("library", ["libsymbols"])):
+            with self.subTest(mode=name), tempfile.TemporaryDirectory(prefix="anyps5-gnu-hash-") as directory:
+                path = Path(directory) / "imports.elf"
+                path.write_bytes(image)
+                result = subprocess.run([PATCHER, *arguments, str(path)], capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                after = path.read_bytes()
+                renamed = [entry[0] for entry in read_dynsym(after)[1:]]
+                self.assertRegex(renamed[0], r"^[A-Za-z0-9+-]{11}$")
+                self.assertRegex(renamed[1], r"^[A-Za-z0-9+-]{11}$")
+                self.assertEqual(renamed[2], "puts")
+                self.assertEqual(after[HASH_OFFSET:HASH_OFFSET + 0x40], image[HASH_OFFSET:HASH_OFFSET + 0x40])
+
+    def test_empty_buckets_do_not_hide_a_truncated_table(self):
+        image = self.image()
+        struct.pack_into("<4I", image, HASH_OFFSET + 24, 0, 0, 0, 0)
+        struct.pack_into("<Q", image, SHOFF + 3 * 64 + 32, 16 + 8 + 4 * 4)
+        self.reject(image)
 
     def test_version_symbols_follow_reordered_symbols(self):
         image = self.image()

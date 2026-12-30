@@ -1,6 +1,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -332,6 +333,7 @@ static void TestJscContext() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestDoubleToStringConverter();
     TestScriptCallFrame();
     TestScriptCallStack();
