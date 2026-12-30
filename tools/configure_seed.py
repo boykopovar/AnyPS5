@@ -30,7 +30,7 @@ def cache_entry(line, help_text, found):
             key = key[1:]
         else:
             key, _, tail = line.partition(":")
-        if key in found and "=" in tail:
+        if key in found and help_text in ("", found[key][1]) and "=" in tail:
             kind, _, value = tail.partition("=")
             return key, kind, value
         if untyped := QUOTED_UNTYPED_ENTRY.match(line):

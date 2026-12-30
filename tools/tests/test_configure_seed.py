@@ -837,6 +837,21 @@ class ChecksParsingTests(unittest.TestCase):
                              '"A"=PROBE:BOOL=OFF\n', encoding="utf-8")
             self.assertEqual(configure_seed.checks(cache), {"A": ("1", "Test A")})
 
+    def test_quoted_values_do_not_override_checks_with_different_help(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            with self.subTest("typed entry"):
+                cache.write_text('//Test A:B":INTERNAL=path\n"A:B":INTERNAL=path":INTERNAL=TRUE\n'
+                                 '//Result of TRY_COMPILE\n"A:B":INTERNAL=path":mode=1\n', encoding="utf-8")
+                self.assertEqual(configure_seed.checks(cache), {
+                    'A:B":INTERNAL=path': ("TRUE", 'Test A:B":INTERNAL=path'),
+                    "A:B": ('path":mode=1', "Result of TRY_COMPILE"),
+                })
+            with self.subTest("untyped override"):
+                cache.write_text('//Test A\nA:INTERNAL=1\n//Test "A"=manual\n"A"=manual:INTERNAL=TRUE\n'
+                                 '//Test A\n"A"=manual:INTERNAL=1\n', encoding="utf-8")
+                self.assertEqual(configure_seed.checks(cache), {'"A"=manual': ("TRUE", 'Test "A"=manual')})
+
     def test_checks_reads_cache_with_utf8_bom(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"
