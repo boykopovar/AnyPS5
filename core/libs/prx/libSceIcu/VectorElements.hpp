@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace Icu::Elements {
 
@@ -41,6 +42,22 @@ T Get(const T* source, const char* caller) {
 template <typename T>
 void Set(T* destination, const T& value, const char* caller) {
     Store(destination, &value, 1, caller);
+}
+
+template <typename TObject, typename TField>
+auto* Field(TObject* object, TField std::remove_const_t<TObject>::*field, const char* caller) {
+    if (!object) GuestFault_nid_no_patch(caller);
+    return &(object->*field);
+}
+
+template <typename TObject, typename TField>
+TField Get(const TObject* object, TField TObject::*field, const char* caller) {
+    return Get(Field(object, field, caller), caller);
+}
+
+template <typename TObject, typename TField>
+void Set(TObject* object, TField TObject::*field, const std::type_identity_t<TField>& value, const char* caller) {
+    Set(Field(object, field, caller), value, caller);
 }
 
 template <typename TFunction>

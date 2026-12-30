@@ -47,17 +47,17 @@ std::size_t Bytes(std::int32_t capacity) {
 }
 
 std::int32_t ElementOf(const Icu::Vector32* self, std::int32_t index, const char* caller) {
-    return Get(At(Get(&self->elements, caller), index), caller);
+    return Get(At(Get(self, &Icu::Vector32::elements, caller), index), caller);
 }
 
 void Initialize(Icu::Vector32* self, std::int32_t initialCapacity, std::int32_t* status, const char* caller) {
-    const std::int32_t maxCapacity = Get(&self->maxCapacity, caller);
+    const std::int32_t maxCapacity = Get(self, &Icu::Vector32::maxCapacity, caller);
     if (initialCapacity < 1) initialCapacity = DefaultCapacity;
     if (maxCapacity > 0 && maxCapacity < initialCapacity) initialCapacity = maxCapacity;
     if (initialCapacity > MaximumCapacity) initialCapacity = std::min(DefaultCapacity, maxCapacity);
     auto* elements = static_cast<std::int32_t*>(uprv_malloc_nid_postfix(Bytes(initialCapacity)));
-    Set(&self->elements, elements, caller);
-    if (elements) Set(&self->capacity, initialCapacity, caller);
+    Set(self, &Icu::Vector32::elements, elements, caller);
+    if (elements) Set(self, &Icu::Vector32::capacity, initialCapacity, caller);
     else Set(status, MemoryAllocationError, caller);
 }
 
@@ -68,18 +68,18 @@ void Construct(Icu::Vector32* self, std::int32_t initialCapacity, std::int32_t* 
 
 std::int32_t Grow(Icu::Vector32* self, std::int32_t minimumCapacity, const char* caller) {
     if (minimumCapacity < 0) return IllegalArgumentError;
-    const std::int32_t capacity = Get(&self->capacity, caller);
+    const std::int32_t capacity = Get(self, &Icu::Vector32::capacity, caller);
     if (capacity >= minimumCapacity) return 0;
-    const std::int32_t maxCapacity = Get(&self->maxCapacity, caller);
+    const std::int32_t maxCapacity = Get(self, &Icu::Vector32::maxCapacity, caller);
     if (maxCapacity > 0 && minimumCapacity > maxCapacity) return BufferOverflowError;
     if (capacity > (INT32_MAX - 1) / 2) return IllegalArgumentError;
     std::int32_t newCapacity = std::max(capacity * 2, minimumCapacity);
     if (maxCapacity > 0) newCapacity = std::min(newCapacity, maxCapacity);
     if (newCapacity > MaximumCapacity) return IllegalArgumentError;
-    auto* elements = static_cast<std::int32_t*>(uprv_realloc_nid_postfix(Get(&self->elements, caller), Bytes(newCapacity)));
+    auto* elements = static_cast<std::int32_t*>(uprv_realloc_nid_postfix(Get(self, &Icu::Vector32::elements, caller), Bytes(newCapacity)));
     if (!elements) return MemoryAllocationError;
-    Set(&self->elements, elements, caller);
-    Set(&self->capacity, newCapacity, caller);
+    Set(self, &Icu::Vector32::elements, elements, caller);
+    Set(self, &Icu::Vector32::capacity, newCapacity, caller);
     return 0;
 }
 
@@ -91,43 +91,43 @@ bool ExpandCapacity(Icu::Vector32* self, std::int32_t minimumCapacity, std::int3
 }
 
 bool EnsureCapacity(Icu::Vector32* self, std::int32_t minimumCapacity, std::int32_t* status, const char* caller) {
-    if (minimumCapacity >= 0 && Get(&self->capacity, caller) >= minimumCapacity) return true;
+    if (minimumCapacity >= 0 && Get(self, &Icu::Vector32::capacity, caller) >= minimumCapacity) return true;
     return ExpandCapacity(self, minimumCapacity, status, caller);
 }
 
 void Insert(Icu::Vector32* self, std::int32_t element, std::int32_t index, std::int32_t* status, const char* caller) {
-    const std::int32_t count = Get(&self->count, caller);
+    const std::int32_t count = Get(self, &Icu::Vector32::count, caller);
     if (!EnsureCapacity(self, count + 1, status, caller)) return;
-    std::int32_t* const elements = Get(&self->elements, caller);
+    std::int32_t* const elements = Get(self, &Icu::Vector32::elements, caller);
     Move(At(elements, index + 1), At(elements, index), count - index, caller);
     Set(At(elements, index), element, caller);
-    Set(&self->count, count + 1, caller);
+    Set(self, &Icu::Vector32::count, count + 1, caller);
 }
 
 void Resize(Icu::Vector32* self, std::int32_t newSize, const char* caller) {
     if (newSize < 0) return;
-    const std::int32_t count = Get(&self->count, caller);
+    const std::int32_t count = Get(self, &Icu::Vector32::count, caller);
     if (newSize > count) {
         if (Grow(self, newSize, caller)) return;
-        Clear(At(Get(&self->elements, caller), count), static_cast<std::int64_t>(newSize) - count, caller);
+        Clear(At(Get(self, &Icu::Vector32::elements, caller), count), static_cast<std::int64_t>(newSize) - count, caller);
     }
-    Set(&self->count, newSize, caller);
+    Set(self, &Icu::Vector32::count, newSize, caller);
 }
 
 bool Same(const Icu::Vector32* self, const Icu::Vector32* other, const char* caller) {
-    const std::int32_t count = Get(&self->count, caller);
-    if (count != Get(&other->count, caller)) return false;
-    Window<std::int32_t> mine(Get(&self->elements, caller), caller);
-    Window<std::int32_t> theirs(Get(&other->elements, caller), caller);
+    const std::int32_t count = Get(self, &Icu::Vector32::count, caller);
+    if (count != Get(other, &Icu::Vector32::count, caller)) return false;
+    Window<std::int32_t> mine(Get(self, &Icu::Vector32::elements, caller), caller);
+    Window<std::int32_t> theirs(Get(other, &Icu::Vector32::elements, caller), caller);
     for (std::int32_t index = 0; index < count; ++index)
         if (mine[index] != theirs[index]) return false;
     return true;
 }
 
 std::int32_t IndexOf(const Icu::Vector32* self, std::int32_t key, std::int32_t startIndex, const char* caller) {
-    const std::int32_t count = Get(&self->count, caller);
+    const std::int32_t count = Get(self, &Icu::Vector32::count, caller);
     if (startIndex >= count) return -1;
-    Window<std::int32_t> elements(Get(&self->elements, caller), caller);
+    Window<std::int32_t> elements(Get(self, &Icu::Vector32::elements, caller), caller);
     for (std::int32_t index = startIndex; index < count; ++index)
         if (elements[index] == key) return index;
     return -1;
@@ -135,18 +135,18 @@ std::int32_t IndexOf(const Icu::Vector32* self, std::int32_t key, std::int32_t s
 
 void Remove(Icu::Vector32* self, std::int32_t index, const char* caller) {
     if (index < 0) return;
-    const std::int32_t count = Get(&self->count, caller);
+    const std::int32_t count = Get(self, &Icu::Vector32::count, caller);
     if (index < count - 1) {
-        std::int32_t* const elements = Get(&self->elements, caller);
+        std::int32_t* const elements = Get(self, &Icu::Vector32::elements, caller);
         Move(At(elements, index), At(elements, index + 1), count - 1 - index, caller);
     }
-    Set(&self->count, count - 1, caller);
+    Set(self, &Icu::Vector32::count, count - 1, caller);
 }
 
 void Destroy(Icu::Vector32* self, const char* caller) {
-    Set(&self->vtable, static_cast<const void* const*>(VectorTable().slots), caller);
-    uprv_free_nid_postfix(Get(&self->elements, caller));
-    Set(&self->elements, static_cast<std::int32_t*>(nullptr), caller);
+    Set(self, &Icu::Vector32::vtable, static_cast<const void* const*>(VectorTable().slots), caller);
+    uprv_free_nid_postfix(Get(self, &Icu::Vector32::elements, caller));
+    Set(self, &Icu::Vector32::elements, static_cast<std::int32_t*>(nullptr), caller);
 }
 
 }
@@ -196,10 +196,10 @@ void* APS5_VABI _ZNK6icu_689UVector3217getDynamicClassIDEv_nid_postfix(const Icu
 }
 
 void APS5_VABI _ZN6icu_689UVector326assignERKS0_R10UErrorCode_nid_postfix(Icu::Vector32* self, const Icu::Vector32* other, std::int32_t* status) {
-    const std::int32_t count = Get(&other->count, __func__);
+    const std::int32_t count = Get(other, &Icu::Vector32::count, __func__);
     if (!EnsureCapacity(self, count, status, __func__)) return;
     Resize(self, count, __func__);
-    Move(Get(&self->elements, __func__), Get(&other->elements, __func__), count, __func__);
+    Move(Get(self, &Icu::Vector32::elements, __func__), Get(other, &Icu::Vector32::elements, __func__), count, __func__);
 }
 
 std::int8_t APS5_VABI _ZN6icu_689UVector32eqERKS0__nid_postfix(Icu::Vector32* self, const Icu::Vector32* other) {
@@ -215,23 +215,23 @@ std::int8_t APS5_VABI _ZNK6icu_689UVector326equalsERKS0__nid_postfix(const Icu::
 }
 
 void APS5_VABI _ZN6icu_689UVector3212setElementAtEii_nid_postfix(Icu::Vector32* self, std::int32_t element, std::int32_t index) {
-    if (index < 0 || index >= Get(&self->count, __func__)) return;
-    Set(At(Get(&self->elements, __func__), index), element, __func__);
+    if (index < 0 || index >= Get(self, &Icu::Vector32::count, __func__)) return;
+    Set(At(Get(self, &Icu::Vector32::elements, __func__), index), element, __func__);
 }
 
 void APS5_VABI _ZN6icu_689UVector3215insertElementAtEiiR10UErrorCode_nid_postfix(Icu::Vector32* self, std::int32_t element, std::int32_t index,
                                                                                   std::int32_t* status) {
-    if (index < 0 || index > Get(&self->count, __func__)) return;
+    if (index < 0 || index > Get(self, &Icu::Vector32::count, __func__)) return;
     Insert(self, element, index, status, __func__);
 }
 
 std::int32_t APS5_VABI _ZN6icu_689UVector324pushEiR10UErrorCode_nid_postfix(Icu::Vector32* self, std::int32_t element, std::int32_t* status) {
-    Insert(self, element, Get(&self->count, __func__), status, __func__);
+    Insert(self, element, Get(self, &Icu::Vector32::count, __func__), status, __func__);
     return element;
 }
 
 std::int32_t APS5_VABI _ZNK6icu_689UVector3212lastElementiEv_nid_postfix(const Icu::Vector32* self) {
-    const std::int32_t count = Get(&self->count, __func__);
+    const std::int32_t count = Get(self, &Icu::Vector32::count, __func__);
     return count > 0 ? ElementOf(self, count - 1, __func__) : 0;
 }
 
@@ -240,14 +240,14 @@ std::int32_t APS5_VABI _ZNK6icu_689UVector327indexOfEii_nid_postfix(const Icu::V
 }
 
 std::int8_t APS5_VABI _ZNK6icu_689UVector3211containsAllERKS0__nid_postfix(const Icu::Vector32* self, const Icu::Vector32* other) {
-    const std::int32_t count = Get(&other->count, __func__);
+    const std::int32_t count = Get(other, &Icu::Vector32::count, __func__);
     for (std::int32_t index = 0; index < count; ++index)
         if (IndexOf(self, ElementOf(other, index, __func__), 0, __func__) < 0) return 0;
     return 1;
 }
 
 std::int8_t APS5_VABI _ZNK6icu_689UVector3212containsNoneERKS0__nid_postfix(const Icu::Vector32* self, const Icu::Vector32* other) {
-    const std::int32_t count = Get(&other->count, __func__);
+    const std::int32_t count = Get(other, &Icu::Vector32::count, __func__);
     for (std::int32_t index = 0; index < count; ++index)
         if (IndexOf(self, ElementOf(other, index, __func__), 0, __func__) >= 0) return 0;
     return 1;
@@ -255,7 +255,7 @@ std::int8_t APS5_VABI _ZNK6icu_689UVector3212containsNoneERKS0__nid_postfix(cons
 
 std::int8_t APS5_VABI _ZN6icu_689UVector329removeAllERKS0__nid_postfix(Icu::Vector32* self, const Icu::Vector32* other) {
     std::int8_t changed = 0;
-    for (std::int32_t index = 0; index < Get(&other->count, __func__); ++index) {
+    for (std::int32_t index = 0; index < Get(other, &Icu::Vector32::count, __func__); ++index) {
         const std::int32_t found = IndexOf(self, ElementOf(other, index, __func__), 0, __func__);
         if (found < 0) continue;
         Remove(self, found, __func__);
@@ -266,7 +266,7 @@ std::int8_t APS5_VABI _ZN6icu_689UVector329removeAllERKS0__nid_postfix(Icu::Vect
 
 std::int8_t APS5_VABI _ZN6icu_689UVector329retainAllERKS0__nid_postfix(Icu::Vector32* self, const Icu::Vector32* other) {
     std::int8_t changed = 0;
-    for (std::int32_t index = Get(&self->count, __func__) - 1; index >= 0; --index) {
+    for (std::int32_t index = Get(self, &Icu::Vector32::count, __func__) - 1; index >= 0; --index) {
         if (IndexOf(other, ElementOf(self, index, __func__), 0, __func__) >= 0) continue;
         Remove(self, index, __func__);
         changed = 1;
@@ -279,15 +279,15 @@ void APS5_VABI _ZN6icu_689UVector3215removeElementAtEi_nid_postfix(Icu::Vector32
 }
 
 void APS5_VABI _ZN6icu_689UVector3217removeAllElementsEv_nid_postfix(Icu::Vector32* self) {
-    Set(&self->count, 0, __func__);
+    Set(self, &Icu::Vector32::count, 0, __func__);
 }
 
 std::int32_t APS5_VABI _ZNK6icu_689UVector324sizeEv_nid_postfix(const Icu::Vector32* self) {
-    return Get(&self->count, __func__);
+    return Get(self, &Icu::Vector32::count, __func__);
 }
 
 std::int8_t APS5_VABI _ZNK6icu_689UVector325emptyEv_nid_postfix(const Icu::Vector32* self) {
-    return Get(&self->count, __func__) == 0;
+    return Get(self, &Icu::Vector32::count, __func__) == 0;
 }
 
 std::int8_t APS5_VABI _ZN6icu_689UVector3214ensureCapacityEiR10UErrorCode_nid_postfix(Icu::Vector32* self, std::int32_t minimumCapacity,
@@ -303,13 +303,13 @@ std::int8_t APS5_VABI _ZN6icu_689UVector3214expandCapacityEiR10UErrorCode_nid_po
 void APS5_VABI _ZN6icu_689UVector3214setMaxCapacityEi_nid_postfix(Icu::Vector32* self, std::int32_t limit) {
     limit = std::max(limit, 0);
     if (limit > MaximumCapacity) return;
-    Set(&self->maxCapacity, limit, __func__);
-    if (limit == 0 || Get(&self->capacity, __func__) <= limit) return;
-    auto* elements = static_cast<std::int32_t*>(uprv_realloc_nid_postfix(Get(&self->elements, __func__), Bytes(limit)));
+    Set(self, &Icu::Vector32::maxCapacity, limit, __func__);
+    if (limit == 0 || Get(self, &Icu::Vector32::capacity, __func__) <= limit) return;
+    auto* elements = static_cast<std::int32_t*>(uprv_realloc_nid_postfix(Get(self, &Icu::Vector32::elements, __func__), Bytes(limit)));
     if (!elements) return;
-    Set(&self->elements, elements, __func__);
-    Set(&self->capacity, limit, __func__);
-    if (Get(&self->count, __func__) > limit) Set(&self->count, limit, __func__);
+    Set(self, &Icu::Vector32::elements, elements, __func__);
+    Set(self, &Icu::Vector32::capacity, limit, __func__);
+    if (Get(self, &Icu::Vector32::count, __func__) > limit) Set(self, &Icu::Vector32::count, limit, __func__);
 }
 
 void APS5_VABI _ZN6icu_689UVector327setSizeEi_nid_postfix(Icu::Vector32* self, std::int32_t newSize) {
@@ -318,7 +318,7 @@ void APS5_VABI _ZN6icu_689UVector327setSizeEi_nid_postfix(Icu::Vector32* self, s
 
 void APS5_VABI _ZN6icu_689UVector3212sortedInsertEiR10UErrorCode_nid_postfix(Icu::Vector32* self, std::int32_t element, std::int32_t* status) {
     std::int32_t low = 0;
-    std::int32_t high = Get(&self->count, __func__);
+    std::int32_t high = Get(self, &Icu::Vector32::count, __func__);
     while (low != high) {
         const std::int32_t probe = (low + high) / 2;
         if (ElementOf(self, probe, __func__) > element) high = probe;
