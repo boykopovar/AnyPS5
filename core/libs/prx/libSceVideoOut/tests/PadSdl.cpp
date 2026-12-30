@@ -8,6 +8,7 @@
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "tests/VideoOutTestEnvironment.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -16,7 +17,9 @@
 #include <filesystem>
 #include <fstream>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #undef main
@@ -1011,9 +1014,61 @@ void MuteButtonMutesTheMicrophone(PadInput& padInput, DisplayWindow& window, con
     disconnect(device);
 }
 
+int MouseTouchRelease() {
+    VideoOutTestEnvironment environment;
+    const bool displayRequired = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        Require(!displayRequired);
+        std::printf("skipped, no display: %s\n", SDL_GetError());
+        return 77;
+    }
+    DisplayWindow window;
+    try {
+        window.Ensure(960, 540);
+    } catch (const std::runtime_error& error) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        if (displayRequired) throw;
+        std::printf("skipped, no display or Vulkan device: %s\n", error.what());
+        return 77;
+    }
+    int height = 0;
+    SDL_GetWindowSize(window.Handle(), nullptr, &height);
+    Require(height > 1);
+    Pad::Initialize();
+    {
+        PadInput input;
+        std::array<PadData, 8> samples{};
+        input.Update(window);
+        Pad::Read(samples.data(), 8, 0);
+        SDL_Event button{};
+        button.type = SDL_MOUSEBUTTONDOWN;
+        button.button.button = SDL_BUTTON_LEFT;
+        input.HandleEvent(button, window);
+        SDL_Event move{};
+        move.type = SDL_MOUSEMOTION;
+        move.motion.y = height / 2;
+        input.HandleEvent(move, window);
+        move.motion.y = height - 1;
+        input.HandleEvent(move, window);
+        button.type = SDL_MOUSEBUTTONUP;
+        button.button.y = move.motion.y;
+        input.HandleEvent(button, window);
+        input.Update(window);
+        Require(Pad::Read(samples.data(), 8, 0) == 3);
+        Require(samples[0].touch_data_touch_num == 1 && samples[0].touch_data_touch0_y == 0);
+        Require(samples[1].touch_data_touch_num == 1 && samples[1].touch_data_touch0_y == (height - 1) * kTouchPadHeight / height);
+        Require(samples[1].touch_data_touch0_id == samples[0].touch_data_touch0_id);
+        Require(samples[2].touch_data_touch_num == 0 && Pad::ReadState(0).touch_data_touch_num == 0);
+    }
+    window.Destroy();
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return 0;
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "touch-release") return MouseTouchRelease();
     ConfiguredControllerUsesItsPlayerSlot();
     AutomaticControllersSkipReservedPlayerSlots();
     ConnectedSerialCannotClaimAnotherPlayerSlot();
