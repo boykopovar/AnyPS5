@@ -29,6 +29,8 @@ static_assert(offsetof(UnicodeString, heap.length) == 12);
 static_assert(offsetof(UnicodeString, heap.capacity) == 16);
 static_assert(offsetof(UnicodeString, heap.array) == 24);
 
+std::int32_t AddToStringReferenceCount(char16_t* array, std::int32_t delta, const char* function);
+
 }
 
 extern "C" {

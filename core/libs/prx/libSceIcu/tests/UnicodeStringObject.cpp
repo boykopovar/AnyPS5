@@ -5,6 +5,7 @@
 #include "unicode/ustring.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define STRING(name) _ZN6icu_6813UnicodeString##name##_nid_postfix
@@ -25,7 +27,7 @@ using Guest = Icu::UnicodeString;
 
 constexpr std::int32_t MaxLength = std::numeric_limits<std::int32_t>::max();
 int currentStep = -1;
-std::size_t liveBlocks = 0;
+std::atomic<std::size_t> liveBlocks = 0;
 bool failAllocations = false;
 
 void Require(bool value, std::source_location location = std::source_location::current()) {
@@ -342,12 +344,36 @@ void CheckStorage() {
     Require(STRING(8doAppendERKS0_ii)(&second, &first, 0, MaxLength) == &second);
     STRING(7replaceEiiDs)(&first, 0, 0, u'y');
     Require(Length(first) == 101);
-    Require(STRING(8allocateEi)(&second, 5000) == 0 || (second.stack.flags & 1) != 0);
+    Require(STRING(8allocateEi)(&second, 5000) == 0 && (second.stack.flags & 1) != 0);
+    Guest letters, needle, replacement;
+    STRING(C1EPKDs)(&letters, u"abcabcabcabcabcabcabcabc");
+    STRING(C1EPKDs)(&needle, u"b");
+    STRING(C1EPKDs)(&replacement, u"0123456789");
+    STRING(14findAndReplaceERKS0_S2_)(&letters, &needle, &replacement);
+    Require((letters.stack.flags & 1) != 0);
     failAllocations = false;
     std::int32_t index = 500;
     CONST_STRING(8pinIndexERi)(&first, &index);
     Require(index == 101 && CONST_STRING(8doEqualsERKS0_i)(&first, &first, 101) == 1);
     STRING(D1Ev)(&first);
+}
+
+void CheckThreads() {
+    Guest shared;
+    STRING(C1Eiii)(&shared, 100, u'x', 100);
+    std::vector<std::thread> threads;
+    for (int count = 0; count < 4; ++count) {
+        threads.emplace_back([&] {
+            for (int round = 0; round < 5000; ++round) {
+                Guest copy;
+                STRING(C1ERKS0_)(&copy, &shared);
+                STRING(D1Ev)(&copy);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Require(CONST_STRING(8refCountEv)(&shared) == 1);
+    STRING(D1Ev)(&shared);
 }
 
 template<typename Call>
@@ -388,6 +414,7 @@ int main() {
     CheckConstructors();
     currentStep = -1;
     Require(liveBlocks == 0);
+    CheckThreads();
     CheckStorage();
     CheckFaults();
     std::printf("ICU UnicodeString checks passed\n");

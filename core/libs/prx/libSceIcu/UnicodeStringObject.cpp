@@ -55,6 +55,13 @@
 #include <string_view>
 #include <utility>
 
+std::int32_t Icu::AddToStringReferenceCount(char16_t* array, std::int32_t delta, const char* function) {
+    auto* const count = reinterpret_cast<std::int32_t*>(array) - 1;
+    const GuestArena::HostWrite guard(count, sizeof(*count));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(count, sizeof(*count))) GuestFault_nid_no_patch(function);
+    return std::atomic_ref<std::int32_t>(*count).fetch_add(delta, std::memory_order_acq_rel) + delta;
+}
+
 namespace {
 
 constexpr std::int32_t IsBogus = 1;
@@ -117,13 +124,6 @@ std::basic_string<Unit> ReadText(const Unit* source, std::int32_t length, const 
     return length < 0 ? ReadTerminated(source, function) : Read(source, length, function);
 }
 
-std::int32_t AddToCount(char16_t* array, std::int32_t delta, const char* function) {
-    auto* const count = reinterpret_cast<std::int32_t*>(array) - 1;
-    const GuestArena::HostWrite guard(count, sizeof(*count));
-    if (!guard.Open() || !GuestWritable_nid_no_patch(count, sizeof(*count))) GuestFault_nid_no_patch(function);
-    return std::atomic_ref<std::int32_t>(*count).fetch_add(delta, std::memory_order_acq_rel) + delta;
-}
-
 std::int32_t GrowCapacity(std::int32_t length) {
     const auto growth = (length >> 2) + 128;
     return growth <= MaxCapacity - length ? length + growth : MaxCapacity;
@@ -181,8 +181,8 @@ public:
         else Write(object.heap.array + start, units, function);
     }
 
-    std::int32_t AddRef() const { return AddToCount(object.heap.array, 1, function); }
-    std::int32_t RemoveRef() const { return AddToCount(object.heap.array, -1, function); }
+    std::int32_t AddRef() const { return Icu::AddToStringReferenceCount(object.heap.array, 1, function); }
+    std::int32_t RemoveRef() const { return Icu::AddToStringReferenceCount(object.heap.array, -1, function); }
     std::int32_t RefCount() const { return Get(reinterpret_cast<const std::int32_t*>(object.heap.array) - 1, function); }
 
     void PinIndex(std::int32_t& index) const { index = std::clamp(index, 0, Length()); }
@@ -254,7 +254,7 @@ public:
         const auto kept = (std::min)(static_cast<std::int32_t>(content.size()), Capacity());
         Store(0, std::u16string_view(content).substr(0, static_cast<std::size_t>(kept)));
         SetLength(kept);
-        if ((flags & RefCounted) != 0 && AddToCount(before.heap.array, -1, function) == 0) {
+        if ((flags & RefCounted) != 0 && Icu::AddToStringReferenceCount(before.heap.array, -1, function) == 0) {
             if (unused == nullptr) Free(before.heap.array);
             else *unused = before.heap.array;
         }
@@ -669,6 +669,7 @@ void FindAndReplace(Icu::UnicodeString* self, std::int32_t start, std::int32_t l
         const auto position = start + static_cast<std::int32_t>(match - units.data());
         if (newText == self) string.Replace(position, oldLength, string, newStart, newLength);
         else string.Replace(position, oldLength, newString, newStart, newLength);
+        if (string.Bogus()) break;
         length -= position + oldLength - start;
         start = position + newLength;
     }
@@ -786,7 +787,7 @@ void APS5_VABI _ZN6icu_6813UnicodeString10setToBogusEv_nid_postfix(Icu::UnicodeS
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString12fastCopyFromERKS0__nid_postfix(Icu::UnicodeString* self, const Icu::UnicodeString* text) {
-    return Modify(self, __func__, [&](String& string) { string.CopyFrom(String(text, __func__), true); });
+    return Modify(self, __func__, [&](String& string) { string.CopyFrom(String(text, string.function), true); });
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeString12releaseArrayEv_nid_postfix(Icu::UnicodeString* self) {
@@ -834,7 +835,7 @@ const char16_t* APS5_VABI _ZN6icu_6813UnicodeString19getTerminatedBufferEv_nid_p
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeString20handleReplaceBetweenEiiRKS0__nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t limit, const Icu::UnicodeString* text) {
-    Modify(self, __func__, [&](String& string) { const String other(text, __func__); string.Replace(start, limit - start, other, 0, other.Length()); });
+    Modify(self, __func__, [&](String& string) { const String other(text, string.function); string.Replace(start, limit - start, other, 0, other.Length()); });
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeString4copyEiii_nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t limit, std::int32_t destination) {
@@ -870,7 +871,7 @@ Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString5setToEPDsii_nid_postfix(
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString5setToEaNS_14ConstChar16PtrEi_nid_postfix(Icu::UnicodeString* self, std::int8_t terminated, const char16_t* const* pointer, std::int32_t length) {
     return Modify(self, __func__, [&](String& string) {
         if (string.Open()) return;
-        const auto* const text = Get(pointer, __func__);
+        const auto* const text = Get(pointer, string.function);
         if (text == nullptr) {
             string.ReleaseArray();
             return string.SetEmpty();
@@ -905,11 +906,11 @@ Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeStringpLEi_nid_postfix(Icu::Uni
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString6appendERKS0_ii_nid_postfix(Icu::UnicodeString* self, const Icu::UnicodeString* text, std::int32_t textStart, std::int32_t textLength) {
-    return Modify(self, __func__, [&](String& string) { string.Append(String(text, __func__), textStart, textLength); });
+    return Modify(self, __func__, [&](String& string) { string.Append(String(text, string.function), textStart, textLength); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString8doAppendERKS0_ii_nid_postfix(Icu::UnicodeString* self, const Icu::UnicodeString* text, std::int32_t textStart, std::int32_t textLength) {
-    return Modify(self, __func__, [&](String& string) { string.Append(String(text, __func__), textStart, textLength); });
+    return Modify(self, __func__, [&](String& string) { string.Append(String(text, string.function), textStart, textLength); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString8doAppendEPKDsii_nid_postfix(Icu::UnicodeString* self, const char16_t* text, std::int32_t textStart, std::int32_t textLength) {
@@ -937,7 +938,7 @@ Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString7replaceEiii_nid_postfix(
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString7replaceEiiRKS0__nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t length, const Icu::UnicodeString* text) {
-    return Modify(self, __func__, [&](String& string) { const String other(text, __func__); string.Replace(start, length, other, 0, other.Length()); });
+    return Modify(self, __func__, [&](String& string) { const String other(text, string.function); string.Replace(start, length, other, 0, other.Length()); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString7replaceEiiPKDsii_nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t length, const char16_t* text, std::int32_t textStart, std::int32_t textLength) {
@@ -949,11 +950,11 @@ Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString9doReplaceEiiPKDsii_nid_p
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString7replaceEiiRKS0_ii_nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t length, const Icu::UnicodeString* text, std::int32_t textStart, std::int32_t textLength) {
-    return Modify(self, __func__, [&](String& string) { string.Replace(start, length, String(text, __func__), textStart, textLength); });
+    return Modify(self, __func__, [&](String& string) { string.Replace(start, length, String(text, string.function), textStart, textLength); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString9doReplaceEiiRKS0_ii_nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t length, const Icu::UnicodeString* text, std::int32_t textStart, std::int32_t textLength) {
-    return Modify(self, __func__, [&](String& string) { string.Replace(start, length, String(text, __func__), textStart, textLength); });
+    return Modify(self, __func__, [&](String& string) { string.Replace(start, length, String(text, string.function), textStart, textLength); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString7reverseEii_nid_postfix(Icu::UnicodeString* self, std::int32_t start, std::int32_t length) {
@@ -976,11 +977,11 @@ std::int8_t APS5_VABI _ZN6icu_6813UnicodeString8allocateEi_nid_postfix(Icu::Unic
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeString8copyFromERKS0_a_nid_postfix(Icu::UnicodeString* self, const Icu::UnicodeString* text, std::int8_t fast) {
-    return Modify(self, __func__, [&](String& string) { string.CopyFrom(String(text, __func__), fast != 0); });
+    return Modify(self, __func__, [&](String& string) { string.CopyFrom(String(text, string.function), fast != 0); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeStringaSERKS0__nid_postfix(Icu::UnicodeString* self, const Icu::UnicodeString* text) {
-    return Modify(self, __func__, [&](String& string) { string.CopyFrom(String(text, __func__)); });
+    return Modify(self, __func__, [&](String& string) { string.CopyFrom(String(text, string.function)); });
 }
 
 Icu::UnicodeString* APS5_VABI _ZN6icu_6813UnicodeStringaSEOS0__nid_postfix(Icu::UnicodeString* self, Icu::UnicodeString* source) {
@@ -1083,7 +1084,7 @@ void APS5_VABI _ZN6icu_6813UnicodeStringC1EPKciNS0_10EInvariantE_nid_postfix(voi
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeStringC1ERKS0__nid_postfix(void* self, const Icu::UnicodeString* text) {
-    Create(self, __func__, [&](String& string) { string.CopyFrom(String(text, __func__)); });
+    Create(self, __func__, [&](String& string) { string.CopyFrom(String(text, string.function)); });
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeStringC1ERKS0_i_nid_postfix(void* self, const Icu::UnicodeString* text, std::int32_t start) {
@@ -1139,7 +1140,7 @@ void APS5_VABI _ZN6icu_6813UnicodeStringC2EPKciNS0_10EInvariantE_nid_postfix(voi
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeStringC2ERKS0__nid_postfix(void* self, const Icu::UnicodeString* text) {
-    Create(self, __func__, [&](String& string) { string.CopyFrom(String(text, __func__)); });
+    Create(self, __func__, [&](String& string) { string.CopyFrom(String(text, string.function)); });
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeStringC2ERKS0_i_nid_postfix(void* self, const Icu::UnicodeString* text, std::int32_t start) {
@@ -1257,7 +1258,7 @@ std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString23doCompareCodePointOrderEiiPKDs
 void* APS5_VABI _ZNK6icu_6813UnicodeString5cloneEv_nid_postfix(const Icu::UnicodeString* self) {
     auto* const memory = _ZN6icu_687UMemorynwEm_nid_postfix(sizeof(Icu::UnicodeString));
     if (memory == nullptr) return nullptr;
-    return Create(memory, __func__, [&](String& string) { string.CopyFrom(String(self, __func__)); });
+    return Create(memory, __func__, [&](String& string) { string.CopyFrom(String(self, string.function)); });
 }
 
 void APS5_VABI _ZNK6icu_6813UnicodeString6toUTF8ERNS_8ByteSinkE_nid_postfix(const Icu::UnicodeString* self, Icu::LocaleByteSink* sink) {

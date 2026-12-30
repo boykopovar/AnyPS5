@@ -241,10 +241,7 @@ void ReleaseGuestUnicodeString(GuestUnicodeString& str, const char* caller) {
     if (!(flags & RefCounted)) return;
     auto* array = Field<char16_t*>(str, ArrayOffset);
     if (!array) return;
-    auto* refCount = reinterpret_cast<std::int32_t*>(array) - 1;
-    const auto refs = Load<std::int32_t>(refCount, caller) - 1;
-    Store(refCount, refs, caller);
-    if (refs == 0) uprv_free_nid_postfix(refCount);
+    if (Icu::AddToStringReferenceCount(array, -1, caller) == 0) uprv_free_nid_postfix(reinterpret_cast<std::int32_t*>(array) - 1);
 }
 
 void DestroyGuestUnicodeString(void* self, const char* caller) {

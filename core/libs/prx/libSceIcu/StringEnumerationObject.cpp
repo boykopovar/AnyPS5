@@ -251,15 +251,11 @@ std::int32_t RefCount(const StringField& string, const char* caller) {
 }
 
 void AddRef(const StringField& string, const char* caller) {
-    std::int32_t* count = ReferenceCount(Array(string));
-    Write(count, Read<std::int32_t>(count, caller) + 1, caller);
+    static_cast<void>(Icu::AddToStringReferenceCount(Array(string), 1, caller));
 }
 
 std::int32_t RemoveRef(char16_t* array, const char* caller) {
-    std::int32_t* count = ReferenceCount(array);
-    const std::int32_t references = Read<std::int32_t>(count, caller) - 1;
-    Write(count, references, caller);
-    return references;
+    return Icu::AddToStringReferenceCount(array, -1, caller);
 }
 
 void ReleaseArray(const StringField& string, const char* caller) {
