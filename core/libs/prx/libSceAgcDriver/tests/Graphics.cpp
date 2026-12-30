@@ -8794,6 +8794,42 @@ void limitDescriptorRunTests() {
         }
         Require(mock.live == 0, "the cache checks of a PS4 V# of the range limit leaked Vulkan objects");
     }
+    for (const bool grow : {false, true}) {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto setSecond = [&](bool present) {
+            auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+            if (present) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, second, secondBytes, true, true, true);
+            else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, second);
+            GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        };
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        auto run = makeBinding(Role::GuestBuffers, 0, 1, vsharp(base, limit));
+        run.bufferWritten = {false};
+        vertex.bindings.push_back(run);
+        mock = MockVulkan{};
+        const auto context = mockContext();
+        if (grow) setSecond(false);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::Recorder recorder(context);
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto built = findWrite(0).buffers[0].range;
+            setSecond(grow);
+            const std::array<AgcDriver::Graphics::CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto moved = resources.MovedReadOnlyBuffers(stages, recorder, &color);
+            if (!grow) setSecond(true);
+            const std::size_t shortBytes = runTailBytes - secondBytes;
+            Require(built == (grow ? shortBytes : runTailBytes), "a PS4 title's V# of the range limit was not built up to the end of its registered run");
+            Require(moved && moved->size() == 1 && moved->front().size == (grow ? runTailBytes : shortBytes),
+                    std::string("a PS4 title's V# of the range limit with unchanged words kept its old size after its registered run got ") + (grow ? "longer" : "shorter"));
+            recorder.Sync();
+        }
+        Require(mock.live == 0, "a PS4 title's V# of the range limit whose registered run changed leaked Vulkan objects");
+    }
     {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
         GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, unreadable);
