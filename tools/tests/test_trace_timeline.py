@@ -111,6 +111,19 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(page.count("<rect "), 1)
         self.assertIn("2 shorter slices left out by --max-slices", page)
 
+    def test_cli_keeps_the_first_equal_visible_duration_at_the_limit(self):
+        path = Path(self.tmp.name) / "capture.json"
+        for first, second in ((complete(1, "first", 10000.1, 100.3), complete(1, "second", 20000.1, 100.3)),
+                              (complete(1, "first", 9999.1, 101.3), complete(1, "second", 20000.1, 101.3))):
+            with self.subTest(start=first["ts"]):
+                path.write_text(json.dumps(document([first, second])), encoding="utf-8")
+                self.assertEqual(trace_timeline.main([str(path), "--from-ms", "10.0001", "--to-ms", "20.1004",
+                                                      "--max-slices", "1"]), 0)
+                page = path.with_suffix(".html").read_text(encoding="utf-8")
+                self.assertIn("<title>first (", page)
+                self.assertNotIn("<title>second (", page)
+                self.assertIn("1 slice left out by --max-slices. Visible durations tied at the cutoff.", page)
+
     def test_cli_saves_trace_labels_with_invalid_svg_characters(self):
         path = Path(self.tmp.name) / "capture.json"
         capture = document([complete(1, "driver\u0000\ufffe", 0, 1)])
@@ -285,6 +298,17 @@ class TimelineTests(unittest.TestCase):
         self.assertAlmostEqual(result["bars"][0]["x"], trace_timeline.LABEL_WIDTH + 500)
         self.assertAlmostEqual(result["bars"][0]["w"], 500)
         self.assertEqual(result["presents"][0][0], result["width"])
+
+    def test_layout_aligns_fractional_offsets_with_the_clipped_duration(self):
+        start, middle, end = 60000000.123, 60000000.124, 60000000.126
+        trace = trace_of([complete(1, "outer", 60000000, 1), complete(1, "inner", middle, 0.001)])
+        slices = trace_timeline.window_slices(trace, start, end)
+        laid = trace_timeline.layout(slices, start, end, 900, presents=[(middle, 8)])
+        outer, inner = laid["bars"]
+        self.assertEqual(outer["w"], 900)
+        self.assertEqual(inner["w"], 300)
+        self.assertEqual(inner["x"], outer["x"] + 300)
+        self.assertEqual(laid["presents"][0][0], inner["x"])
 
     def test_last_subpixel_slice_keeps_its_visible_width_inside_the_plot(self):
         slices = trace_timeline_slices([complete(1, "last", 9999, 1)])

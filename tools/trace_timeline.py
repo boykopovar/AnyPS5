@@ -33,9 +33,9 @@ def window_slices(trace, start_us, end_us, threads=None):
 
 
 def add_time(left_us, right_us):
-    left_ns, right_ns = left_us * 1000.0, right_us * 1000.0
-    if left_ns.is_integer() and right_ns.is_integer():
-        return (left_ns + right_ns) / 1000.0
+    left_ns, right_ns = round(left_us * 1000), round(right_us * 1000)
+    if left_ns / 1000 == left_us and right_ns / 1000 == right_us:
+        return (left_ns + right_ns) / 1000
     return float(Decimal(str(left_us)) + Decimal(str(right_us)))
 
 
@@ -70,14 +70,15 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
             end = min(finish, end_us)
             if end > begin:
                 clipped = [edge for edge, cut in (("left", ts < start_us), ("right", finish > end_us)) if cut]
-                yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
+                visible_dur = add_time(end, -begin) if clipped else dur
+                yield {"thread": name, "tid": tid, "ts": begin, "dur": visible_dur,
                        "name": slice_name, "depth": depth, "full_dur": dur,
                        "clipped": None if not clipped else "both" if len(clipped) == 2 else clipped[0]}
 
 
 def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
-    span = end_us - start_us
-    markers = [(LABEL_WIDTH + (ts - start_us) / (span or 1) * width_px, ts, number)
+    span = add_time(end_us, -start_us)
+    markers = [(LABEL_WIDTH + add_time(ts, -start_us) / (span or 1) * width_px, ts, number)
                for ts, number in presents if start_us <= ts <= end_us]
     rows = set()
     visible = 0
@@ -90,9 +91,13 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
             yield slice_
 
     counted = count_slices()
-    kept = heapq.nlargest(max_slices, counted, key=lambda slice_: slice_["dur"]) if span > 0 else []
+    kept = heapq.nlargest(max_slices + 1, counted, key=lambda slice_: slice_["dur"]) if span > 0 else []
     for _ in counted:
         pass
+    tied = False
+    if kept and len(kept) > max_slices:
+        omitted = kept.pop()
+        tied = bool(kept) and kept[-1]["dur"] == omitted["dur"]
     depths = {thread: set() for thread in rows}
     for slice_ in kept:
         depths[(slice_["thread"], slice_["tid"])].add(slice_["depth"])
@@ -108,12 +113,12 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
     bars = []
     for slice_ in kept:
         w = max(slice_["dur"] / span * width_px, 1.0)
-        x = LABEL_WIDTH + min((slice_["ts"] - start_us) / span * width_px, width_px - w)
+        x = LABEL_WIDTH + min(add_time(slice_["ts"], -start_us) / span * width_px, width_px - w)
         bars.append({"thread": slice_["thread"], "tid": slice_["tid"], "name": slice_["name"],
                      "ms": slice_["dur"] / 1000.0, "full_ms": slice_["full_dur"] / 1000.0,
                      "clipped": slice_["clipped"], "x": x, "w": w,
                      "y": row_y[(slice_["thread"], slice_["tid"], slice_["depth"])]})
-    return {"threads": threads, "bars": bars, "presents": markers, "left_out": visible - len(kept),
+    return {"threads": threads, "bars": bars, "presents": markers, "left_out": visible - len(kept), "tied": tied,
             "width": width_px + LABEL_WIDTH, "height": max(next_y, ROW_HEIGHT)}
 
 
@@ -241,7 +246,11 @@ def main(arguments=None):
             thread = f"{trace.name(tid)} (tid {tid})" if tid in trace.threads else trace.name(tid)
             notes.append(f"{thread}: buffer full at {ts / 1000.0:.3f} ms; {events_lost} events lost across the capture.")
     if laid["left_out"]:
-        notes.append(f"{laid['left_out']} shorter slices left out by --max-slices")
+        noun = "slice" if laid["left_out"] == 1 else "slices"
+        if laid["tied"]:
+            notes.append(f"{laid['left_out']} {noun} left out by --max-slices. Visible durations tied at the cutoff.")
+        else:
+            notes.append(f"{laid['left_out']} shorter {noun} left out by --max-slices")
     if not laid["presents"]:
         notes.append("No presents recorded in this window.")
     output = options.output or options.trace.with_suffix(".html")
