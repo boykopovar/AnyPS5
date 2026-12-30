@@ -3589,8 +3589,8 @@ static void CheckRecvmsgHugeNameCapacity(int family) {
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
-static void CheckRecvmsgControlMessages(int family) {
-    if (family == 28 && (ipv6Unavailable || HostIpv6LoopbackUnavailable())) return;
+static bool CheckRecvmsgControlMessages(int family) {
+    if (family == 28 && (ipv6Unavailable || HostIpv6LoopbackUnavailable())) return false;
     constexpr int SolSocket = 0xffff;
     constexpr int SoTimestamp = 0x400;
     constexpr int SoBintime = 0x2000;
@@ -3760,6 +3760,7 @@ static void CheckRecvmsgControlMessages(int family) {
         Require(sceKernelReleaseDirectMemory(physical, page) == 0);
     }
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+    return true;
 }
 
 static void CheckStreamAddressLengths() {
@@ -5060,10 +5061,12 @@ int main(int argc, char** argv) {
         CheckRecvmsgHugeNameCapacity(28);
         return 0;
     }
-    if (argc == 2 && std::strcmp(argv[1], "--recvmsg-control") == 0) {
-        CheckRecvmsgControlMessages(2);
-        CheckRecvmsgControlMessages(28);
-        return 0;
+    if (argc == 3 && std::strcmp(argv[1], "--recvmsg-control") == 0) {
+        const int family = std::atoi(argv[2]);
+        Require(family == 2 || family == 28);
+        if (CheckRecvmsgControlMessages(family)) return 0;
+        std::puts("skipped the IPv6 recvmsg control-message checks, the host has no usable IPv6 loopback");
+        return 77;
     }
     CheckEtherAddress();
     CheckEtherNtostrErrors();
@@ -5406,7 +5409,7 @@ int main(int argc, char** argv) {
     CheckRecvmsgHugeNameCapacity(2);
     CheckRecvmsgHugeNameCapacity(28);
     CheckRecvmsgControlMessages(2);
-    CheckRecvmsgControlMessages(28);
+    if (!CheckRecvmsgControlMessages(28)) ipv6Unavailable = true;
     Require(sceNetSocketClose(udp_sender) == 0);
     Require(sceNetSocketClose(udp_receiver) == 0);
 
