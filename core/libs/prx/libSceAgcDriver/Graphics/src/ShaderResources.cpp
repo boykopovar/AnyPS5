@@ -9496,10 +9496,7 @@ void ShaderResources::resolveImageTables() {
                     const auto hits = flushBatch();
                     any = any || hits != 0u;
                 }
-                if (!aborted && any) {
-                    carried = std::move(donor.elements);
-                    patchUsed = true;
-                }
+                if (!aborted && any) carried = std::move(donor.elements);
             }
         }
         flushTableKeys([&](std::uint32_t element) {
@@ -9572,6 +9569,7 @@ void ShaderResources::resolveImageTables() {
                 auto& patch = carried[element];
                 auto texture = patch.locked;
                 const auto message = bind(element, words, std::move(patch.locked), patch.resource, patch.guestBytes, patch.firstLayer);
+                patchUsed = true;
                 if (reusable) {
                     ReusedTableElement kept;
                     kept.key = patch.key;
