@@ -527,9 +527,6 @@ public:
     Retained<URL> lastUnreachableURL;
     Object* page = nullptr;
     Retained<CertificateInfo> certificateInfo;
-    Retained<Data> mainResourceData;
-    Retained<Data> webArchive;
-    bool hasWebPage = false;
     InstanceCounter<Frame> counter;
 };
 
@@ -598,6 +595,7 @@ public:
     std::optional<std::uint16_t> port;
     bool protocolNull = false;
     bool hostNull = false;
+    bool isUnique = false;
 };
 
 class View final : public ObjectOf<ObjectType::View> {

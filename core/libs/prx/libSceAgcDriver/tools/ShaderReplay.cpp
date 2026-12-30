@@ -244,6 +244,7 @@ bool Replay(const std::filesystem::path& path) {
         request.supportedExtensions.push_back("SPV_KHR_fma");
         request.request.target.supportedCapabilities = request.supportedCapabilities;
         request.request.target.supportedExtensions = request.supportedExtensions;
+        request.request.target.fmaFloat16 = true;
     }
     if (g_shaderInt16) {
         request.supportedCapabilities.push_back(spv::CapabilityInt16);
