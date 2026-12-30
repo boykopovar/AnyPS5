@@ -1,3 +1,7 @@
+/* Iostream category message derived from Microsoft STL stl/inc/system_error (7581ffdf333eb8d85f5daf254687a0cc332f9336)
+ * https://github.com/microsoft/STL/blob/7581ffdf333eb8d85f5daf254687a0cc332f9336/stl/inc/system_error */
+/* Copyright (c) Microsoft Corporation.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "LibcxxRegexErrorMessage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
@@ -313,9 +317,10 @@ static const char* SceV2SyserrorMessage(int value) {
 const TypeRecord ErrorCategoryType {ClassTypeVtable + 2, "St14error_category", nullptr};
 const TypeRecord GenericCategoryType {SingleTypeVtable + 2, "St23_Generic_error_category", &ErrorCategoryType};
 const TypeRecord SystemCategoryType {SingleTypeVtable + 2, "St22_System_error_category", &ErrorCategoryType};
+const TypeRecord IostreamCategoryType {SingleTypeVtable + 2, "St24_Iostream_error_category", &GenericCategoryType};
 static void APS5_VABI CategoryDestroy_nid_no_patch(CategoryObject*) {}
 static void APS5_VABI CategoryDelete_nid_no_patch(CategoryObject*) {
-    throw std::invalid_argument("std::error_category: the generic and system category objects are not heap allocated");
+    throw std::invalid_argument("std::error_category: the category singleton is not heap allocated");
 }
 static const char* APS5_VABI GenericCategoryName_nid_no_patch(const CategoryObject*) { return "generic"; }
 static const char* APS5_VABI SystemCategoryName_nid_no_patch(const CategoryObject*) { return "system"; }
@@ -340,6 +345,12 @@ static GuestLocale::String* APS5_VABI CategoryMessage_nid_no_patch(GuestLocale::
     const char* message = GenericErrorMessage(value);
     if (!message) message = "unknown error";
     return FillMessage(result, message);
+}
+static const char* APS5_VABI IostreamCategoryName_nid_no_patch(const CategoryObject*) { return "iostream"; }
+static GuestLocale::String* APS5_VABI IostreamCategoryMessage_nid_no_patch(GuestLocale::String* result, const CategoryObject* self, int value) {
+    constexpr int IostreamStreamError = 1;
+    if (value == IostreamStreamError) return FillMessage(result, "iostream stream error");
+    return CategoryMessage_nid_no_patch(result, self, value);
 }
 static GuestLocale::String* APS5_VABI FutureCategoryMessage_nid_no_patch(GuestLocale::String* result, const CategoryObject*, int value) {
     const char* message = FutureErrorMessage(value);
@@ -366,6 +377,15 @@ const void* const GenericCategoryVtable[] {
     reinterpret_cast<const void*>(CategoryEquivalentCode_nid_no_patch)
 };
 const CategoryObject GenericCategory {GenericCategoryVtable + 2};
+const void* const IostreamCategoryVtable[] {
+    nullptr, &IostreamCategoryType,
+    reinterpret_cast<const void*>(CategoryDestroy_nid_no_patch), reinterpret_cast<const void*>(CategoryDelete_nid_no_patch),
+    reinterpret_cast<const void*>(IostreamCategoryName_nid_no_patch), reinterpret_cast<const void*>(IostreamCategoryMessage_nid_no_patch),
+    reinterpret_cast<const void*>(CategoryCondition_nid_no_patch),
+    reinterpret_cast<const void*>(CategoryEquivalentCondition_nid_no_patch),
+    reinterpret_cast<const void*>(CategoryEquivalentCode_nid_no_patch)
+};
+const CategoryObject IostreamCategory {IostreamCategoryVtable + 2};
 static ErrorCode APS5_VABI SystemCategoryCondition_nid_no_patch(const CategoryObject* self, int value) {
     return {0, value, GenericErrorMessage(value) ? &GenericCategory : self};
 }
@@ -418,6 +438,12 @@ const LibcException::CategoryObject* APS5_VABI _ZSt16generic_categoryv_nid_postf
 }
 const LibcException::CategoryObject* APS5_VABI _ZSt15system_categoryv_nid_postfix() {
     return &LibcException::SystemCategory;
+}
+const LibcException::CategoryObject* APS5_VABI IostreamCategory_nid_no_patch() {
+    return &LibcException::IostreamCategory;
+}
+const LibcException::CategoryObject* APS5_VABI _ZSt17iostream_categoryv_nid_postfix() {
+    return IostreamCategory_nid_no_patch();
 }
 GuestLocale::String* APS5_VABI _ZNKSt23_Generic_error_category7messageEi_nid_postfix(
     GuestLocale::String* result, const LibcException::CategoryObject* self, int value) {

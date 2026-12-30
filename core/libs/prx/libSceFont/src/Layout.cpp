@@ -478,12 +478,17 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     const int scaleRc = StyleStateGetScalePixel(style, &scaleW, &scaleH);
     if (scaleRc != SCE_FONT_OK) return finish(scaleRc);
     if (!state->face) return finish(SCE_FONT_ERROR_NO_SUPPORT_FUNCTION);
-    const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleW * 64.0f));
-    const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleH * 64.0f));
-    std::uint32_t slantBits = 0;
-    if (useCachedStyle) std::memcpy(&slantBits, &style->slant_ratio, sizeof(slantBits));
+    const bool renderPoints = useCachedStyle && style->scale_unit != 0;
+    GlyphMetricsKey key{};
+    key.useCachedStyle = useCachedStyle;
+    key.code = code;
+    key.charW = static_cast<std::int32_t>((renderPoints ? style->scale_w : scaleW) * 64.0f);
+    key.charH = static_cast<std::int32_t>((renderPoints ? style->scale_h : scaleH) * 64.0f);
+    if (renderPoints && style->dpi_x) key.dpiX = style->dpi_x;
+    if (renderPoints && style->dpi_y) key.dpiY = style->dpi_y;
+    if (useCachedStyle) key.slantBits = std::bit_cast<std::uint32_t>(style->slant_ratio);
     FontGlyphMetrics localMetrics{};
-    if (LookupGlyphMetrics(*state, code, charW, charH, slantBits, useCachedStyle, &localMetrics)) {
+    if (LookupGlyphMetrics(*state, key, &localMetrics)) {
         if (!CopyOutGuest(metrics, localMetrics)) return finish(SCE_FONT_ERROR_INVALID_PARAMETER);
         if (usedScaleW) *usedScaleW = scaleW;
         if (usedScaleH) *usedScaleH = scaleH;
@@ -492,9 +497,9 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, code, &glyphIndex);
     if (!face) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
-    FT_F26Dot6 usedW = charW;
-    FT_F26Dot6 usedH = charH;
-    if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72, &usedW, &usedH) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+    FT_F26Dot6 usedW = key.charW;
+    FT_F26Dot6 usedH = key.charH;
+    if (SetStateFaceCharSize(*state, face, key.charW, key.charH, key.dpiX, key.dpiY, &usedW, &usedH) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     FT_Set_Transform(face, nullptr, nullptr);
     if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     const auto ratio = [](FT_F26Dot6 requested, FT_F26Dot6 applied) {
@@ -502,8 +507,9 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
         const double value = static_cast<double>(std::llabs(static_cast<long long>(requested))) / static_cast<double>(std::llabs(static_cast<long long>(applied)));
         return std::isfinite(value) && value > 0.0 ? static_cast<float>(value) : 1.0f;
     };
-    const float ratioX = ratio(charW, usedW);
-    const float ratioY = ratio(charH, usedH);
+    const bool scaledByDpi = key.dpiX != 72 || key.dpiY != 72;
+    const float ratioX = scaledByDpi ? 1.0f : ratio(key.charW, usedW);
+    const float ratioY = scaledByDpi ? 1.0f : ratio(key.charH, usedH);
     const FT_GlyphSlot slot = face->glyph;
     localMetrics.width = static_cast<float>(slot->metrics.width) / 64.0f * ratioX;
     localMetrics.height = static_cast<float>(slot->metrics.height) / 64.0f * ratioY;
@@ -517,7 +523,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     localMetrics.Vertical.bearingY = static_cast<float>(vertBearingY) / 64.0f * ratioY;
     localMetrics.Vertical.advance = static_cast<float>(slot->metrics.vertAdvance) / 64.0f * ratioY;
     if (useCachedStyle) ApplyRenderSlant(slot, style->slant_ratio, localMetrics, ratioX);
-    StoreGlyphMetrics(*state, code, charW, charH, slantBits, useCachedStyle, localMetrics);
+    StoreGlyphMetrics(*state, key, localMetrics);
     if (!CopyOutGuest(metrics, localMetrics)) return finish(SCE_FONT_ERROR_INVALID_PARAMETER);
     if (usedScaleW) *usedScaleW = scaleW;
     if (usedScaleH) *usedScaleH = scaleH;
