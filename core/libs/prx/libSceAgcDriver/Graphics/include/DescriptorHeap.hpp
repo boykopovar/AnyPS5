@@ -58,6 +58,7 @@ public:
     VkDescriptorSet Set(VkShaderStageFlags stages);
     std::uint32_t Capacity(Array array) const { return arrays[static_cast<std::size_t>(array)].capacity; }
     Capacities Held() const { return {Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}; }
+    std::uint32_t SamplerShare() const { return context.limits.maxSamplerAllocationCount / 2u; }
     std::uint32_t AllocateSampler(VkSampler sampler);
     std::uint32_t AllocateImage(Array array, VkImageView view, VkImageLayout layout);
     void Release(Array array, std::uint32_t slot, std::uint64_t retireSerial);

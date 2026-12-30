@@ -160,6 +160,7 @@ struct PreparedShaderState {
         std::shared_ptr<const ShaderRecompiler::LinkedCalls> linked;
         std::vector<std::uint32_t> tableUserData;
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
+        std::vector<std::weak_ptr<const ShaderRecompiler::SrtGuestWords>> keptDependencies;
 
         void AppendRegions(std::vector<ShaderRecompiler::MemoryRegion>& regions) const;
         void VouchRegions(std::span<const ShaderRecompiler::MemoryRegion> regions, std::vector<VouchedRegions>& vouched) const;
@@ -328,6 +329,8 @@ std::uint32_t PositionExportLayout(const ShaderSnapshot* snapshot, std::size_t c
 bool VertexWorkgroupRequired(const QueueState& queue, const ShaderRegistry& registry);
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation = nullptr);
+int RequestDumpLimit();
+std::string CapRequestDump(std::uint64_t shader, const std::string& what, int limit = RequestDumpLimit());
 
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);

@@ -1,6 +1,6 @@
-// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/PageLoadState.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebKit/UIProcess/PageLoadState.h@b71d8cc46d0dada06db3311cf4c56933fd561138
 /*
- * Copyright (C) 2013-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2013-2015 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,6 +27,7 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
+#include "prx/libSceNKWebKit/src/Types.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -70,11 +71,14 @@ public:
 
     void SetPendingAPIRequest(PendingAPIRequest request);
     void ClearPendingAPIRequest();
-    void DidStartProvisionalLoad(const std::string& url);
+    void SetUnreachableURL(std::optional<std::string> unreachableURL);
+    void DidStartProvisionalLoad(const std::string& url, std::optional<std::string> unreachableURL);
     void DidFailProvisionalLoad();
-    void DidCommitLoad();
+    void DidCommitLoad(Retained<CertificateInfo> certificateInfo);
     void DidFinishLoad();
     void SetTitle(std::optional<std::u16string> title);
+    void SetCanGoBack(bool canGoBack);
+    void SetCanGoForward(bool canGoForward);
     void DidStartProgress();
     void DidFinishProgress();
     void SetNetworkRequestsInProgress(bool networkRequestsInProgress);
@@ -86,9 +90,13 @@ private:
         PendingAPIRequest pendingAPIRequest;
         std::optional<std::string> provisionalURL;
         std::optional<std::string> url;
+        std::optional<std::string> unreachableURL;
         std::optional<std::u16string> title;
+        bool canGoBack = false;
+        bool canGoForward = false;
         double estimatedProgress = 0.0;
         bool networkRequestsInProgress = false;
+        Retained<CertificateInfo> certificateInfo;
     };
 
     static bool isLoading(const Data& data);
@@ -104,6 +112,7 @@ private:
     WKPageStateClientV0 client{};
     Data committed;
     Data uncommitted;
+    std::optional<std::string> lastUnreachableURL;
     bool mayHaveUncommittedChanges = false;
     unsigned outstandingTransactionCount = 0;
 };

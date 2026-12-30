@@ -1868,7 +1868,8 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             break;
         }
         const std::size_t frameChannelBytes = instance.aacChannels * sampleBytes;
-        if (pcmOutputs.Room() < (Resampling(instance) ? frameChannelBytes : EmittedSamples(instance, instance.aacFrameSamples) * frameChannelBytes)) {
+        const bool lengthUnknown = instance.aacFrameSamples == 0;
+        if (!lengthUnknown && pcmOutputs.Room() < (Resampling(instance) ? frameChannelBytes : EmittedSamples(instance, instance.aacFrameSamples) * frameChannelBytes)) {
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
@@ -1878,7 +1879,6 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         packet->size = static_cast<int>(frameBytes);
         int status = avcodec_send_packet(instance.aac, packet.get());
         std::size_t received = 0;
-        const bool lengthUnknown = instance.aacFrameSamples == 0;
         bool noRoomForFirstFrame = false;
         while (status >= 0 && (status = avcodec_receive_frame(instance.aac, decoded.get())) == 0) {
             if (++received > 1) throw std::runtime_error("AJM M4AAC: one input frame decoded to more than one output frame (raw input holding several access units is not implemented)");
@@ -1908,6 +1908,7 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         if (noRoomForFirstFrame) {
             OpenAac(instance);
+            instance.aacFrameSamples = 0;
             result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
@@ -2000,8 +2001,9 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         if (!inBuf.empty()) input.Copy(0, inBuf.data(), inBuf.size());
         std::vector<std::uint8_t> outBuf(outCapacity * frameBytes);
         std::uint8_t* outPtr = outBuf.data();
-        const std::uint8_t* inPtr = inFrames > 0 ? inBuf.data() : nullptr;
-        const int converted = swr_convert(instance.srcSwr, &outPtr, static_cast<int>(outCapacity), inFrames > 0 ? &inPtr : nullptr, static_cast<int>(inFrames));
+        const std::uint8_t empty = 0;
+        const std::uint8_t* inPtr = inBuf.empty() ? &empty : inBuf.data();
+        const int converted = swr_convert(instance.srcSwr, &outPtr, static_cast<int>(outCapacity), job.inputCount == 0 ? nullptr : &inPtr, static_cast<int>(inFrames));
         if (converted < 0) {
             result |= AJM_RESULT_CODEC_ERROR;
         } else {
@@ -2020,16 +2022,17 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
 }
 
 std::int32_t ClearContext(Instance& instance) {
+    if (instance.aac) {
+        OpenAac(instance);
+        instance.aacFrameSamples = 0;
+        instance.aacDelayFrames = AacDelayFrames(instance);
+    }
     instance.totalDecodedSamples = 0;
     instance.segmentSamples = 0;
     instance.gapless.skippedSamples = 0;
     if (HasAt9Decoder(instance) && instance.initialized) ResetDecoder(instance);
     if (instance.mp3) avcodec_flush_buffers(instance.mp3);
     if (instance.opus) opus_multistream_decoder_ctl(instance.opus, OPUS_RESET_STATE);
-    if (instance.aac) {
-        avcodec_flush_buffers(instance.aac);
-        instance.aacDelayFrames = AacDelayFrames(instance);
-    }
     std::int32_t result = 0;
     if (instance.codec == CODEC_SRC && instance.initialized) {
         instance.initialized = false;
@@ -2165,9 +2168,10 @@ std::size_t HeldSamples(const Instance& instance) {
         return delay > 0 ? static_cast<std::size_t>(delay) : 0;
     }
     const std::size_t channels = instance.codec == CODEC_PCM ? instance.pcmChannels : instance.codec == CODEC_OPUS ? instance.opusChannels : instance.codec == CODEC_MP3 ? instance.mp3Channels : instance.codec == CODEC_M4AAC ? instance.aacChannels : static_cast<std::size_t>(std::max(0, instance.info.channels));
-    if (Resampling(instance)) return ResamplerHeld(instance, channels);
+    const auto held = ResamplerHeld(instance, channels);
+    if (instance.opusPending.empty() || channels == 0) return held;
     const std::size_t sampleBytes = PcmEncoding(instance) == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    return channels == 0 ? 0 : instance.opusPending.size() / (channels * sampleBytes);
+    return held + instance.opusPending.size() / (channels * sampleBytes);
 }
 
 void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {

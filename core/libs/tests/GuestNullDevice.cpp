@@ -2,6 +2,7 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
 
 #include <chrono>
@@ -11,6 +12,13 @@
 #include <filesystem>
 #include <string>
 
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#endif
+
 extern "C" {
 extern FileStream* __stdoutp_nid_postfix;
 }
@@ -18,6 +26,8 @@ extern FileStream* __stdoutp_nid_postfix;
 namespace {
 
 constexpr int GuestEacces = 13;
+constexpr int GuestEnotdir = 20;
+constexpr int GuestEwouldblock = 35;
 constexpr int GuestEexist = 17;
 constexpr int GuestEfault = 14;
 constexpr char NullDevice[] = "/dev/null";
@@ -104,6 +114,72 @@ void Reopen() {
     Discards(__stdoutp_nid_postfix);
 }
 
+bool HostClosesOnExec(int descriptor) {
+#ifdef _WIN32
+    DWORD flags = 0;
+    Check(GetHandleInformation(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor)), &flags) != 0);
+    return (flags & HANDLE_FLAG_INHERIT) == 0;
+#else
+    const int flags = ::fcntl(descriptor, F_GETFD);
+    Check(flags >= 0);
+    return (flags & FD_CLOEXEC) != 0;
+#endif
+}
+
+void Fails(const char* path, int flags, int error) {
+    *__error_nid_postfix() = 0;
+    Check(sceKernelOpen(path, flags, 0644) == static_cast<int>(0x80020000u | error) && *__error_nid_postfix() == error);
+    *__error_nid_postfix() = 0;
+    Check(open_nid_postfix(path, flags, 0644) == -1 && *__error_nid_postfix() == error);
+}
+
+void OpenFlags() {
+    constexpr int GetDescriptorFlags = 1;
+    constexpr int UntouchedErrno = 77;
+    for (const char* path : {NullDevice, "/dev/random", "/dev/urandom"}) {
+        for (const int flag : {0, SCE_KERNEL_O_CLOEXEC}) {
+            *__error_nid_postfix() = UntouchedErrno;
+            const int descriptor = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | flag, 0);
+            Check(descriptor >= 0 && *__error_nid_postfix() == UntouchedErrno);
+            Check(fcntl_nid_postfix(descriptor, GetDescriptorFlags) == (flag != 0 ? 1 : 0));
+            Check(HostClosesOnExec(descriptor) == (flag != 0));
+            Check(sceKernelClose(descriptor) == 0);
+        }
+        const int existing = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT, 0644);
+        Check(existing >= 0 && IsCharacterDevice(existing) && sceKernelClose(existing) == 0);
+        Fails(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, GuestEexist);
+        Fails(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, GuestEnotdir);
+        Fails(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY | SCE_KERNEL_O_CREAT, GuestEnotdir);
+    }
+    for (const int access : {SCE_KERNEL_O_WRONLY, SCE_KERNEL_O_RDWR}) {
+        const int descriptor = sceKernelOpen(NullDevice, access | SCE_KERNEL_O_CLOEXEC, 0);
+        Check(descriptor >= 0 && HostClosesOnExec(descriptor) && sceKernelWrite(descriptor, "x", 1) == 1 && sceKernelClose(descriptor) == 0);
+    }
+}
+
+void Locks() {
+    constexpr int Shared = SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK;
+    constexpr int Exclusive = SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK;
+    constexpr int Unlock = 8;
+    const int holder = sceKernelOpen(NullDevice, SCE_KERNEL_O_RDWR | SCE_KERNEL_O_EXLOCK, 0);
+    Check(holder >= 0);
+    Fails(NullDevice, SCE_KERNEL_O_RDONLY | Shared, GuestEwouldblock);
+    Fails(NullDevice, SCE_KERNEL_O_RDONLY | Exclusive, GuestEwouldblock);
+    const int random = sceKernelOpen("/dev/random", SCE_KERNEL_O_RDONLY | Exclusive, 0);
+    Check(random >= 0 && sceKernelClose(random) == 0);
+    const int duplicate = dup_nid_postfix(holder);
+    Check(duplicate >= 0 && sceKernelClose(holder) == 0);
+    Fails(NullDevice, SCE_KERNEL_O_RDONLY | Shared, GuestEwouldblock);
+    Check(sceKernelClose(duplicate) == 0);
+    const int first = sceKernelOpen(NullDevice, SCE_KERNEL_O_RDONLY | Shared, 0);
+    const int second = sceKernelOpen(NullDevice, SCE_KERNEL_O_RDONLY | Shared, 0);
+    Check(first >= 0 && second >= 0);
+    Fails(NullDevice, SCE_KERNEL_O_RDONLY | Exclusive, GuestEwouldblock);
+    Check(flock_nid_postfix(first, Unlock) == 0 && sceKernelClose(second) == 0);
+    const int last = sceKernelOpen(NullDevice, SCE_KERNEL_O_RDONLY | Exclusive, 0);
+    Check(last >= 0 && sceKernelClose(last) == 0 && sceKernelClose(first) == 0);
+}
+
 }
 
 int main() {
@@ -113,6 +189,8 @@ int main() {
     std::filesystem::current_path(root);
     Open();
     PathStatus();
+    OpenFlags();
+    Locks();
     Reopen();
     Check(!std::filesystem::exists("dev"));
     std::filesystem::current_path(root.parent_path());

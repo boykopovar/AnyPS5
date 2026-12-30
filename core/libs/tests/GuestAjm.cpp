@@ -1948,6 +1948,42 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     const auto retry = RunAacFrames(context, fresh, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
     Require(retry.result == 0 && retry.numFrames == AAC_FRAMES && retried == whole);
     Require(sceAjmInstanceDestroy(context, fresh) == 0);
+
+    constexpr std::uint8_t mono[] = {0xff, 0xf9, 0x4c, 0x60, 0x01, 0x60, 0x00, 0x00, 0xd0, 0x00, 0x07};
+    const std::uint32_t replacement = CreateAac(context, M4AAC_STEREO | M4AAC_NONDELAY, 1, 0);
+    std::array<std::int16_t, AAC_FRAME_SAMPLES> monoPcm{};
+    monoPcm.fill(-1);
+    const auto rejected = RunAacFrames(context, replacement, 0, AAC_STEREO, sizeof(AAC_STEREO), monoPcm.data(), sizeof(monoPcm));
+    Require(rejected.result == 0x10 && rejected.inputConsumed == 0 && rejected.outputWritten == 0 && rejected.totalDecodedSamples == 0);
+    const auto accepted = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
+    Require(accepted.result == 0 && accepted.inputConsumed == sizeof(mono) && accepted.outputWritten == sizeof(monoPcm) && accepted.totalDecodedSamples == AAC_FRAME_SAMPLES);
+    Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
+
+    std::int32_t reset[2] = {-1, -1};
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    const auto tooSmall = RunAacFrames(context, replacement, 0, AAC_STEREO, sizeof(AAC_STEREO), monoPcm.data(), sizeof(monoPcm));
+    Require(tooSmall.result == 0x10 && tooSmall.inputConsumed == 0 && tooSmall.outputWritten == 0 && tooSmall.totalDecodedSamples == 0);
+    std::fill(retried.begin(), retried.end(), -1);
+    const auto restarted = RunAacFrames(context, replacement, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(restarted.result == 0 && restarted.numFrames == AAC_FRAMES && retried == whole);
+
+    reset[0] = -1;
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    std::fill(retried.begin(), retried.end(), -1);
+    const auto repeated = RunAacFrames(context, replacement, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(repeated.result == 0 && repeated.numFrames == AAC_FRAMES && retried == whole);
+
+    reset[0] = -1;
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    monoPcm.fill(-1);
+    const auto smaller = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
+    Require(smaller.result == 0 && smaller.inputConsumed == sizeof(mono) && smaller.outputWritten == sizeof(monoPcm) && smaller.totalDecodedSamples == AAC_FRAME_SAMPLES);
+    Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
+    Require(sceAjmInstanceDestroy(context, replacement) == 0);
+
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
     Require(noRoom.result == 0x10 && noRoom.inputConsumed == 0 && noRoom.outputWritten == 0);
     const auto partial = RunAacFrames(context, adts, 0, AAC_STEREO, offsets[1] - 1, whole.data(), whole.size() * sizeof(std::int16_t));
@@ -2486,6 +2522,12 @@ void TestResampleOpus(std::uint32_t context) {
     DecodeSideband first{};
     RunDecode(context, resumed, OPUS_STEREO, sizeof(OPUS_STEREO), pcm.data(), pcm.size() * sizeof(std::int16_t), first);
     Require(first.result == 0 && first.outputWritten == 512 * 2 * 2 && GetResampleInfo(context, resumed).samples == 960 - 512);
+    ResampleInfo pending{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, resumed, 2.0f, 0, result) == 0);
+    Require(sceAjmBatchJobGetResampleInfo(&info, resumed, &pending) == 0);
+    Submit(context, info);
+    Require(result[0] == 0 && pending.result == 0 && pending.ratio == 2.0f && pending.samples == 960 - 512);
     std::vector<std::int16_t> rest(pcm.begin(), pcm.end());
     const auto tail = Stream(context, resumed, OPUS_STEREO + first.inputConsumed, sizeof(OPUS_STEREO) - static_cast<std::size_t>(first.inputConsumed), 2, 512, 2.0f);
     const std::vector<std::int16_t> later(reference.pcm.begin() + 512 * 2, reference.pcm.end());
