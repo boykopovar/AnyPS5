@@ -2692,7 +2692,6 @@ public:
         if (taken != nullptr && !readBetween && stencilTakenVersion == taken->Version() && StorageTexture::FindPending(target.stencilAddress, bytes) == taken && StorageTexture::DiscardPendingCovered(stored, stencilMirror.storage.get()) != 0) taken->ForgetUpload();
         stencilMirror.storage->MarkWholeWritten(stencilPosition);
         stencilStale = false;
-        unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
         return stencilMirror.storage;
     }
 
@@ -5914,7 +5913,7 @@ bool stencilLeftToGuest(const DepthSurface& surface, const StorageTexture& mirro
     if (std::find(stored.begin(), stored.end(), false) == stored.end()) return false;
     if (mirror.GuestWroteInStore()) return true;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
-    return GuestMemory::CollectWrittenBlocks(begin, bytes, surface.stencilGeneration, written) == 0u || !written.empty() || !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, surface.stencilGeneration);
+    return GuestMemory::CollectWrittenBlocks(begin, bytes, surface.stencilGeneration, written, true) == 0u || !written.empty() || GuestMemory::CpuStoredSince(begin, bytes, surface.stencilGeneration);
 }
 
 void storeStaleStencil(DepthSurface& surface) {
