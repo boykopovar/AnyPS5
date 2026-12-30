@@ -230,6 +230,7 @@ void TestInvalid() {
     const auto unchanged = [&] { return std::memcmp(&before, &target.ios, sizeof(before)) == 0; };
     RequireThrows<std::invalid_argument>([&] { Copy(&target.ios, nullptr); });
     RequireThrows<std::invalid_argument>([&] { Copy(nullptr, &source.ios); });
+    RequireThrows<std::invalid_argument>([] { Copy(nullptr, nullptr); });
     RequireThrows<std::invalid_argument>([] { _ZNSt3__18ios_base7copyfmtERKS0__nid_postfix(nullptr, nullptr); });
     Require(unchanged());
     GuardedBuffer truncated;

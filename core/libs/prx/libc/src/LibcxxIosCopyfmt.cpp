@@ -146,6 +146,7 @@ void APS5_VABI _ZNSt3__18ios_base7copyfmtERKS0__nid_postfix(void* self, const vo
 }
 
 void* APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEE7copyfmtERKS3__nid_postfix(void* self, const void* other) {
+    if (self == nullptr || other == nullptr) Inaccessible();
     if (self == other) return self;
     auto* const target = static_cast<BasicIos*>(self);
     const auto* const source = static_cast<const BasicIos*>(other);
