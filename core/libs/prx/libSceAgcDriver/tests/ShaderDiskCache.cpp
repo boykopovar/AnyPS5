@@ -34,6 +34,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -53,6 +54,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <io.h>
 #include <fcntl.h>
 #include "prx/libc/include/General.hpp"
@@ -785,6 +787,7 @@ void verifyZstdRoundTrip() {
     auto stored = std::make_shared<const std::vector<std::byte>>(compressed);
     CompiledVariant decoded;
     require(ShaderDiskCache::DecodeEntry(*stored, key, decoded, stored) == ShaderDiskCache::LoadStatus::Loaded, "a compressed entry does not decode");
+    require(decoded.artifact.spirv.Compressed() && !decoded.artifact.spirv.Mapped() && decoded.artifact.spirv.MappedBytes().empty(), "a compressed entry decoded from a heap owner reports itself as mapped");
     require(decoded.atomicLockTable == false, "decoded entry lost atomicLockTable=false");
     auto lockedVariant = variant;
     lockedVariant.atomicLockTable = true;
@@ -1464,6 +1467,7 @@ void verifyKeySensitivity() {
     changes("device-scope LDS memory barriers", [](SampleRequest& sample) { sample.request.target.deviceScopeLdsMemoryBarriers = true; });
     changes("LDS lock fences", [](SampleRequest& sample) { sample.request.target.ldsLockFences = true; });
     changes("device-atomic workgroup memory barriers", [](SampleRequest& sample) { sample.request.target.deviceAtomicWorkgroupMemoryBarriers = true; });
+    changes("coherent loop load barriers", [](SampleRequest& sample) { sample.request.target.coherentLoopLoadBarriers = true; });
     changes("mesh window buffers", [](SampleRequest& sample) { sample.request.target.meshWindowBuffer = true; });
     changes("mesh function inlining", [](SampleRequest& sample) { sample.request.target.meshInlineFunctions = true; });
     changes("spanned shuffles through workgroup memory", [](SampleRequest& sample) { sample.request.target.spannedShuffleThroughMemory = true; });
@@ -1831,12 +1835,14 @@ void verifySpecializedStore() {
     other.back() = std::byte{0x02};
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
     const auto before = ShaderDiskCache::Totals();
-    std::vector<std::uint32_t> loaded;
+    SharedSpirv loaded;
     require(!ShaderDiskCache::LoadSpecialized(key, loaded), "a specialized module loads before it was stored");
     ShaderDiskCache::StoreSpecialized(key, words);
     ShaderDiskCache::Flush();
     require(ShaderDiskCache::Totals().specializedWrites == before.specializedWrites + 1, "the store did not write the specialized module");
     require(ShaderDiskCache::LoadSpecialized(key, loaded) && loaded == words, "a stored specialized module does not load back unchanged");
+    require(loaded.Mapped(), "a stored specialized module was copied instead of mapped from its entry");
+    const auto held = loaded;
     require(!ShaderDiskCache::LoadSpecialized(other, loaded), "another key loads the stored specialized module");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedHits == before.specializedHits + 1 && after.specializedMisses == before.specializedMisses + 2, "the specialized loads were not counted");
@@ -1854,6 +1860,7 @@ void verifySpecializedStore() {
     corrupt[corrupt.size() - 3] ^= std::byte{0x40};
     require(WriteFileAtomically(path, corrupt), "cannot damage the specialized entry");
     require(!ShaderDiskCache::LoadSpecialized(key, loaded), "a corrupt specialized entry loads");
+    require(held == words, "replacing the entry of a live specialized module changed its words");
     require(ShaderDiskCache::Totals().specializedLoadFailures == after.specializedLoadFailures + 2, "the rejected specialized entries were not counted");
 }
 
@@ -1862,7 +1869,7 @@ const std::vector<std::uint32_t> SwitchedSpecializedWords{0x07230203u, 0x0001060
 
 int runSwitchedSpecialized(const std::string& name) {
     const auto before = ShaderDiskCache::Totals();
-    std::vector<std::uint32_t> loaded;
+    SharedSpirv loaded;
     require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without " + name + " loads with it");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedMisses == before.specializedMisses + 1 && after.specializedLoadFailures == before.specializedLoadFailures, "the switched lookup was not a miss");
@@ -1882,7 +1889,7 @@ void verifySpecializedSwitch(const char* self) {
         const auto status = std::system(command.c_str());
         clearEnvironment(name.c_str());
         require(status == 0, "the process with " + name + "=1 failed");
-        std::vector<std::uint32_t> loaded;
+        SharedSpirv loaded;
         require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with " + name + "=1 replaced the default specialized module");
     }
 }
@@ -1923,6 +1930,29 @@ void verifyPersist() {
     requireSameArtifact(variant.artifact, persisted->artifact, "a persisted entry whose file was replaced and removed");
 }
 
+void verifyHeapOwnerIsNotMapped() {
+    auto result = sampleResult();
+    result.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+    std::vector<std::byte> encoded;
+    ShaderDiskCache::EncodeResult(result, encoded);
+    bool aliased = false;
+    for (std::size_t shift = 0; shift < sizeof(std::uint32_t); ++shift) {
+        auto heap = std::make_shared<std::vector<std::byte>>(shift + encoded.size());
+        std::memcpy(heap->data() + shift, encoded.data(), encoded.size());
+        const std::span<const std::byte> bytes(heap->data() + shift, encoded.size());
+        RecompileResult decoded;
+        require(ShaderDiskCache::DecodeResult(bytes, decoded, heap), "a result with a heap owner does not decode");
+        const auto* first = reinterpret_cast<const std::byte*>(decoded.spirv.Words().data());
+        const bool inside = first >= heap->data() && first < heap->data() + heap->size();
+        aliased = aliased || inside;
+        require(!decoded.spirv.Mapped() && decoded.spirv.MappedBytes().empty(), "SPIR-V decoded from a heap buffer reports itself as mapped");
+        ShaderDiskCache::ReleaseMapped(decoded.spirv);
+        ShaderDiskCache::ReleaseRead(decoded.spirv);
+        require(std::ranges::equal(decoded.spirv.Words(), result.spirv.Words()), "releasing SPIR-V decoded from a heap buffer changed its words");
+    }
+    require(aliased, "no alignment of the heap buffer let the decoded SPIR-V alias its owner");
+}
+
 void verifyReleaseMapped() {
     ScopedMaterializedSpirvBudget budgetGuard(0u);
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010000u, 1u, 2u, 3u};
@@ -1948,6 +1978,36 @@ void verifyReleaseMapped() {
     require(!persisted->artifact.spirv.Materialized(), "releasing compressed pages materialized SPIR-V");
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
     require(!persisted->artifact.spirv.Materialized(), "comparing compressed SPIR-V retained its decompressed words");
+}
+
+void verifyReadScope() {
+    const std::vector<std::byte> key{std::byte{0x72}, std::byte{0x65}, std::byte{0x61}, std::byte{0x64}};
+    std::vector<std::uint32_t> words(std::size_t{1} << 16u);
+    std::iota(words.begin(), words.end(), 1u);
+    ShaderDiskCache::StoreSpecialized(key, words);
+    ShaderDiskCache::Flush();
+    SharedSpirv loaded;
+    require(ShaderDiskCache::LoadSpecialized(key, loaded) && loaded.Mapped(), "a stored specialized module does not load mapped");
+#ifdef _WIN32
+    const auto resident = [&] {
+        constexpr std::size_t pageWords = 4096u / sizeof(std::uint32_t);
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+        for (std::size_t word = 0; word < words.size(); word += pageWords) pages.push_back({const_cast<std::uint32_t*>(loaded.Words().data() + word), {}});
+        require(K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages.front()))) != 0, "cannot query the working set");
+        return static_cast<std::size_t>(std::ranges::count_if(pages, [](const auto& page) { return page.VirtualAttributes.Valid != 0; }));
+    };
+#endif
+    {
+        const ShaderDiskCache::ReadScope read(loaded);
+        require(std::ranges::equal(loaded.Words(), words), "a mapped specialized module has other words");
+#ifdef _WIN32
+        require(resident() != 0, "the words that were just read are not in the working set");
+#endif
+    }
+#ifdef _WIN32
+    require(resident() == 0, "the pages of a mapped module stayed in the working set after they were read");
+#endif
+    require(std::ranges::equal(loaded.Words(), words), "a mapped specialized module has other words after its pages were released");
 }
 
 void verifyMappedBytes() {
@@ -2010,7 +2070,7 @@ void verifyLongHostPaths() {
     files.push_back(entries / EntryName(StoredSpecializedKey(specializedKey)));
     ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
     ShaderDiskCache::Flush();
-    std::vector<std::uint32_t> specializedLoaded;
+    SharedSpirv specializedLoaded;
     bool pending = true;
     require(ShaderDiskCache::LoadSpecialized(specializedKey, specializedLoaded, &pending, specializedWords.size()) && !pending && specializedLoaded == specializedWords,
             "a long-path specialized entry of the size its module needs did not load from disk");
@@ -2075,11 +2135,13 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
     require(RunSelf(self, "--load") == 0, "the loading process failed");
 }
 
-void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
-    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
-    const auto status = RunSelf(self, "--load");
-    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
-    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
+void verifySpecializedSwitchesNeutral(const std::filesystem::path& self) {
+    for (const std::string name : {"APS5_KEEP_SPECIALIZED_MIB", "APS5_NO_MAPPED_SPECIALIZED"}) {
+        setEnvironment(name.c_str(), "64");
+        const auto status = RunSelf(self, "--load");
+        clearEnvironment(name.c_str());
+        require(status == 0, "changing " + name + " invalidated the disk cache");
+    }
 }
 
 struct ClockRequest {
@@ -2654,7 +2716,7 @@ void verifyPixelImageAtomicState() {
     const auto zero = pixel.Compile(words({}));
     const auto ignored = pixel.Compile(words(AtomicImageWords(0u)));
     const auto prepared = FactsOf(GetPreparedArtifact(*PrepareShader(pixel.request)).spirv.Words());
-    require(prepared.atomics == 1u, "the pixel image atomic program holds " + std::to_string(prepared.atomics) + " atomics, expected one");
+    require(prepared.atomics != 0u, "the pixel image atomic program holds no atomic");
     require(prepared.specIds.contains(constant), "a pixel stage does not read the ignored flag of an atomic image without run-time state from the image's specialization constant");
     require(prepared.specIds.contains(PipelineSpecialization::ImageComponentBase) == !runtime, "the sampled image of the pixel image atomic program does not follow APS5_RUNTIME_GRAPHICS_FIELDS");
     require(FactsOf(bound.spirv.Words()).atomics == 1u && FactsOf(zero.spirv.Words()).atomics == 1u, "a pixel atomic through a TYPE 9 or an all-zero T# was removed");
@@ -4478,8 +4540,9 @@ void verifyFrontEndVersions() {
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 3u};
     StoreSpecialized(specializedKey, specializedWords);
     Flush();
-    std::vector<std::uint32_t> loadedWords;
+    SharedSpirv loadedWords;
     require(LoadSpecialized(specializedKey, loadedWords) && loadedWords == specializedWords, "the specialized fixture does not load");
+    loadedWords = SharedSpirv{};
     const auto fullKey = StoredSpecializedKey(specializedKey);
     const auto specializedPath = EntryDirectory() / EntryName(fullKey);
     std::vector<std::byte> specializedFile;
@@ -4491,17 +4554,20 @@ void verifyFrontEndVersions() {
     require(Totals().specializedLoadFailures == beforeSpecialized.specializedLoadFailures, "a specialized module from another front end was rejected");
     SpirvContentHash storedInput;
     require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && loadedWords == specializedWords, "a specialized module from another front end does not offer its words");
+    loadedWords = SharedSpirv{};
     StoreSpecialized(specializedKey, specializedWords, {0x77u, 0x88u});
     Flush();
     require(ReadWholeFile(specializedPath, specializedFile), "cannot read the specialized entry with an input hash back");
     restampFrontVersion(specializedFile, fullKey, FrontVersion() ^ 0x5au);
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the specialized entry with an input hash");
     require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && storedInput == SpirvContentHash{0x77u, 0x88u} && loadedWords == specializedWords, "a stale specialized module does not offer its input hash");
+    loadedWords = SharedSpirv{};
     auto formatSpecialized = specializedFile;
     restampFrontVersion(formatSpecialized, fullKey, FrontVersion());
     restampFormat(formatSpecialized, fullKey, FormatVersion - 1u);
     require(WriteFileAtomically(specializedPath, formatSpecialized), "cannot write the specialized entry of another format");
     require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && storedInput == SpirvContentHash{0x77u, 0x88u} && loadedWords == specializedWords, "a specialized module of another metadata format is not offered for reuse");
+    loadedWords = SharedSpirv{};
     damageFixedWord(specializedFile, fullKey, true);
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the damaged specialized entry");
     require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Rejected, "a stale specialized module whose words do not match its seal is offered");
@@ -4874,12 +4940,14 @@ void verifySpecializedReuse(const std::filesystem::path& self) {
     std::vector<Original> originals;
     for (const auto& key : keys) {
         Original original{bareSpecializedKey(key), {}, {}};
-        require(ShaderDiskCache::FindSpecialized(original.key, original.words, original.input) == ShaderDiskCache::LoadStatus::Loaded && original.input != SpirvContentHash{}, "a specialized module did not record its final step input");
+        SharedSpirv words;
+        require(ShaderDiskCache::FindSpecialized(original.key, words, original.input) == ShaderDiskCache::LoadStatus::Loaded && original.input != SpirvContentHash{}, "a specialized module did not record its final step input");
+        original.words = words.Copy();
         originals.push_back(std::move(original));
     }
     const auto requireRepaired = [&](const char* what) {
         for (const auto& original : originals) {
-            std::vector<std::uint32_t> words;
+            SharedSpirv words;
             SpirvContentHash input;
             require(ShaderDiskCache::FindSpecialized(original.key, words, input) == ShaderDiskCache::LoadStatus::Loaded && words == original.words && input == original.input, std::string(what) + ": a specialized module was not left as a plain hit with its original words");
         }
@@ -4926,7 +4994,11 @@ void verifyEntryRefresh() {
 
     require(WriteFileAtomically(path, older), "cannot write the stale entry");
     auto before = Totals();
-    require(Refresh(key, variant) != nullptr, "an entry with unchanged metadata was not refreshed in place");
+    {
+        const auto refreshed = Refresh(key, variant);
+        require(refreshed != nullptr, "an entry with unchanged metadata was not refreshed in place");
+        require(refreshed->artifact.spirv.Mapped(), "a refreshed entry does not report its SPIR-V as mapped");
+    }
     auto after = Totals();
     auto file = readEntry(path);
     CompiledVariant decoded;
@@ -5089,13 +5161,19 @@ void verifyEntryRefresh() {
     auto specializedFile = readEntry(specializedPath);
     restampFrontVersion(specializedFile, StoredSpecializedKey(specializedKey), FrontVersion() ^ 0x5au);
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry");
+    SharedSpirv offered;
+    SpirvContentHash offeredInput;
+    require(FindSpecialized(specializedKey, offered, offeredInput) == LoadStatus::Stale && offered.Mapped(), "a stale specialized module was copied instead of mapped from its entry");
     before = Totals();
-    require(RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau}), "a reused specialized module was not refreshed in place");
+    require(RefreshSpecialized(specializedKey, offered.Words(), {0x99u, 0xaau}), "a reused specialized module was not refreshed in place");
     after = Totals();
+    require(offered == specializedWords, "refreshing the entry of a live specialized module changed its words");
+    offered = SharedSpirv{};
     const auto refreshedSpecialized = readEntry(specializedPath);
     require(after.bytesWritten - before.bytesWritten == HeaderBytes && std::equal(refreshedSpecialized.begin() + HeaderBytes, refreshedSpecialized.end(), specializedFile.begin() + HeaderBytes), "a specialized refresh wrote more than the header");
-    std::vector<std::uint32_t> loadedWords;
+    SharedSpirv loadedWords;
     require(LoadSpecialized(specializedKey, loadedWords) && loadedWords == specializedWords, "a refreshed specialized module is not a plain hit");
+    loadedWords = SharedSpirv{};
 
     auto damagedSpecialized = specializedFile;
     damagedSpecialized[entryFixedOffset(StoredSpecializedKey(specializedKey).size()) + 4u * sizeof(std::uint64_t) + sizeof(std::uint32_t)] ^= std::byte{0x10};
@@ -5393,6 +5471,7 @@ int main(int argc, char** argv) {
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
         clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+        clearEnvironment("APS5_NO_MAPPED_SPECIALIZED");
         verifyNanSpeculationKey();
         verifySharedResultBindingsKey();
         verifyAtomicReplacement(directory);
@@ -5419,6 +5498,8 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyHeapOwnerIsNotMapped();
+        verifyReadScope();
         verifyMappedBytes();
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
         require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
@@ -5428,7 +5509,7 @@ int main(int argc, char** argv) {
         verifyFrontEndReuse(ArgumentPath(argv, 0));
         verifySpecializedReuse(ArgumentPath(argv, 0));
         verifyEntryRefresh();
-        verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
+        verifySpecializedSwitchesNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();

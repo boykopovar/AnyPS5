@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -864,6 +865,10 @@ static void TestNullArguments() {
     request.base.url.impl = nullptr;
     Require(Throws([&] { Validate(request, response); }));
     request.base.url.impl = request.urlText.impl;
+    Require(Throws([&] {
+        _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
+            ResourceRequestPrograms::MarkedRequest<LegacyResourceRequestBase>(), &response.Head(), doNotUse, origin.Get(), nullptr);
+    }));
     Require(!CanSkip());
 }
 

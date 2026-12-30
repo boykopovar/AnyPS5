@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <array>
 #include <cstddef>
@@ -8,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 using NKWebKit::WebCoreAbi::LegacyProtectionSpaceBase;
@@ -175,5 +178,69 @@ int main() {
     TestEmptyInputs(_ZN7WebCore19ProtectionSpaceBaseC2ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE);
     TestNull(_ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE, _ZN7WebCore19ProtectionSpaceBaseC1Ev);
     TestNull(_ZN7WebCore19ProtectionSpaceBaseC2ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE, _ZN7WebCore19ProtectionSpaceBaseC2Ev);
+
+    auto Faults = [](auto action, const char* name) {
+        try {
+            action();
+        } catch (const GuestFaultError& error) {
+            return std::string(error.what()).find(name) != std::string::npos;
+        }
+        return false;
+    };
+    auto* unmapped = reinterpret_cast<LegacyProtectionSpaceBase*>(std::uintptr_t{0x10});
+    Require(Faults([&] { _ZN7WebCore19ProtectionSpaceBaseC1Ev(unmapped); }, "_ZN7WebCore19ProtectionSpaceBaseC1Ev"));
+    Require(Faults([&] { _ZN7WebCore19ProtectionSpaceBaseC2Ev(unmapped); }, "_ZN7WebCore19ProtectionSpaceBaseC2Ev"));
+
+    GuardedBuffer readOnly;
+    auto* readOnlySpace = readOnly.Front<LegacyProtectionSpaceBase>();
+    unsigned char before[sizeof(LegacyProtectionSpaceBase)];
+    std::memcpy(before, readOnlySpace, sizeof(before));
+    readOnly.ReadOnly();
+    Require(Faults([&] { _ZN7WebCore19ProtectionSpaceBaseC1Ev(readOnlySpace); }, "_ZN7WebCore19ProtectionSpaceBaseC1Ev"));
+    Require(std::memcmp(before, readOnlySpace, sizeof(before)) == 0);
+
+    GuardedBuffer straddling;
+    auto* straddlingSpace = reinterpret_cast<LegacyProtectionSpaceBase*>(straddling.Front<unsigned char>() + 4096 - 4);
+    alignas(LegacyProtectionSpaceBase) unsigned char seed[sizeof(LegacyProtectionSpaceBase)];
+    std::memset(seed, 0x5a, sizeof(seed));
+    std::memcpy(straddlingSpace, seed, 4);
+    Require(Faults([&] { _ZN7WebCore19ProtectionSpaceBaseC2Ev(straddlingSpace); }, "_ZN7WebCore19ProtectionSpaceBaseC2Ev"));
+    Require(std::memcmp(straddlingSpace, seed, 4) == 0);
+
+    StringImpl hostImpl = Make("example.com");
+    StringImpl realmImpl = Make("Secure Area");
+    String host(&hostImpl);
+    String realm(&realmImpl);
+    auto* unmappedString = reinterpret_cast<const String*>(std::uintptr_t{0x10});
+    GuardedBuffer valid;
+    auto* validSpace = valid.Front<LegacyProtectionSpaceBase>();
+    Require(Faults([&] {
+        _ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(
+            validSpace, unmappedString, 80, 1, &realm, 1);
+    }, "_ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE"));
+    Require(Faults([&] {
+        _ZN7WebCore19ProtectionSpaceBaseC2ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(
+            validSpace, &host, 80, 1, unmappedString, 1);
+    }, "_ZN7WebCore19ProtectionSpaceBaseC2ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE"));
+    Require(hostImpl.refCount == 4 && realmImpl.refCount == 4);
+
+    GuardedBuffer readOnlyString;
+    auto* readOnlyHost = readOnlyString.Front<String>();
+    std::memcpy(readOnlyHost, &host, sizeof(host));
+    readOnlyString.ReadOnly();
+    _ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(
+        validSpace, readOnlyHost, 80, 1, &realm, 1);
+    Require(validSpace->host.impl == &hostImpl);
+
+    GuardedBuffer straddlingString;
+    auto* straddlingHost = reinterpret_cast<String*>(straddlingString.Front<unsigned char>() + 4096 - 4);
+    std::memcpy(straddlingHost, &host, 4);
+    Require(Faults([&] {
+        _ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(
+            validSpace, straddlingHost, 80, 1, &realm, 1);
+    }, "_ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE"));
+
+    host.impl = nullptr;
+    realm.impl = nullptr;
     return 0;
 }

@@ -19,7 +19,7 @@ namespace {
 
 constexpr std::uint32_t queueDepth = 2;
 constexpr std::uint32_t queueCapacity = queueDepth + 1;
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
 constexpr int queueFull = static_cast<int>(0x80260507);
 constexpr std::chrono::seconds returnLimit{10};
 constexpr std::chrono::milliseconds settle{50};
