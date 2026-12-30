@@ -1,12 +1,27 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using Jsc::ScriptCallAbi::ScriptCallArgumentHandler;
 
@@ -125,12 +140,238 @@ void TestAppendDoubleRounding() {
     _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(&handler);
 }
 
+enum class ExportKind { ConstructC1, ConstructC2, DestroyD1, DestroyD2, AppendValue, AppendBool, AppendInt, AppendUnsigned, AppendLong, AppendULong, AppendLongLong };
+
+struct ExportCase {
+    ExportKind kind;
+    const char* name;
+    bool writes;
+};
+
+constexpr ExportCase Cases[] = {
+    {ExportKind::ConstructC1, "_ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE", true},
+    {ExportKind::ConstructC2, "_ZN10Deprecated25ScriptCallArgumentHandlerC2EPN3JSC14JSGlobalObjectE", true},
+    {ExportKind::DestroyD1, "_ZN10Deprecated25ScriptCallArgumentHandlerD1Ev", false},
+    {ExportKind::DestroyD2, "_ZN10Deprecated25ScriptCallArgumentHandlerD2Ev", false},
+    {ExportKind::AppendValue, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEN3JSC7JSValueE", true},
+    {ExportKind::AppendBool, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEb", true},
+    {ExportKind::AppendInt, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEi", true},
+    {ExportKind::AppendUnsigned, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEj", true},
+    {ExportKind::AppendLong, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEl", true},
+    {ExportKind::AppendULong, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEm", true},
+    {ExportKind::AppendLongLong, "_ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEx", true},
+};
+
+void Invoke(ExportKind kind, ScriptCallArgumentHandler* self) {
+    switch (kind) {
+    case ExportKind::ConstructC1:
+        _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(self, nullptr);
+        return;
+    case ExportKind::ConstructC2:
+        _ZN10Deprecated25ScriptCallArgumentHandlerC2EPN3JSC14JSGlobalObjectE(self, nullptr);
+        return;
+    case ExportKind::DestroyD1:
+        _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(self);
+        return;
+    case ExportKind::DestroyD2:
+        _ZN10Deprecated25ScriptCallArgumentHandlerD2Ev(self);
+        return;
+    case ExportKind::AppendValue:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEN3JSC7JSValueE(self, 0x0a);
+        return;
+    case ExportKind::AppendBool:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEb(self, true);
+        return;
+    case ExportKind::AppendInt:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEi(self, 1);
+        return;
+    case ExportKind::AppendUnsigned:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEj(self, 1u);
+        return;
+    case ExportKind::AppendLong:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEl(self, 1);
+        return;
+    case ExportKind::AppendULong:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEm(self, 1ull);
+        return;
+    case ExportKind::AppendLongLong:
+        _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEx(self, 1);
+        return;
+    }
+}
+
+bool FaultsNamed(ExportKind kind, ScriptCallArgumentHandler* self, const char* name) {
+    try {
+        Invoke(kind, self);
+    } catch (const GuestFaultError& error) {
+        return std::string(error.what()).find(name) != std::string::npos;
+    }
+    return false;
+}
+
+void Prepare(ExportKind kind, ScriptCallArgumentHandler* self) {
+    if (kind == ExportKind::ConstructC1 || kind == ExportKind::ConstructC2) return;
+    _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(self, nullptr);
+}
+
+void RequireIntact(const void* memory, const void* expected, std::size_t bytes) {
+    Require(std::memcmp(memory, expected, bytes) == 0);
+}
+
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+unsigned char* MapTwoPages() {
+    const std::size_t page = PageBytes();
+#ifdef _WIN32
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    void* memory = mmap(nullptr, page * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+    return static_cast<unsigned char*>(memory);
+}
+
+void UnmapTwoPages(unsigned char* memory) {
+    const std::size_t page = PageBytes();
+#ifdef _WIN32
+    Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(memory, page * 2) == 0);
+#endif
+}
+
+void TestGuestPointers() {
+    auto* unmapped = reinterpret_cast<ScriptCallArgumentHandler*>(std::uintptr_t{0x10});
+    for (const ExportCase& test : Cases) {
+        errno = 4321;
+        Require(FaultsNamed(test.kind, unmapped, test.name));
+        Require(errno == 4321);
+        Require(Throws<std::invalid_argument>([&] { Invoke(test.kind, nullptr); }));
+    }
+
+    for (const ExportCase& test : Cases) {
+        GuardedBuffer mapped;
+        auto* self = mapped.At<ScriptCallArgumentHandler>(1);
+        std::memset(self, 0xa5, sizeof(*self));
+        Prepare(test.kind, self);
+        Invoke(test.kind, self);
+        if (test.kind == ExportKind::ConstructC1 || test.kind == ExportKind::ConstructC2) {
+            Require(self->arguments.overflowed == 0);
+            Require(self->arguments.size == 0);
+            Require(self->arguments.capacity == 8);
+            Require(self->arguments.buffer == self->arguments.inlineBuffer);
+            Require(self->arguments.markSet == nullptr);
+            Require(self->globalObject == nullptr);
+        } else if (test.writes) {
+            Require(self->arguments.size == 1);
+        }
+        if (test.kind != ExportKind::DestroyD1 && test.kind != ExportKind::DestroyD2) {
+            _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(self);
+        }
+    }
+
+    for (const ExportCase& test : Cases) {
+        GuardedBuffer mapped;
+        auto* self = mapped.At<ScriptCallArgumentHandler>(1);
+        std::memset(self, 0xa5, sizeof(*self));
+        Prepare(test.kind, self);
+        unsigned char before[sizeof(ScriptCallArgumentHandler)];
+        std::memcpy(before, self, sizeof(before));
+        mapped.ReadOnly();
+        errno = 4321;
+        if (test.writes) {
+            Require(FaultsNamed(test.kind, self, test.name));
+            Require(errno == 4321);
+            RequireIntact(self, before, sizeof(before));
+        } else {
+            Invoke(test.kind, self);
+            RequireIntact(self, before, sizeof(before));
+        }
+    }
+
+    for (const ExportCase& test : Cases) {
+        GuardedBuffer mapped;
+        mapped.NoAccess();
+        auto* self = mapped.At<ScriptCallArgumentHandler>(1);
+        errno = 4321;
+        Require(FaultsNamed(test.kind, self, test.name));
+        Require(errno == 4321);
+    }
+
+    const std::size_t page = PageBytes();
+    constexpr std::size_t MappedPrefix = 8;
+    for (const ExportCase& test : Cases) {
+        unsigned char* memory = MapTwoPages();
+        auto* self = reinterpret_cast<ScriptCallArgumentHandler*>(memory + page - MappedPrefix);
+        unsigned char fill[sizeof(ScriptCallArgumentHandler)];
+        std::memset(fill, 0xa5, sizeof(fill));
+        std::memcpy(self, fill, MappedPrefix);
+        if (test.kind != ExportKind::ConstructC1 && test.kind != ExportKind::ConstructC2) {
+            ScriptCallArgumentHandler constructed;
+            std::memset(&constructed, 0xa5, sizeof(constructed));
+            _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(&constructed, nullptr);
+            std::memcpy(self, &constructed, MappedPrefix);
+        }
+        unsigned char before[MappedPrefix];
+        std::memcpy(before, self, MappedPrefix);
+        errno = 4321;
+        Require(FaultsNamed(test.kind, self, test.name));
+        Require(errno == 4321);
+        RequireIntact(self, before, MappedPrefix);
+        UnmapTwoPages(memory);
+    }
+}
+
+void RequireOversizedInlineRejected(std::int32_t size, std::int32_t capacity) {
+    ScriptCallArgumentHandler handler;
+    _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(&handler, nullptr);
+    handler.arguments.size = size;
+    handler.arguments.capacity = capacity;
+    handler.arguments.buffer = handler.arguments.inlineBuffer;
+    unsigned char before[sizeof(handler)];
+    std::memcpy(before, &handler, sizeof(before));
+    Require(Throws<std::invalid_argument>([&] { _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEb(&handler, true); }));
+    Require(std::memcmp(&handler, before, sizeof(before)) == 0);
+    handler.arguments.size = 0;
+    handler.arguments.capacity = 8;
+    _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(&handler);
+}
+
+void TestAppendOversizedInlineCapacity() {
+    ScriptCallArgumentHandler full;
+    _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(&full, nullptr);
+    full.arguments.size = 8;
+    full.arguments.capacity = 8;
+    Require(Throws<std::runtime_error>([&] { _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEi(&full, 1); }));
+    Require(full.arguments.size == 8);
+    _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(&full);
+
+    constexpr std::int32_t sizes[] = {11, 14, 3000};
+    for (const std::int32_t size : sizes) RequireOversizedInlineRejected(size, 4000);
+    RequireOversizedInlineRejected(11, 12);
+}
+
 } // namespace
 
 int main() {
     TestConstructAndDestroy();
     TestAppend();
     TestAppendDoubleRounding();
+    TestGuestPointers();
+    TestAppendOversizedInlineCapacity();
     std::puts("ScriptCallArgumentHandler tests passed");
     return 0;
 }

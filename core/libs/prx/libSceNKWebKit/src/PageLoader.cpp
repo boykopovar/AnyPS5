@@ -419,6 +419,10 @@ ProcessPool& PoolOf(const Page& page) {
     return static_cast<ProcessPool&>(page.loader->Context());
 }
 
+Preferences& PreferencesOf(const Page& page) {
+    return static_cast<Preferences&>(*page.preferences);
+}
+
 void DidFinishLaunching(ProcessPool& pool, WebProcess& process) {
     if (!process.running) return;
     process.identifier = NextProcessIdentifier();
@@ -468,6 +472,15 @@ std::shared_ptr<DocumentLoad> MakeLoad() {
     }};
 }
 
+std::shared_ptr<WebCoreAbi::Settings> MakeSettings() {
+    return {WebCoreAbi::CreateSettings().release(), [](WebCoreAbi::Settings* settings) { RunOnMainRunLoop([settings] { WebCoreAbi::SettingsRelease()(settings); }); }};
+}
+
+void ReadContent(DocumentLoad& load, const char* function) {
+    LeavePage(load);
+    load.content = ReadDocument(load.source, load.settings, load.pageSettings ? &load.pageSettings->Started() : nullptr, function);
+}
+
 template <typename TAccess>
 auto Locked(std::mutex& mutex, TAccess access) {
     const std::lock_guard lock(mutex);
@@ -476,7 +489,7 @@ auto Locked(std::mutex& mutex, TAccess access) {
 
 void Read(DocumentLoad& load, const std::string& address, const char* function) {
     load.source.url = ParseURL(address).url;
-    load.content = ReadDocument(load.source, load.settings, function);
+    ReadContent(load, function);
     if (!load.content.decoded.usesDefaultEncoding) RequireEncoding(load, function);
 }
 
@@ -521,6 +534,12 @@ void WebProcess::AnswerOpenQuestions() {
     FirstError error;
     for (const auto& question : questions) error.Keep([&question] { question.second(false); });
     error.Throw();
+}
+
+WebCoreAbi::Settings& LaunchSettings::Started() {
+    if (!settings) settings = MakeSettings();
+    if (const auto apply = std::exchange(start, nullptr)) apply(*settings);
+    return *settings;
 }
 
 void PageLoader::Link::Show(Load load) {
@@ -593,6 +612,7 @@ PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
     this->process->pages.push_back(&page);
     static_cast<PageGroup&>(*page.configuration->pageGroup).pages.push_back(&page);
     page.preferences = page.configuration->preferences;
+    PreferencesOf(page).AddPage(*this);
     page.inspector = Make<Inspector>();
     page.inspector->page = &page;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).page = &page;
@@ -605,6 +625,7 @@ PageLoader::~PageLoader() {
     activeListener = nullptr;
     FirstError error;
     if (!page.isClosed) error.Keep([this] { Close(); });
+    PreferencesOf(page).RemovePage(*this);
     std::erase(static_cast<PageGroup&>(*page.configuration->pageGroup).pages, &page);
     replaceProcess(std::make_shared<WebProcess>());
     ThrowOnMainRunLoop(error);
@@ -623,9 +644,32 @@ PageLoader& PageLoader::OfMutable(const void* pageRef, const char* function) {
 
 void PageLoader::InitializeWebPage() {
     if (!hasRunningProcess()) return;
+    startSettings();
     post([isFocused = page.view && page.view->isFocused, defaultEncoding = documentSettings().defaultEncoding](PageLoader& loader) {
         loader.didCreateMainFrame(isFocused, defaultEncoding);
     });
+}
+
+void PageLoader::SetPreferences(Retained<Object> preferences) {
+    if (page.preferences.Get() == preferences.Get()) return;
+    PreferencesOf(page).RemovePage(*this);
+    page.preferences = std::move(preferences);
+    PreferencesOf(page).AddPage(*this);
+    PreferencesDidChange();
+}
+
+void PageLoader::PreferencesDidChange() {
+    changeSettings([preferences = PreferencesOf(page).ExactCopy(), supportsAsyncScrolling = supportsAsyncScrolling](WebCoreAbi::Settings& changed) {
+        WebCoreAbi::ApplyPreferences(changed, *preferences, supportsAsyncScrolling);
+    });
+}
+
+void PageLoader::BackgroundExtendsBeyondPageDidChange() {
+    changeSettings([extends = page.backgroundExtendsBeyondPage](WebCoreAbi::Settings& changed) { changed.values.backgroundShouldExtendBeyondPage = extends; });
+}
+
+void PageLoader::UseFixedLayoutDidChange() {
+    changeSettings([isFixed = page.useFixedLayout](WebCoreAbi::Settings& changed) { changed.values.fixedElementsLayoutRelativeToFrame = isFixed; });
 }
 
 void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function) {
@@ -633,10 +677,11 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     const auto protectedPage = Retained<Page>::Share(&page);
     if (baseURL.empty()) baseURL = "about:blank";
     const auto load = loadOfData(data, mimeType, encoding, baseURL, function);
-    const auto start = startOf(load, baseURL, function);
+    readBeforeStart(*load, baseURL, function);
 
     const MessageHold hold({link});
     if (!hasRunningProcess()) launchProcess(function);
+    const auto start = startOf(load, baseURL, function);
     load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
@@ -649,13 +694,14 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
     const auto protectedPage = Retained<Page>::Share(&page);
     if (baseURL.empty()) baseURL = "about:blank";
     const auto load = loadOfData(data, "text/html", encoding, baseURL, function);
-    const auto start = startOf(load, baseURL, function);
+    readBeforeStart(*load, baseURL, function);
     const auto unreachable = unreachableURL ? std::optional(ParseURL(*unreachableURL).text) : std::nullopt;
     if (unreachable && !unreachable->empty()) load->unreachableURL = unreachable;
 
     const MessageHold hold({link});
     isLoadingAlternateHTMLForFailedLoad = isHandlingFailedLoad;
     if (!hasRunningProcess()) launchProcess(function);
+    const auto start = startOf(load, baseURL, function);
 
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.SetPendingAPIRequest({0, unreachable});
@@ -710,9 +756,16 @@ PageLoader::Load PageLoader::loadOfData(const std::vector<std::uint8_t>& data, c
     return load;
 }
 
-PageLoader::Message PageLoader::startOf(const Load& load, const std::string& address, const char* function) {
-    const bool isRead = _ZN3WTF13isMainRunLoopEv();
-    if (isRead) Read(*load, address, function);
+void PageLoader::readBeforeStart(DocumentLoad& load, const std::string& address, const char* function) {
+    if (!_ZN3WTF13isMainRunLoopEv()) return;
+    if (!hasRunningProcess()) startSettings();
+    load.pageSettings = settings;
+    Read(load, address, function);
+}
+
+PageLoader::Message PageLoader::startOf(const Load& load, const std::string& address, const char* function) const {
+    const bool isRead = _ZN3WTF13isMainRunLoopEv() && load->pageSettings == settings;
+    load->pageSettings = settings;
     return [load, address, function, isRead](PageLoader& loader) {
         if (!isRead) Read(*load, address, function);
         loader.webPageLoadData(load);
@@ -843,11 +896,30 @@ void PageLoader::Terminate() {
 }
 
 DocumentSettings PageLoader::documentSettings() const {
-    const auto& preferences = static_cast<const Preferences&>(*page.preferences);
+    const Preferences& preferences = PreferencesOf(page);
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
             preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))}};
+}
+
+void PageLoader::startSettings() {
+    if (ProgramWebKitVersion() != WebKitVersion::V613) return;
+    const Preferences& preferences = PreferencesOf(page);
+    supportsAsyncScrolling = WebCoreAbi::SupportsAsyncScrolling(preferences);
+    if (!settings) settings = std::make_shared<LaunchSettings>();
+    settings->SetStart([preferences = preferences.ExactCopy(), page = WebCoreAbi::PageStart{page.backgroundExtendsBeyondPage, page.useFixedLayout}](WebCoreAbi::Settings& started) {
+        WebCoreAbi::StartPage(started, *preferences, page);
+    });
+    if (_ZN3WTF13isMainRunLoopEv()) settings->Started();
+}
+
+void PageLoader::changeSettings(LaunchSettings::Change change) {
+    if (!hasRunningProcess() || !settings) return;
+    dispatchToWebPage([settings = settings, sender = std::weak_ptr(process), change = std::move(change)] {
+        const auto sending = sender.lock();
+        if (sending && sending->running) change(settings->Started());
+    });
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -1103,6 +1175,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.activeDOMObjectsAndAnimationsSuspended = false;
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
+    settings = nullptr;
     FirstError error;
     error.Keep([this] { endPresentation(); });
     page.inspector->page = nullptr;
@@ -1526,10 +1599,9 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     const auto& userContent = static_cast<const UserContentController&>(*page.configuration->userContentController);
     if (!userContent.userScripts.empty()) NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
-    if (auto settings = documentSettings(); settings != load->settings) {
-        load->settings = std::move(settings);
-        LeavePage(*load);
-        load->content = ReadDocument(load->source, load->settings, "NKWebKit page load");
+    if (auto current = documentSettings(); current != load->settings) {
+        load->settings = std::move(current);
+        ReadContent(*load, "NKWebKit page load");
     }
     RequireEncoding(*load, "NKWebKit page load");
     if (currentItem && link->document && !link->document->IsAlternate()) currentItem->processWithCachedPage = process;
