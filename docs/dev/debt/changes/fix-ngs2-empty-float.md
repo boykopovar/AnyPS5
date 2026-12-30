@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 silent waveform blocks]
+
+- [NGS2 silent waveform blocks](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) (libSceNgs2.native): flag `0x10` (named `SILENCE` here; no public reference names it) lets a waveform block declare samples without data. PPSA04867 adds one block with flags `0x11`, `data_size` 0 and `num_samples` 16385, then another with flags `0x11` and a 0x800-byte, 1024-sample mono block, which takes the ordinary path. On a 32-bit float voice a dataless block with flags 0 or 0x10, no skip and no repeats ends after the first render as a block of no frames, as measured on PS5 firmware 3.20 and 4.03. On 16-bit PCM under the flag it outputs `num_samples` frames of silence, reported through `decoded_data_size`. The flag's name, its interaction with ATRAC9 and repeats and `waveform_data` for silent blocks were not run on PS5. Run on the PS5 firmware 3.20 and 4.03 module and the PS4 11.00 module on a PC, not a console; no firmware in the repository
