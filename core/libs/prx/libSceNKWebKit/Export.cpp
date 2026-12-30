@@ -9,12 +9,6 @@
 
 extern "C" {
 
-
-int APS5_VABI WKSecurityOriginCreateFromString() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-
 int APS5_VABI libSceNKWebKitLegacyUnknown__plus__plus_v_plus_KlCLFK8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7202,10 +7196,6 @@ int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal23stopProfilingJavaScript
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKWheelEventMake() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore11WindowProxy6windowEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7927,25 +7917,6 @@ int APS5_VABI WKInspectorShowMainResourceForFrame() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKKeyboardEventMake() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-
-int APS5_VABI WKMouseEventMake() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-
-
-
-
-
-
-
-
-
-
 int APS5_VABI WKNotificationManagerProviderDidClickNotification() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7993,14 +7964,6 @@ int APS5_VABI WKPageComputePagesForPrinting() {
 
 
 int APS5_VABI WKPageCopySessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageCopyStandardUserAgentWithApplicationName() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageCopyUserAgent() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8163,10 +8126,6 @@ int APS5_VABI WKPageSetIgnoresViewportScaleLimits() {
 }
 
 int APS5_VABI WKPageSetMaintainsInactiveSelection() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageSetPageContextMenuClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
