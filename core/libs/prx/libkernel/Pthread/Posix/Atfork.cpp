@@ -29,7 +29,7 @@ extern "C" int APS5_VABI pthread_atfork_nid_postfix(PthreadAtforkHandler prepare
     return 0;
 }
 
-std::vector<PthreadAtforkHandlers> PthreadAtforkHandlers_nid_no_patch() {
+extern "C" std::vector<PthreadAtforkHandlers> PthreadAtforkHandlers_nid_no_patch() {
     std::lock_guard lock(atforkLock);
     return atforkHandlers;
 }

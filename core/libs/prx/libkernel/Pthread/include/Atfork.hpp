@@ -14,7 +14,7 @@ struct PthreadAtforkHandlers {
 
 extern "C" int APS5_VABI pthread_atfork_nid_postfix(PthreadAtforkHandler prepare, PthreadAtforkHandler parent, PthreadAtforkHandler child);
 
-std::vector<PthreadAtforkHandlers> PthreadAtforkHandlers_nid_no_patch();
+extern "C" std::vector<PthreadAtforkHandlers> PthreadAtforkHandlers_nid_no_patch();
 
 extern "C" void LockGuestKernelForFork_nid_no_patch();
 extern "C" void UnlockGuestKernelAfterForkParent_nid_no_patch();

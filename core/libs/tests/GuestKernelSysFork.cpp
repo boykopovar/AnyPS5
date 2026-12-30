@@ -50,7 +50,6 @@ struct ChildReport {
     int count;
     int sequence[4];
     int inheritedAfter;
-    int written;
 };
 
 void ReadAll(int descriptor, void* destination, std::size_t bytes) {
@@ -84,7 +83,7 @@ void RunFork(int iteration) {
         report.count = sequenceCount;
         for (int index = 0; index < 4; ++index) report.sequence[index] = sequence[index];
         report.inheritedAfter = inheritedValue;
-        report.written = static_cast<int>(write_nid_postfix(descriptors[1], reinterpret_cast<const char*>(&report), sizeof(report)));
+        Require(write_nid_postfix(descriptors[1], reinterpret_cast<const char*>(&report), sizeof(report)) == static_cast<std::int64_t>(sizeof(report)), "child report write");
         ::_exit(ExpectedExit);
     }
     Require(child > 0, "fork returned the child pid");
@@ -104,7 +103,6 @@ void RunFork(int iteration) {
     Require(report.count == 4, "child atfork handler count");
     for (int index = 0; index < 4; ++index) Require(report.sequence[index] == ChildSequence[index], "child atfork handler order");
     Require(report.inheritedAfter == 0x5678, "child memory isolation");
-    Require(report.written == static_cast<int>(sizeof(report)), "child report write");
     Require(close_nid_postfix(descriptors[0]) == 0, "closing report reader");
     Require(close_nid_postfix(descriptors[1]) == 0, "closing report writer");
     static_cast<void>(iteration);
