@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -39,7 +40,7 @@ void ReleaseStandardStreamInit(int& count) {
 
 extern "C" {
 
-[[noreturn]] void abort_nid_no_patch(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+[[noreturn]] void APS5_VABI abort_nid_no_patch(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 
 void APS5_VABI _ZNSt12system_errorC2ESt10error_codePKc_nid_no_patch(LibcException::SystemErrorObject* self, LibcException::ErrorCode code, const char* message) {
     LibcExceptionConstructSystemError_nid_no_patch(self, code, message);
@@ -662,8 +663,15 @@ APS5_EXPORT("zb3436295XU", _ZNSt9type_infoD2Ev_nid_no_patch);
 }
 APS5_EXPORT("VrWUXy1gqn8", _ZSt10_Rng_abortPKc_nid_no_patch);
 
-int APS5_VABI _ZSt14_Debug_messagePKcS0_j_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+[[noreturn]] void APS5_VABI _ZSt14_Debug_messagePKcS0_j_nid_no_patch(const char* message, const char* file, std::uint32_t line) {
+    fflush_nid_postfix(nullptr);
+    char location[sizeof("(4294967295) : error : ")]{};
+    std::snprintf(location, sizeof(location), "(%u) : error : ", static_cast<unsigned>(line));
+    fputs_nid_postfix(file, &_Stderr_nid_postfix);
+    fputs_nid_postfix(location, &_Stderr_nid_postfix);
+    fputs_nid_postfix(message, &_Stderr_nid_postfix);
+    fputs_nid_postfix("\n", &_Stderr_nid_postfix);
+    abort_nid_no_patch(0, 0, 0, 0, 0, 0);
 }
 APS5_EXPORT("Zn44KZgJtWY", _ZSt14_Debug_messagePKcS0_j_nid_no_patch);
 
@@ -674,11 +682,7 @@ APS5_EXPORT("Zn44KZgJtWY", _ZSt14_Debug_messagePKcS0_j_nid_no_patch);
     if (!GuestCopyIn_nid_no_patch(&table, error, sizeof(table)) || table > std::numeric_limits<std::uintptr_t>::max() - 2 * sizeof(what) ||
         !GuestCopyIn_nid_no_patch(&what, reinterpret_cast<const void*>(table + 2 * sizeof(what)), sizeof(what)) || what == nullptr)
         GuestFault_nid_no_patch("std::_Throw with an unreadable exception or what callback");
-    const char* message = what(error);
-    fflush_nid_postfix(nullptr);
-    fputs_nid_postfix(message, &_Stderr_nid_postfix);
-    fputs_nid_postfix("(0) : error : exception\n", &_Stderr_nid_postfix);
-    abort_nid_no_patch(0, 0, 0, 0, 0, 0);
+    _ZSt14_Debug_messagePKcS0_j_nid_no_patch("exception", what(error), 0);
 }
 APS5_EXPORT("pDFe-IgbTPg", _ZSt6_ThrowRKSt9exception_nid_no_patch);
 
