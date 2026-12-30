@@ -1,23 +1,25 @@
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdlib>
 
 using NKWebKit::HttpAbi::CommonHeader;
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
-using NKWebKit::WebCoreAbi::ResourceRequestBase;
+using ResourceRequestPrograms::ForEachRequestLayout;
 
 static void Require(bool value) {
     if (!value) std::abort();
 }
 
-static HTTPHeaderMap& Headers(ResourceRequestBase& request) {
+static HTTPHeaderMap& Headers(auto& request) {
     return *reinterpret_cast<HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
+template<typename Request>
 static void TestRemovalAndInvalidation() {
-    ResourceRequestBase request{};
+    Request request{};
     request.resourceRequestUpdated = true;
     request.platformRequestUpdated = true;
     CommonHeader entries[] {
@@ -38,6 +40,8 @@ static void TestRemovalAndInvalidation() {
 }
 
 int main() {
-    TestRemovalAndInvalidation();
+    ForEachRequestLayout([]<typename Request>() {
+        TestRemovalAndInvalidation<Request>();
+    });
     return 0;
 }

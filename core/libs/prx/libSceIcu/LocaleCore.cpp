@@ -603,21 +603,25 @@ void WriteResult(char* destination, const std::string& host, const char* caller)
 }
 
 std::int32_t WriteGuest(std::string_view value, char* destination, std::int32_t capacity,
-                        std::int32_t* status, const char* caller) {
+                        std::int32_t* status, const char* caller, bool fullOnly = false) {
     std::string host = ResultBuffer(destination, capacity, value.size());
     const auto length = Write(value, destination ? host.data() : nullptr,
-                              host.empty() ? capacity : static_cast<std::int32_t>(host.size()), status, false);
-    if (*status != kIllegalArgument) WriteResult(destination, host, caller);
+                              host.empty() ? capacity : static_cast<std::int32_t>(host.size()), status, fullOnly);
+    if (*status != kIllegalArgument && !(fullOnly && *status == kBufferOverflow)) WriteResult(destination, host, caller);
     return length;
 }
 
 std::int32_t Component(const char* locale, char* result, std::int32_t capacity,
-                       std::int32_t* status, int which) {
-    if (!status || *status > 0) return 0;
-    if (!locale) locale = Icu::DefaultLocaleName();
-    Parts parts = Parse(locale);
-    const std::string& value = which == 0 ? parts.language : which == 1 ? parts.country : parts.script;
-    return Write(value, result, capacity, status, true);
+                       std::int32_t* status, std::string Parts::*part, const char* caller) {
+    if (!status) return 0;
+    const std::int32_t incoming = ReadStatus(status, caller);
+    if (incoming > 0) return 0;
+    const std::string text = locale ? ReadText(locale, caller, "locale") : Icu::DefaultLocaleName();
+    const Parts parts = Parse(text.c_str());
+    std::int32_t local = incoming;
+    const std::int32_t length = WriteGuest(parts.*part, result, capacity, &local, caller, true);
+    WriteStatus(status, incoming, local, caller);
+    return length;
 }
 
 std::string FromLanguageTag(const char* locale, std::int32_t* status) {
@@ -752,17 +756,17 @@ extern "C" {
 
 std::int32_t APS5_VABI uloc_getLanguage(const char* locale, char* result,
                                        std::int32_t capacity, std::int32_t* status) {
-    return Component(locale, result, capacity, status, 0);
+    return Component(locale, result, capacity, status, &Parts::language, __func__);
 }
 
 std::int32_t APS5_VABI uloc_getCountry(const char* locale, char* result,
                                       std::int32_t capacity, std::int32_t* status) {
-    return Component(locale, result, capacity, status, 1);
+    return Component(locale, result, capacity, status, &Parts::country, __func__);
 }
 
 std::int32_t APS5_VABI uloc_getScript(const char* locale, char* result,
                                      std::int32_t capacity, std::int32_t* status) {
-    return Component(locale, result, capacity, status, 2);
+    return Component(locale, result, capacity, status, &Parts::script, __func__);
 }
 
 std::int32_t APS5_VABI uloc_getBaseName(const char* locale, char* result,

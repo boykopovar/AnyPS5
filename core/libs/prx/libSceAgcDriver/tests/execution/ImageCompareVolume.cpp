@@ -15,6 +15,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -151,7 +152,7 @@ void FillInput(const Variant& variant, std::uint32_t seed) {
         auto* row = Input.data() + tid * InputWords;
         row[0] = random() & 0x3f3f3fu;
         const float reference = tid % 16u == 5u ? std::numeric_limits<float>::quiet_NaN() : tid % 2u == 0u ? Stored(variant.volume.format, random() % 5u) : unit() * 1.5f - 0.25f;
-        row[1] = std::bit_cast<std::uint32_t>(reference);
+        row[1] = std::bit_cast<std::uint32_t>(tid % 4u == 0u ? std::nextafter(reference, 0.0f) : reference);
         for (std::uint32_t axis = 0; axis < 3u; ++axis) {
             float coordinate = unit() * 2.6f - 0.8f;
             if (tid % 4u == 1u) coordinate = (static_cast<float>(static_cast<int>(random() % 1024u) - 256) + 0.5f) / (256.0f * static_cast<float>(extents[axis]));
@@ -267,12 +268,16 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
 }
 
 void RequireNoNativeComparison(std::span<const std::uint32_t> words, const std::string& name) {
-    constexpr std::uint32_t OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90;
+    constexpr std::uint32_t OpTypeImage = 25, OpTypeSampledImage = 27, OpSampledImage = 86, OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, Dim3D = 2;
+    std::set<std::uint32_t> volumes;
     for (std::size_t offset = 5; offset < words.size();) {
         const auto count = words[offset] >> 16u;
         const auto opcode = words[offset] & 0xffffu;
         Require(count != 0u && offset + count <= words.size(), name + ": the SPIR-V module is malformed");
-        Require(opcode != OpImageSampleDrefImplicitLod && opcode != OpImageSampleDrefExplicitLod, name + ": the module holds a native comparison of a 3D image, which Vulkan forbids (VUID-StandaloneSpirv-OpImage-04777)");
+        if (opcode == OpTypeImage && words[offset + 3u] == Dim3D) volumes.insert(words[offset + 1u]);
+        if (opcode == OpTypeSampledImage && volumes.contains(words[offset + 2u])) volumes.insert(words[offset + 1u]);
+        if (opcode == OpSampledImage && volumes.contains(words[offset + 1u])) volumes.insert(words[offset + 2u]);
+        Require((opcode != OpImageSampleDrefImplicitLod && opcode != OpImageSampleDrefExplicitLod) || !volumes.contains(words[offset + 3u]), name + ": the module holds a native comparison of a 3D image, which Vulkan forbids (VUID-StandaloneSpirv-OpImage-04777)");
         offset += count;
     }
 }
