@@ -84,6 +84,7 @@ struct MockDevice {
     std::map<VkQueryPool, VkCommandBuffer> poolWriters;
     std::set<VkQueryPool> occlusionPools;
     std::uint64_t poolsCreated = 0;
+    std::uint64_t timestamps = 0;
     std::uint64_t poolsDestroyed = 0;
     std::uint64_t poolsFreedEarly = 0;
 };
@@ -301,6 +302,7 @@ VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool po
 VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t) {
     std::lock_guard lock(mockLock);
     mock.poolWriters[pool] = commands;
+    ++mock.timestamps;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo* info, const VkAllocationCallbacks*, VkQueryPool* pool) {
@@ -880,6 +882,27 @@ void QueryBatchesNeedNoFenceOffMoltenVk() {
     Expect(mode, mock.fenceCreates == 0 && mock.submitsWithFence == 0, "a batch with timestamps made " + Count(mock.fenceCreates) + " fences and was submitted " + Count(mock.submitsWithFence) + " times with one on a driver other than MoltenVK");
     Expect(mode, mock.fenceStatusCalls == 0 && mock.fenceWaits == 0, "a batch with timestamps polled or waited on a fence on a driver other than MoltenVK");
     ExpectNoLeaks(mode);
+}
+
+void QueuesWithoutTimestampsRecordNone() {
+    const auto mode = Mode::Fenceless;
+    for (const bool supported : {true, false}) {
+        Begin(mode);
+        Recorder::RequestBatchStamps();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        {
+            auto context = mockContext(VK_DRIVER_ID_MESA_RADV);
+            context.queueTimestamps = supported;
+            const auto recorder = std::make_unique<Recorder>(context, true);
+            for (int index = 0; index < 3; ++index) Batch(*recorder, index);
+            CompleteAll();
+            recorder->Sync();
+            Expect(mode, recorder->Idle() && Settled(*recorder, 2), "the sync left a batch in flight");
+        }
+        if (supported) Expect(mode, mock.poolsCreated != 0 && mock.timestamps == 6, "three batches on a queue with timestamps wrote " + Count(mock.timestamps) + " timestamps, not six");
+        else Expect(mode, mock.poolsCreated == 0 && mock.timestamps == 0, "three batches on a queue without timestamps made " + Count(mock.poolsCreated) + " query pools and wrote " + Count(mock.timestamps) + " timestamps");
+        ExpectNoLeaks(mode);
+    }
 }
 
 void LongPictureKeepsItsCompletionRecords() {
@@ -1550,6 +1573,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         TimestampPoolsOutliveLateHandlers();
         FailedFenceWaitAfterTimeline();
         QueryBatchesNeedNoFenceOffMoltenVk();
+        QueuesWithoutTimestampsRecordNone();
         LongPictureKeepsItsCompletionRecords();
 #ifdef _WIN32
         for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
