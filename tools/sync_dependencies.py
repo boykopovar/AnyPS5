@@ -156,20 +156,27 @@ def linked_operations(rows):
     for index in sorted(range(len(rows)), key=lambda i: (rows[i]["start_us"], i)):
         row = rows[index]
         costs[index] = row["end_us"] - row["start_us"]
+        if not math.isfinite(costs[index]):
+            raise ValueError(f"operation {index} has a nonfinite duration")
         for token in dict.fromkeys(row.get("waits", [])):
             if token not in producers:
                 external.append(dict(waiter=index, token=token))
                 continue
             source = producers[token]
-            gap = row["start_us"] - rows[source]["end_us"]
-            if gap < 0:
+            producer_end = rows[source]["end_us"]
+            if row["start_us"] < producer_end:
                 raise ValueError("wait precedes producer completion")
+            gap = row["start_us"] - producer_end
+            if not math.isfinite(gap):
+                raise ValueError(f"operation {index} has a nonfinite synchronization gap")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
             if (index not in previous or costs[source] > costs[previous[index]] or
                     (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]
+            if not math.isfinite(costs[index]):
+                raise ValueError(f"operation {index} has a nonfinite accumulated cost")
     path = []
     if costs:
         current = max(costs, key=lambda i: (costs[i], -i))
@@ -261,10 +268,11 @@ def main():
         if args.wait_log:
             with open_log(args.wait_log) as source:
                 result["hotspots"] = hotspots(source)
+        serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.dot:
-            with args.dot.open("x", encoding="utf-8") as output:
-                output.write(dot(result))
-        write_stdout(json.dumps(result, indent=2) + "\n")
+            with args.dot.open("x", encoding="utf-8") as dot_output:
+                dot_output.write(dot(result))
+        write_stdout(serialized)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

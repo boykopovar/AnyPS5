@@ -3542,10 +3542,6 @@ int APS5_VABI _ZNK7WebCore11JSDOMWindow6windowERN3JSC14JSGlobalObjectE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Settings23webRTCEncryptionEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document18createCDATASectionERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7723,10 +7719,6 @@ int APS5_VABI WKPageComputePagesForPrinting() {
 
 
 
-int APS5_VABI WKPageCopySessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageCountStringMatches() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7838,10 +7830,6 @@ int APS5_VABI WKPageRequestStorageAccessConfirmResultListenerCall() {
 }
 
 int APS5_VABI WKPageRestoreFromSessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21138,10 +21126,6 @@ int APS5_VABI _ZNK7WebCore19MediaElementSession22allowsPictureInPictureEv() {
 }
 
 
-int APS5_VABI _ZNK7WebCore19ResourceRequestBase13isConditionalEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore19UIEventWithKeyState16getModifierStateERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -21811,38 +21795,6 @@ int APS5_VABI _ZNK7WebCore8Position8previousENS_16PositionMoveTypeE() {
 }
 
 int APS5_VABI _ZNK7WebCore8Position8upstreamENS_27EditingBoundaryCrossingRuleE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings15isScriptEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings16areImagesEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings16showDebugBordersEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings18showRepaintCounterEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings18webSecurityEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings23needsSiteSpecificQuirksEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings26authorAndUserStylesEnabledEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Settings28iceCandidateFilteringEnabledEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 

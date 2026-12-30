@@ -807,13 +807,13 @@ std::vector<std::uint8_t> SelfDelimited(const std::uint8_t* packet, std::size_t 
     return out;
 }
 
-void TestOpusMultistreamFamily255(std::uint32_t context) {
-    const bool stereo = (OPUS_STEREO[2] & 0x04u) != 0;
-    const std::uint32_t channels = stereo ? 4 : 2;
-    std::uint32_t mono = 0;
+void TestOpusMultistreamFamily255(std::uint32_t context, const std::uint8_t* packets, int packetCount) {
+    constexpr std::uint32_t streamChannels = 2;
+    constexpr std::uint32_t channels = 2 * streamChannels;
+    std::uint32_t reference = 0;
     std::uint32_t multi = 0;
-    const std::uint32_t parameters[2][3] = {{stereo ? 2u : 1u, 48000, 0}, {channels, 48000, 255}};
-    std::uint32_t* instances[2] = {&mono, &multi};
+    const std::uint32_t parameters[2][3] = {{streamChannels, 48000, 0}, {channels, 48000, 255}};
+    std::uint32_t* instances[2] = {&reference, &multi};
     for (std::size_t index = 0; index < 2; ++index) {
         Require(sceAjmInstanceCreate(context, 24, 0, instances[index]) == 0);
         std::vector<std::uint8_t> batch(4096);
@@ -824,22 +824,22 @@ void TestOpusMultistreamFamily255(std::uint32_t context) {
         Submit(context, info);
         Require(initResult[0] == 0);
     }
-    const std::uint32_t streamChannels = channels / 2;
     std::size_t offset = 0;
-    for (int packet = 0; packet < 3; ++packet) {
-        const std::size_t bytes = OPUS_STEREO[offset] | (std::size_t{OPUS_STEREO[offset + 1]} << 8u);
-        const std::uint8_t* data = OPUS_STEREO + offset + 2;
+    for (int packet = 0; packet < packetCount; ++packet) {
+        const std::size_t bytes = packets[offset] | (std::size_t{packets[offset + 1]} << 8u);
+        const std::uint8_t* data = packets + offset + 2;
         std::vector<std::uint8_t> joined = SelfDelimited(data, bytes);
         joined.insert(joined.end(), data, data + bytes);
         std::vector<std::uint8_t> framed{static_cast<std::uint8_t>(joined.size()), static_cast<std::uint8_t>(joined.size() >> 8u)};
         framed.insert(framed.end(), joined.begin(), joined.end());
-        std::vector<std::int16_t> single(960 * streamChannels, -12345);
+        std::vector<std::int16_t> single(960 * streamChannels, 12345);
         std::vector<std::int16_t> both(960 * channels, -12345);
         DecodeSideband sideband{};
-        RunDecode(context, mono, OPUS_STEREO + offset, 2 + bytes, single.data(), single.size() * sizeof(std::int16_t), sideband);
-        Require(sideband.result == 0);
+        RunDecode(context, reference, packets + offset, 2 + bytes, single.data(), single.size() * sizeof(std::int16_t), sideband);
+        Require(sideband.result == 0 && static_cast<std::size_t>(sideband.inputConsumed) == 2 + bytes && sideband.outputWritten == 960 * streamChannels * 2);
         RunDecode(context, multi, framed.data(), framed.size(), both.data(), both.size() * sizeof(std::int16_t), sideband);
         Require(sideband.result == 0 && static_cast<std::size_t>(sideband.inputConsumed) == framed.size() && sideband.outputWritten == 960 * channels * 2);
+        Require(sideband.totalDecodedSamples == static_cast<std::uint64_t>(packet + 1) * 960);
         for (std::size_t sample = 0; sample < 960; ++sample) {
             for (std::uint32_t channel = 0; channel < streamChannels; ++channel) {
                 Require(both[sample * channels + channel] == single[sample * streamChannels + channel]);
@@ -848,7 +848,7 @@ void TestOpusMultistreamFamily255(std::uint32_t context) {
         }
         offset += 2 + bytes;
     }
-    Require(sceAjmInstanceDestroy(context, mono) == 0);
+    Require(sceAjmInstanceDestroy(context, reference) == 0);
     Require(sceAjmInstanceDestroy(context, multi) == 0);
 }
 
@@ -4396,7 +4396,9 @@ int main(int argc, char** argv) {
     TestOpus(context, 1);
     TestOpusWholeInput(context);
     TestOpusMonoFamily255(context);
-    TestOpusMultistreamFamily255(context);
+    TestOpusMultistreamFamily255(context, OPUS_STEREO, 3);
+    constexpr std::uint8_t monoCodedSilence[] = {7, 0, 0x08, 0x0b, 0xe4, 0xb9, 0xa0, 0xbc, 0x84};
+    TestOpusMultistreamFamily255(context, monoCodedSilence, 1);
     TestOpusFamilyZeroChannels(context);
     TestOpusSurround(context, 3, 0);
     for (std::size_t stream = 0; stream < 2; ++stream) {
