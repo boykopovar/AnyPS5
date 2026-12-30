@@ -436,6 +436,7 @@ struct Sock {
     bool useCrypto = false;
     bool useSignature = false;
     std::uint16_t peerVport = 0;
+    std::uint16_t remoteVport = 0;
     int reuseFlags = 0;
     int routingFlags = 0;
     int keepalive = 0;
@@ -2313,6 +2314,21 @@ static bool send_before_connect(int s, const Sock& snapshot) {
 }
 #endif
 
+static void note_remote_vport(int s, const Sock& socket, std::uint16_t vport) {
+    const int saved = errno;
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    if (current != g_socks.end() && current->second.native == socket.native) current->second.remoteVport = vport;
+    errno = saved;
+}
+
+static std::uint16_t guest_peer_vport(const Sock& socket, const std::array<std::uint8_t, sizeof(sockaddr_storage)>& address) {
+    if (!IsPeerSocket(socket) || socket.family != NET_AF_INET) return 0;
+    std::uint16_t vport = 0;
+    std::memcpy(&vport, address.data() + 8, sizeof(vport));
+    return vport;
+}
+
 int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     Sock socket;
     {
@@ -2325,15 +2341,16 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         it->second.reported_error = 0;
         socket = it->second;
     }
-    if (IsPeerSocket(socket)) NotImplemented_nid_no_patch(__func__);
     std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
     if (const int error = ReadGuestAddress(addr, addrlen, address)) return fail(error);
     if (socket.type == NET_SOCK_DGRAM && address[1] == 0) {
         if (const int error = disconnect_datagram(socket)) return error;
+        note_remote_vport(s, socket, 0);
         return fail(GuestAddressError(socket, address, addrlen, true));
     }
     if (socket.listening) return fail(NET_EOPNOTSUPP);
     if (const int error = GuestAddressError(socket, address, addrlen, true)) return fail(error);
+    const std::uint16_t remoteVport = guest_peer_vport(socket, address);
     sockaddr_storage native{};
     NativeLength native_length = 0;
     if (!guest_to_native_address(address.data(), addrlen, native, native_length)) return fail(NET_EINVAL);
@@ -2348,6 +2365,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     if ((socket.type == NET_SOCK_STREAM || socket.type == NET_SOCK_DGRAM) && native_port(native) == 0) {
         if (socket.type == NET_SOCK_DGRAM) {
             if (const int error = disconnect_datagram(socket)) return error;
+            note_remote_vport(s, socket, 0);
             return fail(NET_EADDRNOTAVAIL);
         }
         sockaddr_storage peer{};
@@ -2384,6 +2402,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
                 NoteGuestListenerConnect(holder.descriptor);
                 socket.native->syntheticConnectExpiry = true;
                 socket.native->connectExpired = true;
+                note_remote_vport(s, socket, remoteVport);
                 return fail(NET_EAGAIN);
             }
         }
@@ -2403,10 +2422,12 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (timedBegan) end_connect(s, socket, false);
 #endif
         if (error == CONNECT_EXPIRED) {
+            note_remote_vport(s, socket, remoteVport);
             socket.native->connectExpired = true;
             return fail(NET_EAGAIN);
         }
         if (error != 0) return fail(error);
+        note_remote_vport(s, socket, remoteVport);
 #ifdef __APPLE__
         note_local_address(s, socket);
         NoteGuestListenerConnect(GuestLoopbackSocket(native).descriptor);
@@ -2433,6 +2454,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     }
 #endif
     if (connected == 0) {
+        note_remote_vport(s, socket, remoteVport);
 #ifdef _WIN32
         if (socket.type == NET_SOCK_STREAM) note_connect_pending(s, socket, false);
         if (socket.type == NET_SOCK_DGRAM) {
@@ -2455,6 +2477,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
 #ifdef _WIN32
     const int connectError = WSAGetLastError();
     if (socket.type == NET_SOCK_STREAM) note_connect_pending(s, socket, (connectError == WSAEWOULDBLOCK && socket.native->nonblock) || connectError == WSAEALREADY);
+    if ((connectError == WSAEWOULDBLOCK && socket.native->nonblock) || connectError == WSAEALREADY)
+        note_remote_vport(s, socket, remoteVport);
     WSASetLastError(connectError);
     if (connectError == WSAEWOULDBLOCK) {
         if (socket.native->nonblock) return fail(NET_EINPROGRESS);
@@ -2462,6 +2486,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (ready == CONNECT_ENDED) return fail(NET_ECONNABORTED);
         if (ready < 0) return fail(native_error());
         if (ready == 0) {
+            note_remote_vport(s, socket, remoteVport);
             socket.native->connectExpired = true;
             return fail(NET_EAGAIN);
         }
@@ -2469,12 +2494,18 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         int size = sizeof(error);
         if (::getsockopt(socket.native->value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0)
             return fail(native_error());
+        if (error == 0) note_remote_vport(s, socket, remoteVport);
         return error == 0 ? 0 : fail(net_error(error));
     }
 #elif defined(__APPLE__)
     if (socket.type == NET_SOCK_STREAM && errno == EISCONN && dropped_tcp_connection(socket.native->value)) return fail(NET_ECONNREFUSED);
+    if (socket.type == NET_SOCK_STREAM && (errno == EINPROGRESS || errno == EALREADY)) note_remote_vport(s, socket, remoteVport);
 #elif defined(__linux__)
-    if (began) end_connect(s, socket, errno == EINPROGRESS || errno == EALREADY || errno == EINTR);
+    if (began) {
+        const bool pending = errno == EINPROGRESS || errno == EALREADY || errno == EINTR;
+        end_connect(s, socket, pending);
+        if (pending) note_remote_vport(s, socket, remoteVport);
+    }
 #endif
     return fail(native_error());
 }
@@ -3211,6 +3242,8 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             return fail(native_error());
     } else if (optname == NET_SO_SCE_CONNECTTIMEO) {
         if (value < 0) return fail(NET_EINVAL);
+        const std::int64_t rounded = (static_cast<std::int64_t>(value) + 999) / 1000 * 1000;
+        value = static_cast<int>(std::min<std::int64_t>(rounded, INT_MAX));
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
@@ -3493,7 +3526,7 @@ int APS5_VABI sceNetGetpeername(int s, void* addr, uint32_t* addrlen) {
     NativeLength native_length = sizeof(native);
     if (::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&native), &native_length) != 0)
         return fail(native_error());
-    return CopyGuestSocketAddress(native, addr, addrlen);
+    return CopyGuestSocketAddress(native, addr, addrlen, socket.remoteVport);
 }
 
 constexpr int NET_SOCKINFO_F_SELF = 0x1;
