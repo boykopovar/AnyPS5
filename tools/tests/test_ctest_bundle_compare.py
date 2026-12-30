@@ -767,6 +767,15 @@ class CliTests(BundleFixture, unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue(err)
 
+    def test_unknown_junit_encoding_returns_two_and_names_the_bundle(self):
+        baseline = self.bundle()
+        candidate = self.bundle(raw=b'<?xml version="1.0" encoding="utf-88"?><testsuite><testcase name="a"/></testsuite>')
+        code, out, err = self.cli(baseline, candidate, "--json")
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(str(candidate), err)
+        self.assertIn("malformed JUnit", err)
+
     def test_comparison_errors_name_the_failing_bundle(self):
         for side in ("baseline", "candidate"):
             for kind in ("json", "schema"):
