@@ -150,9 +150,12 @@ void CheckIpv4Control(int sender, int receiver, int boundSender, int wildcardSen
     RequireEmpty(receiver, "a malformed IP_SENDSRCADDR record sent data");
     const std::array<std::uint8_t, 4> loopback{127, 0, 0, 1};
     Cmsg source{IpProtoIp, IpSendSourceAddress, Bytes(loopback.data(), loopback.size())};
-    RequireFailed(SendControl(sender, BuildControl({source}), address.data(), address.size(), kPayload), ErrorInvalid,
+    const int unbound = sceNetSocket("sendmsg-control-unbound", 2, 2, 17);
+    Require(unbound >= 0, "create unbound source sender");
+    RequireFailed(SendControl(unbound, BuildControl({source}), address.data(), address.size(), kPayload), ErrorInvalid,
         "IP_SENDSRCADDR on an unbound socket must fail EINVAL");
     RequireEmpty(receiver, "IP_SENDSRCADDR on an unbound socket sent data");
+    Require(sceNetSocketClose(unbound) == 0, "close unbound source sender");
     const std::array<std::uint8_t, 4> any{0, 0, 0, 0};
     Cmsg anySource{IpProtoIp, IpSendSourceAddress, Bytes(any.data(), any.size())};
     RequireFailed(SendControl(wildcardSender, BuildControl({anySource}), address.data(), address.size(), kPayload), ErrorInvalid,
