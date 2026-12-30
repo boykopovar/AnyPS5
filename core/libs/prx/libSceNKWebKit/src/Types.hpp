@@ -588,6 +588,7 @@ public:
     std::optional<std::uint16_t> port;
     bool protocolNull = false;
     bool hostNull = false;
+    bool isUnique = false;
 };
 
 class View final : public ObjectOf<ObjectType::View> {

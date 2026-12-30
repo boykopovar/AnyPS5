@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawProgramTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTargetHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -48,6 +49,12 @@ namespace AgcDriver::DriverDetail {
 namespace {
 
 constexpr std::size_t MaxPendingRelocations = 1024;
+
+std::atomic<Driver::IndirectRecordHook> indirectRecordHook{nullptr};
+
+void RunIndirectRecordHook(const VulkanDevice& device, const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages, std::uint32_t record) {
+    if (const auto hook = indirectRecordHook.load(std::memory_order_acquire)) hook(device, graphics, stages, record);
+}
 
 bool TraceShaderCorrelation() {
     static const bool enabled = std::getenv("APS5_TRACE_SHADER_CORRELATION") != nullptr;
@@ -135,6 +142,8 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
         require(verdict != DrawVerdict::Split, merge ? "the merge pass of a late-test merge split still writes depth or stencil" : "the depth pass of a late-test merge split asked to split again");
         return verdict;
     };
+    std::optional<SynchronousDrawCompileScope> preparing;
+    if (split.synchronousCompile) preparing.emplace();
     if (pass(false, true) == DrawVerdict::Rejected || pass(true, true) == DrawVerdict::Rejected) return DrawVerdict::Rejected;
     const SynchronousDrawCompileScope synchronous;
     const auto depthPass = pass(false, false);
@@ -142,6 +151,15 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
     const auto mergePass = pass(true, false);
     if (mergePass == DrawVerdict::Rejected) return mergePass;
     return depthPass == DrawVerdict::Drawn || mergePass == DrawVerdict::Drawn ? DrawVerdict::Drawn : DrawVerdict::Nothing;
+}
+
+namespace {
+
+DrawTargetHistory& drawTargetHistory() {
+    static auto& history = *new DrawTargetHistory;
+    return history;
+}
+
 }
 
 struct DrawTail {
@@ -160,6 +178,7 @@ struct DrawTail {
     std::uint64_t drawAlias = 0;
     bool lookupDeferred = false;
     bool behindWait = false;
+    bool synchronousCompile = false;
     bool pipelined = false;
     bool traceIndirect = false;
     std::uint64_t dumpTarget = 0;
@@ -443,6 +462,10 @@ std::unordered_map<std::uint64_t, CpuIndirectProgram>& CpuIndirectPrograms() {
 
 }
 
+void Driver::SetIndirectRecordHook(IndirectRecordHook hook) {
+    indirectRecordHook.store(hook, std::memory_order_release);
+}
+
 DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
     PerformanceTimer timing("Driver.Draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -673,9 +696,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         NoteResultWarning(ResultWarning::DrawSkipped);
         return drawn();
     }
+    const auto waitsForShaders = [&] { return AsyncDrawCompile() && (!drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)) || !graphics.depthTest || graphics.depthCompare == VK_COMPARE_OP_ALWAYS); };
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
-        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height};
+        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height, waitsForShaders()};
         return DrawVerdict::Split;
     }
     auto& pixel = tail.pixel;
@@ -799,6 +823,9 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (drain) DrawFinisher::Get().Drain();
         else DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Reads, false);
     }
+    std::optional<SynchronousDrawCompileScope> synchronous;
+    if (waitsForShaders()) synchronous.emplace();
+    tail.synchronousCompile = SynchronousDrawCompile();
     auto& memory = tail.memory;
     auto& linked = tail.linked;
     memory.reserve(2 * programs.size() + 32);
@@ -864,6 +891,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (profile) tail.handedAt = std::chrono::steady_clock::now();
         DrawFinisher::Get().Enqueue([this, tailHolder] {
             auto& job = *tailHolder;
+            std::optional<SynchronousDrawCompileScope> synchronousJob;
+            if (job.synchronousCompile) synchronousJob.emplace();
             const auto pickedAt = job.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             PendingDrawPhases outer{};
             if (job.profile) {
@@ -1272,10 +1301,43 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     }
     if (PerformanceTrace::Recording()) census = Graphics::ClassifyDirectDraw(graphics, drawParameters, stages, localDevice->PrimitiveListRestart());
 
-    if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false) && !specializedImageSelectors() && !localDevice->DrawDescriptorsFit(graphics, stages)) {
+    const auto captureGeometryShader = [&]() -> const ShaderRecompiler::RecompileResult& {
+        static std::mutex captureMutex;
+        static auto& captureShaders = *new std::map<std::pair<std::uint32_t, std::uint32_t>, ShaderRecompiler::RecompileResult>;
+        auto geometry = *graphics.stages.tessellationGeometry;
+        geometry.esgsItemSize = Graphics::CapturedItemDwords(geometry, stages);
+        std::lock_guard captureLock(captureMutex);
+        auto found = captureShaders.find({geometry.esgsItemSize, geometry.primitivesPerGroup});
+        if (found == captureShaders.end()) found = captureShaders.emplace(std::pair{geometry.esgsItemSize, geometry.primitivesPerGroup}, ShaderRecompiler::BuildTessellationCaptureGeometryShader(geometry, localDevice->Target(), localDevice->GeometryLimits())).first;
+        return found->second;
+    };
+    const auto withCaptureGeometry = [](std::vector<Graphics::CompiledShader>& drawn, const ShaderRecompiler::RecompileResult& capture) {
+        const auto evaluation = std::ranges::find_if(drawn, [](const Graphics::CompiledShader& stage) { return stage.stage == Stage::TessellationEvaluation; });
+        require(evaluation != drawn.end(), "tessellation followed by a geometry stage has no domain program");
+        drawn.insert(std::next(evaluation), Graphics::CompiledShader{Stage::Geometry, &capture, 0});
+    };
+    bool captureGeometryInserted = false;
+    const auto drawDescriptorsFit = [&] {
+        if (!graphics.stages.tessellationGeometry || captureGeometryInserted) return localDevice->DrawDescriptorsFit(graphics, stages);
+        auto drawn = stages;
+        withCaptureGeometry(drawn, captureGeometryShader());
+        return localDevice->DrawDescriptorsFit(graphics, drawn);
+    };
+    const auto logSpecializedSelectors = [&] {
         static std::mutex loggedMutex;
         static std::set<std::uint64_t> logged;
         if (std::lock_guard loggedLock(loggedMutex); logged.insert(programs.front().binary.codeAddress).second) std::fprintf(stderr, "[runtime-graphics-fields] a draw of 0x%llx specializes its image selectors: its descriptors exceed a limit of the device\n", static_cast<unsigned long long>(programs.front().binary.codeAddress));
+    };
+    const auto selectorsExceedLimits = [&] {
+        if (!ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false) || specializedImageSelectors() || drawDescriptorsFit()) return false;
+        logSpecializedSelectors();
+        return true;
+    };
+    if (selectorsExceedLimits()) {
+        {
+            std::lock_guard cacheLock(drawCacheMutex);
+            ++drawEntryCounters.selectorRestarts;
+        }
         const SpecializedSelectorsScope selectors;
         if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
         restartFinishedDraw(tail);
@@ -1357,20 +1419,10 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     };
     if (graphics.rectList) buildRectList();
     if (graphics.stages.tessellationGeometry) {
-        static std::mutex captureMutex;
-        static auto& captureShaders = *new std::map<std::pair<std::uint32_t, std::uint32_t>, ShaderRecompiler::RecompileResult>;
-        auto geometry = *graphics.stages.tessellationGeometry;
         results.reserve(programs.size() + 2u);
-        const auto evaluation = std::ranges::find_if(stages, [](const Graphics::CompiledShader& stage) { return stage.stage == Stage::TessellationEvaluation; });
-        require(evaluation != stages.end(), "tessellation followed by a geometry stage has no domain program");
-        geometry.esgsItemSize = Graphics::CapturedItemDwords(geometry, stages);
-        {
-            std::lock_guard captureLock(captureMutex);
-            auto found = captureShaders.find({geometry.esgsItemSize, geometry.primitivesPerGroup});
-            if (found == captureShaders.end()) found = captureShaders.emplace(std::pair{geometry.esgsItemSize, geometry.primitivesPerGroup}, ShaderRecompiler::BuildTessellationCaptureGeometryShader(geometry, localDevice->Target(), localDevice->GeometryLimits())).first;
-            results.push_back(found->second);
-        }
-        stages.insert(std::next(evaluation), Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
+        results.push_back(captureGeometryShader());
+        withCaptureGeometry(stages, results.back());
+        captureGeometryInserted = true;
     }
     const bool lastVertexPatches = programs.size() == 2u && programResults[0] != nullptr && programResults[1] != nullptr && Graphics::LastVertexPatches(graphics, stages, localDevice->ProvokingVertexLast(), localDevice->Target().tessellation.has_value(), localDevice->PrimitiveListRestart(), drawParameters.indexed);
     const bool perVertexInputs = lastVertexPatches || (programs.size() == 2u && Graphics::LastVertexPerVertexInputs(graphics, stages, localDevice->ProvokingVertexLast()));
@@ -1394,8 +1446,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     else require(programs.empty() || programResults.back() == nullptr || programResults.back()->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation, "a pixel shader that reads Layer behind a mesh shader needs exactly one materialized mesh program before it");
     if (!programs.empty() && programResults.back() != nullptr && programResults.back()->barycentricEmulation.active && graphics.stages.path == Graphics::ShaderPath::Geometry) {
         require(localDevice->Target().mesh.has_value(), "a pixel shader on the mesh path reads barycentrics, and this device has neither VK_KHR_fragment_shader_barycentric nor mesh shaders (VK_EXT_mesh_shader), so they cannot be provided or emulated");
-        require(!graphics.rectList && graphics.stages.mesh && programs.size() == 2 && programResults[0] != nullptr && programResults[1] != nullptr && stages.size() == 2, "a pixel shader that reads barycentrics needs exactly one mesh program before it to emulate them");
-        meshBarycentrics = ShaderRecompiler::MeshBarycentricLayoutOf(*programResults[1]);
+        require(!graphics.rectList && graphics.stages.mesh && stages.size() == 2 && stages[0].stage == Stage::Mesh && stages[1].stage == Stage::Fragment && programResults[0] != nullptr && programResults.back() != nullptr, "a pixel shader that reads barycentrics needs exactly one mesh program before it to emulate them");
+        meshBarycentrics = ShaderRecompiler::MeshBarycentricLayoutOf(*programResults.back());
         if (programResults[0]->meshBarycentrics != meshBarycentrics) {
             const auto pushBytes = programResults[0]->pushConstants.size();
             const auto exports = programResults[0]->parameterExports;
@@ -1411,12 +1463,19 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         require(graphics.stages.path == Graphics::ShaderPath::Vertex && programs.size() == 2 && programResults[0] != nullptr && stages.size() == 2, "a pixel shader that reads barycentrics without VK_KHR_fragment_shader_barycentric needs a vertex shader before it");
         const auto geometryLimits = localDevice->GeometryLimits();
         results.reserve(programs.size() + 2u);
-        if (Graphics::BarycentricGeometryRoute(*programResults[0], lastVertexPatches, geometryLimits.has_value(), localDevice->Target().tessellation.has_value())) {
-            results.push_back(ShaderRecompiler::BuildBarycentricGeometryShader(*programResults[0], *programResults[1], localDevice->Target(), geometryLimits));
+        const bool tessellation = localDevice->Target().tessellation.has_value();
+        const bool patchTopology = Graphics::BarycentricPatchTopology(graphics, localDevice->PrimitiveListRestart(), drawParameters.indexed);
+        std::optional<ShaderRecompiler::RecompileResult> geometry;
+        if (Graphics::BarycentricGeometryRoute(*programResults[0], lastVertexPatches, geometryLimits.has_value(), tessellation)) {
+            geometry = ShaderRecompiler::TryBuildBarycentricGeometryShader(*programResults[0], *programResults[1], localDevice->Target(), geometryLimits);
+            require(geometry.has_value() || (tessellation && patchTopology), "the emulated barycentric interface exceeds the geometry stage's device limits, and the tessellation patches that would replace it need tessellation shaders and a triangle list or strip they can take");
+        }
+        if (geometry) {
+            results.push_back(std::move(*geometry));
             stages.insert(stages.begin() + 1, Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
         } else {
-            require(!ShaderRecompiler::FindVertexLayerOutput(programResults[0]->spirv.Words()) || (graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!graphics.primitiveRestart || !localDevice->PrimitiveListRestart())) || (graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!graphics.primitiveRestart || !drawParameters.indexed)), "a vertex gl_Layer with emulated barycentrics goes through tessellation patches, which need a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw; the geometry stage cannot forward it, as Vulkan does not fix its input vertex order relative to the provoking vertex");
-            require((graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!graphics.primitiveRestart || !localDevice->PrimitiveListRestart())) || (graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!graphics.primitiveRestart || !drawParameters.indexed)), "a pixel shader that reads barycentrics without VK_KHR_fragment_shader_barycentric or geometry shaders needs a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw");
+            require(patchTopology || !ShaderRecompiler::FindVertexLayerOutput(programResults[0]->spirv.Words()), "a vertex gl_Layer with emulated barycentrics goes through tessellation patches, which need a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw; the geometry stage cannot forward it, as Vulkan does not fix its input vertex order relative to the provoking vertex");
+            require(patchTopology, "a pixel shader that reads barycentrics without VK_KHR_fragment_shader_barycentric or geometry shaders needs a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw");
             auto patches = ShaderRecompiler::BuildBarycentricTessellationShaders(*programResults[0], *programResults[1], localDevice->Target(), localDevice->MaxFragmentInputComponents(), graphics.provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 2u : 0u);
             const auto first = results.size();
             results.push_back(std::move(patches.control));
@@ -1559,9 +1618,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             std::uint32_t value;
         };
         std::vector<RecordWord> recordWords;
+        std::uint64_t recordDescriptorChecks = 0;
         const auto countRecordWords = [&] {
-            if (wordsForwarded == 0 && stagesRecompiled == 0 && wordsRefused == 0 && wordsVerified == 0) return;
+            if (wordsForwarded == 0 && stagesRecompiled == 0 && wordsRefused == 0 && wordsVerified == 0 && recordDescriptorChecks == 0) return;
             std::lock_guard cacheLock(drawCacheMutex);
+            drawEntryCounters.recordDescriptorChecks += recordDescriptorChecks;
             drawEntryCounters.recordWordsForwarded += wordsForwarded;
             drawEntryCounters.recordStagesRecompiled += stagesRecompiled;
             drawEntryCounters.recordWordsRefused += wordsRefused;
@@ -1601,7 +1662,14 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             std::snprintf(message, sizeof(message), "APS5_VERIFY_DRAW_PUSH_WORD: stage %zu (program 0x%llx) with its record's user word forwarded as push data differs from its full build in its %s", programIndex, static_cast<unsigned long long>(programs[programIndex].binary.codeAddress), what);
             throw std::runtime_error(message);
         };
+        const auto recordFits = [&] {
+            ++recordDescriptorChecks;
+            return drawDescriptorsFit();
+        };
         bool recordedOne = false;
+        bool layoutFits = true;
+        const SynchronousDrawCompileScope synchronous;
+        std::optional<SpecializedSelectorsScope> recordSelectors;
         for (std::uint32_t record = 0; record < records.size(); ++record) {
             const auto& arguments = records[record];
             if (traceIndirect) std::fprintf(stderr, "[draw]   record %u: count %u instances %u first %u vertexOffset %u startInstance %u\n", record, arguments.count, arguments.instances, arguments.firstVertexOrIndex, arguments.vertexOffset, arguments.firstInstance);
@@ -1644,6 +1712,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 setMeshIndexBuffer(direct);
                 patched.insert(0);
             }
+            bool rematerialized = false;
             for (const auto programIndex : patched) {
                 const auto pushBytes = programResults[programIndex]->pushConstants.size();
                 const auto previousInfo = vertexInfos[programIndex];
@@ -1673,6 +1742,53 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     stage->registeredImageViews = stageCaptures[programIndex].registeredViews.get();
                 }
                 ++stagesRecompiled;
+                rematerialized = true;
+            }
+            if (rematerialized && ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) layoutFits = recordFits();
+            const bool recordOverLimit = !layoutFits;
+            const auto refuseOverLimit = [&] {
+                {
+                    std::lock_guard cacheLock(drawCacheMutex);
+                    ++drawEntryCounters.recordsOverLimit;
+                }
+                ReportRefusedDraw(RefusedDraw(programs.front().binary.codeAddress, "indirect draw record " + std::to_string(record) + " exceeds a device descriptor limit after specializing its image selectors"));
+            };
+            if (recordOverLimit && specializedImageSelectors()) {
+                refuseOverLimit();
+                continue;
+            } else if (recordOverLimit) {
+                logSpecializedSelectors();
+                recordSelectors.emplace();
+                std::uint32_t recordCursor = 0;
+                for (std::size_t programIndex = 0; programIndex < programs.size(); ++programIndex) {
+                    if (programResults[programIndex] == nullptr || roles[programIndex] == Role::GeometryBack) continue;
+                    const auto stageKind = programs[programIndex].binary.stage;
+                    recordCursor = Graphics::StagePushOffset(recordCursor, stageKind, fixedSlots);
+                    require(recordCursor <= Graphics::PushBlockBytes(fixedSlots), "stage push constant offset exceeds the pipeline push constant block");
+                    const auto pushBudget = Graphics::StagePushBudget(Graphics::StagePushLimit(graphics.stages, recordCursor, graphics.depthRemap.mode != 0u), recordCursor, stageKind, fixedSlots, hasFragment);
+                    pushOffsets[programIndex] = recordCursor;
+                    auto& result = results[resultIndex[programIndex]];
+                    const bool tessellation = stageKind == Stage::TessellationControl || stageKind == Stage::TessellationEvaluation;
+                    const auto rebuiltState = stageGraphics(programIndex);
+                    result = *materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
+                    if (!rejected.empty()) return DrawVerdict::Rejected;
+                    require(result.pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
+                    for (auto& stage : stages) {
+                        if (stage.program != &result) continue;
+                        stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
+                        stage.pushConstantOffset = result.pushConstants.empty() ? 0u : recordCursor;
+                    }
+                    recordCursor += static_cast<std::uint32_t>(result.pushConstants.size());
+                }
+                {
+                    std::lock_guard cacheLock(drawCacheMutex);
+                    ++drawEntryCounters.recordSelectorRebuilds;
+                }
+                layoutFits = recordFits();
+                if (!layoutFits) {
+                    refuseOverLimit();
+                    continue;
+                }
             }
             fold(*programResults[0], direct);
             if (graphics.rectList && patched.contains(0)) buildRectList();
@@ -1688,6 +1804,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                 }
                 phaseTiming.Phase(DrawRowVectors);
+                RunIndirectRecordHook(*localDevice, graphics, stages, record);
                 auto writes = drawWriteRanges(graphics, stages);
                 auto reads = QueuedDrawReadRanges(direct, stages);
                 const auto commitQueue = submission.queue;
@@ -1719,6 +1836,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             noteDrawWriters(stages, submission.queue);
             phaseTiming.Phase(DrawRowVectors);
             localDevice->Draw(graphics, direct, stages, snapshots, nullptr, tracePtr, 0, nullptr, borderColorTable);
+            RunIndirectRecordHook(*localDevice, graphics, stages, record);
             phaseTiming.Phase(DrawRowGraphics);
         }
         countRecordWords();

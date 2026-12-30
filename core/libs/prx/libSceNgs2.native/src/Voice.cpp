@@ -164,6 +164,7 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
                     }
                     for (auto& overlap : conv.overlap) std::fill(overlap.begin(), overlap.end(), 0.0f);
                     conv.fdlCursor = 0;
+                    conv.partitionOffset = 0;
                     conv.pendingTail = 0;
                 }
                 if (IsSampler()) {
@@ -429,6 +430,18 @@ static Ngs2SamplerShape CurrentShape(const Ngs2Voice& voice) {
             jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes, pcmStarted, !voice.samplerReplayBlocks.empty()};
 }
 
+static bool EmptyFloatBlock(std::uint32_t waveformType, std::uint32_t flags, const Ngs2WaveformBlock& block) {
+    return !PS4_LIBRARY && waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_F32L &&
+           (flags == 0 || flags == SCE_NGS2_WAVEFORM_BLOCKS_FLAG_SILENCE) &&
+           block.data_size == 0 && block.num_repeats == 0 && block.num_skip_samples == 0;
+}
+
+static const std::uint8_t* BlockData(std::uint32_t waveformType, const Ngs2SamplerVoiceWaveformBlocksParam& param, const Ngs2WaveformBlock& block) {
+    const auto* data = static_cast<const std::uint8_t*>(param.data);
+    if (data == nullptr || EmptyFloatBlock(waveformType, param.flags, block)) return data;
+    return data + block.data_offset;
+}
+
 static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& blocks, std::uint32_t maxBlocks) {
     const bool reset = (blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET) != 0;
     if (!shape.accepts && !reset) return false;
@@ -439,7 +452,7 @@ static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformB
     const auto superframeBytes = shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9 ? shape.frame.superframeBytes : 0;
     for (std::uint32_t i = 0; blocks.blocks != nullptr && i < blocks.num_blocks; ++i) {
         const auto& block = blocks.blocks[i];
-        const auto* data = blocks.data == nullptr ? nullptr : static_cast<const std::uint8_t*>(blocks.data) + block.data_offset;
+        const auto* data = BlockData(shape.waveformType, blocks, block);
         if (block.data_size == 0 && block.num_samples == 0) continue;
         if ((blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND) == 0 || data != end || block.user_data != lastUserData ||
             (superframeBytes != 0 && tailBytes % superframeBytes == 0)) {
@@ -516,6 +529,7 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
+        if (EmptyFloatBlock(shape.waveformType, param.flags, block)) continue;
         if (allowsSilence && block.data_size == 0) {
             if (shape.waveformType != SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) throw std::runtime_error("NGS2: a dataless waveform block under the silence flag is not implemented for this format");
             continue;
@@ -1148,12 +1162,12 @@ static void AddWaveformBlocks(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBl
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
-        if (allowsSilence && block.data_size == 0) {
+        if (allowsSilence && block.data_size == 0 && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
             voice.blocks.push_back({nullptr, block});
             Ngs2SaveSamplerBlock(voice, voice.blocks.back());
             continue;
         }
-        voice.blocks.push_back({static_cast<const std::uint8_t*>(param.data) + block.data_offset, block});
+        voice.blocks.push_back({BlockData(voice.waveformType, param, block), block});
         if (voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_VAG) Ngs2DecodeVag(voice, voice.blocks.back());
         Ngs2SaveSamplerBlock(voice, voice.blocks.back());
     }
