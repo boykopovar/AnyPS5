@@ -80,6 +80,7 @@ def report_paths(folder, errors):
 def aggregate_runs(options):
     errors = []
     runs = {}
+    seen_reports = set()
     conflicts = set()
     ignored = duplicates = 0
     for path in sorted(report_paths(options.path, errors)):
@@ -93,12 +94,13 @@ def aggregate_runs(options):
                 ArithmeticError, RecursionError, zlib.error) as error:
             errors.append(f"{path.name} - {error}")
             continue
+        if run["sha256"] in seen_reports:
+            duplicates += 1
+            continue
+        seen_reports.add(run["sha256"])
         key = run["run_key"]
         if key in runs:
-            if runs[key]["sha256"] != run["sha256"]:
-                conflicts.add(key)
-            else:
-                duplicates += 1
+            conflicts.add(key)
         else:
             runs[key] = run
     for key in sorted(conflicts):

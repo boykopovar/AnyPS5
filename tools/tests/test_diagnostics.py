@@ -788,6 +788,17 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(artifact.get("memory"), expected)
             self.assertIn("did not drain", artifact["audio"])
 
+    def test_aggregate_counts_duplicates_of_each_conflicting_report(self):
+        folder = self.folder / "reports"
+        folder.mkdir()
+        data = json.loads((FIXTURES / "stop-none.json").read_text(encoding="utf8"))
+        for index, calls in enumerate((2, 7, 7, 2)):
+            data["missing"]["functions"] = [dict(library="libSample", name="paint", calls=calls)]
+            (folder / f"{index}.json").write_text(json.dumps(data), encoding="utf8")
+        result = self.cli("aggregate", folder, code=7)
+        self.assertEqual(result["duplicates"], 2)
+        self.assertEqual((result["runs"], result["groups"], len(result["errors"])), (0, [], 1))
+
     def test_evidence_index(self):
         import diagnostic_history as history
 
