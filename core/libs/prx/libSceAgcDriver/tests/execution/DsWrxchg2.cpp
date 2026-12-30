@@ -253,15 +253,23 @@ int main() {
         RunCoinciding(*device);
         CheckCoinciding();
         RunOverlap(*device, 32u, 32u, false, true, "wave32-1w");
-        RunOverlap(*device, 64u, 32u, false, true, "wave32-2w");
-        RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-membar");
+        if (const auto subgroupSize = device->ComputeTarget(32u).subgroupSize; subgroupSize >= 32u) {
+            RunOverlap(*device, 64u, 32u, false, true, "wave32-2w");
+            RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-membar");
+        } else {
+            std::printf("skipped, the two-wave wave32 overlap cases need subgroup size 32 or more, device reports %u\n", subgroupSize);
+        }
         if (device->Target().subgroupSize > 32u && !device->Target().waveLdsMemoryBarriers) {
             RunOverlap(*device, 64u, 32u, false, true, "wave32-2w-wide", true);
             RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-wide-membar", true);
         }
         RunOverlap(*device, 64u, 64u, false, true, "wave64-1w");
-        RunOverlap(*device, 128u, 64u, true, true, "wave64-2w-membar");
-        RunOverlap(*device, 128u, 64u, true, false, "wave64-2w-membar-unspanned");
+        if (const auto subgroupSize = device->ComputeTarget(64u).subgroupSize; subgroupSize >= 32u) {
+            RunOverlap(*device, 128u, 64u, true, true, "wave64-2w-membar");
+            RunOverlap(*device, 128u, 64u, true, false, "wave64-2w-membar-unspanned");
+        } else {
+            std::printf("skipped, the two-wave wave64 overlap cases need subgroup size 32 or more, device reports %u\n", subgroupSize);
+        }
         CheckRejections(*device);
         std::puts("ds wrxchg2 tests passed");
         return 0;
