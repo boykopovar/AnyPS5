@@ -1553,6 +1553,17 @@ class BinaryRebase(unittest.TestCase):
         self.assertNotIn("other than conflict resolution", output.getvalue())
 
 
+class DefaultOntoTests(unittest.TestCase):
+    def test_missing_default_base_names_the_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_git(root, "init", "-q", "-b", "feature")
+            with self.assertRaises(ValueError) as raised:
+                rebase_verify.default_onto(root)
+            self.assertIn(str(root.resolve()), str(raised.exception))
+            self.assertIn("no base branch found", str(raised.exception))
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--shard":
         if len(sys.argv) != 3 or "/" not in sys.argv[2]:

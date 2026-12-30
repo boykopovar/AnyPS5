@@ -23,15 +23,16 @@ def git(root, *arguments, raw=False):
 def default_onto(root, name=None):
     if name:
         return name
+    location = Path(root).resolve()
     for candidate in CANDIDATES:
-        found = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
+        found = subprocess.run(["git", "-C", str(location), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
                                capture_output=True, encoding="utf-8", errors="replace")
         if found.returncode == 0:
             return candidate
         if found.returncode != 1:
             detail = found.stderr.strip() or f"exit status {found.returncode}"
-            raise ValueError(f"{root}: Git could not resolve the base branch: {detail}")
-    raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
+            raise ValueError(f"{location}: Git could not resolve the base branch: {detail}")
+    raise ValueError(f"{location}: no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
 
 
 def people(root, base, tip):
