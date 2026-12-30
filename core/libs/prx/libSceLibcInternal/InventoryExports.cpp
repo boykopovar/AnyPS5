@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -13,6 +14,24 @@
 #include <mutex>
 
 namespace {
+
+void DestroyWideCtype(GuestLocale::CtypeFacet* self, const char* caller) {
+    constexpr auto flagOffset = offsetof(GuestLocale::CtypeFacet, deleteTable);
+    constexpr auto tableOffset = offsetof(GuestLocale::CtypeFacet, classification);
+    static_assert(flagOffset == 0x28 && tableOffset == 0x10);
+    const auto address = reinterpret_cast<std::uintptr_t>(self);
+    std::int32_t deleteTable{};
+    if (!self || address > std::numeric_limits<std::uintptr_t>::max() - (flagOffset + sizeof(deleteTable) - 1)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    const std::int16_t* table = nullptr;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&deleteTable, reinterpret_cast<const void*>(address + flagOffset), sizeof(deleteTable)) &&
+        (!deleteTable || GuestCopyIn_nid_no_patch(&table, reinterpret_cast<const void*>(address + tableOffset), sizeof(table)));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+    if (deleteTable) free_nid_no_patch(const_cast<std::int16_t*>(table));
+}
 
 std::mutex standardStreamInitMutex;
 int narrowStreamInitCount = -1;
@@ -146,11 +165,13 @@ std::streamsize APS5_VABI _ZNSt15basic_streambufIwSt11char_traitsIwEE9showmanycE
 }
 APS5_EXPORT("olsoiZsezkk", _ZNSt15basic_streambufIwSt11char_traitsIwEE9showmanycEv_nid_no_patch);
 
+void APS5_VABI _ZNSt5ctypeIwED1Ev_nid_postfix(GuestLocale::CtypeFacet* self) {
+    DestroyWideCtype(self, __func__);
+}
 
-
-
-int APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch(GuestLocale::CtypeFacet* self) {
+    DestroyWideCtype(self, __func__);
+    _ZdlPv_nid_no_patch(self);
 }
 APS5_EXPORT("zOPA5qnbW2U", _ZNSt5ctypeIwED0Ev_nid_no_patch);
 

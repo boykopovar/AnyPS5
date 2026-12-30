@@ -37,7 +37,7 @@ int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryC2ERS2__nid_no_pat
 int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryD2Ev_nid_no_patch();
 std::streamsize APS5_VABI _ZNSt15basic_streambufIcSt11char_traitsIcEE9showmanycEv_nid_no_patch(std::basic_streambuf<char>*);
 std::streamsize APS5_VABI _ZNSt15basic_streambufIwSt11char_traitsIwEE9showmanycEv_nid_no_patch(std::basic_streambuf<wchar_t>*);
-int APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch();
+void APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch(GuestLocale::CtypeFacet* self);
 void APS5_VABI _ZNSt6_WinitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt6_WinitC2Ev_nid_no_patch(void* self);
 int APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch();
