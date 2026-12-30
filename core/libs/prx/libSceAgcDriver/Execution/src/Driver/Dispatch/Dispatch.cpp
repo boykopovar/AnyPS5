@@ -60,7 +60,21 @@ void NotePipelineSkip(std::uint64_t address, std::size_t words) {
     if (skips.skipped[address]++ == 0) std::fprintf(stderr, "[dispatch] skipping the dispatches of compute shader 0x%llx while its pipeline builds (%zu SPIR-V words)\n", static_cast<unsigned long long>(address), words);
 }
 
+SkippedWrites& skippedWrites() {
+    static SkippedWrites writes;
+    return writes;
+}
+
+void NoteHeldReader(std::uint64_t reader, std::uint64_t writer) {
+    NoteResultWarning(ResultWarning::DispatchNotCompiled);
+    static std::mutex mutex;
+    static std::set<std::pair<std::uint64_t, std::uint64_t>> reported;
+    std::lock_guard lock(mutex);
+    if (reported.emplace(reader, writer).second) std::fprintf(stderr, "[dispatch] skipping the dispatches of compute shader 0x%llx while the output of 0x%llx it reads is missing\n", static_cast<unsigned long long>(reader), static_cast<unsigned long long>(writer));
+}
+
 void NotePipelineReady(std::uint64_t address) {
+    skippedWrites().Forget(address);
     auto& skips = pipelineSkips();
     if (!skips.any.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(skips.mutex);
@@ -223,6 +237,13 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     };
     const bool ahead = AsyncDrawCompile() && localDevice != nullptr;
     std::size_t buildingWords = 0;
+    const auto noteSkip = [&] {
+        for (const auto& part : parts) {
+            bool bounded = true;
+            if (part.result != nullptr) skippedWrites().Note(address, DispatchWriteRanges(*part.result, bounded), frameSerial.load(std::memory_order_relaxed));
+        }
+        NotePipelineSkip(address, buildingWords);
+    };
     const auto compile = [&](std::span<const std::size_t> which, bool skippable) {
         try {
             std::vector<ShaderMemory*> memoryViews;
@@ -294,8 +315,19 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
     prepare(first, ahead);
     if (buildingWords != 0) {
-        NotePipelineSkip(address, buildingWords);
+        noteSkip();
         return;
+    }
+    if (ahead && !skippedWrites().Empty()) {
+        SkippedWrites::Ranges reads;
+        for (const auto part : first) {
+            const auto ranges = DispatchReadRanges(*parts[part].result);
+            reads.insert(reads.end(), ranges.begin(), ranges.end());
+        }
+        if (const auto writer = skippedWrites().Writer(address, reads, frameSerial.load(std::memory_order_relaxed))) {
+            NoteHeldReader(address, *writer);
+            return;
+        }
     }
     bool skippable = false;
     if (ahead) {
@@ -438,7 +470,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             }
             if (!missing.empty()) prepare(missing, skippable);
             if (buildingWords != 0) {
-                NotePipelineSkip(address, buildingWords);
+                noteSkip();
                 return;
             }
             skippable = false;
@@ -1133,6 +1165,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
         if ((ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *compiledResult)) {
+            bool bounded = true;
+            skippedWrites().Note(address, DispatchWriteRanges(*compiledResult, bounded), frameSerial.load(std::memory_order_relaxed));
             NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }

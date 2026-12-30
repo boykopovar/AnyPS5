@@ -632,6 +632,42 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (asynchronous) {
+            auto* writerOutput = reinterpret_cast<std::uint32_t*>(block + WriterOutputOffset);
+            const std::vector<std::uint32_t> cleared(Lanes * Groups, 0xdeadbeefu);
+            std::memcpy(block + WriterOffset, Writer().data(), Writer().size() * sizeof(std::uint32_t));
+            WriteGuest(Address(writerOutput), std::as_bytes(std::span(cleared)));
+            WriteGuest(Address(output), std::as_bytes(std::span(cleared)));
+            const auto writerDescriptor = BufferDescriptor(Address(writerOutput), Lanes * Groups * 4u);
+            auto writerData = userData;
+            std::copy(writerDescriptor.begin(), writerDescriptor.end(), writerData.begin() + 4);
+            auto readerData = userData;
+            std::copy(writerDescriptor.begin(), writerDescriptor.end(), readerData.begin());
+            const auto result = [&](const std::uint32_t* words) {
+                std::vector<std::uint32_t> values(Lanes * Groups);
+                AgcDriver::GuestMemory::Read(Address(words), std::as_writable_bytes(std::span(values)));
+                return values;
+            };
+            std::uint32_t skipped = 0;
+            for (;; ++skipped) {
+                std::vector<std::uint32_t> packet;
+                AppendDispatch(packet, Address(block + WriterOffset), writerData);
+                AppendDispatch(packet, Address(callerBlock), readerData);
+                Submit(packet);
+                const bool written = result(writerOutput) != cleared;
+                const bool read = result(output) != cleared;
+                Require(written || !read, "split table call driver: a split dispatch read the output of a dispatch skipped while its pipeline builds");
+                if (written) {
+                    Require(read, "split table call driver: a split dispatch stayed skipped after the dispatch it reads ran");
+                    break;
+                }
+                Require(skipped < 600u, "split table call driver: the writer was still skipped after 600 attempts");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            Require(skipped != 0u, "split table call driver: the writer ran before its pipeline was built");
+            const auto values = result(output);
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) Require(values[index] == Expected(input[index] + 5u, index, loops), "split table call driver: a split dispatch released by its writer holds a wrong value");
+        }
         AgcDriverShutdown_nid_postfix();
         std::puts(typedLoads ? "split table call driver typed-load test passed" : "split table call driver test passed");
         return 0;

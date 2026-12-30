@@ -80,6 +80,61 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const S
     return ranges;
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchReadRanges(const ShaderRecompiler::RecompileResult& compiled) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (const auto& binding : compiled.bindings) {
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
+                if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 4) break;
+                const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4;
+                const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                const auto bytes = Graphics::ShaderResources::GuestBufferBytes(binding, element);
+                if (descriptor.Base48() != 0 && bytes != 0) ranges.emplace_back(descriptor.Base48(), descriptor.Base48() + bytes);
+            } else if (binding.role == ShaderRecompiler::DescriptorRole::GuestImages) {
+                if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) break;
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
+                if (Graphics::IsNullTextureResource(words)) continue;
+                const auto resource = Graphics::DecodeTextureResource(words);
+                ranges.emplace_back(resource.baseAddress, resource.baseAddress + std::max<std::uint64_t>(Graphics::SurfaceGuestBytes(resource), 1u));
+            }
+        }
+    }
+    return ranges;
+}
+
+void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame) {
+    if (ranges.empty()) return;
+    std::lock_guard lock(mutex);
+    auto& noted = writes[program];
+    std::erase_if(noted, [&](const auto& entry) { return entry.second + HeldFrames < frame; });
+    for (const auto& range : ranges) noted[range] = frame;
+    any.store(true, std::memory_order_release);
+}
+
+void SkippedWrites::Forget(std::uint64_t program) {
+    if (Empty()) return;
+    std::lock_guard lock(mutex);
+    writes.erase(program);
+    any.store(!writes.empty(), std::memory_order_release);
+}
+
+std::optional<std::uint64_t> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame) {
+    if (Empty()) return std::nullopt;
+    std::lock_guard lock(mutex);
+    for (auto& [program, noted] : writes) std::erase_if(noted, [&](const auto& entry) { return entry.second + HeldFrames < frame; });
+    std::erase_if(writes, [](const auto& entry) { return entry.second.empty(); });
+    any.store(!writes.empty(), std::memory_order_release);
+    for (const auto& [program, noted] : writes) {
+        if (program == reader) continue;
+        for (const auto& [written, noteFrame] : noted) {
+            for (const auto& read : reads) {
+                if (read.first < written.second && written.first < read.second) return program;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 void Driver::noteForeignWriter(std::uint64_t begin, std::uint64_t end, std::uint32_t queue) {
     if (!foreignWriters() || !(writeEvidenceEnabled() || traceCapSync()) || end <= begin) return;
     std::lock_guard lock(writtenBuffersMutex);
