@@ -24,10 +24,6 @@
 
 - [sceNpUtilNumChars and sceNpXmlParseInit](../../../core/libs/prx/libSceNpCommon/Strings.cpp) (libSceNpCommon) - the console behavior for unreadable or unwritable guest pointers is unmeasured. As a host-safety fallback `sceNpUtilNumChars` reads the string through a checked copy and returns `0x80550601` on failure; `sceNpXmlParseInit` builds the 0x260-byte context locally, copies it out once, and returns `0x80550601` if unwritable, preserving `errno`.
 
-- [sceNpStrToInt32, sceNpStrToInt64, sceNpStrToUInt32 and sceNpStrToUInt64](../../../core/libs/prx/libSceNpCommon/Strings.cpp) (libSceNpCommon) - returning `0x80558009` for a null or unreadable source string is a host-safety fallback that preserves `errno` and leaves the value and parsed-length outputs unchanged; console behavior on those pointers is unmeasured. The source is copied in page-bounded chunks; an inaccessible read after a readable prefix is accepted only when parsing stops before the end of that prefix.
-
-- [sce::np::RingBufMemory::Expand](../../../core/libs/prx/libSceNpCommon/RingBuf.cpp) (libSceNpCommon) - expanding a memory ring buffer with no storage throws `std::invalid_argument` on the host, and an unwritable object throws before the storage is reallocated; the module behavior on those invalid states was not measured. The allocator is not called in either case.
-
 - [sceNpServerErrorJsonGetErrorCode and sceNpServerErrorJsonMultiGetErrorCode](../../../core/libs/prx/libSceNpCommon/Json.cpp) (libSceNpCommon) - returning the HTTP status error for a null, unreadable or over-2 GiB JSON body and preserving `errno` is a host-safety fallback; console behavior on those pointers is unmeasured. The body is copied before parsing.
 
 # libSceVrTracker2
@@ -74,6 +70,6 @@
 
 # libSceNgs2.native
 
-## add Functional
+## change [sceNgs2ParseWaveformData and sceNgs2ParseWaveformFile guest pointers]
 
-- [sceNgs2ParseWaveformData](../../../core/libs/prx/libSceNgs2.native/src/Atrac9.cpp) (libSceNgs2.native) - reading the guest waveform bytes through bounded `GuestCopyIn_nid_no_patch` chunks and returning `SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA` with `errno` preserved for an unreadable input is a host-safety fallback; console behavior on inaccessible waveform memory is unmeasured.
+- [sceNgs2ParseWaveformData and sceNgs2ParseWaveformFile guest pointers](../../../core/libs/prx/libSceNgs2.native/src/Atrac9.cpp) (libSceNgs2.native) - the waveform info is cleared, parsed into a host copy and written out through the guest copy helpers, which `sceNgs2ParseWaveformUser` also reaches; returning `INVALID_OUT_ADDRESS` for an unwritable info is a host-safety fallback, and console behaviour on unmapped memory is unmeasured. `sceNgs2ParseWaveformData` reads the guest waveform bytes through page-bounded `GuestCopyIn_nid_no_patch` chunks into reused 4 KiB staging and returns `SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA` with `errno` preserved for an unreadable input; console behavior on inaccessible waveform memory is unmeasured.
