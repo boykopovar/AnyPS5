@@ -128,6 +128,17 @@ void TestStores() {
     Require(common.CookiesFor("a.html") == "-");
 }
 
+void TestSingleWebProcess() {
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore()), other(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    WKContextSetUsesSingleWebProcess(context.Get(), true);
+    StoreScene first(context, priv.Get()), second(context, other.Get());
+    Require(first.CookiesFor("set1") == "-" && second.CookiesFor("set2") == "one=1" && first.CookiesFor("a.html") == "one=1; two=2");
+    Forget(other.Get());
+    Require(second.CookiesFor("a.html") == "one=1; two=2");
+    Forget(priv.Get());
+    Require(second.CookiesFor("a.html") == "-");
+}
+
 void TestAnswers() {
     const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
     Answers answers;
@@ -597,5 +608,5 @@ void TestFreesOnMainThread() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "far.invalid=127.0.0.1,proxy.invalid=127.0.0.1");
-    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
+    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestSingleWebProcess, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
 }
