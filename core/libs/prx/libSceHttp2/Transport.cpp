@@ -427,6 +427,7 @@ struct Request::State {
     std::vector<std::string> challenges;
     std::string authorization;
     std::optional<Credentials> credentials;
+    std::string credentialsRealm;
     bool savedCredentials = false;
     unsigned authentications = 0;
     std::string location;
@@ -574,12 +575,14 @@ struct Request::State {
         const auto challenge = SelectChallenge(challenges);
         if (!challenge) return false;
         Require(payloadSize == 0, "sceHttp2: authentication of a request with a body is not implemented");
-        Require(++authentications <= MaxAuthentications, "sceHttp2: authentication limit exceeded; console error mapping is unknown");
-        if (credentials && !challenge->stale) {
-            if (savedCredentials) settings.authCache->Erase(Origin(), challenge->realm);
+        if (credentials && (!challenge->stale || challenge->realm != credentialsRealm)) {
+            if (savedCredentials) settings.authCache->Erase(Origin(), credentialsRealm);
             credentials.reset();
-        } else if (!credentials && settings.authCache) {
-            credentials = settings.authCache->Find(Origin(), challenge->realm);
+        }
+        Require(++authentications <= MaxAuthentications, "sceHttp2: authentication limit exceeded; console error mapping is unknown");
+        if (!credentials) {
+            credentialsRealm = challenge->realm;
+            if (settings.authCache) credentials = settings.authCache->Find(Origin(), challenge->realm);
             savedCredentials = credentials.has_value();
         }
         if (!credentials) AskCredentials(lock, *challenge);

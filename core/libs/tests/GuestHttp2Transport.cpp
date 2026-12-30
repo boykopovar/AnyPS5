@@ -3885,6 +3885,25 @@ void Authentication(int ssl) {
         Require(client.login.calls.size() == 3 && server.Requests().size() == 5, "a refused new login is not kept");
     }
     {
+        const std::string other = "WWW-Authenticate: Basic realm=\"other\"\r\n", third = "WWW-Authenticate: Basic realm=\"third\"\r\n";
+        Script server({Refusal(BasicChallenge), Refusal(other), Accepted, Refusal(BasicChallenge), Refusal(other), Accepted, Refusal(third), Refusal(other), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"first", "1", 1}, {"other", "2", 1}, {"first", "3"}, {"third", "4"}};
+        for (const std::size_t calls : {2u, 3u, 4u}) {
+            client.Expect(server.Url(), 200, "welcome");
+            Require(client.login.calls.size() == calls, "a login is dropped and found under its own realm");
+        }
+        const auto requests = server.Requests();
+        Require(AuthorizationOf(requests[2]) == AuthorizationOf(requests[5]) && AuthorizationOf(requests[5]) == AuthorizationOf(requests[8]), "authorization of another realm");
+    }
+    {
+        const std::string digest = "WWW-Authenticate: Digest realm=\"";
+        Script server({Refusal(digest + "first\", qop=\"auth\", nonce=\"1\"\r\n"), Refusal(digest + "second\", qop=\"auth\", nonce=\"2\", stale=true\r\n"), Accepted});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2 && client.login.calls[1].realm == "second", "a stale nonce of another realm asks again");
+    }
+    {
         const std::string digest = "WWW-Authenticate: Digest realm=\"r\", qop=\"auth\", nonce=\"";
         Script server({Refusal(digest + "first\"\r\n"), Refusal(digest + "second\", stale=TRUE\r\n"), Accepted});
         LoginClient client(ssl);
@@ -3910,6 +3929,17 @@ void Authentication(int ssl) {
         LoginClient client(ssl);
         client.Create(server.Url());
         Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }) && client.login.calls.size() == 6, "bounded authentication");
+    }
+    {
+        std::vector<std::string> replies(8, Refusal(BasicChallenge));
+        replies.push_back(Accepted);
+        Script server(std::move(replies));
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}};
+        client.Create(server.Url());
+        Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "bounded saved authentication");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 7, "the last refused login is dropped");
     }
     {
         Script server({Refusal(BasicChallenge)});
