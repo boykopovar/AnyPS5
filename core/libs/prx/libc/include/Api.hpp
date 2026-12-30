@@ -1498,6 +1498,8 @@ int APS5_VABI iswupper_nid_postfix(std::uint32_t c);
 int APS5_VABI iswxdigit_nid_postfix(std::uint32_t c);
 int APS5_VABI iswascii_nid_postfix(std::uint32_t c);
 int APS5_VABI iswctype_nid_postfix(std::uint32_t c, std::uint64_t mask);
+std::uint64_t APS5_VABI ___runetype_nid_postfix(std::int32_t rune);
+const void* APS5_VABI __getCurrentRuneLocale_nid_postfix();
 int APS5_VABI _Iswctype_nid_postfix(std::uint32_t c, std::uint64_t type);
 int APS5_VABI _Iswctype_nid_no_patch(std::uint32_t c, std::uint64_t type);
 std::uint64_t APS5_VABI wctype_nid_postfix(const char* property);

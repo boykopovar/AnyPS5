@@ -40,6 +40,7 @@ static_assert(offsetof(DocumentsMapTraits::Entry, document) == 16);
 DocumentsMap& AllDocumentsMap();
 Document* DocumentByIdentifier(const ScriptExecutionContextIdentifier& identifier);
 void RequireNoFrame(const Document& document, const char* function);
+void RequireNoPage(const Document& document, const char* function);
 Document& TopDocumentOf(const Document& document);
 Document& EnsureTemplateDocument(Document& document);
 
