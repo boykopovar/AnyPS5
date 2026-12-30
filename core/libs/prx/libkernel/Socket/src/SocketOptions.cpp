@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -125,6 +128,12 @@ using NativeOptionValue = const void*;
 using NativeOptionOutput = void*;
 int HostError() { return GuestErrorFromHost(errno); }
 #endif
+
+int NativeSocketType(NativeHandle handle, int& type) {
+    socklen_t size = sizeof(type);
+    if (::getsockopt(handle, SOL_SOCKET, SO_TYPE, reinterpret_cast<NativeOptionOutput>(&type), &size)) return HostError();
+    return 0;
+}
 
 int NativeBoolean(int option) {
     switch (option) {
@@ -574,7 +583,9 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
         if (length < sizeof(int)) return ErrorInvalid;
         int number;
         if (const int fault = ReadValue(&number, value, sizeof(number))) return fault;
-        if (datagram) {
+        int type;
+        if (const int error = NativeSocketType(handle, type)) return error;
+        if (type != SOCK_STREAM) {
 #ifdef _WIN32
             constexpr int nativeOption = IP_DONTFRAGMENT;
             const int mode = number != 0;
@@ -656,9 +667,8 @@ static int ResolveIpv6Option(NativeHandle handle, int option, int& nativeOption)
         return 0;
     }
     if (option != GuestIpv6DontFrag) return ErrorNoProtocolOption;
-    int type = 0;
-    socklen_t size = sizeof(type);
-    if (::getsockopt(handle, SOL_SOCKET, SO_TYPE, reinterpret_cast<NativeOptionOutput>(&type), &size)) return HostError();
+    int type;
+    if (const int error = NativeSocketType(handle, type)) return error;
     nativeOption = type == SOCK_STREAM ? 0 : IPV6_DONTFRAG;
     return 0;
 }
