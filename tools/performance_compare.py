@@ -206,11 +206,8 @@ def graphics_metrics(summary):
 
 
 def phase_per_present(summary, name):
-    ranked = summary["top_phases_ms_per_frame"]
-    if name in ranked:
-        return ranked[name]
     total = summary.get("phase_totals_ms", {}).get(name)
-    return total / summary["presents"] if total is not None else None
+    return total / summary["presents"] if total is not None else summary["top_phases_ms_per_frame"].get(name)
 
 
 def unbound_counts(summary):
@@ -243,8 +240,12 @@ def compare(baseline, candidate):
     metrics["gpu_busy_ms_per_present"] = delta(baseline["gpu_busy_ms_per_present"], candidate["gpu_busy_ms_per_present"])
     before_phases = baseline["top_phases_ms_per_frame"]
     after_phases = candidate["top_phases_ms_per_frame"]
-    phases = {name: delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
-              for name in sorted(before_phases.keys() | after_phases.keys())}
+    phases = {}
+    for name in sorted(before_phases.keys() | after_phases.keys()):
+        if name in before_phases and name in after_phases:
+            phases[name] = delta(before_phases[name], after_phases[name])
+        else:
+            phases[name] = delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
     before_workers, after_workers = baseline["worker_busy_pct"], candidate["worker_busy_pct"]
     workers = {name: delta(before_workers.get(name), after_workers.get(name))
                for name in sorted(before_workers.keys() | after_workers.keys())}
@@ -266,7 +267,7 @@ def compare(baseline, candidate):
                    if contexts[0].get(key) != contexts[1].get(key)}
     notes = ["Compare captures from the same machine, title, content version and scene; matching recorded metadata cannot verify the physical machine or scene.",
              "Changes are candidate minus baseline. A negative frame-time change means a shorter frame interval.",
-             "Phases outside a capture's top list use its recorded total divided by presents when available.",
+             "When a phase appears in only one top list, both captures use their recorded totals divided by presents when available.",
              "Worker busy changes are percentage points; change (%) is relative to the baseline. "
              "Workers are matched by their recorded names; a missing worker is unreported, not idle."]
     if any(values["baseline"] is not None or values["candidate"] is not None for values in graphics.values()):
