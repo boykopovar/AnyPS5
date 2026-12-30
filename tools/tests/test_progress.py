@@ -1013,6 +1013,18 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("the output directory is required", stderr.getvalue())
 
+    def test_progress_map_links_to_standalone_svg(self):
+        libraries, shaders = self.library_snapshot()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            progress.write_site(output, libraries, shaders)
+            page = (output / "progress.html").read_text(encoding="utf-8")
+            link = re.search(r'<a href="([^"]+)"><img src="progress\.svg" alt="([^"]+)"></a>', page)
+            self.assertIsNotNone(link)
+            self.assertEqual(link[1], "progress.svg")
+            self.assertIn("progress map", link[2].lower())
+            self.assertIn("<title>libScePad:", (output / link[1]).read_text(encoding="utf-8"))
+
     def test_module_filter_is_what_the_site_writes(self):
         libraries, shaders = self.library_snapshot()
         with tempfile.TemporaryDirectory() as directory:
