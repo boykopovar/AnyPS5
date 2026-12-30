@@ -138,6 +138,16 @@ static void TestParsePartialFinalFrame() {
     std::filesystem::remove(path);
 }
 
+static void TestParseManyFrames() {
+    auto data = Vag(1, 300);
+    Unit(data, 1, 0, 0)[1] = 6;
+    Unit(data, 1, 299, 0)[1] = 3;
+    Ngs2WaveformInfo info{};
+    Require(sceNgs2ParseWaveformData(data.data(), data.size(), &info) == SCE_NGS2_OK);
+    Require(info.num_samples == 300 * FrameSamples && info.loop_begin_position == 0 && info.loop_end_position == 300 * FrameSamples);
+    Require(info.num_blocks == 1 && SameBlock(info.block[0], HeaderSize, 300 * FrameBytes, UINT32_MAX, 300 * FrameSamples));
+}
+
 static void TestParseLoop() {
     auto data = Vag(1, 4);
     Unit(data, 1, 1, 0)[1] = 6;
@@ -438,6 +448,7 @@ static void TestErrors() {
 int main() {
     TestParseHeader();
     TestParsePartialFinalFrame();
+    TestParseManyFrames();
     TestParseLoop();
     TestParseFile();
     TestPlayback();

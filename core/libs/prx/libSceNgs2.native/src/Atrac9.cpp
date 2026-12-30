@@ -303,13 +303,14 @@ static int ParseVag(std::size_t size, TRead&& read, Ngs2WaveformInfo& info) {
     const std::uint32_t channels = header[0x1e] != 0 ? header[0x1e] : 1u;
     const std::uint32_t frameBytes = VAG_FRAME_BYTES * channels;
     const std::uint32_t dataSize = ReadBe32(header + 0x0c);
+    const std::uint32_t sampleRate = ReadBe32(header + 0x10);
     const std::size_t payload = size - VAG_HEADER_SIZE;
     if (dataSize > payload || payload < static_cast<std::size_t>(frameBytes) + VAG_FRAME_BYTES) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
     const bool dropsFrame = (read(VAG_HEADER_SIZE + frameBytes, VAG_FRAME_BYTES)[1] & 2) == 0;
     const std::uint64_t lastFrame = dataSize != 0 ? (dataSize - 1u) / frameBytes : 0;
     const std::uint64_t scanBytes = lastFrame * frameBytes + VAG_FRAME_BYTES;
     if (!dropsFrame && dataSize != 0 && scanBytes > payload) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
-    info.format = {SCE_NGS2_WAVEFORM_TYPE_VAG, channels, ReadBe32(header + 0x10), 0, 0, 0};
+    info.format = {SCE_NGS2_WAVEFORM_TYPE_VAG, channels, sampleRate, 0, 0, 0};
     info.data_offset = VAG_HEADER_SIZE;
     info.data_size = dataSize;
     if (dataSize / frameBytes > UINT32_MAX / VAG_FRAME_SAMPLES) throw std::runtime_error("NGS2: a VAG waveform of more than 2^32 samples is not implemented");
@@ -549,12 +550,11 @@ int APS5_VABI sceNgs2ParseWaveformData(const void* data, size_t data_size, Ngs2W
     if (data == nullptr) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
     struct GuestWaveformReadError {};
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    std::vector<std::vector<std::uint8_t>> pieces;
+    std::array<std::uint8_t, 4096> stage {};
     const auto readBytes = [&](std::size_t at, std::size_t count) -> const std::uint8_t* {
-        if (at > data_size || count > data_size - at) throw GuestWaveformReadError{};
-        auto& piece = pieces.emplace_back(std::max<std::size_t>(count, 1));
-        if (count != 0 && !ReadGuestBytes(piece.data(), bytes + at, count)) throw GuestWaveformReadError{};
-        return piece.data();
+        if (at > data_size || count > data_size - at || count > stage.size()) throw GuestWaveformReadError{};
+        if (count != 0 && !ReadGuestBytes(stage.data(), bytes + at, count)) throw GuestWaveformReadError{};
+        return stage.data();
     };
     int result;
     try {
@@ -590,16 +590,16 @@ int APS5_VABI sceNgs2ParseWaveformFile(const char* path, uint32_t offset, Ngs2Wa
     if (offset > fileSize) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
     const auto length = static_cast<std::size_t>(fileSize - offset);
     const std::string function = __func__;
-    std::vector<std::vector<std::uint8_t>> pieces;
+    std::array<std::uint8_t, 4096> stage {};
     const auto readBytes = [&](std::size_t at, std::size_t count) {
-        auto& piece = pieces.emplace_back(std::max<std::size_t>(count, 1));
+        if (count > stage.size()) throw std::runtime_error(function + ": read exceeds the waveform staging block for " + host.string());
         if (fromArchive) {
-            if (AppArchiveRead_nid_no_patch(archived.Handle, offset + at, piece.data(), count) != count) throw std::runtime_error(function + ": read failed for " + host.string());
-            return static_cast<const std::uint8_t*>(piece.data());
+            if (AppArchiveRead_nid_no_patch(archived.Handle, offset + at, stage.data(), count) != count) throw std::runtime_error(function + ": read failed for " + host.string());
+            return static_cast<const std::uint8_t*>(stage.data());
         }
         file.seekg(static_cast<std::streamoff>(offset + at));
-        if (!file.read(reinterpret_cast<char*>(piece.data()), static_cast<std::streamsize>(count))) throw std::runtime_error(function + ": read failed for " + host.string());
-        return static_cast<const std::uint8_t*>(piece.data());
+        if (!file.read(reinterpret_cast<char*>(stage.data()), static_cast<std::streamsize>(count))) throw std::runtime_error(function + ": read failed for " + host.string());
+        return static_cast<const std::uint8_t*>(stage.data());
     };
     int result;
     if (IsVag(length, length >= 4 ? readBytes(0, 4) : nullptr)) {
