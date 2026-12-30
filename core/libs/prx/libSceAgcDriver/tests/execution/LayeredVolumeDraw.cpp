@@ -222,8 +222,17 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
         target,
         PixelPushLayout(geometryPush, target)
     };
+    if (mesh) fragment.graphics = geometry.graphics;
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    if (mesh) {
+        Require((pixelResult.meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) == layerField, "a pixel shader behind a mesh program takes Layer from a location exactly when it reads Layer");
+        if (layerField) {
+            geometry.graphics->meshLayerLocation = pixelResult.meshLayerLocation;
+            geometryResult = ShaderRecompiler::Recompile(geometry);
+            Require(geometryResult.meshLayerLocation == pixelResult.meshLayerLocation && geometryResult.pushConstants.size() == geometryPush, "pairing the mesh program with its pixel shader's Layer location changed it");
+        }
+    }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {stage, &geometryResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(geometryPush, target)}
@@ -429,10 +438,6 @@ int main(int argc, char** argv) {
         }
         if (meshExecution && !target.mesh.has_value()) {
             std::puts("skipped, the device has no usable mesh shader support");
-            return VulkanTestSkipped;
-        }
-        if (meshExecution && target.subgroupSize != 32u && target.subgroupSize != 64u) {
-            std::puts("skipped, mesh execution requires a supported 32- or 64-lane host subgroup layout");
             return VulkanTestSkipped;
         }
         std::printf("graphics pipeline libraries: %s\n", device->GraphicsPipelineLibraries() ? "enabled" : "disabled");

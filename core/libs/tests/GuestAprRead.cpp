@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1003,6 +1004,78 @@ void CheckRange(const std::uint8_t* data, std::uint64_t offset, std::size_t byte
     }
 }
 
+#ifdef _WIN32
+void WriteUncached(const char* path, const std::uint8_t* data, std::size_t bytes) {
+    const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr);
+    Require(file != INVALID_HANDLE_VALUE, "cannot create the uncached APR file");
+    DWORD written = 0;
+    const bool complete = WriteFile(file, data, static_cast<DWORD>(bytes), &written, nullptr) != 0 && written == bytes;
+    CloseHandle(file);
+    Require(complete, "cannot write the uncached APR file");
+}
+
+void TestRemappedTarget() {
+    constexpr std::size_t BlockBytes = 2u << 20u;
+    constexpr std::size_t ReadBytes = 16u * BlockBytes;
+    constexpr std::size_t PageBytes = 0x4000;
+    constexpr std::size_t Rounds = 8;
+    const std::unique_ptr<std::uint8_t, void (*)(std::uint8_t*)> content(
+        static_cast<std::uint8_t*>(VirtualAlloc(nullptr, ReadBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)),
+        [](std::uint8_t* memory) { VirtualFree(memory, 0, MEM_RELEASE); });
+    Require(content != nullptr, "cannot allocate the content of the uncached APR file");
+    std::int64_t allocated = 0;
+    Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, Rounds * ReadBytes, BlockBytes, 0, &allocated) == 0, "cannot allocate direct memory");
+    std::size_t wrongRounds = 0;
+    std::size_t wrongBytes = 0;
+    for (std::size_t round = 0; round < Rounds; ++round) {
+        for (std::size_t index = 0; index < ReadBytes; ++index) content.get()[index] = static_cast<std::uint8_t>(FileByte(index) + round);
+        const auto name = "apr_remapped_" + std::to_string(round) + ".bin";
+        WriteUncached(name.c_str(), content.get(), ReadBytes);
+        const char* path = name.c_str();
+        std::uint32_t id = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&path, 1, &id, &failed) == 0, "cannot resolve the uncached APR file");
+        const auto physical = allocated + static_cast<std::int64_t>(round * ReadBytes);
+        void* target = nullptr;
+        Require(sceKernelMapDirectMemory(&target, ReadBytes, 0x33, 0, physical, BlockBytes) == 0, "cannot map the read target");
+        Require(Fixture::ReadStatus(id, target, 1, 0) == 0, "cannot read the uncached APR file");
+        std::memset(target, 0xCC, ReadBytes);
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        int status = -1;
+        std::thread reader([&] {
+            started.store(true, std::memory_order_release);
+            status = Fixture::ReadStatus(id, target, ReadBytes, 0);
+            finished.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(500 * round));
+        std::vector<void*> aliases;
+        int mapped = 0;
+        for (std::size_t block = 0; block < ReadBytes / BlockBytes && mapped == 0; ++block) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(50 * (round + 1));
+            while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            void* alias = nullptr;
+            const auto page = (block * 5 + round) % (ReadBytes / BlockBytes) * BlockBytes + BlockBytes / 2;
+            mapped = sceKernelMapDirectMemory(&alias, PageBytes, 0x33, 0, physical + static_cast<std::int64_t>(page), PageBytes);
+            if (mapped == 0) aliases.push_back(alias);
+        }
+        reader.join();
+        std::size_t wrong = 0;
+        for (std::size_t index = 0; index < ReadBytes; ++index) wrong += static_cast<const std::uint8_t*>(target)[index] != content.get()[index];
+        for (void* const alias : aliases) sceKernelMunmap(reinterpret_cast<std::uint64_t>(alias), PageBytes);
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), ReadBytes);
+        std::error_code ignored;
+        std::filesystem::remove(name, ignored);
+        Require(mapped == 0 && status == 0, "a read or a second mapping of its target failed");
+        wrongRounds += wrong != 0;
+        wrongBytes += wrong;
+    }
+    sceKernelReleaseDirectMemory(allocated, Rounds * ReadBytes);
+    if (wrongRounds != 0) throw std::runtime_error("a second mapping of the target lost " + std::to_string(wrongBytes) + " bytes in " + std::to_string(wrongRounds) + " of " + std::to_string(Rounds) + " reads");
+}
+#endif
+
 void TestAliasedDirectBatch(const Fixture& fixture) {
     constexpr std::size_t AliasBytes = 0x10000;
     std::int64_t physical = 0;
@@ -1616,6 +1689,8 @@ int main(int argc, char** argv) {
             TestGuardPage(fixture);
         } else if (mode == "armed") {
             TestArmedPage(fixture);
+        } else if (mode == "remapped") {
+            TestRemappedTarget();
         } else if (mode == "longeof") {
             TestLongEof();
 #endif

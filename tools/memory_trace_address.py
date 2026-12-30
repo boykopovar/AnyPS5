@@ -26,7 +26,7 @@ OPERATIONS = (
     "reserve within existing reservation",
     "reserve",
 )
-OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + ")(?: |$)")
+OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + r")(?:\s|$)")
 
 
 @dataclass(frozen=True)
@@ -92,12 +92,17 @@ def select_events(events, start, size):
     return [event for event in events if overlaps(event, start, size)]
 
 
-def render_events(events, path, start, size, limit):
+def render_events(events, path, start, size, limit, summary=False):
     matches = deque()
     count = 0
+    tallies = {}
     for event in events:
         if overlaps(event, start, size):
             count += 1
+            if summary:
+                tally = tallies.setdefault(event.operation, [0, event.line, event.line])
+                tally[0] += 1
+                tally[2] = event.line
             matches.append(event)
             if len(matches) > limit:
                 matches.popleft()
@@ -105,6 +110,10 @@ def render_events(events, path, start, size, limit):
     if not matches:
         lines.append("No traced mapping operations overlap this range.")
         return "\n".join(lines) + "\n"
+    if summary:
+        lines.append("Operations over all matching events (observations, not final ownership):")
+        lines.extend(f"  {name}: {tallies[name][0]} (lines {tallies[name][1]}-{tallies[name][2]})"
+                     for name in OPERATIONS if name in tallies)
     if count > limit:
         lines.append(f"Showing the last {limit} of {count} matching events.")
     lines.extend(f"line {event.line}: {event.detail}" for event in matches)
@@ -132,6 +141,8 @@ def main(argv=None):
     parser.add_argument("--address", required=True, help="guest address (decimal or 0x-prefixed)")
     parser.add_argument("--length", default="1", help="queried byte count (default: 1)")
     parser.add_argument("--limit", type=int, default=40, help="maximum matching events to print (default: 40)")
+    parser.add_argument("--summary", action="store_true",
+                        help="also count matching operations by type over every matching event, before the latest-event limit")
     args = parser.parse_args(argv)
     if args.limit < 1:
         parser.error("--limit must be positive")
@@ -139,7 +150,7 @@ def main(argv=None):
         start, size = parse_range(args.address, args.length)
         with args.trace.open("rb") as raw, decode_trace(raw) as source:
             try:
-                output = render_events(iter_events(source), args.trace, start, size, args.limit)
+                output = render_events(iter_events(source), args.trace, start, size, args.limit, summary=args.summary)
             except ValueError as error:
                 raise ValueError(f"{args.trace}: {error}") from error
     except (OSError, ValueError) as error:
