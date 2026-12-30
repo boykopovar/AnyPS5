@@ -2635,7 +2635,6 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
-    if (IsPeerSocket(socket)) NotImplemented_nid_no_patch(__func__);
     if (socket.type == NET_SOCK_STREAM && !socket.connectAttempted) return fail(NET_ENOTCONN);
 #ifdef __linux__
     if (send_before_connect(s, socket)) return fail(NET_ENOTCONN);
