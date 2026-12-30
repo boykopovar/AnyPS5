@@ -405,7 +405,7 @@ class ReportTests(unittest.TestCase):
 
     def test_page_lists_decoded_forms_without_a_translator_case_for_every_measured_profile(self):
         def listed(page, heading):
-            table = page.partition(heading)[2].partition("<table>")[2].partition("</table>")[0]
+            table = page.partition(heading)[2].partition("</table>")[0]
             return re.findall(r"<td>(.*?)</td><td class='names'><code>(.*?)</code>", table)
 
         forms = [{"encoding": "MIMG", "form": "base", "total": 3, "decoded": 2, "translated": 0, "missing": ["I_MISSING"], "untranslated": ["I_A", "I_B"]},
@@ -423,6 +423,21 @@ class ReportTests(unittest.TestCase):
         alone = progress.summary(self.GROUP, self.GROUP, self.SOURCE)
         self.assertNotIn("gfx1013", alone)
         self.assertEqual(listed(alone, "<h4>Decoded, no translator case (3)</h4>"), rdna2)
+
+    def test_profile_tables_are_named(self):
+        both = {**self.SOURCE, "profiles": {"gfx1013": self.SOURCE}}
+        for source in (None, self.SOURCE, both):
+            with self.subTest(profiles=source and list(source.get("profiles", {}))):
+                page = progress.summary(self.GROUP, self.GROUP, source)
+                names = re.findall(r'<table aria-label="([^"]+)">', page)
+                self.assertEqual(len(set(names)), page.count("<table"))
+                self.assertIn("System libraries", names)
+                if source is None:
+                    self.assertIn("GPU shader instructions", names)
+                if source is both:
+                    for profile in ("gfx1013", "RDNA2"):
+                        self.assertIn(f"{profile} instruction forms", names)
+                        self.assertIn(f"{profile} coverage", names)
 
     def test_unavailable_profile_does_not_leave_a_stale_badge(self):
         with tempfile.TemporaryDirectory() as directory:
