@@ -18,6 +18,7 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <set>
 #include <stdexcept>
@@ -26,6 +27,24 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver::Graphics {
+
+struct BufferPoolTestAccess {
+    static void AgeHeapReport(BufferPool& pool) {
+        std::lock_guard lock(pool.mutex);
+        if (pool.heapRead != std::chrono::steady_clock::time_point{}) pool.heapRead -= std::chrono::milliseconds(150);
+    }
+
+    static void AgeDeviceBuffers(BufferPool& pool) {
+        std::lock_guard lock(pool.mutex);
+        for (auto& [key, slots] : pool.deviceTier.free) {
+            for (auto& slot : slots) slot.released -= std::chrono::milliseconds(300);
+        }
+    }
+};
+
+}
 
 using namespace AgcDriver::Graphics;
 using AgcDriver::Tests::SetAllocationFailureCountdown;
@@ -2319,7 +2338,7 @@ void ImageMemoryOverBudget() {
     ReleaseImageMemory(context, first, 4 * MiB, 0);
     Expect(mock.frees == 0 && context.bufferPool->RetainedImages() == 1, "image memory is retained while the heap is under its reported budget");
     reportedUsage = 1100 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     const auto second = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     Expect(second == first && mock.allocations == 1, "a retained allocation is still handed out over the budget");
     ReleaseImageMemory(context, second, 4 * MiB, 0);
@@ -2327,7 +2346,7 @@ void ImageMemoryOverBudget() {
     const auto third = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     ReleaseImageMemory(context, third, 4 * MiB, 0);
     reportedUsage = 500 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     const auto fourth = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     ReleaseImageMemory(context, fourth, 4 * MiB, 0);
     Expect(mock.frees == 2 && context.bufferPool->RetainedImages() == 1, "the pool retains image memory again once the heap is under its budget");
@@ -2366,7 +2385,7 @@ void RetainedImagesReleasedBeforeHostPlacement() {
     const auto fourth = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     const auto fifth = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     reportedUsage = 500 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     ReleaseImageMemory(context, fourth, 4 * MiB, 0);
     ReleaseImageMemory(context, fifth, 4 * MiB, 0);
     Expect(context.bufferPool->RetainedImages() == 2, "two released images under the budget were not retained");
@@ -2802,7 +2821,7 @@ void RetainedFloorOverBudget() {
     for (const auto memory : held) ReleaseImageMemory(context, memory, 4 * MiB, 0);
     Expect(context.bufferPool->RetainedImages() == 3, "image memory is retained while the heap is under its reported budget");
     reportedUsage = 1100 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     const auto reused = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     ReleaseImageMemory(context, reused, 4 * MiB, 0);
     const auto kept = KeptAboveFloor(floor, 4 * MiB, 8 * MiB);
@@ -2835,7 +2854,7 @@ void ReleaseHysteresisReuse() {
         std::vector<std::unique_ptr<DeviceBuffer>> live;
         for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
         reportedUsage = 1100 * MiB;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
         for (auto& buffer : live) buffer.reset();
         Expect(mock.frees != 0 && mock.liveBytes <= 64 * MiB, "the hysteresis kept device buffers over the tier budget while the heap is over its reported budget");
         reportedUsage = 500 * MiB;
@@ -2848,11 +2867,11 @@ void ReleaseHysteresisReuse() {
         std::vector<std::unique_ptr<DeviceBuffer>> live;
         for (int i = 0; i < 2; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
         reportedUsage = 1600 * MiB;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
         live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
         Expect(mock.memoryTypes.at(MemoryOf(live.back()->Handle())) == 1, "the buffer over the device heap headroom was not host placed");
         reportedUsage = 1700 * MiB;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
         for (auto& buffer : live) buffer.reset();
         Expect(mock.frees == 1 && mock.liveBytes == 48 * MiB, "returning a host placed buffer kept device buffers over the tier budget while their heap is over its reported budget");
         reportedUsage = 500 * MiB;
@@ -2867,7 +2886,7 @@ void ReleaseHysteresisExpiry() {
     for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
     for (auto& buffer : live) buffer.reset();
     Expect(mock.frees == 0 && mock.liveBytes == 96 * MiB, "device buffers released within the hysteresis were freed over the tier budget");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BufferPoolTestAccess::AgeDeviceBuffers(*GetBufferPool(context));
     { DeviceBuffer larger(context, 48 * MiB, usage); }
     Expect(mock.frees == 4 && mock.liveBytes == 48 * MiB, "buffers idle past the hysteresis stayed over the tier budget (" + std::to_string(mock.liveBytes / MiB) + " MiB retained)");
 }
