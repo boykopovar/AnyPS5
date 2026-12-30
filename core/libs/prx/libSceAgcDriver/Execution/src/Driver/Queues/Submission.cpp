@@ -669,7 +669,7 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     }();
     static const std::uint64_t aheadAll = [] {
         const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
-        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{36};
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{0};
     }();
     if ((ahead == 0 && aheadAll == 0) || onWorkerThread()) return;
     const auto oldestGraphics = [&] {
