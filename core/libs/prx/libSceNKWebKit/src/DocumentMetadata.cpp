@@ -197,13 +197,4 @@ void ProcessMetaElement(const Element& meta) {
     if (isPolicy && IsDescendantOf(meta, HeadOf(document))) ApplyMetaPolicy(document, *content);
 }
 
-void MetadataElementInserted(const Element& element) {
-    if (HasElementName(element, ElementName::HTML_base)) ProcessBaseElement(DocumentOf(element));
-    else if (HasElementName(element, ElementName::HTML_meta)) ProcessMetaElement(element);
-}
-
-void MetadataElementRemoved(const Element& element, Document& document) {
-    if (HasElementName(element, ElementName::HTML_base)) ProcessBaseElement(document);
-}
-
 }

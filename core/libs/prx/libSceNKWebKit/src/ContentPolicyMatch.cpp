@@ -226,7 +226,6 @@ Answer PolicySet::AllowsEarlyScript(const Address& address, std::u16string_view 
 
 bool PolicySet::AllowsInlineScript(std::u16string_view nonce, std::string_view content) const {
     if (ProgramWebKitVersion() == WebKitVersion::V610) return allowsInlineBefore613(ScriptDirectives, nonce, content);
-    if (ChecksScriptsEarly()) return true;
     return askEnforced(ScriptElementDirectives, [&](const SourceList& list) { return AnswerOf(list.AllowsInline() || HasNonce(list, nonce) || HasDigestOf(list, content)); }) == Answer::Allowed;
 }
 

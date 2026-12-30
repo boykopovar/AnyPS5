@@ -610,8 +610,12 @@ void InsertedIntoAncestor(Node& node, TreeChange change, ContainerNode& parentOf
     if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) AddToMap(scope.elementsByName, *name, *element);
     if (!change.isConnected) return;
     HideNonce(*element);
-    if (HasElementName(*element, ElementName::HTML_link)) DecideLinkedSheet(*element);
-    MetadataElementInserted(*element);
+    if (HasElementName(*element, ElementName::HTML_base)) ProcessBaseElement(DocumentOf(*element));
+}
+
+void FinishInsertion(Element& element) {
+    if (HasElementName(element, ElementName::HTML_link)) DecideLinkedSheet(element);
+    else if (HasElementName(element, ElementName::HTML_meta)) ProcessMetaElement(element);
 }
 
 void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParentOfRemovedTree) {
@@ -623,7 +627,7 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
     }
     if (change.isConnected) node.nodeFlags &= ~NodeFlagIsConnected;
     if (HasFlag(node, NodeFlagIsInShadowTree) && !HasFlag(*node.treeScope->rootNode, NodeFlagIsShadowRoot)) node.nodeFlags &= ~NodeFlagIsInShadowTree;
-    if (element && change.isConnected) MetadataElementRemoved(*element, DocumentOf(oldParentOfRemovedTree));
+    if (element && change.isConnected && HasElementName(*element, ElementName::HTML_base)) ProcessBaseElement(DocumentOf(oldParentOfRemovedTree));
 }
 
 void NotifyChildInserted(ContainerNode& parent, Node& child) {
@@ -633,6 +637,8 @@ void NotifyChildInserted(ContainerNode& parent, Node& child) {
         auto* element = const_cast<Element*>(As<Element>(node));
         if (element && IsFormAssociated(*element)) FormControlInserted(*element);
     }
+    for (const Node* node = &child; change.isConnected && node; node = NextInTree(*node, &child))
+        if (auto* element = const_cast<Element*>(As<Element>(node))) FinishInsertion(*element);
 }
 
 void NotifyChildRemoved(ContainerNode& oldParent, Node& child) {
