@@ -83,6 +83,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <sys/mman.h>
 #endif
@@ -462,6 +463,17 @@ void verifySpecializedModuleRelease() {
     require(shared.spirv.Words().data() == again.spirv.Words().data(), "specialized module release: a second result of a live module copied its words");
 }
 
+#ifdef _WIN32
+std::size_t residentPages(const ShaderRecompiler::SharedSpirv& spirv) {
+    const auto words = spirv.Words();
+    constexpr std::size_t pageWords = 4096u / sizeof(std::uint32_t);
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+    for (std::size_t word = 0; word < words.size(); word += pageWords) pages.push_back({const_cast<std::uint32_t*>(words.data() + word), {}});
+    require(K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages.front()))) != 0, "specialized module disk: cannot query the working set");
+    return static_cast<std::size_t>(std::ranges::count_if(pages, [](const auto& page) { return page.VirtualAttributes.Valid != 0; }));
+}
+#endif
+
 void verifySpecializedModuleDisk() {
     using namespace ShaderRecompiler;
     require(ShaderDiskCache::Enabled(), "specialized module disk: the shader disk cache is off");
@@ -521,6 +533,27 @@ void verifySpecializedModuleDisk() {
     auto after = SpecializedWordsTotals();
     require(after.reloaded == before.reloaded + 1 && after.reloadedBytes == before.reloadedBytes + words.size() * sizeof(std::uint32_t) && after.rebuilt == before.rebuilt, "specialized module disk: a module whose words were released was specialized again instead of loaded from the disk cache");
 
+    const bool maps = std::getenv("APS5_NO_MAPPED_SPECIALIZED") == nullptr;
+    require(ShaderDiskCache::MapsSpecialized() == maps, "specialized module disk: the switch was not read");
+    const auto mappedBefore = ShaderDiskCache::MappedBytes();
+    {
+        const auto first = Recompile(pixel);
+        require(first.spirv.Mapped() == maps, "specialized module disk: a reloaded module copied its words instead of mapping its entry, or mapped it with APS5_NO_MAPPED_SPECIALIZED");
+#ifdef _WIN32
+        if (maps) require(residentPages(first.spirv) == 0, "specialized module disk: the pages of a reloaded module stayed in the working set");
+#endif
+        require(ShaderDiskCache::MappedBytes() == mappedBefore + (maps ? file.size() : 0u), "specialized module disk: the mapped bytes do not count the entry of a live module");
+        const auto second = Recompile(pixel);
+        require(second.spirv.Words().data() == first.spirv.Words().data(), "specialized module disk: a second result of a live module holds its own words");
+        ShaderDiskCache::ReleaseRead(first.spirv);
+        require(std::ranges::equal(first.spirv.Words(), words), "specialized module disk: a module has other words after its pages were released");
+        auto changed = first.spirv;
+        changed[0] ^= 1u;
+        require(!changed.Mapped() && std::ranges::equal(first.spirv.Words(), words), "specialized module disk: a write to a result reached the words of the module");
+    }
+    require(ShaderDiskCache::MappedBytes() == mappedBefore, "specialized module disk: a released module kept its entry mapped");
+    after = SpecializedWordsTotals();
+
     auto corrupt = file;
     corrupt[corrupt.size() - 3u] ^= std::byte{0x40};
     require(WriteFileAtomically(entry, corrupt), "specialized module disk: cannot damage the entry");
@@ -575,18 +608,19 @@ void verifySpecializedModuleDisk() {
     for (std::uint32_t round = 0; round < 64u; ++round) {
         const auto [key, queuedWords] = queued(round);
         ShaderDiskCache::StoreSpecialized(key, queuedWords);
-        std::vector<std::uint32_t> loaded;
+        SharedSpirv loaded;
         bool pending = false;
-        answeredFromQueue = answeredFromQueue && ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && pending && loaded == queuedWords;
+        answeredFromQueue = answeredFromQueue && ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && pending && !loaded.Mapped() && std::ranges::equal(loaded.Words(), queuedWords);
     }
     ShaderDiskCache::HoldWrites(false);
     require(answeredFromQueue, "specialized module disk: words stored for the disk and not yet written were not answered by the write queue");
     ShaderDiskCache::Flush();
     for (std::uint32_t round = 0; round < 64u; ++round) {
         const auto [key, queuedWords] = queued(round);
-        std::vector<std::uint32_t> loaded;
+        SharedSpirv loaded;
         bool pending = true;
-        require(ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && !pending && loaded == queuedWords, "specialized module disk: a written entry was not loaded from disk, or the write queue still answered for it");
+        require(ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && !pending && std::ranges::equal(loaded.Words(), queuedWords), "specialized module disk: a written entry was not loaded from disk, or the write queue still answered for it");
+        require(loaded.Mapped() == maps, "specialized module disk: a written entry was copied instead of mapped, or mapped with APS5_NO_MAPPED_SPECIALIZED");
     }
 }
 
