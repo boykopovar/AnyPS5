@@ -31,6 +31,7 @@
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <cstddef>
@@ -67,6 +68,13 @@ public:
     ~OpenFile() { _ZN3WTF14FileSystemImpl9closeFileERi(handle); }
 
     bool IsOpen() const { return handle != kNoHandle; }
+
+    bool IsDevice() const {
+        FileStat status{};
+        if (_fstat_nid_postfix(handle, &status) != 0) return false;
+        const auto type = GuestFilesystem::TypeOfMode(status.st_mode);
+        return type != GuestFilesystem::TypeRegular && type != GuestFilesystem::TypeDirectory;
+    }
 
     std::vector<std::uint8_t> ReadAll() const {
         std::vector<std::uint8_t> bytes;
@@ -108,6 +116,7 @@ LocalFile ReadLocalFile(const WtfAbi::URL& url, const char* caller) {
     if (HasParentSegment(*path)) NotImplemented_nid_no_patch((std::string(caller) + ": a file address with an encoded parent directory").c_str());
     const OpenFile file(_ZNK3WTF3URL14fileSystemPathEv(&url));
     if (!file.IsOpen()) return {{}, CurlError(37, u"Couldn't read a file:// file")};
+    if (file.IsDevice()) NotImplemented_nid_no_patch((std::string(caller) + ": the device " + *path).c_str());
     return {file.ReadAll(), std::nullopt};
 }
 
