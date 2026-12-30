@@ -1544,6 +1544,27 @@ std::size_t OpusSelfDelimitedBytes(const std::uint8_t* data, std::size_t size) {
     return at + total + padding;
 }
 
+std::optional<std::uint32_t> UniqueOpusStreamCount(const std::uint8_t* data, std::size_t size, std::uint32_t channels) {
+    const std::size_t samples = OpusPacketSamples(data, size);
+    if (samples == 0 || samples > 5760) return std::nullopt;
+    std::optional<std::uint32_t> count;
+    for (std::uint32_t streams = 1; streams <= channels; ++streams) {
+        if (OpusPacketSamples(data, size) != samples) break;
+        if (streams * 2 >= channels) {
+            opus_int16 lengths[48];
+            if (opus_packet_parse(data, static_cast<opus_int32>(size), nullptr, nullptr, lengths, nullptr) > 0) {
+                if (count) return std::nullopt;
+                count = streams;
+            }
+        }
+        const std::size_t bytes = OpusSelfDelimitedBytes(data, size);
+        if (bytes >= size) break;
+        data += bytes;
+        size -= bytes;
+    }
+    return count;
+}
+
 void OpenOpusFromPacket(Instance& instance, const std::uint8_t* data, std::size_t size) {
     std::uint32_t streams = 0;
     std::uint32_t coupled = 0;
@@ -1556,6 +1577,10 @@ void OpenOpusFromPacket(Instance& instance, const std::uint8_t* data, std::size_
         const std::size_t bytes = OpusSelfDelimitedBytes(data + offset, size - offset);
         if (bytes == SIZE_MAX || bytes >= size - offset) break;
         offset += bytes;
+    }
+    if (const auto count = UniqueOpusStreamCount(data, size, instance.opusChannels)) {
+        streams = *count;
+        coupled = instance.opusChannels - streams;
     }
     if (coupled * 2 + (streams - coupled) != instance.opusChannels) throw std::runtime_error("AJM Opus: a mapping family 255 packet's " + std::to_string(streams) + " streams (" + std::to_string(coupled) + " stereo) do not make its " + std::to_string(instance.opusChannels) + " channels");
     instance.opusStreams = streams;
