@@ -647,6 +647,7 @@ struct QueuedRead {
     bool laterUnit;
     bool endsDuringStore;
     bool acrossBlocks = false;
+    bool endsBetweenBlocks = false;
 };
 
 std::atomic<bool> queuedReadOpen{false};
@@ -654,6 +655,10 @@ std::atomic<bool> queuedReadOpen{false};
 void EndQueuedRead(std::uint64_t, std::size_t) {
     queuedReadOpen.store(true, std::memory_order_release);
     while (AgcDriver::DriverDetail::DrawPipeline::QueuedItems() != 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void EndQueuedReadBetweenBlocks(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (stored) EndQueuedRead(address, bytes);
 }
 
 struct QueuedReadEnd {
@@ -689,14 +694,17 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
         while (!queuedReadOpen.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (queued.readerStores) StorageTexture::FlushPending(address, UnitBytes);
         AgcDriver::GuestMemory::ReadCommittedUnsynced(address, read);
-    }, {}, 0, {}, {{address, address + UnitBytes}});
+    }, {}, 0, {}, {{queued.endsBetweenBlocks ? surface.Address() : address, address + UnitBytes}});
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         newer->MarkWholeWritten();
         if (queued.laterUnit) older->MarkUnitsWritten({true, false});
-        if (queued.endsDuringStore) StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &EndQueuedRead);
+        if (queued.endsBetweenBlocks) AgcDriver::GuestMemory::SetWriteChangedHookForTest(&EndQueuedReadBetweenBlocks);
+        else if (queued.endsDuringStore) StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, &EndQueuedRead);
         if (!queued.readerStores) older->WriteBack();
         StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::Prepared, nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+        Require(!queued.endsBetweenBlocks || queuedReadOpen.load(std::memory_order_acquire), "overlapping pending images: the store under a queued read did not take the CPU write-back path");
     }
     EndQueuedRead(address, UnitBytes);
     std::size_t wrong = 0;
@@ -931,7 +939,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
     };
     if (!imported) {
-        for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}}) {
+        for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}, QueuedRead{"stored while it ends between two blocks", false, false, true, true, true}}) {
             StoreBeforeQueuedRead(surface, *device, queued);
             device->WaitIdle();
         }

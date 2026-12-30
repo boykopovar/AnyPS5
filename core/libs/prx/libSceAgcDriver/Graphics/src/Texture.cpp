@@ -11216,6 +11216,9 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     for (const auto& [from, to] : discardedRanges.empty() ? stores : withoutDiscarded(stores)) {
         for (auto at = from; at < to; at = pieces.back().second) pieces.emplace_back(at, std::min(to, (at / block + 1) * block));
     }
+    for (const auto& range : under) {
+        if (range.held && range.image->layerPending[range.layer]) behind.images.push_back(range.image.get());
+    }
     GuestRanges written;
     for (auto next = pieces.cbegin(); next != pieces.cend();) {
         const auto begin = next->first / block * block;
