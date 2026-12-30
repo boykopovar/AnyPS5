@@ -335,6 +335,35 @@ void TestGuestPointers() {
     }
 }
 
+void RequireOversizedInlineRejected(std::int32_t size, std::int32_t capacity) {
+    ScriptCallArgumentHandler handler;
+    _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(&handler, nullptr);
+    handler.arguments.size = size;
+    handler.arguments.capacity = capacity;
+    handler.arguments.buffer = handler.arguments.inlineBuffer;
+    unsigned char before[sizeof(handler)];
+    std::memcpy(before, &handler, sizeof(before));
+    Require(Throws<std::invalid_argument>([&] { _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEb(&handler, true); }));
+    Require(std::memcmp(&handler, before, sizeof(before)) == 0);
+    handler.arguments.size = 0;
+    handler.arguments.capacity = 8;
+    _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(&handler);
+}
+
+void TestAppendOversizedInlineCapacity() {
+    ScriptCallArgumentHandler full;
+    _ZN10Deprecated25ScriptCallArgumentHandlerC1EPN3JSC14JSGlobalObjectE(&full, nullptr);
+    full.arguments.size = 8;
+    full.arguments.capacity = 8;
+    Require(Throws<std::runtime_error>([&] { _ZN10Deprecated25ScriptCallArgumentHandler14appendArgumentEi(&full, 1); }));
+    Require(full.arguments.size == 8);
+    _ZN10Deprecated25ScriptCallArgumentHandlerD1Ev(&full);
+
+    constexpr std::int32_t sizes[] = {11, 14, 3000};
+    for (const std::int32_t size : sizes) RequireOversizedInlineRejected(size, 4000);
+    RequireOversizedInlineRejected(11, 12);
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +371,7 @@ int main() {
     TestAppend();
     TestAppendDoubleRounding();
     TestGuestPointers();
+    TestAppendOversizedInlineCapacity();
     std::puts("ScriptCallArgumentHandler tests passed");
     return 0;
 }

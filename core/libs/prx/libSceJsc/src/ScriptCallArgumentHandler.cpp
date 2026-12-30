@@ -170,6 +170,7 @@ void Append(ScriptCallArgumentHandler* self, std::uint64_t value, const char* fu
     auto& arguments = local.arguments;
     if (arguments.size < 0 || arguments.size > arguments.capacity) throw std::invalid_argument(std::string(function) + ": corrupt argument buffer");
     if (arguments.size == arguments.capacity || arguments.buffer != InlineSlots(self)) NotImplemented_nid_no_patch(function);
+    if (arguments.size >= InlineCapacity) throw std::invalid_argument(std::string(function) + ": corrupt argument buffer");
     arguments.inlineBuffer[arguments.size++] = value;
     Store(self, local, function);
 }
