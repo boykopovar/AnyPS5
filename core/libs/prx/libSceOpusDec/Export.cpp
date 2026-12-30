@@ -67,8 +67,8 @@ int APS5_VABI sceOpusDecDecodeFloatWithPriority(void* state, const std::uint8_t*
 }
 
 int APS5_VABI sceOpusDecDecodeFloatWithPriorityAndTimeout(void* state, const std::uint8_t* data, int bytes, float* pcm, int capacity, int priority,
-                                                         std::uint32_t timeout, std::uint32_t*) {
-    return OpusDecodeVariantWithTimeout(library, ErrorBase, state, data, bytes, pcm, capacity, priority, true, timeout, __func__);
+                                                         std::uint32_t, std::uint32_t*) {
+    return OpusDecodeVariant(library, ErrorBase, state, data, bytes, pcm, capacity, priority, true);
 }
 
 int APS5_VABI sceOpusDecDecodeWithPriority(void* state, const std::uint8_t* data, int bytes, std::int16_t* pcm, int capacity, int priority) {
@@ -76,8 +76,8 @@ int APS5_VABI sceOpusDecDecodeWithPriority(void* state, const std::uint8_t* data
 }
 
 int APS5_VABI sceOpusDecDecodeWithPriorityAndTimeout(void* state, const std::uint8_t* data, int bytes, std::int16_t* pcm, int capacity, int priority,
-                                                    std::uint32_t timeout, std::uint32_t*) {
-    return OpusDecodeVariantWithTimeout(library, ErrorBase, state, data, bytes, pcm, capacity, priority, false, timeout, __func__);
+                                                    std::uint32_t, std::uint32_t*) {
+    return OpusDecodeVariant(library, ErrorBase, state, data, bytes, pcm, capacity, priority, false);
 }
 
 }
@@ -165,22 +165,14 @@ int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriority(void* state, const vo
 }
 
 int APS5_VABI sceOpusMultistreamDecDecodeWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority,
-                                                               std::uint32_t timeout, std::uint32_t*) {
+                                                               std::uint32_t, std::uint32_t*) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
-    if (timeout != OpusInfiniteTimeout) {
-        NotImplemented_nid_no_patch(__func__);
-        return 0;
-    }
     return library.DecodeMultistream(state, data, bytes, pcm, capacity, false);
 }
 
 int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority,
-                                                                    std::uint32_t timeout, std::uint32_t*) {
+                                                                    std::uint32_t, std::uint32_t*) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
-    if (timeout != OpusInfiniteTimeout) {
-        NotImplemented_nid_no_patch(__func__);
-        return 0;
-    }
     return library.DecodeMultistream(state, data, bytes, pcm, capacity, true);
 }
 
