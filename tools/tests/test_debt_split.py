@@ -725,6 +725,16 @@ class ReadPreambleTests(unittest.TestCase):
 
 
 class SplitMarkdownTests(unittest.TestCase):
+    def test_fenced_example_stays_intact_and_does_not_change_the_next_entry(self):
+        for marker in ("````", "~~~~"):
+            with self.subTest(marker=marker):
+                example = f"{marker}markdown\n### Example\n\n\n{marker[:3]}\n{A_STUB}\n{marker}"
+                text = f"### Build\n\n{example}\n\n{B_STUB}\n"
+                index, files, order = debt_split.split(text)
+                self.assertEqual(debt_split.render_index(index), f"### Build\n\n{example}\n")
+                self.assertEqual(order, ["Build"])
+                self.assertEqual(files, {"libSceB": {"Build": [B_STUB.replace("../../", "../../../")]}})
+
     def test_decorated_headings_group_entries_by_their_visible_title(self):
         first = "###  C# support\t###  "
         text = f"{first}\n\n{A_STUB}\n\n### C# support\n\n{A_FUNCTIONAL}\n"

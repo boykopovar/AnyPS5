@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_conventions import DEBT as INDEX, debt_name
+from check_conventions import DEBT as INDEX, debt_name, fenced_lines
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
@@ -22,7 +22,12 @@ def parse(text):
     current = None
     block = None
     blanks = []
-    for line in text.splitlines():
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    fenced = fenced_lines(text)
+    for number, line in enumerate(text.removesuffix("\n").split("\n"), 1):
+        if number in fenced and block is not None:
+            block[2].append(line)
+            continue
         heading = HEADING.match(line)
         if heading:
             section = heading[2] if len(heading[1]) == 3 else section
