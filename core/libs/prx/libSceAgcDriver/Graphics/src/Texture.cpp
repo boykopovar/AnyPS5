@@ -11037,7 +11037,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (first < last) GuestMemory::ReadCommitted(first, std::span(original).subspan(static_cast<std::size_t>(first - descriptor.baseAddress), static_cast<std::size_t>(last - first)));
         }
     }
-    GuestRanges late;
     GuestRanges leftToGuest;
     const auto reportGuest = [&](const GuestRanges& ranges) {
         for (const auto& [from, to] : writeBackObserver ? ranges : GuestRanges{}) {
@@ -11047,16 +11046,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             writeBackObserver->Store(from, seen);
         }
     };
-    if (byPage) {
-        constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
-        const auto from = besideCpuWrites ? firstStored : (firstStored + page - 1) / page * page;
-        const auto to = besideCpuWrites ? lastStored : std::max(from, lastStored / page * page);
-        GuestRanges written;
-        GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
-        late = storedPages(written, walked);
-        leftToGuest = outsideOf(stores, outsideOf(stores, late));
-        dropped = dropped || !leftToGuest.empty();
-    }
     const auto leave = [&](const GuestRanges& left) {
         keep = outsideOf(keep, left);
         spans = outsideOf(spans, left);
@@ -11066,28 +11055,42 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (std::any_of(left.begin(), left.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
         }
     };
-    leave(late);
-    adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
-    std::erase_if(adjacent, [&](const Adjacent& entry) {
-        const auto shared = sharedWith(entry);
-        if (shared.first >= shared.second) return false;
-        if (!outsideOf({shared}, stores).empty()) return true;
-        entry.texture->layerOriginal[entry.layer] = false;
-        entry.texture->cancelStoredSave(entry.layer);
-        return false;
-    });
-    for (const auto& range : under) {
-        const bool advances = std::any_of(adjacent.begin(), adjacent.end(), [&](const Adjacent& entry) { return entry.texture == range.image && entry.layer == range.layer; });
-        if (!advances && !(range.held && range.image->layerPending[range.layer])) newer.push_back(range.bytes);
-    }
-    std::sort(newer.begin(), newer.end());
-    leave(newer);
-    if (stores.empty()) {
+    const auto storesLeft = [&] {
+        GuestRanges late;
+        if (byPage) {
+            constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+            const auto from = besideCpuWrites ? firstStored : (firstStored + page - 1) / page * page;
+            const auto to = besideCpuWrites ? lastStored : std::max(from, lastStored / page * page);
+            GuestRanges written;
+            GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
+            late = storedPages(written, walked);
+            const auto left = outsideOf(stores, outsideOf(stores, late));
+            dropped = dropped || !left.empty();
+            leftToGuest.insert(leftToGuest.end(), left.begin(), left.end());
+        }
+        leave(late);
+        adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
+        std::erase_if(adjacent, [&](const Adjacent& entry) {
+            const auto shared = sharedWith(entry);
+            if (shared.first >= shared.second) return false;
+            if (!outsideOf({shared}, stores).empty()) return true;
+            entry.texture->layerOriginal[entry.layer] = false;
+            entry.texture->cancelStoredSave(entry.layer);
+            return false;
+        });
+        for (const auto& range : under) {
+            const bool advances = std::any_of(adjacent.begin(), adjacent.end(), [&](const Adjacent& entry) { return entry.texture == range.image && entry.layer == range.layer; });
+            if (!advances && !(range.held && range.image->layerPending[range.layer])) newer.push_back(range.bytes);
+        }
+        std::sort(newer.begin(), newer.end());
+        leave(newer);
+        if (!stores.empty()) return true;
         reportGuest(leftToGuest);
         forgetStored();
         settle(true);
-        return;
-    }
+        return false;
+    };
+    if (!storesLeft()) return;
     DeviceBuffer linear(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     DeviceBuffer tiled(context, original.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     Buffer host(context, original.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -11149,6 +11152,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     batch.SubmitAndWait();
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback done");
     if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::RoundTrip)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    if (!storesLeft()) return;
     std::uint64_t storedBytes = 0;
     for (const auto& [from, to] : stores) storedBytes += to - from;
     countStorageWriteBack(drawn.rect ? storedBytes : guestBytes, false, drawn.drawn);
