@@ -648,7 +648,7 @@ bool WakeWaiter(NpMutexObject* mutex, NpCondObject* cond, bool targeted) {
 }
 
 template <typename Call>
-bool FaultsBeforeInit(Call call) {
+bool RaisesGuestFault(Call call) {
     try {
         call();
     } catch (const GuestFaultError&) {
@@ -661,12 +661,25 @@ void TestMutexAndCondObjects() {
     NpMutexObject mutex {};
     _ZN3sce2np5MutexC1Ev(&mutex);
     Require(mutex.vtable != nullptr && !mutex.isInit, "a constructed mutex is not initialized");
-    Require(FaultsBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&mutex); }) && FaultsBeforeInit([&] { _ZN3sce2np5Mutex7TryLockEv(&mutex); })
-        && FaultsBeforeInit([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }), "locking asserts that the mutex is initialized");
+    Require(RaisesGuestFault([&] { _ZN3sce2np5Mutex4LockEv(&mutex); }) && RaisesGuestFault([&] { _ZN3sce2np5Mutex7TryLockEv(&mutex); })
+        && RaisesGuestFault([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }), "locking asserts that the mutex is initialized");
     Require(_ZN3sce2np5Mutex4InitEPKcj(&mutex, "NpMutexObject", 0) == 0 && mutex.isInit, "a mutex is initialized");
     Require(_ZN3sce2np5Mutex4InitEPKcj(&mutex, "NpMutexObject", 0) == NpObjectAlreadyInitialized, "a second Init is refused");
     Require(_ZN3sce2np5Mutex7TryLockEv(&mutex) && !_ZN3sce2np5Mutex7TryLockEv(&mutex), "a held plain mutex cannot be taken again");
+    bool foreignUnlock = false;
+    std::thread([&] { foreignUnlock = RaisesGuestFault([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }); }).join();
+    Require(foreignUnlock, "unlocking a mutex another thread holds asserts the kernel result");
     _ZN3sce2np5Mutex6UnlockEv(&mutex);
+    Require(RaisesGuestFault([&] { _ZN3sce2np5Mutex6UnlockEv(&mutex); }) && _ZN3sce2np5Mutex7TryLockEv(&mutex),
+        "unlocking a mutex nobody holds asserts the kernel result and leaves it usable");
+    _ZN3sce2np5Mutex6UnlockEv(&mutex);
+
+    NpMutexObject stale {};
+    _ZN3sce2np5MutexC1Ev(&stale);
+    Require(_ZN3sce2np5Mutex4InitEPKcj(&stale, "NpMutexStale", 0) == 0 && sceNpMutexDestroy(&stale.mutex) == 0,
+        "the kernel mutex is destroyed behind its object");
+    Require(RaisesGuestFault([&] { _ZN3sce2np5Mutex4LockEv(&stale); }) && RaisesGuestFault([&] { _ZN3sce2np5Mutex7TryLockEv(&stale); })
+        && RaisesGuestFault([&] { _ZN3sce2np5Mutex6UnlockEv(&stale); }), "a failing kernel call asserts in Lock, TryLock and Unlock");
 
     NpMutexObject recursive {};
     _ZN3sce2np5MutexC1Ev(&recursive);
@@ -677,7 +690,7 @@ void TestMutexAndCondObjects() {
     _ZN3sce2np5Mutex7DestroyEv(&recursive);
     _ZN3sce2np5Mutex7DestroyEv(&recursive);
     Require(!recursive.isInit, "Destroy leaves the mutex uninitialized and may be repeated");
-    Require(FaultsBeforeInit([&] { _ZN3sce2np5Mutex4LockEv(&recursive); }), "locking a destroyed mutex asserts that it is initialized");
+    Require(RaisesGuestFault([&] { _ZN3sce2np5Mutex4LockEv(&recursive); }), "locking a destroyed mutex asserts that it is initialized");
 
     NpCondObject cond {};
     _ZN3sce2np4CondC1Ev(&cond);
