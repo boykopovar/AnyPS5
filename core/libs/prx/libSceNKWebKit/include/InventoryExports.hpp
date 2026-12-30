@@ -893,7 +893,6 @@ int APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE();
 int APS5_VABI _ZN3WTF14AtomStringImpl11addSlowCaseERNS_15AtomStringTableERNS_10StringImplE();
 int APS5_VABI _ZN3WTF14FileSystemImpl18createSymbolicLinkERKNS_6StringES3_();
 int APS5_VABI _ZN3WTF14FileSystemImpl27isSafeToUseMemoryMapForPathERKNS_6StringE();
-int APS5_VABI _ZN3WTF14createIteratorENS_10StringViewE();
 int APS5_VABI _ZN3WTF14setCloseOnExecEi();
 int APS5_VABI _ZN3WTF15AtomStringTableD1Ev();
 int APS5_VABI _ZN3WTF15AtomStringTableD2Ev();

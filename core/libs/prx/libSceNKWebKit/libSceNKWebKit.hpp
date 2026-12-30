@@ -67,6 +67,7 @@
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfCharacterIteratorExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfTextBreakIteratorExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfThreadExports.hpp"
