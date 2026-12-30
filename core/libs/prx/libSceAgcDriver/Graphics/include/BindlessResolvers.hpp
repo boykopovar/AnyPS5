@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace ShaderRecompiler {
 struct BindlessInterface;
@@ -26,6 +27,7 @@ public:
     bool Armed(std::uint64_t address, std::size_t bytes) override;
     bool ArmingHeld(std::uint64_t address, std::size_t bytes) override;
     std::uint64_t ArmingReleases() override;
+    bool WritePending(std::uint64_t address, std::size_t bytes) override;
 
 private:
     GuestPushPages pages;
@@ -40,6 +42,8 @@ public:
     bool Current(const BindlessResolution& resolution) override;
     void ScanProducers(std::span<BindlessProducerQuery> queries) override;
     std::optional<std::uint64_t> ProducerSerial() override;
+    std::optional<std::uint64_t> LookupSerial() override;
+    bool Reuse(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
 
 private:

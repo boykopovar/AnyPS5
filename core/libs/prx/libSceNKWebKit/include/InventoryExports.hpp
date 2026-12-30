@@ -5,7 +5,6 @@
 extern "C" {
 
 void APS5_VABI WKURLRequestSetDefaultTimeoutInterval(double timeoutInterval);
-int APS5_VABI WKSecurityOriginCreateFromString();
 int APS5_VABI JSContextCreateBacktrace();
 int APS5_VABI JSRemoteInspectorServerStart();
 int APS5_VABI JSRemoteInspectorSetLogToSystemConsole();
@@ -193,8 +192,6 @@ int APS5_VABI WKKeyValueStorageManagerGetKeyValueStorageOrigins();
 int APS5_VABI WKKeyValueStorageManagerGetModificationTimeKey();
 int APS5_VABI WKKeyValueStorageManagerGetOriginKey();
 int APS5_VABI WKKeyValueStorageManagerGetStorageDetailsByOrigin();
-int APS5_VABI WKKeyboardEventMake();
-int APS5_VABI WKMouseEventMake();
 int APS5_VABI WKNotificationManagerProviderDidClickNotification();
 int APS5_VABI WKNotificationManagerProviderDidCloseNotifications();
 int APS5_VABI WKNotificationManagerProviderDidRemoveNotificationPolicies();
@@ -208,8 +205,6 @@ int APS5_VABI WKPageCenterSelectionInVisibleArea();
 int APS5_VABI WKPageClearSelection();
 int APS5_VABI WKPageComputePagesForPrinting();
 int APS5_VABI WKPageCopySessionState();
-int APS5_VABI WKPageCopyStandardUserAgentWithApplicationName();
-int APS5_VABI WKPageCopyUserAgent();
 int APS5_VABI WKPageCountStringMatches();
 int APS5_VABI WKPageEndPrinting();
 int APS5_VABI WKPageExecuteCommand();
@@ -252,7 +247,6 @@ int APS5_VABI WKPageSelectFindMatch();
 int APS5_VABI WKPageSetCaretVisible();
 int APS5_VABI WKPageSetIgnoresViewportScaleLimits();
 int APS5_VABI WKPageSetMaintainsInactiveSelection();
-int APS5_VABI WKPageSetPageContextMenuClient();
 int APS5_VABI WKPageSetPageFindClient();
 int APS5_VABI WKPageSetPageFindMatchesClient();
 int APS5_VABI WKPageSetPageFormClient();
