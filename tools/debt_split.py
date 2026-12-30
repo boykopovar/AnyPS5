@@ -7,6 +7,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from itertools import groupby
 from pathlib import Path
 
 from check_conventions import (
@@ -23,6 +24,14 @@ def paragraph_line(line):
     content = line.lstrip()
     return (bool(content) and not content.startswith(("<", "|"))
             and not BLOCK_START.match(content) and not THEMATIC_BREAK.fullmatch(content))
+
+
+def entry_content(line):
+    expanded = line.expandtabs(4)
+    width = LIST_ITEM.match(expanded).end()
+    if width > 5 or width == len(expanded):
+        width = 2
+    return " " * width, expanded[width:]
 
 
 def parse(text):
@@ -45,10 +54,8 @@ def parse(text):
             items.append(["heading", section, [line]])
         elif line.startswith("- ") and not THEMATIC_BREAK.fullmatch(line):
             current = ["entry", section, [line]]
-            width = LIST_ITEM.match(line.expandtabs(4)).end()
-            indented_code = width > 5
-            indent = "  " if indented_code or not line[1:].strip() else " " * width
-            paragraph = not indented_code and paragraph_line(line[2:])
+            indent, first = entry_content(line)
+            paragraph = not first.startswith("    ") and paragraph_line(first)
             block = None
             items.append(current)
             blanks = []
@@ -76,9 +83,24 @@ def parse(text):
     return [(kind, section, "\n".join(lines)) for kind, section, lines in items]
 
 
-def key(kind, text):
-    return debt_name(link_syntax(text)) if kind == "entry" else None
+def markdown_blocks(text):
+    lines = text.splitlines(keepends=True)
+    content = [line.rstrip("\r\n") for line in lines]
+    if content and content[0].startswith("- "):
+        indent, content[0] = entry_content(content[0])
+        content[1:] = [line.expandtabs(4).removeprefix(indent) for line in content[1:]]
+    literal = fenced_lines("\n".join(content))
+    for number in literal:
+        content[number - 1] = ""
+    literal.update(indented_code_lines("\n".join(content)))
+    for code, group in groupby(enumerate(lines, 1), lambda item: item[0] in literal):
+        yield code, "".join(line for _, line in group)
 
+
+def key(kind, text):
+    if kind != "entry":
+        return None
+    return debt_name("\n".join(link_syntax(block) for code, block in markdown_blocks(text) if not code))
 
 
 def relink_unfenced(text, source, destination):
@@ -131,45 +153,10 @@ def relink_unfenced(text, source, destination):
     result.append(LINK.sub(replace, text[position:]))
     return "".join(result)
 
+
 def relink(text, source, destination):
-    result = []
-    outside = []
-    fence_char = None
-    fence_length = 0
-
-    def flush_outside():
-        if outside:
-            result.append(relink_unfenced(
-                "".join(outside), source, destination
-            ))
-            outside.clear()
-
-    for line in text.splitlines(keepends=True):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
-        if marker and marker.group(1).startswith("`") and "`" in marker.group(2):
-            marker = None
-
-
-        if fence_char is None:
-            if marker:
-                flush_outside()
-                fence_char = marker.group(1)[0]
-                fence_length = len(marker.group(1))
-                result.append(line)
-            else:
-                outside.append(line)
-        else:
-            result.append(line)
-            if re.match(
-                r"^ {0,3}" + re.escape(fence_char) +
-                "{" + str(fence_length) + r",}[ \t]*$",
-                line.rstrip("\r\n"),
-            ):
-                fence_char = None
-                fence_length = 0
-
-    flush_outside()
-    return "".join(result)
+    return "".join(block if code else relink_unfenced(block, source, destination)
+                   for code, block in markdown_blocks(text))
 
 
 def debt_file(name):

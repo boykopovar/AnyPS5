@@ -761,9 +761,25 @@ class SplitMarkdownTests(unittest.TestCase):
                 self.assertEqual(debt_split.render_index(index), f"### Build\n\n{paragraph}\n")
                 self.assertEqual(files, {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
 
+    def test_moved_entry_relinks_indented_prose_but_keeps_example_links(self):
+        example = "\n\n      " + B_STUB
+        for prose in ("", "\n\n    " + C_STUB[2:]):
+            with self.subTest(prose=prose):
+                text = "### Build\n\n" + A_STUB + example + prose + "\n"
+                moved = A_STUB.replace("../../", "../../../") + example + prose.replace("../../", "../../../")
+                self.assertEqual(debt_split.split(text)[1], {"libSceA": {"Build": [moved]}})
+
+    def test_code_indentation_is_relative_to_the_list_item(self):
+        prose = "\n\n    " + C_STUB[2:]
+        for example in ("-     " + B_STUB, "-   Example\n\n    ~~~md\n    " + B_STUB + "\n    ~~~"):
+            with self.subTest(example=example):
+                text = "### Build\n\n" + example + prose + "\n"
+                moved = example + prose.replace("../../", "../../../")
+                self.assertEqual(debt_split.split(text)[1], {"libSceC": {"Build": [moved]}})
+
     def test_only_links_outside_code_choose_the_destination(self):
         sample = "[example](../../core/libs/prx/libSceA/Example.cpp)"
-        for code in (f"`{sample}`", f"\n\n  ~~~md\n  {sample}\n  ~~~"):
+        for code in (f"`{sample}`", f"\n\n  ~~~md\n  {sample}\n  ~~~", f"\n\n      {sample}"):
             with self.subTest(code=code):
                 entry = "- Example: " + code
                 index, files, _ = debt_split.split("### Build\n\n" + entry)
