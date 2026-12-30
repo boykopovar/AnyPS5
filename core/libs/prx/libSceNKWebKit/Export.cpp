@@ -6423,10 +6423,6 @@ int APS5_VABI _ZN7WebCore9FrameView20resetTrackedRepaintsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore16MIMETypeRegistry22systemPreviewMIMETypesEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI _ZN7WebCore22ScriptExecutionContext2vmEv() {
     NotImplemented_nid_no_patch(__func__);

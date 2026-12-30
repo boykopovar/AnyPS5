@@ -624,18 +624,16 @@ const char* MediaMIMETypeForExtension(std::string_view ext) {
     return "";
 }
 
-constexpr std::string_view kSystemPreviewMIMETypes[] = {
-    "model/usd",
-    "model/vnd.pixar.usd",
-    "model/vnd.reality",
-    "model/vnd.usdz+zip"
-};
+constexpr auto kUsdzMimeType = "model/vnd.usdz+zip";
+constexpr auto kUsdMimeType = "model/usd";
+constexpr auto kPixarUsdMimeType = "model/vnd.pixar.usd";
+constexpr auto kRealityMimeType = "model/vnd.reality";
 
 bool IsSystemPreviewMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
-    for (std::string_view literal : kSystemPreviewMIMETypes) {
-        if (EqualsListedType(impl, literal)) return true;
-    }
-    return false;
+    return EqualsListedType(impl, kUsdzMimeType)
+        || EqualsListedType(impl, kUsdMimeType)
+        || EqualsListedType(impl, kPixarUsdMimeType)
+        || (!NKWebKit::ProgramBuiltBefore(0x03000000) && EqualsListedType(impl, kRealityMimeType));
 }
 
 void AppendIfNotContains(NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String>& vector, const NKWebKit::WtfAbi::String& value) {
@@ -987,6 +985,16 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry20isJavaAppletMIMETypeERKN3WTF6Strin
 
 NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry20mimeTypeForExtensionERKN3WTF6StringE(const NKWebKit::WtfAbi::String& extension) {
     return MakeString(MimeTypeForExtension(ToString(extension.impl)));
+}
+
+const NKWebKit::WtfAbi::CaseInsensitiveStringSet* APS5_VABI _ZN7WebCore16MIMETypeRegistry22systemPreviewMIMETypesEv() {
+    if (!NKWebKit::ProgramBuiltBefore(0x06000000)) NotImplemented_nid_no_patch(__func__);
+    if (NKWebKit::ProgramBuiltBefore(0x03000000)) {
+        static const auto set = NKWebKit::WebCoreAbi::MakeMimeTypeSet608({kUsdzMimeType, kUsdMimeType, kPixarUsdMimeType});
+        return &set.keys;
+    }
+    static const auto set = NKWebKit::WebCoreAbi::MakeMimeTypeSet({kUsdzMimeType, kUsdMimeType, kPixarUsdMimeType, kRealityMimeType});
+    return &set;
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
