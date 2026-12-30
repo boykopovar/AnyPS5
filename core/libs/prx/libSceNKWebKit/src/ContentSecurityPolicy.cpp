@@ -57,9 +57,8 @@
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
-#include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
-#include "prx/libSceNKWebKit/src/ContentPolicyText.hpp"
+#include "prx/libSceNKWebKit/src/ContentPolicyMatch.hpp"
 #include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/LegacyResourceRequestAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
@@ -79,11 +78,9 @@ using NKWebKit::CheckedGuest;
 using NKWebKit::ProgramBuiltBefore;
 using NKWebKit::ProgramWebKitVersion;
 using NKWebKit::WebKitVersion;
-using NKWebKit::ContentPolicy::Cursor;
 using NKWebKit::ContentPolicy::Directive;
 using NKWebKit::ContentPolicy::HeaderType;
-using NKWebKit::ContentPolicy::IsSpace;
-using NKWebKit::ContentPolicy::ReadPolicy;
+using NKWebKit::ContentPolicy::ReadPolicies;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicy;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicyClient;
@@ -96,7 +93,6 @@ using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
 using NKWebKit::WtfAbi::String;
-using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
 using ProgramURL = NKWebKit::NetworkAbi::URL;
 
@@ -187,18 +183,9 @@ void ReceiveHeader(TPolicy& policy, const ContentSecurityPolicyResponseHeaders::
     state.httpStatusCode = 0;
     state.cachedResponseHeaders.Reset();
 
+    if constexpr (requires { policy.isHeaderDelivered; }) policy.isHeaderDelivered = true;
     ProgramPolicyHost host(policy.head, state);
-    Cursor text(NKWebKit::WtfAbi::ViewOf(header.text.impl));
-    if constexpr (requires { policy.isHeaderDelivered; }) {
-        policy.isHeaderDelivered = true;
-        text.SkipWhile(IsSpace);
-    }
-    while (!text.AtEnd()) {
-        const unsigned start = text.Position();
-        text.SkipUntil(',');
-        state.policies.Append(ReadPolicy(text.From(start), header.type, host));
-        text.Skip(',');
-    }
+    ReadPolicies(NKWebKit::WtfAbi::ViewOf(header.text.impl), header.type, host, [&](auto entry) { state.policies.Append(std::move(entry)); });
 }
 
 void ReceiveHeaders(void* self, const ContentSecurityPolicyResponseHeaders& headers, String& referrer, bool shouldReport, const char* function) {
@@ -238,12 +225,7 @@ void UpgradeIfNeeded(void* self, URL& url, int requestType, const char* function
     constexpr int navigation = 2;
     const bool shouldUpgrade = WithPolicy(self, function, [](const auto& policy) { return policy.state.shouldUpgradeInsecureRequests != 0; });
     if (!shouldUpgrade || requestType == navigation) return;
-    const auto replaceProtocol = [&](const char* protocol, std::string_view secureProtocol) {
-        if (!_ZNK3WTF3URL10protocolIsEPKc(&url, protocol)) return false;
-        _ZN3WTF3URL11setProtocolENS_10StringViewE(&url, StringView{secureProtocol.data(), static_cast<unsigned>(secureProtocol.size()), true});
-        return true;
-    };
-    if (!replaceProtocol("http", "https")) replaceProtocol("ws", "wss");
+    NKWebKit::ContentPolicy::UpgradeScheme(url);
 }
 
 void UpgradeRequest(void* self, LegacyResourceRequestBase& request, int requestType, const char* function) {

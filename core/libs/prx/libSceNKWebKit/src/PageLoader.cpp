@@ -981,7 +981,7 @@ DocumentSettings PageLoader::documentSettings() const {
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
             preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))},
-        PoolOf(page).secureSchemes};
+        PoolOf(page).secureSchemes, PoolOf(page).bypassingCSPSchemes};
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {

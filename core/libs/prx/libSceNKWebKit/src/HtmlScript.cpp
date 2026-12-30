@@ -52,6 +52,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
+#include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
@@ -163,11 +165,10 @@ void PrepareScript(const Dom::Element& script) {
     if (type == ScriptType::Classic && isHtml && Dom::AttributeValue(script, NodeName::nomoduleAttr)) return;
     if (!environment.isScriptingEnabled) return;
     if (type == ScriptType::Classic && isHtml && IsPreventedByAttributes(script)) return;
-    if (source && IsBlank(source)) {
-        if (Dom::AttributeValue(script, NodeName::onerrorAttr)) Stop(environment, "WebCore::ScriptElement::dispatchErrorEvent", "the attribute onerror");
-        return;
-    }
-    Stop(environment, "WebCore::ScriptElement::prepareScript", "the element script");
+    const Dom::ScriptDecision decision = source && IsBlank(source) ? Dom::ScriptDecision::FailsToLoad : Dom::DecideScript(script, source, type == ScriptType::Module);
+    if (decision == Dom::ScriptDecision::Runs) Stop(environment, "WebCore::ScriptElement::prepareScript", "the element script");
+    const Dom::Attribute* const handler = Dom::FindAttribute(script, *Markup::NameForNode(NodeName::onerrorAttr).Get());
+    if (decision == Dom::ScriptDecision::FailsToLoad && handler && !Dom::IsAttributeRefused(script, *handler)) Stop(environment, "WebCore::ScriptElement::dispatchErrorEvent", "the attribute onerror");
 }
 
 }

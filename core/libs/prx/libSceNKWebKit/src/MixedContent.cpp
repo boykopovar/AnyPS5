@@ -129,7 +129,10 @@ Security SecurityOf(const LoadedPage& page, const WtfAbi::URL& url) {
 }
 
 bool MayHaveHttpsOrigin(const Document& document) {
-    return UnsupportedStateOf(document).isOriginUnknown || WtfAbi::EqualsLiteral(ViewSecurityOrigin(SecurityOriginOf(document)).data.protocol.impl, "https");
+    if (UnsupportedStateOf(document).isOriginUnknown) return true;
+    const SecurityOriginView origin = ViewSecurityOrigin(SecurityOriginOf(document));
+    const bool isAddressChecked = origin.isUnique && ProgramWebKitVersion() == WebKitVersion::V616;
+    return isAddressChecked ? SchemeOf(document.url) == "https" : WtfAbi::EqualsLiteral(origin.data.protocol.impl, "https");
 }
 
 bool HasTitleText(const Document& document) {
@@ -155,8 +158,7 @@ void CheckFormAction(const Element& form) {
         security = SecurityOf(*page, url);
     }
     if (security == Security::Secure) return;
-    const bool mayHaveUniqueOrigin = page->hasContentSecurityPolicy && ProgramWebKitVersion() != WebKitVersion::V616;
-    if (security == Security::Unknown || state.isOriginUnknown || mayHaveUniqueOrigin) state.hasUncertainFormAction = true;
+    if (security == Security::Unknown || state.isOriginUnknown) state.hasUncertainFormAction = true;
     else if (state.insecureContent == InsecureContent::None) state.insecureContent = HasTitleText(document) ? InsecureContent::ShownAfterTitle : InsecureContent::ShownBeforeTitle;
 }
 

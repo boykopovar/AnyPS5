@@ -1,5 +1,7 @@
 #include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
 
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
+#include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -128,11 +130,13 @@ private:
     }
 
     void checkAttributes(const Element& element) const {
+        const bool isScriptingEnabled = Dom::ParserEnvironmentOf(Dom::DocumentOf(element)).isScriptingEnabled;
         const bool isSvg = Dom::NamespaceOf(element) == Namespace::SVG;
         for (const auto& attribute : Dom::AttributesOf(element)) {
+            if (Dom::IsAttributeRefused(element, attribute)) continue;
             const auto name = Dom::UnitsOf(attribute.name->m_localName);
             const auto value = Dom::UnitsOf(attribute.value);
-            if (settings.isScriptingEnabled && name.starts_with(u"on")) stop(u"the attribute " + name);
+            if (isScriptingEnabled && name.starts_with(u"on")) stop(u"the attribute " + name);
             if (name == u"style") CheckStyle(value, caller + ": a document");
             else if (isSvg && TakesStyleAddress(name)) CheckStyleText(value, caller + ": a document", MayNameCursor(name) && LoadsFragmentAsImage());
             else if (isSvg && name == u"attributeName" && namesAddress(element, value) && setsAddressToLoad(element)) stopAt(element);
@@ -305,7 +309,7 @@ private:
         const bool isPreload = relation == u"preload" && (hasAddress || has(element, NodeName::imagesrcsetAttr));
         const bool isPrefetch = relation == u"prefetch" && hasAddress;
         const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616 && isPreloadOfScript(element);
-        if (isPreload || isPrefetch || isModulePreload || (hasAddress && isStyleSheet(element, relation))) stopAt(element);
+        if (isPreload || isPrefetch || isModulePreload || (hasAddress && isStyleSheet(element, relation) && !Dom::IsStyleRefused(element, Dom::StyleSource::Element))) stopAt(element);
     }
 
     static bool isStyleSheet(const Element& link, std::u16string relation) {
@@ -321,7 +325,7 @@ private:
     }
 
     void checkStyleElement(const Element& element) const {
-        if (!Dom::HasFlag(element, WebCoreAbi::NodeFlagIsParsingChildrenFinished)) return;
+        if (!Dom::HasFlag(element, WebCoreAbi::NodeFlagIsParsingChildrenFinished) || Dom::IsStyleRefused(element, Dom::StyleSource::Element)) return;
         const auto* type = Dom::AttributeValue(element, NodeName::typeAttr);
         const auto equals = Dom::NamespaceOf(element) == Namespace::HTML ? WtfAbi::EqualsLettersIgnoringAsciiCase : WtfAbi::EqualsLiteral;
         if (!type || !type->length || equals(type, "text/css")) CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");

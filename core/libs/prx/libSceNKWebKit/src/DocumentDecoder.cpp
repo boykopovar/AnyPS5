@@ -105,6 +105,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/HtmlTokenizer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
@@ -265,7 +266,7 @@ struct EncodedQuery {
     std::uint32_t size;
 };
 
-void APS5_VABI EncodeQueryAsWindows1252(EncodedQuery* result, const QueryEncoding*, WtfAbi::StringView text) {
+std::string EncodeWindows1252(WtfAbi::StringView text, std::string_view entityStart, std::string_view entityEnd) {
     std::string bytes;
     for (unsigned index = 0; index < text.length; ++index) {
         std::uint32_t character = WtfAbi::CodeUnitAt(text, index);
@@ -275,8 +276,25 @@ void APS5_VABI EncodeQueryAsWindows1252(EncodedQuery* result, const QueryEncodin
             ++index;
         }
         if (const auto byte = Windows1252ByteOf(character)) bytes.push_back(static_cast<char>(*byte));
-        else bytes += "%26%23" + std::to_string(character) + "%3B";
+        else bytes.append(entityStart).append(std::to_string(character)).append(entityEnd);
     }
+    return bytes;
+}
+
+std::string EncodeUtf16(std::u16string_view text, bool bigEndian) {
+    std::string bytes;
+    bytes.reserve(text.size() * 2);
+    for (const char16_t unit : text) {
+        const auto low = static_cast<char>(unit & 0xff);
+        const auto high = static_cast<char>(unit >> 8);
+        bytes.push_back(bigEndian ? high : low);
+        bytes.push_back(bigEndian ? low : high);
+    }
+    return bytes;
+}
+
+void APS5_VABI EncodeQueryAsWindows1252(EncodedQuery* result, const QueryEncoding*, WtfAbi::StringView text) {
+    const std::string bytes = EncodeWindows1252(text, "%26%23", "%3B");
     if (bytes.size() > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("NKWebKit::EncodeQueryAsWindows1252 vector size overflow");
     const auto size = static_cast<std::uint32_t>(bytes.size());
     *result = {static_cast<char*>(_ZN3WTF10fastMallocEm(size)), size, size};
@@ -403,6 +421,15 @@ std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encodi
     case Encoding::Unknown: break;
     }
     return std::nullopt;
+}
+
+std::string Encode(std::u16string_view text, std::u16string_view knownEncoding) {
+    switch (EncodingOf(knownEncoding)) {
+    case Encoding::Windows1252: return EncodeWindows1252({text.data(), static_cast<unsigned>(text.size()), false}, "&#", ";");
+    case Encoding::Utf16LittleEndian: return EncodeUtf16(text, false);
+    case Encoding::Utf16BigEndian: return EncodeUtf16(text, true);
+    default: return EncodeUtf8(text);
+    }
 }
 
 std::u16string_view KnownNameOf(Encoding encoding) {
