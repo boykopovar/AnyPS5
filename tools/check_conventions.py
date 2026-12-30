@@ -994,6 +994,7 @@ def links(path, text):
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
+                             r"|(?<=\]\()(?P<destination><[^<>\r\n]*>)(?=\s*\))"
                              r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
                              r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
                              r"(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
@@ -1035,7 +1036,8 @@ def heading_text(title):
         code = match["code"]
         if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
             code = code[1:-1]
-        literals.append(match["escaped"] or code or match["autolink"] or html.unescape(match["entity"] or ""))
+        literals.append(match["escaped"] or code or match["destination"] or match["autolink"]
+                        or html.unescape(match["entity"] or ""))
         return f"\ue000{len(literals) - 1}\ue001"
 
     title = drop_underscore_emphasis(MARKDOWN_LINK.sub(r"[\1]", HEADING_LITERAL.sub(literal, title)))

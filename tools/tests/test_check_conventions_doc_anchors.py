@@ -93,6 +93,13 @@ class HeadingAnchorTests(unittest.TestCase):
         self.assertEqual(feature("heading_anchors")(text),
                          {"use-foo_bar-now", "use-foo_bar-now-1", "use-key-now", "use--padded--now", "use----now"})
 
+    def test_heading_angle_destinations(self):
+        text = ("## See [Usage](<USAGE (Windows).md>) notes\n\n## See [Usage](<guide.md>) notes\n\n"
+                "## [A](<files/(one)/a.md>) and [B](<files/(two)/b.md>)\n\n"
+                "## Example `[A](<files/(one)/a.md>)`\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"see-usage-notes", "see-usage-notes-1", "a-and-b", "example-afilesoneamd"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})
