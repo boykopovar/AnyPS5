@@ -1,19 +1,20 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "ProgramSdkVersion.hpp"
+#include "ResourceErrorForms.hpp"
 
-#include <array>
-#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
-using NKWebKit::WebCoreAbi::ResourceError;
 using NKWebKit::WebCoreAbi::ResourceErrorType;
+using ResourceErrorForms::Form;
+using ResourceErrorForms::Memory;
 
-using ErrorFunction = ResourceError (APS5_VABI*)(const void*, const void*);
+using ErrorFunction = void* (APS5_VABI*)(void*, const void*, const void*);
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -22,32 +23,34 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
-void CheckEmpty(const ResourceError& error, ResourceErrorType type) {
-    Require(error.type == type);
-    std::array<unsigned char, sizeof(ResourceError)> bytes {};
-    std::memcpy(bytes.data(), &error, sizeof(error));
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        if (i == offsetof(ResourceError, type)) {
-            Require(bytes[i] == static_cast<unsigned char>(type));
-            continue;
-        }
-        if (i > offsetof(ResourceError, isSanitized) && i < offsetof(ResourceError, tlsVerificationError)) continue;
-        if (i >= offsetof(ResourceError, tlsVerificationError) + sizeof(int) && i < offsetof(ResourceError, tlsVerificationErrorDescription)) continue;
-        Require(bytes[i] == 0);
-    }
-    Require(!error.domain && !error.localizedDescription && !error.tlsVerificationErrorDescription);
-    Require(!error.failingURL.impl && !error.failingURL.bits && !error.failingURL.queryEnd);
-    Require(!error.errorCode && !error.isSanitized && !error.tlsVerificationError);
+void CheckEmpty(const Memory& error, const Form& form, ResourceErrorType type) {
+    Require(error.IsZero({0, ResourceErrorForms::TypeOffset}));
+    Require(error.Read<ResourceErrorType>(ResourceErrorForms::TypeOffset) == type);
+    Require(error.HasUnsetPlatformFields(form));
 }
 
 void Check(ErrorFunction function, ResourceErrorType type) {
-    int client = 0;
-    int argument = 0;
-    ResourceError error;
-    std::memset(&error, 0xa5, sizeof(error));
-    error = function(&client, &argument);
-    CheckEmpty(error, type);
-    CheckEmpty(function(nullptr, nullptr), type);
+    const int client = 0;
+    const int argument = 0;
+    for (const auto& form : ResourceErrorForms::Forms) {
+        ProgramSdkVersion::Set(form.sdk);
+        Memory error;
+        Require(function(error.Get(), &client, &argument) == error.Get());
+        CheckEmpty(error, form, type);
+        Memory copy;
+        Require(_ZNK7WebCore17ResourceErrorBase12isolatedCopyEv(copy.Get(), error.Get()) == copy.Get());
+        CheckEmpty(copy, form, type);
+        Memory withoutArguments;
+        function(withoutArguments.Get(), nullptr, nullptr);
+        CheckEmpty(withoutArguments, form, type);
+    }
+    bool threw = false;
+    try {
+        function(nullptr, &client, &argument);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
 }
 
 }

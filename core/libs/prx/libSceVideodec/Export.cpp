@@ -131,10 +131,10 @@ void FillPictureInfo(const Geometry& geometry, const SceVideodec2::OutputInfo& o
     picture->framePitch = geometry.pitch;
     picture->frameHeight = geometry.height;
     picture->isErrorPic = output.isErrorFrame ? 1 : 0;
-    picture->codec.avc.frameCropLeftOffset = geometry.crop.left / 2;
-    picture->codec.avc.frameCropRightOffset = geometry.crop.right / 2;
-    picture->codec.avc.frameCropTopOffset = geometry.crop.top / 2;
-    picture->codec.avc.frameCropBottomOffset = geometry.crop.bottom / 2;
+    picture->codec.avc.frameCropLeftOffset = parsedAvc ? parsedAvc->frameCropLeftOffset : geometry.crop.left / 2;
+    picture->codec.avc.frameCropRightOffset = parsedAvc ? parsedAvc->frameCropRightOffset : geometry.crop.right / 2;
+    picture->codec.avc.frameCropTopOffset = parsedAvc ? parsedAvc->frameCropTopOffset : geometry.crop.top / 2;
+    picture->codec.avc.frameCropBottomOffset = parsedAvc ? parsedAvc->frameCropBottomOffset : geometry.crop.bottom / 2;
     if (parsedAvc == nullptr) return;
     if (parsedAvc->timingInfoPresentFlag) {
         picture->codec.avc.numUnitsInTick = parsedAvc->numUnitsInTick;
