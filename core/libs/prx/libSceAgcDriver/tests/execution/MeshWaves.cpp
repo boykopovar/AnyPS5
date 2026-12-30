@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -56,6 +57,19 @@ alignas(256) constexpr std::array<std::uint32_t, 13 + 6 + 9 + 6 + 8 + 12> LaneCo
     0xd778001cu, 0x02010102u, 0x363a04d0u, 0x3a3a3a90u, 0x7d8a3b1cu, 0xd501001eu, 0x01a91080u, 0x4a0c0d1eu,
     0xbf8cc07fu, 0xe0701000u, 0x80020608u, 0xbf8c0000u,
     0xbefc0380u, 0xbf900009u, 0xbefe0480u, 0xf8000941u, 0x00000000u, 0xf80008cfu, 0x00000000u, 0xbf810000u};
+
+alignas(256) constexpr auto DivergentLaneCode = [] {
+    constexpr std::size_t compareAt = 13;
+    constexpr std::size_t compareWords = 6;
+    constexpr std::size_t endWords = 12;
+    std::array<std::uint32_t, compareAt + 2u + compareWords + endWords> code{};
+    auto next = std::copy_n(LaneCode.begin(), compareAt, code.begin());
+    *next++ = 0xbf078002u;
+    *next++ = 0xbf840006u;
+    next = std::copy_n(LaneCode.begin() + compareAt, compareWords, next);
+    std::copy_n(LaneCode.end() - endWords, endWords, next);
+    return code;
+}();
 
 alignas(256) constexpr std::array<std::uint32_t, LaneCode.size()> Wave32LaneCode{
     0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x9382ff03u, 0x00040018u, 0xd7460002u, 0x04050a02u,
@@ -146,7 +160,7 @@ struct FunctionControls {
     std::uint32_t notInlined = 0;
 };
 
-FunctionControls HelperFunctions(const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code) {
+std::vector<std::uint32_t> Compile(const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code) {
     const auto table = reinterpret_cast<std::uintptr_t>(Descriptor.data());
     std::vector<std::uint32_t> userData(12, 0u);
     userData[8] = static_cast<std::uint32_t>(table);
@@ -166,6 +180,37 @@ FunctionControls HelperFunctions(const ShaderRecompiler::SpirvTarget& target, st
     const auto result = ShaderRecompiler::Recompile(request);
     const auto leased = result.spirv.Words();
     const std::span<const std::uint32_t> words(leased);
+    return {words.begin(), words.end()};
+}
+
+std::uint32_t SharedBytes(std::span<const std::uint32_t> words) {
+    std::map<std::uint32_t, std::uint32_t> sizes;
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::map<std::uint32_t, std::uint32_t> pointees;
+    std::uint32_t bytes = 0;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        if (op == spv::OpTypeInt || op == spv::OpTypeFloat) sizes[words[at + 1]] = words[at + 2] / 8u;
+        if (op == spv::OpTypeVector) sizes[words[at + 1]] = sizes[words[at + 2]] * words[at + 3];
+        if (op == spv::OpTypeArray) sizes[words[at + 1]] = sizes[words[at + 2]] * constants[words[at + 3]];
+        if (op == spv::OpConstant) constants[words[at + 2]] = words[at + 3];
+        if (op == spv::OpTypePointer && words[at + 2] == spv::StorageClassWorkgroup) pointees[words[at + 1]] = words[at + 3];
+        if (op == spv::OpVariable && words[at + 3] == spv::StorageClassWorkgroup) bytes += sizes[pointees[words[at + 1]]];
+    }
+    return bytes;
+}
+
+std::string Refusal(const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code) {
+    try {
+        static_cast<void>(Compile(target, code));
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+FunctionControls HelperFunctions(const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code) {
+    const auto words = Compile(target, code);
     std::vector<std::uint32_t> entries;
     FunctionControls controls;
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
@@ -210,6 +255,18 @@ int main() {
             }
             const bool inlineExpected = device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_INLINE_FUNCTIONS") == nullptr;
             Require(device->Target().meshInlineFunctions == inlineExpected, std::string("the device target ") + (inlineExpected ? "does not ask" : "asks") + " for inlined mesh helper functions on Vulkan driver " + std::to_string(static_cast<int>(device->DriverId())) + "; NVIDIA's proprietary driver needs them unless APS5_NO_MESH_INLINE_FUNCTIONS is set, and other drivers keep the calls");
+            auto narrow = device->Target();
+            narrow.subgroupSize = 8u;
+            const auto shared = SharedBytes(Compile(narrow, LaneCode));
+            narrow.mesh->maxSharedMemoryBytes = shared;
+            const auto fitting = Refusal(narrow, LaneCode);
+            Require(fitting.empty(), "a mesh program of " + std::to_string(shared) + " bytes of shared memory was refused on a device that has them: " + fitting);
+            narrow.mesh->maxSharedMemoryBytes = shared - 1u;
+            const auto refusal = Refusal(narrow, LaneCode);
+            Require(refusal.find("more than the " + std::to_string(shared - 1u) + " bytes of shared memory the device has") != std::string::npos, "a mesh program of " + std::to_string(shared) + " bytes of shared memory was not refused on a device with one byte less: " + refusal);
+            narrow.mesh->maxSharedMemoryBytes = 64u;
+            const auto divergent = Refusal(narrow, DivergentLaneCode);
+            Require(divergent.empty(), "a mesh program whose waves branch apart around a lane count did not keep it in the host subgroup: " + divergent);
             if (device->Target().meshInlineFunctions) {
                 const auto controls = HelperFunctions(device->Target(), ScalarCode);
                 Require(controls.helpers != 0u, "a wave64 mesh program's scalar buffer load through a descriptor read from memory calls no helper function, so the scalar load draw does not cover helper calls");

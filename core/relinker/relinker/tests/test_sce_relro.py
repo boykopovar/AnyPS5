@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from guest_import_fixtures import executable
+from test_guest_module_directories import module_with_soname
 from test_linux_dynamic_strings import dynamic_strings, file_offset
 from test_linux_load_alignment import loads
 
@@ -74,6 +76,21 @@ def filtered_fixture(extra, lifecycle):
     return image
 
 
+def guest_relro_module(write_relro=True, relro_size=0x1000, load_size=0x1000):
+    image = module_with_soname("mod.prx")
+    image.extend(bytes(0x3000 - len(image)))
+    if write_relro:
+        image[0x400:0x40d] = b"\xc6\x05" + struct.pack("<i", 0x3010 - 0x1007) + b"\x01\xb8\x2a\x00\x00\x00\xc3"
+    else:
+        image[0x1010] = 42
+        image[0x400:0x408] = b"\x0f\xb6\x05" + struct.pack("<i", 0x3010 - 0x1007) + b"\xc3"
+    if load_size != 0x1000:
+        struct.pack_into("<QQ", image, 64 + 1 * 56 + 32, load_size, load_size)
+    struct.pack_into("<H", image, 56, 4)
+    struct.pack_into("<IIQQQQQQ", image, 64 + 3 * 56, PT_SCE_RELRO, 4, 0x1000, 0x3000, 0x3000, relro_size, relro_size, 0x1000)
+    return image
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     standalone = [(PT_SCE_RELRO, 4, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000)]
@@ -126,6 +143,25 @@ def main():
                 assert partial_res.returncode == 0, (case_name, partial_res.stdout, partial_res.stderr)
                 partial_run = subprocess.run([str(partial_out)], capture_output=True, timeout=20)
                 assert partial_run.returncode == 42, (case_name, partial_run.returncode, partial_run.stderr)
+            guest_app = work / "guest-app.elf"
+            guest_app.write_bytes(executable("mod.prx"))
+            for case_name, write_relro, relro_size, load_size, expected_exit in (
+                ("guest-read", False, 0x1000, 0x1000, 42),
+                ("guest-write", True, 0x1000, 0x1000, 0xC0000005),
+                ("guest-partial-write", True, 0x800, 0x1000, 42),
+                ("guest-padded-write", True, 0x1000, 0xb20, 0xC0000005),
+            ):
+                guest_dir = work / f"{case_name}-modules"
+                guest_dir.mkdir()
+                (guest_dir / "mod.prx").write_bytes(guest_relro_module(write_relro, relro_size, load_size))
+                out_dir = work / f"{case_name}-out"
+                out_dir.mkdir()
+                guest_out = out_dir / "app.exe"
+                cmd = [str(relinker), "--windows", "--module-dir", guest_dir.name, str(guest_app), str(guest_out)]
+                guest_res = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=20)
+                assert guest_res.returncode == 0, (case_name, guest_res.stdout, guest_res.stderr)
+                guest_run = subprocess.run([str(guest_out)], capture_output=True, timeout=20)
+                assert guest_run.returncode == expected_exit and b"cannot protect RELRO pages" not in guest_run.stderr, (case_name, guest_run.returncode, guest_run.stderr)
         padded = [(PT_LOAD, 6, 0x1000, 0x1000, 0xb20, 0xb20, 0x1000), (PT_GNU_RELRO, 4, 0x1000, 0x1000, 0xb20, 0x1000, 0x1000)]
         padded_image = fixture(padded)
         padded_image[0x210:0x21d] = b"\xc6\x05" + struct.pack("<i", 0x1010 - 0x217) + b"\x01\xb8\x2a\x00\x00\x00\xc3"

@@ -339,8 +339,13 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     }
     std::lock_guard lock(g_portsLock);
     if (AudioOut2FindContext(ctx) != context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (fold == nullptr || sampleType > 1 || (local.port_type != PORT_TYPE_MAIN && (local.data_format & ~FORMAT_FIELDS_MASK) != 0)) {
+        throw std::runtime_error("sceAudioOut2PortCreate: data format 0x" + [&] { char text[16]; std::snprintf(text, sizeof(text), "%x", local.data_format); return std::string(text); }() + " is not implemented");
+    }
     std::size_t index = 0;
     while (index < g_ports.size() && g_ports[index].used) index++;
+    const auto handle = static_cast<AudioOut2PortHandle>(index) + 1;
+    if (!writePort(handle)) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     if (index == g_ports.size()) g_ports.emplace_back();
     auto& entry = g_ports[index];
     entry = AudioOut2Port{};
@@ -353,16 +358,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     entry.flags = local.flags;
     entry.channels = channels;
     entry.fold = fold;
-    if (entry.fold == nullptr || sampleType > 1 || (local.port_type != PORT_TYPE_MAIN && (local.data_format & ~FORMAT_FIELDS_MASK) != 0)) {
-        entry = AudioOut2Port{};
-        throw std::runtime_error("sceAudioOut2PortCreate: data format 0x" + [&] { char text[16]; std::snprintf(text, sizeof(text), "%x", local.data_format); return std::string(text); }() + " is not implemented");
-    }
     entry.int16 = sampleType == 1;
-    const auto handle = static_cast<AudioOut2PortHandle>(index) + 1;
-    if (!writePort(handle)) {
-        entry = AudioOut2Port{};
-        return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-    }
     AUDIOOUT2_TRACE("t=%.3f PortCreate ctx=%llx -> port %llu: type=0x%x data_format=0x%x (%u float ch) sampling_freq=%u flags=0x%x user=%llx\n",
         AudioOut2TraceSeconds(), static_cast<unsigned long long>(ctx), static_cast<unsigned long long>(handle), local.port_type, local.data_format,
         entry.channels, local.sampling_freq, local.flags, static_cast<unsigned long long>(local.user_handle));
@@ -379,7 +375,7 @@ int APS5_VABI sceAudioOut2PortDestroy(AudioOut2PortHandle port) try {
     const AudioOutCall call;
     std::lock_guard lock(g_portsLock);
     auto* entry = FromHandle(port);
-    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!entry) return port != 0 && port <= g_ports.size() ? SCE_AUDIO_OUT2_ERROR_PORT_ALREADY_DESTROYED : SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     AUDIOOUT2_TRACE("t=%.3f PortDestroy port %llu (data sets %llu)\n", AudioOut2TraceSeconds(), static_cast<unsigned long long>(port), static_cast<unsigned long long>(entry->dataSets));
     *entry = AudioOut2Port{};
     return 0;

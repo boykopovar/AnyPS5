@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -276,6 +277,51 @@ void testFailures() {
 using Vp9Fixture::Vp9Hashes;
 using Vp9Fixture::ivfFrames;
 
+void checkPicture(std::uint32_t codec, std::uint32_t profile, std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> unit, const auto& verify) {
+    const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 1, codec, profile, 0, static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 4, 1};
+    DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
+    check(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0, "picture memory query failed");
+    std::uint64_t handle = 0;
+    check(sceVideodec2CreateDecoder_nid_postfix(&config, &memory, &handle) == 0, "picture decoder creation failed");
+    std::vector<std::uint8_t> storage;
+    const auto buffer = AlignedFrameStorage(storage, memory.maxFrameBufferSize, memory.frameBufferAlignment);
+    std::ranges::fill(buffer, 0xcd);
+    const InputData input{sizeof(InputData), unit.data(), unit.size(), 0, 0, 0};
+    FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    OutputInfo output{sizeof(OutputInfo)};
+    check(sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output) == 0, "picture decode failed");
+    if (!output.isValid) check(sceVideodec2Flush_nid_postfix(handle, &frame, &output) == 0, "picture flush failed");
+    check(output.isValid && frame.isAccepted && output.frameWidth == width && output.frameHeight == height, "unexpected picture geometry");
+    verify(output, buffer);
+    check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
+}
+
+void testFullRangeAvc() {
+    constexpr std::array<std::uint8_t, 64> fullRange422{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x7a, 0x10, 0x0a, 0xbc, 0xb9, 0x74, 0xdc, 0x08, 0x08, 0x05, 0x00,
+        0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x04, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee,
+        0x01, 0x9c, 0xb2, 0x2c, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x6b, 0xfe, 0xee, 0x82, 0xbe, 0x05,
+        0x37, 0x56, 0xde, 0xff, 0x01, 0x60, 0x82, 0xbb, 0xc6, 0xd9, 0xcc, 0x28, 0x0d, 0xde, 0xe8, 0x83};
+    constexpr std::array<std::uint8_t, 69> fullRange444{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0xf4, 0x10, 0x0a, 0x91, 0x97, 0x2e, 0x9b, 0x81, 0x01, 0x00, 0xa0,
+        0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x06, 0x40, 0x80, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee,
+        0x01, 0x9c, 0x44, 0x84, 0x40, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x6b, 0xfe, 0xf7, 0xc0, 0xff,
+        0x02, 0x9b, 0xab, 0x6f, 0x07, 0xe0, 0x53, 0x23, 0xf8, 0x3f, 0x02, 0x99, 0x1d, 0x86, 0xbe, 0x58,
+        0x1f, 0x7d, 0x24, 0x9f, 0xff};
+    bool matches = true;
+    const auto verify = [&](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        const auto info = queryAvc(output);
+        check(info.isValid && info.videoFullRangeFlag, "AVC picture did not signal full range");
+        const auto uv = output.framePitchInBytes * output.frameHeight;
+        if (buffer[0] == 48 && buffer[16] == 208 && buffer[uv] == 112 && buffer[uv + 1] == 144) return;
+        std::fprintf(stderr, "AVC profile %u produced Y %u/%u UV %u/%u\n", info.profileIdc, buffer[0], buffer[16], buffer[uv], buffer[uv + 1]);
+        matches = false;
+    };
+    checkPicture(CodecAvc, 122, 32, 16, fullRange422, verify);
+    checkPicture(CodecAvc, 244, 32, 16, fullRange444, verify);
+    check(matches, "full range AVC samples changed during NV12 conversion");
+}
+
 void testClip(std::uint32_t codec, std::uint32_t profile, const std::vector<std::vector<std::uint8_t>>& units, const std::array<std::uint64_t, 6>& hashes) {
     const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 1, codec, profile, 0, static_cast<std::int32_t>(Width), static_cast<std::int32_t>(Height), 4, 1};
     DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
@@ -326,6 +372,45 @@ void testClip(std::uint32_t codec, std::uint32_t profile, const std::vector<std:
     }
     check(pictures == hashes.size(), "missing pictures after flush");
     check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
+}
+
+std::uint16_t sample10(std::span<const std::uint8_t> row, std::size_t column) {
+    return static_cast<std::uint16_t>(row[column * 2] | (row[column * 2 + 1] << 8));
+}
+
+void testOddVp9() {
+    constexpr std::array<std::uint8_t, 53> yuv420{
+        0x82, 0x49, 0x83, 0x42, 0x40, 0x02, 0x00, 0x01, 0x06, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x00, 0x00,
+        0x00, 0x20, 0x00, 0x00, 0x07, 0x8c, 0xff, 0xff, 0xff, 0x13, 0x28, 0x60, 0xff, 0xff, 0xff, 0x75,
+        0x33, 0xc0, 0x00, 0x00, 0x03, 0x1f, 0xff, 0xff, 0xff, 0xaa, 0xe6, 0xc0, 0xf7, 0xff, 0xff, 0xff,
+        0xea, 0xb1, 0xe0, 0x00, 0x00};
+    constexpr std::array<std::uint8_t, 55> yuv444{
+        0xa2, 0x49, 0x83, 0x42, 0x40, 0x00, 0x40, 0x00, 0x20, 0xc0, 0x07, 0x04, 0x83, 0x83, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x00, 0x55, 0x86, 0x7f, 0xff, 0xff, 0xc4, 0xca, 0x18, 0x3f, 0xff, 0xff, 0xdd,
+        0x4c, 0xf0, 0x00, 0x06, 0x7f, 0xff, 0xff, 0xff, 0x55, 0xcd, 0x80, 0x16, 0xff, 0xff, 0xff, 0xfd,
+        0x56, 0x3c, 0x00, 0x4a, 0xf0, 0x80, 0x00};
+    constexpr std::array<std::uint8_t, 67> yuv420TenBit{
+        0x92, 0x49, 0x83, 0x42, 0x20, 0x03, 0xf0, 0x00, 0x83, 0x00, 0x1c, 0x12, 0x0e, 0x0c, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x00, 0x07, 0x8c, 0xff, 0xff, 0xff, 0xb5, 0x6c, 0xa0, 0x12, 0xff, 0xff, 0xff,
+        0xf1, 0x70, 0x07, 0xfe, 0x2e, 0x60, 0x5f, 0xe7, 0xba, 0xdf, 0xf3, 0xde, 0x6c, 0x00, 0x00, 0x00,
+        0x02, 0xe7, 0xff, 0xff, 0xff, 0xc1, 0xd2, 0x00, 0x30, 0x7f, 0xff, 0xff, 0xfc, 0xa7, 0xc9, 0xc0,
+        0x0b, 0xa1, 0x00};
+    const auto verify = [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        const auto pitch = output.framePitchInBytes;
+        const auto lastY = buffer.subspan(16 * pitch);
+        const auto lastUv = buffer.subspan((17 + 8) * pitch);
+        check(lastY[0] == 48 && lastY[32] == 176 && lastY[33] == 0xcd, "odd VP9 luma row or padding differs");
+        check(buffer[17 * pitch] == 32 && lastUv[32] == 32 && lastUv[33] == 224 && lastUv[34] == 0xcd, "odd VP9 chroma row or padding differs");
+    };
+    checkPicture(CodecVp9, 0, 33, 17, yuv420, verify);
+    checkPicture(CodecVp9, 1, 33, 17, yuv444, verify);
+    checkPicture(CodecVp9, 2, 127, 17, yuv420TenBit, [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        const auto pitch = output.framePitchInBytes;
+        const auto lastY = buffer.subspan(16 * pitch);
+        const auto lastUv = buffer.subspan((17 + 8) * pitch);
+        check(sample10(lastY, 126) == 848 && lastY[254] == 0xcd, "odd ten-bit VP9 luma row or padding differs");
+        check(sample10(lastUv, 126) == 352 && sample10(lastUv, 127) == 720, "odd ten-bit VP9 chroma row differs");
+    });
 }
 
 void testVp9PictureMetadata() {
@@ -428,6 +513,28 @@ void testVp9PictureMetadata() {
     check(hashNv12(firstBuffer.data(), firstOutput.framePitch, firstOutput.frameHeight) == Vp9Hashes[0], "VP9 render metadata changed coded pixels");
     check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "VP9 delete failed");
     observeUntracked(firstOutput);
+}
+
+void testHigh10Avc() {
+    for (const auto profile : {100u, 110u, 122u, 244u, 44u}) {
+        const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 1, CodecAvc, profile, 0, 160, 32, 4, 1};
+        DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
+        check(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0, "AVC memory query failed");
+        const auto pitch = profile == 100 ? 256u : 512u;
+        check(memory.maxFrameBufferSize == pitch * 32 * 3 / 2, "AVC profile " + std::to_string(profile) + " reported " + std::to_string(memory.maxFrameBufferSize) + " bytes");
+    }
+    constexpr std::array<std::uint8_t, 88> high10{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x6e, 0x10, 0x0a, 0xa6, 0xcb, 0x85, 0x2d, 0x35, 0x02, 0x02, 0x01,
+        0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x81, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee,
+        0x00, 0x97, 0x2c, 0x8b, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x6b, 0xfe, 0xee, 0x82, 0xbe, 0x05,
+        0x37, 0xde, 0x91, 0x36, 0xfc, 0x3a, 0xb1, 0x85, 0xac, 0xe2, 0xaa, 0x94, 0x73, 0xe3, 0xaa, 0x0b,
+        0xd3, 0x43, 0x7c, 0x56, 0x7c, 0xc0, 0xff, 0x2b, 0xd3, 0x57, 0xf6, 0x2d, 0x09, 0x91, 0xbc, 0xea,
+        0xde, 0xa9, 0x38, 0xd3, 0xd2, 0x1c, 0x53, 0xed};
+    checkPicture(CodecAvc, 110, 160, 32, high10, [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        check(output.framePitch == 256 && output.framePitchInBytes == 512, "AVC High 10 pitch differs");
+        const auto uv = buffer.subspan(output.framePitchInBytes * output.frameHeight);
+        check(sample10(buffer, 0) == 64 && sample10(buffer, 80) == 940 && sample10(uv, 0) == 256 && sample10(uv, 1) == 768, "AVC High 10 samples differ");
+    });
 }
 
 void testTenBit() {
@@ -991,6 +1098,39 @@ void testDiscardedFrameFlag() {
     decodeAll(createDecoder(1, 100), accessUnits(false), PictureHashes.size(), true);
 }
 
+void testFlushAfterHiddenHevcPicture() {
+    constexpr std::array<std::uint8_t, 178> stream{
+        0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff,
+        0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e,
+        0xba, 0x02, 0x40, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+        0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x20, 0x82, 0x96, 0x5b, 0xab, 0x93,
+        0x2b, 0xc0, 0x5a, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x30, 0x10, 0x00,
+        0x00, 0x00, 0x01, 0x44, 0x01, 0xd1, 0x73, 0xd0, 0x89, 0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xad,
+        0xbc, 0xf7, 0x04, 0x03, 0xff, 0xec, 0x02, 0x34, 0x1e, 0x93, 0x2c, 0x7e, 0xf5, 0xd4, 0x84, 0xa1,
+        0x9d, 0xc3, 0x4e, 0x37, 0xcb, 0xc0, 0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x10, 0x00, 0x00, 0x00,
+        0x01, 0x28, 0x01, 0xaf, 0xbc, 0xf7, 0x04, 0x03, 0xff, 0xec, 0x02, 0x34, 0x1e, 0x93, 0x2c, 0x7e,
+        0xf5, 0xd4, 0x84, 0xa1, 0x9d, 0xc3, 0x4e, 0x37, 0xcb, 0xc0, 0x00, 0x00, 0x00, 0x01, 0x46, 0x01,
+        0x30, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xd4, 0x04, 0xbf, 0x08, 0x63, 0x0b, 0xe0, 0xe6, 0xc2,
+        0x39, 0x78
+    };
+    const auto units = hevcUnits(stream.data(), stream.size());
+    check(units.size() == 3, "expected a hidden IDR, a visible IDR and a P picture");
+    const auto handle = createDecoder(CodecHevc, 1);
+    std::vector<std::uint8_t> buffer(frameBufferBytes(nullptr, CodecHevc, 1));
+    std::uint64_t reference = 0;
+    for (std::size_t index = 0; index < units.size(); ++index) {
+        const InputData input{sizeof(InputData), units[index].data(), units[index].size(), index, index, 0};
+        FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+        OutputInfo output{sizeof(OutputInfo)};
+        check(sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output) == 0, "HEVC decode failed");
+        check(output.isValid == (index != 0) && frame.isAccepted == output.isValid, "unexpected HEVC picture visibility");
+        if (index == 1) reference = hashNv12(buffer.data(), output.framePitch, output.frameHeight);
+        if (index == 2) check(hashNv12(buffer.data(), output.framePitch, output.frameHeight) == reference, "empty flush lost the HEVC reference after a hidden picture");
+        check(sceVideodec2Flush_nid_postfix(handle, &frame, &output) == 0 && !output.isValid, "unexpected picture on HEVC flush");
+    }
+    check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
+}
+
 void testFlushAfterEveryUnit() {
     std::vector<std::vector<std::uint8_t>> units;
     for (std::size_t index = 0; index + 4 < AvcIpppStream.size(); ++index) {
@@ -1380,6 +1520,8 @@ int main(int argc, char** argv) {
         testStartCodeLooksLikeLengthPrefix();
         testDecode(false, true);
         testAvcPictureMetadata();
+        testFullRangeAvc();
+        testHigh10Avc();
         const auto hevc = hevcUnits(HevcStream.data(), HevcStream.size());
         testClip(CodecHevc, 1, hevc, HevcHashes);
         std::vector<std::vector<std::uint8_t>> hevcLengthPrefixed;
@@ -1403,12 +1545,14 @@ int main(int argc, char** argv) {
         }
         testClip(CodecHevc, 1, hevcLengthPrefixed, HevcHashes);
         testClip(CodecVp9, 0, ivfFrames(), Vp9Hashes);
+        testOddVp9();
         testVp9PictureMetadata();
         testTenBit();
         testDecodeAfterFlush();
         testEmptyAccessUnit();
         testDiscardedFrameFlag();
         testFlushAfterEveryUnit();
+        testFlushAfterHiddenHevcPicture();
         testPictureOwnership();
         testConcurrentOwnership();
         testParameterSetsBound();

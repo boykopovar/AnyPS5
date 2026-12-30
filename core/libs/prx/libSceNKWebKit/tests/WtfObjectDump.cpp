@@ -1,12 +1,15 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
@@ -78,6 +81,43 @@ void TestGregorianDateTime() {
     RequireDate(std::numeric_limits<double>::quiet_NaN(), {true, -3600000}, {1970, 0, 1, 0, 4, 0, 0, 0, -60, 1});
     RequireDate(std::numeric_limits<double>::infinity(), {true, -3600000}, {lowest, 11, highest - 334, highest, 1, 0, 0, 0, -60, 1});
     RequireDate(-std::numeric_limits<double>::infinity(), {true, -3600000}, {highest, 0, lowest + 1, lowest, 2, 0, 0, 0, -60, 1});
+
+    auto Faults = [](auto action, const char* name) {
+        try {
+            action();
+        } catch (const GuestFaultError& error) {
+            return std::string(error.what()).find(name) != std::string::npos;
+        }
+        return false;
+    };
+    auto* unmapped = reinterpret_cast<WTF::GregorianDateTime*>(std::uintptr_t{0x10});
+    Require(Faults([&] { _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(unmapped, 0, {false, 0}); },
+        "_ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE"), "unmapped C1 faults");
+    Require(Faults([&] { _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(unmapped, 0, {false, 0}); },
+        "_ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE"), "unmapped C2 faults");
+
+    GuardedBuffer readOnly;
+    auto* readOnlyDate = readOnly.Front<WTF::GregorianDateTime>();
+    unsigned char before[sizeof(WTF::GregorianDateTime)];
+    std::memcpy(before, readOnlyDate, sizeof(before));
+    readOnly.ReadOnly();
+    Require(Faults([&] { _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(readOnlyDate, 0, {false, 0}); },
+        "_ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE"), "read-only C1 faults");
+    Require(std::memcmp(before, readOnlyDate, sizeof(before)) == 0, "read-only bytes stay intact");
+
+    GuardedBuffer straddling;
+    auto* straddlingDate = reinterpret_cast<WTF::GregorianDateTime*>(straddling.Front<unsigned char>() + 4096 - 4);
+    alignas(WTF::GregorianDateTime) unsigned char seed[sizeof(WTF::GregorianDateTime)];
+    std::memset(seed, 0x5a, sizeof(seed));
+    std::memcpy(straddlingDate, seed, 4);
+    Require(Faults([&] { _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(straddlingDate, 0, {false, 0}); },
+        "_ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE"), "straddling C2 faults");
+    Require(std::memcmp(straddlingDate, seed, 4) == 0, "straddling bytes stay intact");
+
+    GuardedBuffer valid;
+    auto* validDate = valid.Front<WTF::GregorianDateTime>();
+    _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(validDate, 0, {false, 0});
+    Require(validDate->m_year == 1970 && validDate->m_monthDay == 1, "valid C1 writes the epoch");
 }
 
 void TestWholeMilliseconds() {
