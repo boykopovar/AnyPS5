@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -570,6 +571,7 @@ int main(int argc, char** argv) {
                 return true;
             };
             std::uint32_t skipped = 0;
+            const auto batches = AgcDriver::Graphics::Recorder::SubmittedBatches();
             for (std::uint32_t attempt = 0;; ++attempt) {
                 AppendDispatch(packet, Address(callerBlock), userData);
                 Submit(packet);
@@ -579,6 +581,10 @@ int main(int argc, char** argv) {
                 ++skipped;
                 Require(attempt < 600u, "split table call driver: the dispatch was still skipped after 600 attempts");
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (cpuRounds && mode == Mode::Loop) {
+                const auto submitted = AgcDriver::Graphics::Recorder::SubmittedBatches() - batches;
+                Require(submitted >= 2u * MaxCalls, "split table call driver: " + std::to_string(submitted) + " batches were submitted over " + std::to_string(MaxCalls) + " rounds, so the GPU idled while the parts were recorded");
             }
             if (asynchronous) {
                 if (stage == 0u) Require(skipped != 0u, "split table call driver: the first dispatch ran before its part pipelines were built");

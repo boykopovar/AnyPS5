@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
@@ -356,7 +357,13 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                 throw;
             }
             localDevice->SetSplitSlice(std::nullopt);
-            if (!readTargets) return std::vector<std::uint64_t>{};
+            if (!readTargets) {
+                if (!localDevice->SubmittedWorkRunning()) {
+                    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+                    localDevice->SubmitRecorded(false);
+                }
+                return std::vector<std::uint64_t>{};
+            }
             localDevice->WaitIdle();
             const auto words = localDevice->SplitTargets();
             constexpr auto header = ShaderRecompiler::SplitStateAbi::HeaderDwords;
