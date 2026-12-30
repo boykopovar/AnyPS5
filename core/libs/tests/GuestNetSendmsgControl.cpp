@@ -22,6 +22,7 @@ constexpr int Ipv6HopLimit = 47;
 constexpr int Ipv6TClass = 61;
 constexpr int Ipv6DontFrag = 62;
 constexpr int Ipv6HopOpts = 49;
+constexpr int Ipv6V6Only = 27;
 constexpr int ErrorEnxio = 6;
 constexpr int ErrorFault = 14;
 constexpr int ErrorInvalid = 22;
@@ -178,8 +179,11 @@ void CheckIpv4Control(int sender, int receiver, int boundSender, int wildcardSen
     Require(SendControl(sender, BuildControl({tos}), address.data(), address.size(), kPayload) == static_cast<std::int64_t>(kPayload.size),
         "IP_TOS on UDP must send");
     ReceivePayload(receiver, kPayload, "IP_TOS changed the data");
-    Require(SendControl(boundSender, BuildControl({source}), address.data(), address.size(), kPayload) == static_cast<std::int64_t>(kPayload.size),
-        "IP_SENDSRCADDR on a bound socket must send");
+    RequireFailed(SendControl(boundSender, BuildControl({source}), address.data(), address.size(), kPayload), ErrorInvalid,
+        "IP_SENDSRCADDR on a specifically bound socket must fail EINVAL");
+    RequireEmpty(receiver, "a rejected IP_SENDSRCADDR on a bound socket sent data");
+    Require(SendControl(wildcardSender, BuildControl({source}), address.data(), address.size(), kPayload) == static_cast<std::int64_t>(kPayload.size),
+        "IP_SENDSRCADDR on a wildcard-bound socket must send");
     ReceivePayload(receiver, kPayload, "IP_SENDSRCADDR changed the data");
     Require(SendControl(boundSender, BuildControl({rights, tos}), address.data(), address.size(), kPayload) == static_cast<std::int64_t>(kPayload.size),
         "an ignored record before IP_TOS must send");
@@ -207,6 +211,11 @@ void CheckIpv6Control(int sender, int receiver, std::array<std::uint8_t, 28>& ad
     RequireFailed(SendControl(sender, BuildControl({indexRecord}), address.data(), address.size(), kPayload), ErrorEnxio,
         "IPV6_PKTINFO with an unknown interface index must fail ENXIO");
     RequireEmpty(receiver, "an invalid interface index sent data");
+    std::array<std::uint8_t, 20> zeroPktinfo{};
+    Cmsg zeroRecord{IpProtoIpv6, Ipv6PktInfo, Bytes(zeroPktinfo.data(), zeroPktinfo.size())};
+    RequireFailed(SendControl(sender, BuildControl({indexRecord, zeroRecord}), address.data(), address.size(), kPayload), ErrorEnxio,
+        "IPV6_PKTINFO with an unknown interface index before a zero record must fail ENXIO");
+    RequireEmpty(receiver, "an invalid interface index before a zero record sent data");
     std::vector<std::uint8_t> unknown(16, 0);
     const std::uint32_t cmsgLength = 16;
     const int ipv6Level = IpProtoIpv6;
@@ -308,6 +317,65 @@ void CheckTcpControl(int client, int accepted) {
 
 }
 
+std::array<std::uint8_t, 28> MappedAddress(const std::array<std::uint8_t, 16>& address) {
+    std::array<std::uint8_t, 28> mapped{};
+    mapped[0] = 28;
+    mapped[1] = 28;
+    mapped[2] = address[2];
+    mapped[3] = address[3];
+    mapped[18] = 0xff;
+    mapped[19] = 0xff;
+    mapped[20] = 127;
+    mapped[23] = 1;
+    return mapped;
+}
+
+void CheckMappedBoundSource(int receiver, const std::array<std::uint8_t, 16>& address) {
+    auto mapped = MappedAddress(address);
+    const int sender = sceNetSocket("sendmsg-control-mapped-bound", 28, 2, 17);
+    Require(sender >= 0, "create mapped-bound sender");
+    const int off = 0;
+    Require(sceNetSetsockopt(sender, IpProtoIpv6, Ipv6V6Only, &off, sizeof(off)) == 0, "clear IPV6_V6ONLY");
+    std::array<std::uint8_t, 28> local = mapped;
+    local[2] = 0;
+    local[3] = 0;
+    Require(sceNetBind_nid_postfix(sender, local.data(), local.size()) == 0, "bind mapped local sender");
+    const std::array<std::uint8_t, 4> loopback{127, 0, 0, 1};
+    Cmsg source{IpProtoIp, IpSendSourceAddress, Bytes(loopback.data(), loopback.size())};
+    RequireFailed(SendControl(sender, BuildControl({source}), mapped.data(), mapped.size(), kPayload), ErrorInvalid,
+        "IP_SENDSRCADDR on a socket bound to a mapped local address must fail EINVAL");
+    RequireEmpty(receiver, "a rejected IP_SENDSRCADDR on a mapped-bound socket sent data");
+    Require(sceNetSocketClose(sender) == 0, "close mapped-bound sender");
+}
+
+#ifndef _WIN32
+void CheckMappedControl(int receiver, const std::array<std::uint8_t, 16>& address) {
+    auto mapped = MappedAddress(address);
+    const int sender = sceNetSocket("sendmsg-control-mapped", 28, 2, 17);
+    Require(sender >= 0, "create dual-stack sender");
+    const int off = 0;
+    Require(sceNetSetsockopt(sender, IpProtoIpv6, Ipv6V6Only, &off, sizeof(off)) == 0, "clear IPV6_V6ONLY");
+    std::array<std::uint8_t, 28> wildcard{};
+    wildcard[0] = 28;
+    wildcard[1] = 28;
+    Require(sceNetBind_nid_postfix(sender, wildcard.data(), wildcard.size()) == 0, "bind wildcard IPv6 sender");
+    Cmsg tos{IpProtoIp, IpTypeOfService, std::vector<std::uint8_t>{0x20}};
+    Require(SendControl(sender, BuildControl({tos}), mapped.data(), mapped.size(), kPayload) == static_cast<std::int64_t>(kPayload.size),
+        "IP_TOS on an IPv4-mapped IPv6 send must send");
+    ReceivePayload(receiver, kPayload, "IP_TOS on an IPv4-mapped IPv6 send changed the data");
+    const std::array<std::uint8_t, 4> loopback{127, 0, 0, 1};
+    Cmsg source{IpProtoIp, IpSendSourceAddress, Bytes(loopback.data(), loopback.size())};
+    Require(SendControl(sender, BuildControl({source}), mapped.data(), mapped.size(), kPayload) == static_cast<std::int64_t>(kPayload.size),
+        "IP_SENDSRCADDR on a wildcard-bound IPv4-mapped send must send");
+    ReceivePayload(receiver, kPayload, "IP_SENDSRCADDR on an IPv4-mapped send changed the data");
+    Require(sceNetConnect(sender, mapped.data(), mapped.size()) == 0, "connect dual-stack sender to the mapped address");
+    Require(SendControl(sender, BuildControl({tos}), nullptr, 0, kPayload) == static_cast<std::int64_t>(kPayload.size),
+        "IP_TOS on a connected IPv4-mapped IPv6 send must send");
+    ReceivePayload(receiver, kPayload, "IP_TOS on a connected IPv4-mapped IPv6 send changed the data");
+    Require(sceNetSocketClose(sender) == 0, "close dual-stack sender");
+}
+#endif
+
 int main() {
     Require(sceNetInit_nid_postfix() == 0, "sceNetInit failed");
     const int receiver = sceNetSocket("sendmsg-control-receiver", 2, 2, 17);
@@ -351,6 +419,10 @@ int main() {
     Require(sceNetGetsockname(receiver6, address6.data(), &addressLength6) == 0 && addressLength6 == address6.size(), "get IPv6 receiver address");
     Require(sceNetSetsockopt(receiver6, SolSocket, 0x1106, &timeout, sizeof(timeout)) == 0, "set IPv6 receive timeout");
     CheckIpv6Control(sender6, receiver6, address6);
+    CheckMappedBoundSource(receiver, address);
+#ifndef _WIN32
+    CheckMappedControl(receiver, address);
+#endif
     Require(sceNetSocketClose(receiver6) == 0 && sceNetSocketClose(sender6) == 0, "close IPv6 datagram sockets");
     Require(sceNetSocketClose(receiver) == 0 && sceNetSocketClose(sender) == 0 &&
         sceNetSocketClose(bound) == 0 && sceNetSocketClose(wildcard) == 0, "close IPv4 datagram sockets");

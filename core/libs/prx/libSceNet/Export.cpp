@@ -2851,15 +2851,34 @@ int PrepareIpv4SendControl(const char* apiName, const Sock& socket, const SendCo
     if (hasSource) {
         sockaddr_storage local{};
         NativeLength localLength = sizeof(local);
-        const bool bound = ::getsockname(socket.native->value, reinterpret_cast<sockaddr*>(&local), &localLength) == 0 && local.ss_family == AF_INET;
-        if (!bound) return NET_EINVAL;
-        const auto& local4 = reinterpret_cast<const sockaddr_in&>(local);
-        if (local4.sin_port == 0) return NET_EINVAL;
+        if (::getsockname(socket.native->value, reinterpret_cast<sockaddr*>(&local), &localLength) != 0) return NET_EINVAL;
+        std::uint16_t localPort = 0;
+        bool localWildcard = false;
+        if (local.ss_family == AF_INET) {
+            const auto& local4 = reinterpret_cast<const sockaddr_in&>(local);
+            localPort = local4.sin_port;
+            localWildcard = local4.sin_addr.s_addr == htonl(INADDR_ANY);
+        } else if (local.ss_family == AF_INET6) {
+            const auto& local6 = reinterpret_cast<const sockaddr_in6&>(local);
+            localPort = local6.sin6_port;
+            if (IN6_IS_ADDR_V4MAPPED(&local6.sin6_addr)) {
+                std::uint32_t mappedAddress = 0;
+                std::memcpy(&mappedAddress, reinterpret_cast<const std::uint8_t*>(&local6.sin6_addr) + 12, sizeof(mappedAddress));
+                localWildcard = mappedAddress == htonl(INADDR_ANY);
+            } else if (IN6_IS_ADDR_UNSPECIFIED(&local6.sin6_addr)) {
+                localWildcard = true;
+            } else {
+                return NET_EINVAL;
+            }
+        } else {
+            return NET_EINVAL;
+        }
+        if (localPort == 0 || !localWildcard) return NET_EINVAL;
         bool sourceZero = true;
         for (const auto byte : source) {
             if (byte != 0) sourceZero = false;
         }
-        if (local4.sin_addr.s_addr == htonl(INADDR_ANY) && sourceZero) return NET_EINVAL;
+        if (sourceZero) return NET_EINVAL;
 #ifndef _WIN32
         HostInPktinfo info{};
         std::memcpy(info.specified, source.data(), source.size());
@@ -2904,6 +2923,9 @@ int PrepareIpv6SendControl(const char* apiName, const Sock& socket, const SendCo
                 case NET_IPV6_PKTINFO: {
                     if (dataLength != 20) return NET_EINVAL;
                     if (data[0] == 0xff) return NET_EINVAL;
+                    std::uint32_t ifindex = 0;
+                    std::memcpy(&ifindex, data + 16, sizeof(ifindex));
+                    if (ifindex != 0 && !HostInterfaceIndexExists(ifindex)) return NET_ENXIO;
                     std::array<std::uint8_t, 20> value{};
                     std::memcpy(value.data(), data, value.size());
                     pktinfo = value;
@@ -2997,7 +3019,6 @@ int PrepareIpv6SendControl(const char* apiName, const Sock& socket, const SendCo
         }
         std::uint32_t ifindex = 0;
         std::memcpy(&ifindex, pktinfo->data() + 16, sizeof(ifindex));
-        if (ifindex != 0 && !HostInterfaceIndexExists(ifindex)) return NET_ENXIO;
         if (specified || ifindex != 0) {
 #ifndef _WIN32
             HostIn6Pktinfo info{};
@@ -3034,10 +3055,31 @@ int PrepareIpv6SendControl(const char* apiName, const Sock& socket, const SendCo
     return 0;
 }
 
-int PrepareSendControl(const char* apiName, const Sock& socket, const SendControl& control, std::vector<std::uint8_t>& host) {
+int SendControlFamily(const Sock& socket, const sockaddr_storage* destination) {
+    if (socket.family == NET_AF_INET) return AF_INET;
+    if (socket.family != NET_AF_INET6) return 0;
+    sockaddr_storage target{};
+    if (destination != nullptr) {
+        target = *destination;
+    } else {
+        NativeLength length = sizeof(target);
+        if (::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&target), &length) != 0) return AF_INET6;
+    }
+    if (target.ss_family == AF_INET) return AF_INET;
+    if (socket.type == NET_SOCK_DGRAM && target.ss_family == AF_INET6 &&
+        IN6_IS_ADDR_V4MAPPED(&reinterpret_cast<const sockaddr_in6&>(target).sin6_addr)) {
+        int ipv6Only = 1;
+        NativeLength size = sizeof(ipv6Only);
+        if (::getsockopt(socket.native->value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&ipv6Only), &size) == 0 && ipv6Only == 0) return AF_INET;
+    }
+    return AF_INET6;
+}
+
+int PrepareSendControl(const char* apiName, const Sock& socket, const sockaddr_storage* destination, const SendControl& control, std::vector<std::uint8_t>& host) {
     if (socket.family == NET_AF_INET && socket.type == NET_SOCK_RAW) return 0;
-    if (socket.family == NET_AF_INET) return PrepareIpv4SendControl(apiName, socket, control, host);
-    if (socket.family == NET_AF_INET6) return PrepareIpv6SendControl(apiName, socket, control, host);
+    const int family = SendControlFamily(socket, destination);
+    if (family == AF_INET) return PrepareIpv4SendControl(apiName, socket, control, host);
+    if (family == AF_INET6) return PrepareIpv6SendControl(apiName, socket, control, host);
     return NET_EOPNOTSUPP;
 }
 
@@ -3094,7 +3136,7 @@ int64_t SendSocketData(const char* apiName, int s, const void* buf, size_t len, 
         if (hasControl) {
             if (socket.type == NET_SOCK_STREAM) return fail(StreamControlError(socket));
             if (socket.type == NET_SOCK_DGRAM && !NativeDatagramConnected(socket)) return fail(NET_EDESTADDRREQ);
-            if (const int error = PrepareSendControl(apiName, socket, control, hostControl); error != 0) return fail(error);
+            if (const int error = PrepareSendControl(apiName, socket, nullptr, control, hostControl); error != 0) return fail(error);
         }
 #ifndef _WIN32
         if (!hostControl.empty()) {
@@ -3131,7 +3173,7 @@ int64_t SendSocketData(const char* apiName, int s, const void* buf, size_t len, 
         if (destination.ss_family != (socket.family == NET_AF_INET ? AF_INET : AF_INET6)) return fail(NET_EAFNOSUPPORT);
         if (hasControl) {
             if (socket.type == NET_SOCK_STREAM) return fail(StreamControlError(socket));
-            if (const int error = PrepareSendControl(apiName, socket, control, hostControl); error != 0) return fail(error);
+            if (const int error = PrepareSendControl(apiName, socket, &destination, control, hostControl); error != 0) return fail(error);
         }
         if (ConnectedDatagramDestination(socket, destination)) return fail(GuestBufferReadable(buf, len) ? NET_EISCONN : NET_EFAULT);
         if (const int answer = ZeroPortAnswer(socket, destination); answer >= 0) {
