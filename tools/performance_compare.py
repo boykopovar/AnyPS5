@@ -113,6 +113,8 @@ def validate(summary):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
         for name, value in counters.items():
             unsigned_count(value, f"{field}.{name}")
+    if not summary["trace_dropped"] and unbound_counts(summary):
+        raise ValueError("unbound counts disagree with trace_dropped")
     return summary
 
 
