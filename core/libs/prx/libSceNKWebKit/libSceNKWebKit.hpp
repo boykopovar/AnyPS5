@@ -177,6 +177,7 @@
 #include "prx/libSceNKWebKit/include/EmptyLoaderErrorExports.hpp"
 #include "prx/libSceNKWebKit/include/AdClickAttributionExports.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
+#include "prx/libSceNKWebKit/include/FrameLoaderStateMachineExports.hpp"
 #include "prx/libSceNKWebKit/include/FrameTreeExports.hpp"
 #include "prx/libSceNKWebKit/include/ElementNavigationExports.hpp"
 #include "prx/libSceNKWebKit/include/BasicFilterOperationExports.hpp"
