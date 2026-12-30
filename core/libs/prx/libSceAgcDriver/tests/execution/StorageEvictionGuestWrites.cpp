@@ -117,7 +117,14 @@ Surfaces ChooseSurfaces(const AgcDriver::Graphics::Context& context) {
 #ifndef _WIN32
     if (AgcDriver::Graphics::DmaBufImportSelected(context)) return Surfaces::Direct;
     const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
-    if (probe.failure != nullptr || probe.writtenAfterSubmit != 0 || probe.writtenAfterFill != 0) return Surfaces::Unavailable;
+    if (probe.failure != nullptr) {
+        std::printf("skipped, the write protection probe of host imports failed at %s (%d) and the device selects no dma-buf imports\n", probe.failure, static_cast<int>(probe.result));
+        return Surfaces::Unavailable;
+    }
+    if (probe.writtenAfterSubmit != 0 || probe.writtenAfterFill != 0) {
+        std::puts("skipped, the device reports watched host memory written after a GPU read or write and selects no dma-buf imports");
+        return Surfaces::Unavailable;
+    }
 #endif
     AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
     return Surfaces::Private;
@@ -190,10 +197,7 @@ int main() {
         }
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         const auto surfaces = ChooseSurfaces(context);
-        if (surfaces == Surfaces::Unavailable) {
-            std::puts("skipped, the device reports watched host memory written after a GPU read or write and selects no dma-buf imports");
-            return VulkanTestSkipped;
-        }
+        if (surfaces == Surfaces::Unavailable) return VulkanTestSkipped;
         std::vector<std::unique_ptr<CaseSurfaces>> cases;
         for (const auto& shape : {Linear, RenderTarget64KiB}) {
             for (const auto& guest : {GuestRange{0, 0}, GuestRange{64, 128}, GuestRange{shape.bytes / 2, shape.bytes}, GuestRange{0, shape.bytes}}) Check(*device, *cases.emplace_back(std::make_unique<CaseSurfaces>(surfaces == Surfaces::Direct)), shape, guest);
