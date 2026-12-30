@@ -1406,7 +1406,13 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
         fan.userConfig[0x25b] = 0x4020;
         fan.userConfig[0x242] = 3;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
+        const auto lineStrip = AgcDriver::Graphics::DecodeState(fan);
+        Require(lineStrip.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP && lineStrip.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && lineStrip.stages.mesh, "a line-strip input did not decode as geometry");
+        const auto& lineStripMesh = *lineStrip.stages.mesh;
+        Require(lineStripMesh.inputPrimitive == 3 && lineStripMesh.primitivesPerGroup == 31 && lineStripMesh.verticesPerGroup == 32 && lineStripMesh.maxVertices == 256 && lineStripMesh.maxPrimitives == 192 && lineStripMesh.threadsPerGroup == 256 && lineStripMesh.esgsItemSize == 4, "line-strip subgroup assembly changed");
+        fan.userConfig[0x25b] = (1u << 9u) | 3u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
+        fan.userConfig[0x25b] = 0x4020;
     }
     {
         auto rect = makeState();
@@ -1787,6 +1793,8 @@ void NggVertexWorkgroupTests() {
     queue.userConfig[0x242] = 17;
     expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly");
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "unsupported geometry input or output assembly");
+    queue.userConfig[0x242] = 3;
+    expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly (VGT_PRIMITIVE_TYPE=3 ");
 }
 
 constexpr std::array<std::uint8_t, 8> IdentityExports{0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
@@ -11442,6 +11450,7 @@ struct ModuleShape {
     bool plainBuffer = false;
     bool shaderData = false;
     bool vertexInput = false;
+    std::uint32_t vertexInputComponents = 4;
     bool barycentric = false;
     bool barycentricNoPerspective = false;
     std::uint32_t barycentricComponents = 3;
@@ -11614,7 +11623,9 @@ std::vector<std::uint32_t> makeModule(const ModuleShape& shape) {
         extraInterface.push_back(variable);
     }
     if (shape.vertexInput) {
-        emit(declarations, spv::OpTypePointer, {inputPointer, spv::StorageClassInput, vectorType});
+        const auto inputVector = shape.vertexInputComponents == 4 ? vectorType : id();
+        if (inputVector != vectorType) emit(declarations, spv::OpTypeVector, {inputVector, floatType, shape.vertexInputComponents});
+        emit(declarations, spv::OpTypePointer, {inputPointer, spv::StorageClassInput, inputVector});
         emit(declarations, spv::OpVariable, {inputPointer, input, spv::StorageClassInput});
         emit(annotations, spv::OpDecorate, {input, spv::DecorationLocation, 0});
     }
@@ -20808,6 +20819,69 @@ void recordedDrawRetentionTests() {
     Require(released(), "recorded owners survived the completion of the last batch that used them");
 }
 
+void drawRecipePerDrawLayoutTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.deviceProc = retentionProc;
+    retentionDestroyed.clear();
+    retentionIndex = retentionVertex = VK_NULL_HANDLE;
+    context.formatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+        *properties = {};
+        properties->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    };
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferLayers = 1;
+    context.limits.maxViewports = 1;
+    context.limits.maxViewportDimensions[0] = context.limits.maxViewportDimensions[1] = 64;
+    context.limits.viewportBoundsRange[0] = -64;
+    context.limits.viewportBoundsRange[1] = 64;
+    context.limits.maxPushConstantsSize = PipelinePushConstantBytes;
+    context.limits.maxFramebufferWidth = context.limits.maxFramebufferHeight = 64;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    recorder.Activate();
+    DescriptorCache descriptors(context);
+    context.descriptorCache = &descriptors;
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.rasterizerDiscard = true;
+    state.renderExtent = {16, 16};
+    state.scissor = {{0, 0}, {16, 16}};
+    state.viewport = {0, 0, 16, 16, 0, 1};
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({.vertexInput = true, .vertexInputComponents = 3});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 5101;
+    fragment.variantId = 5102;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}};
+    std::array<std::uint16_t, 3> indices{0, 1, 2};
+    std::array<float, 12> vertices{};
+    const auto vertexAddress = reinterpret_cast<std::uint64_t>(vertices.data());
+    vertex.vertexAttributes = {{0, 3, {{static_cast<std::uint32_t>(vertexAddress), static_cast<std::uint32_t>(vertexAddress >> 32u) & 0xffffu, 8u, (74u << 12u) | 0xfacu | (1u << 28u)}}, 0}};
+    context.limits.maxVertexInputBindings = context.limits.maxVertexInputAttributes = 16;
+    context.limits.maxVertexInputBindingStride = 2048;
+    context.limits.maxVertexInputAttributeOffset = 2048;
+    context.limits.maxDrawIndexedIndexValue = std::numeric_limits<std::uint32_t>::max();
+    const AgcDriver::Pm4::DrawParameters inRange{reinterpret_cast<std::uint64_t>(indices.data()), 3, 2, 1, 0, true, 0, 0};
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, inRange, shaders, {}, &recipe);
+    Require(recipe != nullptr, "an in-range stride-0 select-1 draw did not produce a recipe");
+    const auto hit = DrawWithRecipe(context, state, inRange, shaders, {}, *recipe);
+    Require(hit.recorded && hit.miss == DrawRecipeMiss::None, "an in-range stride-0 select-1 draw did not record from its recipe");
+    const AgcDriver::Pm4::DrawParameters allPast{reinterpret_cast<std::uint64_t>(indices.data()), 3, 2, 1, 0, true, 8, 0};
+    const auto missed = DrawWithRecipe(context, state, allPast, shaders, {}, *recipe);
+    Require(!missed.recorded && missed.miss == DrawRecipeMiss::Proof, "an all-past draw with a moved base offset did not miss its recipe by layout proof");
+    Require(Draw(context, state, allPast, shaders) == DrawResult::Handled, "an all-past draw did not fall back to the ordinary draw path");
+    std::shared_ptr<const AgcDriver::DrawRecipe> pastRecipe;
+    Draw(context, state, allPast, shaders, {}, &pastRecipe);
+    Require(pastRecipe != nullptr, "an all-past stride-0 select-1 draw did not produce a recipe");
+    const auto reverse = DrawWithRecipe(context, state, inRange, shaders, {}, *pastRecipe);
+    Require(!reverse.recorded && reverse.miss == DrawRecipeMiss::Proof, "a recipe recorded from an all-past layout served an in-range draw");
+    ClearCachedPipelines(context.device);
+    SharedResourceCache().Clear();
+}
+
 std::map<VkImageView, VkImage> recycledViewImages;
 std::map<VkFramebuffer, std::vector<VkImage>> recycledFramebufferImages;
 std::vector<VkImageView> recycledViews;
@@ -21846,6 +21920,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
             recordedDrawRetentionTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--draw-recipe-per-draw-layout") {
+            drawRecipePerDrawLayoutTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--stencil-ref-export") {
