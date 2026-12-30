@@ -27,5 +27,7 @@ void APS5_VABI _ZN7WebCore4Path6moveToERKNS_10FloatPointE(NKWebKit::WebCoreAbi::
 void APS5_VABI _ZN7WebCore4Path9addLineToERKNS_10FloatPointE(NKWebKit::WebCoreAbi::Path* self, const WebCore::FloatPoint& point);
 void APS5_VABI _ZN7WebCore4Path14addQuadCurveToERKNS_10FloatPointES3_(NKWebKit::WebCoreAbi::Path* self, const WebCore::FloatPoint& controlPoint, const WebCore::FloatPoint& endPoint);
 void APS5_VABI _ZN7WebCore4Path12closeSubpathEv(NKWebKit::WebCoreAbi::Path* self);
+void APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_9FloatRectERKNS_9FloatSizeENS0_19RoundedRectStrategyE(NKWebKit::WebCoreAbi::Path* self, const WebCore::FloatRect613& rect, const WebCore::FloatSize613& size, std::uint8_t strategy);
+void APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_16FloatRoundedRectENS0_19RoundedRectStrategyE(NKWebKit::WebCoreAbi::Path* self, const WebCore::FloatRoundedRect613& rounded, std::uint8_t strategy);
 WebCore::FloatRect613 APS5_VABI _ZNK7WebCore4Path16fastBoundingRectEv(const NKWebKit::WebCoreAbi::Path* self);
 }

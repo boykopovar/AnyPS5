@@ -1344,10 +1344,6 @@ int APS5_VABI _ZN7WebCore11ImageBuffer6createERKNS_9FloatSizeENS_16ShouldAcceler
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_9FloatRectERKNS_9FloatSizeENS0_19RoundedRectStrategyE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore11DisplayList18FillCompositedRectC2ERKNS_9FloatRectERKNS_5ColorENS_17CompositeOperatorENS_9BlendModeE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5514,10 +5510,6 @@ int APS5_VABI _ZN7WebCore23CoordinatedBackingStore10drawBorderERNS_13TextureMapp
 }
 
 int APS5_VABI _ZN7WebCore22makeRangeSelectingNodeERNS_4NodeE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_16FloatRoundedRectENS0_19RoundedRectStrategyE() {
     NotImplemented_nid_no_patch(__func__);
 }
 

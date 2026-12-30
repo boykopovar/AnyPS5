@@ -53,6 +53,7 @@ void CairoMoveTo_nid_no_patch(CairoContext* context, double x, double y);
 void CairoLineTo_nid_no_patch(CairoContext* context, double x, double y);
 void CairoCurveTo_nid_no_patch(CairoContext* context, double x1, double y1,
                                double x2, double y2, double x3, double y3);
+void CairoRectangle_nid_no_patch(CairoContext* context, double x, double y, double width, double height);
 void CairoClosePath_nid_no_patch(CairoContext* context);
 bool CairoGetCurrentPoint_nid_no_patch(CairoContext* context, double& x, double& y);
 void CairoGetPathExtents_nid_no_patch(CairoContext* context, double& x1, double& y1, double& x2, double& y2);

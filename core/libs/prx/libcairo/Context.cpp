@@ -432,6 +432,10 @@ void CairoCurveTo_nid_no_patch(CairoContext* context, double x1, double y1,
     aps5_cairo_curve_to(Backend(context), x1, y1, x2, y2, x3, y3);
 }
 
+void CairoRectangle_nid_no_patch(CairoContext* context, double x, double y, double width, double height) {
+    aps5_cairo_rectangle(Backend(context), x, y, width, height);
+}
+
 void CairoClosePath_nid_no_patch(CairoContext* context) {
     aps5_cairo_close_path(Backend(context));
 }

@@ -77,12 +77,42 @@
     the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
     Boston, MA 02110-1301, USA.
 */
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/platform/graphics/FloatRoundedRect.cpp
+/*
+ * Copyright (C) 2013 Adobe Systems Incorporated. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above
+ *    copyright notice, this list of conditions and the following
+ *    disclaimer.
+ * 2. Redistributions in binary form must reproduce the above
+ *    copyright notice, this list of conditions and the following
+ *    disclaimer in the documentation and/or other materials
+ *    provided with the distribution.
+ * 
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+ * COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+ * INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
 
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
 #include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libcairo/include/Path.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -196,6 +226,67 @@ template<typename TPath>
 TPath& Checked(TPath* self, const char* function) {
     RequireWebKit613(function);
     return CheckedGuest(self, function);
+}
+
+void MoveTo(Path& path, FloatPoint target) {
+    CairoMoveTo_nid_no_patch(EnsureContext(path), target.m_x, target.m_y);
+    if (path.elements) path.elements->Append({{target}, PathElementType::MoveTo});
+}
+
+void LineTo(Path& path, FloatPoint end) {
+    CairoLineTo_nid_no_patch(EnsureContext(path), end.m_x, end.m_y);
+    if (path.elements) path.elements->Append({{end}, PathElementType::LineTo});
+}
+
+void CurveTo(Path& path, FloatPoint control1, FloatPoint control2, FloatPoint end) {
+    CairoCurveTo_nid_no_patch(EnsureContext(path), control1.m_x, control1.m_y, control2.m_x, control2.m_y, end.m_x, end.m_y);
+    if (path.elements) path.elements->Append({{control1, control2, end}, PathElementType::CurveTo});
+}
+
+void CloseSubpath(Path& path) {
+    CairoClosePath_nid_no_patch(EnsureContext(path));
+    if (!path.elements) return;
+    path.elements->Append({{}, PathElementType::CloseSubpath});
+    AppendCurrentPoint(path);
+}
+
+void AppendRoundedRect(Path& path, const WebCore::FloatRect613& rect, const WebCore::FloatRoundedRect613::Radii& radii) {
+    const float left = rect.x();
+    const float top = rect.y();
+    const float right = left + rect.width();
+    const float bottom = top + rect.height();
+    const auto& [topLeft, topRight, bottomLeft, bottomRight] = radii;
+    const auto valid = [](WebCore::FloatSize613 size) { return size.m_width >= 0 && size.m_height >= 0; };
+    const bool fits = valid(topLeft) && valid(topRight) && valid(bottomLeft) && valid(bottomRight)
+        && topLeft.m_width + topRight.m_width <= rect.width() && bottomLeft.m_width + bottomRight.m_width <= rect.width()
+        && topLeft.m_height + bottomLeft.m_height <= rect.height() && topRight.m_height + bottomRight.m_height <= rect.height();
+    if (!fits) {
+        CairoRectangle_nid_no_patch(EnsureContext(path), left, top, rect.width(), rect.height());
+        if (!path.elements) return;
+        path.elements->Append({{{left, top}}, PathElementType::MoveTo});
+        path.elements->Append({{{right, top}}, PathElementType::LineTo});
+        path.elements->Append({{{right, bottom}}, PathElementType::LineTo});
+        path.elements->Append({{{right - rect.width(), bottom}}, PathElementType::LineTo});
+        path.elements->Append({{}, PathElementType::CloseSubpath});
+        AppendCurrentPoint(path);
+        return;
+    }
+
+    constexpr float inset = 0.447715f;
+    const auto corner = [&](FloatPoint vertex, FloatPoint incoming, FloatPoint outgoing) {
+        const auto offset = [&](FloatPoint delta, float scale) -> FloatPoint {
+            return {vertex.m_x + delta.m_x * scale, vertex.m_y + delta.m_y * scale};
+        };
+        LineTo(path, offset(incoming, 1));
+        if (incoming.m_x != 0 || incoming.m_y != 0 || outgoing.m_x != 0 || outgoing.m_y != 0)
+            CurveTo(path, offset(incoming, inset), offset(outgoing, inset), offset(outgoing, 1));
+    };
+    MoveTo(path, {left + topLeft.m_width, top});
+    corner({right, top}, {-topRight.m_width, 0}, {0, topRight.m_height});
+    corner({right, bottom}, {0, -bottomRight.m_height}, {-bottomRight.m_width, 0});
+    corner({left, bottom}, {bottomLeft.m_width, 0}, {0, -bottomLeft.m_height});
+    corner({left, top}, {0, topLeft.m_height}, {topLeft.m_width, 0});
+    CloseSubpath(path);
 }
 
 void ConstructPath(Path& self) {
@@ -314,16 +405,12 @@ void APS5_VABI _ZNK7WebCore4Path5applyERKN3WTF8FunctionIFvRKNS_11PathElementEEEE
 
 void APS5_VABI _ZN7WebCore4Path6moveToERKNS_10FloatPointE(Path* self, const FloatPoint& point) {
     Path& path = Checked(self, __func__);
-    const FloatPoint target = NKWebKit::LoadGuest(&point, __func__);
-    CairoMoveTo_nid_no_patch(EnsureContext(path), target.m_x, target.m_y);
-    if (path.elements) path.elements->Append({{target}, PathElementType::MoveTo});
+    MoveTo(path, NKWebKit::LoadGuest(&point, __func__));
 }
 
 void APS5_VABI _ZN7WebCore4Path9addLineToERKNS_10FloatPointE(Path* self, const FloatPoint& point) {
     Path& path = Checked(self, __func__);
-    const FloatPoint end = NKWebKit::LoadGuest(&point, __func__);
-    CairoLineTo_nid_no_patch(EnsureContext(path), end.m_x, end.m_y);
-    if (path.elements) path.elements->Append({{end}, PathElementType::LineTo});
+    LineTo(path, NKWebKit::LoadGuest(&point, __func__));
 }
 
 void APS5_VABI _ZN7WebCore4Path14addQuadCurveToERKNS_10FloatPointES3_(Path* self, const FloatPoint& controlPoint, const FloatPoint& endPoint) {
@@ -348,16 +435,33 @@ void APS5_VABI _ZN7WebCore4Path16addBezierCurveToERKNS_10FloatPointES3_S3_(Path*
     const FloatPoint control1 = NKWebKit::LoadGuest(&controlPoint1, __func__);
     const FloatPoint control2 = NKWebKit::LoadGuest(&controlPoint2, __func__);
     const FloatPoint end = NKWebKit::LoadGuest(&endPoint, __func__);
-    CairoCurveTo_nid_no_patch(EnsureContext(path), control1.m_x, control1.m_y, control2.m_x, control2.m_y, end.m_x, end.m_y);
-    if (path.elements) path.elements->Append({{control1, control2, end}, PathElementType::CurveTo});
+    CurveTo(path, control1, control2, end);
 }
 
 void APS5_VABI _ZN7WebCore4Path12closeSubpathEv(Path* self) {
     Path& path = Checked(self, __func__);
-    CairoClosePath_nid_no_patch(EnsureContext(path));
-    if (!path.elements) return;
-    path.elements->Append({{}, PathElementType::CloseSubpath});
-    AppendCurrentPoint(path);
+    CloseSubpath(path);
+}
+
+void APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_9FloatRectERKNS_9FloatSizeENS0_19RoundedRectStrategyE(
+    Path* self, const WebCore::FloatRect613& rect, const WebCore::FloatSize613& size, std::uint8_t) {
+    Path& path = Checked(self, __func__);
+    const auto bounds = NKWebKit::LoadGuest(&rect, __func__);
+    if (bounds.width() <= 0 || bounds.height() <= 0) return;
+    auto radius = NKWebKit::LoadGuest(&size, __func__);
+    if (radius.m_width < 0) radius.m_width = radius.m_height < 0 ? 0 : radius.m_height;
+    if (radius.m_height < 0) radius.m_height = radius.m_width;
+    radius.m_width = std::min(radius.m_width, bounds.width() / 2);
+    radius.m_height = std::min(radius.m_height, bounds.height() / 2);
+    AppendRoundedRect(path, bounds, {radius, radius, radius, radius});
+}
+
+void APS5_VABI _ZN7WebCore4Path14addRoundedRectERKNS_16FloatRoundedRectENS0_19RoundedRectStrategyE(
+    Path* self, const WebCore::FloatRoundedRect613& rounded, std::uint8_t) {
+    Path& path = Checked(self, __func__);
+    const auto bounds = NKWebKit::LoadGuest(&rounded, __func__);
+    if (bounds.m_rect.width() <= 0 || bounds.m_rect.height() <= 0) return;
+    AppendRoundedRect(path, bounds.m_rect, bounds.m_radii);
 }
 
 WebCore::FloatRect613 APS5_VABI _ZNK7WebCore4Path16fastBoundingRectEv(const Path* self) {

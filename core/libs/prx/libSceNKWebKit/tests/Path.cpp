@@ -5,6 +5,7 @@
 #include "prx/libcairo/include/Context.hpp"
 #include "prx/libcairo/include/Surface.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,6 +74,106 @@ static std::vector<PathElement> ElementsOf(const Path& path) {
     _ZNK7WebCore4Path5applyERKN3WTF8FunctionIFvRKNS_11PathElementEEEE(&path, function);
     Require(_ZNK7WebCore4Path12elementCountEv(&path) == collector.elements.size());
     return collector.elements;
+}
+
+static constexpr auto AddUniform = &_ZN7WebCore4Path14addRoundedRectERKNS_9FloatRectERKNS_9FloatSizeENS0_19RoundedRectStrategyE;
+static constexpr auto AddCorners = &_ZN7WebCore4Path14addRoundedRectERKNS_16FloatRoundedRectENS0_19RoundedRectStrategyE;
+
+static void TestRoundedRects() {
+    using Type = PathElementType;
+    using WebCore::FloatRect613;
+    using WebCore::FloatRoundedRect613;
+    using WebCore::FloatSize613;
+    Path path;
+    _ZN7WebCore4PathC1Ev(&path);
+    const FloatRect613 rect{{2, 3}, {30, 20}};
+    const FloatRoundedRect613 rounded{rect, {{4, 3}, {6, 5}, {7, 4}, {8, 9}}};
+    for (const FloatSize613 size : {FloatSize613{0, 10}, FloatSize613{5, -1}}) {
+        const FloatRect613 empty{{1, 2}, size};
+        AddUniform(&path, empty, {2, 3}, 0);
+        AddCorners(&path, {empty, rounded.m_radii}, 1);
+        Require(!path.context && ElementsOf(path).empty());
+    }
+
+    const auto checkCurve = [](const PathElement& element, FloatPoint first, FloatPoint second, FloatPoint end) {
+        const auto nearPoint = [](FloatPoint a, FloatPoint b) {
+            return std::abs(a.m_x - b.m_x) < 0.00001f && std::abs(a.m_y - b.m_y) < 0.00001f;
+        };
+        Require(element.type == Type::CurveTo);
+        Require(nearPoint(element.points[0], first) && nearPoint(element.points[1], second));
+        Require(IsPoint(element.points[2], end.m_x, end.m_y));
+    };
+    for (const std::uint8_t strategy : {0, 1}) {
+        _ZN7WebCore4Path5clearEv(&path);
+        AddCorners(&path, rounded, strategy);
+        const auto steps = ElementsOf(path);
+        Require(steps.size() == 11 && HasBounds(path, 2, 3, 30, 20));
+        Require(steps[0].type == Type::MoveTo && IsPoint(steps[0].points[0], 6, 3));
+        Require(steps[1].type == Type::LineTo && IsPoint(steps[1].points[0], 26, 3));
+        checkCurve(steps[2], {29.31371f, 3}, {32, 5.238575f}, {32, 8});
+        Require(steps[3].type == Type::LineTo && IsPoint(steps[3].points[0], 32, 14));
+        checkCurve(steps[4], {32, 18.970565f}, {28.41828f, 23}, {24, 23});
+        Require(steps[5].type == Type::LineTo && IsPoint(steps[5].points[0], 9, 23));
+        checkCurve(steps[6], {5.134005f, 23}, {2, 21.20914f}, {2, 19});
+        Require(steps[7].type == Type::LineTo && IsPoint(steps[7].points[0], 2, 6));
+        checkCurve(steps[8], {2, 4.343145f}, {3.79086f, 3}, {6, 3});
+        Require(steps[9].type == Type::CloseSubpath && steps[10].type == Type::MoveTo && IsPoint(steps[10].points[0], 6, 3));
+    }
+
+    const auto checkUniform = [&](FloatSize613 size, float startX, float endY) {
+        _ZN7WebCore4Path5clearEv(&path);
+        AddUniform(&path, rect, size, 0);
+        const auto steps = ElementsOf(path);
+        Require(steps.size() == 11 && IsPoint(steps[0].points[0], startX, 3));
+        Require(steps[2].type == Type::CurveTo && IsPoint(steps[2].points[2], 32, endY));
+    };
+    checkUniform({-1, 12}, 14, 13);
+    checkUniform({5, -2}, 7, 8);
+    checkUniform({25, 40}, 17, 13);
+    checkUniform({0, 4}, 2, 7);
+    checkUniform({3, 0}, 5, 3);
+    _ZN7WebCore4Path5clearEv(&path);
+    AddUniform(&path, rect, {-1, -2}, 1);
+    const auto square = ElementsOf(path);
+    Require(square.size() == 7 && square[4].type == Type::LineTo && IsPoint(square[4].points[0], 2, 3));
+    Require(square[5].type == Type::CloseSubpath && square[6].type == Type::MoveTo);
+
+    const auto checkFallback = [&](FloatRoundedRect613::Radii radii) {
+        _ZN7WebCore4Path5clearEv(&path);
+        AddCorners(&path, {rect, radii}, 0);
+        const auto steps = ElementsOf(path);
+        Require(steps.size() == 6 && HasBounds(path, 2, 3, 30, 20));
+        Require(steps[0].type == Type::MoveTo && IsPoint(steps[0].points[0], 2, 3));
+        Require(steps[1].type == Type::LineTo && IsPoint(steps[1].points[0], 32, 3));
+        Require(steps[2].type == Type::LineTo && IsPoint(steps[2].points[0], 32, 23));
+        Require(steps[3].type == Type::LineTo && IsPoint(steps[3].points[0], 2, 23));
+        Require(steps[4].type == Type::CloseSubpath && steps[5].type == Type::MoveTo && IsPoint(steps[5].points[0], 2, 3));
+    };
+    checkFallback({{16, 1}, {15, 1}, {}, {}});
+    checkFallback({{}, {}, {17, 1}, {14, 1}});
+    checkFallback({{1, 11}, {}, {1, 10}, {}});
+    checkFallback({{}, {1, 11}, {}, {1, 10}});
+    checkFallback({{}, {}, {-1, 1}, {}});
+
+    _ZN7WebCore4Path5clearEv(&path);
+    const FloatRect613 narrow{{131072, 3}, {0.003f, 10}};
+    cairo_rectangle(path.context, narrow.x(), narrow.y(), narrow.width(), narrow.height());
+    const auto reference = _ZNK7WebCore4Path16fastBoundingRectEv(&path);
+    Require(reference.width() == 1.0f / 256);
+    _ZN7WebCore4Path5clearEv(&path);
+    AddCorners(&path, {narrow, {{1, 1}, {}, {}, {}}}, 0);
+    Require(HasBounds(path, reference.x(), reference.y(), reference.width(), reference.height()));
+    const auto retained = ElementsOf(path);
+    Require(retained.size() == 6 && IsPoint(retained[1].points[0], 131072, 3));
+    Require(IsPoint(retained[2].points[0], 131072, 13) && IsPoint(retained[3].points[0], 131072, 13));
+
+    _ZN7WebCore4Path5clearEv(&path);
+    path.elements.reset();
+    AddCorners(&path, rounded, 1);
+    Require(!HasElements(path) && HasBounds(path, 2, 3, 30, 20));
+    const auto walked = ElementsOf(path);
+    Require(walked.size() == 11 && walked[2].type == Type::CurveTo && IsPoint(walked[2].points[2], 32, 8));
+    _ZN7WebCore4PathD1Ev(&path);
 }
 
 static void TestDrawing(Path& path) {
@@ -231,6 +332,8 @@ static void TestOtherVersions(Path& path) {
         Require(Stops([&] { _ZN7WebCore4Path14addQuadCurveToERKNS_10FloatPointES3_(&path, point, point); }));
         Require(Stops([&] { _ZN7WebCore4Path16addBezierCurveToERKNS_10FloatPointES3_S3_(&path, point, point, point); }));
         Require(Stops([&] { _ZN7WebCore4Path12closeSubpathEv(&path); }));
+        Require(Stops([&] { AddUniform(&path, {{1, 2}, {10, 8}}, {2, 2}, 0); }));
+        Require(Stops([&] { AddCorners(&path, {{{1, 2}, {10, 8}}, {}}, 1); }));
     }
     ProgramSdkVersion::Set(0x08000000);
     Require(collector.elements.empty() && ElementsOf(path).size() == 6);
@@ -250,6 +353,15 @@ static void TestUnreachableArguments(Path& path) {
     refusesPath(&_ZN7WebCore4PathD2Ev);
     refusesPath(&_ZN7WebCore4Path5clearEv);
     refusesPath(&_ZN7WebCore4Path12closeSubpathEv);
+    const WebCore::FloatRoundedRect613 rounded{{{1, 2}, {10, 8}}, {{2, 2}, {}, {}, {}}};
+    CutGuest<WebCore::FloatRoundedRect613> cutRounded(rounded);
+    CutGuest<WebCore::FloatRect613> cutRect(rounded.m_rect);
+    CutGuest<WebCore::FloatSize613> cutSize(rounded.m_radii.m_topLeft);
+    refusesPath([&](Path* self) { AddCorners(self, rounded, 0); });
+    refusesPath([&](Path* self) { AddUniform(self, rounded.m_rect, {2, 2}, 1); });
+    refusesPoint([&] { AddCorners(&path, *cutRounded, 0); });
+    refusesPoint([&] { AddUniform(&path, *cutRect, {2, 2}, 0); });
+    refusesPoint([&] { AddUniform(&path, rounded.m_rect, *cutSize, 0); });
     refusesPath(&_ZNK7WebCore4Path6isNullEv);
     refusesPath(&_ZNK7WebCore4Path12elementCountEv);
     refusesPath(&_ZNK7WebCore4Path16fastBoundingRectEv);
@@ -286,6 +398,7 @@ int main() {
     Path& path = *reinterpret_cast<Path*>(storage);
     _ZN7WebCore4PathC1Ev(&path);
     TestDrawing(path);
+    TestRoundedRects();
     TestCopies(path);
     TestEmptySubpath();
     TestMatrix();
