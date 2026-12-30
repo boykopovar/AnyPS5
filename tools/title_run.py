@@ -4,6 +4,7 @@ import datetime
 import errno
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import pad_input
 import pad_timeline
 import unwrap_self
-from audit_dump import comparison_path
+from audit_dump import comparison_path, same_reset_directory
 from package_release import native_auxiliary_runtimes, windows_runtime
 OUTCOMES = ("relink-failed", "crashed", "exited", "stalled", "frame-unreadable", "blank", "rendering")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
@@ -113,21 +114,134 @@ def check_pad(pad):
     pad_text(pad, pad_input.MAX_SEQUENCE)
 
 
+def pad_comparison_path(path, resetting):
+    if isinstance(path, PureWindowsPath) and not path.drive.startswith(("\\\\?\\", "\\\\.\\")):
+        path = type(path)(ntpath.normpath(path))
+    return comparison_path(path, missing=resetting)
+
+
+def pad_in_reset(path, resetting):
+    return resetting is not None and any(same_reset_directory(part, resetting) for part in (path, *path.parents))
+
+
+def pad_paths_match(source, target, resetting=None, *, probe=True):
+    first, second = pad_comparison_path(source, resetting), pad_comparison_path(target, resetting)
+    if first.parts == second.parts:
+        return True
+    target_reset = pad_in_reset(second, resetting)
+    if not target_reset and not pad_in_reset(first, resetting):
+        try:
+            return first.samefile(second)
+        except FileNotFoundError:
+            pass
+    if str(first).casefold() != str(second).casefold():
+        return False
+    for left, right in zip(reversed(first.parents), reversed(second.parents)):
+        if left.parts != right.parts:
+            try:
+                if not left.samefile(right):
+                    return False
+            except FileNotFoundError:
+                break
+        if same_reset_directory(left, resetting):
+            break
+    if not probe:
+        return None
+    from stubgen import case_insensitive_directory
+    destination = resetting if target_reset else second
+    return case_insensitive_directory(destination.parent)
+
+
+def pad_directories(work, executable, resetting):
+    directories = {work.parts: work}
+    pending = [work]
+    while pending:
+        image = pending.pop() / executable
+        resolved = pad_comparison_path(image, resetting)
+        if pad_in_reset(resolved, resetting) or not resolved.is_file():
+            continue
+        for directory in (pad_comparison_path(image.parent, resetting), resolved.parent):
+            if directory.parts not in directories:
+                directories[directory.parts] = directory
+                if not executable.is_absolute():
+                    pending.append(directory)
+    return directories
+
+
+def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False, *, probe=True):
+    if not pad:
+        return
+    if any(isinstance(value, str) and value and (key.upper() if os.name == "nt" else key) == "APS5_PAD_REPLAY"
+           for key, value in extra_env.items()):
+        raise ValueError("APS5_PAD_REPLAY conflicts with the pad timeline")
+    if child is None:
+        return
+    replay = child.pop("APS5_PAD_REPLAY", None)
+    if os.name == "nt":
+        for key in list(child):
+            if key.upper() == "APS5_PAD_REPLAY":
+                replay = child.pop(key)
+    if not replay:
+        return
+    work = work.resolve()
+    resetting = work if before_reset else None
+    directories = {work.parts: work}
+    targets = [("pad-input.txt", work / "pad-input.txt")]
+    for key, value in child.items():
+        name = key.upper() if os.name == "nt" else key
+        if name == "APS5_EBOOT" and value:
+            directories.update(pad_directories(work, Path(value), resetting))
+        if name == "APS5_PAD_RECORD" and value:
+            targets.append((name, Path(value)))
+    if not child.get("APS5_PAD_RECORD") and "APS5_TRACE_DIR" in child:
+        targets.append(("APS5_PAD_RECORD", pad_record_path(work, child)))
+
+    def locations(path):
+        return [path] if path.is_absolute() else [directory / path for directory in directories.values()]
+
+    outputs = [(name, path) for name, target in targets for path in locations(target)]
+    needs_probe = False
+    for source in locations(Path(replay)):
+        for name, path in outputs:
+            try:
+                match = pad_paths_match(source, path, resetting, probe=probe)
+                if match is None:
+                    needs_probe = True
+                elif match:
+                    raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
+            except (OSError, RuntimeError) as error:
+                raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error
+    return needs_probe
+
+
+def check_pad_group(entry, work, performance, *, probe=True):
+    if not entry.get("pad"):
+        return
+    extra_env = entry.get("env", {})
+    child = dict(os.environ)
+    child.pop("APS5_TRACE_DIR", None)
+    child.update(extra_env)
+    if performance:
+        child = {key: value for key, value in child.items() if key.upper() not in ("APS5_PAD_RECORD", "APS5_TRACE_DIR")}
+    return check_pad_replay(entry["pad"], extra_env, child, work, before_reset=True, probe=probe)
+
+
 def pad_record_signature(path):
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def prepare_pad_recording(work, env):
+def pad_record_path(work, env):
     work = work.resolve()
+    if env.get("APS5_PAD_RECORD"):
+        return work / env["APS5_PAD_RECORD"]
+    return work / (env.get("APS5_TRACE_DIR") or work) / "pad-record.txt"
+
+
+def prepare_pad_recording(work, env):
+    path = pad_record_path(work, env)
     if not env.get("APS5_PAD_RECORD"):
-        directory = Path(env.get("APS5_TRACE_DIR") or work)
-        if not directory.is_absolute():
-            directory = work / directory
-        env["APS5_PAD_RECORD"] = str(directory / "pad-record.txt")
-    path = Path(env["APS5_PAD_RECORD"])
-    if not path.is_absolute():
-        path = work / path
+        env["APS5_PAD_RECORD"] = str(path)
     try:
         previous = pad_record_signature(path)
     except FileNotFoundError:
@@ -240,6 +354,11 @@ def load_titles(path):
                     raise ValueError(f"{path}: {title_id}: seconds must be a positive integer")
             elif not isinstance(value, TITLE_FIELDS[key]):
                 raise ValueError(f"{path}: {title_id}: {key} must be {TITLE_FIELDS[key].__name__}")
+            if key == "env":
+                try:
+                    check_pad_replay(entry.get("pad"), value)
+                except ValueError as error:
+                    raise ValueError(f"{path}: {title_id}: {error}") from None
             if key in ("pad", "files"):
                 try:
                     check_pad(value) if key == "pad" else check_files(value)
@@ -1578,14 +1697,15 @@ def collect_frames(work, destination):
 
 
 def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
-    run_dir.mkdir(parents=True)
-    (work / REPORT_FILE).unlink(missing_ok=True)
     inherited = {key: value for key, value in os.environ.items() if key not in ("ANYPS5_SHADER_CACHE_DIR", "ANYPS5_NO_SHADER_CACHE", "APS5_PAD_INPUT_FILE")}
     env = {**inherited, "SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN": "1",
            "APS5_TRACE_SUMMARY_EVERY": "10", "APS5_TRACE_DIR": str(run_dir), **FRAME_ENV,
            "MESA_SHADER_CACHE_DIR": str(work / "driver-cache"), "__GL_SHADER_DISK_CACHE_PATH": str(work / "driver-cache"), **extra_env}
     env.setdefault("SDL_AUDIODRIVER", "dummy")
     pad_file, queued = work / "pad-input.txt", None
+    check_pad_replay(pad, extra_env, env, work)
+    run_dir.mkdir(parents=True)
+    (work / REPORT_FILE).unlink(missing_ok=True)
     if pad:
         recording = prepare_pad_recording(work, env)
         target = recording[0].resolve()
@@ -1707,12 +1827,11 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     import performance_capture
     from performance_console import InteractiveConsole
 
-    run_dir.mkdir(parents=True)
     warmup = run_dir / "warmup"
-    warmup.mkdir()
     cache = work / "driver-cache"
     settings = {"MESA_SHADER_CACHE_DIR": str(cache), "__GL_SHADER_DISK_CACHE_PATH": str(cache), **extra_env}
     env, removed = performance_capture.clean_environment(os.environ, settings, run_dir, window_kind, window)
+    ab_warnings = performance_capture.ab_schedule_warnings(env)
     cache_settings = {name.upper(): value for name, value in env.items()}
     if (cache_settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
             cache_settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
@@ -1721,6 +1840,10 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     warmup_env = dict(env, APS5_TRACE_DIR=str(warmup))
     warmup_env.pop("APS5_TRACE_FRAMES", None)
     warmup_env.pop("APS5_TRACE_SECONDS", None)
+    check_pad_replay(pad, extra_env, env, work)
+    check_pad_replay(pad, extra_env, warmup_env, work)
+    run_dir.mkdir(parents=True)
+    warmup.mkdir()
     restarted = False
     try:
         with contextlib.ExitStack() as resources:
@@ -1742,6 +1865,7 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     result.update(scene={"description": scene, "source": "operator", "verified": False},
                   removed_instrumentation=removed, cache={"directory": str(cache), "retained_across_restart": restarted,
                                                         "scene_warmed_verified": False})
+    result["warnings"] = [*result.get("warnings", []), *ab_warnings]
     (run_dir / "capture.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return result
 
@@ -1976,6 +2100,12 @@ def run_cli(argv, capture_resources):
         validate_layout(args, found, ids, titles, source, platform, packages=packages)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(f"unsafe title-run layout: {error}")
+    pending_pad_checks = []
+    for title_id in ids:
+        work = args.out.resolve() / "work" / title_id
+        entry = titles.get(title_id, {})
+        if check_pad_group(entry, work, args.profile == "performance", probe=False):
+            pending_pad_checks.append((entry, work))
     locks = {}
     for title_id in ids:
         handle = lock_work(args.out.resolve() / "work" / f"{title_id}.lock")
@@ -1983,6 +2113,8 @@ def run_cli(argv, capture_resources):
     busy = [title_id for title_id, handle in locks.items() if handle is None]
     if busy:
         raise SystemExit(f"already running in {args.out.resolve() / 'work'}: {', '.join(busy)}")
+    for entry, work in pending_pad_checks:
+        check_pad_group(entry, work, args.profile == "performance")
     if previous and args.ids:
         previous["titles"] = {title_id: title for title_id, title in previous["titles"].items() if title_id in ids}
     commit = git(source, "rev-parse", "--short", "HEAD")
