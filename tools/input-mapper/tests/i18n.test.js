@@ -278,6 +278,27 @@ test('Spanish, Portuguese and German translate the per-game profile field', () =
     }
 });
 
+for (const key of ['replaceHelp', 'faq3Answer']) {
+    test(`${key} distinguishes a profile download from copied INI text`, () => {
+        assert.match(messages.en[key], /Title ID.*filename/u);
+        assert.match(messages.en[key], /only the INI text/u);
+        assert.match(messages.en[key], /fix any errors/iu);
+        if (key === 'faq3Answer') assert.match(messages.en[key], /after closing this tab/u);
+        for (const {code} of locales) {
+            const help = translate(code, key);
+            for (const button of ['download', 'copy']) {
+                assert.ok(help.includes(translate(code, button)), `${code} ${key}: ${button}`);
+            }
+        }
+    });
+}
+
+test('the discard dialog fallback matches the English guidance', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const fallback = /<p\b[^>]*\bdata-i18n="replaceHelp"[^>]*>([^<]*)<\/p>/u.exec(html);
+    assert.equal(fallback?.[1], messages.en.replaceHelp);
+});
+
 test('every translated title ID error states the native title ID length limit', () => {
     const source = readFileSync(new URL('../../../core/libs/prx/libScePad/include/InputMapping.hpp', import.meta.url), 'utf8');
     const [, limit] = source.match(/MaxTitleIdLength = (\d+);/u);
