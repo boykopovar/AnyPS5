@@ -521,10 +521,6 @@ void APS5_VABI _ZN7bmalloc8FreeListC2Ev(void* self) {
     ZeroGuestObject(self, 32, __func__);
 }
 
-int APS5_VABI _ZN9Inspector15RemoteInspector9setClientEPNS0_6ClientE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC14JSGlobalObject13visitChildrenEPNS_6JSCellERNS_11SlotVisitorE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -554,10 +550,6 @@ int APS5_VABI _ZN3JSC6Config23enableRestrictedOptionsEv() {
 }
 
 int APS5_VABI _ZN3JSC2VM22boundFunctionSpaceSlowEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN9Inspector15RemoteInspector9singletonEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 

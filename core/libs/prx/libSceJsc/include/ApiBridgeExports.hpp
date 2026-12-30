@@ -15,6 +15,11 @@ namespace Jsc {
 
 using WeakMapDestroyedCallback = void (APS5_VABI*)(void* map, void* privateData);
 
+struct RemoteInspectorBridge {
+    void* (*singleton)();
+    void (*setClient)(void* self, void* client);
+};
+
 struct ApiBridge {
     const void* (*makeString)(const void* context, const GuestJSString* string);
     bool (*hasPropertyForKey)(const void* context, const void* object, const void* key, const void** exception);
@@ -40,6 +45,7 @@ void APS5_VABI _ZN3WTF11writeIndentERNS_10TextStreamEi(Jsc::WtfAbi::TextStream* 
 Jsc::WtfAbi::TextStream* APS5_VABI _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(Jsc::WtfAbi::TextStream* self, const Jsc::WtfAbi::FormatNumberRespectingIntegers* number);
 void APS5_VABI _ZN3WTF3URLC1ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(Jsc::WtfAbi::URL* self, const Jsc::WtfAbi::URL* base, const Jsc::WtfAbi::String* relative, const void* encoding);
 void APS5_VABI _ZN3WTF3URL11setPasswordENS_10StringViewE(Jsc::WtfAbi::URL* self, Jsc::WtfAbi::StringView password);
+void RegisterRemoteInspectorBridge_nid_no_patch(const Jsc::RemoteInspectorBridge* bridge);
 void RegisterApiBridge_nid_no_patch(const Jsc::ApiBridge* bridge);
 
 }

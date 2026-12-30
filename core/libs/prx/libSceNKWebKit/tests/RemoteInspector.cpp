@@ -1,4 +1,6 @@
+#include "prx/libSceJsc/include/Api.hpp"
 #include "prx/libSceNKWebKit/tests/InspectorTestSupport.hpp"
+#include "prx/libSceNKWebKit/tests/GuestPages.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include "prx/libSceNKWebKit/src/RemoteInspectorAbi.hpp"
@@ -426,6 +428,120 @@ void CheckReceivedState() {
     _ZN9Inspector15RemoteInspectorD2Ev(&inspector);
 }
 
+constexpr auto Singleton = &_ZN9Inspector15RemoteInspector9singletonEv;
+constexpr auto SetClient = &_ZN9Inspector15RemoteInspector9setClientEPNS0_6ClientE;
+constexpr auto ClientOf = &_ZNK9Inspector15RemoteInspector6clientEv;
+
+void CheckSharedInspector() {
+    context = "shared inspector bridge";
+    auto* shared = static_cast<RemoteInspector*>(Singleton());
+    Require(shared == &NKWebKit::InspectorAbi::RemoteInspectorSingleton() && shared->enabled);
+    Client client;
+    client.inspector = shared;
+    SetClient(shared, &client.base);
+    RequireText(client.TakeCalls(), "anv");
+    Require(ClientOf(Singleton()) == reinterpret_cast<std::uintptr_t>(&client.base));
+    Page page;
+    _ZN9Inspector24RemoteControllableTarget4initEv(page.Target());
+    const auto id = page.base.identifier;
+    const auto* entry = Find(shared->targets, id);
+    Require(id && entry && entry->target == page.Target());
+    Require(Find(shared->targetListings, id));
+    _ZN9Inspector22RemoteInspectionTargetD1Ev(&page.base);
+    Require(!Find(shared->targets, id) && !Find(shared->targetListings, id));
+    SetClient(shared, nullptr);
+    Require(!ClientOf(shared) && !shared->clientCapabilities.HasValue() && client.TakeCalls().empty());
+    _ZN9Inspector15RemoteInspector4stopEv(shared);
+    Require(Singleton() == shared && !shared->enabled);
+    _ZN9Inspector15RemoteInspector5startEv(shared);
+    Require(Singleton() == shared && shared->enabled);
+}
+
+void CheckSetClient(std::uint32_t sdk) {
+    context = "set client SDK " + std::to_string(sdk);
+    ProgramSdkVersion::Set(sdk);
+    const bool legacy = sdk && sdk < 0x06000000;
+    GuestPages pages;
+    Client client;
+    Inspector inspector;
+    client.inspector = inspector.Get();
+    const auto size = legacy ? sizeof(RemoteInspectorClientVtable610) : sizeof(RemoteInspectorClientVtable613);
+    auto* table = pages.LastBytes(size);
+    RemoteInspectorClientVtable& prefix = legacy ? static_cast<RemoteInspectorClientVtable&>(client.table610)
+                                                 : static_cast<RemoteInspectorClientVtable&>(client.table613);
+    prefix.completeDestructor = prefix.deletingDestructor = [](RemoteInspectorClient*) APS5_VABI { Require(false); };
+    const auto* original = client.base.vtable;
+    client.base.vtable = reinterpret_cast<const RemoteInspectorClientVtable*>(table + sizeof(void*));
+    std::memcpy(table + sizeof(void*), original, size - sizeof(void*));
+    RequireThrows<std::invalid_argument>([&] { SetClient(inspector.Get(), &client.base); });
+    Require(!inspector->client && !inspector->mutex.byte && client.calls.empty());
+    std::memcpy(table, original, size);
+    pages.MakeReadOnly();
+    client.base.vtable = reinterpret_cast<const RemoteInspectorClientVtable*>(table);
+    auto& capabilities = inspector->clientCapabilities;
+    const auto& engaged = inspector.storage[legacy ? 80 : 104];
+    SetClient(inspector.Get(), &client.base);
+    RequireText(client.TakeCalls(), "anv");
+    Require(ClientOf(inspector.Get()) == reinterpret_cast<std::uintptr_t>(&client.base));
+    Require(!inspector->mutex.byte && !inspector->pushScheduled && capabilities.HasValue() && engaged == 1);
+    Require(capabilities.Value().remoteAutomationAllowed);
+    Require(Read(capabilities.Value().browserName.impl) == "browser" && Read(capabilities.Value().browserVersion.impl) == "11");
+    const String keptName = capabilities.Value().browserName;
+    Require(keptName.impl->refCount == 4);
+    client.isAllowed = false;
+    client.version = "12";
+    _ZN9Inspector15RemoteInspector27clientCapabilitiesDidChangeEv(inspector.Get());
+    RequireText(client.TakeCalls(), "anv");
+    Require(!capabilities.Value().remoteAutomationAllowed && keptName.impl->refCount == 2);
+    const String keptVersion = capabilities.Value().browserVersion;
+    Require(Read(keptVersion.impl) == "12" && keptVersion.impl->refCount == 4);
+    inspector->hasActiveDebugSession = inspector->readyToPushListings = inspector->pushScheduled = true;
+    _ZN9Inspector15RemoteInspector4stopEv(inspector.Get());
+    RequireText(client.TakeCalls(), "c");
+    Require(!inspector->enabled && !inspector->hasActiveDebugSession && !inspector->mutex.byte);
+    SetClient(inspector.Get(), nullptr);
+    Require(!ClientOf(inspector.Get()) && !capabilities.HasValue() && !engaged && !inspector->mutex.byte);
+    Require(client.TakeCalls().empty() && client.base.vtable == reinterpret_cast<const RemoteInspectorClientVtable*>(table) && keptVersion.impl->refCount == 2);
+}
+
+void CheckClientBridge() {
+    for (const auto sdk : {0x01000000U, 0x02ffffffU, 0x03000000U, 0x05ffffffU, 0x06000000U, 0x09000000U, 0U})
+        CheckSetClient(sdk);
+
+    context = "set client during a connection";
+    Client client;
+    Inspector inspector;
+    client.inspector = inspector.Get();
+    inspector->clientConnection.Set(7);
+    constexpr auto reason = "Inspector::RemoteInspector::pushListingsSoon with a connected client";
+    RequireStop([&] { SetClient(inspector.Get(), &client.base); }, reason);
+    RequireText(client.TakeCalls(), "anv");
+    Require(!inspector->mutex.byte && !inspector->pushScheduled && inspector->client == &client.base && inspector->clientCapabilities.HasValue());
+    RequireStop([&] { SetClient(inspector.Get(), nullptr); }, reason);
+    Require(!inspector->mutex.byte && !inspector->client && !inspector->clientCapabilities.HasValue());
+}
+
+void CheckInvalidClients() {
+    context = "invalid client";
+    GuestPages pages;
+    Inspector inspector;
+    auto* guard = pages.LastBytes(0);
+    RequireThrows<std::invalid_argument>([] { SetClient(nullptr, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { SetClient(guard, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { SetClient(inspector.Get(), guard); });
+    RemoteInspectorClient bad{reinterpret_cast<const RemoteInspectorClientVtable*>(guard)};
+    RequireThrows<std::invalid_argument>([&] { SetClient(inspector.Get(), &bad); });
+    Client client;
+    client.inspector = inspector.Get();
+    const auto version = client.table613.browserVersion;
+    client.table613.browserVersion = nullptr;
+    RequireThrows<std::invalid_argument>([&] { SetClient(inspector.Get(), &client.base); });
+    client.table613.browserVersion = version;
+    client.table613.closeAutomationSession = nullptr;
+    RequireThrows<std::invalid_argument>([&] { SetClient(inspector.Get(), &client.base); });
+    Require(!inspector->client && !inspector->clientCapabilities.HasValue() && !inspector->mutex.byte && client.calls.empty());
+}
+
 void CheckClient() {
     context = "client";
     Inspector inspector;
@@ -795,6 +911,17 @@ void CheckNullObjects() {
 }
 
 void CreateSharedTables() {
+    JSRemoteInspectorDisableAutoStart();
+    std::barrier start(2);
+    void* first = nullptr;
+    std::thread caller([&] {
+        start.arrive_and_wait();
+        first = Singleton();
+    });
+    start.arrive_and_wait();
+    void* second = Singleton();
+    caller.join();
+    Require(first && first == second && first == &NKWebKit::InspectorAbi::RemoteInspectorSingleton());
     Page page;
     _ZN9Inspector24RemoteControllableTarget4initEv(page.Target());
     _ZN9Inspector22RemoteInspectionTargetD1Ev(&page.base);
@@ -816,6 +943,9 @@ int main() {
         &CheckThreads,
         &CheckReceivedState,
         &CheckAutomaticInspection,
+        &CheckSharedInspector,
+        &CheckClientBridge,
+        &CheckInvalidClients,
         &CheckClient,
         &CheckStartAndStop,
         &CheckSetup,

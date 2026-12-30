@@ -386,6 +386,15 @@ if(BUILD_TESTING)
         set_tests_properties(jsc_api_bridge_text PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJsc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(jsc_remote_inspector_bridge_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/RemoteInspectorBridge.cpp)
+    target_include_directories(jsc_remote_inspector_bridge_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(jsc_remote_inspector_bridge_tests PRIVATE libSceJsc libc)
+    configure_windows_unwind(jsc_remote_inspector_bridge_tests)
+    add_test(NAME jsc_remote_inspector_bridge COMMAND jsc_remote_inspector_bridge_tests)
+    if(WIN32)
+        set_tests_properties(jsc_remote_inspector_bridge PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJsc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 target_sources(libSceJsc PRIVATE src/WtfThreading.cpp)

@@ -79,6 +79,7 @@
  */
 
 #include "prx/libSceNKWebKit/include/RemoteInspectorExports.hpp"
+#include "prx/libSceJsc/include/ApiBridgeExports.hpp"
 
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/NoOpExports.hpp"
@@ -294,11 +295,42 @@ bool UpdateTargetMap(RemoteInspector& inspector, RemoteControllableTarget& targe
     return true;
 }
 
+template<typename T>
+T ReadClientTable(const RemoteInspectorClient* client) {
+    RemoteInspectorClient copy{};
+    T table{};
+    if (!GuestCopyIn_nid_no_patch(&copy, client, sizeof(copy)) || !copy.vtable ||
+        !GuestCopyIn_nid_no_patch(&table, copy.vtable, sizeof(table))) {
+        throw std::invalid_argument("unreadable Inspector::RemoteInspector client table");
+    }
+    return table;
+}
+
+template<typename Method>
+Method ClientCallback(Method method) {
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(method)))
+        throw std::invalid_argument("invalid Inspector::RemoteInspector client callback");
+    return method;
+}
+
+auto ClientCloseMethod(const RemoteInspectorClient* client) {
+    if (IsWebKit610()) return ClientCallback(ReadClientTable<RemoteInspectorClientVtable610>(client).closeAutomationSession);
+    return ClientCallback(ReadClientTable<RemoteInspectorClientVtable613>(client).closeAutomationSession);
+}
+
+RemoteInspectorClientVtable ClientGetters(const RemoteInspectorClient* client) {
+    const auto table = ReadClientTable<RemoteInspectorClientVtable>(client);
+    ClientCallback(table.remoteAutomationAllowed);
+    ClientCallback(table.browserName);
+    ClientCallback(table.browserVersion);
+    return table;
+}
+
 void UpdateClientCapabilities(RemoteInspector& inspector) {
     const Locker locker(inspector.mutex);
     const RemoteInspectorClient* client = inspector.client;
     if (!client) return inspector.clientCapabilities.Reset();
-    const RemoteInspectorClientVtable& vtable = *client->vtable;
+    const auto vtable = ClientGetters(client);
     inspector.clientCapabilities.Set(ClientCapabilities{vtable.remoteAutomationAllowed(client), vtable.browserName(client), vtable.browserVersion(client)});
 }
 
@@ -308,8 +340,8 @@ void Start(RemoteInspector& inspector) {
 }
 
 void CloseAutomationSession(RemoteInspectorClient& client) {
-    if (IsWebKit610()) return static_cast<const RemoteInspectorClientVtable610*>(client.vtable)->closeAutomationSession(&client);
-    static_cast<const RemoteInspectorClientVtable613*>(client.vtable)->closeAutomationSession(&client);
+    const auto closeSession = ClientCloseMethod(&client);
+    closeSession(&client);
 }
 
 void Stop(RemoteInspector& inspector) {
@@ -414,6 +446,45 @@ RemoteInspector& RemoteInspectorSingleton() {
 }
 
 }  // namespace NKWebKit::InspectorAbi
+
+namespace {
+
+void* SharedInspector() {
+    return &NKWebKit::InspectorAbi::RemoteInspectorSingleton();
+}
+
+void SetInspectorClient(void* self, void* client) {
+    if (!self || reinterpret_cast<std::uintptr_t>(self) % alignof(RemoteInspector) ||
+        !GuestReadable_nid_no_patch(self, sizeof(RemoteInspector)) || !GuestWritable_nid_no_patch(self, sizeof(RemoteInspector)))
+        throw std::invalid_argument("invalid Inspector::RemoteInspector object");
+    auto& inspector = *static_cast<RemoteInspector*>(self);
+    auto* guest = static_cast<RemoteInspectorClient*>(client);
+    if (guest) {
+        ClientGetters(guest);
+        ClientCloseMethod(guest);
+    }
+    {
+        const Locker locker(inspector.mutex);
+        inspector.client = guest;
+    }
+    _ZN9Inspector15RemoteInspector27clientCapabilitiesDidChangeEv(&inspector);
+}
+
+constexpr Jsc::RemoteInspectorBridge inspectorBridge{&SharedInspector, &SetInspectorClient};
+
+struct InspectorBridgeRegistration {
+    InspectorBridgeRegistration() {
+        RegisterRemoteInspectorBridge_nid_no_patch(&inspectorBridge);
+    }
+
+    ~InspectorBridgeRegistration() {
+        RegisterRemoteInspectorBridge_nid_no_patch(nullptr);
+    }
+};
+
+const InspectorBridgeRegistration inspectorBridgeRegistration{};
+
+}
 
 extern "C" {
 

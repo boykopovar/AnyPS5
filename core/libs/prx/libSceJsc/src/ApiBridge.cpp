@@ -7,6 +7,13 @@
 namespace {
 
 std::atomic<const Jsc::ApiBridge*> registeredBridge{nullptr};
+std::atomic<const Jsc::RemoteInspectorBridge*> remoteInspectorBridge{nullptr};
+
+const Jsc::RemoteInspectorBridge& InspectorBridge(const char* function) {
+    const auto* bridge = remoteInspectorBridge.load(std::memory_order_acquire);
+    if (!bridge) NotImplemented_nid_no_patch(function);
+    return *bridge;
+}
 
 const Jsc::ApiBridge& Bridge(const char* function) {
     const auto* bridge = registeredBridge.load(std::memory_order_acquire);
@@ -23,6 +30,22 @@ template<typename Entry> Entry Bridged(Entry Jsc::ApiBridge::* member, const cha
 }
 
 extern "C" {
+
+void RegisterRemoteInspectorBridge_nid_no_patch(const Jsc::RemoteInspectorBridge* bridge) {
+    remoteInspectorBridge.store(bridge, std::memory_order_release);
+}
+
+void* APS5_VABI _ZN9Inspector15RemoteInspector9singletonEv() {
+    const auto singleton = InspectorBridge(__func__).singleton;
+    if (!singleton) NotImplemented_nid_no_patch(__func__);
+    return singleton();
+}
+
+void APS5_VABI _ZN9Inspector15RemoteInspector9setClientEPNS0_6ClientE(void* self, void* client) {
+    const auto setClient = InspectorBridge(__func__).setClient;
+    if (!setClient) NotImplemented_nid_no_patch(__func__);
+    setClient(self, client);
+}
 
 void RegisterApiBridge_nid_no_patch(const Jsc::ApiBridge* bridge) {
     registeredBridge.store(bridge, std::memory_order_release);
