@@ -2959,9 +2959,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecvmsg(int s, NetMsghdr* msg, int flags) {
-    const int64_t result = ReceiveMessage(s, msg, flags);
-    if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
-    return result;
+    return ReceiveMessage(s, msg, flags);
 }
 
 int APS5_VABI sceNetShutdown(int s, int how) {
