@@ -35,6 +35,16 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_recovered_run_fields(self):
+        text = section("Run")
+        data = report("killed-recovered.json")
+        row = next(line for line in text.splitlines() if line.startswith("| `recovered`"))
+        self.assertIn(f"`{data['run']['exit']}`", row)
+        self.assertIn(f"`{data['stop']['reason']}`", row)
+        self.assertIn("`exitCode` is `null`", row)
+        self.assertIn("`incomplete` is true", row)
+        self.assertIn("| `incomplete` |", text)
+
     def test_optional_frame_times(self):
         text = section("Run")
         data = report("stop-none.json")
