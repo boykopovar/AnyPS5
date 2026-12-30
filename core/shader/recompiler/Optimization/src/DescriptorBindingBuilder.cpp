@@ -954,7 +954,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto unset = UnsetFormatImageOnes(info.images[index], snapshot.images.at(index));
             const auto flags = unset != 0u ? unset : SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
-            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
+            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index)) || ResourceMaterializer::IgnoresImageReads(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (index >= plan.sampledImageState.size()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
             } else {
