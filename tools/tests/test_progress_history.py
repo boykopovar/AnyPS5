@@ -896,6 +896,15 @@ class ProgressHistoryTests(unittest.TestCase):
                     self.assertGreater(len(boxes), 5)
                     self.assertGreaterEqual(min(b - q - a - p for (a, p), (b, q) in zip(boxes, boxes[1:])), 2)
 
+    def test_daily_labels_survive_mondays_without_measurements(self):
+        names = lambda points: [label for _, label in self.axis_text(progress_history.daily(points))]
+        self.assertEqual(names(self.calendar_points(40, lambda day: day.weekday() == 0)),
+                         ["Jan 6", "Jan 13", "Jan 20", "Jan 27", "Feb 3"])
+        months = ["Jan 2026", "Feb", "Mar", "Apr", "May", "Jun", "Jul"]
+        for skipped in (lambda day: False, lambda day: day == date(2026, 3, 2), lambda day: day.weekday() == 0,
+                        lambda day: date(2026, 2, 27) < day < date(2026, 3, 9)):
+            self.assertEqual(names(self.calendar_points(200, skipped)), months)
+
     def test_history_table_shows_net_implemented_functions(self):
         def point(day, done, total):
             return {"date": day, "libraries": {"done": done, "total": total, "percent": round(100 * done / total, 2)},

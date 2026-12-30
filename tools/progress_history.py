@@ -10,7 +10,7 @@ import sys
 import subprocess
 import tarfile
 import tempfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
@@ -254,12 +254,17 @@ def collect(ref, cache=None, since=None, until=None):
     return points
 
 
-def labelled(day, span):
+def latest_tick(day, span):
     if span <= 14:
-        return f"{day:%b} {day.day}"
-    if span <= 150:
-        return f"{day:%b} {day.day}" if day.weekday() == 0 else ""
-    return f"{day:%b %Y}" if day.day <= 7 and day.weekday() == 0 else ""
+        return day
+    monday = day - timedelta(day.weekday())
+    return monday if span <= 150 else monday.replace(day=(monday.day - 1) % 7 + 1)
+
+
+def labelled(day, span):
+    if latest_tick(day, span) != day:
+        return ""
+    return f"{day:%b} {day.day}" if span <= 150 else f"{day:%b %Y}"
 
 
 def axis_labels(ticks, span):
@@ -418,8 +423,10 @@ def daily(points):
                    f'fill="{LIBRARY_SERIES[2]}"/>')
         out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
                    f'<title>{interval}: {change:+,} implemented</title></rect>')
-        if labelled(date.fromisoformat(day), len(bars)):
-            ticks.append((x + slot / 2, date.fromisoformat(day)))
+        measured = date.fromisoformat(day)
+        tick = latest_tick(measured, len(bars))
+        if tick > date.fromisoformat(start):
+            ticks.append((x + slot / 2, measured if len(bars) <= 150 else tick))
     out += [f'<text x="{x:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>'
             for x, label in axis_labels(ticks, len(bars))]
     days, gain = gain_window(points, 7)
