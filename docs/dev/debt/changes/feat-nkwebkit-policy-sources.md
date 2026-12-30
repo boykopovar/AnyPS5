@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [Content security policies of loaded pages](../../../core/libs/prx/libSceNKWebKit/src/DocumentPolicy.cpp) (libSceNKWebKit) - they decide about scripts, event handlers, style texts, style sheets, `<base>` and the sandbox. Not asked for images, media, objects, frames, preloads and `<meta http-equiv=refresh>` in a sandbox: a page with one of them stops by name even if a policy forbids it. Reports and console messages are not sent. Scripts do not run and style sheets are not made yet. What `'self'` means on a `blob:` page is unknown; whatever depends on it counts as allowed and stops as without a policy. A page at a `blob:` or `data:` address does not take over the policies of the page before it. Which of 610.2.8, 613.1.17 and 616.1.27 applies depends on the SDK version of the program, our rule and not a measurement. Not compared with a console module. Closes when: every load asks the policies, reports are sent, and it is compared with a console module.
