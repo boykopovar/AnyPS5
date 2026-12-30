@@ -395,7 +395,14 @@ struct ResourceErrorSdk400 {
 
 struct ProtectionSpace {
     static constexpr std::uint8_t ServerHTTP = 1;
+    static constexpr std::uint8_t ServerHTTPS = 2;
+    static constexpr std::uint8_t ServerFTP = 3;
+    static constexpr std::uint8_t ServerFTPS = 4;
+    static constexpr std::uint8_t ServerProxyHTTP = 5;
+    static constexpr std::uint8_t ServerProxySOCKS = 8;
     static constexpr std::uint8_t AuthenticationSchemeDefault = 1;
+    static constexpr std::uint8_t AuthenticationSchemeHTTPBasic = 2;
+    static constexpr std::uint8_t AuthenticationSchemeClientCertificateRequested = 7;
 
     WtfAbi::String host{WtfAbi::EmptyStringImpl()};
     WtfAbi::String realm{WtfAbi::EmptyStringImpl()};
