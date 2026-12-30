@@ -644,6 +644,20 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(capture.read_bytes(), before[capture])
 
+    def test_benchmark_markdown_preserves_run_and_pair_labels(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "warm", [benchmark_interval([10000] * 100)]),
+            ("B", "candidate", "warm", [benchmark_interval([20000] * 50)]),
+            ("*A*", "baseline", "_warm_", [benchmark_interval([10000] * 100, first=100)]),
+            ("[B](2)", "candidate", "_warm_", [benchmark_interval([20000] * 50, first=50)]))
+        text = benchmark_compare.benchmark_report(report)
+        self.assertIn("| warm | A | B | True |", text)
+        self.assertIn(r"| \_warm\_ | \*A\* | \[B\](2) | True |", text)
+        self.assertIn(r"| 3 | \*A\* | baseline | \_warm\_ |", text)
+        self.assertIn(r"| 4 | \[B\](2) | candidate | \_warm\_ |", text)
+        self.assertIn(r"- \*A\*: 3.json", text)
+        self.assertIn(r"| \[B\](2) | GPU |", text)
+
     def test_empty_selection_has_no_wall_span(self):
         report = benchmark_comparison(
             ("A", "baseline", "1", []),

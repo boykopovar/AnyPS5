@@ -536,18 +536,25 @@ def benchmark_selection_text(summary):
             f"{summary['intervals_dropped']} older intervals dropped.")
 
 
+def benchmark_cell(value):
+    text = re.sub(r"([\\`*_\[\]~]|^[#+-])", r"\\\1", cell(value))
+    return re.sub(r"^(\d+)([.)])(?=\s|$)", r"\1\\\2", text)
+
+
 def benchmark_report(report):
     if report["format"] == "aps5-bench-summary/1":
         metadata, metrics = report["metadata"], report["metrics"]
         quantiles = " / ".join(benchmark_duration_display(metrics["frame_ms"][key]) for key in ("p50", "p90", "p99"))
         lines = ["# Native benchmark", "",
-                 f"Capture: {cell(report['source']['path'])}; SHA-256 {report['source']['sha256']}.",
-                 f"Commit: {cell(metadata['commit'])}; dirty: {cell(metadata['dirty'])}; "
-                 f"GPU: {cell(metadata['gpu'])}; driver: {cell(metadata['driver'])}; OS: {cell(metadata['os'])}.",
-                 f"Title: {cell(metadata.get('title'))}; ID: {cell(metadata.get('title_id'))}; "
-                 f"content version: {cell(metadata.get('content_version'))}.",
-                 f"CPU: {cell(metadata.get('cpu'))}; threads: {cell(metadata.get('cpu_threads'))}; "
-                 f"memory: {cell(metadata.get('memory_mib'))} MiB; environment: {cell(metadata['env'])}.",
+                 f"Capture: {benchmark_cell(report['source']['path'])}; SHA-256 {report['source']['sha256']}.",
+                 f"Commit: {benchmark_cell(metadata['commit'])}; dirty: {benchmark_cell(metadata['dirty'])}; "
+                 f"GPU: {benchmark_cell(metadata['gpu'])}; driver: {benchmark_cell(metadata['driver'])}; "
+                 f"OS: {benchmark_cell(metadata['os'])}.",
+                 f"Title: {benchmark_cell(metadata.get('title'))}; ID: {benchmark_cell(metadata.get('title_id'))}; "
+                 f"content version: {benchmark_cell(metadata.get('content_version'))}.",
+                 f"CPU: {benchmark_cell(metadata.get('cpu'))}; threads: {benchmark_cell(metadata.get('cpu_threads'))}; "
+                 f"memory: {benchmark_cell(metadata.get('memory_mib'))} MiB; "
+                 f"environment: {benchmark_cell(metadata['env'])}.",
                  f"Selected {benchmark_selection_text(report)}",
                  f"Frames: {metrics['frames']}; wall FPS: {benchmark_display(metrics['fps'])}; "
                  f"raw p50/p90/p99: {quantiles} ms.",
@@ -558,8 +565,8 @@ def benchmark_report(report):
                  "| ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: |"]
         for row in report["intervals"]:
             lines.append(f"| {row['index']} | {row['ordinal']} | {row['start_s']} | {row['end_s']} | "
-                         f"{row['first_present']}–{row['last_present']} | {row['metrics']['frames']} | {cell(row['resolution'])} | "
-                         f"{benchmark_display(row['metrics']['fps'])} | "
+                         f"{row['first_present']}–{row['last_present']} | {row['metrics']['frames']} | "
+                         f"{benchmark_cell(row['resolution'])} | {benchmark_display(row['metrics']['fps'])} | "
                          f"{benchmark_duration_display(row['metrics']['frame_ms']['p99'])} |")
     else:
         lines = ["# Native benchmark comparison", "",
@@ -567,7 +574,7 @@ def benchmark_report(report):
                  f"Complete run pairs: {report['aggregate']['complete_pairs']}.", ""]
         if report["recipe"]:
             lines.extend(["## Declared recipe", ""])
-            lines.extend(f"- {cell(key)}: {cell(value)}" for key, value in report["recipe"].items())
+            lines.extend(f"- {benchmark_cell(key)}: {benchmark_cell(value)}" for key, value in report["recipe"].items())
             lines.append("")
         lines.extend(["| Order | Run | Arm | Pair | Status | Frames | FPS | p50 (ms) | p99 (ms) | Reason |",
                       "| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |"])
@@ -577,13 +584,14 @@ def benchmark_report(report):
                        benchmark_duration_display(metrics["frame_ms"]["p50"]),
                        benchmark_duration_display(metrics["frame_ms"]["p99"])]
                       if metrics else ["n/a"] * 4)
-            lines.append(f"| {index} | {cell(row['id'])} | {row['arm']} | {cell(row['pair'])} | {row['status']} | "
-                         f"{' | '.join(values)} | {cell(row.get('reason', ''))} |")
+            lines.append(f"| {index} | {benchmark_cell(row['id'])} | {row['arm']} | {benchmark_cell(row['pair'])} | "
+                         f"{row['status']} | {' | '.join(values)} | {benchmark_cell(row.get('reason', ''))} |")
         lines.extend(["", "## Run-pair changes", "",
                       "| Pair | Baseline | Candidate | Complete | FPS change (%) | p99 change (%) |",
                       "| --- | --- | --- | --- | ---: | ---: |"])
         for row in report["pairs"]:
-            lines.append(f"| {cell(row['id'])} | {cell(row['baseline'])} | {cell(row['candidate'])} | {row['complete']} | "
+            lines.append(f"| {benchmark_cell(row['id'])} | {benchmark_cell(row['baseline'])} | "
+                         f"{benchmark_cell(row['candidate'])} | {row['complete']} | "
                          f"{benchmark_percent_display(row['metrics']['fps']['change_pct'])} | "
                          f"{benchmark_percent_display(row['metrics']['frame_ms.p99']['change_pct'])} |")
         lines.extend(["", "## Descriptive run-pair effects", "",
@@ -596,7 +604,7 @@ def benchmark_report(report):
         for row in report["runs"]:
             if row["summary"]:
                 summary = row["summary"]
-                lines.append(f"- {cell(row['id'])}: {cell(summary['source']['path'])}; "
+                lines.append(f"- {benchmark_cell(row['id'])}: {benchmark_cell(summary['source']['path'])}; "
                              f"SHA-256 {summary['source']['sha256']}; {benchmark_selection_text(summary)}")
         lines.extend(["", "## Recorded build and title", "",
                       "| Run | Commit | Dirty | Title ID | Title | Content version |",
@@ -604,28 +612,29 @@ def benchmark_report(report):
         for row in report["runs"]:
             if row["summary"]:
                 metadata = row["summary"]["metadata"]
-                values = [cell(metadata.get(key)) for key in
+                values = [benchmark_cell(metadata.get(key)) for key in
                           ("commit", "dirty", "title_id", "title", "content_version")]
-                lines.append(f"| {cell(row['id'])} | {' | '.join(values)} |")
+                lines.append(f"| {benchmark_cell(row['id'])} | {' | '.join(values)} |")
         lines.extend(["", "## Recorded host", "",
                       "| Run | GPU | Driver | OS | CPU | CPU threads | Memory (MiB) |",
                       "| --- | --- | --- | --- | --- | ---: | ---: |"])
         for row in report["runs"]:
             if row["summary"]:
                 metadata = row["summary"]["metadata"]
-                values = [cell(metadata.get(key)) for key in
+                values = [benchmark_cell(metadata.get(key)) for key in
                           ("gpu", "driver", "os", "cpu", "cpu_threads", "memory_mib")]
-                lines.append(f"| {cell(row['id'])} | {' | '.join(values)} |")
+                lines.append(f"| {benchmark_cell(row['id'])} | {' | '.join(values)} |")
         lines.extend(["", "## Recorded environment", ""])
         for row in report["runs"]:
             if row["summary"]:
-                lines.append(f"- {cell(row['id'])}: {cell(row['summary']['metadata']['env'])}")
+                lines.append(f"- {benchmark_cell(row['id'])}: {benchmark_cell(row['summary']['metadata']['env'])}")
         if report["configuration_differences"]:
             lines.extend(["", "## Recorded configuration differences", "",
                           "| Run | Field | Reference | Value |", "| --- | --- | --- | --- |"])
             for row in report["configuration_differences"]:
-                lines.append(f"| {cell(row['run'])} | {cell(row['field'])} | {cell(row['reference'])} | {cell(row['value'])} |")
-    lines.extend(["", *[f"- {cell(note)}" for note in [*report["warnings"], *report["notes"]]]])
+                values = [benchmark_cell(row[key]) for key in ("run", "field", "reference", "value")]
+                lines.append(f"| {' | '.join(values)} |")
+    lines.extend(["", *[f"- {benchmark_cell(note)}" for note in [*report["warnings"], *report["notes"]]]])
     return "\n".join(lines) + "\n"
 
 
