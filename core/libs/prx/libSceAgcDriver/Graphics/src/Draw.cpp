@@ -1634,7 +1634,8 @@ void CheckBufferAliases(const ShaderResources& resources, std::span<const Compil
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
                 const bool atomic = element < binding.bufferAtomic.size() && binding.bufferAtomic[element];
                 const bool read = element < binding.bufferRead.size() && binding.bufferRead[element];
-                if (!ShaderRecompiler::GcnGuestShaders() && descriptor.Type() >= 2u && read && !written && !atomic) continue;
+                const bool scalar = element < binding.bufferScalar.size() && binding.bufferScalar[element];
+                if (!ShaderRecompiler::GcnGuestShaders() && descriptor.Type() >= 2u && read && !scalar && !written && !atomic) continue;
                 size = ShaderResources::SwizzledBytesUpTo(descriptor, size, targetAddress);
                 if (written) size = ShaderResources::SwizzledBytesUpTo(descriptor, size, indexAddress);
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);

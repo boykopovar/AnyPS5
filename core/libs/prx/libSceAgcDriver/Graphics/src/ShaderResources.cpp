@@ -7838,7 +7838,8 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4u, 4u);
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const bool indexedType3 = descriptor.Type() == 3u && !descriptor.SwizzleEnabled() && descriptor.OutOfBounds() >= 2u;
-    const bool discardedLoad = !ShaderRecompiler::GcnGuestShaders() && (descriptor.Type() == 2u || descriptor.Type() == 3u) && read && !written && !atomic;
+    const bool scalar = element < binding.bufferScalar.size() && binding.bufferScalar[element];
+    const bool discardedLoad = !ShaderRecompiler::GcnGuestShaders() && (descriptor.Type() == 2u || descriptor.Type() == 3u) && read && !scalar && !written && !atomic;
     Require(descriptor.Type() == 0u || discardedLoad || indexedType3, "buffer descriptor uses an unsupported type");
     if (discardedLoad) {
         allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});

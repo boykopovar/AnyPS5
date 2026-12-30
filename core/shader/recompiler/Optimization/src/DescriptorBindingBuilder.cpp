@@ -499,7 +499,7 @@ bool StorageReadAtomicFormat(const DescriptorValue& descriptor) {
 }
 
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
-    if (!GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) >= 2u && buffer.read && !buffer.written && !buffer.atomic) return nullptr;
+    if (!GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) >= 2u && buffer.read && !buffer.scalar && !buffer.written && !buffer.atomic) return nullptr;
     const auto format = (fields.word3 >> 12u) & 0x7fu;
     if (buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return "buffer specialization has an unsupported format";
     auto alignment = static_cast<std::uint32_t>(buffer.typedAlignment);
@@ -1018,6 +1018,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.bufferAtomic.push_back(buffer.atomic);
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
+                physical.bufferScalar.push_back(buffer.scalar);
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
                 physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
                 physical.bufferReadExtent.push_back(BaseFormattedReadExtent(buffer, BufferSpecializationFields(snapshot.buffers.at(resource)).word3, snapshot));

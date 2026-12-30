@@ -239,6 +239,23 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
         const auto result = ShaderRecompiler::Recompile(request);
         device.Dispatch(result, 1, 1, 1);
         device.WaitIdle();
+        const auto wanted = code.data() == mixedCode.data() ? expected : 0u;
+        Require(std::all_of(Output.begin(), Output.end(), [wanted](std::uint32_t value) { return value == wanted; }), "a type-3 V# with every bit set returned " + Hex(Output[0]) + ", expected " + Hex(wanted));
+    }
+    constexpr std::uint32_t Kept = 0xa1b2c3d4u;
+    constexpr std::array<std::uint32_t, 13> combinedCode{0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x34020082u, 0x7e0402ffu, Kept, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0x3a040408u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+    for (const std::uint32_t word3 : {0xe1016facu, 0xf1016facu, 0xffffffffu}) {
+        request.shader.code = combinedCode;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(combinedCode.data());
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = word3;
+        std::copy(input.begin(), input.end(), userData.begin());
+        Output.fill(Fill);
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        const auto combined = expected ^ Kept;
+        Require(std::all_of(Output.begin(), Output.end(), [combined](std::uint32_t value) { return value == combined; }), "a scalar and a vector load sharing the type-3 V# " + Hex(word3) + " combined to " + Hex(Output[0]) + ", expected the scalar value and the kept destination " + Hex(combined));
     }
     for (const auto code : {std::span<const std::uint32_t>(Code), std::span<const std::uint32_t>(mixedCode)}) {
         request.shader.code = code;
