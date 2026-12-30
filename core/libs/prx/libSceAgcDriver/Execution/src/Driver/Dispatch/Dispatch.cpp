@@ -74,7 +74,7 @@ bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileR
     const auto start = std::chrono::steady_clock::now();
     const auto grant = budget.Take(start);
     if (grant.allowed <= std::chrono::steady_clock::duration{}) return false;
-    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed);
+    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed, 2 * AsyncComputeWait());
     budget.Finish(grant, std::chrono::steady_clock::now());
     return settled;
 }

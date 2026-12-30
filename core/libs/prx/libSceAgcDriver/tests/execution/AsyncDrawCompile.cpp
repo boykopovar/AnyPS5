@@ -141,6 +141,14 @@ void CheckFailedBuildAhead() {
     Require(first == Ahead::Start, "a compute pipeline that is not built yet was not handed out for a build ahead");
     Require(device->ComputePipelineAhead(failing) == Ahead::Building, "a compute pipeline queued for a build ahead was not reported as building");
     Require(!device->AwaitComputePipelineAhead(failing, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)), "a dispatch waiting for a compute pipeline still queued for a build ahead went ahead before the build");
+    const auto awaited = [&](std::chrono::milliseconds total) {
+        const auto begin = std::chrono::steady_clock::now();
+        Require(!device->AwaitComputePipelineAhead(failing, begin + std::chrono::milliseconds(300), total), "a dispatch waiting for a compute pipeline still queued for a build ahead went ahead before the build");
+        return std::chrono::steady_clock::now() - begin;
+    };
+    Require(awaited(std::chrono::milliseconds(400)) >= std::chrono::milliseconds(300), "the first long wait for a build ahead ended before its deadline");
+    Require(awaited(std::chrono::milliseconds(400)) < std::chrono::milliseconds(250), "the second wait for a build ahead ran past the total allowed for its compute pipeline");
+    Require(awaited(std::chrono::milliseconds(400)) < std::chrono::milliseconds(50), "a dispatch waited again for a build ahead that had used up its total wait");
     bool threw = false;
     try {
         device->PrebuildComputePipeline(failing);
