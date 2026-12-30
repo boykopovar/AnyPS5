@@ -3379,6 +3379,24 @@ std::uint64_t FullSampledLookups() {
     return total;
 }
 
+void snapshotUploadTests(Context context) {
+    WatchedSurface surface(context);
+    const auto words = Descriptor(surface.Address(), Side, Format32UInt);
+    const auto bytes = SurfaceGuestBytes(DecodeTextureResource(words));
+    context.maxMemoryAllocationSize = bytes - 1;
+    std::string refusal;
+    try {
+        CachedSampledTableTexture(context, words);
+    } catch (const std::runtime_error& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("maxMemoryAllocationSize") != std::string::npos, "a sampled snapshot larger than the device allocation limit was not refused: " + refusal);
+    context.maxMemoryAllocationSize = bytes;
+    const auto texture = CachedSampledTableTexture(context, words);
+    const auto texels = FetchTexels(context, *texture, Side);
+    Require(std::ranges::all_of(texels, [](auto value) { return value == 0x5a5a5a5au; }), "the sampled snapshot at the allocation limit did not preserve its texels");
+}
+
 void lookupMemoProofTests(const Context& context, const std::string& mode) {
     Require(LookupOutcomes::Profiled(), "the lookup memo proof tests count full lookups through APS5_PROFILE_DRAW, which is not set");
     const bool memoOn = !RuntimeSwitches::Set(RuntimeSwitch::NoSampledLookupMemo);
@@ -3788,6 +3806,11 @@ int main(int argc, char** argv) {
             context.textureCache = &textures;
             if (!surfaceImportTests(context)) return VulkanTestSkipped;
             std::puts("sampled surface import tests passed");
+            return 0;
+        }
+        if (mode == "snapshot-upload") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            snapshotUploadTests(context);
             return 0;
         }
         if (mode == "clamped-slice-view") {

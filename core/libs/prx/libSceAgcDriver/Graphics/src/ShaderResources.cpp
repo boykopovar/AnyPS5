@@ -1342,6 +1342,10 @@ std::size_t snapshotBytes(const std::optional<CommittedSlabs>& slabs, std::size_
     return slabs.has_value() ? static_cast<std::size_t>(slabs->slabs.size() * slabs->slabBytes) : guestBytes;
 }
 
+void CheckSnapshotUpload(const Context& context, std::size_t bytes) {
+    if (bytes > context.maxMemoryAllocationSize) throw std::runtime_error("sampled texture snapshot needs a single upload buffer of " + std::to_string(bytes) + " bytes, exceeding maxMemoryAllocationSize " + std::to_string(context.maxMemoryAllocationSize));
+}
+
 std::optional<std::span<const std::uint32_t>> packedSlabs(const std::optional<CommittedSlabs>& slabs) {
     if (!slabs.has_value()) return std::nullopt;
     return std::span<const std::uint32_t>(slabs->slabs);
@@ -1639,7 +1643,9 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (const auto clear = SampledClearColor(context, resource, *keys, depthCompare)) return std::make_shared<Texture>(context, *context.detiler, resource, components, std::span<const std::byte>{}, false, layerRows, &*clear, std::nullopt, std::span<const HostImportCopy>{}, unormView);
         const auto slabs = slabbed ? committedSlabs(resource, guestBytes, std::nullopt) : std::nullopt;
         if (slabs.has_value()) reportCommittedSlabs(resource, *slabs, guestBytes);
-        std::vector<std::byte> snapshot(snapshotBytes(slabs, bytes));
+        const auto snapshotSize = snapshotBytes(slabs, bytes);
+        CheckSnapshotUpload(context, snapshotSize);
+        std::vector<std::byte> snapshot(snapshotSize);
         readSnapshot(resource, *keys, slabs, snapshot);
         return std::make_shared<Texture>(context, *context.detiler, resource, components, snapshot, depthCompare, layerRows, nullptr, packedSlabs(slabs), std::span<const HostImportCopy>{}, unormView);
     }
@@ -1776,6 +1782,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         entry.accounted = entry.texture->AllocationBytes();
         counters.imported.fetch_add(1, std::memory_order_relaxed);
     } else {
+        CheckSnapshotUpload(context, snapshotSize);
         // Snapshot before the upload so a write racing with it is caught by the next comparison.
         const bool pending = *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
         if (pending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
