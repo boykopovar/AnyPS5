@@ -247,23 +247,31 @@ static void TestCallbacksKeptUntilFreed() {
 }
 
 static CURL* closing;
+static Worker* closingUser;
 
 static void APS5_VABI UseClosingHandle(void* count) {
-    if (closing) Require(curl_easy_setopt_nid_postfix(closing, CURLOPT_NOSIGNAL, std::int64_t{1}) == CURLE_OK);
+    const auto use = [] { Require(curl_easy_setopt_nid_postfix(closing, CURLOPT_NOSIGNAL, std::int64_t{1}) == CURLE_OK); };
+    if (closing) use();
+    if (closing && closingUser) closingUser->Run(use);
     ++*static_cast<int*>(count);
 }
 
-static void TestHandleKnownWhileClosing() {
+static void TestHandleKnownWhileClosing(Worker* user, CURL* source) {
     auto* const easy = curl_easy_init_nid_postfix();
     int calls = 0;
     auto* const mime = MakeMime(easy, 1, &UseClosingHandle, &calls);
     Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_MIMEPOST, mime) == CURLE_OK);
     closing = curl_easy_duphandle_nid_postfix(easy);
     Require(closing != nullptr);
-    auto* const next = MakeWhileReleasing(closing, &curl_easy_init_nid_postfix, &curl_easy_cleanup_nid_postfix);
+    closingUser = user;
+    auto* const next = MakeWhileReleasing(closing, [&] {
+        auto* const made = source ? curl_easy_duphandle_nid_postfix(source) : curl_easy_init_nid_postfix();
+        if (user) user->Run([made] { CountMessages(made); });
+        return made;
+    }, &curl_easy_cleanup_nid_postfix);
     Require(calls == 1);
     closing = nullptr;
-    CountMessages(next);
+    if (!user) CountMessages(next);
     RequireMessages(next);
     curl_easy_cleanup_nid_postfix(next);
     curl_easy_cleanup_nid_postfix(easy);
@@ -284,6 +292,12 @@ int main() {
     TestNested([](curl_mimepart* part) { Require(curl_mime_subparts_nid_postfix(part, nullptr) == CURLE_OK); });
     TestPost();
     TestCallbacksKeptUntilFreed();
-    TestHandleKnownWhileClosing();
+    Worker user;
+    auto* const source = curl_easy_init_nid_postfix();
+    for (auto* const thread : {static_cast<Worker*>(nullptr), &user}) {
+        TestHandleKnownWhileClosing(thread, nullptr);
+        TestHandleKnownWhileClosing(thread, source);
+    }
+    curl_easy_cleanup_nid_postfix(source);
     curl_global_cleanup_nid_postfix();
 }

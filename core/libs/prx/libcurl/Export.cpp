@@ -1542,7 +1542,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
-            epoch = easyEpoch.load(std::memory_order_relaxed);
+            epoch = easyEpoch.fetch_add(1, std::memory_order_release) + 1;
         }
         CacheEasy(easy, copy.get(), epoch);
         CopyEasyMime(parent, easy);
@@ -1955,12 +1955,12 @@ std::int32_t APS5_VABI curl_multi_poll_nid_postfix(CURLM* multi_handle, struct g
 void APS5_VABI curl_easy_cleanup_nid_postfix(CURL* handle) {
     const auto context = FindEasy(handle);
     const auto callbacks = TakeEasyMime(handle);
-    easyEpoch.fetch_add(1, std::memory_order_release);
     ::curl_easy_cleanup(handle);
-    if (easyCache.handle == handle) easyCache = {};
     std::lock_guard lock(contextMutex);
     const auto found = easies.find(handle);
     if (found != easies.end() && found->second == context) easies.erase(found);
+    easyEpoch.fetch_add(1, std::memory_order_release);
+    if (easyCache.handle == handle) easyCache = {};
 }
 
 std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const char* name) {
@@ -1986,7 +1986,7 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
         CopyEasyMime(handle, easy);
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
-        epoch = easyEpoch.load(std::memory_order_relaxed);
+        epoch = easyEpoch.fetch_add(1, std::memory_order_release) + 1;
     } catch (const std::bad_alloc&) {
         ForgetEasyMime(easy);
         ::curl_easy_cleanup(easy);
@@ -2051,7 +2051,7 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
         context = std::make_shared<EasyContext>();
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
-        epoch = easyEpoch.load(std::memory_order_relaxed);
+        epoch = easyEpoch.fetch_add(1, std::memory_order_release) + 1;
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
