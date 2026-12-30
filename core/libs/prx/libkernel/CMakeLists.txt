@@ -18,6 +18,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/Terminal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/Open.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/OpenFileLimit.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/File/src/PipeTransfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/SharedMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/RandomDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/HostStreams.cpp
@@ -158,6 +159,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_virtual_query_arguments PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_virtual_query_arguments PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+    add_test_executable(guest_direct_memory_errno_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectMemoryErrno.cpp)
+    target_include_directories(guest_direct_memory_errno_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_direct_memory_errno_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_direct_memory_errno_tests)
+    add_test(NAME guest_direct_memory_errno COMMAND guest_direct_memory_errno_tests)
+    set_tests_properties(guest_direct_memory_errno PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_direct_memory_errno PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_kernel_resident_fmem_export_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestKernelResidentFmemExport.cpp)
@@ -670,6 +681,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_kernel_sync_tests)
     add_test(NAME guest_kernel_sync COMMAND guest_kernel_sync_tests)
     if(WIN32)
+        target_link_libraries(guest_kernel_sync_tests PRIVATE ws2_32)
         set_tests_properties(guest_kernel_sync PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
@@ -728,6 +740,12 @@ if(BUILD_TESTING)
     set_tests_properties(guest_aio_completion_writes PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_aio_completion_writes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+    add_test(NAME guest_aio_errno COMMAND guest_aio_tests errno)
+    set_tests_properties(guest_aio_errno PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_aio_errno PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_aio_registry_tests
@@ -1393,6 +1411,19 @@ if(BUILD_TESTING)
         set_tests_properties(windows_nested_wakeable_sleep PROPERTIES TIMEOUT 10 ENVIRONMENT_MODIFICATION
             "APS5_COARSE_TIMED_WAITS=unset:;APS5_NO_SLEEP_WAKE=unset:")
     endif()
+    add_test_executable(guest_clock_instant_tests ${LIBS_INCLUDE_DIR}/tests/GuestClockInstant.cpp)
+    target_include_directories(guest_clock_instant_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_clock_instant_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_clock_instant_tests)
+    add_test(NAME guest_clock_instant COMMAND guest_clock_instant_tests)
+    add_test(NAME guest_clock_instant_scaled COMMAND guest_clock_instant_tests)
+    set_tests_properties(guest_clock_instant guest_clock_instant_scaled PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_clock_instant PROPERTIES ENVIRONMENT "APS5_TIME_SCALE=1")
+    set_tests_properties(guest_clock_instant_scaled PROPERTIES ENVIRONMENT "APS5_TIME_SCALE=0.5")
+    if(WIN32)
+        set_tests_properties(guest_clock_instant guest_clock_instant_scaled PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_clock_pause_tests ${LIBS_INCLUDE_DIR}/tests/GuestClockPause.cpp)
     target_include_directories(guest_clock_pause_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_clock_pause_tests PRIVATE libkernel libc)
@@ -1468,7 +1499,7 @@ if(BUILD_TESTING)
     target_include_directories(guest_pthread_cancel_inactive_wait_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pthread_cancel_inactive_wait_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_pthread_cancel_inactive_wait_tests)
-    foreach(waitState IN ITEMS cleanup destructor return)
+    foreach(waitState IN ITEMS cleanup destructor return disabled)
         foreach(waitMode IN ITEMS untimed timed)
             foreach(requestApi IN ITEMS sce posix)
                 set(inactiveWaitTest guest_pthread_cancel_inactive_wait_${waitState}_${waitMode}_${requestApi})
@@ -1512,22 +1543,19 @@ if(BUILD_TESTING)
     add_test(NAME guest_semaphore COMMAND guest_semaphore_tests)
     set_tests_properties(guest_semaphore PROPERTIES TIMEOUT 20)
     if(Python3_Interpreter_FOUND)
-        add_test_executable(semaphore_trace_tests
-            ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp
+        find_package(Threads REQUIRED)
+        add_library(semaphore_trace_objects OBJECT
             ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
-        target_include_directories(semaphore_trace_tests PRIVATE ${LIBS_INCLUDE_DIR})
-        find_package(Threads REQUIRED)
-        target_link_libraries(semaphore_trace_tests PRIVATE Threads::Threads libc)
+        target_include_directories(semaphore_trace_objects PUBLIC ${LIBS_INCLUDE_DIR})
+        target_link_libraries(semaphore_trace_objects PUBLIC Threads::Threads libc)
+        add_test_executable(semaphore_trace_tests ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp)
+        target_link_libraries(semaphore_trace_tests PRIVATE semaphore_trace_objects)
         add_test(NAME guest_semaphore_trace COMMAND ${Python3_EXECUTABLE}
             ${LIBS_INCLUDE_DIR}/tests/test_semaphore_trace.py $<TARGET_FILE:semaphore_trace_tests>)
         set_tests_properties(guest_semaphore_trace PROPERTIES TIMEOUT 20)
-        add_test_executable(semaphore_trace_ring_tests
-            ${LIBS_INCLUDE_DIR}/tests/SemaphoreTraceRing.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
-        target_include_directories(semaphore_trace_ring_tests PRIVATE ${LIBS_INCLUDE_DIR})
-        target_link_libraries(semaphore_trace_ring_tests PRIVATE Threads::Threads libc)
+        add_test_executable(semaphore_trace_ring_tests ${LIBS_INCLUDE_DIR}/tests/SemaphoreTraceRing.cpp)
+        target_link_libraries(semaphore_trace_ring_tests PRIVATE semaphore_trace_objects)
         add_test(NAME guest_semaphore_trace_ring COMMAND ${Python3_EXECUTABLE}
             ${LIBS_INCLUDE_DIR}/tests/test_semaphore_trace_ring.py $<TARGET_FILE:semaphore_trace_ring_tests>)
         set_tests_properties(guest_semaphore_trace_ring PROPERTIES TIMEOUT 20)
@@ -1555,6 +1583,10 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_pthread_mutex_contention PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    elseif(APPLE)
+        add_test(NAME guest_pthread_mutex_contention_guard_malloc COMMAND guest_pthread_mutex_contention_tests)
+        set_tests_properties(guest_pthread_mutex_contention_guard_malloc PROPERTIES TIMEOUT 30
+            ENVIRONMENT "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib")
     endif()
     add_test_executable(guest_sync_wakeups_tests ${LIBS_INCLUDE_DIR}/tests/GuestSyncWakeups.cpp)
     target_include_directories(guest_sync_wakeups_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -2821,9 +2853,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     set_tests_properties(guest_kqueue PROPERTIES TIMEOUT 20)
     add_test(NAME guest_kqueue_cleared_race COMMAND guest_kqueue_tests cleared-race)
     set_tests_properties(guest_kqueue_cleared_race PROPERTIES TIMEOUT 30)
+    add_test(NAME guest_kqueue_watched COMMAND guest_kqueue_tests watched)
+    set_tests_properties(guest_kqueue_watched PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_kqueue_edges COMMAND guest_kqueue_tests edges)
+    set_tests_properties(guest_kqueue_edges PROPERTIES TIMEOUT 60)
     if(WIN32)
         target_link_libraries(guest_kqueue_tests PRIVATE advapi32)
-        set_tests_properties(guest_kqueue guest_kqueue_cleared_race PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_kqueue guest_kqueue_cleared_race guest_kqueue_edges PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_socket_descriptors_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketDescriptors.cpp)

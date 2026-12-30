@@ -52,6 +52,19 @@ class Tests(unittest.TestCase):
         seed.write_bytes(b"")
         self.assertEqual(self.run_tool(cache, seed).returncode, 0)
 
+    def test_nul_cache_input_is_rejected_without_changing_the_seed(self):
+        cache, seed = self.root / "cache", self.root / "seed"
+        cache.write_bytes(b"//Test FIRST\nFIRST:INTERNAL=1\n//Test SECOND\nSECOND:INTERNAL=a\0b\n")
+        sentinel = b"existing seed\n"
+        seed.write_bytes(sentinel)
+        result = self.run_tool(cache, seed)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(f"{cache}:4", result.stderr)
+        self.assertIn("NUL byte", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(seed.read_bytes(), sentinel)
+
     def test_reports_messages_on_stdout(self):
         cache, seed = self.root / "cache", self.root / "seed"
         cache.write_text("//Have include a.h\nHAVE_A_H:INTERNAL=1\n//Have include b.h\nHAVE_B_H:INTERNAL=0\n", encoding="utf-8")
@@ -98,13 +111,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
 
-    @unittest.skipUnless(os.path.exists("/dev/null"), "requires a character device")
     def test_rejects_nonregular_seed(self):
         cache = self.root / "cache"
         cache.write_bytes(b"OPT:BOOL=ON\n")
-        result = self.run_tool(cache, "/dev/null")
+        result = self.run_tool(cache, os.devnull)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("/dev/null", result.stderr)
+        self.assertIn(os.devnull, result.stderr)
         self.assertIn("regular file", result.stderr)
         self.assertEqual(result.stdout, "")
 

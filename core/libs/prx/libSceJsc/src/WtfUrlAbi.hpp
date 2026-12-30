@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceJsc/include/WtfStringBuilderLayout.hpp"
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
 
 #include <cstddef>
@@ -27,11 +28,15 @@ inline constexpr unsigned URLSchemeEndShift = 6;
 struct StringBuilder {
     const StringImpl* string;
     const StringImpl* buffer;
-    const void* bufferCharacters;
-    bool overflowed;
+    unsigned length;
     bool shouldCrashOnOverflow;
-    std::int32_t length;
-    bool is8Bit;
+};
+
+struct LegacyStringBuilder {
+    const StringImpl* string;
+    const StringImpl* buffer;
+    const void* characters;
+    LegacyStringBuilderTail tail;
 };
 
 struct OptionalUInt16 {
@@ -66,14 +71,14 @@ static_assert(offsetof(URL, passwordEnd) == 20);
 static_assert(offsetof(URL, hostEnd) == 24);
 static_assert(offsetof(URL, pathEnd) == 32);
 static_assert(offsetof(URL, queryEnd) == 36);
-static_assert(sizeof(StringBuilder) == 40);
+static_assert(sizeof(StringBuilder) == 24);
 static_assert(offsetof(StringBuilder, string) == 0);
 static_assert(offsetof(StringBuilder, buffer) == 8);
-static_assert(offsetof(StringBuilder, bufferCharacters) == 16);
-static_assert(offsetof(StringBuilder, overflowed) == 24);
-static_assert(offsetof(StringBuilder, shouldCrashOnOverflow) == 25);
-static_assert(offsetof(StringBuilder, length) == 28);
-static_assert(offsetof(StringBuilder, is8Bit) == 32);
+static_assert(offsetof(StringBuilder, length) == 16);
+static_assert(offsetof(StringBuilder, shouldCrashOnOverflow) == 20);
+static_assert(sizeof(LegacyStringBuilder) == 40);
+static_assert(offsetof(LegacyStringBuilder, characters) == StringBuilderWordOffset);
+static_assert(offsetof(LegacyStringBuilder, tail) == LegacyStringBuilderTailOffset);
 static_assert(sizeof(OptionalUInt16) == 4);
 static_assert(offsetof(OptionalUInt16, hasValue) == 0);
 static_assert(offsetof(OptionalUInt16, value) == 2);

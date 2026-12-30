@@ -93,6 +93,13 @@ std::int32_t APS5_VABI utext_previous32From_nid_postfix(UText* text, std::int64_
 std::int64_t APS5_VABI utext_getNativeIndex_nid_postfix(const UText* text);
 void APS5_VABI utext_freeze_nid_postfix(UText* text);
 std::int64_t APS5_VABI utext_nativeLength_nid_postfix(UText* text);
+UText* APS5_VABI utext_openCharacterIterator_nid_postfix(UText* text, void* iterator, std::int32_t* status);
 std::int8_t APS5_VABI utext_hasMetaData_nid_postfix(const UText* text);
+
+}
+
+namespace Icu {
+
+UText* ShallowCloneText_nid_no_patch(UText* destination, const UText* source, std::int32_t* status);
 
 }

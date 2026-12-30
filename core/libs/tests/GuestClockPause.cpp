@@ -85,6 +85,36 @@ static void PausedTimeIsNotCounted() {
     Require(sceKernelGetProcessTime() > unbalanced);
 }
 
+static void AnEarlierInstantLeavesOutOnlyThePausesBeforeIt() {
+    constexpr std::uint64_t Tolerance = 5 * Millisecond;
+    constexpr std::chrono::milliseconds Running(20), Paused(60);
+    struct Instant {
+        Clock::time_point host;
+        std::uint64_t guest;
+    };
+    const auto mark = [] { return Instant{Clock::now(), GuestNanos()}; };
+    const auto holds = [&](const Instant& instant) {
+        const auto found = KernelGuestClockNanosAt_nid_no_patch(static_cast<std::int64_t>(RealNanos(instant.host.time_since_epoch())));
+        return found + Tolerance >= instant.guest && found <= instant.guest + Tolerance;
+    };
+    const auto beforeBoth = mark();
+    std::this_thread::sleep_for(Running);
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(Paused);
+    const auto insideFirst = mark();
+    std::this_thread::sleep_for(Paused);
+    Require(holds(beforeBoth) && holds(insideFirst));
+    KernelResumeGuestClock_nid_no_patch();
+    Require(holds(beforeBoth) && holds(insideFirst));
+    std::this_thread::sleep_for(Running);
+    const auto between = mark();
+    std::this_thread::sleep_for(Running);
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(Paused);
+    KernelResumeGuestClock_nid_no_patch();
+    Require(holds(beforeBoth) && holds(insideFirst) && holds(between) && holds(mark()));
+}
+
 static void ClockStaysMonotonicWhileToggled() {
     std::atomic<bool> stop{false};
     std::atomic<bool> backwards{false};
@@ -428,7 +458,34 @@ static void HeldSleepKeepsTheEarlyWakeLimit(TSleep sleep) {
 }
 
 template <class TSleep>
+static void CompletionEndsASleepWhileTheClockIsPaused(TSleep sleep) {
+    std::atomic<bool> returned{false};
+    wokeAfterPause.store(false);
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    KernelPauseGuestClock_nid_no_patch();
+    std::thread resumer([&] {
+        const auto limit = Clock::now() + std::chrono::seconds(5);
+        while (!returned.load() && Clock::now() < limit) std::this_thread::yield();
+        KernelResumeGuestClock_nid_no_patch();
+    });
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    const auto start = GuestNanos();
+    sleep();
+    const auto end = GuestNanos();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    returned.store(true);
+    resumer.join();
+    Require(end == start);
+    Require(!wokeAfterPause.load());
+    const auto next = GuestNanos();
+    sleep();
+    Require(GuestNanos() - next >= Millisecond);
+}
+
+template <class TSleep>
 static void ShortSleepKeepsItsCompletionsThroughAHold(TSleep sleep) {
+    CompletionEndsASleepWhileTheClockIsPaused(sleep);
     HeldSleepWithoutACompletionIsFull(sleep);
     CompletionDuringTheResumeWaitEndsTheRetry(sleep);
     HeldSleepKeepsTheEarlyWakeLimit(sleep);
@@ -604,6 +661,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     PausedTimeIsNotCounted();
+    AnEarlierInstantLeavesOutOnlyThePausesBeforeIt();
     ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();
     SleepWithoutPauseTakesRealTime();
