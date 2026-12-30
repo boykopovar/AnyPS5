@@ -2803,6 +2803,8 @@ bool FillClearColor(VkFormat format, std::uint32_t elementBytes, std::span<const
 // so the comparison with guest memory must not flush them.
 struct RefreshingTag;
 using Refreshing = HostThreadSlot<const StorageTexture*, RefreshingTag>;
+struct StoredBehindTag;
+using StoredBehind = HostThreadSlot<const std::vector<const StorageTexture*>*, StoredBehindTag>;
 
 void FlushHook(std::uint64_t address, std::size_t bytes) {
     StorageTexture::FlushPending(address, bytes);
@@ -6678,6 +6680,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     std::optional<bool> readByQueuedDraw;
     const auto held = [&](const StorageTexture* texture) {
         using AgcDriver::DriverDetail::DrawPipeline;
+        if (const auto* behind = StoredBehind::Get(); behind != nullptr && std::find(behind->begin(), behind->end(), texture) != behind->end()) return true;
         if (!readByQueuedDraw.has_value()) readByQueuedDraw = DrawPipeline::HeldReads(address, bytes);
         if (!*readByQueuedDraw) return false;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
@@ -6908,6 +6911,8 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
                 std::lock_guard lock(pending.mutex);
                 if (std::exchange(texture->dirty, false)) {
                     pending.textures.remove(texture.get());
+                    texture->holdsSlot = true;
+                    ++pending.heldSlots;
                     BumpPendingSerial();
                 }
             }
@@ -9423,7 +9428,7 @@ void StorageTexture::MarkUnitsWritten(const std::vector<bool>& units, std::optio
 }
 
 // See AdjacentGenerationEnabled above.
-std::vector<StorageTexture::Adjacent> StorageTexture::adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
+std::vector<StorageTexture::Adjacent> StorageTexture::adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock, std::span<const PendingRange> under) const {
     std::vector<Adjacent> adjacent;
     if (!AdjacentGenerationEnabled() || guestBytes == 0) return adjacent;
     constexpr std::uint64_t block = 65536;
@@ -9444,6 +9449,9 @@ std::vector<StorageTexture::Adjacent> StorageTexture::adjacentPendingUnchanged(s
         };
         for (auto* texture : pending.textures) consider(texture);
         for (auto* texture : pending.flushing) consider(texture);
+    }
+    for (const auto& [texture, layer, bytes, held] : under) {
+        if (texture->layerPending[layer] && (adjacent.empty() || adjacent.back().texture != texture || adjacent.back().layer != layer)) adjacent.push_back({texture, layer, texture->layerGeneration[layer]});
     }
     // Only a layer whose memory has not changed since its generation can be advanced: the collect
     // stamps the CPU's writes so far, and a later one lands at a newer generation either way.
@@ -10086,7 +10094,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers, std::pair<
     }));
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::newerPendingRanges(const std::vector<bool>& layers) const {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::newerPendingRanges(const std::vector<bool>& layers, std::vector<PendingRange>& under) const {
     std::vector<std::shared_ptr<StorageTexture>> others;
     {
         auto& pending = Pending();
@@ -10096,8 +10104,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::newerPendin
             if (auto alive = texture->weak_from_this().lock()) others.push_back(std::move(alive));
         }
     }
+    const auto unitOf = [](const StorageTexture& texture, std::uint64_t at) { return static_cast<std::uint32_t>(std::min<std::uint64_t>(texture.trackedLayers - 1, (at - texture.descriptor.baseAddress) / texture.trackedLayerBytes)); };
     std::vector<std::pair<std::uint64_t, std::uint64_t>> newer;
     for (const auto& other : others) {
+        bool older = false;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (!layers[layer]) continue;
@@ -10105,13 +10115,26 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::newerPendin
             const auto end = std::min(layerBegin(layer) + layerBytes(layer), other->descriptor.baseAddress + other->guestBytes);
             if (begin >= end) continue;
             for (auto unit = static_cast<std::uint32_t>((begin - other->descriptor.baseAddress) / other->trackedLayerBytes); unit < other->trackedLayers && other->layerBegin(unit) < end; ++unit) {
-                if (other->layerPending[unit] && other->layerRecorded[unit] > layerRecorded[layer]) ranges.emplace_back(std::max(begin, other->layerBegin(unit)), std::min(end, other->layerBegin(unit) + other->layerBytes(unit)));
+                if (other->layerPending[unit] && other->layerRecorded[unit] <= layerRecorded[layer]) older = true;
+                else if (other->layerPending[unit]) ranges.emplace_back(std::max(begin, other->layerBegin(unit)), std::min(end, other->layerBegin(unit) + other->layerBytes(unit)));
             }
         }
-        if (const auto area = other->drawnArea(); area.rect) ranges = other->drawnSpans(area, ranges);
+        if (ranges.empty()) continue;
+        if (const auto area = other->drawnArea(); area.rect) {
+            ranges = other->drawnSpans(area, ranges);
+        } else if (!older) {
+            const auto base = other->descriptor.baseAddress;
+            for (auto& range : ranges) range = {range.first - base, range.second - base};
+            for (const auto& range : ranges) {
+                for (const auto& [begin, end] : other->uncoveredBytes({&range, 1})) under.push_back({other, unitOf(*other, begin + base), {begin + base, end + base}, false});
+            }
+            ranges = other->coveredBytes(ranges);
+            for (auto& range : ranges) range = {range.first + base, range.second + base};
+        }
         std::erase_if(ranges, [&](const auto& range) {
-            const auto layer = std::min<std::uint64_t>(trackedLayers - 1, (range.first - descriptor.baseAddress) / trackedLayerBytes);
-            return AgcDriver::DriverDetail::DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first), other->writePosition, layerWritePosition[layer]);
+            if (!AgcDriver::DriverDetail::DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first), other->writePosition, layerWritePosition[unitOf(*this, range.first)])) return false;
+            under.push_back({other, unitOf(*other, range.first), range, true});
+            return true;
         });
         newer.insert(newer.end(), ranges.begin(), ranges.end());
     }
@@ -10375,6 +10398,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         const auto bytes = static_cast<std::size_t>(to - from);
         return !GuestMemory::Watched(from, bytes) || GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), bytes));
     };
+    const auto sharedWith = [&](const Adjacent& entry) {
+        const auto begin = entry.texture->layerBegin(entry.layer);
+        return std::pair{std::max(begin, descriptor.baseAddress), std::min(begin + entry.texture->layerBytes(entry.layer), descriptor.baseAddress + guestBytes)};
+    };
     const auto settle = [&](bool memoizedCollect) {
         if (leftPending) {
             const auto first = blockOf(std::max(firstStored, accessBlocks.first));
@@ -10425,6 +10452,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             }
         }
         refreshGeneration();
+        std::erase_if(adjacent, [&](const Adjacent& entry) {
+            const auto [begin, end] = sharedWith(entry);
+            return begin < end && !guestHolds(begin, end);
+        });
         advanceAdjacent(adjacent, now, firstBlock, lastBlock);
         if (!shadowed.empty()) markShadowed(now);
     };
@@ -10687,7 +10718,8 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
     Require(!unsavedOutsideWatch, unsavedCause);
-    const auto newer = newerPendingRanges(layers);
+    std::vector<PendingRange> under;
+    auto newer = newerPendingRanges(layers, under);
     const auto* recorder = Recorder::Active();
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         const auto bytes = static_cast<std::size_t>(layerBytes(layer));
@@ -10696,6 +10728,15 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         if (drawn.rect) skippedLayer[layer] = true;
     }
     if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::Prepared)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    std::vector<const StorageTexture*> behind;
+    for (const auto& range : under) {
+        if (!range.held) behind.push_back(range.image.get());
+    }
+    struct Later {
+        const std::vector<const StorageTexture*>* previous;
+        ~Later() { StoredBehind::Set(previous); }
+    } later{StoredBehind::Get()};
+    StoredBehind::Set(&behind);
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
     for (const auto& [begin, end] : unitRuns(unsaved)) {
@@ -10709,7 +10750,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (first < last) GuestMemory::ReadCommitted(first, std::span(original).subspan(static_cast<std::size_t>(first - descriptor.baseAddress), static_cast<std::size_t>(last - first)));
         }
     }
-    adjacent = adjacentPendingUnchanged(firstBlock, lastBlock);
     GuestRanges late;
     if (byPage) {
         constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
@@ -10720,7 +10760,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         late = storedPages(written, walked);
         dropped = dropped || outsideOf(stores, late) != stores;
     }
-    for (const auto& left : {late, newer}) {
+    const auto leave = [&](const GuestRanges& left) {
         keep = outsideOf(keep, left);
         spans = outsideOf(spans, left);
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
@@ -10728,7 +10768,23 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             const auto end = begin + layerBytes(layer);
             if (std::any_of(left.begin(), left.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
         }
+    };
+    leave(late);
+    adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
+    std::erase_if(adjacent, [&](const Adjacent& entry) {
+        const auto shared = sharedWith(entry);
+        if (shared.first >= shared.second) return false;
+        if (!outsideOf({shared}, stores).empty()) return true;
+        entry.texture->layerOriginal[entry.layer] = false;
+        entry.texture->cancelStoredSave(entry.layer);
+        return false;
+    });
+    for (const auto& range : under) {
+        const bool advances = std::any_of(adjacent.begin(), adjacent.end(), [&](const Adjacent& entry) { return entry.texture == range.image && entry.layer == range.layer; });
+        if (!advances && !(range.held && range.image->layerPending[range.layer])) newer.push_back(range.bytes);
     }
+    std::sort(newer.begin(), newer.end());
+    leave(newer);
     if (stores.empty()) {
         forgetStored();
         settle(true);

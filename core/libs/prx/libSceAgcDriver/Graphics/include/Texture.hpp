@@ -754,7 +754,13 @@ private:
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage);
     void releaseReadTraps(bool sharingPages);
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers) const;
+    struct PendingRange {
+        std::shared_ptr<StorageTexture> image;
+        std::uint32_t layer;
+        std::pair<std::uint64_t, std::uint64_t> bytes;
+        bool held;
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers, std::vector<PendingRange>& under) const;
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped);
@@ -913,7 +919,7 @@ private:
         std::uint32_t layer;
         std::uint64_t generation;
     };
-    std::vector<Adjacent> adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
+    std::vector<Adjacent> adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock, std::span<const PendingRange> under = {}) const;
     // Advances the entries' layers still at their seen generation to `now`, the generation this
     // write-back's stamps of blocks firstBlock..lastBlock are below, unless the layer's other
     // blocks were stamped since the check.
