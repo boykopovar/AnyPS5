@@ -163,6 +163,7 @@ int APS5_VABI sceMsgDialogClose(void) {
  }
  ++g_generation;
  g_hostBox = false;
+ g_choice.index = ModalDialogNoButton;
  g_status = kStatusFinished;
  return kErrOk;
 }

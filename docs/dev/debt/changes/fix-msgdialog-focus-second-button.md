@@ -6,7 +6,7 @@
 
 ## change [sceMsgDialogGetResult]
 
-- [sceMsgDialogGetResult](../../../core/libs/prx/libSceMsgDialog/Export.cpp) (libSceMsgDialog) - automatic answers use the focused button, the second for types 7 and 8 and the first otherwise. Reading a result checks the overlay without advancing the two polls for an automatic answer. The fallback, the result after the title closes a dialog and the error order have no console measurement. An unwritable non-null pointer calls `GuestFault_nid_no_patch`, since a console faults there.
+- [sceMsgDialogGetResult](../../../core/libs/prx/libSceMsgDialog/Export.cpp) (libSceMsgDialog) - automatic answers use the focused button, the second for types 7 and 8 and the first otherwise. Reading a result checks the overlay without advancing the two polls for an automatic answer. A successful `sceMsgDialogClose` returns no selection (button id 0) in the result, following [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/4788f0b108a6faaae5105f8ac88ef8e1935e2b22/src/core/libraries/system/msgdialog.cpp#L25-L31). The fallback, close result and error order have no console measurement. An unwritable non-null pointer calls `GuestFault_nid_no_patch`, since a console faults there.
 
 ## remove - the button a player picks, or that a dialog without UI picks
 

@@ -155,7 +155,7 @@ void CloseAndTerminate() {
     Require(Session() == ModalDialogState::Closed);
     Require(sceMsgDialogGetStatus() == kStatusFinished);
     Require(sceMsgDialogClose() == kErrNotRunning);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 0);
 
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing);
     UserMessage okOnly{MsgDialog::ButtonTypeOk, 0, "Saved"};
@@ -484,7 +484,7 @@ void CloseRacesAnswer() {
         MsgDialogResult result{};
         Require(sceMsgDialogGetResult(&result) == 0);
         if (closeCode == 0) {
-            Require(Session() == ModalDialogState::Closed && result.button_id == kButtonIdOk);
+            Require(Session() == ModalDialogState::Closed && result.result == 0 && result.button_id == 0);
         } else {
             Require(closeCode == kErrNotRunning && Session() == ModalDialogState::Answered &&
                     result.button_id == (expectNo ? kButtonIdNo : kButtonIdOk));

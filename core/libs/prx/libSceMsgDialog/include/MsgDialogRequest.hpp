@@ -55,7 +55,7 @@ inline bool BuildRequest(const ParsedParam& parsed, ModalDialogRequest& request)
 }
 
 inline int ButtonIdOf(std::size_t index) {
-    return static_cast<int>(index) + 1;
+    return index == ModalDialogNoButton ? 0 : static_cast<int>(index) + 1;
 }
 
 }

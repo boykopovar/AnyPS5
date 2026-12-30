@@ -124,6 +124,9 @@ void Results() {
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogClose() == ErrNotRunning, "an answered dialog could be closed before its status was read");
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
+    Require(sceMsgDialogOpen(&focusParam) == 0 && Session() == ModalDialogState::Showing, "open before title close");
+    Require(sceMsgDialogClose() == 0, "close unanswered question");
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 0, "closing an unanswered question picked the focused button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
     ModalDialogSetPresenter_nid_postfix(false);
@@ -181,7 +184,7 @@ void ClosePreservesConcurrentAnswer() {
             Require(chosen == 1 && result.button_id == MsgDialog::ButtonIdNo, "concurrent close discarded NO");
             Require(code == ErrNotRunning, "close succeeded after the answer");
         } else {
-            Require(state == ModalDialogState::Closed && code == 0 && result.button_id == MsgDialog::ButtonIdOk, "close lost to late input");
+            Require(state == ModalDialogState::Closed && code == 0 && result.result == 0 && result.button_id == 0, "close lost to late input");
         }
     }
     player.join();

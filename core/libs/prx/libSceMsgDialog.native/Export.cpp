@@ -51,13 +51,13 @@ int APS5_VABI sceMsgDialogClose(void) {
         std::size_t chosen = 0;
         const ModalDialogState state = ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog);
         g_presented = false;
-        g_status = COMMON_DIALOG_STATUS_FINISHED;
         if (state == ModalDialogState::Answered) {
             g_choice.index = chosen;
+            g_status = COMMON_DIALOG_STATUS_FINISHED;
             return COMMON_DIALOG_ERROR_NOT_RUNNING;
         }
-        return 0;
     }
+    g_choice.index = ModalDialogNoButton;
     g_status = COMMON_DIALOG_STATUS_FINISHED;
     return 0;
 }
