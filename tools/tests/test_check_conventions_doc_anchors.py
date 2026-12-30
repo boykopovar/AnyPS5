@@ -68,6 +68,19 @@ class HeadingAnchorTests(unittest.TestCase):
         self.assertEqual(feature("heading_anchors")(text),
                          {"\u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd", "cafe\u0301-menu"})
 
+    def test_underscore_emphasis_is_markup_and_other_underscores_are_text(self):
+        text = ("## _italics_ in names\n\n## __Setup__ (_draft_)\n\n## snake_case `_private_` \\_literal\\_\n\n"
+                "## [_ZN3FooE_]\n\n## [_ZN3Bar, _ZN3BazE_]\n\n## [_Guide_](guide.md)s\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"italics-in-names", "setup-draft", "snake_case-_private_-_literal_", "zn3fooe",
+                          "_zn3bar-zn3baze", "guides"})
+
+    def test_formatting_does_not_make_a_repeated_heading_different(self):
+        self.assertEqual(feature("heading_anchors")("## _Notes_\n\n## Notes\n"), {"notes", "notes-1"})
+
+    def test_code_spans_keep_link_syntax(self):
+        self.assertEqual(feature("heading_anchors")("## `[a](b)` and [`c[0]`](x.md)\n"), {"ab-and-c0"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})

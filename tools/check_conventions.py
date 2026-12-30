@@ -993,18 +993,58 @@ def links(path, text):
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)")
+
+
+def drop_underscore_emphasis(text):
+    def edge(ch):
+        return ch.isspace() or unicodedata.category(ch)[0] in "PS" or ch in "\ue000\ue001"
+
+    openers, dropped = [], set()
+    for run in re.finditer("_+", text):
+        start, end = run.span()
+        before, after = text[start - 1:start] or " ", text[end:end + 1] or " "
+        opens, closes = not after.isspace() and edge(before), not before.isspace() and edge(after)
+        both, index = opens and closes, len(openers) - 1
+        while closes and start < end and index >= 0:
+            left, right, size, opener_both = openers[index]
+            if (both or opener_both) and (size + len(run[0])) % 3 == 0 and size % 3:
+                index -= 1
+                continue
+            width = min(2, right - left, end - start)
+            dropped.update(range(right - width, right), range(start, start + width))
+            start += width
+            del openers[index:]
+            if right - width > left:
+                openers.append((left, right - width, size, opener_both))
+            else:
+                index -= 1
+        if opens and start < end:
+            openers.append((start, end, len(run[0]), both))
+    return "".join(ch for position, ch in enumerate(text) if position not in dropped)
+
+
+def heading_text(title):
+    literals = []
+
+    def literal(match):
+        literals.append(match["escaped"] or match["code"])
+        return f"\ue000{len(literals) - 1}\ue001"
+
+    title = drop_underscore_emphasis(MARKDOWN_LINK.sub(r"[\1]", HEADING_LITERAL.sub(literal, title)))
+    return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], title)
 
 
 def heading_anchors(text):
-    """The fragments GitHub gives the headings of a Markdown document: link text only, lowercase, punctuation dropped, spaces
-    turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
+    """The fragments GitHub gives the headings of a Markdown document: text without its markup, lowercase, punctuation dropped,
+    spaces turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
     underline inside code blocks are not headings."""
     code = code_lines(text)
     lines = text.split("\n")
     seen, anchors = {}, set()
 
     def record(title):
-        title = MARKDOWN_LINK.sub(r"\1", title).lower()
+        title = heading_text(title).lower()
         base = "".join("-" if ch == " " else ch for ch in title
                        if ch.isalnum() or ch in "-_ " or unicodedata.category(ch).startswith("M"))
         count = seen.get(base, 0)
