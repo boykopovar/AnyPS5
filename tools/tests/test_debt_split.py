@@ -750,6 +750,36 @@ class SplitMarkdownTests(unittest.TestCase):
                 self.assertEqual(debt_split.split("### Build\n" + entry)[1],
                                  {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
 
+    def test_empty_marker_ends_fence_at_section(self):
+        for marker in ("-   ", "-     ", "-\t"):
+            with self.subTest(marker=marker):
+                example = marker + "\n  ~~~\n  sample"
+                index, files, order = debt_split.split(f"### Build\n{example}\n### Next\n{B_STUB}\n")
+                self.assertIn(("entry", example), index)
+                self.assertEqual(order, ["Build", "Next"])
+                self.assertEqual(files, {"libSceB": {"Next": [B_STUB.replace("../../", "../../../")]}})
+
+    def test_ordered_marker_in_paragraph(self):
+        for marker in ("2.", "10)", "0."):
+            with self.subTest(marker=marker):
+                entry = f"- prose\n  {marker} ~~~ " + B_STUB[2:]
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceB": {"Build": [entry.replace("../../", "../../../")]}})
+        for prefix in ("- prose\n  1.", "- prose\n\n  2.", "- prose\n  1. first\n  2."):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(debt_split.split("### Build\n" + prefix + " ~~~ " + B_STUB[2:])[1], {})
+
+    def test_lazy_lines_keep_content_columns(self):
+        for nested in ("  - detail\n  continued", "  - detail\n    - deeper\ncontinued"):
+            with self.subTest(nested=nested):
+                entry = f"{A_STUB}\n{nested}\n\n      See [guide](BUILD.md)"
+                moved = entry.replace("../../", "../../../").replace("(BUILD.md)", "(../BUILD.md)")
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1], {"libSceA": {"Build": [moved]}})
+        example = f"\ncontinued\n    - ~~~md\n      {B_STUB}\n      ~~~"
+        entry = "-   " + A_STUB[2:]
+        self.assertEqual(debt_split.split("### Build\n" + entry + example)[1],
+                         {"libSceA": {"Build": [entry.replace("../../", "../../../") + example]}})
+
     def test_entry_fence_ends_before_the_next_section(self):
         for marker, indent in (("- ", "  "), ("-   ", "    ")):
             with self.subTest(marker=marker):
