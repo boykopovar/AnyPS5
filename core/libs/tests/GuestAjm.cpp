@@ -1958,6 +1958,30 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     const auto accepted = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
     Require(accepted.result == 0 && accepted.inputConsumed == sizeof(mono) && accepted.outputWritten == sizeof(monoPcm) && accepted.totalDecodedSamples == AAC_FRAME_SAMPLES);
     Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
+
+    std::int32_t reset[2] = {-1, -1};
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    const auto tooSmall = RunAacFrames(context, replacement, 0, AAC_STEREO, sizeof(AAC_STEREO), monoPcm.data(), sizeof(monoPcm));
+    Require(tooSmall.result == 0x10 && tooSmall.inputConsumed == 0 && tooSmall.outputWritten == 0 && tooSmall.totalDecodedSamples == 0);
+    std::fill(retried.begin(), retried.end(), -1);
+    const auto restarted = RunAacFrames(context, replacement, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(restarted.result == 0 && restarted.numFrames == AAC_FRAMES && retried == whole);
+
+    reset[0] = -1;
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    std::fill(retried.begin(), retried.end(), -1);
+    const auto repeated = RunAacFrames(context, replacement, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(repeated.result == 0 && repeated.numFrames == AAC_FRAMES && retried == whole);
+
+    reset[0] = -1;
+    RunControl(context, replacement, CONTROL_RESET, nullptr, 0, reset);
+    Require(reset[0] == 0);
+    monoPcm.fill(-1);
+    const auto smaller = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
+    Require(smaller.result == 0 && smaller.inputConsumed == sizeof(mono) && smaller.outputWritten == sizeof(monoPcm) && smaller.totalDecodedSamples == AAC_FRAME_SAMPLES);
+    Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
     Require(sceAjmInstanceDestroy(context, replacement) == 0);
 
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
