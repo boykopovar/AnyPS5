@@ -297,7 +297,10 @@ bool PolicySet::allowsNonce(Directives directives, std::u16string_view nonce) co
 }
 
 bool PolicySet::bypasses(const Address& address) const {
-    return std::ranges::any_of(bypassingSchemes, [&](const std::string& scheme) { return LowercaseAscii({scheme.data(), static_cast<unsigned>(scheme.size()), true}) == address.scheme; });
+    const bool ignoresCase = ProgramWebKitVersion() != WebKitVersion::V616;
+    return std::ranges::any_of(bypassingSchemes, [&](const std::string& scheme) {
+        return (ignoresCase ? LowercaseAscii({scheme.data(), static_cast<unsigned>(scheme.size()), true}) : scheme) == address.scheme;
+    });
 }
 
 Answer PolicySet::match(const SourceList& list, const Address& address) const {
