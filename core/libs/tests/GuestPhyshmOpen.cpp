@@ -184,6 +184,11 @@ static void RunNamed(const std::string& name) {
     FileStat readOnlyInfo{};
     Require(fstat_nid_disambig1_nid_postfix(reopened, &readOnlyInfo) == 0, "read-only reopen fstat failed");
     if (HostStoresPermissions(reopened)) Require((readOnlyInfo.st_mode & 0777) == 0400, "read-only create reopen changed the mode");
+#ifdef _WIN32
+    Require(File::SetSharedMemoryMode_nid_no_patch(reopened, 0600) == 0, "restoring read-only permissions failed");
+#else
+    Require(::fchmod(reopened, 0600) == 0, "restoring read-only permissions failed");
+#endif
     Require(close_nid_postfix(reopened) == 0, "read-only reopen close failed");
     Require(physhm_unlink_nid_postfix(readOnlyName.c_str()) == 0, "read-only unlink failed");
     const std::string rejectedName = name + "-rejected";
