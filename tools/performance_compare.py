@@ -309,6 +309,7 @@ def load_frame_intervals(path):
     if not stripped:
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
+    replay = False
     parsed_whole_json = False
     if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
@@ -330,6 +331,7 @@ def load_frame_intervals(path):
                             raw_values = field
                         elif key == "frame_ms" and isinstance(field, dict) and isinstance(field.get("each"), list):
                             raw_values = field["each"]
+                            replay = True
                         elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(field, bool) and isinstance(field, (int, float)):
                             raw_values = [field]
                         else:
@@ -381,8 +383,9 @@ def load_frame_intervals(path):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{path}: interval[{index}] must be a number")
         val = float(value)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"{path}: interval[{index}] must be finite and positive")
+        if not math.isfinite(val) or val < 0 or (val == 0 and not replay):
+            bound = "non-negative" if replay else "positive"
+            raise ValueError(f"{path}: interval[{index}] must be finite and {bound}")
         intervals.append(val)
     return intervals
 
@@ -393,8 +396,8 @@ def summarize_frame_intervals(intervals_ms):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"interval[{index}] must be a number")
         val = float(value)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"interval[{index}] must be finite and positive")
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"interval[{index}] must be finite and non-negative")
         values.append(val)
     if not values:
         raise ValueError("intervals_ms must not be empty")
@@ -422,12 +425,12 @@ def summarize_frame_intervals(intervals_ms):
         "p99_ms": pct(99.0),
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
-        "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_fps": 1000.0 / slowest_mean_ms if slowest_mean_ms else None,
         "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
-        "hitches_50ms_per_min": hitches_50ms / minutes,
-        "hitches_100ms_per_min": hitches_100ms / minutes,
+        "hitches_50ms_per_min": hitches_50ms / minutes if minutes else None,
+        "hitches_100ms_per_min": hitches_100ms / minutes if minutes else None,
     }
 
 
