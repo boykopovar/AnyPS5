@@ -23,6 +23,7 @@ struct CompiledVariant {
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
     std::optional<bool> atomicLockTable;
+    SpirvContentHash finalStepInput;
 };
 
 }

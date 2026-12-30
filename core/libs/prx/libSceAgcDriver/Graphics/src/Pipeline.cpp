@@ -2223,6 +2223,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     }
     const auto hash = hashKey(key);
     const bool tracesUse = traced && !deferredBuildWorker && !buildingRequest;
+    const bool replaying = PipelineJournalReplaying();
     PipelineIdText residentId{};
     bool unrecorded = false;
     // The store's entry of the key, or nullptr with `found` telling a miss (the key is new) from a
@@ -2244,7 +2245,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
                 it->firstUseTraced = true;
                 residentId = it->id;
             }
-            if (!buildingRequest && it->unrecorded) {
+            if (!buildingRequest && !replaying && it->unrecorded) {
                 it->unrecorded = false;
                 unrecorded = true;
             }
@@ -2254,7 +2255,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         return nullptr;
     };
     const auto record = [&] {
-        if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+        if (PipelineJournalEnabled() && !replaying && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     };
     std::shared_ptr<Pipeline> resident;
     const auto serveResident = [&] {
@@ -2361,7 +2362,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     }
     if (traced) traceUse(nullptr, "store miss", since(started));
     const auto createdId = PipelineIdsTraced() ? recipeId() : PipelineIdText{};
-    const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
         if (buildingRequest && store.retired.contains(context.device)) {
@@ -2405,10 +2405,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         }
         settle(PipelineStoreDisposition::Created, pipeline);
         if (replaying) {
-            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId, false, buildingRequest});
+            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId, false, buildingRequest || replaying});
             store.index[hash] = store.entries.begin();
         } else {
-            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId, false, buildingRequest});
+            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId, false, buildingRequest || replaying});
             store.index[hash] = std::prev(store.entries.end());
         }
         while (store.entries.size() > storeBound(store)) {

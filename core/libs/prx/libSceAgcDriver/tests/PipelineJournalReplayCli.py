@@ -73,18 +73,22 @@ def check_cache_lifecycle(tool, fixture, work):
         return 77
     probe.check_returncode()
     fields, = (line.split()[2:] for line in probe.stdout.splitlines() if line.startswith("journal fixture "))
-    abi, source, fingerprint = map(int, fields)
+    abi, source, fingerprint, journal_format = map(int, fields)
     source_path = work / "input.journal"
     root = work / "cache"
     command = [tool, source_path, root, "0", "0", "1"]
     magic = 0x4C4A5041
-    unsupported_format = 0
-    header = struct.pack("=4I2Q", magic, unsupported_format, abi, 0, source, fingerprint)
-    wrong_device = struct.pack("=4I2Q", magic, unsupported_format, abi, 0, source, fingerprint ^ 1)
+    header = struct.pack("=4I2Q", magic, journal_format, abi, 0, source, fingerprint)
+    wrong_format = struct.pack("=4I2Q", magic, journal_format - 1, abi, 0, source, fingerprint)
+    wrong_source = struct.pack("=4I2Q", magic, journal_format, abi, 0, source ^ 1, fingerprint)
+    wrong_device = struct.pack("=4I2Q", magic, journal_format, abi, 0, source, fingerprint ^ 1)
 
-    source_path.write_bytes(wrong_device)
-    reject(run(command, work, env=env), 1, "journal device fingerprint mismatch")
-    require(not root.exists(), "fingerprint failure left the private cache behind")
+    for journal_header, message in ((wrong_format, "journal format mismatch"),
+                                    (wrong_source, "journal source version mismatch"),
+                                    (wrong_device, "journal device fingerprint mismatch")):
+        source_path.write_bytes(journal_header)
+        reject(run(command, work, env=env), 1, message)
+        require(not root.exists(), f"a refused journal ({message}) left the private cache behind")
 
     if sys.platform == "linux":
         with source_path.open("wb") as source_file:
@@ -107,11 +111,18 @@ def check_cache_lifecycle(tool, fixture, work):
     summary, = (json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"ok":'))
     require(summary["ok"] is True and summary["compute"] == 1 and summary["graphics"] == 0,
             f"expected one replayed compute pipeline, got {summary}")
-    require(summary["loaded_recipes"] == 1 and summary["loaded_modules"] == 1,
-            f"expected one recipe and its shader module, got {summary}")
+    require(summary["loaded_recipes"] == 1 and summary["loaded_modules"] == 1 and summary["carried_recipes"] == 0,
+            f"expected one recipe and its shader module from this front end, got {summary}")
     staged, = success_root.rglob("pipelines*.journal")
     require(staged.read_bytes() == original and journal.read_bytes() == original,
             "successful replay changed the journal contents")
+
+    other_front_root = work / "other-front-cache"
+    result = run([tool, producer_root / "other-front.journal", other_front_root, "0", "1", "1"], work, env=env)
+    result.check_returncode()
+    summary, = (json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"ok":'))
+    require(summary["ok"] is True and summary["compute"] == 1 and summary["loaded_recipes"] == 1 and summary["carried_recipes"] == 1,
+            f"expected a journal of another front end to replay its pipeline, counted as carried, got {summary}")
     return 0
 
 

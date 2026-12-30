@@ -37,7 +37,7 @@ inline constexpr std::uint32_t PipelineInputsMinimumFormat = 3u;
 inline constexpr std::uint32_t PipelineInputsRecordVersion = 1u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
 
-inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineJournalFileFormat;
+inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineRecipeFormat;
 
 enum class PipelineInputKind : std::uint32_t {
     Request = 1,

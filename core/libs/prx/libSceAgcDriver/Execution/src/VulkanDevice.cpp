@@ -768,6 +768,7 @@ struct ComputePipelineObjects {
     bool pushConstants = false;
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
+    std::atomic<bool> replayed{false};
     ~ComputePipelineObjects() {
         for (const auto& [base, split] : splitPipelines) destroyPipeline(device, split, nullptr);
         if (pipeline != VK_NULL_HANDLE) destroyPipeline(device, pipeline, nullptr);
@@ -782,6 +783,10 @@ struct ComputePipelineKey {
     auto operator<=>(const ComputePipelineKey&) const = default;
     static ComputePipelineKey Of(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return {Graphics::DescribedPipelineIdentity(shader), pushConstants}; }
 };
+
+void ConfirmReplayedPipeline(ComputePipelineObjects& objects, const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+    if (objects.replayed.exchange(false, std::memory_order_relaxed) && Graphics::PipelineJournalEnabled()) Graphics::RecordComputePipeline(shader, pushConstants);
+}
 
 namespace {
 
@@ -3518,7 +3523,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
 #endif
             const bool cached = !ShaderRecompiler::ShaderCacheDirectory().empty();
             const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions,
-                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion,
+                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::FinalStepVersion ^ ShaderRecompiler::ShaderDiskCache::Generated::FrontVersion,
                      cached ? std::optional(ShaderRecompiler::ShaderDiskCache::SourceVersion()) : std::nullopt});
             std::fwrite(manifest.data(), 1, manifest.size(), stderr);
         } catch (const std::exception& error) {
@@ -3642,7 +3647,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         probeDevice.driverId = static_cast<std::uint32_t>(state->driverId);
         probeDevice.subgroupSize = state->subgroup.subgroupSize;
         probeDevice.subgroupControlBarriers = state->subgroupControlBarriers;
-        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::BuildVersion();
         probeDevice.probeSourceVersion = StartupProbeSourceVersion();
         std::copy_n(state->properties.pipelineCacheUUID, probeDevice.pipelineCacheUuid.size(), probeDevice.pipelineCacheUuid.begin());
         probeDevice.deviceName = state->properties.deviceName;
@@ -4148,6 +4153,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
     std::exception_ptr error;
     try {
         objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
+        objects->replayed.store(true, std::memory_order_relaxed);
     } catch (...) {
         error = std::current_exception();
     }
@@ -8481,6 +8487,10 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
 std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
+    const auto used = [&](std::shared_ptr<ComputePipelineObjects> objects) {
+        if (objects != nullptr && !buildingAhead && !state->probingFloatControls) ConfirmReplayedPipeline(*objects, shader, pushStages != 0);
+        return objects;
+    };
     while (!pipelineKey.identity.Empty()) {
         State::PendingComputeBuild other;
         std::shared_ptr<ComputePipelineObjects> resident;
@@ -8497,16 +8507,16 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
-        if (resident != nullptr) return resident;
+        if (resident != nullptr) return used(std::move(resident));
         if (create) break;
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
         const PipelineBuildClockPause pause(!state->probingFloatControls);
         const CompileBudget::Idle slot;
         const CompileMemory::Idle idle;
         const HostStall::Scope stall(!buildingAhead);
-        if (buildingAhead || !other.background) return other.result.get();
+        if (buildingAhead || !other.background) return used(other.result.get());
         try {
-            return other.result.get();
+            return used(other.result.get());
         } catch (...) {
             computePipelinesBackgroundFallbacks.fetch_add(1, std::memory_order_relaxed);
         }
@@ -8584,6 +8594,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
     }
+    if (objects != nullptr && !state->probingFloatControls) ConfirmReplayedPipeline(*objects, shader, pushStages != 0);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& d = Dispatches();
     DispatchTimer timer(profile, arguments != 0, shader.spirv.size(), programAddress);

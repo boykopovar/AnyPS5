@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -31,6 +32,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <zstd.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -59,9 +61,33 @@ static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfigurat
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
 #endif
 
+struct AnyField {
+    template<typename TField>
+    operator TField() const;
+};
+
+template<typename TStruct, std::size_t... Index>
+constexpr bool bracedWith(std::index_sequence<Index...>) {
+    return requires { TStruct{(static_cast<void>(Index), AnyField{})...}; };
+}
+
+template<typename TStruct, std::size_t Count = 0>
+constexpr std::size_t fieldCount() {
+    if constexpr (bracedWith<TStruct>(std::make_index_sequence<Count + 1>{})) {
+        return fieldCount<TStruct, Count + 1>();
+    } else {
+        return Count;
+    }
+}
+
+static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 45, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::ShaderInvocation>() == 15, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 32, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
+static_assert(PipelineRecipeFormat == 23u && PipelineJournalFileFormat == 24u, "journal records store a recipe without its version: raise PipelineJournalFileFormat with PipelineRecipeFormat");
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -424,6 +450,130 @@ bool decodeRecipe(Reader& reader, GraphicsPipelineRecipe& recipe) {
     return reader.Done();
 }
 
+void encodeFlags(Writer& writer, const ShaderRecompiler::ElementFlags& flags) {
+    writer.U64(flags.size());
+    for (const bool flag : flags) writer.Bool(flag);
+}
+
+void decodeFlags(Reader& reader, ShaderRecompiler::ElementFlags& flags) {
+    const auto count = reader.U64();
+    if (!reader.Ok() || count > (1u << 20u)) {
+        reader.Fail();
+        return;
+    }
+    for (std::uint64_t index = 0; index < count && reader.Ok(); ++index) flags.push_back(reader.Bool());
+}
+
+void encodeStage(Writer& writer, const ShaderRecompiler::RecompileResult& result) {
+    writer.U32(result.runtimeAbiVersion);
+    writer.Raws(std::span<const std::uint32_t>(result.spirv.Words()));
+    writer.U64(result.specialization.size());
+    for (const auto& constant : result.specialization) {
+        writer.U32(constant.id);
+        writer.U32(constant.value);
+    }
+    writer.U32(result.hostSubgroupSize);
+    writer.Bool(result.fullSubgroups);
+    writer.Bool(result.functionLdsBuffer);
+    writer.Bool(result.meshWindowBuffer);
+    writer.U32(result.splitStateLanes);
+    writer.U32(result.scratchPoolSlotDwords);
+    writer.U32(result.workgroupMemoryDwords);
+    writer.Bool(result.bindlessHeap);
+    writer.U64(result.pushConstants.size());
+    writer.Bool(result.readsDepthRemapPush);
+    writer.Raws(std::span<const std::uint32_t>(result.stencilReferences));
+    writer.Bool(result.bdaWrites);
+    writer.U64(result.fragmentParameters.size());
+    for (const auto& parameter : result.fragmentParameters) {
+        for (const bool flag : {parameter.flat, parameter.perVertex, parameter.custom, parameter.flatP10, parameter.vertexOrder, parameter.flatP20}) writer.Bool(flag);
+    }
+    writer.U64(result.bindings.size());
+    for (const auto& binding : result.bindings) {
+        writer.U32(static_cast<std::uint32_t>(binding.kind));
+        writer.U32(static_cast<std::uint32_t>(binding.role));
+        writer.U32(binding.descriptorSet);
+        writer.U32(binding.binding);
+        writer.U32(binding.count);
+        encodeFlags(writer, binding.imageWritten);
+        encodeFlags(writer, binding.bufferWritten);
+    }
+}
+
+bool decodeStage(std::span<const std::byte> bytes, ShaderRecompiler::RecompileResult& result) {
+    Reader reader(bytes);
+    result = ShaderRecompiler::RecompileResult{};
+    result.runtimeAbiVersion = reader.U32();
+    std::vector<std::uint32_t> words;
+    reader.Raws(words, std::numeric_limits<std::uint32_t>::max());
+    result.spirv = std::move(words);
+    const auto constants = reader.U64();
+    if (!reader.Ok() || constants > 4096u) return false;
+    for (std::uint64_t index = 0; index < constants; ++index) {
+        const auto id = reader.U32();
+        const auto value = reader.U32();
+        result.specialization.push_back({id, value});
+    }
+    result.hostSubgroupSize = reader.U32();
+    result.fullSubgroups = reader.Bool();
+    result.functionLdsBuffer = reader.Bool();
+    result.meshWindowBuffer = reader.Bool();
+    result.splitStateLanes = reader.U32();
+    result.scratchPoolSlotDwords = reader.U32();
+    result.workgroupMemoryDwords = reader.U32();
+    result.bindlessHeap = reader.Bool();
+    const auto pushBytes = reader.U64();
+    if (!reader.Ok() || pushBytes > 65536u) return false;
+    result.pushConstants.resize(static_cast<std::size_t>(pushBytes));
+    result.readsDepthRemapPush = reader.Bool();
+    reader.Raws(result.stencilReferences, 65536u);
+    result.bdaWrites = reader.Bool();
+    const auto parameters = reader.U64();
+    if (!reader.Ok() || parameters > 4096u) return false;
+    for (std::uint64_t index = 0; index < parameters; ++index) {
+        auto& parameter = result.fragmentParameters.emplace_back();
+        for (bool* flag : {&parameter.flat, &parameter.perVertex, &parameter.custom, &parameter.flatP10, &parameter.vertexOrder, &parameter.flatP20}) *flag = reader.Bool();
+    }
+    const auto bindings = reader.U64();
+    if (!reader.Ok() || bindings > 4096u) return false;
+    for (std::uint64_t index = 0; index < bindings && reader.Ok(); ++index) {
+        auto& binding = result.bindings.emplace_back();
+        binding.kind = static_cast<ShaderRecompiler::DescriptorKind>(reader.U32());
+        binding.role = static_cast<ShaderRecompiler::DescriptorRole>(reader.U32());
+        binding.descriptorSet = reader.U32();
+        binding.binding = reader.U32();
+        binding.count = reader.U32();
+        decodeFlags(reader, binding.imageWritten);
+        decodeFlags(reader, binding.bufferWritten);
+    }
+    return reader.Done() && result.runtimeAbiVersion == ShaderRecompiler::RuntimeAbi::Version;
+}
+
+std::uint64_t journalVersion() {
+    return ShaderRecompiler::ShaderDiskCache::SourceVersion();
+}
+
+FileHeader currentHeader(std::uint64_t device, std::uint32_t generation) {
+    return {FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, generation, journalVersion(), device};
+}
+
+bool isCurrentHeader(const FileHeader& header, std::uint64_t device) {
+    const auto current = currentHeader(device, header.generation);
+    return header.magic == current.magic && header.format == current.format && header.runtimeAbi == current.runtimeAbi && header.sourceVersion == current.sourceVersion && header.device == current.device;
+}
+
+constexpr std::size_t FrontTagBytes = sizeof(std::uint64_t);
+
+std::span<const std::byte> recipeBytes(std::span<const std::byte> payload) {
+    return payload.size() < FrontTagBytes ? std::span<const std::byte>{} : payload.first(payload.size() - FrontTagBytes);
+}
+
+std::uint64_t frontTag(std::span<const std::byte> payload) {
+    std::uint64_t tag = 0;
+    if (payload.size() >= FrontTagBytes) std::memcpy(&tag, payload.data() + payload.size() - FrontTagBytes, sizeof(tag));
+    return tag;
+}
+
 std::uint64_t padded(std::uint64_t bytes) {
     return (bytes + RecordAlignment - 1u) / RecordAlignment * RecordAlignment;
 }
@@ -563,7 +713,7 @@ struct LoadedModule {
     std::uint32_t moduleBytes = 0;
 };
 
-constexpr std::size_t ModuleHeaderBytes = 24u;
+constexpr std::size_t ModuleHeaderBytes = 32u;
 
 bool expandModule(std::span<const std::byte> payload, std::vector<std::byte>& module) {
     if (payload.size() < ModuleHeaderBytes) return false;
@@ -581,6 +731,8 @@ struct LoadedEntry {
     GraphicsPipelineRecipe graphics;
     ShaderRecompiler::PipelineIdentity compute;
     bool pushConstants = false;
+    std::uint64_t recipe = 0;
+    bool carried = false;
 };
 
 struct LoadedJournal {
@@ -588,7 +740,7 @@ struct LoadedJournal {
     std::map<ShaderRecompiler::PipelineIdentity, LoadedModule> modules;
     std::vector<LoadedEntry> entries;
     std::set<ShaderRecompiler::PipelineIdentity> indexModules;
-    std::set<std::uint64_t> indexRecords;
+    std::map<std::uint64_t, std::uint64_t> indexRecipes;
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
     std::uint64_t dropped = 0;
@@ -605,6 +757,8 @@ struct RecordSpan {
     std::uint64_t bytes = 0;
     std::uint32_t kind = 0;
     std::uint64_t hash = 0;
+    std::uint64_t recipe = 0;
+    std::uint64_t front = 0;
     ShaderRecompiler::PipelineIdentity identity{};
     std::vector<ShaderRecompiler::PipelineIdentity> needs;
     bool decodable = false;
@@ -668,7 +822,7 @@ bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::span<
     constexpr std::uint64_t MaxGraphicsBytes = 16u * 1024u * 1024u;
     PayloadHash hasher(record.payloadBytes);
     std::array<std::byte, 64u * 1024u> chunk{};
-    const bool capture = graphics != nullptr && record.kind == GraphicsRecord && record.payloadBytes <= MaxGraphicsBytes;
+    const bool capture = graphics != nullptr && record.kind != ModuleRecord && record.payloadBytes <= MaxGraphicsBytes;
     if (capture) graphics->resize(static_cast<std::size_t>(record.payloadBytes));
     std::size_t copied = 0;
     std::uint64_t left = record.payloadBytes;
@@ -698,8 +852,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
-    if (header.magic != FileMagic || header.format != PipelineJournalFileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
-        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
+    if (!isCurrentHeader(header, device)) return false;
     scan.headerValid = true;
     auto cursor = padded(sizeof(FileHeader));
     while (cursor + sizeof(RecordHeader) <= fileSize) {
@@ -712,7 +865,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
         if (record.payloadBytes > fileSize - payloadOffset) break;
         const auto end = padded(payloadOffset + record.payloadBytes);
         if (end > fileSize) break;
-        std::array<std::byte, 20> prefix{};
+        std::array<std::byte, ModuleHeaderBytes> prefix{};
         std::vector<std::byte> graphics;
         std::uint64_t hash = 0;
         if (!readSpanPayload(file, record, prefix, &graphics, hash) || hash != record.payloadHash) break;
@@ -722,21 +875,26 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
         span.kind = record.kind;
         span.hash = record.payloadHash;
         if (record.kind == ModuleRecord) {
-            if (record.payloadBytes < 20u) break;
+            if (record.payloadBytes < ModuleHeaderBytes) break;
             std::memcpy(&span.identity.low, prefix.data(), sizeof(span.identity.low));
             std::memcpy(&span.identity.high, prefix.data() + 8, sizeof(span.identity.high));
-        } else if (record.kind == ComputeRecord) {
-            if (record.payloadBytes >= 16u) {
-                std::memcpy(&span.identity.low, prefix.data(), sizeof(span.identity.low));
-                std::memcpy(&span.identity.high, prefix.data() + 8, sizeof(span.identity.high));
-                span.needs.push_back(span.identity);
-                span.decodable = true;
-            }
-        } else {
-            GraphicsPipelineRecipe recipe;
-            if (!graphics.empty() && DecodeGraphicsPipelineRecipe(graphics, recipe)) {
-                for (const auto& stage : recipe.stages) span.needs.push_back(stage.identity);
-                span.decodable = true;
+        } else if (!graphics.empty()) {
+            const auto recipe = recipeBytes(graphics);
+            span.recipe = ShaderRecompiler::HashBytes(recipe);
+            span.front = frontTag(graphics);
+            if (record.kind == ComputeRecord) {
+                if (recipe.size() >= 16u) {
+                    std::memcpy(&span.identity.low, recipe.data(), sizeof(span.identity.low));
+                    std::memcpy(&span.identity.high, recipe.data() + 8, sizeof(span.identity.high));
+                    span.needs.push_back(span.identity);
+                    span.decodable = true;
+                }
+            } else {
+                GraphicsPipelineRecipe decoded;
+                if (DecodeGraphicsPipelineRecipe(recipe, decoded)) {
+                    for (const auto& stage : decoded.stages) span.needs.push_back(stage.identity);
+                    span.decodable = true;
+                }
             }
         }
         scan.spans.push_back(std::move(span));
@@ -813,26 +971,29 @@ public:
             auto file = std::make_shared<const JournalFile>(path);
             read = file->Open() && parse(*file, loaded, true);
             if (read) loaded.file = std::move(file);
-        }
-        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-        {
             std::lock_guard lock(mutex);
             std::error_code error;
-            if (!indexed && (read || !std::filesystem::exists(path, error))) {
+            if (read || (!indexed && !std::filesystem::exists(path, error))) {
                 indexed = true;
                 validBytes = loaded.validBytes;
                 headerValid = loaded.headerValid;
                 generation = loaded.generation;
                 writtenModules = loaded.indexModules;
-                writtenRecords = loaded.indexRecords;
+                writtenRecipes = loaded.indexRecipes;
             }
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        const auto carried = static_cast<std::size_t>(std::ranges::count_if(loaded.entries, &LoadedEntry::carried));
+        {
+            std::lock_guard lock(mutex);
             counters.loadedRecipes.store(loaded.entries.size(), std::memory_order_relaxed);
             counters.loadedModules.store(loaded.modules.size(), std::memory_order_relaxed);
             counters.loadedBytes.store(loaded.bytes, std::memory_order_relaxed);
             counters.droppedRecords.store(loaded.dropped, std::memory_order_relaxed);
+            counters.carriedRecipes.store(carried, std::memory_order_relaxed);
             loadMs.store(ms, std::memory_order_relaxed);
         }
-        if (loaded.bytes != 0 || loaded.dropped != 0) std::fprintf(stderr, "[pipeline-journal] loaded %zu pipelines and %zu modules (%.1f MiB) from %s in %.0f ms%s\n", loaded.entries.size(), loaded.modules.size(), static_cast<double>(loaded.bytes) / (1024.0 * 1024.0), path.string().c_str(), ms, !loaded.headerValid ? "; written by another build or device, starting over" : loaded.dropped != 0 ? "; the file's tail was unreadable and is dropped" : "");
+        if (loaded.bytes != 0 || loaded.dropped != 0) std::fprintf(stderr, "[pipeline-journal] loaded %zu pipelines (%zu last used under another translator front end) and %zu modules (%.1f MiB) from %s in %.0f ms%s\n", loaded.entries.size(), carried, loaded.modules.size(), static_cast<double>(loaded.bytes) / (1024.0 * 1024.0), path.string().c_str(), ms, !loaded.headerValid ? "; written by another build or device, starting over" : loaded.dropped != 0 ? "; the file's tail was unreadable and is dropped" : "");
         return loaded;
     }
 
@@ -846,6 +1007,7 @@ public:
         }
         Writer writer(pending.payload);
         encodeRecipe(writer, recipe);
+        writer.U64(ShaderRecompiler::ShaderDiskCache::FrontVersion());
         enqueue(std::move(pending));
     }
 
@@ -860,6 +1022,7 @@ public:
         writer.U64(identity.low);
         writer.U64(identity.high);
         writer.Bool(pushConstants);
+        writer.U64(ShaderRecompiler::ShaderDiskCache::FrontVersion());
         enqueue(std::move(pending));
     }
 
@@ -882,7 +1045,9 @@ public:
 
     void Flush() {
         std::unique_lock lock(mutex);
-        idle.wait(lock, [&] { return queue.empty() && !writing; });
+        flushing = true;
+        wake.notify_one();
+        idle.wait(lock, [&] { return queue.empty() && !writing && !flushing; });
     }
 
     PipelineJournalCounters Totals() const {
@@ -891,6 +1056,7 @@ public:
         totals.loadedModules = counters.loadedModules.load(std::memory_order_relaxed);
         totals.loadedBytes = counters.loadedBytes.load(std::memory_order_relaxed);
         totals.droppedRecords = counters.droppedRecords.load(std::memory_order_relaxed);
+        totals.carriedRecipes = counters.carriedRecipes.load(std::memory_order_relaxed);
         totals.loadMs = loadMs.load(std::memory_order_relaxed);
         totals.recordedGraphics = counters.recordedGraphics.load(std::memory_order_relaxed);
         totals.recordedCompute = counters.recordedCompute.load(std::memory_order_relaxed);
@@ -903,7 +1069,7 @@ public:
     }
 
     struct Counters {
-        std::atomic<std::uint64_t> loadedRecipes{0}, loadedModules{0}, loadedBytes{0}, droppedRecords{0};
+        std::atomic<std::uint64_t> loadedRecipes{0}, loadedModules{0}, loadedBytes{0}, droppedRecords{0}, carriedRecipes{0};
         std::atomic<std::uint64_t> recordedGraphics{0}, recordedCompute{0}, recordedModules{0}, writtenBytes{0}, writeFailures{0};
         std::atomic<std::uint64_t> evictedRecords{0}, evictedBytes{0};
     };
@@ -921,7 +1087,11 @@ private:
         std::vector<std::byte> payload;
         std::function<void()> input;
         std::size_t inputBytes = 0;
+        bool retried = false;
     };
+
+    static constexpr std::size_t MaxBacklog = 1024;
+    static constexpr std::chrono::seconds RetryDelay{2};
 
     static std::atomic<Journal*>& created() {
         static std::atomic<Journal*> pointer{nullptr};
@@ -961,7 +1131,7 @@ private:
         if (size >= sizeof(FileHeader)) {
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
-            header = fileHeader.magic == FileMagic && fileHeader.format == PipelineJournalFileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            header = isCurrentHeader(fileHeader, device.load(std::memory_order_relaxed));
             loaded.generation = fileHeader.generation;
         }
         if (header) {
@@ -991,7 +1161,7 @@ private:
                     if (decode && !loaded.indexModules.contains(identity)) {
                         ShaderRecompiler::RecompileResult result;
                         std::vector<std::byte> module;
-                        decoded = validStage && expandModule(payload, module) && ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
+                        decoded = validStage && expandModule(payload, module) && decodeStage(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
                         if (decoded) loaded.modules.emplace(identity, LoadedModule{static_cast<ShaderRecompiler::ShaderStage>(stage), payloadOffset, record.payloadBytes, record.payloadHash, static_cast<std::uint32_t>(module.size())});
                         else ++dropped;
                     }
@@ -1006,15 +1176,18 @@ private:
                         spans->push_back(std::move(span));
                     }
                 } else if (record.kind == GraphicsRecord || record.kind == ComputeRecord) {
-                    if (decode && !loaded.indexRecords.contains(record.payloadHash)) {
+                    const auto recipe = recipeBytes(payload);
+                    if (decode) {
                         LoadedEntry entry{};
                         entry.kind = record.kind;
+                        entry.recipe = ShaderRecompiler::HashBytes(recipe);
+                        entry.carried = frontTag(payload) != ShaderRecompiler::ShaderDiskCache::FrontVersion();
                         bool decoded = false;
                         if (record.kind == GraphicsRecord) {
-                            Reader reader(payload);
+                            Reader reader(recipe);
                             decoded = decodeRecipe(reader, entry.graphics);
                         } else {
-                            Reader reader(payload);
+                            Reader reader(recipe);
                             entry.compute.low = reader.U64();
                             entry.compute.high = reader.U64();
                             entry.pushConstants = reader.Bool();
@@ -1023,24 +1196,27 @@ private:
                         if (decoded) loaded.entries.push_back(std::move(entry));
                         else ++dropped;
                     }
-                    loaded.indexRecords.insert(record.payloadHash);
+                    if (frontTag(payload) != ShaderRecompiler::ShaderDiskCache::FrontVersion()) loaded.indexRecipes.clear();
+                    loaded.indexRecipes[ShaderRecompiler::HashBytes(recipe)] = record.payloadHash;
                     if (spans != nullptr) {
                         RecordSpan span;
                         span.offset = cursor;
                         span.bytes = end - cursor;
                         span.kind = record.kind;
                         span.hash = record.payloadHash;
+                        span.recipe = ShaderRecompiler::HashBytes(recipe);
+                        span.front = frontTag(payload);
                         if (record.kind == ComputeRecord) {
-                            if (payload.size() >= 16u) {
-                                std::memcpy(&span.identity.low, payload.data(), sizeof(span.identity.low));
-                                std::memcpy(&span.identity.high, payload.data() + 8, sizeof(span.identity.high));
+                            if (recipe.size() >= 16u) {
+                                std::memcpy(&span.identity.low, recipe.data(), sizeof(span.identity.low));
+                                std::memcpy(&span.identity.high, recipe.data() + 8, sizeof(span.identity.high));
                                 span.needs.push_back(span.identity);
                                 span.decodable = true;
                             }
                         } else {
-                            GraphicsPipelineRecipe recipe;
-                            if (DecodeGraphicsPipelineRecipe(payload, recipe)) {
-                                for (const auto& stage : recipe.stages) span.needs.push_back(stage.identity);
+                            GraphicsPipelineRecipe decodedRecipe;
+                            if (DecodeGraphicsPipelineRecipe(recipe, decodedRecipe)) {
+                                for (const auto& stage : decodedRecipe.stages) span.needs.push_back(stage.identity);
                                 span.decodable = true;
                             }
                         }
@@ -1054,6 +1230,15 @@ private:
             }
         }
         if (valid < size) ++dropped;
+        if (decode) {
+            std::set<std::uint64_t> newer;
+            std::vector<LoadedEntry> latest;
+            for (auto entry = loaded.entries.rbegin(); entry != loaded.entries.rend(); ++entry) {
+                if (newer.insert(entry->recipe).second) latest.push_back(std::move(*entry));
+            }
+            std::ranges::reverse(latest);
+            loaded.entries = std::move(latest);
+        }
         loaded.validBytes = valid;
         loaded.bytes = size;
         loaded.dropped = dropped;
@@ -1080,7 +1265,7 @@ private:
         headerValid = index.headerValid;
         generation = index.generation;
         writtenModules = std::move(index.indexModules);
-        writtenRecords = std::move(index.indexRecords);
+        writtenRecipes = std::move(index.indexRecipes);
         return true;
     }
 
@@ -1107,38 +1292,69 @@ private:
 
     void run() {
         for (;;) {
-            Pending pending;
+            std::optional<Pending> pending;
+            bool drain = false;
             {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [&] { return !queue.empty(); });
-                pending = std::move(queue.front());
-                queue.pop_front();
+                const auto arrived = [&] { return !queue.empty() || flushing; };
+                if (backlog.empty()) wake.wait(lock, arrived);
+                else wake.wait_until(lock, retryAt, arrived);
+                if (!queue.empty()) {
+                    pending = std::move(queue.front());
+                    queue.pop_front();
+                } else {
+                    drain = std::exchange(flushing, false);
+                }
                 writing = true;
             }
-            try {
-                if (pending.input) {
-                    if (Enabled()) {
-                        std::filesystem::create_directories(path.parent_path());
-                        CacheFileLock lock(lockPath);
-                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
-                        pending.input();
-                    }
-                } else {
-                    write(pending);
-                }
-            } catch (const std::exception& error) {
-                counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
-                static std::atomic<std::uint64_t> reported{0};
-                if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[pipeline-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
+            const auto inputBytes = pending ? pending->inputBytes : 0u;
+            if (pending && pending->input) {
+                static_cast<void>(attempt([&] {
+                    if (!Enabled()) return;
+                    std::filesystem::create_directories(path.parent_path());
+                    CacheFileLock lock(lockPath);
+                    if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                    pending->input();
+                }));
+            } else if (pending) {
+                if (backlog.size() == MaxBacklog) backlog.pop_front();
+                backlog.push_back(std::move(*pending));
+                drain = true;
             }
+            if (drain || std::chrono::steady_clock::now() >= retryAt) writeBacklog();
+            pending.reset();
             {
                 std::lock_guard lock(mutex);
-                pending.input = {};
-                queuedInputBytes -= pending.inputBytes;
+                queuedInputBytes -= inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
             }
         }
+    }
+
+    void writeBacklog() {
+        while (!backlog.empty()) {
+            if (!attempt([&] { write(backlog.front()); })) {
+                for (auto& waiting : backlog) waiting.retried = true;
+                retryAt = std::chrono::steady_clock::now() + RetryDelay;
+                return;
+            }
+            backlog.pop_front();
+        }
+    }
+
+    template<typename TWork>
+    bool attempt(const TWork& work) {
+        retryable = false;
+        try {
+            work();
+        } catch (const std::exception& error) {
+            counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
+            retryable = true;
+            static std::atomic<std::uint64_t> reported{0};
+            if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[pipeline-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
+        }
+        return !retryable;
     }
 
     // One record per module the file lacks, then the pipeline record; a record whose payload the
@@ -1166,11 +1382,12 @@ private:
         if (budget < headerBytes) budget = headerBytes;
         std::set<ShaderRecompiler::PipelineIdentity> keptModules;
         std::set<std::size_t> kept;
+        std::set<std::uint64_t> keptRecipes;
         std::uint64_t used = headerBytes;
         for (std::size_t position = spans.size(); position-- > 0;) {
             const auto& span = spans[position];
             if (span.kind == ModuleRecord) continue;
-            if (!span.decodable) continue;
+            if (!span.decodable || keptRecipes.contains(span.recipe)) continue;
             std::uint64_t added = span.bytes;
             std::vector<std::size_t> modules;
             bool complete = true;
@@ -1189,6 +1406,7 @@ private:
             used += added;
             for (const auto module : modules) keptModules.insert(spans[module].identity);
             kept.insert(position);
+            keptRecipes.insert(span.recipe);
         }
         for (const auto& identity : keptModules) kept.insert(moduleSpans[identity]);
         const auto temporary = path.string() + ".evict";
@@ -1213,10 +1431,12 @@ private:
                 evictedBytes += spans[position].bytes;
             }
             writtenModules.clear();
-            writtenRecords.clear();
+            writtenRecipes.clear();
             for (const auto& identity : keptModules) writtenModules.insert(identity);
             for (const auto position : kept) {
-                if (spans[position].kind != ModuleRecord) writtenRecords.insert(spans[position].hash);
+                if (spans[position].kind == ModuleRecord) continue;
+                if (spans[position].front != ShaderRecompiler::ShaderDiskCache::FrontVersion()) writtenRecipes.clear();
+                writtenRecipes[spans[position].recipe] = spans[position].hash;
             }
             validBytes = used;
             headerValid = true;
@@ -1230,7 +1450,8 @@ private:
 
     std::vector<std::byte> EncodeModule(const PendingModule& module) {
         std::vector<std::byte> encoded;
-        ShaderRecompiler::ShaderDiskCache::EncodeResult(*module.result, encoded);
+        Writer stage(encoded);
+        encodeStage(stage, *module.result);
         if (encoded.size() > std::numeric_limits<std::uint32_t>::max()) return {};
         std::vector<std::byte> payload;
         Writer writer(payload);
@@ -1238,6 +1459,7 @@ private:
         writer.U64(module.identity.high);
         writer.U32(static_cast<std::uint32_t>(module.stage));
         writer.U32(static_cast<std::uint32_t>(encoded.size()));
+        writer.U64(ShaderRecompiler::ShaderDiskCache::FrontVersion());
         payload.resize(ModuleHeaderBytes + ZSTD_compressBound(encoded.size()));
         const auto compressed = ZSTD_compress(payload.data() + ModuleHeaderBytes, payload.size() - ModuleHeaderBytes, encoded.data(), encoded.size(), 1);
         if (ZSTD_isError(compressed)) return {};
@@ -1250,15 +1472,17 @@ private:
     // rewritten to make room for the record (the batch is rebuilt against that file).
     bool append(const Pending& pending) {
         const auto recordHash = ShaderRecompiler::HashBytes(pending.payload);
+        const auto recipeHash = ShaderRecompiler::HashBytes(recipeBytes(pending.payload));
         std::vector<ShaderRecompiler::PipelineIdentity> missing;
         {
             std::lock_guard lock(mutex);
-            if (writtenRecords.contains(recordHash)) return true;
             for (const auto& module : pending.modules) {
                 if (writtenModules.contains(module.identity)) continue;
                 if (std::ranges::find(missing, module.identity) != missing.end()) continue;
                 missing.push_back(module.identity);
             }
+            const auto newest = writtenRecipes.find(recipeHash);
+            if (missing.empty() && newest != writtenRecipes.end() && newest->second == recordHash) return true;
         }
         std::vector<std::vector<std::byte>> missingPayloads;
         missingPayloads.reserve(missing.size());
@@ -1276,8 +1500,20 @@ private:
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::fprintf(stderr, "[pipeline-journal] cannot lock %s; pipelines are not recorded while it cannot be locked\n", lockPath.string().c_str());
             counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
+            retryable = true;
             return true;
         }
+        bool foreign = false;
+        FileHeader onDisk{};
+        const auto ownHeader = [&] {
+            const JournalFile current(path);
+            if (!current.Open() || !current.ReadValue(0, onDisk)) return false;
+            const bool own = isCurrentHeader(onDisk, device.load(std::memory_order_relaxed));
+            foreign = onDisk.magic == FileMagic && !own;
+            return own;
+        };
+        const bool headerOk = ownHeader();
+        if (pending.retried && foreign) return true;
         bool fresh = false;
         bool stale = false;
         bool overCap = false;
@@ -1286,8 +1522,7 @@ private:
             fresh = !headerValid;
             if (!fresh) {
                 const auto size = std::filesystem::file_size(path, error);
-                FileHeader header{};
-                stale = error || !JournalFile(path).ReadValue(0, header) || header.generation != generation;
+                stale = error || size < validBytes || !headerOk || onDisk.generation != generation;
                 if (!stale && size > validBytes) {
                     const auto tail = validTail(path, validBytes, size);
                     if (tail < size) std::filesystem::resize_file(path, tail, error);
@@ -1339,17 +1574,10 @@ private:
         };
         for (const auto& payload : missingPayloads) appendRecord(ModuleRecord, payload);
         appendRecord(pending.kind, pending.payload);
-        if (!fresh) {
-            const auto size = std::filesystem::file_size(path, error);
-            if (!error && size < validBytes) {
-                if (!indexLocked()) throw std::runtime_error("the journal could not be read");
-                return false;
-            }
-        }
         std::vector<std::byte> prefix;
         const auto freshGeneration = fresh ? static_cast<std::uint32_t>(std::random_device{}()) : 0u;
         if (fresh) {
-            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, freshGeneration, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const auto header = currentHeader(device.load(std::memory_order_relaxed), freshGeneration);
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -1365,7 +1593,7 @@ private:
         if (fresh) generation = freshGeneration;
         validBytes = (fresh ? padded(sizeof(FileHeader)) : validBytes) + batch.size();
         for (const auto& identity : missing) writtenModules.insert(identity);
-        writtenRecords.insert(recordHash);
+        writtenRecipes[recipeHash] = recordHash;
         counters.recordedModules.fetch_add(missing.size(), std::memory_order_relaxed);
         if (pending.kind == GraphicsRecord) counters.recordedGraphics.fetch_add(1, std::memory_order_relaxed);
         else counters.recordedCompute.fetch_add(1, std::memory_order_relaxed);
@@ -1390,7 +1618,11 @@ private:
     std::uint32_t generation = 0;
     std::uint64_t validBytes = 0;
     std::set<ShaderRecompiler::PipelineIdentity> writtenModules;
-    std::set<std::uint64_t> writtenRecords;
+    std::map<std::uint64_t, std::uint64_t> writtenRecipes;
+    std::deque<Pending> backlog;
+    std::chrono::steady_clock::time_point retryAt{};
+    bool flushing = false;
+    bool retryable = false;
     Counters counters;
     std::atomic<double> loadMs{0};
 };
@@ -1556,7 +1788,7 @@ private:
         auto bytes = std::make_shared<std::vector<std::byte>>();
         if (!expandModule(payload, *bytes)) return nullptr;
         auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-        if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) || !((module.stage == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(*result) : result->Identity()) == identity)) return nullptr;
+        if (!decodeStage(*bytes, *result) || !((module.stage == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(*result) : result->Identity()) == identity)) return nullptr;
         return result;
     }
 
@@ -1844,6 +2076,17 @@ bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipe
     return decodeRecipe(reader, recipe);
 }
 
+std::vector<std::byte> EncodePipelineJournalStage(const ShaderRecompiler::RecompileResult& result) {
+    std::vector<std::byte> bytes;
+    Writer writer(bytes);
+    encodeStage(writer, result);
+    return bytes;
+}
+
+bool DecodePipelineJournalStage(std::span<const std::byte> bytes, ShaderRecompiler::RecompileResult& result) {
+    return decodeStage(bytes, result);
+}
+
 std::uint64_t PipelineSwitch(const char* name, std::uint64_t fallback) {
     return configured(name, fallback);
 }
@@ -1854,6 +2097,10 @@ bool PipelineJournalEnabled() {
 
 bool PipelineJournalReplaying() {
     return replayingHere;
+}
+
+std::uint64_t PipelineJournalSourceVersion() {
+    return journalVersion();
 }
 
 std::filesystem::path PipelineJournalPath() {
@@ -1899,10 +2146,9 @@ static std::filesystem::path NativeJournalPath(const std::filesystem::path& path
 namespace {
 
 struct JournalRecipeScan {
-    std::uint64_t sourceVersion = 0;
     bool complete = false;
     std::vector<JournalComputePipeline> pipelines;
-    std::set<std::vector<std::byte>> graphics;
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> graphics;
 };
 
 JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sameSourceVersion) {
@@ -1916,12 +2162,12 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
+    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == journalVersion()), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
-    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
+    std::map<std::pair<ShaderRecompiler::PipelineIdentity, bool>, std::set<std::uint64_t>> finished;
     auto cursor = padded(sizeof(FileHeader));
     bool validRecords = true;
-    std::set<std::vector<std::byte>> graphics;
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> graphics;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, ShaderRecompiler::ShaderStage>> moduleStages;
     std::vector<std::pair<ShaderRecompiler::PipelineIdentity, ShaderRecompiler::ShaderStage>> graphicsStages;
     for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
@@ -1948,34 +2194,36 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
                 if (frame.empty() || bytes == 0 || ZSTD_getFrameContentSize(frame.data(), frame.size()) != bytes) break;
                 modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
             }
-        } else if (record.kind == ComputeRecord && record.payloadBytes == 17u) {
+        } else if (record.kind == ComputeRecord && record.payloadBytes == 17u + FrontTagBytes) {
             validRecords &= std::to_integer<std::uint8_t>(payload[16]) <= 1u;
-            Reader reader(payload);
+            Reader reader(recipeBytes(payload));
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const bool pushConstants = reader.Bool();
-            if (reader.Done()) finished.emplace(identity, pushConstants);
+            if (reader.Done()) finished[{identity, pushConstants}].insert(ShaderRecompiler::ShaderDiskCache::BuildVersionFor(header.sourceVersion, frontTag(payload)));
         } else if (record.kind == ComputeRecord) {
             validRecords = false;
         } else if (!sameSourceVersion) {
             GraphicsPipelineRecipe recipe;
-            if (graphicsPayload.empty() || !DecodeGraphicsPipelineRecipe(graphicsPayload, recipe)) validRecords = false;
+            const auto encoded = recipeBytes(graphicsPayload);
+            if (encoded.empty() || !DecodeGraphicsPipelineRecipe(encoded, recipe)) validRecords = false;
             else {
                 for (const auto& stage : recipe.stages) graphicsStages.emplace_back(stage.identity, stage.stage);
-                graphics.insert(std::move(graphicsPayload));
+                graphics[{encoded.begin(), encoded.end()}].insert(ShaderRecompiler::ShaderDiskCache::BuildVersionFor(header.sourceVersion, frontTag(graphicsPayload)));
             }
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
-    JournalRecipeScan result{header.sourceVersion, validRecords && cursor == size, {}, std::move(graphics)};
+    JournalRecipeScan result{validRecords && cursor == size, {}, std::move(graphics)};
     if (std::ranges::any_of(graphicsStages, [&](const auto& stage) { return !moduleStages.contains(stage); })) result.complete = false;
-    for (const auto& [identity, pushConstants] : finished) {
-        const auto module = modules.find(identity);
+    for (const auto& [key, buildVersions] : finished) {
+        const auto module = modules.find(key.first);
         if (module == modules.end()) {
             result.complete = false;
             continue;
         }
         result.pipelines.push_back(module->second);
-        result.pipelines.back().pushConstants = pushConstants;
+        result.pipelines.back().pushConstants = key.second;
+        result.pipelines.back().buildVersions.assign(buildVersions.begin(), buildVersions.end());
     }
     return result;
 }
@@ -1999,10 +2247,7 @@ std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::file
 #endif
         auto scan = readJournalRecipes(native, false);
         if (!scan.complete) return std::nullopt;
-        JournalPipelineRecipes recipes{scan.sourceVersion, {}, std::move(scan.graphics)};
-        recipes.keys.reserve(scan.pipelines.size());
-        for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);
-        return recipes;
+        return JournalPipelineRecipes{std::move(scan.pipelines), std::move(scan.graphics)};
     } catch (const std::exception&) {
         return std::nullopt;
     }
@@ -2019,7 +2264,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModul
     Require(file.gcount() == static_cast<std::streamsize>(payload.size()) && ShaderRecompiler::HashBytes(payload) == pipeline.modulePayloadHash, "the journal module record is unreadable");
     auto bytes = std::make_shared<std::vector<std::byte>>();
     auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-    Require(expandModule(payload, *bytes) && ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) && DescribedPipelineIdentity(*result) == pipeline.identity, "the journal module does not decode to its identity");
+    Require(expandModule(payload, *bytes) && decodeStage(*bytes, *result) && DescribedPipelineIdentity(*result) == pipeline.identity, "the journal module does not decode to its identity");
     return result;
 }
 
@@ -2040,8 +2285,8 @@ void ReportPipelineJournal() noexcept {
     try {
         if (!profiling() || !Journal::Instance().Enabled()) return;
         const auto totals = PipelineJournalTotals();
-        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
-                                             static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
+        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines (%llu last used under another translator front end), %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
+                                             static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.carriedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                              static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                              static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
     } catch (const std::exception& error) {

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -23,7 +24,8 @@
 
 namespace AgcDriver::Graphics {
 
-inline constexpr std::uint32_t PipelineJournalFileFormat = 23u;
+inline constexpr std::uint32_t PipelineRecipeFormat = 23u;
+inline constexpr std::uint32_t PipelineJournalFileFormat = 24u;
 
 // What a graphics pipeline is built from besides the device: the stage results (named by their
 // run-stable identity), the vertex input layout, the descriptor set layout keys and the state
@@ -54,12 +56,15 @@ struct GraphicsPipelineRecipe {
 [[nodiscard]] GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 [[nodiscard]] std::vector<std::byte> EncodeGraphicsPipelineRecipe(const GraphicsPipelineRecipe& recipe);
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
+[[nodiscard]] std::vector<std::byte> EncodePipelineJournalStage(const ShaderRecompiler::RecompileResult& result);
+[[nodiscard]] bool DecodePipelineJournalStage(std::span<const std::byte> bytes, ShaderRecompiler::RecompileResult& result);
 
 struct PipelineJournalCounters {
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
     std::uint64_t droppedRecords = 0;
+    std::uint64_t carriedRecipes = 0;
     double loadMs = 0;
     std::uint64_t replayedGraphics = 0;
     std::uint64_t replayedCompute = 0;
@@ -86,6 +91,7 @@ struct PipelineJournalCounters {
 // True on a replay thread while it builds an entry: what it builds is already in the file.
 [[nodiscard]] bool PipelineJournalReplaying();
 [[nodiscard]] std::filesystem::path PipelineJournalPath();
+[[nodiscard]] std::uint64_t PipelineJournalSourceVersion();
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
 
 struct PipelineJournalReplayProgress {
@@ -99,14 +105,6 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
 void FlushPipelineJournal();
-struct JournalPipelineRecipes {
-    std::uint64_t sourceVersion = 0;
-    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
-    std::set<std::vector<std::byte>> graphics;
-};
-
-[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
-
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
     bool pushConstants = false;
@@ -115,7 +113,13 @@ struct JournalComputePipeline {
     std::uint64_t modulePayloadHash = 0;
     std::uint32_t moduleBytes = 0;
     std::uint64_t device = 0;
+    std::vector<std::uint64_t> buildVersions;
 };
+struct JournalPipelineRecipes {
+    std::vector<JournalComputePipeline> compute;
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> graphics;
+};
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
 [[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
 void ReportPipelineJournal() noexcept;

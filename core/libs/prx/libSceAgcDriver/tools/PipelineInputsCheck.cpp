@@ -36,17 +36,17 @@ std::vector<std::byte> CoverageRecipeKey(Graphics::GraphicsPipelineRecipe recipe
 PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options) {
     const auto journal = Graphics::ReadJournalPipelineRecipes(options.journal);
     if (!journal) return {};
-    using RequestKey = std::tuple<Graphics::PipelineInputId, ShaderRecompiler::ShaderStage, ShaderRecompiler::PipelineIdentity>;
+    using RequestKey = std::tuple<Graphics::PipelineInputId, ShaderRecompiler::ShaderStage, ShaderRecompiler::PipelineIdentity, std::uint64_t>;
     std::set<RequestKey> requests;
     const auto store = Graphics::ReadPipelineInputs(options.inputs, [&](const Graphics::PipelineInputRequest& request) {
-        if (request.sourceVersion != journal->sourceVersion || request.output.Empty()) return;
+        if (request.output.Empty()) return;
         try {
             auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
             bool gcnGuestShaders = false;
             if (decoded.request.shader.stage != request.stage ||
                 !Graphics::ApplyPipelineInputTarget(request.target, decoded.request.target, gcnGuestShaders).empty() ||
                 !Graphics::ApplyPipelineInputContext(request.context, decoded.request.context).empty()) return;
-            requests.emplace(request.id, request.stage, request.output);
+            requests.emplace(request.id, request.stage, request.output, request.sourceVersion);
         } catch (const std::exception&) {
         }
     });
@@ -55,21 +55,21 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
                !Graphics::SkipsOnlyPortableInputs(store, entry.first);
     })) return {};
 
-    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
-    for (const auto& compute : store.compute) {
-        if (requests.contains({compute.request, ShaderRecompiler::ShaderStage::Compute, compute.output})) {
-            covered.emplace(compute.output, compute.pushConstants);
-        }
+    std::map<std::pair<ShaderRecompiler::PipelineIdentity, bool>, std::vector<Graphics::PipelineInputId>> computeInputs;
+    for (const auto& compute : store.compute) computeInputs[{compute.output, compute.pushConstants}].push_back(compute.request);
+    PipelineInputsCheckReport report{true, journal->compute.size(), 0};
+    for (const auto& pipeline : journal->compute) {
+        const auto inputs = computeInputs.find({pipeline.identity, pipeline.pushConstants});
+        if (inputs == computeInputs.end()) continue;
+        if (std::ranges::any_of(pipeline.buildVersions, [&](std::uint64_t buildVersion) {
+            return std::ranges::any_of(inputs->second, [&](const auto& request) { return requests.contains({request, ShaderRecompiler::ShaderStage::Compute, pipeline.identity, buildVersion}); });
+        })) ++report.matched;
     }
-    PipelineInputsCheckReport report{true, journal->keys.size(), 0};
-    for (const auto& key : journal->keys) {
-        if (covered.contains(key)) ++report.matched;
-    }
-    std::set<std::vector<std::byte>> expected;
-    for (const auto& encoded : journal->graphics) {
+    std::map<std::vector<std::byte>, std::set<std::uint64_t>> expected;
+    for (const auto& [encoded, buildVersions] : journal->graphics) {
         Graphics::GraphicsPipelineRecipe recipe;
         if (!Graphics::DecodeGraphicsPipelineRecipe(encoded, recipe)) return {};
-        expected.emplace(CoverageRecipeKey(std::move(recipe)));
+        expected[CoverageRecipeKey(std::move(recipe))].insert(buildVersions.begin(), buildVersions.end());
     }
     std::map<std::vector<std::byte>, bool> graphics;
     for (const auto& input : store.graphics) {
@@ -86,14 +86,17 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
                        stage.pushConstantOffset == target.pushConstantOffset;
             if (barycentricStage) matches &= stage.generator == Graphics::PipelineInputGenerator::BarycentricTessellation;
             else matches &= stage.Generated() == target.generated;
-            if (!stage.Generated()) matches &= requests.contains({stage.request, stage.stage, stage.output});
             target.identity = {};
             substituted |= stage.Substituted();
         }
         if (!matches || input.id != Graphics::GraphicsPipelineInputId(input.stages, Graphics::EncodeGraphicsPipelineRecipe(recipe))) continue;
         for (std::size_t index = 0; index < input.stages.size(); ++index) recipe.stages[index].identity = input.stages[index].output;
         auto key = CoverageRecipeKey(std::move(recipe));
-        if (expected.contains(key)) graphics[std::move(key)] |= !substituted;
+        const auto journaled = expected.find(key);
+        if (journaled == expected.end()) continue;
+        if (std::ranges::any_of(journaled->second, [&](std::uint64_t buildVersion) {
+            return std::ranges::all_of(input.stages, [&](const auto& stage) { return stage.Generated() || requests.contains({stage.request, stage.stage, stage.output, buildVersion}); });
+        })) graphics[std::move(key)] |= !substituted;
     }
     report.graphics = expected.size();
     report.graphicsMatched = std::ranges::count_if(graphics, [](const auto& entry) { return entry.second; });

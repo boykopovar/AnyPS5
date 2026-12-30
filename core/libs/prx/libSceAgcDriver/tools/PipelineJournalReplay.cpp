@@ -125,7 +125,8 @@ int run(int argc, TChar** argv) {
         input.seekg(0);
         input.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (!input || header.magic != 0x4c4a5041u || header.abi != ShaderRecompiler::RuntimeAbi::Version) throw std::runtime_error("journal header/runtime ABI mismatch");
-        if (header.source != ShaderRecompiler::ShaderDiskCache::SourceVersion()) throw std::runtime_error("journal source version mismatch");
+        if (header.format != AgcDriver::Graphics::PipelineJournalFileFormat) throw std::runtime_error("journal format mismatch");
+        if (header.source != AgcDriver::Graphics::PipelineJournalSourceVersion()) throw std::runtime_error("journal source version mismatch");
         if (!std::filesystem::create_directories(root)) throw std::runtime_error("private cache root already exists");
         discardUnstagedCache = true;
 #ifdef _WIN32
@@ -180,7 +181,7 @@ int run(int argc, TChar** argv) {
         const bool useful = totals.replayedGraphics + totals.replayedCompute > 0;
         const bool okay = useful && totals.replayedGraphics <= graphics && totals.replayedCompute <= compute && totals.replayRejected == 0 && totals.replayFailed == 0 && totals.droppedRecords == 0;
         std::cout << "{\"ok\":" << (okay ? "true" : "false") << ",\"device\":" << Quote(device->DeviceName()) << ",\"driver\":" << Quote(device->DriverInfo())
-                  << ",\"loaded_recipes\":" << totals.loadedRecipes << ",\"loaded_modules\":" << totals.loadedModules
+                  << ",\"loaded_recipes\":" << totals.loadedRecipes << ",\"carried_recipes\":" << totals.carriedRecipes << ",\"loaded_modules\":" << totals.loadedModules
                   << ",\"graphics\":" << totals.replayedGraphics << ",\"compute\":" << totals.replayedCompute
                   << ",\"present\":" << totals.replayPresent << ",\"skipped\":" << totals.replaySkipped
                   << ",\"rejected\":" << totals.replayRejected << ",\"failed\":" << totals.replayFailed
