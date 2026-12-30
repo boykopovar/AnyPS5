@@ -7092,9 +7092,18 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         publishStaleHull(planes);
         pruneUnmappedPlanes(marked);
     }
-    for (auto& entry : stored) {
+    const auto besideInBlock = [](const Stored& a, const Stored& b) { return a.end <= b.begin ? (a.end - 1u) / 65536u == b.begin / 65536u : b.end <= a.begin && (b.end - 1u) / 65536u == a.begin / 65536u; };
+    for (std::size_t at = 0; at < stored.size(); ++at) {
+        auto& entry = stored[at];
+        std::vector<Stored*> beside;
+        for (auto& other : std::span(stored).first(at)) {
+            if (other.flushed && besideInBlock(other, entry) && GuestMemory::UnchangedSince(other.begin, static_cast<std::size_t>(other.end - other.begin), other.generation)) beside.push_back(&other);
+        }
         entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", publish);
         entry.generation = GuestMemory::TrackerGeneration();
+        for (auto* other : beside) {
+            if (GuestMemory::UnchangedSinceCollected(other->begin, static_cast<std::size_t>(other->end - other->begin), other->generation)) other->generation = entry.generation;
+        }
     }
     for (const auto& entry : storedStencils) {
         if (!storeMirror(*entry.mirror, entry.begin, entry.end, "stencil plane store", publish)) continue;
