@@ -627,7 +627,10 @@ bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std
     if (decoder.frameStaging.size() < static_cast<std::size_t>(totalBytes)) decoder.frameStaging.resize(static_cast<std::size_t>(totalBytes));
     std::uint8_t* planes[4] = {decoder.frameStaging.data(), decoder.frameStaging.data() + luma, nullptr, nullptr};
     const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
-    decoder.scaler = sws_getCachedContext(decoder.scaler, frame.width, frame.height, format, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    auto samples = format;
+    if (samples == AV_PIX_FMT_YUVJ422P) samples = AV_PIX_FMT_YUV422P;
+    else if (samples == AV_PIX_FMT_YUVJ444P) samples = AV_PIX_FMT_YUV444P;
+    decoder.scaler = sws_getCachedContext(decoder.scaler, frame.width, frame.height, samples, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (decoder.scaler == nullptr) return false;
     if (sws_scale(decoder.scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) != frame.height) return false;
     if (!CopyOutNv12Planes(target, planes[0], planes[1], luma, pitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
