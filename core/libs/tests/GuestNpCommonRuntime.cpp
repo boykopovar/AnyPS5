@@ -2300,6 +2300,33 @@ private:
     std::size_t guard = 0;
 };
 
+void TestNumberParserGuestPointers() {
+    const auto check = [](const char* source, const char* message) {
+        errno = 71;
+        std::int32_t value32 = 0;
+        std::size_t parsed = 99;
+        Require(sceNpStrToInt32(source, &value32, 10, &parsed) == 0 && value32 == 42 && parsed == 2 && errno == 71, message);
+        std::int64_t value64 = 0;
+        parsed = 99;
+        errno = 71;
+        Require(sceNpStrToInt64(source, &value64, 10, &parsed) == 0 && value64 == 42 && parsed == 2 && errno == 71, message);
+        std::uint32_t unsigned32 = 0;
+        parsed = 99;
+        errno = 71;
+        Require(sceNpStrToUInt32(source, &unsigned32, 10, &parsed) == 0 && unsigned32 == 42 && parsed == 2 && errno == 71, message);
+        std::uint64_t unsigned64 = 0;
+        parsed = 99;
+        errno = 71;
+        Require(sceNpStrToUInt64(source, &unsigned64, 10, &parsed) == 0 && unsigned64 == 42 && parsed == 2 && errno == 71, message);
+    };
+    GuardedPage control;
+    std::memcpy(control.End() - 4, "42,\0", 4);
+    check(control.End() - 4, "a terminated number at a readable page end parses with errno unchanged");
+    GuardedPage unterminated;
+    std::memcpy(unterminated.End() - 3, "42,", 3);
+    check(unterminated.End() - 3, "a number ending at a readable page end parses without reading the guard page");
+}
+
 void TestRingBufMemoryReadOnlyBoundary() {
     RingBufferAllocator tracker;
     NpAllocatorEx allocator {{RingBufferAllocate, RingBufferReallocate, RingBufferRelease, &tracker}, 0x1234};
@@ -3166,6 +3193,7 @@ int main(int argc, char** argv) {
     TestGetNthCharGuestPointers();
     TestBase64();
     TestNumbers();
+    TestNumberParserGuestPointers();
     TestHexAndCopies();
     TestCallouts();
     TestCalloutSelfTermination();

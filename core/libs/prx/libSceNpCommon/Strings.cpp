@@ -531,6 +531,30 @@ bool ReadGuestText(const char* text, std::string& host) {
     }
 }
 
+bool ReadGuestNumericText(const char* text, std::string& host) {
+    host.clear();
+    if (text == nullptr) return false;
+    char chunk[4096];
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
+    for (std::size_t offset = 0;;) {
+        if (offset > UINTPTR_MAX - base) return false;
+        const auto address = base + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) return !host.empty();
+        const void* end = std::memchr(chunk, 0, count);
+        const std::size_t used = end != nullptr ? static_cast<std::size_t>(static_cast<const char*>(end) - chunk) : count;
+        try {
+            host.append(chunk, used);
+        } catch (const std::exception&) {
+            host.clear();
+            return false;
+        }
+        if (end != nullptr) return true;
+        if (count > SIZE_MAX - offset) return false;
+        offset += count;
+    }
+}
+
 bool HostUtf8StringValid(const char* text, std::size_t size) {
     const char* const end = text + size;
     for (const char* p = text; p < end;) {
@@ -686,7 +710,7 @@ int APS5_VABI sceNpInt64ToStr(char* buf, std::size_t size, std::int64_t value, s
 
 int APS5_VABI sceNpStrToInt32(const char* str, std::int32_t* value, int base, std::size_t* parsedLength) {
     std::string text;
-    if (!ReadGuestText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
+    if (!ReadGuestNumericText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
     long long parsed = 0;
     bool saturated = false;
     const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
@@ -702,7 +726,7 @@ int APS5_VABI sceNpStrToInt32(const char* str, std::int32_t* value, int base, st
 
 int APS5_VABI sceNpStrToInt64(const char* str, std::int64_t* value, int base, std::size_t* parsedLength) {
     std::string text;
-    if (!ReadGuestText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
+    if (!ReadGuestNumericText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
     long long parsed = 0;
     bool saturated = false;
     const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
@@ -717,7 +741,7 @@ int APS5_VABI sceNpStrToInt64(const char* str, std::int64_t* value, int base, st
 
 int APS5_VABI sceNpStrToUInt32(const char* str, std::uint32_t* value, int base, std::size_t* parsedLength) {
     std::string text;
-    if (!ReadGuestText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
+    if (!ReadGuestNumericText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
     unsigned long long parsed = 0;
     bool saturated = false;
     const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
@@ -733,7 +757,7 @@ int APS5_VABI sceNpStrToUInt32(const char* str, std::uint32_t* value, int base, 
 
 int APS5_VABI sceNpStrToUInt64(const char* str, std::uint64_t* value, int base, std::size_t* parsedLength) {
     std::string text;
-    if (!ReadGuestText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
+    if (!ReadGuestNumericText(str, text)) return NP_ERROR_INVALID_ARGUMENT;
     unsigned long long parsed = 0;
     bool saturated = false;
     const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
