@@ -791,6 +791,71 @@ void ReleasedReadTrapWakesTheRefusedRun() {
 }
 #endif
 
+#ifdef _WIN32
+struct OpenStore {
+    explicit OpenStore(std::uint64_t address) : write(std::make_unique<GuestArena::HostWrite>(reinterpret_cast<void*>(address), 4096)) {
+        if (!write->Open()) throw std::runtime_error("cannot open a host store over the test heap");
+    }
+    void End() { write.reset(); }
+    std::unique_ptr<GuestArena::HostWrite> write;
+};
+
+void EndedHostStoreWakesTheDeferredRange() {
+    if (!HeapsWatched("ended host store")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto imported = [&] { return ExistingHostImportFor(context, heap.Address(), RangeBytes) != nullptr; };
+    OpenStore blocking(heap.Address());
+    OpenStore elsewhere(heap.Address(3 * RangeBytes));
+    PromoteThroughBuild(context);
+    Expect(!imported(), "a range was imported under an open host store");
+    const auto deferred = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 1 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth, "a range deferred by a host store that is still open rebuilt the address space");
+    elsewhere.End();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 2 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth, "a host store that ended outside the deferred range rebuilt the address space");
+    blocking.End();
+    PromoteThroughBuild(context);
+    Expect(imported(), "the range deferred by a host store was not imported by the next build after the store ended");
+    Expect(AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the ended host store did not wake the cached address space as one growth rebuild");
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 3 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the address space was rebuilt again after the deferred range was imported");
+    ClearHostImports(context.device);
+}
+
+void EndedHostStoreWakesTheDeferredGrowth(bool rebuiltMeanwhile) {
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    std::unique_ptr<Heap> other;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto promoted = [&] { return ExistingHostImportFor(context, heap.Address(), 2 * RangeBytes) != nullptr; };
+    Expect(HostImportFor(context, heap.Address(), 4096) != nullptr, "the first range was not imported");
+    OpenStore blocking(heap.Address());
+    heap.Grow();
+    PromoteThroughBuild(context);
+    if (rebuiltMeanwhile) {
+        other = std::make_unique<Heap>();
+        PromoteThroughBuild(context);
+    }
+    Expect(!promoted(), "a grown run was imported under an open host store");
+    const auto deferred = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == deferred.hits + 1, "a grown run deferred by a host store that is still open rebuilt the address space");
+    blocking.End();
+    PromoteThroughBuild(context);
+    Expect(promoted(), std::string("the grown run deferred by a host store was not imported by the next build after the store ended") + (rebuiltMeanwhile ? ", with a rebuild while the store was open" : ""));
+    Expect(AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the ended host store did not wake the cached address space as one growth rebuild for the grown run");
+    ClearHostImports(context.device);
+}
+#endif
+
 void RepeatedPromotionsStayInTheBudget() {
     constexpr std::uint64_t budget = 4 * RangeBytes;
     const RestoreBudget restore;
@@ -904,6 +969,11 @@ int main() {
         ReleaseBesideAMisalignedPieceKeepsTheSpace();
 #ifndef __APPLE__
         ReleasedReadTrapWakesTheRefusedRun();
+#endif
+#ifdef _WIN32
+        EndedHostStoreWakesTheDeferredRange();
+        EndedHostStoreWakesTheDeferredGrowth(false);
+        EndedHostStoreWakesTheDeferredGrowth(true);
 #endif
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
