@@ -69,6 +69,25 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(trace_timeline.main([str(path), "--from-ms", "20.0012"]), 0)
         self.assertIn("0 threads, 0 bars", path.with_suffix(".html").read_text(encoding="utf-8"))
 
+    def test_cli_shows_nanosecond_times_in_the_window_and_tooltips(self):
+        path = Path(self.tmp.name) / "capture.json"
+        capture = document([
+            complete(1, "outer", 1000.1, 0.301),
+            complete(1, "inner", 1000.253, 0.001),
+            {"name": "present", "ph": "i", "ts": 1000.2, "tid": 2, "args": {"present": 6}},
+            {"name": "present", "ph": "i", "ts": 1000.3, "tid": 2, "args": {"present": 7}},
+            {"name": "trace buffer full", "ph": "i", "ts": 1000.401, "tid": 1, "args": {"events_lost": 5}},
+        ])
+        path.write_text(json.dumps(capture), encoding="utf-8")
+        self.assertEqual(trace_timeline.main([str(path), "--from-ms", "1.0002", "--to-ms", "1.0003"]), 0)
+        page = path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("window 1.0002 to 1.0003 ms", page)
+        self.assertIn("outer (0.0001 ms visible of 0.000301 ms, clipped at both edges)", page)
+        self.assertIn("inner (0.000001 ms)", page)
+        self.assertIn("Present 6 at 1.0002 ms", page)
+        self.assertIn("Present 7 at 1.0003 ms", page)
+        self.assertIn("buffer full at 1.000401 ms", page)
+
     def test_cli_fractional_window_preserves_exact_boundaries(self):
         path = Path(self.tmp.name) / "capture.json"
         events = [complete(1, "before", 951, 50), complete(1, "after", 2007, 50)]

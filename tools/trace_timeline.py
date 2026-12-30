@@ -126,22 +126,31 @@ def escape_text(value):
     return html.escape(INVALID_XML_TEXT.sub("\ufffd", value))
 
 
+def format_ms(milliseconds):
+    text = f"{milliseconds:.6f}"
+    if abs(float(text) - milliseconds) > math.ulp(milliseconds):
+        return str(milliseconds)
+    whole, fraction = text.split(".")
+    return f"{whole}.{fraction.rstrip('0').ljust(3, '0')}"
+
+
 def svg(laid):
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{laid["width"]}" height="{laid["height"]}">']
     if laid["presents"]:
         parts.append('<text x="2" y="13" font-size="11">Presents</text>')
     for x, ts, number in laid["presents"]:
         name = "Present" if number is None else f"Present {number}"
-        title = escape_text(f"{name} at {ts / 1000.0:.3f} ms")
+        title = escape_text(f"{name} at {format_ms(ts / 1000.0)} ms")
         parts.append(f'<line x1="{x:.2f}" x2="{x:.2f}" y1="2" y2="{ROW_HEIGHT - 2}" stroke="#a34425" stroke-width="2"><title>{title}</title></line>')
     for name, y in laid["threads"]:
         parts.append(f'<text x="2" y="{y + 13}" font-size="11">{escape_text(name)}</text>')
     for bar in laid["bars"]:
+        duration = format_ms(bar["ms"])
         if bar["clipped"] is None:
-            label = f'{bar["name"]} ({bar["ms"]:.3f} ms), tid {bar["tid"]}'
+            label = f'{bar["name"]} ({duration} ms), tid {bar["tid"]}'
         else:
             edge = {"left": "its left edge", "right": "its right edge", "both": "both edges"}[bar["clipped"]]
-            label = (f'{bar["name"]} ({bar["ms"]:.3f} ms visible of {bar["full_ms"]:.3f} ms, '
+            label = (f'{bar["name"]} ({duration} ms visible of {format_ms(bar["full_ms"])} ms, '
                      f'clipped at {edge}), tid {bar["tid"]}')
         title = escape_text(label)
         parts.append(f'<rect x="{bar["x"]:.2f}" y="{bar["y"] + 2}" width="{bar["w"]:.2f}" height="{ROW_HEIGHT - 4}" fill="#4a7fc1"><title>{title}</title></rect>')
@@ -238,13 +247,14 @@ def main(arguments=None):
         raise ValueError("window end must be at or after its start")
     slices = iter_window_slices(trace, start_us, end_us, options.thread)
     laid = layout(slices, start_us, end_us, options.width, options.max_slices, trace.presents)
-    notes = [f"window {start_us / 1000.0:.3f} to {end_us / 1000.0:.3f} ms, {len(laid['threads'])} threads, {len(laid['bars'])} bars"]
+    notes = [f"window {format_ms(start_us / 1000.0)} to {format_ms(end_us / 1000.0)} ms, "
+             f"{len(laid['threads'])} threads, {len(laid['bars'])} bars"]
     if trace.losses:
         lost = sum(events_lost for _, _, events_lost in trace.losses)
         notes.append(f"Incomplete trace: {lost} events lost. Gaps may contain unrecorded work.")
         for tid, ts, events_lost in trace.losses:
             thread = f"{trace.name(tid)} (tid {tid})" if tid in trace.threads else trace.name(tid)
-            notes.append(f"{thread}: buffer full at {ts / 1000.0:.3f} ms; {events_lost} events lost across the capture.")
+            notes.append(f"{thread}: buffer full at {format_ms(ts / 1000.0)} ms; {events_lost} events lost across the capture.")
     if laid["left_out"]:
         noun = "slice" if laid["left_out"] == 1 else "slices"
         if laid["tied"]:
