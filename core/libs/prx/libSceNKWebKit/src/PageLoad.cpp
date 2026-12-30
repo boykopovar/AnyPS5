@@ -134,14 +134,14 @@ void LoadAlternateString(const void* pageRef, const void* stringRef, const void*
     loader.LoadAlternateHTML(text.data, text.encoding, AddressOf(baseURLRef, function), unreachableURL, function);
 }
 
-void LoadURL(const void* pageRef, const void* urlRef, const char* function) {
+void LoadURL(const void* pageRef, const void* urlRef, NKWebKit::ExternalAddresses externalAddresses, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
-    loader.LoadURL(AddressOf(urlRef, function), function);
+    loader.LoadURL(AddressOf(urlRef, function), externalAddresses, function);
 }
 
-void LoadURLRequest(const void* pageRef, const void* urlRequestRef, const char* function) {
+void LoadURLRequest(const void* pageRef, const void* urlRequestRef, NKWebKit::ExternalAddresses externalAddresses, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
-    loader.LoadURL(AddressOf(NKWebKit::Cast<NKWebKit::URLRequest>(urlRequestRef, function)->url.Get(), function), function);
+    loader.LoadURL(AddressOf(NKWebKit::Cast<NKWebKit::URLRequest>(urlRequestRef, function)->url.Get(), function), externalAddresses, function);
 }
 
 void LoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const char* function) {
@@ -278,23 +278,23 @@ void APS5_VABI WKPageLoadDataWithUserData(const void* pageRef, const void* dataR
 }
 
 void APS5_VABI WKPageLoadURL(const void* pageRef, const void* urlRef) {
-    LoadURL(pageRef, urlRef, __func__);
+    LoadURL(pageRef, urlRef, NKWebKit::ExternalAddresses::OnlyOtherSchemes, __func__);
 }
 
 void APS5_VABI WKPageLoadURLWithUserData(const void* pageRef, const void* urlRef, const void*) {
-    LoadURL(pageRef, urlRef, __func__);
+    LoadURL(pageRef, urlRef, NKWebKit::ExternalAddresses::NotAllowed, __func__);
 }
 
-void APS5_VABI WKPageLoadURLWithShouldOpenExternalURLsPolicy(const void* pageRef, const void* urlRef, bool) {
-    LoadURL(pageRef, urlRef, __func__);
+void APS5_VABI WKPageLoadURLWithShouldOpenExternalURLsPolicy(const void* pageRef, const void* urlRef, bool shouldOpenExternalURLs) {
+    LoadURL(pageRef, urlRef, shouldOpenExternalURLs ? NKWebKit::ExternalAddresses::Allowed : NKWebKit::ExternalAddresses::NotAllowed, __func__);
 }
 
 void APS5_VABI WKPageLoadURLRequest(const void* pageRef, const void* urlRequestRef) {
-    LoadURLRequest(pageRef, urlRequestRef, __func__);
+    LoadURLRequest(pageRef, urlRequestRef, NKWebKit::ExternalAddresses::OnlyOtherSchemes, __func__);
 }
 
 void APS5_VABI WKPageLoadURLRequestWithUserData(const void* pageRef, const void* urlRequestRef, const void*) {
-    LoadURLRequest(pageRef, urlRequestRef, __func__);
+    LoadURLRequest(pageRef, urlRequestRef, NKWebKit::ExternalAddresses::NotAllowed, __func__);
 }
 
 void APS5_VABI WKPageLoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef) {

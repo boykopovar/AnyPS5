@@ -98,6 +98,16 @@ void TestTypes() {
     scene.Load("file:///page/a.png");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the MIME type \"image/png\" not implemented");
 
+    scene.onResponse = &Ignore;
+    scene.Load("file:///dev/urandom", "file:///dev/");
+    RunUntilIdle();
+    Require(scene.Take().find("\nfail WebKitErrorDomain 102 'Frame load interrupted' ") != std::string::npos);
+    scene.onResponse = nullptr;
+    scene.Load("file:///dev/urandom", "file:///dev/");
+    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /dev/urandom not implemented");
+    scene.Load("file:///page/in");
+    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the MIME type \"application/octet-stream\" not implemented");
+
     Scene next;
     for (const std::string name : {"none.png", "none.unknown", "none"}) {
         const auto events = next.Run(("file:///page/" + name).c_str());
