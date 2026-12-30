@@ -1870,37 +1870,59 @@ int APS5_VABI _ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocI
 APS5_EXPORT("GAccTNWvZ8o", _ZN3sce4Json5Value9serializeERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 String* APS5_VABI _ZN3sce4Json5Value11referStringEv_nid_no_patch(Value* self) {
-    return self->type == TypeString ? self->payload.string : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeString ? local.payload.string : nullptr;
 }
 APS5_EXPORT("m5J28iw-QPs", _ZN3sce4Json5Value11referStringEv_nid_no_patch);
 
 Array* APS5_VABI _ZN3sce4Json5Value10referArrayEv_nid_no_patch(Value* self) {
-    return self->type == TypeArray ? self->payload.array : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeArray ? local.payload.array : nullptr;
 }
 APS5_EXPORT("nM5XqdeXFPw", _ZN3sce4Json5Value10referArrayEv_nid_no_patch);
 
 Object* APS5_VABI _ZN3sce4Json5Value11referObjectEv_nid_no_patch(Value* self) {
-    return self->type == TypeObject ? self->payload.object : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeObject ? local.payload.object : nullptr;
 }
 APS5_EXPORT("-NxEk7XLkDY", _ZN3sce4Json5Value11referObjectEv_nid_no_patch);
 
 std::int64_t* APS5_VABI _ZN3sce4Json5Value12referIntegerEv_nid_no_patch(Value* self) {
-    return self->type == TypeInteger || self->type == TypeUInteger ? &self->payload.integer : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeInteger || local.type == TypeUInteger
+        ? reinterpret_cast<std::int64_t*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(Value, payload))
+        : nullptr;
 }
 APS5_EXPORT("R0ac5QOdlpo", _ZN3sce4Json5Value12referIntegerEv_nid_no_patch);
 
 std::uint64_t* APS5_VABI _ZN3sce4Json5Value13referUIntegerEv_nid_no_patch(Value* self) {
-    return self->type == TypeUInteger || self->type == TypeInteger ? &self->payload.uinteger : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeUInteger || local.type == TypeInteger
+        ? reinterpret_cast<std::uint64_t*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(Value, payload))
+        : nullptr;
 }
 APS5_EXPORT("Nx5tez4siL4", _ZN3sce4Json5Value13referUIntegerEv_nid_no_patch);
 
 double* APS5_VABI _ZN3sce4Json5Value9referRealEv_nid_no_patch(Value* self) {
-    return self->type == TypeReal ? &self->payload.real : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeReal
+        ? reinterpret_cast<double*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(Value, payload))
+        : nullptr;
 }
 APS5_EXPORT("t7UEJrhojhk", _ZN3sce4Json5Value9referRealEv_nid_no_patch);
 
 bool* APS5_VABI _ZN3sce4Json5Value12referBooleanEv_nid_no_patch(Value* self) {
-    return self->type == TypeBoolean ? &self->payload.boolean : nullptr;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type == TypeBoolean
+        ? reinterpret_cast<bool*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(Value, payload))
+        : nullptr;
 }
 APS5_EXPORT("QxjfcfBhEdc", _ZN3sce4Json5Value12referBooleanEv_nid_no_patch);
 
