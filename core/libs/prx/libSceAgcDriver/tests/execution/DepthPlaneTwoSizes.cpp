@@ -96,6 +96,8 @@ public:
         AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(memory), Units * Unit, pattern);
     }
 
+    const std::string& Name() const { return format.name; }
+
     VkExtent2D Blocks(std::uint32_t across, std::uint32_t down) const { return {format.block.width * across, format.block.height * down}; }
 
     void Draw(VkExtent2D extent, const VkRect2D& rect, float depth, std::size_t stencil = 0) {
@@ -173,9 +175,25 @@ void TestSmallerOverLarger(SharedPlane plane) {
     const auto large = plane.Blocks(2, 2);
     const auto small = plane.Blocks(1, 1);
     plane.Draw(large, All(large), Near);
+    const auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
     plane.Draw(small, LeftHalf(small), Far);
+    const auto after = AgcDriver::Graphics::DepthPlaneStoreCounts();
+    Require(after.stores - before.stores == 1u && after.units - before.units == 1u && after.bytes - before.bytes == Unit,
+            "handing a " + plane.Name() + " plane to a smaller target stored units outside the smaller target");
     plane.ExpectDepth(small, "after a draw into its left half behind a draw into a larger target");
     plane.ExpectStored("after a draw into a larger target and one into a smaller target");
+}
+
+void TestWideToNarrowStencilless(SharedPlane plane) {
+    const auto wide = plane.Blocks(2, 1);
+    const auto small = plane.Blocks(1, 1);
+    plane.Draw(wide, All(wide), Near);
+    const auto before = AgcDriver::Graphics::DepthPlaneStoreCounts();
+    plane.Draw(small, All(small), Far);
+    const auto after = AgcDriver::Graphics::DepthPlaneStoreCounts();
+    Require(after.stores - before.stores == 1u && after.units - before.units == 1u && after.bytes - before.bytes == Unit,
+            "a stencil-less " + plane.Name() + " handover from 2x1 to 1x1 blocks did not defer the non-overlapping unit");
+    plane.ExpectStored("after a stencil-less 2x1 to 1x1 handover");
 }
 
 void TestLargerOverSmaller(SharedPlane plane) {
@@ -226,6 +244,7 @@ int main() {
         const std::array formats{PlaneFormat{VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, 4u, {128, 128}, "Z_32_FLOAT"}, PlaneFormat{VK_FORMAT_D16_UNORM, VK_FORMAT_D16_UNORM_S8_UINT, 2u, {256, 128}, "Z_16"}};
         for (const auto& format : formats) {
             TestSmallerOverLarger({*device, shaders, format});
+            TestWideToNarrowStencilless({*device, shaders, format});
             TestLargerOverSmaller({*device, shaders, format});
             TestBackAndForth({*device, shaders, format});
             TestFillBetweenSizes({*device, shaders, format});

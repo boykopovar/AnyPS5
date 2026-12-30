@@ -4371,6 +4371,7 @@ bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImag
 }
 
 bool ownsPlane(const DepthSurface& surface);
+void storeStaleStencil(DepthSurface& surface);
 void retireStoringStale(DepthSurface& surface);
 bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint64_t end, PublishScope publish, bool retireIfClean);
 std::pair<std::uint64_t, std::uint64_t> stalePlaneRange(const DepthSurface& surface);
@@ -4467,6 +4468,11 @@ bool takePlanes(DepthSurface& surface, bool created, VkImageAspectFlags clearAsp
     for (std::size_t index = 0; index < displaced.size(); ++index) {
         auto* owner = displaced[index];
         if (owner == nullptr || (index == 1 && owner == displaced[0]) || owner->retired || owner->target.samples != 1u || ownsPlane(*owner)) continue;
+        if (owner->AnyStale() && mirrorable(owner->target) && owner->target.address == surface.target.address) {
+            if (!owner->StencilWrittenInMemory()) storeStaleStencil(*owner);
+            retireStencil(*owner);
+            continue;
+        }
         retireStoringStale(*owner);
     }
     return depthSupplied;
