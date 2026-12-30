@@ -263,14 +263,16 @@ def labelled(day, span):
 
 
 def axis_labels(ticks, span):
-    labels, year = [], None
+    labels, right, year = [], 0, None
     for x, day in ticks:
         if span <= 150:
             label = f"{day:%b} {day.day}"
         else:
             label = f"{day:%b}" if day.year == year else f"{day:%b %Y}"
-        labels.append((x, label))
-        year = day.year
+        half = progress.label_width(label, 11) / 2 + 2
+        if x - half >= right:
+            labels.append((x, label))
+            right, year = x + half, day.year
     return labels
 
 

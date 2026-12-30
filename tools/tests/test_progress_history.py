@@ -886,6 +886,16 @@ class ProgressHistoryTests(unittest.TestCase):
             with self.subTest(chart=draw.__name__):
                 self.assertEqual([label for _, label in self.axis_text(draw(self.calendar_points(400)))], months)
 
+    def test_axis_labels_keep_clear_of_each_other(self):
+        dejavu_width = {len("May"): 22.7, len("May 1"): 33.2, len("May 27"): 40.2, len("May 2036"): 54.2}
+        for days in (15, 100, 134, 150, 365, 400, 900):
+            for draw in (progress_history.chart, progress_history.daily):
+                with self.subTest(days=days, chart=draw.__name__):
+                    boxes = [(x, dejavu_width[len(label)] / 2)
+                             for x, label in self.axis_text(draw(self.calendar_points(days)))]
+                    self.assertGreater(len(boxes), 5)
+                    self.assertGreaterEqual(min(b - q - a - p for (a, p), (b, q) in zip(boxes, boxes[1:])), 2)
+
     def test_history_table_shows_net_implemented_functions(self):
         def point(day, done, total):
             return {"date": day, "libraries": {"done": done, "total": total, "percent": round(100 * done / total, 2)},
