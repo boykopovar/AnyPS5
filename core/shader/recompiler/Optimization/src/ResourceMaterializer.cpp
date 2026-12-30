@@ -225,6 +225,14 @@ bool nativeLineCompareRemap(const ImageResource& image) {
     return image.depthCompare && !image.remappedDepth1D && image.dimension == RdnaImageDimension::Dim2D && image.resourceClass == ImageResourceClass::Sampled && image.table == NoTable && image.flatLineCompatible && image.depthBitsCompatible && !image.r128 && !image.packed && image.byElements == 0u;
 }
 
+bool volumeCompare(const ImageResource& image) {
+    return image.depthCompare && image.dimension == RdnaImageDimension::Dim3D;
+}
+
+bool volumeLineCompareRemap(const ImageResource& image) {
+    return volumeCompare(image) && image.table == NoTable && !image.gathered && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) == 0u;
+}
+
 bool undefinedImageWords(const DescriptorValue& descriptor) {
     const auto type = static_cast<std::uint32_t>(rawImageType(descriptor));
     return !nullImageDescriptor(descriptor) && type >= 2u && (type < static_cast<std::uint32_t>(ImageType::Color1D) || !IsDefinedImageFormat(rawImageFormat(descriptor)));
@@ -359,7 +367,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     if (base.depthCompare) {
         if ((decoded.dimension == RdnaImageDimension::Dim1D || decoded.dimension == RdnaImageDimension::Dim1DArray) && !base.remappedDepth1D) {
             const auto format = rawImageFormat(descriptor);
-            decoded.remappedDepth1D = rawImageType(descriptor) == ImageType::Color1D && nativeLineCompareRemap(base) && (format == IrBufferFormat::Format32Float || format == IrBufferFormat::Format16UNorm);
+            decoded.remappedDepth1D = rawImageType(descriptor) == ImageType::Color1D && (nativeLineCompareRemap(base) || volumeLineCompareRemap(base)) && (format == IrBufferFormat::Format32Float || format == IrBufferFormat::Format16UNorm);
         }
         if (decoded.dimension == RdnaImageDimension::Dim1D) {
             decoded.dimension = RdnaImageDimension::Dim2D;
@@ -1307,7 +1315,7 @@ private:
                 records.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
                 return;
             }
-            records.base = heap.Base48();
+            records.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
             records.size = heap.GetSize();
             if (column.selected) {
                 Select(column, records);
@@ -2102,7 +2110,7 @@ private:
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
-                child.base = heap.Base48();
+                child.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
                 child.size = heap.GetSize();
                 child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
@@ -2368,10 +2376,6 @@ void materializeForcedDegamma(const IrResourcePlan& plan, ResourceSnapshot& snap
         if ((descriptor.dwords[3] >> 28u) != 10u || (descriptor.dwords[4] & 0x1fffu) != 0u || (descriptor.dwords[3] & 0xff000u) != 0u || (descriptor.dwords[5] & 0xf0u) != 0u) throw std::runtime_error("FORCE_DEGAMMA on RGBA8_UINT requires a one-slice volume at mip zero");
         descriptor.dwords[1] = (descriptor.dwords[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(IrBufferFormat::Format8_8_8_8Srgb) << 20u);
     }
-}
-
-bool volumeCompare(const ImageResource& image) {
-    return image.depthCompare && image.dimension == RdnaImageDimension::Dim3D;
 }
 
 void requireColorCompareFormat(IrBufferFormat format) {
@@ -3935,6 +3939,14 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             modes.push_back(mode);
         }
     }
+    if (volumeLineCompareRemap(image)) {
+        auto line = image;
+        line.numericClass = IrTextureNumericClass::Float;
+        line.dimension = RdnaImageDimension::Dim2D;
+        line.remappedDepth1D = true;
+        line.shaderSwizzle = ShaderImageIdentitySwizzle;
+        modes.push_back(line);
+    }
     if (image.srgbDecodeFormats != 0u && image.srgbDecodeCompatible && !image.depthCompare && !storage && !image.packed) {
         const auto count = modes.size();
         for (std::size_t index = 0; index < count; ++index) {
@@ -4071,7 +4083,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
-    const bool emulated = volumeCompare(image) || (image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]));
+    const bool emulated = (volumeCompare(image) && rawImageType(descriptor) != ImageType::Color1D) || (image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]));
     if (!emulated && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) != 0u) return reject(PoisonReason::UnsupportedOperation, "native comparison with a nonconstant texel offset requires VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.packed && decoded.packedFormat != IrBufferFormat::Invalid) {
         const auto packedFormat = GetImageFormatInfo(decoded.packedFormat);
@@ -4171,7 +4183,7 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D gather has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
         if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D gather with unnormalized coordinates is not implemented");
-        if (rawImageType(descriptor) == ImageType::Color1D) {
+        if (const auto type = rawImageType(descriptor); type == ImageType::Color1D || type == ImageType::Color2D || type == ImageType::Color2DArray) {
             samplerState = 0u;
             continue;
         }
@@ -4196,7 +4208,7 @@ std::uint32_t ResourceMaterializer::VolumeCompareState(const ShaderInfo& info, c
     const auto& descriptor = snapshot.images[index];
     if (image.table != NoTable) throw std::runtime_error("a 3D depth comparison of an image table entry is not implemented");
     if (descriptor.dwordCount != 8u) throw std::runtime_error("a 3D depth comparison of an image without an 8-dword descriptor is not implemented");
-    if (nullImageDescriptor(image, descriptor)) return 0u;
+    if (nullImageDescriptor(image, descriptor) || rawImageType(descriptor) == ImageType::Color1D) return 0u;
     if ((image.emulatedCompare & EmulatedCompare::RequiresSingleLevel) != 0u && ((descriptor.dwords[3] >> 12u) & 0xfu) != ((descriptor.dwords[3] >> 16u) & 0xfu)) throw std::runtime_error("a 3D depth comparison at a LOD that is not 0 requires a single mip level");
     const auto format = rawImageFormat(descriptor);
     const bool unorm = format == IrBufferFormat::Format16UNorm;

@@ -6,6 +6,7 @@
 #include "TexelOffsetLimits.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
+#include "SharedList.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include <algorithm>
 #include <array>
@@ -482,6 +483,7 @@ struct SpirvTarget {
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool fragmentBarycentricBuiltins = false;
     bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;
@@ -1221,7 +1223,7 @@ struct ImageTableRecordLayout {
 struct ShaderInvocation {
     std::vector<PipelineSpecializationConstant> specialization;
     std::uint64_t specializationId = 0;
-    std::vector<DescriptorBinding> bindings;
+    SharedList<DescriptorBinding> bindings;
     std::vector<std::byte> pushConstants;
     bool readsDepthRemapPush = false;
     std::vector<VertexAttribute> vertexAttributes;

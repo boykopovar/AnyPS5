@@ -26,7 +26,10 @@
 
 #include "prx/libSceNKWebKit/include/LegacyProtectionSpaceBaseExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
@@ -35,6 +38,7 @@ namespace {
 
 using NKWebKit::WebCoreAbi::LegacyProtectionSpaceBase;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 
 constexpr std::uint32_t ServerHTTP = 1;
 constexpr std::uint32_t AuthenticationSchemeDefault = 1;
@@ -44,26 +48,86 @@ const LegacyProtectionSpaceBase& Checked(const LegacyProtectionSpaceBase* self) 
     return *self;
 }
 
-const String& Checked(const String* string) {
-    if (!string) throw std::invalid_argument("null WTF::String");
-    return *string;
+StringImpl* CopyInString(const String* string, const char* function) {
+    StringImpl* impl = nullptr;
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(string, sizeof(impl));
+    const bool copied = GuestReadable_nid_no_patch(string, sizeof(impl)) && GuestCopyIn_nid_no_patch(&impl, string, sizeof(impl));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+    return impl;
 }
 
-String NonNullEmpty(const String& string) {
-    if (string.impl && string.impl->length) return string;
+StringImpl CopyInImpl(const StringImpl* impl, const char* function) {
+    StringImpl value{};
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(impl, sizeof(value));
+    const bool copied = GuestReadable_nid_no_patch(impl, sizeof(value)) && GuestCopyIn_nid_no_patch(&value, impl, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+void RetainImpl(StringImpl* impl, unsigned refCount, const char* function) {
+    const unsigned retained = refCount + 2;
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(impl, sizeof(retained));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(impl, sizeof(retained)) && GuestCopyOut_nid_no_patch(impl, &retained, sizeof(retained));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+void RequireWritableSpace(LegacyProtectionSpaceBase* self, const char* function) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(LegacyProtectionSpaceBase));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(LegacyProtectionSpaceBase));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(function);
+}
+
+void CopyOutSpace(LegacyProtectionSpaceBase* self, const LegacyProtectionSpaceBase& space, const char* function) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(space));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(space));
+    const bool copied = writable
+        && GuestCopyOut_nid_no_patch(&self->host.impl, &space.host.impl, sizeof(space.host.impl))
+        && GuestCopyOut_nid_no_patch(&self->port, &space.port, sizeof(space.port))
+        && GuestCopyOut_nid_no_patch(&self->serverType, &space.serverType, sizeof(space.serverType))
+        && GuestCopyOut_nid_no_patch(&self->realm.impl, &space.realm.impl, sizeof(space.realm.impl))
+        && GuestCopyOut_nid_no_patch(&self->authenticationScheme, &space.authenticationScheme, sizeof(space.authenticationScheme))
+        && GuestCopyOut_nid_no_patch(&self->isHashTableDeletedValue, &space.isHashTableDeletedValue, sizeof(space.isHashTableDeletedValue));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+String NonNullEmpty(StringImpl* impl, const char* function) {
+    if (impl) {
+        const StringImpl header = CopyInImpl(impl, function);
+        if (header.length) {
+            RetainImpl(impl, header.refCount, function);
+            String retained;
+            retained.impl = impl;
+            return retained;
+        }
+    }
     return _ZN3WTF10StringImpl6createEPKhj(nullptr, 0);
 }
 
-void Construct(LegacyProtectionSpaceBase* self, const String& host, std::int32_t port, std::uint32_t serverType, const String& realm, std::uint32_t authenticationScheme) {
+void Construct(LegacyProtectionSpaceBase* self, StringImpl* host, std::int32_t port, std::uint32_t serverType, StringImpl* realm, std::uint32_t authenticationScheme, const char* function) {
     if (!self) throw std::invalid_argument("null WebCore::ProtectionSpaceBase");
-    String hostCopy = NonNullEmpty(host);
-    String realmCopy = NonNullEmpty(realm);
-    self->host.impl = std::exchange(hostCopy.impl, nullptr);
-    self->port = port;
-    self->serverType = serverType;
-    self->realm.impl = std::exchange(realmCopy.impl, nullptr);
-    self->authenticationScheme = authenticationScheme;
-    self->isHashTableDeletedValue = false;
+    RequireWritableSpace(self, function);
+    String hostCopy = NonNullEmpty(host, function);
+    String realmCopy = NonNullEmpty(realm, function);
+    LegacyProtectionSpaceBase space{};
+    space.host.impl = std::exchange(hostCopy.impl, nullptr);
+    space.port = port;
+    space.serverType = serverType;
+    space.realm.impl = std::exchange(realmCopy.impl, nullptr);
+    space.authenticationScheme = authenticationScheme;
+    space.isHashTableDeletedValue = false;
+    CopyOutSpace(self, space, function);
+    space.host.impl = nullptr;
+    space.realm.impl = nullptr;
 }
 
 }
@@ -71,19 +135,27 @@ void Construct(LegacyProtectionSpaceBase* self, const String& host, std::int32_t
 extern "C" {
 
 void APS5_VABI _ZN7WebCore19ProtectionSpaceBaseC1Ev(LegacyProtectionSpaceBase* self) {
-    Construct(self, String(), 0, ServerHTTP, String(), AuthenticationSchemeDefault);
+    Construct(self, nullptr, 0, ServerHTTP, nullptr, AuthenticationSchemeDefault, __func__);
 }
 
 void APS5_VABI _ZN7WebCore19ProtectionSpaceBaseC2Ev(LegacyProtectionSpaceBase* self) {
-    _ZN7WebCore19ProtectionSpaceBaseC1Ev(self);
+    Construct(self, nullptr, 0, ServerHTTP, nullptr, AuthenticationSchemeDefault, __func__);
 }
 
 void APS5_VABI _ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(LegacyProtectionSpaceBase* self, const String* host, std::int32_t port, std::uint32_t serverType, const String* realm, std::uint32_t authenticationScheme) {
-    Construct(self, Checked(host), port, serverType, Checked(realm), authenticationScheme);
+    if (!host) throw std::invalid_argument("null WTF::String");
+    StringImpl* hostImpl = CopyInString(host, __func__);
+    if (!realm) throw std::invalid_argument("null WTF::String");
+    StringImpl* realmImpl = CopyInString(realm, __func__);
+    Construct(self, hostImpl, port, serverType, realmImpl, authenticationScheme, __func__);
 }
 
 void APS5_VABI _ZN7WebCore19ProtectionSpaceBaseC2ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(LegacyProtectionSpaceBase* self, const String* host, std::int32_t port, std::uint32_t serverType, const String* realm, std::uint32_t authenticationScheme) {
-    _ZN7WebCore19ProtectionSpaceBaseC1ERKN3WTF6StringEiNS_25ProtectionSpaceServerTypeES4_NS_35ProtectionSpaceAuthenticationSchemeE(self, host, port, serverType, realm, authenticationScheme);
+    if (!host) throw std::invalid_argument("null WTF::String");
+    StringImpl* hostImpl = CopyInString(host, __func__);
+    if (!realm) throw std::invalid_argument("null WTF::String");
+    StringImpl* realmImpl = CopyInString(realm, __func__);
+    Construct(self, hostImpl, port, serverType, realmImpl, authenticationScheme, __func__);
 }
 
 const String& APS5_VABI _ZNK7WebCore19ProtectionSpaceBase4hostEv(const LegacyProtectionSpaceBase* self) {

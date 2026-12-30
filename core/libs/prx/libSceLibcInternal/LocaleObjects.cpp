@@ -1,5 +1,7 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports2.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -12,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -117,6 +120,34 @@ void* ReferenceCountAddress(GuestLocale::Implementation* locale) {
     return reinterpret_cast<void*>(address);
 }
 
+void ConstructLocimp(GuestLocale::Implementation* self, bool transparent) {
+    const GuestLocale::Implementation value{{LibcLocimpVtable_nid_no_patch(), 1, 0}, nullptr, 0, 0, transparent, "*"};
+    if (!CopyOut(self, value)) {
+        throw std::invalid_argument("_Locimp: null object");
+    }
+}
+
+struct LocimpWriteScope {
+    GuestWriteScope write;
+
+    explicit LocimpWriteScope(GuestLocale::Implementation* self) : write(self, sizeof(*self)) {
+        if (!write.ok || !GuestReadable_nid_no_patch(self, sizeof(*self)) ||
+            reinterpret_cast<std::uintptr_t>(self) % alignof(GuestLocale::Implementation) != 0) {
+            throw std::invalid_argument("_Locimp destroy: invalid object");
+        }
+    }
+};
+
+void DestroyLocimp(GuestLocale::Implementation* self) {
+    const LocimpWriteScope write(self);
+    LibcLocimpVtable_nid_no_patch()->destroy(&self->base);
+}
+
+void DeleteLocimp(GuestLocale::Implementation* self) {
+    DestroyLocimp(self);
+    _ZdlPv_nid_no_patch(self);
+}
+
 } // namespace
 
 extern "C" {
@@ -168,11 +199,39 @@ GuestLocaleFacade* APS5_VABI _ZNSt6locale6globalERKS__nid_postfix(GuestLocaleFac
     return result;
 }
 
+GuestLocaleFacade* APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch(GuestLocaleFacade* result) {
+    const GuestWriteScope resultWrite(result, sizeof(*result));
+    if (!resultWrite.ok) throw std::invalid_argument("locale::empty: unwritable result");
+    std::unique_ptr<GuestLocale::Implementation, decltype(&_ZdlPv_nid_no_patch)> locale{
+        static_cast<GuestLocale::Implementation*>(_Znwm_nid_no_patch(sizeof(GuestLocale::Implementation))), &_ZdlPv_nid_no_patch};
+    ConstructLocimp(locale.get(), true);
+    const GuestLocaleFacade value{locale.get()};
+    if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value))) throw std::invalid_argument("locale::empty: unwritable result");
+    locale.release();
+    return result;
+}
+APS5_EXPORT("K-5mtupQZ4g", _ZNSt6locale5emptyEv_nid_no_patch);
+
+void APS5_VABI _ZNSt6locale7_LocimpC1Eb_nid_postfix(GuestLocale::Implementation* self, bool transparent) {
+    ConstructLocimp(self, transparent);
+}
+
+void APS5_VABI _ZNSt6locale7_LocimpD0Ev_nid_postfix(GuestLocale::Implementation* self) {
+    DeleteLocimp(self);
+}
+
+void APS5_VABI _ZNSt6locale7_LocimpD1Ev_nid_no_patch(GuestLocale::Implementation* self) {
+    DestroyLocimp(self);
+}
+APS5_EXPORT("aD-iqbVlHmQ", _ZNSt6locale7_LocimpD1Ev_nid_no_patch);
+
+void APS5_VABI _ZNSt6locale7_LocimpD2Ev_nid_no_patch(GuestLocale::Implementation* self) {
+    DestroyLocimp(self);
+}
+APS5_EXPORT("So6gSmJMYDs", _ZNSt6locale7_LocimpD2Ev_nid_no_patch);
+
 void APS5_VABI _ZNSt6locale7_LocimpC2Eb_nid_postfix(GuestLocale::Implementation* self, bool transparent) {
-    const GuestLocale::Implementation value{{LibcLocimpVtable_nid_no_patch(), 1, 0}, nullptr, 0, 0, transparent, "*"};
-    if (!CopyOut(self, value)) {
-        throw std::invalid_argument("_Locimp: null object");
-    }
+    ConstructLocimp(self, transparent);
 }
 
 void APS5_VABI _ZNSt8_LocinfoC1EiPKc_nid_postfix(GuestLocale::LocinfoStorage* self, int category, const char* localeName) {
@@ -216,20 +275,37 @@ void APS5_VABI _Setgloballocale_nid_postfix(void* pointer) {
     g_globalLocale.store(static_cast<GuestLocale::Implementation*>(pointer), std::memory_order_release);
 }
 
-void APS5_VABI _Deletegloballocale_nid_postfix(void* pointer) {
+}
+
+namespace {
+
+void ReleaseLocaleReference(const void* pointer) {
     GuestLocale::Implementation* locale = nullptr;
     if (!CopyIn(pointer, locale)) {
         throw std::invalid_argument("_Deletegloballocale: null locale reference");
     }
     if (locale == nullptr) return;
     GuestLocale::Facet baseCopy{};
-    if (!CopyIn(locale, baseCopy) || baseCopy.vtable == nullptr) {
+    if (reinterpret_cast<std::uintptr_t>(locale) % alignof(GuestLocale::Implementation) != 0 ||
+        !CopyIn(locale, baseCopy) || baseCopy.vtable == nullptr) {
         throw std::invalid_argument("_Deletegloballocale: unreadable locale object");
     }
     GuestLocale::FacetVtable vtableCopy{};
-    if (!CopyIn(baseCopy.vtable, vtableCopy) || vtableCopy.release == nullptr ||
-        !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release))) {
+    if (LibcOwnsLocaleVtable_nid_no_patch(baseCopy.vtable)) {
+        vtableCopy = *baseCopy.vtable;
+    } else if (!CopyIn(baseCopy.vtable, vtableCopy) ||
+               !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release))) {
         throw std::invalid_argument("_Deletegloballocale: invalid locale vtable");
+    }
+    const auto* native = LibcLocimpVtable_nid_no_patch();
+    if (vtableCopy.release == native->release && vtableCopy.deleteObject == native->deleteObject) {
+        {
+            const LocimpWriteScope write(locale);
+            if (!native->release(&locale->base)) return;
+            native->destroy(&locale->base);
+        }
+        _ZdlPv_nid_no_patch(locale);
+        return;
     }
     GuestLocale::Facet* released = nullptr;
     {
@@ -245,11 +321,30 @@ void APS5_VABI _Deletegloballocale_nid_postfix(void* pointer) {
         throw std::invalid_argument("_Deletegloballocale: unreadable released locale");
     }
     GuestLocale::FacetVtable releasedVtable{};
-    if (!CopyIn(releasedCopy.vtable, releasedVtable) || releasedVtable.deleteObject == nullptr ||
-        !IsExecutableAddress(reinterpret_cast<const void*>(releasedVtable.deleteObject))) {
+    if (LibcOwnsLocaleVtable_nid_no_patch(releasedCopy.vtable)) {
+        releasedVtable = *releasedCopy.vtable;
+    } else if (!CopyIn(releasedCopy.vtable, releasedVtable) ||
+               !IsExecutableAddress(reinterpret_cast<const void*>(releasedVtable.deleteObject))) {
         throw std::invalid_argument("_Deletegloballocale: invalid released locale vtable");
     }
-    releasedVtable.deleteObject(released);
+    if (releasedVtable.deleteObject == native->deleteObject) {
+        DeleteLocimp(reinterpret_cast<GuestLocale::Implementation*>(released));
+    } else {
+        releasedVtable.deleteObject(released);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void APS5_VABI _ZNSt6localeD1Ev_nid_no_patch(GuestLocaleFacade* self) {
+    ReleaseLocaleReference(self);
+}
+APS5_EXPORT("pMWnITHysPc", _ZNSt6localeD1Ev_nid_no_patch);
+
+void APS5_VABI _Deletegloballocale_nid_postfix(void* pointer) {
+    ReleaseLocaleReference(pointer);
 }
 
 }

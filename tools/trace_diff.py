@@ -101,7 +101,7 @@ def coverage_section(a, b):
     for side, digest in (("a", a), ("b", b)):
         rows = [row for row in digest["threads"] if "untraced_ms_per_frame" in row or "folded_ms_per_frame" in row]
         sides[side] = {"missing": not digest["threads"],
-                       "threads": len({row["thread"] for row in rows}),
+                       "threads": len(rows),
                        "untraced_ms_per_frame": sum(row.get("untraced_ms_per_frame", 0.0) for row in rows),
                        "folded_ms_per_frame": sum(row.get("folded_ms_per_frame", 0.0) for row in rows)}
     delta = {key: sides["b"][key] - sides["a"][key] for key in ("untraced_ms_per_frame", "folded_ms_per_frame")}
