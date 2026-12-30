@@ -4889,6 +4889,29 @@ void TestCallbacksThatThrow() {
     }
 }
 
+void APS5_VABI ThrowAtAListChange(const void* page, const void*, const void*, const void*) {
+    WKPageSetPageLoaderClient(page, nullptr);
+    throw std::runtime_error("list");
+}
+
+void TestLoadAfterAMoveThatThrew() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        ItemScene scene("a load after a move in the list whose callback threw", {"https://example.test/x", "https://example.test/y"}, nullptr, false);
+        WKPageLoaderClientV6 client{};
+        client.base = {6, &scene};
+        client.didChangeBackForwardList = &ThrowAtAListChange;
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+        WKPageGoBack(scene.page);
+        Require(ErrorOf(&RunUntilIdle) == "list" && ErrorOf(&RunUntilIdle) == "no error");
+        scene.navigationType = 5;
+        WKPageSetPageNavigationClient(scene.page, nullptr);
+        WKPageLoadPlainTextString(scene.page, Text("z").Get());
+        scene.Turn();
+        Require(ContentsOf(scene.page) == "'z'");
+    }
+}
+
 void APS5_VABI PresentedAndThrew(const void*, void* context) {
     static_cast<Scene*>(context)->Add("presented");
     throw std::runtime_error("presented");
@@ -7065,6 +7088,7 @@ int main() {
     TestProgramOfWebKit610();
     TestAnswersAtACommit();
     TestCallbacksThatThrow();
+    TestLoadAfterAMoveThatThrew();
     TestPageControlsAfterACallbackThrew();
     TestAnswersAtAProcessStart();
     TestCallsThatStop();
