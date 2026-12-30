@@ -100,7 +100,8 @@ void TestExternalAddresses() {
 }
 
 void TestSameAddressWithAnotherTarget() {
-    server->Serve("turn", {RedirectTo("/a.html"), RedirectTo("/a.html"), RedirectTo("/b.html")});
+    server->Serve("untitled.html", {PageOf("<p>a")});
+    server->Serve("turn", {RedirectTo("/a.html"), RedirectTo("/a.html"), RedirectTo("/b.html"), RedirectTo("/untitled.html")});
     const auto load = [](NetworkScene& scene, bool allowsExternal) {
         WKPageLoadURLWithShouldOpenExternalURLsPolicy(scene.page, Owned(WKURLCreateWithUTF8CString((server->root + "turn").c_str())).Get(), allowsExternal);
         scene.RunUntil({"\nfinish"});
@@ -110,10 +111,11 @@ void TestSameAddressWithAnotherTarget() {
         return std::move(history.items.front());
     };
     NetworkScene scene;
-    const auto first = load(scene, true), same = load(scene, false), other = load(scene, false);
+    const auto first = load(scene, true), same = load(scene, false), other = load(scene, false), untitled = load(scene, false);
     RequireText(TextOf(first), "A: a.html from turn 0.00 2");
     RequireText(TextOf(same), "A: a.html from turn 0.00 2");
     RequireText(TextOf(other), "B: b.html from turn 0.00 0");
+    RequireText(TextOf(untitled), ": untitled.html from turn 0.00 0");
     Require(same.mainFrame.itemSequenceNumber == first.mainFrame.itemSequenceNumber && same.mainFrame.documentSequenceNumber == first.mainFrame.documentSequenceNumber);
     Require(other.mainFrame.itemSequenceNumber > first.mainFrame.documentSequenceNumber && other.mainFrame.documentSequenceNumber > other.mainFrame.itemSequenceNumber);
     Require(other.itemIdentifier == first.itemIdentifier && other.processIdentifier == first.processIdentifier);
@@ -158,6 +160,7 @@ void TestPolicyOfTheLastPage() {
         {[](NetworkScene& scene) { load(scene, false); load(scene, true); }, "0", "0"},
         {[](NetworkScene& scene) { ShowText(scene, server->root + "a.html"); }, "1", "1"},
         {[](NetworkScene& scene) { ShowText(scene, "http://text.test/"); }, "1", "1"},
+        {[](NetworkScene& scene) { ShowText(scene, "http://text.test/"); load(scene, true); }, "1", "1"},
         {[](NetworkScene& scene) {
             ShowInsteadOf(scene.page, "A", (server->root + "a.html").c_str());
             scene.RunUntil({"\nfinish"});
