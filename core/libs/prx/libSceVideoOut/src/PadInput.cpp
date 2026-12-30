@@ -756,6 +756,9 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
     keyboardMouse.SetMouseTouchpad(mouseTouchpad);
+    if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT && keyboardMouse.HasPendingMouseTouch()) {
+        publish(window.FrameNumber(), 0);
+    }
     static const bool mouseGyro = std::getenv("ANYPS5_MOUSE_GYRO") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_GYRO")) == "1";
     keyboardMouse.SetMouseGyro(mouseGyro);
     int viewportWidth = 0;

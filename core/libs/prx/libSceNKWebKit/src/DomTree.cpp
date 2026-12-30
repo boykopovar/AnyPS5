@@ -284,6 +284,7 @@
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -991,6 +992,7 @@ Ref<Document> CreateDocument(bool isHtmlDocument, const ParserEnvironment& envir
     document->scope.rootNode = document;
     document->scope.documentScope = document;
     document->environment = environment;
+    if (environment.settings) document->settings = WebCoreAbi::ShareSettings(*environment.settings).release();
     InitializeDocument(*document, url, isHtmlDocument ? DocumentClassHTML : 0);
     return Ref<Document>::Adopt(document);
 }

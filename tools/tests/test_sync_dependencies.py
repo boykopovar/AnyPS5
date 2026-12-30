@@ -59,6 +59,73 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.linked_operations([a, dict(c, start_us=2)])
 
+    def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
+        time = 2 ** 53
+        producer = dict(name="producer", lane="cpu", start_us=time - 2,
+                        end_us=time + 1, signals=["fence"])
+        consumer = dict(name="consumer", lane="gpu", start_us=float(time),
+                        end_us=time + 4, waits=["fence"])
+        for rows in ([producer, consumer], [consumer, producer]):
+            with self.subTest(order=[row["name"] for row in rows]):
+                with self.assertRaisesRegex(ValueError, "wait precedes producer completion"):
+                    subject.linked_operations(rows)
+
+        touching = subject.linked_operations([
+            dict(producer, end_us=time),
+            dict(consumer, end_us=time + 4),
+        ])
+        self.assertEqual(touching["links"][0]["gap_us"], 0)
+        fractional = subject.linked_operations([
+            dict(producer, start_us=7, end_us=10),
+            dict(consumer, start_us=10.25, end_us=14.25),
+        ])
+        self.assertEqual(fractional["links"][0]["gap_us"], 0.25)
+
+    def test_nonfinite_derived_costs_fail_before_writing_reports(self):
+        import gzip
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json.gz"
+            trace.write_bytes(gzip.compress(b"[]"))
+            cases = [
+                ([dict(lane="cpu", name="wide", start_us=-1e308, end_us=1e308)], "duration"),
+                ([dict(lane="cpu", name="source", start_us=-1e308, end_us=-9e307,
+                       signals=["f"]),
+                  dict(lane="gpu", name="target", start_us=9.5e307, end_us=1e308,
+                       waits=["f"])], "gap"),
+                ([dict(lane="cpu", name="source", start_us=-1e308, end_us=0,
+                       signals=["f"]),
+                  dict(lane="gpu", name="target", start_us=0, end_us=1e308,
+                       waits=["f"])], "accumulated cost"),
+            ]
+            for index, (operations, diagnostic) in enumerate(cases):
+                sidecar = root / f"operations-{index}.json"
+                sidecar.write_text(json.dumps(operations), encoding="utf-8")
+                dot = root / f"report-{index}.dot"
+                run = subprocess.run(
+                    [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                     "--dot", str(dot)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertEqual(run.stdout, "")
+                self.assertIn(diagnostic, run.stderr)
+                self.assertFalse(dot.exists())
+
+            finite = [dict(lane="cpu", name="cross-zero", start_us=-1e100,
+                           end_us=1e100)]
+            sidecar = root / "finite-operations.json"
+            sidecar.write_text(json.dumps(finite), encoding="utf-8")
+            dot = root / "finite.dot"
+            run = subprocess.run(
+                [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                 "--dot", str(dot)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            result = json.loads(run.stdout, parse_constant=lambda value: self.fail(value))
+            self.assertEqual(result["synchronization"]["path_work_us"], 2e100)
+            self.assertTrue(dot.is_file())
+
     def test_truncated_and_corrupt_gzip_traces_fail_cleanly(self):
         import gzip
         import subprocess
