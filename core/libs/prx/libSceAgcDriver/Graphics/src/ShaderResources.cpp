@@ -7837,7 +7837,10 @@ static std::uint64_t ReadBoundBytes(const ShaderRecompiler::DescriptorBinding& b
 
 std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent) {
     const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4u, 4u);
+    const std::array<std::uint32_t, 4> rawWords{words[0], words[1], words[2], words[3]};
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
+    const bool targetIndependent = written || (!descriptor.SwizzleEnabled() && (descriptor.Type() == 3u || descriptor.Stride() == 0));
+    const std::uint64_t targetAddress = target != nullptr ? target->MemoryAddress() : 0;
     const bool indexedType3 = descriptor.Type() == 3u && !descriptor.SwizzleEnabled() && descriptor.OutOfBounds() >= 2u;
     const bool discardedType = !ShaderRecompiler::GcnGuestShaders() && descriptor.Type() == 2u;
     Require(descriptor.Type() == 0u || indexedType3 || (discardedType && read && !written && !atomic), "buffer descriptor uses an unsupported type");
@@ -7852,7 +7855,12 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     const auto byteSize = ReadBoundBytes(binding, element, declaredBytes, written);
     if (byteSize == 0 || address == 0) {
         allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});
-        allocations.back().oversized = address != 0 && descriptor.GetSize() != 0;
+        auto& added = allocations.back();
+        added.oversized = address != 0 && descriptor.GetSize() != 0;
+        added.guestWords = rawWords;
+        added.guestTargetAddress = targetAddress;
+        added.hasGuestWords = true;
+        added.guestTargetIndependent = targetIndependent;
         return allocations.size() - 1;
     }
     Require(byteSize <= context.limits.maxStorageBufferRange, "shader buffer exceeds descriptor range limit");
@@ -7877,7 +7885,12 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
         if (!written) counters.readOnly.fetch_add(1, std::memory_order_relaxed);
     }
     allocations.push_back({address, size, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, written});
-    allocations.back().atomic = atomic;
+    auto& added = allocations.back();
+    added.atomic = atomic;
+    added.guestWords = rawWords;
+    added.guestTargetAddress = targetAddress;
+    added.hasGuestWords = true;
+    added.guestTargetIndependent = targetIndependent;
     return allocations.size() - 1;
 }
 
@@ -9859,12 +9872,25 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
     std::vector<MovedBuffer> moved;
     std::size_t movedBytes = 0;
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return moved;
+    std::size_t bindingCursor = 0;
+    const auto findBinding = [&](std::uint32_t bindingNumber) -> const Binding* {
+        const auto count = bindings.size();
+        for (std::size_t step = 0; step < count; ++step) {
+            const auto pos = (bindingCursor + step) % count;
+            if (bindings[pos].layout.binding == bindingNumber) {
+                bindingCursor = (pos + 1) % count;
+                return &bindings[pos];
+            }
+        }
+        return nullptr;
+    };
+    const std::uint64_t targetAddress = target != nullptr ? target->MemoryAddress() : 0;
     for (const auto& shader : shaders) {
         if (shader.program == nullptr) return std::nullopt;
         for (const auto& binding : shader.program->bindings) {
             if (DataRole(binding.role)) {
-                const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
-                if (kept == bindings.end() || kept->allocations.size() != 1) return std::nullopt;
+                const auto* kept = findBinding(binding.binding);
+                if (kept == nullptr || kept->allocations.size() != 1) return std::nullopt;
                 const auto index = kept->allocations.front();
                 const auto& item = allocations[index];
                 if (item.guest || item.buffer == nullptr || item.size != binding.guestDescriptor.size() * sizeof(std::uint32_t)) return std::nullopt;
@@ -9875,18 +9901,19 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 continue;
             }
             if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
-            const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
-            if (kept == bindings.end() || kept->allocations.size() != binding.count || binding.guestDescriptor.size() != static_cast<std::size_t>(binding.count) * 4u) return std::nullopt;
+            const auto* kept = findBinding(binding.binding);
+            if (kept == nullptr || kept->allocations.size() != binding.count || binding.guestDescriptor.size() != static_cast<std::size_t>(binding.count) * 4u) return std::nullopt;
             for (std::uint32_t element = 0; element < binding.count; ++element) {
+                const auto index = kept->allocations[element];
+                const auto& item = allocations[index];
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+                if (item.hasGuestWords && item.guestWords[0] == words[0] && item.guestWords[1] == words[1] && item.guestWords[2] == words[2] && item.guestWords[3] == words[3] && (item.guestTargetIndependent || item.guestTargetAddress == targetAddress)) continue;
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
                 const auto address = descriptor.Base48();
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
                 auto declaredBytes = guestBufferBytes(binding, element);
-                if (target != nullptr) declaredBytes = SwizzledBytesUpTo(descriptor, declaredBytes, target->MemoryAddress());
+                if (target != nullptr) declaredBytes = SwizzledBytesUpTo(descriptor, declaredBytes, targetAddress);
                 const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, declaredBytes, descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target), written);
-                const auto index = kept->allocations[element];
-                const auto& item = allocations[index];
                 const bool empty = size == 0 || address == 0;
                 if (!item.guest) {
                     if (empty) continue;

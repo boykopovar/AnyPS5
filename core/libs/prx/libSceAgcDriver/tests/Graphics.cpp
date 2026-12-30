@@ -9726,6 +9726,9 @@ void resourceTests() {
         const std::array<AgcDriver::Graphics::CompiledShader, 2> boundedStages{{{ShaderRecompiler::ShaderStage::Vertex, &bounded, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
         moved = boundedResources.MovedReadOnlyBuffers(boundedStages, recorder, &state.color);
         Require(moved.has_value() && moved->empty(), "a cached build whose strided buffer is read 4 bytes into the render target took it as moved for the same words and target (" + listed(moved) + ")");
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> unclippedStages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        moved = resources.MovedReadOnlyBuffers(unclippedStages, recorder, nullptr);
+        Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 232u && moved->front().size == 240, "a strided buffer with the same words took the fast path when the render target disappeared (" + listed(moved) + ")");
         recorder.Sync();
     }
     Require(mock.live == 0, "the strided buffer's moved check leaked Vulkan objects");

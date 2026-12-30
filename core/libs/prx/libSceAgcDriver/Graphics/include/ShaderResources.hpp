@@ -673,6 +673,10 @@ private:
         std::uint32_t dataByte = 0;
         bool oversized = false;
         bool atomic = false;
+        std::array<std::uint32_t, 4> guestWords{};
+        std::uint64_t guestTargetAddress = 0;
+        bool hasGuestWords = false;
+        bool guestTargetIndependent = false;
     };
     struct DataPatch {
         std::size_t allocation;
