@@ -1126,11 +1126,21 @@ void CheckTransactionSaveTime() {
     Check(newestTime("time-new", "an unchanged commit must not move the older save to the front") == original + 3600,
           "keep the newer save time");
     const auto working = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    const auto checkFailedCommitTime = [&](const char* step, std::int64_t expected) {
+        FailStep(step, 1);
+        const int result = sceSaveDataCommit(&commit);
+        ClearFailingStep();
+        Check(result == SaveDataErrorInternal && stepCalls == 1, std::string("fail commit at ") + step);
+        std::int64_t time = 0;
+        Check(sceSaveDataGetParam(&mounted.mount_point, 5, &time, sizeof(time), nullptr) == 0 && time == expected,
+              std::string("keep the mounted time after failure at ") + step);
+    };
     WriteText(working / "data", "original");
     Check(sceSaveDataCommit(&commit) == 0, "commit identical bytes");
     Check(newestTime("time-new", "rewriting identical bytes must preserve save order") == original + 3600,
           "keep the newer save time after an identical write");
     WriteText(working / "data", "modified");
+    checkFailedCommitTime("transaction.complete", original);
     Check(sceSaveDataCommit(&commit) == 0 && ReadText(live / "data") == "modified", "publish a same-size overwrite");
     const auto overwritten = newestTime("time-old", "overwriting a file must move the edited save to the front");
     Check(overwritten > original + 3600, "an overwrite must advance the fallback save time");
@@ -1142,6 +1152,8 @@ void CheckTransactionSaveTime() {
     Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare again after the published time changes");
     WriteText(working / "temp", "temporary");
     Check(std::filesystem::remove(working / "temp"), "remove the temporary file before commit");
+    SetDirectoryTime(working, original + 6000);
+    checkFailedCommitTime("transaction.begin", original + 6000);
     Check(sceSaveDataCommit(&commit) == 0, "commit after removing the temporary file");
     const auto retained = newestTime("time-old", "find the republished save");
     Check(retained == original + 5400, "an unchanged commit must keep the live time even when the working time differs");

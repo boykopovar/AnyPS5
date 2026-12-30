@@ -949,40 +949,85 @@ struct TransactionDirectory {
     TransactionDirectory& operator=(const TransactionDirectory&) = delete;
 };
 
-static void copy_directory_time(const std::filesystem::path& source, const std::filesystem::path& destination) {
-    std::error_code error;
+#ifdef _WIN32
+using DirectoryTime = FILETIME;
+#else
+using DirectoryTime = std::filesystem::file_time_type;
+#endif
+
+static DirectoryTime directory_time(const std::filesystem::path& source) {
 #ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &data)) {
         throw std::filesystem::filesystem_error("SaveData: cannot read the modification time of", source, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
     }
+    return data.ftLastWriteTime;
+#else
+    return std::filesystem::last_write_time(source);
+#endif
+}
+
+static void set_directory_time(const std::filesystem::path& destination, DirectoryTime written) {
+    std::error_code error;
+#ifdef _WIN32
     const HANDLE handle = CreateFileW(destination.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         throw std::filesystem::filesystem_error("SaveData: cannot open the directory", destination, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
     }
-    if (!SetFileTime(handle, nullptr, nullptr, &data.ftLastWriteTime)) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    if (!SetFileTime(handle, nullptr, nullptr, &written)) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     CloseHandle(handle);
 #else
-    const auto written = std::filesystem::last_write_time(source, error);
-    require_no_error(error, "SaveData: cannot read the modification time of", source);
     std::filesystem::last_write_time(destination, written, error);
 #endif
     require_no_error(error, "SaveData: cannot set the modification time of", destination);
 }
 
+class WorkingDirectoryTimes {
+public:
+    WorkingDirectoryTimes() = default;
+    WorkingDirectoryTimes(const WorkingDirectoryTimes&) = delete;
+    WorkingDirectoryTimes& operator=(const WorkingDirectoryTimes&) = delete;
+
+    void synchronize(const std::filesystem::path& working, const std::filesystem::path& staged) {
+        const auto before = directory_time(working);
+        const auto after = directory_time(staged);
+#ifdef _WIN32
+        if (CompareFileTime(&before, &after) == 0) return;
+#else
+        if (before == after) return;
+#endif
+        originals.emplace_back(working, before);
+        set_directory_time(working, after);
+    }
+
+    void commit() {
+        originals.clear();
+    }
+
+    ~WorkingDirectoryTimes() {
+        for (const auto& [path, time] : originals) {
+            try {
+                set_directory_time(path, time);
+            } catch (const std::filesystem::filesystem_error& error) {
+                SAVEDATA_TRACE("cannot restore working save time: %s", error.what());
+            }
+        }
+    }
+
+private:
+    std::vector<std::pair<std::filesystem::path, DirectoryTime>> originals;
+};
+
 static void copy_transaction_save(const std::string& source, const std::string& destination, const std::string& live = {}) {
     require_plain_tree(source);
     copy_tree("transaction.copy", source, destination);
     if (live.empty() || !path_exists(live)) {
-        copy_directory_time(source, destination);
+        set_directory_time(destination, directory_time(source));
     } else if (same_save_files(destination, live)) {
-        copy_directory_time(live, destination);
-        copy_directory_time(live, source);
+        set_directory_time(destination, directory_time(live));
     } else if (std::filesystem::last_write_time(source) > std::filesystem::last_write_time(live)) {
-        copy_directory_time(source, destination);
-    } else {
-        copy_directory_time(destination, source);
+        set_directory_time(destination, directory_time(source));
     }
     for (const char* suffix : {".param", ".blocks"}) {
         if (plain_type(source + suffix) != std::filesystem::file_type::not_found) {
@@ -1123,16 +1168,21 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
         const PublicationLock lock;
         recover_publication();
         TransactionDirectory publication;
+        WorkingDirectoryTimes workingTimes;
         std::vector<std::string> saves;
         for (const auto* mount : mounts) {
             const std::string dirName = std::filesystem::path(mount->real_path).filename().string();
             require_plain_paths(dirName, {SAVE_DIR});
             const std::string staging = publication.path + "/prepared/" + dirName;
             make_directories(staging);
-            copy_transaction_save(mount->data_path(), staging + "/next", mount->real_path);
+            const auto working = mount->data_path();
+            const auto next = staging + "/next";
+            copy_transaction_save(working, next, mount->real_path);
+            workingTimes.synchronize(working, next);
             saves.push_back(mount->real_path);
         }
         publish_prepared(publication, saves);
+        workingTimes.commit();
     } catch (const std::filesystem::filesystem_error&) {
         return SAVE_DATA_ERROR_INTERNAL;
     }
