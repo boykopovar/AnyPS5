@@ -340,7 +340,6 @@ extern "C" std::int32_t APS5_VABI FT_Match_Size_nid_postfix(GuestFaceRec* face, 
     }
     width = MatchRound(width, __func__);
     height = MatchRound(height, __func__);
-    if (!width || !height) return FT_Err_Invalid_Pixel_Size;
     if (header.num_fixed_sizes > 0 && !header.available_sizes) NotImplemented_nid_no_patch(__func__);
     for (std::int32_t index = 0; index < header.num_fixed_sizes; ++index) {
         GuestBitmapSize strike{};

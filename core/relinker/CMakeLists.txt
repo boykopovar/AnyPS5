@@ -1273,5 +1273,5 @@ if(BUILD_TESTING)
     file(MAKE_DIRECTORY ${relinkerTestTemp})
     get_property(relinkerTests DIRECTORY PROPERTY TESTS)
     set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT
-        "TMPDIR=${relinkerTestTemp};TEMP=${relinkerTestTemp};TMP=${relinkerTestTemp};PYTHONUTF8=1")
+        "TMPDIR=${relinkerTestTemp};TEMP=${relinkerTestTemp};TMP=${relinkerTestTemp};PYTHONUTF8=1;GIT_CEILING_DIRECTORIES=${relinkerTestTemp}")
 endif()

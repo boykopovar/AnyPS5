@@ -1,0 +1,1 @@
+target_link_libraries(agc_driver_indirect_records_other_address_pass_tests PRIVATE libkernel)
