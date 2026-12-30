@@ -925,7 +925,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
             }
         }
         addresses[component] = addressWithContext(context, instruction, resource, prepared, GetFormatComponentByteOffset(info, component), info.packedBitfield ? 4u : info.componentBits[component] / 8u, true);
-        inBounds = both(state, inBounds, Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), required[component]), addresses[component].inBounds));
+        inBounds = both(state, inBounds, addresses[component].inBounds);
     }
     if (const auto alignment = std::min(info.byteSize, 4u); alignment > 1u) inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, ConstantU32(state, alignment)));
     if (store) {
