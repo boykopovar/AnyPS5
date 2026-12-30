@@ -35,6 +35,15 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_report_duration(self):
+        text = section("Run")
+        data = report("stop-none.json")
+        run = data["run"]
+        self.assertIn("| `seconds` |", text)
+        self.assertIn(summary_line(data, "Progress"), text)
+        self.assertIn(f"{run['milestones']['firstPresent']} seconds", text)
+        self.assertIn(f"{run['fpsWindowSeconds']} seconds", text)
+
     def test_milestone_coverage(self):
         text = section("Which milestones a system records")
         for name in ("missing-metadata-gpu.json", "zero-present.json"):

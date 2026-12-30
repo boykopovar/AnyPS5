@@ -75,8 +75,11 @@ The run ID and commit are checked only against their hexadecimal patterns. The r
 
 ## Run
 
+The summary pairs the furthest stage with the total run time. In `stop-none.json`, `Progress: presents after 312.4 seconds` means the run lasted 312.4 seconds. The first frame was presented at 9.3 seconds (`milestones.firstPresent`), and the window used to calculate average FPS lasted 303.1 seconds (`fpsWindowSeconds`).
+
 | Field | Meaning |
 |---|---|
+| `seconds` | Total elapsed time in seconds from the start of the run. |
 | `stage` | The furthest milestone the runtime observed. `unknown` is the starting value. The runtime never claims `converts`: conversion happens in the converter. |
 | `loads` | The entry bridge reached its startup handoff. On Windows this is after loading the startup libraries and resolving required eager imports. Imports can still load later. |
 | `starts` | The entry bridge reached the call to the app's main entry point. |
@@ -85,7 +88,7 @@ The run ID and commit are checked only against their hexadecimal patterns. The r
 | `milestones` | Seconds since start for each observed milestone. |
 | `exit` | `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the app is not automatically a crash. |
 | `exitCode` | The process exit code when known, otherwise null. |
-| `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window. Both are null with fewer than two presented frames. |
+| `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window in seconds. Both are null with fewer than two presented frames. |
 | `frameMs` | Frame-time percentiles in milliseconds: `p50`, `p90` and `p99` of the intervals between presented frames, over the most recent 2,048 intervals. Null with fewer than two presented frames, or when milestones are not covered. For `n` sorted intervals, percentile `p` is the value at zero-based position `floor(p * n)`, or the last value when that position is past the end. This is the same math the optional performance trace uses. It is not nearest-rank: with 10 intervals, `p50` is the 6th value and `p90` the 10th, where nearest-rank gives the 5th and the 9th. `tools/presentmon_compare.py` reports nearest-rank, so its `p99` can be one rank lower than this one for the same frames. |
 | `longestFrameMs` | The longest interval between two presented frames over the whole run, in milliseconds. A frame that stays on screen for most of the run, because the app froze or sat on a screen that does not redraw, shows here even when `averageFps` and `frameMs` look ordinary. Null with fewer than two presented frames, or when milestones are not covered. Reports from builds before this field have no `longestFrameMs`. |
 | `redZone` | Red-zone framing counts read from the executable's `.rzframe` section on Windows: `leaves` (red-zone leaves found), `unframed` (leaves left unframed), and `imagesWithoutBounds` (images without `.eh_frame` bounds). Omitted on other platforms or when the executable has no `.rzframe` section. |
