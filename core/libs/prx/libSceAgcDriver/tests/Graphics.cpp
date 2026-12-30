@@ -9729,6 +9729,41 @@ void resourceTests() {
         const std::array<AgcDriver::Graphics::CompiledShader, 2> unclippedStages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
         moved = resources.MovedReadOnlyBuffers(unclippedStages, recorder, nullptr);
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 232u && moved->front().size == 240, "a strided buffer with the same words took the fast path when the render target disappeared (" + listed(moved) + ")");
+        auto farColor = state.color;
+        farColor.address += 0x10000000u;
+        ShaderRecompiler::RecompileResult swizzledVertex;
+        swizzledVertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {true}; }));
+        AgcDriver::Graphics::ShaderResources swizzledResources(context, swizzledVertex, fragment, farColor, 0, 0);
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> swizzledStages{{{ShaderRecompiler::ShaderStage::Vertex, &swizzledVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        moved = swizzledResources.MovedReadOnlyBuffers(swizzledStages, recorder, &state.color);
+        Require(!moved.has_value(), "a written swizzled buffer with the same words was not refused when the render target moved into its tail (" + listed(moved) + ")");
+        std::vector<std::byte> storage(0x8000u);
+        auto* mappedBlock = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(storage.data()) + 0x3fffu) & ~std::uintptr_t{0x3fffu});
+        constexpr std::size_t mappedBytes = 0x4000u;
+        auto oversizedContext = context;
+        oversizedContext.limits.maxStorageBufferRange = 0x8000u;
+        ShaderRecompiler::RecompileResult oversizedVertex;
+        oversizedVertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(mappedBlock, 0xffffffffu)));
+        AgcDriver::Graphics::ShaderResources oversizedResources(oversizedContext, oversizedVertex, fragment, farColor, 0, 0);
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> oversizedStages{{{ShaderRecompiler::ShaderStage::Vertex, &oversizedVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        {
+            struct AllocationGuard {
+                void* base;
+                std::size_t bytes;
+                AllocationGuard(void* p, std::size_t n) : base(p), bytes(n) {
+                    auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+                    GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, base, bytes, true, true, true);
+                    GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+                }
+                ~AllocationGuard() {
+                    auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+                    GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, base);
+                    GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+                }
+            } registered{mappedBlock, mappedBytes};
+            moved = oversizedResources.MovedReadOnlyBuffers(oversizedStages, recorder, &farColor);
+            Require(!moved.has_value(), "an oversized buffer built empty was not refused once memory was registered at its base (" + listed(moved) + ")");
+        }
         recorder.Sync();
     }
     Require(mock.live == 0, "the strided buffer's moved check leaked Vulkan objects");

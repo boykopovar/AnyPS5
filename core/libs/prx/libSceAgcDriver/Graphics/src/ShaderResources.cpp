@@ -7835,11 +7835,25 @@ static std::uint64_t ReadBoundBytes(const ShaderRecompiler::DescriptorBinding& b
     return ReadBoundBytes(declared, written, atomic, element < binding.bufferReadBound.size() ? binding.bufferReadBound[element] : 0u);
 }
 
+bool ShaderResources::sizeFollowsWords(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const {
+    const auto* words = binding.guestDescriptor.data() + element * 4u;
+    const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
+    if (descriptor.SwizzleEnabled()) return false;
+    const bool raw = descriptor.Type() == 3u;
+    const auto bytes = raw ? static_cast<std::uint64_t>(descriptor.NumRecords()) : GuestBufferBytes(binding, element);
+    if (bytes >= context.limits.maxStorageBufferRange) return false;
+    if (descriptor.BoundBytes() > descriptor.GetSize() && bytes > descriptor.GetSize()) return false;
+    const std::uint64_t stride = raw ? 0u : descriptor.Stride();
+    const auto overhang = (descriptor.Base48() + bytes) % 0x4000u;
+    return stride == 0 || overhang == 0 || overhang >= stride;
+}
+
 std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent) {
     const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4u, 4u);
     const std::array<std::uint32_t, 4> rawWords{words[0], words[1], words[2], words[3]};
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
-    const bool targetIndependent = written || (!descriptor.SwizzleEnabled() && (descriptor.Type() == 3u || descriptor.Stride() == 0));
+    const bool followsWords = sizeFollowsWords(binding, element);
+    const bool targetIndependent = !descriptor.SwizzleEnabled() && (written || descriptor.Type() == 3u || descriptor.Stride() == 0);
     const std::uint64_t targetAddress = target != nullptr ? target->MemoryAddress() : 0;
     const bool indexedType3 = descriptor.Type() == 3u && !descriptor.SwizzleEnabled() && descriptor.OutOfBounds() >= 2u;
     const bool discardedType = !ShaderRecompiler::GcnGuestShaders() && descriptor.Type() == 2u;
@@ -7859,7 +7873,7 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
         added.oversized = address != 0 && descriptor.GetSize() != 0;
         added.guestWords = rawWords;
         added.guestTargetAddress = targetAddress;
-        added.hasGuestWords = true;
+        added.hasGuestWords = followsWords;
         added.guestTargetIndependent = targetIndependent;
         return allocations.size() - 1;
     }
@@ -7889,7 +7903,7 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     added.atomic = atomic;
     added.guestWords = rawWords;
     added.guestTargetAddress = targetAddress;
-    added.hasGuestWords = true;
+    added.hasGuestWords = followsWords;
     added.guestTargetIndependent = targetIndependent;
     return allocations.size() - 1;
 }
