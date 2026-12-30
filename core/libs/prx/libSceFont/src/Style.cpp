@@ -104,17 +104,24 @@ int AccessFontSettings(FontHandle fontHandle, Access&& access) {
 }
 
 bool HasTypographyRecordFeature(const void* record, int typographic) {
-    const auto* bytes = static_cast<const std::byte*>(record);
-    std::uint32_t count;
-    std::memcpy(&count, bytes + 32, sizeof(count));
+    constexpr std::uint32_t MaxEntries = 16;
+    const ErrnoGuard errnoGuard;
+    const auto countAddress = FieldAddress(record, 32, sizeof(std::uint32_t));
+    std::uint32_t count = 0;
+    if (countAddress == 0 || !GuestCopyIn_nid_no_patch(&count, reinterpret_cast<const void*>(countAddress), sizeof(count))) return false;
+    if (count == 0 || count > MaxEntries) return false;
     for (std::uint32_t index = 0; index < count; ++index) {
-        std::int32_t fontId;
-        std::memcpy(&fontId, bytes + 36 + sizeof(fontId) * index, sizeof(fontId));
+        const auto fontIdAddress = FieldAddress(record, 36 + sizeof(std::int32_t) * index, sizeof(std::int32_t));
+        std::int32_t fontId = 0;
+        if (fontIdAddress == 0 || !GuestCopyIn_nid_no_patch(&fontId, reinterpret_cast<const void*>(fontIdAddress), sizeof(fontId))) return false;
         if (count == 1) {
             if (typographic == 65538) return fontId == 43 || fontId == 12;
             return static_cast<std::uint32_t>(fontId) <= 29 && (0x30000c00u & (1u << fontId)) != 0;
         }
-        if ((std::to_integer<unsigned>(bytes[100 + index]) & 0x80u) != 0 && fontId >= 0) return index == (typographic == 65538 ? 2u : 1u);
+        const auto flagAddress = FieldAddress(record, 100 + index, sizeof(std::uint8_t));
+        std::uint8_t flag = 0;
+        if (flagAddress == 0 || !GuestCopyIn_nid_no_patch(&flag, reinterpret_cast<const void*>(flagAddress), sizeof(flag))) return false;
+        if ((flag & 0x80u) != 0 && fontId >= 0) return index == (typographic == 65538 ? 2u : 1u);
     }
     return false;
 }
