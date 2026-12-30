@@ -7,6 +7,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -69,12 +71,21 @@ static std::filesystem::path EnterTemporaryRoot(std::string_view name) {
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--without-param-json") {
         std::filesystem::current_path(ArgumentPath(argv, 2));
-        AppInfo info{};
-        try { sceKernelGetAppInfo(getpid_nid_postfix(), &info); }
-        catch (const std::runtime_error& error) {
-            return std::string_view(error.what()) == "param.json or param.sfo not found" ? 0 : 1;
+        AppInfo info;
+        std::memset(&info, 0x5a, sizeof(info));
+        *__error_nid_postfix() = 71;
+        Require(sceKernelGetAppInfo(getpid_nid_postfix(), &info) == 0);
+        Require(*__error_nid_postfix() == 71);
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(&info);
+        for (std::size_t index = 0; index < 0x58; ++index) {
+            if (index >= 0x50 && index < 0x54) continue;
+            Require(bytes[index] == 0);
         }
-        return 1;
+        std::uint32_t marker = 0;
+        std::memcpy(&marker, bytes + 0x50, sizeof(marker));
+        Require(marker == 0xffffffffu);
+        for (std::size_t index = 0x58; index < sizeof(info); ++index) Require(bytes[index] == 0x5a);
+        return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--with-param-sfo") {
         std::filesystem::current_path(ArgumentPath(argv, 2));
@@ -91,7 +102,9 @@ int main(int argc, char** argv) {
     AppInfo info;
     std::memset(&info, 0x5a, sizeof(info));
     const int self = getpid_nid_postfix();
+    *__error_nid_postfix() = 71;
     Require(sceKernelGetAppInfo(self, &info) == 0);
+    Require(*__error_nid_postfix() == 71);
     Require(info.appId == 1);
     Require(std::strcmp(info.titleId, "PPSA97358") == 0);
     Require(info.unknown1 == 0);
@@ -118,6 +131,54 @@ int main(int argc, char** argv) {
     std::memset(expected, 0, 0x58);
     std::memset(expected + 0x50, 0xff, 4);
     Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
+    const int parent = getppid_nid_postfix();
+    const auto modeled = [&](int pid) {
+        if (pid == self || pid == parent || pid == 0) return true;
+        for (const int known : {1, 50, 2, 3, 4, 5, 10}) {
+            if (pid == known) return true;
+        }
+        return false;
+    };
+    std::uint8_t generic[0x100];
+    std::memset(generic, 0x5a, sizeof(generic));
+    std::memset(generic, 0, 0x58);
+    std::memset(generic + 0x50, 0xff, 4);
+    const auto checkOther = [&](int pid) {
+        std::uint8_t record[0x100];
+        std::memset(record, 0x5a, sizeof(record));
+        *__error_nid_postfix() = 71;
+        Require(sceKernelGetAppInfo(pid, record) == 0);
+        Require(*__error_nid_postfix() == 71);
+        Require(std::memcmp(record, generic, sizeof(record)) == 0);
+        Require(sceKernelGetAppInfo(pid, nullptr) == 0);
+    };
+    for (const int pid : {1, 50, 2, 3, 4, 5, 10}) {
+        if (pid != self && pid != parent) checkOther(pid);
+    }
+    if (parent > 0 && parent != self && parent != 0) checkOther(parent);
+    if (parent > 0 && parent != self && parent != 0 && parent != -1) {
+        errno = 71;
+        Require(sceKernelGetAppInfo(parent, reinterpret_cast<void*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+        Require(errno == 71);
+    }
+    int nonexistentChecked = 0;
+    std::vector<int> nonexistent{77777, 999999, INT_MAX, INT_MIN, -1, -2, -7};
+    if (self < INT_MAX - 1) nonexistent.push_back(self + 1);
+    if (self < INT_MAX - 2) nonexistent.push_back(self + 2);
+    for (const int pid : nonexistent) {
+        if (modeled(pid)) continue;
+        std::uint8_t record[0x100];
+        std::memset(record, 0x5a, sizeof(record));
+        *__error_nid_postfix() = 0;
+        Require(sceKernelGetAppInfo(pid, record) == SCE_KERNEL_ERROR_ESRCH);
+        Require(*__error_nid_postfix() == 3);
+        for (const std::uint8_t byte : record) Require(byte == 0x5a);
+        *__error_nid_postfix() = 0;
+        Require(sceKernelGetAppInfo(pid, nullptr) == SCE_KERNEL_ERROR_ESRCH);
+        Require(*__error_nid_postfix() == 3);
+        ++nonexistentChecked;
+    }
+    Require(nonexistentChecked > 0);
     Require(sceKernelGetAppInfo(self, nullptr) == 0);
     Require(sceKernelGetAppInfo(0, nullptr) == 0);
     errno = 71;
