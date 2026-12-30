@@ -507,6 +507,21 @@ bool PointerMatch(const __cxxabiv1::__pbase_type_info* caught, const __cxxabiv1:
     return true;
 }
 
+static bool MemberPointerMatch(const __cxxabiv1::__pointer_to_member_type_info* caught, const std::type_info* thrown,
+                               void*& object) {
+    if (std::strcmp(thrown->name(), "Dn") == 0) {
+        static const std::ptrdiff_t nullData = -1;
+        static const std::ptrdiff_t nullFunction[2] {};
+        const bool function = std::strcmp(Kind(caught->__pointee), "N10__cxxabiv120__function_type_infoE") == 0;
+        object = const_cast<std::ptrdiff_t*>(function ? nullFunction : &nullData);
+        return true;
+    }
+    if (std::strcmp(Kind(thrown), "N10__cxxabiv129__pointer_to_member_type_infoE") != 0) return false;
+    auto* t = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(thrown);
+    if (((t->__flags & 7) & ~(caught->__flags & 7)) || ((caught->__flags & 0x60) & ~(t->__flags & 0x60))) return false;
+    return Equal(caught->__context, t->__context) && Equal(caught->__pointee, t->__pointee);
+}
+
 bool Match(const std::type_info* caught, const std::type_info* thrown, void*& object) {
     if (!caught || Equal(caught, thrown)) return true;
     if (!thrown) return false;
@@ -521,12 +536,8 @@ bool Match(const std::type_info* caught, const std::type_info* thrown, void*& ob
         object = nullptr;
         return true;
     }
-    if (std::strcmp(caughtKind, "N10__cxxabiv129__pointer_to_member_type_infoE") == 0 &&
-        std::strcmp(thrownKind, "N10__cxxabiv129__pointer_to_member_type_infoE") == 0) {
-        auto* c = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(caught);
-        auto* t = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(thrown);
-        return Equal(c->__context, t->__context) && PointerMatch(c, t, object, 0, true);
-    }
+    if (std::strcmp(caughtKind, "N10__cxxabiv129__pointer_to_member_type_infoE") == 0)
+        return MemberPointerMatch(static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(caught), thrown, object);
     Search search {caught};
     Bases(thrown, object, search);
     if (search.count == 1) { object = search.found; return true; }
