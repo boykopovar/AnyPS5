@@ -861,14 +861,22 @@ void ReplacePartContent(curl_mimepart* part, std::shared_ptr<MimeCallback> callb
     }
 }
 
-void ForgetEasyMime(CURL* easy) {
+MimeCallbacks TakePartContent(curl_mimepart* part) {
     MimeCallbacks released;
     std::lock_guard lock(mimeMutex);
+    ForgetPartContentLocked(part, released);
+    return released;
+}
+
+MimeCallbacks TakeEasyMime(CURL* easy) {
+    std::lock_guard lock(mimeMutex);
     easyMimePosts.erase(easy);
-    if (auto copies = easyMimeCopies.find(easy); copies != easyMimeCopies.end()) {
-        released = std::move(copies->second);
-        easyMimeCopies.erase(copies);
-    }
+    auto copies = easyMimeCopies.extract(easy);
+    return copies ? std::move(copies.mapped()) : MimeCallbacks{};
+}
+
+void ForgetEasyMime(CURL* easy) {
+    const auto released = TakeEasyMime(easy);
 }
 
 void CopyEasyMime(CURL* source, CURL* copy) {
@@ -1057,6 +1065,7 @@ CURLcode SetPartFile(curl_mimepart* part, const char* filename) {
         throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
     std::filesystem::path host;
     const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
+    const auto released = TakePartContent(part);
     const auto result = ::curl_mime_filedata(part, hostName.c_str());
     const auto named = ::curl_mime_filename(part, base);
     return named == CURLE_OK ? result : named;
@@ -1729,11 +1738,13 @@ std::int32_t APS5_VABI curl_easy_send_nid_postfix(CURL* curl, const void* buffer
 }
 
 void APS5_VABI curl_mime_free_nid_postfix(curl_mime* mime) {
-    ::curl_mime_free(mime);
     if (!mime) return;
     MimeCallbacks released;
-    std::lock_guard lock(mimeMutex);
-    ForgetMimeLocked(mime, released);
+    {
+        std::lock_guard lock(mimeMutex);
+        ForgetMimeLocked(mime, released);
+    }
+    ::curl_mime_free(mime);
 }
 
 
@@ -1932,9 +1943,8 @@ std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t 
 }
 
 std::int32_t APS5_VABI curl_mime_data_nid_postfix(curl_mimepart* part, const char* data, size_t datasize) {
-    const auto result = ::curl_mime_data(part, data, datasize);
-    if (part) ReplacePartContent(part, nullptr, nullptr);
-    return result;
+    const auto released = TakePartContent(part);
+    return ::curl_mime_data(part, data, datasize);
 }
 
 std::int32_t APS5_VABI curl_multi_poll_nid_postfix(CURLM* multi_handle, struct guest_curl_waitfd extra_fds[], unsigned int extra_nfds, int timeout_ms, int* ret) {
@@ -1943,13 +1953,14 @@ std::int32_t APS5_VABI curl_multi_poll_nid_postfix(CURLM* multi_handle, struct g
 }
 
 void APS5_VABI curl_easy_cleanup_nid_postfix(CURL* handle) {
-    auto context = FindEasy(handle);
-    ::curl_easy_cleanup(handle);
-    ForgetEasyMime(handle);
-    std::lock_guard lock(contextMutex);
-    easies.erase(handle);
+    const auto context = FindEasy(handle);
+    const auto callbacks = TakeEasyMime(handle);
     easyEpoch.fetch_add(1, std::memory_order_release);
+    ::curl_easy_cleanup(handle);
     if (easyCache.handle == handle) easyCache = {};
+    std::lock_guard lock(contextMutex);
+    const auto found = easies.find(handle);
+    if (found != easies.end() && found->second == context) easies.erase(found);
 }
 
 std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const char* name) {
@@ -2052,12 +2063,10 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
 
 std::int32_t APS5_VABI curl_mime_data_cb_nid_postfix(curl_mimepart* part, std::int64_t datasize, guest_curl_read_callback readfunc, guest_curl_seek_callback seekfunc, guest_curl_free_callback freefunc, void* arg) {
     if (!part) return CURLE_BAD_FUNCTION_ARGUMENT;
-    if (!readfunc) {
-        const auto result = ::curl_mime_data_cb(part, datasize, nullptr, nullptr, nullptr, arg);
-        ReplacePartContent(part, nullptr, nullptr);
-        return result;
-    }
-    auto callback = std::make_shared<MimeCallback>(MimeCallback{readfunc, seekfunc, freefunc, arg});
+    std::shared_ptr<MimeCallback> callback;
+    if (readfunc) callback = std::make_shared<MimeCallback>(MimeCallback{readfunc, seekfunc, freefunc, arg});
+    const auto released = TakePartContent(part);
+    if (!callback) return ::curl_mime_data_cb(part, datasize, nullptr, nullptr, nullptr, arg);
     const auto result = ::curl_mime_data_cb(part, datasize, MimeRead, seekfunc ? MimeSeek : nullptr, freefunc ? MimeFree : nullptr, callback.get());
     ReplacePartContent(part, std::move(callback), nullptr);
     return result;
@@ -2238,13 +2247,10 @@ std::time_t APS5_VABI curl_getdate_nid_postfix(const char* p, const std::time_t*
 
 std::int32_t APS5_VABI curl_mime_filedata_nid_postfix(curl_mimepart* part, const char* filename) {
     if (!part || !filename) {
-        const auto result = ::curl_mime_filedata(part, filename);
-        if (part) ReplacePartContent(part, nullptr, nullptr);
-        return result;
+        const auto released = TakePartContent(part);
+        return ::curl_mime_filedata(part, filename);
     }
-    const auto result = SetPartFile(part, filename);
-    ReplacePartContent(part, nullptr, nullptr);
-    return result;
+    return SetPartFile(part, filename);
 }
 
 std::int32_t APS5_VABI curl_multi_timeout_nid_postfix(CURLM* multi_handle, int64_t* milliseconds) {
@@ -2275,6 +2281,7 @@ std::int32_t APS5_VABI curl_mime_subparts_nid_postfix(curl_mimepart* part, curl_
         const auto found = partSubparts.find(part);
         unchanged = found != partSubparts.end() && found->second == subparts;
     }
+    const auto released = unchanged ? MimeCallbacks{} : TakePartContent(part);
     const auto result = ::curl_mime_subparts(part, subparts);
     if (part && !unchanged) ReplacePartContent(part, nullptr, result == CURLE_OK ? subparts : nullptr);
     return result;
@@ -2335,7 +2342,7 @@ CURLM* APS5_VABI curl_multi_init_nid_postfix() {
         auto context = std::make_shared<MultiContext>();
         CurlSockets::BindMulti_nid_no_patch(multi, &context->sockets);
         std::lock_guard lock(contextMutex);
-        multis.emplace(multi, std::move(context));
+        multis.insert_or_assign(multi, std::move(context));
     } catch (const std::bad_alloc&) {
         ::curl_multi_cleanup(multi);
         return nullptr;
@@ -2344,10 +2351,12 @@ CURLM* APS5_VABI curl_multi_init_nid_postfix() {
 }
 
 std::int32_t APS5_VABI curl_multi_cleanup_nid_postfix(CURLM* multi_handle) {
-    auto result = ::curl_multi_cleanup(multi_handle);
+    const auto context = FindMulti(multi_handle);
+    const auto result = ::curl_multi_cleanup(multi_handle);
     if (result == CURLM_OK) {
         std::lock_guard lock(contextMutex);
-        multis.erase(multi_handle);
+        const auto found = multis.find(multi_handle);
+        if (found != multis.end() && found->second == context) multis.erase(found);
     }
     return result;
 }
