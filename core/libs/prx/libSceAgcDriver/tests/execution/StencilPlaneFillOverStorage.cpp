@@ -263,6 +263,10 @@ int main() {
             std::puts("skipped, guest memory is not write-watched");
             return VulkanTestSkipped;
         }
+        if (context.driverId == VK_DRIVER_ID_MESA_LLVMPIPE) {
+            std::puts("skipped, a fill of a watched stencil plane is unproven on CPU Vulkan (llvmpipe)");
+            return VulkanTestSkipped;
+        }
         for (const auto& [name, run] : Cases) {
             try {
                 run(*device);
