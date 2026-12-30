@@ -609,6 +609,22 @@ struct LeftPlane {
         Require(!duringLeftStore, "the stencil store made no round trip through the CPU");
     }
 
+    void KeepsGuestWriteBehindStore(const LeftPlane& gap, bool newerDraw) const {
+        const auto begin = std::min(stencilBase, gap.stencilBase);
+        const auto bytes = std::max(stencilBase, gap.stencilBase) + LeftStencilBytes - begin;
+        StoreGap::Around(gap.stencilBase, [&] {
+            Require(Holds(DrawnStencil) == LeftStencilBytes, "the plane was not stored before the other one");
+            if (newerDraw) Require(Draws(Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)) == LeftTexels, "the newer draw did not cover the plane");
+            GuestFills(LateGuestStencil, LeftStencilBytes);
+            AgcDriver::GuestMemory::CollectWritesUncached(stencilBase, LeftStencilBytes);
+        }, [&] { Flushes(begin, bytes); });
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto shown = Shows(LateGuestStencil);
+        Require(shown == LeftTexels, "a draw sees " + std::to_string(shown) + " bytes of a guest write behind the store");
+        FlushesStencil();
+        Require(Holds(LateGuestStencil) == LeftStencilBytes, "a stencil store took a guest write behind the store before");
+    }
+
     void KeepsNewerDraw(const LeftPlane& gap) const {
         StoresAround(gap, [this] { Require(Draws(Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)) == LeftTexels, "the newer draw did not cover the plane"); });
         FlushesStencil();
@@ -773,6 +789,8 @@ constexpr LeftCase LeftCases[]{
     }},
     {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane); }},
     {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(LeftPlane(plane.device, plane.shaders, false)); }},
+    {"guest write after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindStore(LeftPlane(plane.device, plane.shaders, false), false); }},
+    {"guest write behind a newer draw after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindStore(LeftPlane(plane.device, plane.shaders, false), true); }},
     {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane); }, true},
     {"newer clear after the store", [](LeftPlane& plane) { plane.KeepsNewerClear(LeftPlane(plane.device, plane.shaders, false)); }},
     {"sampled before the store", [](LeftPlane& plane) {
