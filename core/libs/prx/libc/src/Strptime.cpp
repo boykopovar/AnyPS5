@@ -84,6 +84,7 @@ bool ParseDigits(const char*& buf, int minDigits, int maxDigits, int minVal, int
 
 bool ParseSignedInt64(const char*& buf, std::int64_t& out) {
     const char* p = buf;
+    while (std::isspace(static_cast<unsigned char>(*p))) ++p;
     bool negative = false;
     if (*p == '-') {
         negative = true;

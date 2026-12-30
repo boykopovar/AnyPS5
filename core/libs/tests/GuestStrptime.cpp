@@ -611,6 +611,11 @@ static void TestEpochSeconds() {
         Require(tm.tm_wday == expected.tm_wday);
         Require(tm.tm_yday == expected.tm_yday);
         Require(tm.tm_isdst == expected.tm_isdst);
+
+        std::snprintf(input, sizeof(input), "%12lld,", static_cast<long long>(epoch));
+        GuestTm padded{};
+        Require(strptime_nid_postfix(input, "%s", &padded) == input + 12);
+        Require(std::memcmp(&padded, &expected, sizeof(padded)) == 0);
     }
 
     GuestTm tmOverride{};
@@ -682,6 +687,7 @@ static void TestEpochSeconds() {
     GuestTm tmBad{};
     Require(strptime_nid_postfix("99999999999999999999", "%s", &tmBad) == nullptr);
     Require(strptime_nid_postfix("abc", "%s", &tmBad) == nullptr);
+    Require(strptime_nid_postfix("  - 1", "%s", &tmBad) == nullptr);
 }
 
 int main() {
