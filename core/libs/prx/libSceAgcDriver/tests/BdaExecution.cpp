@@ -515,8 +515,47 @@ static void RunBdaAnchorTests(const Context& context) {
     compare(*continuing, {0xfff00}, mixed);
 }
 
+static void RunBdaRangeTailTests(const Context& context, bool store) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint64_t guest = 0x7fff12350000ULL;
+    constexpr std::size_t wholeWords = 8;
+    Buffer table(context, sizeof(Abi::Header) + sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    for (const std::size_t bytes : {5, 6, 7}) {
+        for (const bool coherent : {false, true}) {
+            if (!store && coherent) continue;
+            const std::string label = std::string(store ? "BDA store" : "BDA read") + (coherent ? " (coherent)" : "") + " of the last byte of a " + std::to_string(bytes) + "-byte range ";
+            Buffer data(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+            auto* mapped = data.Bytes().data();
+            std::array<std::uint8_t, wholeWords> expected{};
+            for (std::size_t index = 0; index < wholeWords; ++index) expected[index] = static_cast<std::uint8_t>(0x10 + index);
+            std::memcpy(mapped, expected.data(), expected.size());
+            const Abi::Header header{Abi::Version, 1, sizeof(Abi::Range), 0};
+            std::array<Abi::Range, 1> range{{{guest, guest + bytes, data.DeviceAddress(), store ? Abi::Read | Abi::Write : Abi::Read, 0}}};
+            if (store) Require(Abi::AssignWrittenBlocks(range.data(), range.size()), label + "did not fit the written-page pool");
+            std::memcpy(table.Bytes().data(), &header, sizeof(header));
+            std::memcpy(table.Bytes().data() + sizeof(header), range.data(), sizeof(range));
+            std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+            std::memset(output.Bytes().data(), 0, output.Bytes().size());
+            const auto last = guest + bytes - 1;
+            Pipeline pipeline(context, store ? MakeBdaStoreTestShader(last, 0xa1b2c3d4u, 8, coherent) : MakeBdaTestShader(last, 8), {&table, &fault, &output});
+            pipeline.Run(1);
+            Abi::Fault report{};
+            std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+            Require(report.state == Abi::FaultState::Empty, label + "published a fault");
+            std::uint32_t result = 0;
+            std::memcpy(&result, output.Bytes().data(), sizeof(result));
+            Require(result == (store ? 1u : std::uint32_t{expected[bytes - 1]}), label + (store ? "did not finish" : "returned the wrong value"));
+            if (store) expected[bytes - 1] = 0xd4;
+            Require(std::memcmp(mapped, expected.data(), expected.size()) == 0, label + "changed another byte or missed its own");
+        }
+    }
+}
+
 void RunBdaExecutionTests(const Context& context) {
     namespace Abi = ShaderRecompiler::BdaAbi;
+    RunBdaRangeTailTests(context, false);
     Buffer first(context, 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer second(context, 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     first.Bytes()[0] = std::byte{0x11};
@@ -988,6 +1027,7 @@ static void RunBdaExtendedStoreTests(const Context& context) {
 void RunBdaStoreExecutionTests(const Context& context) {
     RunBdaStorePageTests(context);
     RunStorePageGatherTests(context);
+    RunBdaRangeTailTests(context, true);
     namespace Abi = ShaderRecompiler::BdaAbi;
     Buffer first(context, 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer second(context, 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);

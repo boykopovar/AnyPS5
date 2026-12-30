@@ -739,7 +739,9 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
         budgeted.skipped.size() == 1 &&
         budgeted.skipped.contains("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
-        budgeted.skipped.at("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") == 1,
+        budgeted.skipped.at("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") == 1 &&
+        SkipsOnlyPortableInputs(budgeted, "unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
+        !SkipsOnlyPortableInputs(budgeted, "unreadable: torn tail"),
         "portable records displaced a legacy request under the 8 MiB budget");
 
     const auto sizedCompute = [&](char tag, std::size_t bytes) {
@@ -1043,6 +1045,25 @@ void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler:
             "a malformed " + name + " field was accepted");
 }
 
+void CheckTargetRecordedBeforeFusedFma() {
+    using ShaderRecompiler::SpirvTarget;
+    bool gcnGuestShaders = false;
+    const auto without = [](PipelineInputTarget fields, std::string_view name) {
+        Require(std::erase_if(fields, [&](const auto& entry) { return entry.first == name; }) == 1u, "a target field was not recorded: " + std::string(name));
+        return fields;
+    };
+    const auto fields = PipelineInputTargetFields(SpirvTarget{});
+    SpirvTarget applyTo{};
+    applyTo.float16FusedFma = true;
+    const auto older = ApplyPipelineInputTarget(without(fields, "float16FusedFma"), applyTo, gcnGuestShaders);
+    Require(older.empty() && !applyTo.float16FusedFma, "a record made before the fused f16 FMA field was refused or kept the field: '" + older + "'");
+    Require(ApplyPipelineInputTarget(without(fields, "float16HostNans"), applyTo, gcnGuestShaders) == "incompatible: input missing: target float16HostNans",
+            "a record without the host NaN field was accepted");
+    auto malformed = fields;
+    std::ranges::find_if(malformed, [](const auto& entry) { return entry.first == "float16FusedFma"; })->second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, applyTo, gcnGuestShaders) == "unreadable: malformed target float16FusedFma", "a malformed fused f16 FMA field was accepted");
+}
+
 int main() try {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root), "could not create the input store fixture");
@@ -1238,6 +1259,8 @@ int main() try {
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);
+    CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     {
@@ -1300,7 +1323,7 @@ int main() try {
         const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
-        Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
+        Require(held.recordErrors && held.skipped.contains(reason) && !SkipsOnlyPortableInputs(held, reason) && !held.requests.empty() && held.requests.size() < 8u &&
                      held.requests.front().imageViews.size() == wide.imageViews.size(),
                      "the reader retained image views past its memory limit instead of reporting the limit");
         Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),

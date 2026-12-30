@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_test_executable(agc_driver_frame_replay_tests tests/FrameReplay.cpp Execution/src/FrameCapture.cpp)
+        add_test_executable(agc_driver_frame_replay_tests tests/FrameReplay.cpp tools/PassStream.cpp Execution/src/FrameCapture.cpp)
         target_include_directories(agc_driver_frame_replay_tests PRIVATE
                 ${LIBS_INCLUDE_DIR}
                 ${CMAKE_SOURCE_DIR}/core/shader/recompiler
@@ -170,7 +170,7 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_replay_unfinished_exit PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
-        foreach(mode IN ITEMS capture_driver_failure capture_terminated)
+        foreach(mode IN ITEMS capture_driver_failure capture_terminated capture_multiline_failure capture_long_failure)
             add_test(NAME agc_driver_frame_replay_${mode} COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> ${mode})
             set_tests_properties(agc_driver_frame_replay_${mode} PROPERTIES
                     ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-${mode}-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=2;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"

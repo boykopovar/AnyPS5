@@ -354,6 +354,12 @@ void* APS5_VABI _ZN7WebCore18TextureMapperLayernwEm10NotNullTagPv(void* first, v
     return third;
 }
 
+void* APS5_VABI _ZN7WebCore6ISOBoxnwEm10NotNullTagPv(void* first, void* second, void* third) {
+    (void)first;
+    (void)second;
+    return third;
+}
+
 void* APS5_VABI _ZN7WebCore6Path2DnwEm10NotNullTagPv(void* first, void* second, void* third) {
     (void)first;
     (void)second;

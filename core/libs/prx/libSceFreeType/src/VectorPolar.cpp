@@ -62,8 +62,8 @@ bool IsGuestWritable(void* address, std::size_t size) {
 extern "C" {
 
 std::int64_t APS5_VABI FT_Atan2_nid_postfix(std::int64_t x, std::int64_t y) {
-    if (x < std::numeric_limits<FT_Fixed>::min() || x > std::numeric_limits<FT_Fixed>::max()
-        || y < std::numeric_limits<FT_Fixed>::min() || y > std::numeric_limits<FT_Fixed>::max()) {
+    if (x < std::numeric_limits<std::int32_t>::min() || x > std::numeric_limits<std::int32_t>::max()
+        || y < std::numeric_limits<std::int32_t>::min() || y > std::numeric_limits<std::int32_t>::max()) {
         return WideAtan2(x, y);
     }
     const FT_Angle angle = FT_Atan2(static_cast<FT_Fixed>(x), static_cast<FT_Fixed>(y));

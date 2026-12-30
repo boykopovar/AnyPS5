@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -145,6 +146,32 @@ std::uint64_t Driver::batchCap() {
     static const std::uint64_t value = [] {
         const char* text = std::getenv("APS5_BATCH_CAP");
         return text ? std::strtoull(text, nullptr, 10) : 128ull;
+    }();
+    return value;
+}
+
+bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
+    if (!Graphics::Recorder::IdleProbeDue(batchIdleCap())) return false;
+    Graphics::Recorder::NoteIdleProbe();
+    if (localDevice.SubmittedWorkRunning()) return false;
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(draws);
+    Graphics::Recorder::NoteEarlySubmit();
+    return true;
+}
+
+bool Driver::submitStrandedWork(VulkanDevice& localDevice) {
+    if (!localDevice.OpenCompletionPending() || runningWorkers.load(std::memory_order_acquire) != 0) return false;
+    if (DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || localDevice.SubmittedWorkRunning()) return false;
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(false);
+    return true;
+}
+
+std::uint64_t Driver::batchIdleCap() {
+    static const std::uint64_t value = [] {
+        const char* text = std::getenv("APS5_BATCH_IDLE_CAP");
+        return text ? std::strtoull(text, nullptr, 10) : 0ull;
     }();
     return value;
 }

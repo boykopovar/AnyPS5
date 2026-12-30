@@ -364,6 +364,10 @@ bool AvPlayerAudioEndedForTest_nid_no_patch(AvPlayerInternal* h) {
     return h && ToPlayer(h)->AudioEndedForTest();
 }
 
+bool AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(AvPlayerInternal* h) {
+    return h && ToPlayer(h)->HasDeferredLoopErrorForTest();
+}
+
 int QueuedAvPlayerAudioForTest_nid_no_patch(AvPlayerInternal* h) {
     return h ? ToPlayer(h)->QueuedAudioForTest() : 0;
 }

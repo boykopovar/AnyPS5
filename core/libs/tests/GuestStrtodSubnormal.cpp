@@ -137,7 +137,26 @@ static void CheckFlushToZero() {
 }
 #endif
 
+static void CheckNanStatus() {
+    constexpr std::uint64_t Expected = 0xfff8000000000123ull;
+    const char* text = "-nan(123)!";
+    const char16_t* wide = u"-nan(123)!";
+    char* end = nullptr;
+    char16_t* wideEnd = nullptr;
+    std::feclearexcept(FE_ALL_EXCEPT);
+    errno = 7;
+    Require(std::bit_cast<std::uint64_t>(strtod_nid_postfix(text, &end)) == Expected && end == text + 9 && errno == 7, "strtod NaN payload and end");
+    Require(std::fetestexcept(FE_ALL_EXCEPT) == 0, "strtod raised an exception on a quiet NaN");
+    Require(std::bit_cast<std::uint64_t>(wcstod_nid_postfix(wide, &wideEnd)) == Expected && wideEnd == wide + 9 && errno == 7, "wcstod NaN payload and end");
+    Require(std::fetestexcept(FE_ALL_EXCEPT) == 0, "wcstod raised an exception on a quiet NaN");
+    std::feraiseexcept(FE_DIVBYZERO);
+    Require(std::bit_cast<std::uint64_t>(atof_nid_postfix("NaN")) == 0x7ff8000000000000ull && errno == 7, "atof quiet NaN");
+    Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO, "atof changed existing exceptions on a quiet NaN");
+    std::feclearexcept(FE_ALL_EXCEPT);
+}
+
 int main() {
+    CheckNanStatus();
     const std::string exact = ExactSmallestSubnormalDecimal();
     Check("1e-310", std::bit_cast<std::uint64_t>(1e-310), ERANGE, "inexact decimal subnormal errno");
     Check("4.9e-324", 1, ERANGE, "smallest inexact decimal subnormal errno");

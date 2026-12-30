@@ -2,7 +2,7 @@
 
 ## change [Security origins]
 
-- [Security origins](../../../core/libs/prx/libSceNKWebKit/src/URL.cpp) (libSceNKWebKit) - `WKSecurityOriginCreateFromString` still throws; URL parsing and default-port normalization (#13766) are not wired into origin creation. Value objects follow [the pinned WebKit source](https://github.com/neonmodder123/PS5-WebKit-11.x/tree/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source); console execution and ABI are unverified.
+- [Security origins](../../../core/libs/prx/libSceNKWebKit/src/URL.cpp) (libSceNKWebKit) - `WKSecurityOriginCreateFromString` parses its text as an address; a `blob:` address still throws, because the inner address is not read. `WKSecurityOriginCreate` and `WKSecurityOriginCreateFromDatabaseIdentifier` keep the given parts as they are. WebKit drops a default port in `WKSecurityOriginCreateFromDatabaseIdentifier` for every program and in `WKSecurityOriginCreate` for programs built before 6.00. For programs built before 9.00 and before 6.00 respectively, it also parses the parts as an address, which makes the host lower case and gives no origin for parts that are no address. Value objects follow [the pinned WebKit source](https://github.com/neonmodder123/PS5-WebKit-11.x/tree/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source); console execution and ABI are unverified.
 
 # libSceAppContent
 

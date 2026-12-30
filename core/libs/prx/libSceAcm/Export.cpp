@@ -531,6 +531,10 @@ int SubmitBatchList(const AcmBatchInfo* const infos[], std::uint32_t count, std:
     return SubmitParsedBatch(batch, supported, completed, result);
 }
 
+void* BatchOffsetField(AcmBatchInfo* batch) {
+    return reinterpret_cast<std::uint8_t*>(batch) + offsetof(AcmBatchInfo, offset);
+}
+
 template <std::size_t N>
 int CommitBatchWords(AcmBatchInfo* batch, const AcmBatchInfo& localBatch, const std::array<std::uint64_t, N>& words) {
     constexpr std::size_t bytes = sizeof(words);
@@ -539,11 +543,11 @@ int CommitBatchWords(AcmBatchInfo* batch, const AcmBatchInfo& localBatch, const 
     const auto baseAddress = Address(localBatch.buffer);
     const std::size_t nextOffset = localBatch.offset + bytes;
     if (baseAddress > std::numeric_limits<std::uint64_t>::max() - nextOffset) return SCE_ACM_ERROR_BAD_POINTER;
-    if (!storeGuest(&batch->offset, localBatch.offset)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!storeGuest(BatchOffsetField(batch), localBatch.offset)) return SCE_ACM_ERROR_BAD_POINTER;
     if (!storeGuest(reinterpret_cast<void*>(baseAddress + localBatch.offset), words)) {
         return SCE_ACM_ERROR_BAD_POINTER;
     }
-    if (!storeGuest(&batch->offset, nextOffset)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!storeGuest(BatchOffsetField(batch), nextOffset)) return SCE_ACM_ERROR_BAD_POINTER;
     return 0;
 }
 
@@ -579,7 +583,7 @@ int EncodeAudio3dPO1Object(
     const auto bufferAddress = Address(localBatch.buffer);
     if (bufferAddress > std::numeric_limits<std::uint64_t>::max() - (localBatch.offset + 24)) return SCE_ACM_ERROR_BAD_POINTER;
     auto* const writePos = reinterpret_cast<void*>(bufferAddress + localBatch.offset);
-    if (!storeGuest(&batch->offset, localBatch.offset) || !probeGuestWritable<24>(writePos)) {
+    if (!storeGuest(BatchOffsetField(batch), localBatch.offset) || !probeGuestWritable<24>(writePos)) {
         return SCE_ACM_ERROR_BAD_POINTER;
     }
     std::array<std::byte, 0x6c> stateBuf{};
@@ -743,7 +747,7 @@ int EncodeTransforms(const char* function, AcmBatchInfo* batch, bool inverse, st
         appendWord(output);
         if (pairedOutputs) appendWord(secondOutput);
     }
-    storeGuestOrFault(&batch->offset, offset, function);
+    storeGuestOrFault(BatchOffsetField(batch), offset, function);
     return 0;
 }
 

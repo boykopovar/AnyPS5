@@ -38,6 +38,29 @@ class StutterTests(unittest.TestCase):
                 if data == corrupt:
                     self.assertIn(f"{trace}: invalid gzip data", run.stderr)
 
+    def test_comparison_refuses_a_side_without_a_complete_frame(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "empty").write_text("[]", encoding="utf-8")
+            events = [dict(ph="i", name="present", ts=t, args=dict(present=i)) for i, t in enumerate((0, 20000))]
+            (root / "full").write_text(json.dumps(events), encoding="utf-8")
+            for first, second, side, path in ((root / "empty", root / "full", "first", root / "empty"),
+                                              (root / "full", root / "empty", "second", root / "empty")):
+                with self.subTest(side=side):
+                    run = subprocess.run([sys.executable, subject.__file__, str(first), "--compare", str(second),
+                                          "--budget-ms", "16"], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertEqual(run.stdout, "")
+                    self.assertIn(f"{path} ({side} trace) has no complete frames", run.stderr)
+                    self.assertNotIn("Traceback", run.stderr)
+            run = subprocess.run([sys.executable, subject.__file__, str(root / "empty")],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["first"]["frames"], 0)
+
     def test_comparison_names_the_incomplete_sidecar(self):
         import subprocess
         import tempfile
