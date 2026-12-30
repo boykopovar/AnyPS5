@@ -207,12 +207,22 @@ def dot(result):
     return "\n".join(lines + ["}"])
 
 
-def hotspots(lines):
-    pattern = re.compile(r" \| ([^|]+?) x(\d+) [\d.]+s \(avg [\d.]+ ms, max (\d+) ms, (\d+) timeouts, tid (\d+)\)")
-    rows = [dict(site=site, calls=int(count), max_ms=int(ms), timeouts=int(timeouts), last_tid=int(tid))
+def hotspots(lines, sort_by="max"):
+    if sort_by not in ("max", "cumulative"):
+        raise ValueError("expected hotspot sort mode 'max' or 'cumulative'")
+    pattern = re.compile(
+        r" \| (?P<site>[^|]+?) x(?P<calls>\d+) (?P<total_s>[\d.]+)s "
+        r"\(avg (?P<avg_ms>[\d.]+) ms, max (?P<max_ms>\d+) ms, "
+        r"(?P<timeouts>\d+) timeouts, tid (?P<last_tid>\d+)\)"
+    )
+    rows = [dict(site=match["site"], calls=int(match["calls"]),
+                 total_s=float(match["total_s"]), avg_ms=float(match["avg_ms"]),
+                 max_ms=int(match["max_ms"]), timeouts=int(match["timeouts"]),
+                 last_tid=int(match["last_tid"]))
             for line in lines if line.startswith("[waits]")
-            for site, count, ms, timeouts, tid in pattern.findall(line)]
-    return sorted(rows, key=lambda row: -row["max_ms"])
+            for match in pattern.finditer(line)]
+    key = "total_s" if sort_by == "cumulative" else "max_ms"
+    return sorted(rows, key=lambda row: -row[key])
 
 
 def write_stdout(text):
@@ -246,6 +256,7 @@ def main():
     parser.add_argument("trace", type=Path)
     for name in ("snapshot", "dot", "wait-log", "operations"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--wait-sort", choices=("max", "cumulative"), default="max")
     args = parser.parse_args()
     try:
         try:
@@ -260,7 +271,7 @@ def main():
             result["synchronization"] = linked_operations(operations)
         if args.wait_log:
             with open_log(args.wait_log) as source:
-                result["hotspots"] = hotspots(source)
+                result["hotspots"] = hotspots(source, sort_by=args.wait_sort)
         if args.dot:
             with args.dot.open("x", encoding="utf-8") as output:
                 output.write(dot(result))
