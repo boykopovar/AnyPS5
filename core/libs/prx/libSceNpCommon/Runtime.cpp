@@ -143,7 +143,7 @@ int ReadClock(RtcTick* time, int result) {
 }
 
 void RequireTimeAdd(int result, const char* function) {
-    if (result < 0) throw std::invalid_argument(std::string(function) + ": the tick is out of range");
+    if (result < 0) GuestFault_nid_no_patch(function);
 }
 
 std::uint64_t LoadTick(const RtcTick* value, const char* function) {
