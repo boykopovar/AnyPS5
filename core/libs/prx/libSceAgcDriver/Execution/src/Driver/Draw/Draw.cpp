@@ -1772,7 +1772,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     auto& result = results[resultIndex[programIndex]];
                     const bool tessellation = stageKind == Stage::TessellationControl || stageKind == Stage::TessellationEvaluation;
                     const auto rebuiltState = stageGraphics(programIndex);
-                    result = *materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
+                    result = *materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation, forcedBarycentrics);
                     if (!rejected.empty()) return DrawVerdict::Rejected;
                     require(result.pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
                     for (auto& stage : stages) {
