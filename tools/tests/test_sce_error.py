@@ -89,6 +89,18 @@ class SceErrorQueryTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("decimal error code must fit", errors.getvalue())
 
+    def test_exact_name_disambiguates_hex_identifiers(self):
+        args = ("--exact-name", "--json", "BadCafe1", "badcafe1", "0x81230041", "-2128412607")
+        match, wrong_case, explicit, signed = json.loads(self.run_lookup(*args))
+        self.assertEqual(match["kind"], "name")
+        self.assertEqual([item["code"] for item in match["matches"]], ["0x81230041"])
+        self.assertEqual(wrong_case["kind"], "name")
+        self.assertEqual(wrong_case["matches"], [])
+        self.assertEqual(explicit["kind"], "code")
+        self.assertEqual(explicit, signed)
+        self.assertEqual(json.loads(self.run_lookup("--json", "BadCafe1"))[0]["decoded"]["code"], "0xBADCAFE1")
+        self.assertIn("0 matches", self.run_lookup("BadCafe1", "--exact-name", "--library", "ToyWest"))
+
 
 class SceErrorScanAndCliTests(unittest.TestCase):
     def setUp(self):

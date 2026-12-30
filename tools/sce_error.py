@@ -422,7 +422,7 @@ def main(argv=None):
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively")
+    parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively; write hex codes with 0x")
     args = parser.parse_args(argv)
 
     facility_filter = None
@@ -470,7 +470,7 @@ def main(argv=None):
 
     results = []
     for query in args.queries:
-        code = parse_error_code(query)
+        code = None if args.exact_name and query.isidentifier() else parse_error_code(query)
         if code is None and DECIMAL_CODE.fullmatch(query.strip()):
             parser.error("decimal error code must fit in a signed or unsigned 32-bit integer")
         if code is not None:
