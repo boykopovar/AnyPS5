@@ -44,6 +44,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_DISPATCH_RELOCATION",
     "APS5_NO_MOVED_RECIPES",
     "APS5_NO_FINISHER_PREPARE",
+    "APS5_NO_FINISHER_BATCH_WAKE",
     "APS5_NO_WIDE_TABLE_COPY_HLE",
     "APS5_NO_SAMPLED_LOOKUP_MEMO",
     "APS5_NO_DCC_MIP_FAST_CLEAR",
@@ -66,6 +67,8 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PARALLEL_TABLE_COMPARE",
     "APS5_NO_TABLE_COMPARE_SKIP",
     "APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS",
+    "APS5_NO_DEPTH_UNIT_READ",
+    "APS5_NO_BINDLESS_DCC_KEEP",
 };
 
 struct SwitchValues {
@@ -99,6 +102,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_DISPATCH_RELOCATION") != nullptr,
             std::getenv("APS5_NO_MOVED_RECIPES") != nullptr,
             std::getenv("APS5_NO_FINISHER_PREPARE") != nullptr,
+            std::getenv("APS5_NO_FINISHER_BATCH_WAKE") != nullptr,
             std::getenv("APS5_NO_WIDE_TABLE_COPY_HLE") != nullptr,
             std::getenv("APS5_NO_SAMPLED_LOOKUP_MEMO") != nullptr,
             std::getenv("APS5_NO_DCC_MIP_FAST_CLEAR") != nullptr,
@@ -121,6 +125,8 @@ struct SwitchValues {
             std::getenv("APS5_NO_PARALLEL_TABLE_COMPARE") != nullptr,
             std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
             std::getenv("APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS") != nullptr,
+            std::getenv("APS5_NO_DEPTH_UNIT_READ") != nullptr,
+            std::getenv("APS5_NO_BINDLESS_DCC_KEEP") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
