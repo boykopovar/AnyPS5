@@ -71,7 +71,7 @@ VkFormat uintStorageViewFormat(VkFormat format) {
 }
 
 VkFormat guestStorageForm(const Context& context, VkFormat format) {
-    return HostStorageFormat(context, format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? VK_FORMAT_R32_UINT : format);
+    return HostStorageFormat(context, format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && context.imageViewFormatReinterpretation ? VK_FORMAT_R32_UINT : format);
 }
 
 std::uint32_t MultisampledBlockLog2(ColorTileMode mode) {

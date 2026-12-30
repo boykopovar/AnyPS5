@@ -650,7 +650,7 @@ public:
     }
 
     void StoragePackedFloat() {
-        if (!context.storageImageMultisample || HostStorageFormat(context, VK_FORMAT_R32_UINT) != VK_FORMAT_R32_UINT) {
+        if (!context.storageImageMultisample || !context.imageViewFormatReinterpretation || HostStorageFormat(context, VK_FORMAT_R32_UINT) != VK_FORMAT_R32_UINT) {
             std::puts("the device has no R32_UINT storage form for a multisampled B10G11R11 target; its storage case is skipped");
             return;
         }
@@ -682,6 +682,27 @@ public:
         block.Unmap();
         Clear();
         AwaitImages(0, "a multisampled B10G11R11 target with a storage view was not fully released");
+        auto limited = context;
+        limited.imageViewFormatReinterpretation = false;
+        GuestBlock limitedBlock;
+        const auto limitedTarget = Target(limitedBlock, VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        auto words = Resource(limitedBlock);
+        words.format = 20;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            MultisampleTargetView(limited, limitedTarget);
+            bool refused = false;
+            try {
+                MultisampleTargetStorageView(limited, words);
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            Require(refused, "a multisampled B10G11R11 target has an R32_UINT storage view on a device whose views keep the component layout of their image");
+        }
+        Sync();
+        limitedBlock.Unmap();
+        Clear();
+        AwaitImages(0, "a multisampled B10G11R11 target without a storage view was not fully released");
     }
 
     void SampledReinterpretation() {
