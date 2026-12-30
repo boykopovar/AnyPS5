@@ -486,7 +486,9 @@ public:
         if (store) waitForPointerImports(lock, address, end);
         const auto first = views.lower_bound(address & ~(pageBytes - 1));
         for (auto it = first; it != views.end() && it->first < end; ++it) {
-            if (!writable(it->second.protection)) return false;
+            if (writable(it->second.protection)) continue;
+            if (store) hostStoresEnded.fetch_add(1, std::memory_order_release);
+            return false;
         }
         disown(address, end);
         openArmed(address, end);
@@ -525,7 +527,10 @@ public:
         const auto end = address + bytes;
         disown(address, end);
         eraseOwnedRange(ownedHostAccess, address, end);
-        if (store) eraseOwnedRange(ownedHostStores, address, end);
+        if (store) {
+            eraseOwnedRange(ownedHostStores, address, end);
+            hostStoresEnded.fetch_add(1, std::memory_order_release);
+        }
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
             if (store) --it->second.hostWrites;
             else --it->second.hostImports;
@@ -534,10 +539,12 @@ public:
         }
     }
 
+    std::uint64_t HostStoresEnded() const noexcept { return hostStoresEnded.load(std::memory_order_acquire); }
+
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
-        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+        return hostStoresOverlap({{address, address + bytes}}) || hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
 
     bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
@@ -2559,6 +2566,7 @@ private:
     OwnedRanges ownedHostStores;
     std::vector<PointerImport> openPointerImports;
     std::vector<WaitingHostStore> waitingHostStores;
+    std::atomic<std::uint64_t> hostStoresEnded{0};
     std::condition_variable_any pointerImportsDone;
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;

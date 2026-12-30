@@ -564,6 +564,9 @@ struct HostImports {
     bool growthDue = false;
     std::set<std::pair<std::uint64_t, std::uint64_t>> trappedBuilds;
     std::optional<std::uint64_t> trappedBuildsChecked;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> storedBuilds;
+    std::optional<std::uint64_t> storedBuildsChecked;
+    std::optional<std::uint64_t> storedBuildsWoken;
     std::uint64_t heapBuilds = 0;
     std::uint64_t heapTriedAt = 0;
     std::uint64_t heapOwedBase = 0;
@@ -2745,6 +2748,31 @@ void wakeTrappedBuilds(HostImports& state) {
     state.growthDue = std::any_of(state.trappedBuilds.begin(), state.trappedBuilds.end(), [](const auto& run) { return UntrappedImport(run.first, run.second).Held(); });
 }
 
+#ifdef _WIN32
+void deferToHostStores(HostImports& state, std::uint64_t base, std::uint64_t bytes, ImportRequester requester) {
+    ++state.counts[static_cast<std::size_t>(requester)].deferredByHostStores;
+    if (requester != ImportRequester::Build) return;
+    state.storedBuilds.emplace(base, bytes);
+    state.storedBuildsChecked.reset();
+}
+#endif
+
+void wakeStoredBuilds([[maybe_unused]] HostImports& state, [[maybe_unused]] bool rebuilding = false) {
+#ifdef _WIN32
+    if (state.storedBuilds.empty() || (!rebuilding && state.storedBuildsWoken == state.framesEnded)) return;
+    const auto ended = GuestArena::GuestArenaHostStoresEnded_nid_no_patch();
+    if (state.storedBuildsChecked == ended) return;
+    state.storedBuildsChecked = ended;
+    std::erase_if(state.storedBuilds, [&](const auto& run) {
+        if (GuestArena::GuestArenaHostStoresOverlap_nid_no_patch(reinterpret_cast<const void*>(run.first), static_cast<std::size_t>(run.second))) return false;
+        if (const auto grown = state.growth.find(run.first); grown != state.growth.end() && grown->second.end == run.first + run.second && grown->second.blocked == GrowthBlock::Failed) grown->second.blocked = GrowthBlock::Untried;
+        state.growthDue = true;
+        if (!rebuilding) state.storedBuildsWoken = state.framesEnded;
+        return true;
+    });
+#endif
+}
+
 std::uint64_t replacedWithin(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
     auto it = state.imports.lower_bound(base);
     if (it != state.imports.begin() && std::prev(it)->second.base + std::prev(it)->second.bytes > base) --it;
@@ -3415,7 +3443,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
 #ifdef _WIN32
     if (GuestArena::GuestArenaHostStoresOverlap_nid_no_patch(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes))) {
-        ++counts.deferredByHostStores;
+        deferToHostStores(state, base, bytes, requester);
         return nullptr;
     }
 #endif
@@ -3518,7 +3546,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (step == readTrapped) return nullptr;
 #ifdef _WIN32
     if (step == hostStoresOpen) {
-        ++counts.deferredByHostStores;
+        deferToHostStores(state, base, bytes, requester);
         return nullptr;
     }
 #endif
@@ -3769,6 +3797,8 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.growthFloor = std::numeric_limits<std::uint64_t>::max();
         state.growthDue = false;
         state.trappedBuilds.clear();
+        state.storedBuilds.clear();
+        state.storedBuildsWoken.reset();
         state.heapOwedBytes = 0;
         state.heapOwedFired = false;
         state.refreshedGeneration = 0;
@@ -3876,6 +3906,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 }
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
+    wakeStoredBuilds(state, true);
     state.growthDue = false;
     state.trappedBuilds.clear();
     retiredPinnedReleased.store(false, std::memory_order_release);
@@ -5915,6 +5946,8 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.growthFloor = std::numeric_limits<std::uint64_t>::max();
     state.growthDue = false;
     state.trappedBuilds.clear();
+    state.storedBuilds.clear();
+    state.storedBuildsWoken.reset();
     state.liveBytes = 0;
     state.labelBytes = 0;
     state.failed.clear();
@@ -7112,6 +7145,7 @@ bool GuestBufferMemory::AcquireRegisteredCached() {
         std::lock_guard lock(state.mutex);
         if (current->device != context.device || current->generation != generation || current->importsEpoch != state.epoch) return false;
         wakeTrappedBuilds(state);
+        wakeStoredBuilds(state);
         if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) return false;
         if (state.heapOwedBytes != 0 && !state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state)) return false;
         importFloor = state.useCounter + 1;
@@ -7203,6 +7237,7 @@ void GuestBufferMemory::AcquireRegistered() {
             if (retry) ++state.heapBuilds;
             if (state.heapOwedBytes != 0 && (!retry || state.heapBuilds - state.heapOwedAt >= HeapRetryBuilds || peekImport(state, state.heapOwedBase, state.heapOwedBase + state.heapOwedBytes) != nullptr)) state.heapOwedBytes = 0;
             wakeTrappedBuilds(state);
+            wakeStoredBuilds(state);
             const auto keeps = [&](ImageMirror* mirror) { return heapMirrorWatched(*mirror) || !importsNow(context, state, current->lease, mirror->base); };
             if (current == nullptr) (spaces.droppedByWaiter.exchange(false, std::memory_order_relaxed) ? spaces.rebuiltWaiterDrop : spaces.rebuiltFirst).fetch_add(1, std::memory_order_relaxed);
             else if (current->device != context.device) spaces.rebuiltDevice.fetch_add(1, std::memory_order_relaxed);
