@@ -725,6 +725,18 @@ class ReadPreambleTests(unittest.TestCase):
 
 
 class SplitMarkdownTests(unittest.TestCase):
+    def test_only_links_outside_code_choose_the_destination(self):
+        sample = "[example](../../core/libs/prx/libSceA/Example.cpp)"
+        for code in (f"`{sample}`", f"\n\n  ~~~md\n  {sample}\n  ~~~"):
+            with self.subTest(code=code):
+                entry = "- Example: " + code
+                index, files, _ = debt_split.split("### Build\n\n" + entry)
+                self.assertEqual(index, [("heading", "### Build"), ("entry", entry)])
+                self.assertEqual(files, {})
+                text = "### Build\n\n" + entry + "\n\n  " + B_STUB[2:]
+                moved = entry + "\n\n  " + B_STUB[2:].replace("../../", "../../../")
+                self.assertEqual(debt_split.split(text)[1], {"libSceB": {"Build": [moved]}})
+
     def test_fenced_example_stays_intact_and_does_not_change_the_next_entry(self):
         for marker in ("````", "~~~~"):
             with self.subTest(marker=marker):

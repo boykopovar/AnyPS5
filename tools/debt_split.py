@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_conventions import DEBT as INDEX, debt_name, fenced_lines
+from check_conventions import DEBT as INDEX, debt_name, fenced_lines, link_syntax
 
 DEBT_DIR = "docs/dev/debt"
 HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
@@ -54,7 +54,7 @@ def parse(text):
 
 
 def key(kind, text):
-    return debt_name(text) if kind == "entry" else None
+    return debt_name(link_syntax(text)) if kind == "entry" else None
 
 
 
