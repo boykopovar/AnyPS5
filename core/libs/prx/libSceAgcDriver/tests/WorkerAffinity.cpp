@@ -237,7 +237,16 @@ int main(int argc, char** argv) {
         return std::ranges::any_of(sets, [&](const auto& set) { return set.group == reservedSet.group && set.core == reservedSet.core && Contains(ids, static_cast<int>(set.id)); });
     };
     Require(!onCoreOf(after, *committerCore), "another thread of the process kept a processor of the committer's core");
-    const auto second = CpuTopology::ChooseReservedCore(Sets(), {*committerCore}, std::nullopt);
+    const auto unparked = [&] {
+        auto copy = sets;
+        for (auto& set : copy) set.parked = false;
+        return copy;
+    }();
+    const auto anyParked = [](const std::vector<CpuTopology::CpuSet>& list) {
+        return std::ranges::any_of(list, [](const auto& set) { return set.parked; });
+    };
+    const auto second = CpuTopology::ChooseReservedCore(unparked, {*committerCore}, std::nullopt);
+    if (finisher.empty() && (anyParked(sets) || anyParked(Sets()))) return 77;
     if (second.has_value() || !finisher.empty()) {
         const auto own = std::ranges::find_if(finisher, [&](int id) { return !Contains(afterFinisher, id); });
         Require(own != finisher.end(), "the finisher does not select a CPU set of its own");
@@ -247,7 +256,8 @@ int main(int argc, char** argv) {
         Require(second.has_value() && finisherCore->group == second->chosen.group && finisherCore->efficiencyClass == second->chosen.efficiencyClass, "the finisher did not reserve a core of the expected efficiency class");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
-        const auto third = CpuTopology::ChooseReservedCore(Sets(), {*committerCore, *finisherCore}, std::nullopt);
+        const auto third = CpuTopology::ChooseReservedCore(unparked, {*committerCore, *finisherCore}, std::nullopt);
+        if (graphics.empty() && (anyParked(sets) || anyParked(Sets()))) return 77;
         if (third.has_value() || !graphics.empty()) {
             const auto graphicsOwn = std::ranges::find_if(graphics, [&](int id) { return !Contains(afterGraphics, id); });
             Require(graphicsOwn != graphics.end(), "the graphics queue worker does not select a CPU set of its own");
