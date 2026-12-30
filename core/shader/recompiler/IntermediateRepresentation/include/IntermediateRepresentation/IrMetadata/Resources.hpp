@@ -29,6 +29,7 @@ struct BufferResource {
     bool read = false;
     bool written = false;
     bool atomic = false;
+    bool lds = false;
     bool formatted = false;
     bool descriptorFormatted = false;
     std::uint32_t formattedReadMask = 0;
@@ -49,8 +50,12 @@ namespace EmulatedCompare {
 inline constexpr std::uint32_t ConvertedSampleUnsupported = 1u << 27u;
 inline constexpr std::uint32_t ConvertedSampleRequiresSingleLevel = 1u << 28u;
 inline constexpr std::uint32_t NativeOffsetUnsupported = 1u << 29u;
+inline constexpr std::uint32_t RequiresSingleLevel = 1u << 30u;
 inline constexpr std::uint32_t Unsupported = 1u << 31u;
 inline constexpr std::uint32_t Enabled = 1u << 0u;
+[[nodiscard]] inline constexpr bool IsConstantColorCompare(RdnaImageDimension dimension, std::uint32_t state) {
+    return dimension != RdnaImageDimension::Dim3D && (state & Enabled) != 0u;
+}
 inline constexpr std::uint32_t Linear = 1u << 4u;
 inline constexpr std::uint32_t ClampXShift = 5u;
 inline constexpr std::uint32_t ClampYShift = 7u;
@@ -81,6 +86,11 @@ inline constexpr std::uint32_t BorderShift = 9u;
 inline constexpr std::uint32_t BorderTransparentBlack = 0u;
 inline constexpr std::uint32_t BorderOpaqueBlack = 1u;
 inline constexpr std::uint32_t BorderOpaqueWhite = 2u;
+inline constexpr std::uint32_t FunctionShift = 11u;
+inline constexpr std::uint32_t LinearXyShift = 14u;
+inline constexpr std::uint32_t LinearZShift = 15u;
+inline constexpr std::uint32_t UnormShift = 16u;
+inline constexpr std::uint32_t Compared = 1u << 17u;
 }
 
 inline constexpr std::uint32_t NoTable = std::numeric_limits<std::uint32_t>::max();
