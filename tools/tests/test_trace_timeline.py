@@ -310,6 +310,22 @@ class TimelineTests(unittest.TestCase):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000)
         self.assertEqual(laid["threads"], [("presenter", 0), ("queue worker", trace_timeline.ROW_HEIGHT)])
 
+    def test_long_thread_label_does_not_overlap_bars_or_shorten_the_axis(self):
+        name = "queue worker 0x0000000100112233"
+        trace = trace_of([{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": name}},
+                          complete(1, "full", 0, 1000)])
+        laid = trace_timeline.layout(trace_timeline.window_slices(trace, 0, 1000), 0, 1000, 350,
+                                     presents=[(0, 1), (1000, 2)])
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        label = next(text for text in root.findall("{*}text") if text.text == name)
+        bar = root.find("{*}rect")
+        left = float(bar.get("x"))
+        self.assertGreater(left, trace_timeline.LABEL_WIDTH)
+        self.assertLess(float(label.get("x")) + float(label.get("textLength")), left)
+        self.assertEqual(float(bar.get("width")), 350)
+        self.assertEqual(float(root.get("width")), left + 350)
+        self.assertEqual([float(line.get("x1")) for line in root.findall("{*}line")], [left, left + 350])
+
     def test_layout_scales_narrow_windows_and_their_present_markers_to_the_full_axis(self):
         trace = trace_of([complete(1, "tiny interval", 5e-11, 5e-11)])
         slices = trace_timeline.window_slices(trace, 0, 1e-10)
@@ -369,7 +385,7 @@ class TimelineTests(unittest.TestCase):
         names = [{"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": tid, "args": {"name": "shader prepare"}} for tid in (1, 2)]
         items = names + [complete(tid, "Shader.Prepare", 0, 8000) for tid in (1, 2)]
         laid = trace_timeline.layout(trace_timeline.window_slices(trace_digest.Trace(items), 0, 10000), 0, 10000, 1000)
-        self.assertEqual(laid["threads"], [("shader prepare", 0), ("shader prepare", trace_timeline.ROW_HEIGHT)])
+        self.assertEqual(laid["threads"], [("shader prepare (tid 1)", 0), ("shader prepare (tid 2)", trace_timeline.ROW_HEIGHT)])
         self.assertEqual(sorted((bar["tid"], bar["y"]) for bar in laid["bars"]),
                          [(1, 0), (2, trace_timeline.ROW_HEIGHT)])
         path = Path(self.tmp.name) / "a.json"
@@ -380,9 +396,19 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         text = out.read_text(encoding="utf-8")
         self.assertIn("2 threads, 2 bars", text)
-        self.assertEqual(text.count(">shader prepare</text>"), 2)
         for tid in (1, 2):
+            self.assertIn(f">shader prepare (tid {tid})</text>", text)
             self.assertIn(f"<title>Shader.Prepare (8.000 ms), tid {tid}</title>", text)
+
+    def test_capped_tracks_with_the_same_name_keep_their_thread_ids(self):
+        items = [{"name": "thread_name", "ph": "M", "tid": tid, "args": {"name": "shader prepare"}}
+                 for tid in (3, 7, 19)]
+        items.extend(complete(tid, "prepare", 0, dur) for tid, dur in ((3, 10), (7, 2), (19, 1)))
+        laid = trace_timeline.layout(trace_timeline_slices(items), 0, 10, 300, max_slices=1)
+        self.assertEqual([bar["tid"] for bar in laid["bars"]], [3])
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        self.assertEqual([text.text for text in root.findall("{*}text")],
+                         ["shader prepare (tid 3)", "shader prepare (tid 7)", "shader prepare (tid 19)"])
 
     def test_layout_keeps_the_longest_slices_and_counts_the_rest(self):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000, max_slices=1)

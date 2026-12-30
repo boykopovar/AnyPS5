@@ -7,7 +7,9 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import zlib
+from collections import Counter
 from decimal import Decimal, InvalidOperation, localcontext
 from itertools import chain, islice
 from pathlib import Path
@@ -76,10 +78,13 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
                        "clipped": None if not clipped else "both" if len(clipped) == 2 else clipped[0]}
 
 
+def label_width(label):
+    return 7 * sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in label)
+
+
 def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
     span = add_time(end_us, -start_us)
-    markers = [(LABEL_WIDTH + add_time(ts, -start_us) / (span or 1) * width_px, ts, number)
-               for ts, number in presents if start_us <= ts <= end_us]
+    visible_presents = [present for present in presents if start_us <= present[0] <= end_us]
     rows = set()
     visible = 0
 
@@ -101,25 +106,33 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
     depths = {thread: set() for thread in rows}
     for slice_ in kept:
         depths[(slice_["thread"], slice_["tid"])].add(slice_["depth"])
+    name_counts = Counter(name for name, _ in rows)
+    if visible_presents:
+        name_counts["Presents"] += 1
     threads = []
     row_y = {}
-    next_y = ROW_HEIGHT if markers else 0
+    next_y = ROW_HEIGHT if visible_presents else 0
+    axis_x = LABEL_WIDTH
     for (name, tid), levels in sorted(depths.items()):
-        threads.append((name, next_y))
+        label = f"{name} (tid {tid})" if name_counts[name] > 1 else name
+        threads.append((label, next_y))
+        axis_x = max(axis_x, label_width(label) + 6)
         for row, depth in enumerate(sorted(levels)):
             row_y[(name, tid, depth)] = next_y + row * ROW_HEIGHT
         next_y += max(len(levels), 1) * ROW_HEIGHT
 
+    markers = [(axis_x + add_time(ts, -start_us) / (span or 1) * width_px, ts, number)
+               for ts, number in visible_presents]
     bars = []
     for slice_ in kept:
         w = max(slice_["dur"] / span * width_px, 1.0)
-        x = LABEL_WIDTH + min(add_time(slice_["ts"], -start_us) / span * width_px, width_px - w)
+        x = axis_x + min(add_time(slice_["ts"], -start_us) / span * width_px, width_px - w)
         bars.append({"thread": slice_["thread"], "tid": slice_["tid"], "name": slice_["name"],
                      "ms": slice_["dur"] / 1000.0, "full_ms": slice_["full_dur"] / 1000.0,
                      "clipped": slice_["clipped"], "x": x, "w": w,
                      "y": row_y[(slice_["thread"], slice_["tid"], slice_["depth"])]})
     return {"threads": threads, "bars": bars, "presents": markers, "left_out": visible - len(kept), "tied": tied,
-            "width": width_px + LABEL_WIDTH, "height": max(next_y, ROW_HEIGHT)}
+            "width": width_px + axis_x, "height": max(next_y, ROW_HEIGHT)}
 
 
 def escape_text(value):
@@ -143,7 +156,8 @@ def svg(laid):
         title = escape_text(f"{name} at {format_ms(ts / 1000.0)} ms")
         parts.append(f'<line x1="{x:.2f}" x2="{x:.2f}" y1="2" y2="{ROW_HEIGHT - 2}" stroke="#a34425" stroke-width="2"><title>{title}</title></line>')
     for name, y in laid["threads"]:
-        parts.append(f'<text x="2" y="{y + 13}" font-size="11">{escape_text(name)}</text>')
+        parts.append(f'<text x="2" y="{y + 13}" font-size="11" font-family="monospace" '
+                     f'textLength="{label_width(name)}" lengthAdjust="spacingAndGlyphs">{escape_text(name)}</text>')
     for bar in laid["bars"]:
         duration = format_ms(bar["ms"])
         if bar["clipped"] is None:
