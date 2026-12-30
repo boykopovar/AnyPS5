@@ -961,6 +961,18 @@ std::optional<std::vector<unsigned char>> CanonicalText(std::span<const unsigned
     return canonical;
 }
 
+void AppendLength(std::vector<unsigned char>& output, std::size_t length) {
+    if (length < 0x80) {
+        output.push_back(static_cast<unsigned char>(length));
+        return;
+    }
+    unsigned char bytes[sizeof(length)];
+    int count = 0;
+    for (std::size_t rest = length; rest != 0; rest >>= 8) bytes[count++] = static_cast<unsigned char>(rest);
+    output.push_back(static_cast<unsigned char>(0x80 | count));
+    while (count > 0) output.push_back(bytes[--count]);
+}
+
 void AppendHeader(std::vector<unsigned char>& output, unsigned char identifier, std::uint64_t number, std::size_t length) {
     if (number < TagNumberMask) {
         output.push_back(static_cast<unsigned char>(identifier | number));
@@ -972,15 +984,7 @@ void AppendHeader(std::vector<unsigned char>& output, unsigned char identifier, 
         while (count > 1) output.push_back(static_cast<unsigned char>(groups[--count] | 0x80));
         output.push_back(groups[0]);
     }
-    if (length < 0x80) {
-        output.push_back(static_cast<unsigned char>(length));
-        return;
-    }
-    unsigned char bytes[sizeof(length)];
-    int count = 0;
-    for (std::size_t rest = length; rest != 0; rest >>= 8) bytes[count++] = static_cast<unsigned char>(rest);
-    output.push_back(static_cast<unsigned char>(0x80 | count));
-    while (count > 0) output.push_back(bytes[--count]);
+    AppendLength(output, length);
 }
 
 void AppendElement(std::vector<unsigned char>& output, unsigned char identifier, std::uint64_t number,
@@ -1029,8 +1033,11 @@ std::optional<std::vector<unsigned char>> CanonicalValue(const Asn1String& value
         AppendElement(output, 0, BitStringType, BitStringContent(value.flags, data));
     } else if (value.type == EnumeratedType) {
         AppendElement(output, 0, EnumeratedType, PositiveIntegerContent(data));
+    } else if (value.type < 0) {
+        output.push_back(TagNumberMask);
+        AppendLength(output, data.size());
+        output.insert(output.end(), data.begin(), data.end());
     } else {
-        if (value.type < 0) throw std::invalid_argument("X509_CRL: negative name value type");
         AppendElement(output, 0, static_cast<std::uint64_t>(value.type), data);
     }
     return output;
@@ -1963,42 +1970,27 @@ bool GrowNameBuffer(NameBuffer* buffer, std::size_t length) {
 
 bool ReencodeName(LibreSslX509Name* name) {
     const auto encoding = NameEncoding(name);
-    if (!encoding) {
+    auto* buffer = static_cast<NameBuffer*>(name->bytes);
+    if (!encoding || !GrowNameBuffer(buffer, encoding->size())) {
         PutError(MallocFailure);
         return false;
     }
-    const auto canonical = CanonicalName(name);
-    auto* buffer = static_cast<NameBuffer*>(name->bytes);
-    if (!canonical) {
-        if (!GrowNameBuffer(buffer, encoding->size())) return false;
-        std::memcpy(buffer->data, encoding->data(), encoding->size());
-        name->modified = 0;
-        free_nid_postfix(name->canonEnc);
-        name->canonEnc = nullptr;
+    std::memcpy(buffer->data, encoding->data(), encoding->size());
+    name->modified = 0;
+    free_nid_postfix(name->canonEnc);
+    name->canonEnc = nullptr;
+    const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
+    if (stack->num == 0) {
+        name->canonEnclen = 0;
         return true;
     }
-    if (canonical->size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-        PutError(TooLong);
-        return false;
-    }
-    unsigned char* copy = nullptr;
-    if (!canonical->empty()) {
-        copy = static_cast<unsigned char*>(malloc_nid_postfix(canonical->size()));
-        if (!copy) {
-            PutError(MallocFailure);
-            return false;
-        }
-        std::memcpy(copy, canonical->data(), canonical->size());
-    }
-    if (!GrowNameBuffer(buffer, encoding->size())) {
-        free_nid_postfix(copy);
-        return false;
-    }
-    std::memcpy(buffer->data, encoding->data(), encoding->size());
-    free_nid_postfix(name->canonEnc);
+    const auto canonical = CanonicalName(name);
+    if (!canonical) return true;
+    auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(canonical->size()));
+    if (!copy) return true;
+    std::memcpy(copy, canonical->data(), canonical->size());
     name->canonEnc = copy;
     name->canonEnclen = static_cast<int>(canonical->size());
-    name->modified = 0;
     return true;
 }
 

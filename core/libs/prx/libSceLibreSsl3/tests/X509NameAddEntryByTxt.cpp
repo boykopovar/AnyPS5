@@ -34,6 +34,13 @@ constexpr std::int32_t ObjectDynamic = 0x01;
 constexpr std::int32_t DynamicData = 0x08;
 constexpr std::int64_t StringFlagMstring = 0x040;
 
+struct NameBuffer {
+    std::size_t length;
+    char* data;
+    std::size_t max;
+};
+static_assert(sizeof(NameBuffer) == 24);
+
 std::unordered_map<void*, std::size_t> allocations;
 int remainingAllocations = -1;
 
@@ -103,6 +110,12 @@ LibreSslX509Name* MakeName() {
     return name;
 }
 
+LibreSslX509Name* MakeEncodedName() {
+    LibreSslX509Name* name = MakeName();
+    name->bytes = Callocate_nid_no_patch(1, sizeof(NameBuffer));
+    return name;
+}
+
 LibreSslX509NameEntry* EntryOf(LibreSslX509Name* name, int index) {
     return reinterpret_cast<LibreSslX509NameEntry*>(name->entries->data[index]);
 }
@@ -123,6 +136,11 @@ void FreeName(LibreSslX509Name* name) {
         free_nid_postfix(entry);
     }
     sk_free_nid_postfix(name->entries);
+    if (name->bytes) {
+        auto* buffer = static_cast<NameBuffer*>(name->bytes);
+        free_nid_postfix(buffer->data);
+        free_nid_postfix(buffer);
+    }
     free_nid_postfix(name->canonEnc);
     free_nid_postfix(name);
 }
@@ -159,29 +177,31 @@ void FirstArcTwoAcceptsAnySecondArc() {
 }
 
 void RegisteredFieldKeepsOwnedObject() {
-    OBJ_cleanup_nid_postfix();
-    const int nid = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.77", "aps5-name-own", nullptr);
-    Require(nid > 0);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int nid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.77", "aps5-name-own", "AnyPS5 name own");
+    Require(nid == LibreSsl3::ObjectCount);
     LibreSslX509Name* name = MakeName();
     Require(Add(name, "aps5-name-own", Asn1Utf8String, "x", -1, -1) == 1);
+    Require(Add(name, "AnyPS5 name own", Asn1Utf8String, "y", -1, -1) == 1);
     Require(ObjectOf(name, 0)->nid == nid);
+    Require(ObjectOf(name, 1)->nid == nid);
     const int length = ObjectOf(name, 0)->length;
     const std::vector<unsigned char> encoding(ObjectOf(name, 0)->data, ObjectOf(name, 0)->data + length);
-    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
     Require(ObjectOf(name, 0)->nid == nid);
+    Require(ObjectOf(name, 1)->nid == nid);
     Require(ObjectOf(name, 0)->length == length);
     Require(std::memcmp(ObjectOf(name, 0)->data, encoding.data(), static_cast<std::size_t>(length)) == 0);
     FreeName(name);
     Require(allocations.empty());
 }
 
-void ArbitraryPrecisionArcExtension() {
+void RejectsOversizedArc() {
     LibreSslX509Name* name = MakeName();
-    Require(Add(name, "2.5.18446744073709551616", Asn1Utf8String, "x", -1, -1) == 1);
-    Require(ObjectOf(name, 0)->length == 11);
-    Require(ObjectOf(name, 0)->data[0] == 0x55);
-    Require(ObjectOf(name, 0)->data[10] == 0x00);
-    Require((ObjectOf(name, 0)->data[1] & 0x80) == 0x80);
+    Require(Add(name, "2.5.18446744073709551616", Asn1Utf8String, "x", -1, -1) == 0);
+    Require(name->entries->num == 0);
+    Require(!name->modified);
+    ERR_clear_error_nid_postfix();
     FreeName(name);
     Require(allocations.empty());
 }
@@ -235,6 +255,26 @@ void SetIncrementIsFailureAtomic() {
     Require(allocations.empty());
 }
 
+void UndefinedTypeWithEncodingSucceeds() {
+    LibreSslX509Name* name = MakeEncodedName();
+    Require(Add(name, "CN", Asn1Undefined, "abc", -1, -1) == 1);
+    Require(!name->modified);
+    Require(name->canonEnc != nullptr);
+    FreeName(name);
+    Require(allocations.empty());
+}
+
+void CanonicalCopyFailureStillSucceeds() {
+    LibreSslX509Name* name = MakeEncodedName();
+    remainingAllocations = 4;
+    Require(Add(name, "CN", MbstringUtf8, "abc", -1, -1) == 1);
+    remainingAllocations = -1;
+    Require(!name->modified);
+    Require(name->canonEnc == nullptr);
+    FreeName(name);
+    Require(allocations.empty());
+}
+
 int main() {
     std::array<void*, 10> api{
         reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
@@ -245,7 +285,9 @@ int main() {
     SetIncrementIsFailureAtomic();
     FirstArcTwoAcceptsAnySecondArc();
     RegisteredFieldKeepsOwnedObject();
-    ArbitraryPrecisionArcExtension();
+    RejectsOversizedArc();
+    UndefinedTypeWithEncodingSucceeds();
+    CanonicalCopyFailureStillSucceeds();
 
     Require(X509_NAME_add_entry_by_txt_nid_postfix(nullptr, "CN", MbstringUtf8,
         reinterpret_cast<const unsigned char*>("x"), 1, -1, -1) == 0);
@@ -257,12 +299,13 @@ int main() {
         Require(false);
     } catch (const std::invalid_argument&) {
     }
-    for (const char* field : {"", "3.1", "1", "bogus", "1.2.x", "1.2.", "1..2", "1.2 3", "1 2.3"}) {
+    for (const char* field : {"", "3.1", "1", "bogus", "1.2.x", "1.2.", "1.2.00", "1..2", "1.2 3", "1 2.3"}) {
         Require(X509_NAME_add_entry_by_txt_nid_postfix(name, field, Asn1Utf8String,
             reinterpret_cast<const unsigned char*>("x"), 1, -1, -1) == 0);
         Require(name->entries->num == 0);
         Require(name->modified == 0);
     }
+    ERR_clear_error_nid_postfix();
     Require(Add(name, "CN", Asn1Utf8String, "x", -1, -1) == 1);
     Require(name->entries->num == 1);
     FreeName(name);
