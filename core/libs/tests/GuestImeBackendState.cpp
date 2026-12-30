@@ -314,6 +314,22 @@ void CheckEditing() {
     Require(sceImeBackendClose() == 0);
 }
 
+void CheckSurrogateCaret() {
+    SceImeBackendParam param = MakeParam();
+    param.type = 2;
+    param.initialString = u"A\U0001F600B";
+    Require(sceImeBackendOpen(&param, nullptr) == 0);
+    Require(sceImeBackendGetCaretIndex() == 4);
+    Require(sceImeBackendModeCaretPrevious() == 0 && sceImeBackendGetCaretIndex() == 3);
+    Require(sceImeBackendModeCaretPrevious() == 0 && sceImeBackendGetCaretIndex() == 1);
+
+    char16_t text[0x20] = {};
+    Require(sceImeBackendEnterCharacter(u'x', text) == 0 && TextEquals(text, u"Ax\U0001F600B"));
+    Require(sceImeBackendModeCaretNext() == 0 && sceImeBackendGetCaretIndex() == 4);
+    Require(sceImeBackendEnterCharacter(u'y', text) == 0 && TextEquals(text, u"Ax\U0001F600yB"));
+    Require(sceImeBackendClose() == 0);
+}
+
 void CheckStringCapacity() {
     SceImeBackendParam param = MakeParam();
     const char16_t initial[] = u"Abcd";
@@ -343,6 +359,7 @@ int main() {
     CheckValidation();
     CheckLifecycle();
     CheckEditing();
+    CheckSurrogateCaret();
     CheckStringCapacity();
     return 0;
 }

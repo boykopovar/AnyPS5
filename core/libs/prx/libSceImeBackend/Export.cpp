@@ -305,7 +305,7 @@ int APS5_VABI sceImeBackendModeCaretNext(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret < state->text.size()) ++state->caret;
+    state->caret += UnitsAfter(state->text, state->caret);
     return 0;
 }
 
@@ -314,7 +314,7 @@ int APS5_VABI sceImeBackendModeCaretPrevious(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret != 0) --state->caret;
+    state->caret -= UnitsBefore(state->text, state->caret);
     return 0;
 }
 
