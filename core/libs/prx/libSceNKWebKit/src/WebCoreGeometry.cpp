@@ -1,4 +1,31 @@
-// Derived from Source/WebCore/platform/graphics/GeometryUtilities.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/graphics/GeometryUtilities.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/platform/graphics/GeometryUtilities.cpp
+/*
+ * Copyright (C) 2014 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/GeometryUtilities.cpp
 /*
  * Copyright (C) 2014-2023 Apple Inc. All rights reserved.
  * Copyright (C) 2013 Google Inc. All rights reserved.
@@ -92,6 +119,13 @@ T LoadGuest(const T* source, const char* function) {
 template <typename T>
 void StoreGuest(T* destination, const T& value, const char* function) {
     if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(T))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+float FindSlope(const FloatPoint& first, const FloatPoint& second, float& offset) {
+    if (second.m_x == first.m_x) return std::numeric_limits<float>::infinity();
+    const float slope = (second.m_y - first.m_y) / (second.m_x - first.m_x);
+    offset = first.m_y - slope * first.m_x;
+    return slope;
 }
 
 bool IsPointInTriangle(const FloatPoint& p, const FloatPoint& t1, const FloatPoint& t2, const FloatPoint& t3) {
@@ -223,6 +257,46 @@ TRect APS5_VABI UnionRect(const NKWebKit::WtfAbi::Vector<TRect>& rects) {
 }  // namespace WebCore
 
 extern "C" {
+bool APS5_VABI _ZN7WebCore16findIntersectionERKNS_10FloatPointES2_S2_S2_RS0_(
+    const WebCore::FloatPoint* guestP1, const WebCore::FloatPoint* guestP2, const WebCore::FloatPoint* guestD1,
+    const WebCore::FloatPoint* guestD2, WebCore::FloatPoint* intersection) {
+    const auto p1 = WebCore::LoadGuest(guestP1, __func__);
+    const auto p2 = WebCore::LoadGuest(guestP2, __func__);
+    const auto d1 = WebCore::LoadGuest(guestD1, __func__);
+    const auto d2 = WebCore::LoadGuest(guestD2, __func__);
+
+    WebCore::FloatPoint result;
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) {
+        const float px = p2.m_x - p1.m_x;
+        const float py = p2.m_y - p1.m_y;
+        const float dx = d2.m_x - d1.m_x;
+        const float dy = d2.m_y - d1.m_y;
+        const float denominator = px * dy - py * dx;
+        if (denominator == 0) return false;
+
+        const float parameter = ((d1.m_x - p1.m_x) * dy - (d1.m_y - p1.m_y) * dx) / denominator;
+        result = {p1.m_x + parameter * px, p1.m_y + parameter * py};
+    } else {
+        float pOffset = 0;
+        float dOffset = 0;
+        const float pSlope = WebCore::FindSlope(p1, p2, pOffset);
+        const float dSlope = WebCore::FindSlope(d1, d2, dOffset);
+        if (dSlope == pSlope) return false;
+
+        if (pSlope == std::numeric_limits<float>::infinity()) {
+            result = {p1.m_x, dSlope * p1.m_x + dOffset};
+        } else if (dSlope == std::numeric_limits<float>::infinity()) {
+            result = {d1.m_x, pSlope * d1.m_x + pOffset};
+        } else {
+            const float x = (dOffset - pOffset) / (pSlope - dSlope);
+            result = {x, pSlope * x + pOffset};
+        }
+    }
+
+    WebCore::StoreGuest(intersection, result, __func__);
+    return true;
+}
+
 WebCore::FloatPoint APS5_VABI _ZN7WebCore10FloatPoint15narrowPrecisionEdd(double x, double y) {
     return WebCore::FloatPoint{static_cast<float>(x), static_cast<float>(y)};
 }

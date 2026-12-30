@@ -133,6 +133,57 @@ struct ScopedHostWriteHook {
     }
 };
 
+static void TestFindIntersection() {
+    using Point = WebCore::FloatPoint;
+    using Intersection = bool (APS5_VABI *)(const Point*, const Point*, const Point*, const Point*, Point*);
+    const Intersection intersect = _ZN7WebCore16findIntersectionERKNS_10FloatPointES2_S2_S2_RS0_;
+    const Point a{0, 1}, b{2, 5}, c{0, 7}, d{2, 1};
+    const Point top{4, 3}, bottom{4, -2};
+    const Point parallel{2, 11};
+    const Point sentinel{-17, 39};
+    struct Program { std::uint32_t sdk; bool usesSlope; };
+    constexpr Program programs[] = {{0x05ffffff, true}, {0x06000000, true}, {0, true}, {0x09000000, false}};
+    for (const auto& [sdk, usesSlope] : programs) {
+        ProgramSdkVersion::Set(sdk);
+        Point out = sentinel;
+        Require(intersect(&a, &b, &c, &d, &out));
+        Require(AlmostEqual(out.m_x, 1.2f) && AlmostEqual(out.m_y, 3.4f));
+
+        Require(intersect(&top, &bottom, &a, &b, &out));
+        Require(out.m_x == 4 && out.m_y == 9);
+        Point alias = a;
+        Require(intersect(&alias, &b, &bottom, &top, &alias));
+        Require(alias.m_x == 4 && alias.m_y == 9);
+
+        out = sentinel;
+        Require(!intersect(&a, &b, &c, &parallel, &out));
+        Require(!intersect(&a, &b, &b, &a, &out));
+        Require(!intersect(&top, &bottom, &a, &c, &out));
+        Require(out.m_x == sentinel.m_x && out.m_y == sentinel.m_y);
+
+        Require(intersect(&top, &top, &a, &b, &out) == usesSlope);
+        Require(out.m_x == (usesSlope ? 4 : sentinel.m_x) && out.m_y == (usesSlope ? 9 : sentinel.m_y));
+        out = sentinel;
+        Require(intersect(&a, &b, &top, &top, &out) == usesSlope);
+        Require(out.m_x == (usesSlope ? 4 : sentinel.m_x) && out.m_y == (usesSlope ? 9 : sentinel.m_y));
+
+        constexpr float tiny = 0x1p-80f;
+        const Point origin{}, right{tiny, 0}, above{0, tiny}, diagonal{tiny, tiny};
+        out = sentinel;
+        Require(intersect(&origin, &diagonal, &above, &right, &out) == usesSlope);
+        Require(out.m_x == (usesSlope ? tiny / 2 : sentinel.m_x) && out.m_y == (usesSlope ? tiny / 2 : sentinel.m_y));
+    }
+
+    constexpr auto name = "_ZN7WebCore16findIntersectionERKNS_10FloatPointES2_S2_S2_RS0_";
+    Point out = sentinel;
+    Require(FaultsAsNotImplemented([&] { return intersect(&a, &b, &c, nullptr, &out); }, name));
+    Require(out.m_x == sentinel.m_x && out.m_y == sentinel.m_y);
+    auto* readOnly = static_cast<Point*>(MapReadOnlyPage());
+    Require(!intersect(&a, &b, &c, &parallel, readOnly));
+    Require(FaultsAsNotImplemented([&] { return intersect(&a, &b, &c, &d, readOnly); }, name));
+    UnmapPage(readOnly);
+}
+
 static void TestFloatPoint() {
     WebCore::FloatPoint np = _ZN7WebCore10FloatPoint15narrowPrecisionEdd(12.345, 67.890);
     Require(AlmostEqual(np.m_x, 12.345f));
@@ -1451,6 +1502,7 @@ static void TestCalculateBackendSize() {
 }
 
 int main() {
+    TestFindIntersection();
     ProgramSdkVersion::Set(0x09000000);
     TestFloatPoint();
     TestFloatSize();

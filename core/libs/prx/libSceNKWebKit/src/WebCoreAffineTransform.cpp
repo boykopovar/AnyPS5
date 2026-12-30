@@ -1,3 +1,6 @@
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/graphics/transforms/AffineTransform.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/platform/graphics/transforms/AffineTransform.cpp
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/transforms/AffineTransform.cpp
 // Derived from Source/WebCore/platform/graphics/transforms/AffineTransform.cpp@73a35b43be7ae44c084885bd3fa4b403e59723c8
 /*
  * Copyright (C) 2005, 2006 Apple Inc.  All rights reserved.
@@ -28,6 +31,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
 #include "prx/libSceNKWebKit/src/ReturnedOptional.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <cmath>
@@ -127,6 +131,22 @@ void APS5_VABI _ZN7WebCore15AffineTransformC1Edddddd(
 void APS5_VABI _ZN7WebCore15AffineTransformC2Edddddd(
     WebCore::AffineTransform* self, double a, double b, double c, double d, double e, double f) {
     _ZN7WebCore15AffineTransformC1Edddddd(self, a, b, c, d, e, f);
+}
+
+WebCore::AffineTransform APS5_VABI _ZN7WebCore19makeMapBetweenRectsERKNS_9FloatRectES2_(
+    const WebCore::FloatRect* source, const WebCore::FloatRect* destination) {
+    const auto from = WebCore::LoadProgramFloats(source, __func__);
+    const auto to = WebCore::LoadProgramFloats(destination, __func__);
+    WebCore::AffineTransform result;
+    result.m_transform[4] += to.m_location.m_x - from.m_location.m_x;
+    result.m_transform[5] += to.m_location.m_y - from.m_location.m_y;
+    const float scaleX = to.m_size.m_width / from.m_size.m_width;
+    const float scaleY = to.m_size.m_height / from.m_size.m_height;
+    result.m_transform[0] *= scaleX;
+    result.m_transform[1] *= scaleX;
+    result.m_transform[2] *= scaleY;
+    result.m_transform[3] *= scaleY;
+    return result;
 }
 
 void* APS5_VABI _ZNK7WebCore15AffineTransform7inverseEv(void* result, const WebCore::AffineTransform* self) {
