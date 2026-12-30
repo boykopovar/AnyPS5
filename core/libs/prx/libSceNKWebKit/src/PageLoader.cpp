@@ -431,6 +431,15 @@ void ReadAddress(DocumentLoad& load) {
     }
 }
 
+void StartItem(SessionItem& item, const DocumentLoad& load) {
+    item.title = {};
+    item.externalURLsPolicy = static_cast<std::uint8_t>(load.externalAddresses);
+    item.mainFrame.url = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.requestURL);
+    item.mainFrame.originalURL = SessionTextOfAddress(load.IsAlternate() ? *load.unreachableURL : load.url);
+    item.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+    item.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+}
+
 std::string_view WithoutFragment(std::string_view url) {
     return url.substr(0, url.find('#'));
 }
@@ -800,7 +809,7 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
     postToWebPageByWayOfNetworkProcess(start);
 }
 
-void PageLoader::LoadURL(const std::string& address, const char* function) {
+void PageLoader::LoadURL(const std::string& address, ExternalAddresses externalAddresses, const char* function) {
     if (page.isClosed) return;
     const auto protectedPage = Retained<Page>::Share(&page);
     RequireDefaultTextEncoding(page, function);
@@ -812,6 +821,7 @@ void PageLoader::LoadURL(const std::string& address, const char* function) {
     const MessageHold hold({link});
     if (!hasRunningProcess()) launchProcess(function);
     load->pageSettings = settings;
+    load->externalAddresses = externalAddresses;
     load->navigation = Make<Navigation>(++lastNavigationID);
     if (load->readsFile) assumeReadAccessForFile(load->url);
 
@@ -1807,6 +1817,10 @@ void PageLoader::webPageLoad(const Load& load) {
         const auto& waitingLoad = policyLoad ? policyLoad : provisionalLoad;
         const auto nextItem = waitingLoad && waitingLoad->targetItem ? waitingLoad->targetItem : currentItem;
         const bool reloadsItemOfQuestion = policyLoad && policyLoad->targetItem && load->unreachableURL == policyLoad->url;
+        if (reloadsItemOfQuestion && currentItem) {
+            webPageSavePolicyOfItem();
+            webPageSaveScaleOfItem();
+        }
         if (reloadsItemOfQuestion || (webPageReloads && !load->reloadsCurrentItem && isOfCurrentItem(load->unreachableURL))) load->targetItem = nextItem;
     }
     if (policyLoad) webPageReloads = false;
@@ -1986,28 +2000,25 @@ void PageLoader::webPageCommitDocument(const Load& load) {
         ReadContent(*load, kPageLoad);
     }
     RequireEncoding(*load, kPageLoad);
-    if (currentItem && link->document && !link->document->IsAlternate()) currentItem->processWithCachedPage = process;
+    const bool showsOwnPage = link->document && !link->document->IsAlternate();
+    if (currentItem && showsOwnPage) currentItem->processWithCachedPage = process;
+    if (!showsOwnPage || load->reloadsCurrentItem || load->targetItem) webPageSavePolicyOfItem();
     provisionalLoad = nullptr;
     link->Show(load);
     if (load->targetItem) {
         currentItem = load->targetItem;
-    } else if (load->readsAddress && load->reloadsCurrentItem) {
+        webPageSaveScaleOfItem();
+    } else if (!load->IsAlternate() && load->reloadsCurrentItem) {
         post([item = currentItem, load](PageLoader&) {
-            if (item->Address() == load->requestURL) return;
-            item->state.mainFrame.url = SessionTextOfAddress(load->requestURL);
-            item->state.mainFrame.originalURL = SessionTextOfAddress(load->url);
-            item->state.title = {};
+            if (item->Address() != load->requestURL) StartItem(item->state, *load);
         });
     } else if ((load->IsAlternate() || load->readsAddress) && !load->reloadsCurrentItem) {
-        const auto left = std::exchange(currentItem, load->readsAddress ? Make<BackForwardListItem>(load->requestURL, nullptr, load->url)
-                                                                        : Make<BackForwardListItem>(load->unreachableURL, nullptr, load->unreachableURL));
-        if (load->IsAlternate()) {
-            currentItem->state.processIdentifier = process->objectIdentifier;
-            currentItem->state.itemIdentifier = ++process->lastItemIdentifier;
-            currentItem->state.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
-            currentItem->state.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
-            if (left) post([left, scale = webPageScaleFactor](PageLoader&) { left->state.mainFrame.pageScaleFactor = scale; });
-        }
+        SessionItem state;
+        state.processIdentifier = process->objectIdentifier;
+        state.itemIdentifier = ++process->lastItemIdentifier;
+        StartItem(state, *load);
+        if (currentItem) webPageSaveScaleOfItem();
+        currentItem = Make<BackForwardListItem>(std::move(state));
         post([item = currentItem](PageLoader& loader) { static_cast<BackForwardList&>(*loader.page.backForwardList).AddItem(item); });
         post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
         if (load->readsAddress && load->url != load->requestURL) post([load](PageLoader& loader) { loader.didPerformServerRedirect(load); });
@@ -2015,6 +2026,18 @@ void PageLoader::webPageCommitDocument(const Load& load) {
     if (load->usesNetwork && !load->readsAddress && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     if (!load->reloadsCurrentItem && !load->targetItem) webPageSetPageScaleFactor(1.0);
+}
+
+void PageLoader::webPageSavePolicyOfItem() {
+    if (!currentItem || !link->document) return;
+    post([item = currentItem, shown = link->document](PageLoader&) {
+        if (WithoutFragment(item->Address().value_or(std::string())) == WithoutFragment(shown->CurrentURL()))
+            item->state.externalURLsPolicy = static_cast<std::uint8_t>(shown->externalAddresses);
+    });
+}
+
+void PageLoader::webPageSaveScaleOfItem() {
+    post([item = currentItem, scale = webPageScaleFactor](PageLoader&) { item->state.mainFrame.pageScaleFactor = scale; });
 }
 
 void PageLoader::webPageShowDocument(const Load& load) {

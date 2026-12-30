@@ -169,8 +169,11 @@ private:
     std::shared_ptr<WebCoreAbi::Settings> settings;
 };
 
+enum class ExternalAddresses : std::uint8_t { NotAllowed, OnlyOtherSchemes, Allowed };
+
 struct DocumentLoad {
     Retained<Navigation> navigation;
+    ExternalAddresses externalAddresses{};
     std::string url;
     std::string requestURL;
     std::optional<std::string> unreachableURL;
@@ -228,7 +231,7 @@ public:
     void InitializeWebPage();
     void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
     void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
-    void LoadURL(const std::string& address, const char* function);
+    void LoadURL(const std::string& address, ExternalAddresses externalAddresses, const char* function);
     void LoadFile(const std::string& address, const std::optional<std::string>& resourceDirectory, const char* function);
     void GoToItem(const Retained<BackForwardListItem>& item, const char* function);
     void StopLoading();
@@ -419,6 +422,8 @@ private:
     void webPageDropHeldText(DocumentLoad& load) const;
     void webPageShowDocument(const Load& load);
     void webPageCommitDocument(const Load& load);
+    void webPageSavePolicyOfItem();
+    void webPageSaveScaleOfItem();
     void webPageCommitArrivingDocument(const Load& load);
     void webPageFinishDocument(const Load& load);
     void webPageTellWhatParsingFinds(const Load& load);
