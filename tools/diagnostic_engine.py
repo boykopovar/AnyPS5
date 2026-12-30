@@ -167,6 +167,10 @@ def coverage_advice(items, workflows):
     return results
 
 
+def ranked_findings(findings):
+    return sorted(findings, key=lambda entry: entry["severity"])
+
+
 def guide_context(options):
     options = copy.copy(options)
     options.full = False
@@ -207,7 +211,7 @@ def guide_context(options):
         advice_items.extend(("candidate", item) for item in candidate["artifacts"])
     else:
         advice_items = [(None, item) for item in items]
-        findings = sorted((f for item in items for f in item["findings"]), key=lambda f: (f["severity"], f["id"]))
+        findings = ranked_findings(f for item in items for f in item["findings"])
         context["findings"] = [{k: f[k] for k in ("id", "category", "severity")} for f in findings[:options.top]]
         context["findings_omitted"] = max(0, len(findings) - options.top)
     return context, advice_items
@@ -949,7 +953,7 @@ def report_view(result, options):
             if options.section != "findings" and options.section not in item:
                 item["unavailable"] = options.section
     if options.section in (None, "findings"):
-        result["findings"] = sorted(findings, key=lambda x: x["severity"])
+        result["findings"] = ranked_findings(findings)
     if options.command == "findings" or options.section == "findings":
         del result["artifacts"]
     return result if options.full else bounded(result, limit)

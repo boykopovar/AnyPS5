@@ -631,6 +631,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
             "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
         self.assertEqual(summary["omitted"], {"/findings": 3})
+        guide = self.cli("guide", "--input", path, "--top", "3")
+        self.assertEqual([row["id"] for row in guide["findings"]], [row["id"] for row in summary["findings"]])
+        self.assertEqual(guide["findings_omitted"], 3)
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
