@@ -2,6 +2,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/GuestPages.hpp"
 
 #include <array>
 #include <cstddef>
@@ -50,7 +51,8 @@ constexpr Form form613{613, 24, 16, 18, 32, 40, 48, 49, 50, 51, 52, 53, 54, 55, 
 constexpr Form form616{616, 32, 16, 18, 40, 48, None, 56, 57, 58, None, 59, 60, 61, 62, 63};
 
 constexpr std::pair<std::uint32_t, const Form*> programs[] = {
-    {0, &form613},          {1, &form610},          {0x03200001, &form610}, {0x05ffffff, &form610}, {0x06000000, &form613},
+    {0, &form613},          {1, &form610},          {0x02000000, &form610}, {0x03200001, &form610},
+    {0x05500000, &form610}, {0x05ffffff, &form610}, {0x06000000, &form613},
     {0x08ffffff, &form613}, {0x09000000, &form616}, {0x13400000, &form616}, {0xffffffff, &form616},
 };
 
@@ -256,6 +258,70 @@ void TestOpaqueData() {
     _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(copy.get(), opaque.get());
     Require(At<std::uint64_t>(copy.bytes.data(), 0) == 5 && At<std::uint64_t>(copy.bytes.data(), 8) == 9 && At<std::uint32_t>(copy.bytes.data(), 24) == 1);
     Require(ToString(_ZNK7WebCore18SecurityOriginData14securityOriginEv(opaque.get())) == "null");
+}
+
+void TestLegacyOriginParts(const Form& form) {
+    using Port = NKWebKit::WebCoreAbi::OptionalPort610;
+    constexpr auto create = _ZN7WebCore14SecurityOrigin6createERKN3WTF6StringES4_NS1_8OptionalItEE;
+    const String protocol = Text("https");
+    const String host = Text("example.com");
+    const Port port{true, 8443};
+    if (form.webKit != 610) {
+        Require(ThrowsNotImplemented([&] { create(&protocol, &host, &port); }));
+        return;
+    }
+
+    const auto check = [&](const char* scheme, const char* name, int supplied, int expectedPort, std::string_view expected) {
+        const Data data(form, scheme, name, supplied);
+        const auto* optional = reinterpret_cast<const Port*>(data.bytes.data() + form.hasPort);
+        const auto before = data.bytes;
+        const auto origin = create(&data.protocol, &data.host, optional);
+        Require(data.bytes == before);
+        Require(ToString(origin) == expected);
+        Require(At<bool>(origin.get(), 8 + form.hasPort) == (expectedPort >= 0));
+        if (expectedPort >= 0) Require(At<std::uint16_t>(origin.get(), 8 + form.portValue) == expectedPort);
+        const auto reference = _ZNK7WebCore18SecurityOriginData14securityOriginEv(data.get());
+        Require(ToString(reference) == expected && IsUnique(origin, form) == IsUnique(reference, form));
+        Require(TextAt(origin.get(), form.domain) == TextAt(reference.get(), form.domain));
+    };
+    check("HTTPS", "Ex%61mple.COM", 8443, 8443, "https://example.com:8443");
+    check("https", "example.com", 443, -1, "https://example.com");
+    check("https", "example.com", 0, 0, "https://example.com:0");
+    check("http", "example.com:81", -1, 81, "http://example.com:81");
+    check("http", "example.com:81", 80, 81, "http://example.com:81");
+    check("http", "example.com:81", 65535, 65535, "http://example.com:65535");
+    check("file", "server", 1, 1, "file://");
+    check("blob", "example.com", 9, 9, "://:9");
+    check("https", nullptr, -1, -1, "null");
+
+    const auto protocolRefs = protocol.impl->refCount;
+    const auto hostRefs = host.impl->refCount;
+    GuestPages pages;
+    auto* flag = pages.LastBytes(2);
+    const auto* partial = reinterpret_cast<const Port*>(flag);
+    *flag = 0;
+    Require(ToString(create(&protocol, &host, partial)) == "https://example.com");
+    const auto reject = [&](const String* scheme, const String* name, const Port* optional) {
+        try {
+            create(scheme, name, optional);
+        } catch (const std::invalid_argument&) {
+            Require(protocol.impl->refCount == protocolRefs && host.impl->refCount == hostRefs);
+            return;
+        }
+        Require(false);
+    };
+    *flag = 1;
+    reject(&protocol, &host, partial);
+    auto* malformed = pages.LastBytes(sizeof(Port));
+    *malformed = 2;
+    reject(&protocol, &host, reinterpret_cast<const Port*>(malformed));
+    reject(nullptr, &host, &port);
+    reject(&protocol, nullptr, &port);
+    reject(&protocol, reinterpret_cast<const String*>(pages.LastBytes(0)), &port);
+    const auto* unreadable = reinterpret_cast<const StringImpl*>(pages.LastBytes(0));
+    reject(&protocol, reinterpret_cast<const String*>(&unreadable), &port);
+    reject(&protocol, &host, nullptr);
+    reject(&protocol, &host, reinterpret_cast<const Port*>(pages.LastBytes(0)));
 }
 
 void TestOriginOfData(const Form& form) {
@@ -474,6 +540,7 @@ int main() {
         ProgramSdkVersion::Set(version);
         TestData(*form);
         if (form->webKit == 616) TestOpaqueData();
+        TestLegacyOriginParts(*form);
         TestOriginOfData(*form);
         TestOriginObject(*form);
         TestOriginFields(*form);

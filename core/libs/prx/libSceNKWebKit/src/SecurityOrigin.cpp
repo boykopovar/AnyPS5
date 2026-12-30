@@ -184,6 +184,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 
@@ -208,6 +209,7 @@ using NKWebKit::WebKitVersion;
 using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
 using NKWebKit::WebCoreAbi::OptionalBool;
 using NKWebKit::WebCoreAbi::OptionalPort;
+using NKWebKit::WebCoreAbi::OptionalPort610;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOrigin610;
 using NKWebKit::WebCoreAbi::SecurityOriginData;
@@ -282,6 +284,23 @@ void ShareGuestStringImpl(NKWebKit::WtfAbi::StringImpl* impl) {
     const GuestArena::HostWrite guard(&impl->refCount, sizeof(impl->refCount));
     if (!guard.Open() || !GuestWritable_nid_no_patch(&impl->refCount, sizeof(impl->refCount))) throw std::invalid_argument("unwritable WTF::StringImpl");
     impl->refCount += 2;
+}
+
+String ReadOriginString(const String* source) {
+    NKWebKit::WtfAbi::StringImpl* impl = nullptr;
+    if (!source || !GuestCopyIn_nid_no_patch(&impl, source, sizeof(impl))) throw std::invalid_argument("null WTF::String");
+    ShareGuestStringImpl(impl);
+    return String(impl);
+}
+
+OptionalPort ReadOriginPort(const OptionalPort610* source) {
+    std::uint8_t engaged{};
+    if (!source || !GuestCopyIn_nid_no_patch(&engaged, source, sizeof(engaged)) || engaged > 1) throw std::invalid_argument("invalid WTF::Optional port");
+    if (!engaged) return {};
+    std::uint16_t value{};
+    const auto* bytes = reinterpret_cast<const std::byte*>(source);
+    if (!GuestCopyIn_nid_no_patch(&value, bytes + offsetof(OptionalPort610, value), sizeof(value))) throw std::invalid_argument("unreadable WTF::Optional port");
+    return {value, true};
 }
 
 bool IsEmpty(const String& string) {
@@ -616,6 +635,13 @@ OriginRef APS5_VABI _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(const URL* u
     return Store(OriginOfURL(Checked(url), __func__));
 }
 
+OriginRef APS5_VABI _ZN7WebCore14SecurityOrigin6createERKN3WTF6StringES4_NS1_8OptionalItEE(const String* protocol, const String* host, const OptionalPort610* port) {
+    NKWebKit::RequireWebKit610(__func__);
+    const auto scheme = ReadOriginString(protocol);
+    const auto hostname = ReadOriginString(host);
+    return CreateFromParts({std::nullopt, scheme, hostname, ReadOriginPort(port)}, __func__);
+}
+
 OriginRef APS5_VABI _ZN7WebCore14SecurityOrigin12createUniqueEv() {
     return Store(UniqueOrigin());
 }
@@ -674,10 +700,7 @@ String APS5_VABI _ZNK7WebCore14SecurityOrigin23domainForCachePartitionEv(const S
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(const SecurityOrigin* self, const String* domainSuffix, bool treatIPAddressAsDomain) {
     const auto origin = Checked(self);
-    NKWebKit::WtfAbi::StringImpl* impl = nullptr;
-    if (!domainSuffix || !GuestCopyIn_nid_no_patch(&impl, domainSuffix, sizeof(impl))) throw std::invalid_argument("null WTF::String");
-    ShareGuestStringImpl(impl);
-    const String suffix(impl);
+    const auto suffix = ReadOriginString(domainSuffix);
     if (IsEmpty(suffix)) return false;
     if (!MatchesOriginAccessEntry(origin, suffix, treatIPAddressAsDomain)) return false;
     if (suffix.impl->length == ViewOf(origin.data.host).length) return true;
