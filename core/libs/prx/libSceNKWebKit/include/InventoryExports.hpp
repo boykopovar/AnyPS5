@@ -3392,7 +3392,6 @@ int APS5_VABI _ZN7bmalloc9Scavenger29scheduleIfUnderMemoryPressureEm();
 int APS5_VABI _ZN7bmalloc9Scavenger8scheduleEm();
 int APS5_VABI _ZN9Inspector14ConsoleMessage13addToFrontendERNS_25ConsoleFrontendDispatcherERNS_21InjectedScriptManagerEb();
 int APS5_VABI _ZN9Inspector14ConsoleMessage20autogenerateMetadataEPN3JSC14JSGlobalObjectE();
-int APS5_VABI _ZN9Inspector14ConsoleMessage26updateRepeatCountInConsoleERNS_25ConsoleFrontendDispatcherE();
 int APS5_VABI _ZN9Inspector14ConsoleMessagedaEPv();
 int APS5_VABI _ZN9Inspector14ConsoleMessagedlEPv();
 int APS5_VABI _ZN9Inspector14ConsoleMessagenaEm();

@@ -1,4 +1,5 @@
 // Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/JavaScriptCore/inspector/ConsoleMessage.cpp
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/JavaScriptCore/inspector/ConsoleMessage.cpp
 /*
  * Copyright (C) 2007, 2008, 2014, 2015 Apple Inc. All rights reserved.
  * Copyright (C) 2008 Matt Lilek <webkit@mattlilek.com>
@@ -64,20 +65,40 @@
 #include "prx/libSceNKWebKit/include/InspectorConsoleMessageExports.hpp"
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/InspectorFrontendEvents.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cstddef>
 #include <stdexcept>
 #include <utility>
 
 namespace {
 
 using NKWebKit::InspectorAbi::ConsoleMessage;
+using NKWebKit::InspectorAbi::FrontendDispatcher;
 using NKWebKit::InspectorAbi::ScriptArguments;
+using NKWebKit::InspectorAbi::SendEvent;
 
 template<typename TObject>
 TObject& Checked(TObject* object) {
     if (!object) throw std::invalid_argument("null Inspector console object");
     return *object;
+}
+
+std::byte* RepeatCountLocation(ConsoleMessage* self) {
+    constexpr std::size_t repeatCountOffset608 = 80;
+    const auto offset = NKWebKit::ProgramBuiltBefore(0x03000000) ? repeatCountOffset608 : offsetof(ConsoleMessage, repeatCount);
+    return reinterpret_cast<std::byte*>(&Checked(self)) + offset;
+}
+
+unsigned ReadRepeatCount(const std::byte* location) {
+    unsigned count;
+    if (!GuestCopyIn_nid_no_patch(&count, location, sizeof(count)))
+        throw std::invalid_argument("unreadable Inspector console repeat count");
+    return count;
 }
 
 template<typename TElement>
@@ -129,7 +150,19 @@ void APS5_VABI _ZN9Inspector14ConsoleMessage5clearEv(ConsoleMessage* self) {
 }
 
 void APS5_VABI _ZN9Inspector14ConsoleMessage14incrementCountEv(ConsoleMessage* self) {
-    ++Checked(self).repeatCount;
+    auto* location = RepeatCountLocation(self);
+    const unsigned next = ReadRepeatCount(location) + 1u;
+    if (!GuestCopyOut_nid_no_patch(location, &next, sizeof(next)))
+        throw std::invalid_argument("unwritable Inspector console repeat count");
+}
+
+void APS5_VABI _ZN9Inspector14ConsoleMessage26updateRepeatCountInConsoleERNS_25ConsoleFrontendDispatcherE(ConsoleMessage* self, FrontendDispatcher* dispatcher) {
+    const int count = static_cast<int>(ReadRepeatCount(RepeatCountLocation(self)));
+    constexpr auto method = "Console.messageRepeatCountUpdated";
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616)
+        SendEvent(dispatcher, method, {{"count", count}, {"timestamp", _ZN3WTF8WallTime3nowEv().m_value}});
+    else
+        SendEvent(dispatcher, method, {{"count", count}});
 }
 
 unsigned APS5_VABI _ZNK9Inspector14ConsoleMessage13argumentCountEv(const ConsoleMessage* self) {

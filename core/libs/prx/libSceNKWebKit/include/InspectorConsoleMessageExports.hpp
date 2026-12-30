@@ -2,9 +2,14 @@
 
 #include "prx/libSceNKWebKit/src/InspectorConsoleMessageAbi.hpp"
 
+namespace NKWebKit::InspectorAbi {
+struct FrontendDispatcher;
+}
+
 extern "C" {
 
 void APS5_VABI _ZN9Inspector14ConsoleMessage14incrementCountEv(NKWebKit::InspectorAbi::ConsoleMessage* self);
+void APS5_VABI _ZN9Inspector14ConsoleMessage26updateRepeatCountInConsoleERNS_25ConsoleFrontendDispatcherE(NKWebKit::InspectorAbi::ConsoleMessage* self, NKWebKit::InspectorAbi::FrontendDispatcher* dispatcher);
 void APS5_VABI _ZN9Inspector14ConsoleMessage5clearEv(NKWebKit::InspectorAbi::ConsoleMessage* self);
 void APS5_VABI _ZN9Inspector14ConsoleMessageD1Ev(NKWebKit::InspectorAbi::ConsoleMessage* self);
 void APS5_VABI _ZN9Inspector14ConsoleMessageD2Ev(NKWebKit::InspectorAbi::ConsoleMessage* self);

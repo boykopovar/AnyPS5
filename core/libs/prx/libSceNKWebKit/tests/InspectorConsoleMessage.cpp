@@ -1,4 +1,11 @@
 #include "JscHandleSupport.hpp"
+#include "ProgramSdkVersion.hpp"
+#include "GuestPages.hpp"
+#include "prx/libSceNKWebKit/src/InspectorFrontendEvents.hpp"
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
 
 using namespace InspectorTest;
 using NKWebKit::InspectorAbi::ConsoleMessage;
@@ -75,6 +82,89 @@ void CheckFields() {
     handles.RequireUnused();
 }
 
+void CheckRepeatEvent() {
+    using NKWebKit::InspectorAbi::FrontendDispatcher;
+    const auto update = &_ZN9Inspector14ConsoleMessage26updateRepeatCountInConsoleERNS_25ConsoleFrontendDispatcherE;
+    for (const auto sdk : {0x01000000u, 0x02300000u, 0x02ffffffu, 0x03000000u, 0x06000000u, 0x08ffffffu, 0x09000000u, 0u}) {
+        context = "Console.messageRepeatCountUpdated SDK " + std::to_string(sdk);
+        ProgramSdkVersion::Set(sdk);
+        Channel second{{ChannelVtable}, {}};
+        Session session(false);
+        FrontendDispatcher dispatcher{session.router};
+        alignas(ConsoleMessage) std::array<unsigned char, 96> bytes{};
+        auto* const message = reinterpret_cast<ConsoleMessage*>(bytes.data());
+        const bool legacy = sdk && sdk < 0x03000000u;
+        const unsigned countOffset = legacy ? 80 : 72;
+        const unsigned line = 41;
+        const unsigned column = 53;
+        std::memcpy(bytes.data() + countOffset - 8, &line, sizeof(line));
+        std::memcpy(bytes.data() + countOffset - 4, &column, sizeof(column));
+        if (sdk >= 0x09000000u) {
+            const double originalTimestamp = 12.5;
+            std::memcpy(bytes.data() + 88, &originalTimestamp, sizeof(originalTimestamp));
+        }
+        update(message, &dispatcher);
+        Require(session.channel.messages.empty());
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(session.router, &session.channel.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(session.router, &second.base);
+        for (const unsigned count : {0u, 7u, 0x80000000u, 0xffffffffu}) {
+            const unsigned previous = count - 1u;
+            std::memcpy(bytes.data() + countOffset, &previous, sizeof(previous));
+            auto expected = bytes;
+            std::memcpy(expected.data() + countOffset, &count, sizeof(count));
+            _ZN9Inspector14ConsoleMessage14incrementCountEv(message);
+            Require(bytes == expected && session.channel.messages.empty() && second.messages.empty());
+            const double before = _ZN3WTF8WallTime3nowEv().m_value;
+            update(message, &dispatcher);
+            const double after = _ZN3WTF8WallTime3nowEv().m_value;
+            Require(bytes == expected && dispatcher.router == session.router);
+            const std::string event = session.TakeMessage();
+            Require(second.messages.size() == 1 && second.messages.front() == event);
+            second.messages.clear();
+            std::string prefix = R"({"method":"Console.messageRepeatCountUpdated","params":{"count":)";
+            prefix += std::to_string(static_cast<int>(count));
+            if (sdk < 0x09000000u) {
+                RequireText(event, prefix + "}}");
+                continue;
+            }
+            prefix += R"(,"timestamp":)";
+            Require(event.starts_with(prefix));
+            char* end = nullptr;
+            const double timestamp = std::strtod(event.c_str() + prefix.size(), &end);
+            Require(before <= timestamp && timestamp <= after);
+            RequireText(end, "}}");
+        }
+        const unsigned protectedCount = 17;
+        std::memcpy(bytes.data() + countOffset, &protectedCount, sizeof(protectedCount));
+        GuestPages pages;
+        auto* const storage = pages.LastBytes(bytes.size());
+        std::memcpy(storage, bytes.data(), bytes.size());
+        pages.MakeReadOnly();
+        auto* const readOnly = reinterpret_cast<ConsoleMessage*>(storage);
+        RequireThrows<std::invalid_argument>([&] { _ZN9Inspector14ConsoleMessage14incrementCountEv(readOnly); });
+        Require(session.channel.messages.empty() && second.messages.empty());
+        update(readOnly, &dispatcher);
+        const auto event = session.TakeMessage();
+        constexpr std::string_view prefix = R"({"method":"Console.messageRepeatCountUpdated","params":{"count":17)";
+        Require(event.starts_with(prefix) && event[prefix.size()] == (sdk >= 0x09000000u ? ',' : '}'));
+        Require(second.messages.size() == 1 && second.messages.front() == event);
+        second.messages.clear();
+
+        auto* const unavailable = reinterpret_cast<ConsoleMessage*>(pages.LastBytes(countOffset));
+        RequireThrows<std::invalid_argument>([&] { _ZN9Inspector14ConsoleMessage14incrementCountEv(unavailable); });
+        RequireThrows<std::invalid_argument>([&] { update(unavailable, &dispatcher); });
+        Require(session.channel.messages.empty() && second.messages.empty());
+        Require(std::memcmp(storage, bytes.data(), bytes.size()) == 0);
+
+        FrontendDispatcher missing{nullptr};
+        RequireThrows<std::invalid_argument>([] { _ZN9Inspector14ConsoleMessage14incrementCountEv(nullptr); });
+        RequireThrows<std::invalid_argument>([&] { update(nullptr, &dispatcher); });
+        RequireThrows<std::invalid_argument>([&] { update(message, nullptr); });
+        RequireThrows<std::invalid_argument>([&] { update(message, &missing); });
+        Require(session.channel.messages.empty() && second.messages.empty());
+    }
+}
+
 void CheckClear() {
     context = "ConsoleMessage::clear";
     Handles handles;
@@ -142,6 +232,7 @@ void CheckNullObjects() {
 }  // namespace
 
 int main() {
-    RunTests({&CheckArguments, &CheckFields, &CheckClear, &CheckDestruction, &CheckNullObjects});
+    ProgramSdkVersion::Set(0);
+    RunTests({&CheckArguments, &CheckFields, &CheckRepeatEvent, &CheckClear, &CheckDestruction, &CheckNullObjects});
     std::puts("Inspector console messages passed");
 }
