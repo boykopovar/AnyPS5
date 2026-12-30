@@ -556,6 +556,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE ByteStringObjects.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_byte_string_objects_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ByteStringObjects.cpp)
+    target_include_directories(guest_icu_byte_string_objects_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_byte_string_objects_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_byte_string_objects_tests)
+    add_test(NAME guest_icu_byte_string_objects COMMAND guest_icu_byte_string_objects_tests)
+    set_tests_properties(guest_icu_byte_string_objects PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_byte_string_objects PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_icu_vector_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/VectorObject.cpp)
     target_include_directories(guest_icu_vector_object_tests PRIVATE ${LIBS_INCLUDE_DIR})

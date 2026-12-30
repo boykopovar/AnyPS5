@@ -39,6 +39,7 @@
 #include "prx/libSceIcu/TextProviders.hpp"
 #include "prx/libSceIcu/ConverterCcsid.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
+#include "ByteStringObjects.hpp"
 #include "Space.hpp"
 #include "LocaleMap.hpp"
 #include "LocaleInstance.hpp"
