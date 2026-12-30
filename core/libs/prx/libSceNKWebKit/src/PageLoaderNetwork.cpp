@@ -412,7 +412,7 @@ void PageLoader::webPageCommitArrivingDocument(const Load& load) {
 }
 
 void PageLoader::webPageReadArrived(const Load& load) {
-    if (load->readLength != load->source.bytes.size()) {
+    if (load->content.readLength != load->source.bytes.size()) {
         if (load->content.document) Dom::LeavePage(*load->content.document);
         webPageReadSource(*load);
     } else if (load->source.isComplete && load->content.document) {

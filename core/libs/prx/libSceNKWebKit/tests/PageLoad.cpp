@@ -2060,12 +2060,12 @@ void TestSourceAndBytes() {
     for (const bool usesDetector : {false, true}) {
         Scene scene("source of a plain text without an encoding");
         WKPreferencesSetEncodingDetectorEnabled(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), usesDetector);
-        LoadBytes(scene, "x", "text/plain", nullptr);
+        LoadBytes(scene, "\xe9", "text/plain", nullptr);
         scene.Turn();
         Text8 text;
         WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
         Require(Stopped([&] { scene.Turn(); }) == (usesDetector ? "WKPageGetSourceForFrame: the encoding detector not implemented" : "no error"));
-        Require(text.text == (usesDetector ? "" : "x"));
+        Require(text.text == (usesDetector ? "" : "\xc3\xa9"));
     }
 }
 
@@ -5452,6 +5452,61 @@ void TestSourceBeforeTheFirstCommit() {
     }
 }
 
+void TestPlainAsciiInEveryEncoding() {
+    struct Case {
+        const char* defaultEncoding;
+        std::string_view bytes;
+        const char* contents = nullptr;
+        const char* stop = nullptr;
+        bool usesDetector = false;
+    };
+    const Case cases[] = {
+        {"shift_jis", "a\r\nb\rc\nd\t~\\\f|", "'a\nb\nc\nd\t~\\\f|'"},
+        {"iso-2022-jp", "\r\r\n\n$B(J", "'\n\n\n$B(J'"},
+        {"x-unknown", "a", "'a'"},
+        {"euc-kr", "", "''"},
+        {"latin1", "a\r\nb", "'a\nb'", nullptr, true},
+        {"shift_jis", "a\r\nb", "'a\nb'", nullptr, true},
+        {"shift_jis", "a\x82\xa0", nullptr, "the encoding \"shift_jis\""},
+        {"shift_jis", "a\x7f", nullptr, "the encoding \"shift_jis\""},
+        {"iso-2022-jp", "\x1b$B", nullptr, "the encoding \"iso-2022-jp\""},
+        {"latin1", "caf\xe9", nullptr, "the encoding detector", true},
+        {"UTF-16", "ab", nullptr, "the encoding \"UTF-16\""},
+        {"unicodeFFFE", "ab", nullptr, "the encoding \"unicodeFFFE\""},
+        {"ISO-2022-KR", "ab", nullptr, "the encoding \"ISO-2022-KR\""},
+        {"hz-gb-2312", "ab", nullptr, "the encoding \"hz-gb-2312\""},
+        {"replacement", "ab", nullptr, "the encoding \"replacement\"", true},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto& test : cases) {
+            Scene scene("plain ASCII in every encoding");
+            const auto* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+            WKPreferencesSetDefaultTextEncodingName(preferences, Text(test.defaultEncoding).Get());
+            WKPreferencesSetEncodingDetectorEnabled(preferences, test.usesDetector);
+            LoadBytes(scene, test.bytes, "text/plain", nullptr);
+            scene.Turn();
+            std::string source;
+            const auto askForSource = [&] {
+                WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &source, &TakeContents);
+                RunUntilIdle();
+            };
+            if (test.stop) {
+                Require(Stopped([&] { ContentsOf(scene.page); }) == "WKPageGetContentsAsString: " + std::string(test.stop) + " not implemented");
+                Require(Stopped(askForSource) == "WKPageGetSourceForFrame: " + std::string(test.stop) + " not implemented");
+                continue;
+            }
+            ExpectEvents(ContentsOf(scene.page), test.contents, __LINE__);
+            askForSource();
+            ExpectEvents(source, "'" + std::string(test.bytes) + "'", __LINE__);
+        }
+        Scene scene("plain ASCII with a named encoding");
+        LoadBytes(scene, "ab", "text/plain", "shift_jis");
+        scene.Turn();
+        Require(Stopped([&] { ContentsOf(scene.page); }) == "WKPageGetContentsAsString: the encoding \"shift_jis\" not implemented");
+    }
+}
+
 void TestCallsFromAnotherThread() {
     const std::pair<const char*, Scene::Hook> calls[] = {
         {"html", [](Scene& scene) { scene.Load("<title>x</title>"); }},
@@ -7062,6 +7117,7 @@ int main() {
     TestData();
     TestDeclaredEncodings();
     TestDefaultEncoding();
+    TestPlainAsciiInEveryEncoding();
     TestPolicy();
     TestPolicyClient();
     TestLoaderClient();
