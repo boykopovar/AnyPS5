@@ -1,6 +1,7 @@
 #include "prx/libSceAudio3d/include/Audio3d.hpp"
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -111,7 +112,7 @@ void CheckBeforeInitialize() {
     float value = 0.0f;
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, sizeof(value)) == INVALID_PORT, "set attribute needs an open port");
     Require(sceAudio3dInitialize(0) == 0, "initialize");
-    RequireThrows([] { sceAudio3dInitialize(0); }, "repeated initialize must throw");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "a second initialize returns NOT_READY");
 }
 
 void CheckOpenParameters() {
@@ -770,6 +771,12 @@ void CheckReportHandlers() {
 
     int user = 0;
     Require(sceAudio3dReportRegisterHandler(0, RecordReport, &user, &handle) == 0, "register a call handler");
+    Require(sceAudio3dInitialize(1) == INVALID_PARAMETER, "a PS5 repeat checks the reserved argument first");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "repeated initialize after audio output");
+    Require(g_reports.size() == 2, "both failed initialize calls are reported");
+    RequireReport(g_reports[0], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, INVALID_PARAMETER, {}, "invalid reserved report");
+    RequireReport(g_reports[1], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, NOT_READY, {}, "repeated initialize report");
+    g_reports.clear();
     id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open with a call handler");
     Require(g_reports.size() == 1 && g_reports[0].user_data == &user, "the open is reported with the user data");
@@ -831,6 +838,71 @@ void CheckTerminate() {
     Require(Open(parameters, &id) == 0 && id == 0, "open after reinitialize");
     Require(sceAudio3dPortClose(0) == 0, "close after reinitialize");
     Require(sceAudio3dTerminate() == 0, "terminate after reinitialize");
+}
+
+struct SurroundCase {
+    const char* mode;
+    bool ps4;
+    std::uint32_t sdk;
+    bool standardOrder;
+};
+
+constexpr SurroundCase surroundCases[] = {
+    {"ps4-surround-legacy", true, 0x03ffffff, false},
+    {"ps4-surround-standard", true, 0x04000000, true},
+    {"ps5-surround", false, 0x03ffffff, true},
+};
+
+void SetCaptureFile(const char* path) {
+#ifdef _WIN32
+    _putenv_s("SDL_DISKAUDIOFILE", path);
+#else
+    setenv("SDL_DISKAUDIOFILE", path, 1);
+#endif
+}
+
+template<typename Sample>
+void CheckSurroundOutput(std::uint32_t format, std::array<Sample, 8> frame, bool standardOrder) {
+    const auto parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open the surround port");
+    SetCaptureFile("surround.raw");
+    const int handle = sceAudio3dAudioOutOpen(id, SYSTEM_USER, 0, 0, parameters.granularity, 48000, format);
+    Require(handle > 0, "open an eight-channel output");
+    const std::vector<std::array<Sample, 8>> block(parameters.granularity, frame);
+    Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "queue the eight-channel block");
+    SetCaptureFile("mixer.raw");
+    Require(sceAudio3dPortPush(id, 1) == 0, "push the eight-channel block");
+    Require(sceAudioOutOutput(handle, nullptr) == static_cast<int>(parameters.granularity), "drain the eight-channel output");
+    Require(sceAudio3dAudioOutClose(handle) == 0, "close the eight-channel output");
+    Require(sceAudio3dPortClose(id) == 0, "close the surround port");
+
+    if (standardOrder) {
+        std::swap(frame[4], frame[6]);
+        std::swap(frame[5], frame[7]);
+    }
+    std::ifstream capture("surround.raw", std::ios::binary);
+    std::array<Sample, 8> played{};
+    std::size_t frames = 0;
+    while (capture.read(reinterpret_cast<char*>(played.data()), sizeof(played))) {
+        if (played == std::array<Sample, 8>{}) continue;
+        Require(played == frame, "wrong channel order for the process and SDK");
+        ++frames;
+    }
+    Require(capture.eof() && capture.gcount() == 0 && frames == block.size(), "the entire eight-channel block was played once");
+}
+
+void CheckSurroundFormats(const SurroundCase& test) {
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(test.sdk), "install the compiled SDK version");
+#ifdef _WIN32
+    _putenv_s("SDL_AUDIODRIVER", "disk");
+#else
+    setenv("SDL_AUDIODRIVER", "disk", 1);
+#endif
+    Require(sceAudio3dInitialize(0) == 0, "initialize for surround output");
+    CheckSurroundOutput<std::int16_t>(6, {1, 2, 3, 4, 5, 6, 7, 8}, test.standardOrder);
+    CheckSurroundOutput<float>(7, {0.125f, 0.25f, 0.375f, 0.5f, -0.125f, -0.25f, -0.375f, -0.5f}, test.standardOrder);
+    Require(sceAudio3dTerminate() == 0, "terminate after surround output");
 }
 
 void CheckPs4Process() {
@@ -905,8 +977,8 @@ void CheckPs4Process() {
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects param bit 17 on port type 3");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 5, 0, granularity, 48000, 1) == AUDIO_OUT_INVALID_PORT_TYPE, "a PS4 process checks the port type");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 8) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects an unknown format");
-    RequireThrows([&] { sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 6); }, "a PS4 process with format 6 depends on the SDK version");
-    RequireThrows([&] { sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 7); }, "a PS4 process with format 7 depends on the SDK version");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 6 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT,
+            "a PS4 personal port rejects bit 17 even for eight-channel output");
     const int handle = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1);
     Require(handle > 0 && sceAudio3dAudioOutClose(handle) == 0, "a PS4 process opens port type 3 without bit 17");
     Require(sceAudio3dPortClose(0) == 0, "close in a PS4 process");
@@ -1164,6 +1236,12 @@ void CheckObjectRouting() {
 }
 
 int main(int argc, char** argv) {
+    for (const auto& test : surroundCases) {
+        if (argc == 2 && std::string_view(argv[1]) == test.mode) {
+            CheckSurroundFormats(test);
+            return 0;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "capture-mix") {
 #ifdef _WIN32
         _putenv_s("SDL_AUDIODRIVER", "disk");
@@ -1223,6 +1301,9 @@ int main(int argc, char** argv) {
     CheckBedQueue();
     CheckReportHandlers();
     CheckTerminate();
+    for (const auto& test : surroundCases) {
+        Require(RunInTestDirectory(argv[0], test.mode, test.ps4) == 0, test.mode);
+    }
     Require(RunInTestDirectory(argv[0], "ps4-process", true) == 0, "the PS4 process checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-mix", false) == 0, "the object PCM capture checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-flush-race", false) == 0, "the concurrent flush object PCM checks must pass");

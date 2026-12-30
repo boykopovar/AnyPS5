@@ -1662,13 +1662,13 @@ void CreateDefault(ValueType type) {
 
 int InitializeResources(void* self, const void* parameter, std::int32_t format, bool modern) {
     auto& state = State();
-    AllocationContext context;
-    std::memcpy(&context, parameter, offsetof(AllocationContext, fileBufferSize));
-    auto* const* table = *static_cast<void* const* const*>(context.allocator);
-    const auto allocate = reinterpret_cast<void* (APS5_VABI*)(void*, std::size_t, void*)>(table[2]);
+    AllocationContext context{};
+    if (!GuestCopyIn_nid_no_patch(&context, parameter, offsetof(AllocationContext, fileBufferSize))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto* const* table = LoadGuest<void* const*>(context.allocator, __func__);
+    const auto allocate = LoadGuest<void* (APS5_VABI*)(void*, std::size_t, void*)>(table + 2, __func__);
     auto* allocation = static_cast<AllocationContext*>(allocate(context.allocator, sizeof(AllocationContext), context.userData));
     if (!allocation) return JsonErrorOutOfMemory;
-    std::memcpy(&context.fileBufferSize, static_cast<const std::byte*>(parameter) + offsetof(AllocationContext, fileBufferSize), sizeof(context.fileBufferSize));
+    if (!GuestCopyIn_nid_no_patch(&context.fileBufferSize, static_cast<const std::byte*>(parameter) + offsetof(AllocationContext, fileBufferSize), sizeof(context.fileBufferSize))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     *allocation = context;
     state.allocation = allocation;
     state.floatFormat = format;
@@ -1689,7 +1689,7 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     if (!admitted || !state.recoveryMutex) { ReleaseInitialization(); return JsonErrorOutOfMemory; }
     state.paddedStringGrowth.store(CompiledSdk() > 0x044fffff, std::memory_order_release);
     state.initialized = true;
-    *static_cast<std::uint8_t*>(self) = 1;
+    StoreGuest<std::uint8_t>(self, 1, __func__);
     return 0;
 }
 
@@ -1884,7 +1884,7 @@ int SetGlobalHandler(void* self, TCallback Handlers::* callbackMember, void* Han
         TCallback callback, void* context, bool modernOnly = false) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (modernOnly && !state.floatFormatEnabled) return static_cast<int>(0x80848113);
     if (!callback) return JsonErrorInvalidArgument;
     if (state.handlers.*callbackMember) return static_cast<int>(0x80848112);
@@ -3208,7 +3208,7 @@ void* const JsonMemAllocatorVtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN3sce4Json11InitializerC1Ev(void* self) {
-    *static_cast<std::uint8_t*>(self) = 0;
+    StoreGuest<std::uint8_t>(self, 0, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json11InitializerD1Ev(void* self) {
@@ -3219,9 +3219,9 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE(void*
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    if (state.allocation || state.initialized || *static_cast<const std::uint8_t*>(self)) return JsonErrorAlreadyInitialized;
+    if (state.allocation || state.initialized || LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorAlreadyInitialized;
     if (!parameter) return JsonErrorInvalidArgument;
-    if (!*static_cast<void* const*>(parameter)) return JsonErrorOutOfMemory;
+    if (!LoadGuest<void*>(parameter, __func__)) return JsonErrorOutOfMemory;
     ResetDefaults();
     return InitializeResources(self, parameter, 2, false);
 }
@@ -3252,7 +3252,7 @@ int APS5_VABI _ZN3sce4Json11Initializer9terminateEv(void* self) {
     std::lock_guard callbackLock(state.callbackMutex);
     KernelMutexLock recoveryLock(state.recoveryMutex);
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (state.internalMutexRetired || state.recoveryMutexRetired || state.retiredDefaultHeaders) NotImplemented_nid_no_patch(__func__);
     if (state.terminating || state.callbackActive || (allocatorCallbackDepth && state.allocationDepth)) NotImplemented_nid_no_patch(__func__);
     TerminationScope termination(state.terminating);
@@ -3262,14 +3262,14 @@ int APS5_VABI _ZN3sce4Json11Initializer9terminateEv(void* self) {
     ReleaseRecoveryState();
     recoveryLock.Unlock();
     ReleaseKernelResources();
-    *static_cast<std::uint8_t*>(self) = 0;
+    StoreGuest<std::uint8_t>(self, 0, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce4Json11Initializer27setGlobalNullAccessCallBackEPFRKNS0_5ValueENS0_9ValueTypeEPS3_PvES7_(void* self, NullAccessCallback callback, void* context) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (!callback) return JsonErrorInvalidArgument;
     if (state.callback) return static_cast<int>(0x80848112);
     state.callback = callback;
@@ -3294,7 +3294,7 @@ int APS5_VABI _ZN3sce4Json11Initializer36setGlobalElementAccessFailureHandlerEPF
 }
 
 void APS5_VABI _ZN3sce4Json12MemAllocatorC2Ev(void* self) {
-    *static_cast<void* const**>(self) = &JsonMemAllocatorVtable[2];
+    StoreGuest<void* const*>(self, &JsonMemAllocatorVtable[2], __func__);
 }
 
 void APS5_VABI _ZN3sce4Json12MemAllocatorD2Ev(void*) {}
@@ -4471,11 +4471,13 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E(void
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    if (state.allocation || state.initialized || *static_cast<const std::uint8_t*>(self)) return JsonErrorAlreadyInitialized;
-    if (!parameter || !parameter->allocator || static_cast<std::uint32_t>(parameter->specialFloatFormatType) > 2)
+    if (state.allocation || state.initialized || LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorAlreadyInitialized;
+    if (!parameter) return JsonErrorInvalidArgument;
+    const auto params = LoadGuest<InitParameter2>(parameter, __func__);
+    if (!params.allocator || static_cast<std::uint32_t>(params.specialFloatFormatType) > 2)
         return JsonErrorInvalidArgument;
     ResetDefaults();
-    return InitializeResources(self, parameter, parameter->specialFloatFormatType, true);
+    return InitializeResources(self, parameter, params.specialFloatFormatType, true);
 }
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv(Value* self) {
