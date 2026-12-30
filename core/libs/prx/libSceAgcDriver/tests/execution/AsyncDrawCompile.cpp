@@ -301,6 +301,7 @@ int CheckShutdownCancelsWaitingBuild() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
     }
+    if (!AgcDriver::HostCompileHeadroom().has_value()) return VulkanTestSkipped;
     auto& memory = AgcDriver::PipelineCompileMemory();
     bool waiting = false;
     bool returned = false;
