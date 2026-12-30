@@ -121,7 +121,7 @@ int main() {
     const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     Require(fresh.value > 1.5e9);
     Require(std::abs(fresh.value - now) < 300.0);
-    std::filesystem::last_write_time(root / "fresh.db", std::filesystem::last_write_time(root / "fresh.db") - std::chrono::hours(48));
+    std::filesystem::last_write_time(root / "fresh.db", std::filesystem::last_write_time(root / "fresh.db") + std::chrono::hours(48));
     const auto touched = creationTime(guest("fresh.db"));
     Require(touched.hasValue && std::abs(touched.value - now) < 300.0);
     Require(!creationTime(guest("missing.db")).hasValue);

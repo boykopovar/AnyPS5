@@ -367,17 +367,17 @@ public:
     }
     void Keep(int owner, std::size_t bytes) {
         recorder->KeepBytes(owners[owner].get(), bytes);
-        Open().charges.try_emplace(owner, bytes);
+        raise(Open(), owner, bytes);
         check("KeepBytes", owner);
     }
     void KeepWithOutstanding(int owner, std::size_t bytes) {
         recorder->KeepBytesWithOutstanding(owners[owner].get(), bytes);
         auto& batch = Open();
         if (!inFlight.empty()) {
-            inFlight.back().charges[owner] = 0;
+            bytes = std::max(bytes, std::exchange(inFlight.back().charges[owner], 0));
             batch.moved.emplace_back(owner, inFlight.back().serial);
         }
-        batch.charges.try_emplace(owner, bytes);
+        raise(batch, owner, bytes);
         check("KeepBytesWithOutstanding", owner);
     }
     void Count(int owner, std::size_t bytes) {
@@ -447,6 +447,10 @@ private:
             return bytes;
         }
     };
+    static void raise(Batch& batch, int owner, std::size_t bytes) {
+        auto& charge = batch.charges[owner];
+        charge = std::max(charge, bytes);
+    }
     Batch& Open() {
         if (!open) {
             open.emplace();
@@ -518,6 +522,20 @@ void MovedChargesStayBalanced() {
         model.ExpectCounts(0, 0);
     }
     {
+        KeptBytesModel model("a moved charge that is larger than the charge of either batch");
+        model.Retain(0);
+        model.Keep(0, 100);
+        model.Submit();
+        model.Retain(0);
+        model.Keep(0, 50);
+        model.KeepWithOutstanding(0, 80);
+        model.ExpectCounts(100, 0);
+        model.KeepWithOutstanding(0, 120);
+        model.ExpectCounts(120, 0);
+        model.Discard();
+        model.ExpectCounts(0, 120);
+    }
+    {
         KeptBytesModel model("a charge moved twice across completions");
         model.Retain(0);
         model.Submit();
@@ -544,7 +562,7 @@ void MixedChargesStayBalanced() {
         const auto pick = [&](std::uint32_t count) { return static_cast<int>(random() % count); };
         for (int step = 0; step < 200 && failures < 20; ++step) {
             const auto owner = pick(4u);
-            const auto bytes = static_cast<std::size_t>(16 << owner);
+            const auto bytes = static_cast<std::size_t>(16 << owner) + static_cast<std::size_t>(pick(3u));
             switch (pick(12u)) {
                 case 0: model.Retain(owner); break;
                 case 1: model.RetainWithOutstanding(owner); break;

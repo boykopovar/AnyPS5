@@ -559,6 +559,29 @@ std::vector<std::vector<std::uint8_t>> AdtsBlocks(const std::uint8_t* stream, st
     return blocks;
 }
 
+void TestClearedRawAacReplay(const std::uint8_t* stream, std::size_t size, std::uint32_t samplingIndex, bool highEfficiency) {
+    AudiodecParamM4aac param{sizeof(param), 1, 2, samplingIndex, 2, highEfficiency ? 1u : 0u};
+    AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t handle = sceAudiodecCreateDecoder(&ctrl, 3);
+    Require(handle > 0);
+    Streams streams;
+    const auto blocks = AdtsBlocks(stream, size);
+    const auto play = [&] {
+        std::vector<std::uint8_t> pcm;
+        for (const auto& block : blocks) {
+            Require(Decode(handle, ctrl, streams, block.data(), block.size()) == 0);
+            Require(streams.au.ui_au_size == block.size() && streams.pcm.ui_pcm_size == (highEfficiency ? 8192u : 4096u));
+            pcm.insert(pcm.end(), streams.output.begin(), streams.output.begin() + streams.pcm.ui_pcm_size);
+        }
+        return pcm;
+    };
+    const auto first = play();
+    Require(sceAudiodecClearContext(handle) == 0);
+    Require(play() == first);
+    Require(sceAudiodecDeleteDecoder(handle) == 0);
+}
+
 std::vector<std::uint8_t> JoinedBlocks(const std::vector<std::uint8_t>& first, const std::vector<std::uint8_t>& second) {
     std::size_t bits = first.size() * 8;
     while ((first[(bits - 1) / 8] >> (7 - (bits - 1) % 8) & 1) == 0) --bits;
@@ -1327,6 +1350,8 @@ int main(int argc, char** argv) {
     TestAacRaw51(6);
     TestAacRaw51(8);
     TestClearedRawAacSearchesLayoutsAgain();
+    TestClearedRawAacReplay(AAC_ADTS, sizeof(AAC_ADTS), 3, false);
+    TestClearedRawAacReplay(HEAAC_STEREO, sizeof(HEAAC_STEREO), 6, true);
     for (const bool adts : {true, false}) {
         for (const bool highEfficiency : {true, false}) {
             TestHeAac(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO), 1, adts, highEfficiency);
