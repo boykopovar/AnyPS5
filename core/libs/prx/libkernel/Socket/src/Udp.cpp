@@ -445,6 +445,7 @@ std::atomic<const KernelSocketPoll::Forwards*> socketForwards{nullptr};
 std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
 std::atomic<void (*)(int)> g_closingForTests{nullptr};
 std::atomic<void (*)()> g_waitEnteredForTests{nullptr};
+std::atomic<void (*)()> g_pollRecordScanForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
     int family = 0;
@@ -1475,7 +1476,11 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
     static_cast<void>(receiver);
     constexpr bool watched = false;
 #endif
+#ifdef __linux__
+    if (timeout == 0 && !remainder && (send || socket.type == 1)) return 0;
+#else
     if (timeout == 0 && !watched && !remainder) return 0;
+#endif
     const ReadWatch watch(watched ? std::vector<int>{receiver} : std::vector<int>{});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout >> 32) +
         std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
@@ -1827,6 +1832,9 @@ int FirstReceiveFlags(Socket& socket, int flags) {
         std::lock_guard lock(socket.modeMutex);
         if (socket.options.receiveTimeout != 0) first |= GuestDontWait;
     }
+#ifdef __linux__
+    if (socket.type != 1) first |= GuestDontWait;
+#endif
 #endif
     return NativeReceiveFlags(first, socket.type);
 }
@@ -1843,6 +1851,9 @@ bool WaitsAgain(Socket& socket, int flags) {
     return true;
 #else
     std::lock_guard lock(socket.modeMutex);
+#ifdef __linux__
+    if (socket.type != 1) return true;
+#endif
     return socket.options.receiveTimeout != 0;
 #endif
 }
@@ -1876,7 +1887,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
     const auto attempt = [&] {
 #ifdef __linux__
         std::unique_lock<std::mutex> peekLock;
-        if (socket.type != 1 && (flags & GuestPeek) != 0) peekLock = std::unique_lock<std::mutex>(socket.peekMutex);
+        if (socket.type != 1) peekLock = std::unique_lock<std::mutex>(socket.peekMutex);
 #endif
         std::int64_t result = CountReceive(socket, flags, receive);
 #ifdef _WIN32
@@ -4268,8 +4279,11 @@ static bool PollScannedDataQueued(Socket& socket, int lowWater) {
     if (!PollPeekRecord(socket, -1, length, addressBytes)) return false;
     long long total = length + addressBytes;
     if (total >= lowWater) return true;
+    const long long queuedData = socket.type == 5 ? PollQueuedBytes(socket.value) : -1;
     long long dataOffset = length;
+    if (const auto hook = g_pollRecordScanForTests.load()) hook();
     for (;;) {
+        if (queuedData >= 0 && dataOffset >= queuedData) return false;
         if (dataOffset > INT_MAX) return false;
         if (!PollPeekRecord(socket, static_cast<int>(dataOffset), length, addressBytes)) return false;
         total += length + addressBytes;
@@ -4758,6 +4772,10 @@ extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descrip
 
 extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
     g_waitEnteredForTests.store(hook);
+}
+
+extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)()) {
+    g_pollRecordScanForTests.store(hook);
 }
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
