@@ -399,6 +399,111 @@ void TestConcurrentExtOpens(const std::array<std::uint8_t, 16>& valid) {
     }
 }
 
+void TestExtHandleStateIsolation(const std::array<std::uint8_t, 16>& valid) {
+    PadSetPortConnected_nid_postfix(1, true);
+    const int normal = scePadOpen_nid_postfix(kPort1User, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(normal == PAD_HANDLE_BASE + 1);
+    const int ext = scePadOpenExt(kPort1User, PAD_PORT_TYPE_STANDARD, 0, valid.data());
+    RequireExtHandle(ext);
+    const PadLightBarParam normalBar{20, 30, 40};
+    const PadVibrationParam normalVibration{10, 20};
+    const PadVolumeGain normalGain{11, 12, 0, 13};
+    Require(scePadSetLightBar(normal, &normalBar) == PAD_OK);
+    Require(scePadSetVibration(normal, &normalVibration) == PAD_OK);
+    Require(scePadSetVibrationMode(normal, 2) == PAD_OK);
+    Require(scePadSetAudioOutPath(normal, 1) == PAD_OK);
+    Require(scePadSetVolumeGain(normal, &normalGain) == PAD_OK);
+    std::uint32_t seen = 0xffffffffu;
+    PadOutputState baseline{};
+    Require(PadFetchOutputForPort_nid_postfix(1, &seen, &baseline));
+    Require(baseline.lightBarValid && baseline.lightBar[0] == 20 && baseline.lightBar[1] == 30 && baseline.lightBar[2] == 40);
+    Require(baseline.vibrationLarge == 10 && baseline.vibrationSmall == 20);
+    Require(baseline.motionEnabled && baseline.vibrationMode == 2 && baseline.audioOutPath == 1);
+    Require(baseline.volumeGainValid && baseline.speakerVolume == 11 && baseline.headsetVolume == 12 && baseline.micGain == 13);
+    Require(!baseline.triggerDisabled);
+    PadInputState motion;
+    motion.hasMotion = true;
+    motion.accel = {0.0f, 9.80665f, 0.0f};
+    motion.gyro = {1.0f, 2.0f, 3.0f};
+    PadPublishInputForPort_nid_postfix(1, motion);
+    PadData data{};
+    Require(scePadReadState(normal, &data) == PAD_OK);
+    Require(data.angular_velocity_x == 1.0f && data.angular_velocity_y == 2.0f && data.angular_velocity_z == 3.0f);
+    PadPublishTriggerStatus_nid_postfix(1, 1, 0, 2, 1);
+    const PadLightBarParam extBar{200, 100, 50};
+    const PadVibrationParam extVibration{30, 40};
+    const PadVolumeGain extGain{21, 22, 0, 23};
+    std::array<std::uint8_t, 120> trigger{};
+    trigger[0] = 0x01;
+    Require(scePadSetLightBar(ext, &extBar) == PAD_OK);
+    Require(scePadSetLightBarForTracker(ext, &extBar) == PAD_OK);
+    Require(scePadResetLightBar(ext) == PAD_OK);
+    Require(scePadSetVibration(ext, &extVibration) == PAD_OK);
+    Require(scePadSetVibrationForce(ext, &extVibration) == PAD_OK);
+    Require(scePadDisableVibration(ext, true) == PAD_OK);
+    Require(scePadSetVibrationMode(ext, 1) == PAD_OK);
+    Require(scePadSetAudioOutPath(ext, 3) == PAD_OK);
+    Require(scePadSetVolumeGain(ext, &extGain) == PAD_OK);
+    Require(scePadDisableTriggerEffect(ext, true) == PAD_OK);
+    Require(scePadSetTriggerEffect(ext, trigger.data()) == PAD_OK);
+    Require(scePadSetMotionSensorState(ext, false) == PAD_OK);
+    Require(scePadSetTiltCorrectionState(ext, true) == PAD_OK);
+    Require(scePadSetAngularVelocityDeadbandState(ext, true) == PAD_OK);
+    Require(scePadSetAngularVelocityBiasCorrectionState(ext, false) == PAD_OK);
+    Require(scePadResetOrientation(ext) == PAD_OK);
+    PadOutputState unchanged{};
+    Require(!PadFetchOutputForPort_nid_postfix(1, &seen, &unchanged));
+    std::uint32_t currentSeen = 0;
+    PadOutputState current{};
+    Require(PadFetchOutputForPort_nid_postfix(1, &currentSeen, &current));
+    Require(current.sequence == baseline.sequence);
+    Require(current.lightBarValid && current.lightBar[0] == 20 && current.lightBar[1] == 30 && current.lightBar[2] == 40);
+    Require(current.vibrationLarge == 10 && current.vibrationSmall == 20);
+    Require(current.motionEnabled && current.vibrationMode == 2 && current.audioOutPath == 1);
+    Require(current.volumeGainValid && current.speakerVolume == 11 && current.headsetVolume == 12 && current.micGain == 13);
+    Require(!current.triggerDisabled);
+    Require(scePadReadState(normal, &data) == PAD_OK);
+    Require(data.angular_velocity_x == 1.0f && data.angular_velocity_y == 2.0f && data.angular_velocity_z == 3.0f);
+    PadInputState subThreshold;
+    subThreshold.hasMotion = true;
+    subThreshold.accel = {0.0f, 9.80665f, 0.0f};
+    subThreshold.gyro = {0.01f, 0.0f, 0.0f};
+    PadPublishInputForPort_nid_postfix(1, subThreshold);
+    Require(scePadReadState(normal, &data) == PAD_OK);
+    Require(data.angular_velocity_x == 0.01f);
+    PadTriggerEffectStateInformation extState{};
+    std::memset(&extState, 0x7f, sizeof(extState));
+    Require(scePadGetTriggerEffectState(ext, &extState) == PAD_OK);
+    Require(extState.state[0] == 0 && extState.state[1] == 0);
+    PadTriggerEffectStateInformation normalState{};
+    Require(scePadGetTriggerEffectState(normal, &normalState) == PAD_OK);
+    Require(normalState.state[0] == 1 && normalState.state[1] == 4);
+    PadVrControllerDeviceInformation vrInfo{};
+    std::memset(&vrInfo, 0x5a, sizeof(vrInfo));
+    Require(scePadVrControllerGetDeviceInformation(ext, &vrInfo) == PAD_OK);
+    Require(vrInfo.connectedCount == 0 && vrInfo.connected == 0);
+    Require(scePadClose_nid_postfix(ext) == PAD_OK);
+    Require(scePadSetLightBar(ext, &extBar) == kInvalidHandle);
+    Require(scePadResetLightBar(ext) == kInvalidHandle);
+    Require(scePadSetVibration(ext, &extVibration) == kInvalidHandle);
+    Require(scePadSetVibrationForce(ext, &extVibration) == kInvalidHandle);
+    Require(scePadDisableVibration(ext, true) == kInvalidHandle);
+    Require(scePadSetVibrationMode(ext, 1) == kInvalidHandle);
+    Require(scePadSetAudioOutPath(ext, 3) == kInvalidHandle);
+    Require(scePadSetVolumeGain(ext, &extGain) == kInvalidHandle);
+    Require(scePadDisableTriggerEffect(ext, true) == kInvalidHandle);
+    Require(scePadSetTriggerEffect(ext, trigger.data()) == kInvalidHandle);
+    Require(scePadSetMotionSensorState(ext, false) == kInvalidHandle);
+    Require(scePadSetTiltCorrectionState(ext, true) == kInvalidHandle);
+    Require(scePadSetAngularVelocityDeadbandState(ext, true) == kInvalidHandle);
+    Require(scePadSetAngularVelocityBiasCorrectionState(ext, false) == kInvalidHandle);
+    Require(scePadResetOrientation(ext) == kInvalidHandle);
+    Require(scePadGetTriggerEffectState(ext, &extState) == kInvalidHandle);
+    PadPublishInputForPort_nid_postfix(1, PadInputState{});
+    PadClearTriggerStatus_nid_postfix(1);
+    Require(scePadClose_nid_postfix(normal) == PAD_OK);
+}
+
 }
 
 int main() {
@@ -412,5 +517,6 @@ int main() {
     TestStandardExtHandle(valid, prefix);
     TestSpecialExtHandle(valid);
     TestConcurrentExtOpens(valid);
+    TestExtHandleStateIsolation(valid);
     return 0;
 }
