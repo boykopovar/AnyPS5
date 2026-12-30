@@ -95,6 +95,14 @@ extern "C" FileStream* __stderrp_nid_postfix;
     std::abort();
 }
 
+[[noreturn]] void APS5_VABI __assert_nid_postfix(const char* function, const char* file, int line, const char* expression) {
+    if (function == nullptr)
+        fprintf_nid_postfix(__stderrp_nid_postfix, "Assertion failed: (%s), file %s, line %d.\n", expression, file, line);
+    else
+        fprintf_nid_postfix(__stderrp_nid_postfix, "Assertion failed: (%s), function %s, file %s, line %d.\n", expression, function, file, line);
+    abort_nid_postfix(0, 0, 0, 0, 0, 0);
+}
+
 // Only the "C" locale exists.
 const char* APS5_VABI setlocale_nid_no_patch(int, const char* locale) {
     if (locale == nullptr) return "C";

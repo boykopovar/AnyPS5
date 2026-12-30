@@ -1,10 +1,13 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -102,6 +105,48 @@ static int ValueForLength(const WebCore::Length& length, int rawMaximum) {
     return _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(length, WebCore::LayoutUnit{rawMaximum}).m_value;
 }
 
+class Quarter final : public NKWebKit::Lengths::CalcExpressionNode {
+public:
+    Quarter() : CalcExpressionNode(NKWebKit::Lengths::CalcExpressionNodeType::Number) {}
+    APS5_VABI ~Quarter() override = default;
+
+    float APS5_VABI Evaluate(float maxValue) const override { return maxValue / 4 - 1; }
+    bool APS5_VABI IsEqual(const CalcExpressionNode& other) const override { return &other == this; }
+    void APS5_VABI Dump(NKWebKit::Lengths::TextStream&) const override {}
+};
+
+static WebCore::Length CalculatedLength(NKWebKit::Lengths::ValueRange range) {
+    std::unique_ptr<NKWebKit::Lengths::CalcExpressionNode> expression = std::make_unique<Quarter>();
+    NKWebKit::Lengths::CalculationValue* value = nullptr;
+    _ZN7WebCore16CalculationValue6createESt10unique_ptrINS_18CalcExpressionNodeESt14default_deleteIS2_EENS_10ValueRangeE(&value, expression, range);
+    WebCore::Length length = IntLength(0, WebCore::LengthType::Calculated);
+    length.m_calculationValueHandle = NKWebKit::Lengths::AddCalculation(*value);
+    return length;
+}
+
+template<typename Function> static bool Faults(Function function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
+
+static void TestCalculatedLengths() {
+    const WebCore::Length any = CalculatedLength(NKWebKit::Lengths::ValueRange::All);
+    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(any, 100.5f) == 24.125f);
+    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(any, 2.0f) == -0.5f);
+    Require(ValueForLength(any, 640) == 96 && ValueForLength(any, 129) == -31);
+    const WebCore::Length positive = CalculatedLength(NKWebKit::Lengths::ValueRange::NonNegative);
+    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(positive, 2.0f) == 0.0f && ValueForLength(positive, 128) == 0);
+    const WebCore::Length unknown = IntLength(1 << 20, WebCore::LengthType::Calculated);
+    Require(Faults([&] { _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(unknown, 100.0f); }));
+    Require(Faults([&] { ValueForLength(unknown, 640); }));
+}
+
 static void TestLengthFunctions() {
     using WebCore::LengthType;
     Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(IntLength(10, LengthType::Fixed), 200.0f) == 10.0f);
@@ -113,7 +158,6 @@ static void TestLengthFunctions() {
     for (auto type : {LengthType::Relative, LengthType::Intrinsic, LengthType::MinIntrinsic, LengthType::MinContent, LengthType::MaxContent,
                       LengthType::FitContent, LengthType::Content, LengthType::Undefined})
         Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(IntLength(7, type), 100.0f) == 0.0f);
-    Require(Throws([&] { _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(IntLength(1, LengthType::Calculated), 100.0f); }));
 
     Require(ValueForLength(IntLength(10, LengthType::Fixed), 12800) == 640);
     Require(ValueForLength(FloatLength(1.5f, LengthType::Fixed), 0) == 96);
@@ -128,7 +172,6 @@ static void TestLengthFunctions() {
     for (auto type : {LengthType::Relative, LengthType::Intrinsic, LengthType::MinIntrinsic, LengthType::MinContent, LengthType::MaxContent,
                       LengthType::FitContent, LengthType::Content, LengthType::Undefined})
         Require(ValueForLength(IntLength(7, type), 640) == 0);
-    Require(Throws([&] { ValueForLength(IntLength(1, LengthType::Calculated), 640); }));
 }
 
 static WebCore::FloatQuad Quad(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4) {
@@ -163,9 +206,21 @@ static void TestUnitedBoundingBoxes() {
     Require(Throws([&] { United(nullptr, 2); }));
 }
 
+static void TestLengthBefore6() {
+    ProgramSdkVersion::Set(0x05000000);
+    WebCore::Length tenPercent = IntLength(10, WebCore::LengthType::Auto);
+    const unsigned char afterValue[4] = {0, 2, 0, 0};
+    std::memcpy(reinterpret_cast<unsigned char*>(&tenPercent) + 4, afterValue, sizeof(afterValue));
+    Require(_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(tenPercent, 200.0f) == 20.0f);
+    Require(ValueForLength(tenPercent, 6400) == 640);
+}
+
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestGridPosition();
     TestLengthFunctions();
+    TestCalculatedLengths();
     TestUnitedBoundingBoxes();
+    TestLengthBefore6();
     return 0;
 }

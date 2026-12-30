@@ -3917,7 +3917,6 @@ int main(int argc, char** argv) {
         };
         CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + 4u, output.Address())); }, "fresh read", missing);
         CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + colorBytes - 4u, output.Address())); }, "edge read", missing);
-        CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + colorBytes, block.Address())); }, "write", missing);
         CheckBufferRefused([&] { dispatch(warm); }, "warmed dispatch", missing);
         if (prepared != nullptr) {
             CheckBufferRefused([&] {
@@ -3946,6 +3945,14 @@ int main(int argc, char** argv) {
         std::string failures;
         for (const auto& item : missing) failures += " " + item;
         Require(missing.empty(), "buffer aliases of live native MSAA color memory bypassed the guard:" + failures);
+        Block overwritten(BlockBytes);
+        StoreWords(overwritten, BlockBytes, FillOnes);
+        Draw(*device, TargetState(DecodeTarget(overwritten)));
+        Require(AgcDriver::Graphics::MultisampleColorTargetOver(overwritten.Address(), BlockBytes).has_value(), "the drawn 4x target under a buffer store has no samples on the host");
+        dispatch(CompileBufferLoad(*device, block.Address() + colorBytes, overwritten.Address()));
+        Require(!AgcDriver::Graphics::MultisampleColorTargetOver(overwritten.Address(), BlockBytes).has_value(), "a buffer store over a drawn 4x target did not end it");
+        const std::span overwrittenWords(reinterpret_cast<const std::uint32_t*>(overwritten.data), Threads + 1u);
+        Require(std::all_of(overwrittenWords.begin(), overwrittenWords.end() - 1, [](auto word) { return word == 0u; }) && overwrittenWords.back() == FillOnes, "a buffer store over a drawn 4x target did not leave its words in the memory the target was drawn over");
         recipe.reset();
         prepared.reset();
         RequireRefused(*device, TargetDescriptor(block, 3u), "texture of 8 samples", "loading a 4x target as an 8x texture");

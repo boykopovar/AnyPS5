@@ -136,6 +136,9 @@ void CheckFrameBufferInfo() {
     RequireFrameBuffer(Config(64, 40, 256, 4), 0x10000, 5, 256, 64, 40, "64x40, DPB 4");
     RequireFrameBuffer(Config(3840, 2160, 0, 0), 0xbe0000, 17, 256, 3840, 2160, "3840x2160");
     RequireFrameBuffer(Config(1280, 720, 100, 0), 0x160000, 17, 100, 1280, 720, "1280x720 with a horizontal alignment of 100");
+    RequireFrameBuffer(Config(720, 480, 16, 0), 0x90000, 17, 16, 720, 480, "720x480 needs room for a 768-byte output pitch");
+    RequireFrameBuffer(Config(1440, 1080, 32, 4), 0x250000, 5, 32, 1440, 1080, "1440x1080 needs a 1472-byte pitch and 1088 rows");
+    RequireFrameBuffer(Config(1300, 1080, 100, 0), 0x220000, 17, 100, 1300, 1080, "an alignment above 64 can still give a smaller pitch");
 }
 
 void CheckComputeResourceInfo() {
@@ -407,7 +410,6 @@ void CheckDecodeIntoSlots() {
     Require(slots.size() == 4, "four slots");
 
     std::size_t pictures = 0;
-    std::vector<std::uint64_t> dts;
     const auto take = [&](std::uint32_t available) {
         for (std::uint32_t index = 0; index < available; ++index) {
             const VdecCoreOutputInfo output = Output(decoder, nullptr);
@@ -415,7 +417,7 @@ void CheckDecodeIntoSlots() {
             Require(output.frameBuffer == slots[pictures % slots.size()], "pictures go to the mapped slots in turn");
             const auto unit = H264Fixture::DisplayOrderUnits[pictures];
             RequirePicture(output, pictures, SlotSize, 1000 + unit, 3000 + unit, "a picture decoded into a slot");
-            dts.push_back(output.pictures[0].dts);
+            Require(output.pictures[0].dts == 2000 + unit, "each reordered picture keeps its access unit's DTS");
             ++pictures;
         }
     };
@@ -430,7 +432,6 @@ void CheckDecodeIntoSlots() {
     }
     take(Flush(decoder));
     Require(pictures == H264Fixture::PictureHashes.size(), "every access unit gives a picture");
-    for (const auto value : dts) Require(value >= 2000 && value < 2000 + Units().size(), "a picture's dts is one of the inputs'");
     VdecCoreOutputInfo output{};
     Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, &output, nullptr) == NoPicture, "no picture after the flushed ones");
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the slot decoder");
@@ -443,9 +444,25 @@ void CheckInvalidPts() {
     for (std::size_t picture = 0; picture < H264Fixture::PictureHashes.size(); ++picture) {
         const VdecCoreOutputInfo output = Output(decoder, nullptr);
         RequirePicture(output, picture, SlotSize, ~std::uint64_t{0}, 5000 + H264Fixture::DisplayOrderUnits[picture], "a picture without a pts");
-        Require(output.pictures[0].dts == ~std::uint64_t{0}, "a picture without a dts takes the last input's invalid dts");
+        Require(output.pictures[0].dts == ~std::uint64_t{0}, "a missing DTS stays invalid");
     }
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the invalid pts decoder");
+}
+
+void CheckQueuedTimestamps() {
+    void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
+    for (std::size_t unit = 0; unit < Units().size(); ++unit) {
+        Feed(decoder, unit, unit == 0 ? PtsInvalid : 9000, unit == 1 ? PtsInvalid : 3000 + static_cast<std::int64_t>(unit), unit);
+    }
+    Require(Flush(decoder) == Units().size(), "flush the pictures before submitting the next sequence");
+    Feed(decoder, 0, 27000, 21000, 100);
+    for (std::size_t picture = 0; picture < Units().size(); ++picture) {
+        const auto output = Output(decoder, nullptr);
+        const auto unit = H264Fixture::DisplayOrderUnits[picture];
+        RequirePicture(output, picture, SlotSize, unit == 0 ? ~std::uint64_t{0} : 9000, unit, "later input must not change a queued picture's PTS");
+        Require(output.pictures[0].dts == (unit == 1 ? ~std::uint64_t{0} : 3000 + unit), "later input must not change a queued picture's DTS");
+    }
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the queued timestamp decoder");
 }
 
 void CheckAspectRatioAndFullRange() {
@@ -513,12 +530,13 @@ struct BitWriter {
     }
 };
 
-std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma) {
+std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma,
+                                              std::uint32_t cropRight = 0, std::uint32_t cropBottom = 0, std::uint8_t lastBlockRowChroma = 128) {
     std::vector<std::uint8_t> stream;
     BitWriter sps;
     sps.Bits(chromaFormat == 2 ? 122 : 244, 8);
     sps.Bits(0, 8);
-    sps.Bits(10, 8);
+    sps.Bits(21, 8);
     sps.Golomb(0);
     sps.Golomb(chromaFormat);
     if (chromaFormat == 3) sps.Bits(0, 1);
@@ -531,7 +549,15 @@ std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::u
     sps.Bits(0, 1);
     sps.Golomb(macroblocks - 1);
     sps.Golomb(macroblocks - 1);
-    sps.Bits(0b1101, 4);
+    const bool cropped = cropRight != 0 || cropBottom != 0;
+    sps.Bits(cropped ? 0b111 : 0b110, 3);
+    if (cropped) {
+        sps.Golomb(0);
+        sps.Golomb(cropRight);
+        sps.Golomb(0);
+        sps.Golomb(cropBottom);
+    }
+    sps.Bits(1, 1);
     sps.Bits(0b001, 3);
     sps.Bits(5, 3);
     sps.Bits(0b10, 2);
@@ -560,7 +586,8 @@ std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::u
         slice.Golomb(25);
         slice.used = 0;
         slice.bytes.insert(slice.bytes.end(), 256, luma);
-        slice.bytes.insert(slice.bytes.end(), chromaFormat == 2 ? 256 : 512, 128);
+        const auto chroma = block / macroblocks + 1 == macroblocks ? lastBlockRowChroma : 128;
+        slice.bytes.insert(slice.bytes.end(), chromaFormat == 2 ? 256 : 512, chroma);
     }
     slice.AppendNal(stream, 0x65);
     return stream;
@@ -587,6 +614,62 @@ void CheckFullRangeChromaFormats() {
         Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range PCM decoder");
     }
     Require(matches, "full range 4:2:2 and 4:4:4 pictures keep their samples");
+}
+
+void CheckOddHeightChroma() {
+    const auto stream = FullRangePcmPicture(3, 4, 16, 0, 15, 192);
+    void* decoder = CreateAvc(64);
+    const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a 64x49 picture with a distinct last row");
+    const auto output = Output(decoder, nullptr);
+    const auto* uv = static_cast<const std::uint8_t*>(output.chromaBuffer);
+    Require(uv != nullptr && output.framePitch == 64 && output.frameHeight == 64, "64x49 NV12 layout");
+    const auto* last = uv + 24 * output.framePitch;
+    const auto* previous = last - output.framePitch;
+    Require(last[0] > previous[0] && last[1] > previous[1], "the last chroma row includes the final source line");
+    for (std::size_t row = 25; row < 32; ++row) {
+        Require(std::equal(last, last + 64, uv + row * output.framePitch), "vertical padding repeats the last chroma row");
+    }
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the odd-height decoder");
+}
+
+void CheckCroppedChroma() {
+    for (const auto cropBottom : {1u, 15u}) {
+        const auto stream = FullRangePcmPicture(3, 1, 16, 3, cropBottom);
+        void* decoder = CreateAvc(16);
+        const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a cropped 4:4:4 picture");
+        std::array<std::uint8_t, 64 * 24> pixels{};
+        VdecCoreFrameBuffer buffer{pixels.data(), pixels.size()};
+        const auto output = Output(decoder, &buffer);
+        Require(output.framePitch == 64 && output.frameHeight == 16 && output.chromaBuffer == pixels.data() + 64 * 16, "cropped NV12 layout");
+        for (std::size_t row = 0; row < 8; ++row) {
+            const auto* uv = pixels.data() + 64 * (16 + row);
+            Require(uv[12] == 128 && uv[13] == 128, "a 13-pixel row needs seven complete chroma pairs, including repeated rows");
+            Require(uv[14] == 0, "the byte after the last chroma pair is padding");
+        }
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the cropped picture decoder");
+    }
+}
+
+void CheckQueriedSlotSize() {
+    constexpr std::uint32_t macroblocks = 18;
+    constexpr std::uint32_t side = macroblocks * 16;
+    const auto config = Config(side, side, 16, 0);
+    VdecCoreFrameBufferInfo info{};
+    Require(sceVdecCoreQueryFrameBufferInfo(&config, &info) == 0, "query the slot for a 288x288 picture");
+    void* decoder = nullptr;
+    Require(sceVdecCoreCreateDecoder(&config, nullptr, nullptr, &decoder) == 0, "create the 288x288 decoder");
+    std::vector<std::uint8_t> memory(info.frameBufferSize);
+    const VdecCoreMemoryBlock block{memory.data(), memory.size(), info.frameBufferAlignment, 0};
+    Require(sceVdecCoreMapMemoryBlock(decoder, &block, 1) == 0, "map exactly the queried size");
+    const auto stream = FullRangePcmPicture(2, macroblocks, 16);
+    const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a 288x288 picture");
+    const auto output = Output(decoder, nullptr);
+    Require(output.frameBuffer == memory.data() && output.framePitch == 320 && output.frameHeight == side, "the picture uses the queried slot and output pitch");
+    Require(output.pictures[0].frameBufferSize == 320 * side * 3 / 2 && HwInfo(output, memory.size()).valid == 1, "the slot holds the NV12 picture and its metadata");
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the 288x288 decoder");
 }
 
 void CheckDestinations() {
@@ -797,9 +880,13 @@ int main() {
     CheckEmptyQueue();
     CheckDecodeIntoSlots();
     CheckInvalidPts();
+    CheckQueuedTimestamps();
     CheckAspectRatioAndFullRange();
     CheckFullRangeChromaFormats();
+    CheckOddHeightChroma();
+    CheckCroppedChroma();
     CheckDestinations();
+    CheckQueriedSlotSize();
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();
     CheckDeleteWithQueuedInput();

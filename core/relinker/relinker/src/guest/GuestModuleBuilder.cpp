@@ -264,6 +264,31 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (unavailableSelf(name)) throw Domain::RelinkerException("Required SELF module unavailable: " + name);
     }
     for (const auto& image : images) for (const auto& name : image.Dependencies) resolveIdentity(name);
+    const auto neededModule = [&](const std::string& module, const std::vector<std::string>& names) {
+        std::string matched;
+        auto provider = images.size();
+        for (const auto& name : names) {
+            const auto guest = findGuest(name);
+            if (guest == guestNames.end() || guest->second == provider || !matchesIdentity(module, images[guest->second].ModuleNames)) continue;
+            if (provider != images.size()) return std::string{};
+            provider = guest->second;
+            matched = name;
+        }
+        return matched;
+    };
+    for (const auto& [address, module] : dynamic.UnmatchedImports) {
+        const auto name = neededModule(module, neededNames);
+        if (name.empty()) continue;
+        dynamic.ImportModules.emplace(address, name);
+        dynamic.UnmatchedImportModules.erase(module);
+    }
+    for (auto& image : images) {
+        for (auto& symbol : image.Symbols) {
+            if (symbol.UnmatchedModule.empty()) continue;
+            symbol.Library = neededModule(symbol.UnmatchedModule, image.Dependencies);
+            if (!symbol.Library.empty()) image.Dynamic.UnmatchedImportModules.erase(symbol.UnmatchedModule);
+        }
+    }
     const auto rejectSharedImport = [&](const std::string& name, const std::string& importer, const std::set<std::size_t>* scope = nullptr) {
         const auto shared = sharedExports.find(name);
         if (shared == sharedExports.end()) return;
@@ -662,8 +687,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto unwindFunctions = hasEhFrame ? UnusedNidFilter::ReadExceptionFunctions(image.Bytes, image.Headers, {}, {}) : std::vector<UnusedNidFilter::StrictCodeRegion>{};
         const auto dataTables = DataTableRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size());
         auto loweredData = dataTables;
-        if (toIntel)
-            for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
+        for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : unwindFunctions)

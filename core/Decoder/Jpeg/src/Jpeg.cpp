@@ -1,7 +1,10 @@
 #include "Decoder/Jpeg.hpp"
 
+#include <algorithm>
 #include <climits>
+#include <csetjmp>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -13,6 +16,9 @@
 #define STBI_NO_STDIO
 #include "stb_image.h"
 #include "turbojpeg.h"
+extern "C" {
+#include "jpeglib.h"
+}
 
 namespace Decoder::Jpeg {
 
@@ -402,6 +408,84 @@ std::optional<Image> Decode(std::span<const std::uint8_t> jpeg) {
     return image;
 }
 
+namespace {
+
+struct DecodeErrors {
+    jpeg_error_mgr manager{};
+    std::jmp_buf failed{};
+};
+
+void failDecode(j_common_ptr info) {
+    std::longjmp(reinterpret_cast<DecodeErrors*>(info->err)->failed, 1);
+}
+
+void failOnWarning(j_common_ptr info, int level) {
+    if (level < 0) failDecode(info);
+}
+
+bool decodeInterleavedYuv(jpeg_decompress_struct& info, DecodeErrors& errors, std::span<const std::uint8_t> jpeg, std::uint32_t denominator,
+                          std::vector<std::uint8_t>& pixels) {
+    if (setjmp(errors.failed)) return false;
+    jpeg_create_decompress(&info);
+    jpeg_mem_src(&info, jpeg.data(), static_cast<unsigned long>(jpeg.size()));
+    if (jpeg_read_header(&info, TRUE) != JPEG_HEADER_OK) return false;
+    info.out_color_space = JCS_YCbCr;
+    info.do_fancy_upsampling = FALSE;
+    info.scale_num = 1;
+    info.scale_denom = denominator;
+    jpeg_start_decompress(&info);
+    const std::size_t stride = static_cast<std::size_t>(info.output_width) * 3;
+    pixels.resize(stride * info.output_height);
+    while (info.output_scanline < info.output_height) {
+        JSAMPROW row = pixels.data() + stride * info.output_scanline;
+        jpeg_read_scanlines(&info, &row, 1);
+    }
+    jpeg_finish_decompress(&info);
+    return true;
+}
+
+std::optional<PlanarImage> decodeUpsampledYuv(std::span<const std::uint8_t> jpeg, std::uint32_t denominator) {
+    jpeg_decompress_struct info{};
+    DecodeErrors errors;
+    info.err = jpeg_std_error(&errors.manager);
+    errors.manager.error_exit = failDecode;
+    errors.manager.emit_message = failOnWarning;
+    std::vector<std::uint8_t> pixels;
+    const bool decoded = decodeInterleavedYuv(info, errors, jpeg, denominator, pixels);
+    const std::uint32_t width = info.output_width;
+    const std::uint32_t height = info.output_height;
+    jpeg_destroy_decompress(&info);
+    if (!decoded) return std::nullopt;
+    PlanarImage image{width, height, 3};
+    const std::size_t count = static_cast<std::size_t>(width) * height;
+    for (std::uint32_t component = 0; component < image.components; ++component) {
+        image.planeWidths[component] = width;
+        image.planeHeights[component] = height;
+        image.planes[component].resize(count);
+        for (std::size_t pixel = 0; pixel < count; ++pixel) image.planes[component][pixel] = pixels[pixel * 3 + component];
+    }
+    return image;
+}
+
+bool upsamplesByWholeFactors(std::span<const std::uint8_t> jpeg) {
+    const auto header = ParseHeader(jpeg);
+    if (!header || header->channels != 3) return false;
+    std::uint32_t horizontal = 0;
+    std::uint32_t vertical = 0;
+    for (std::uint32_t component = 0; component < 3; ++component) {
+        horizontal = std::max(horizontal, static_cast<std::uint32_t>(header->samplingFactors[component] >> 4));
+        vertical = std::max(vertical, static_cast<std::uint32_t>(header->samplingFactors[component] & 15));
+    }
+    for (std::uint32_t component = 0; component < 3; ++component) {
+        const std::uint32_t across = header->samplingFactors[component] >> 4;
+        const std::uint32_t down = header->samplingFactors[component] & 15;
+        if (across == 0 || down == 0 || horizontal % across != 0 || vertical % down != 0) return false;
+    }
+    return true;
+}
+
+}
+
 std::optional<PlanarImage> DecodePlanarYuv(std::span<const std::uint8_t> jpeg, std::uint32_t denominator) {
     if (denominator != 1 && denominator != 2 && denominator != 4 && denominator != 8) {
         throw std::invalid_argument("Jpeg::DecodePlanarYuv: the scale must be 1/1, 1/2, 1/4 or 1/8");
@@ -416,7 +500,10 @@ std::optional<PlanarImage> DecodePlanarYuv(std::span<const std::uint8_t> jpeg, s
         throw std::runtime_error("Jpeg::DecodePlanarYuv: planar decoding of an image that is not YCbCr or grayscale is not implemented");
     }
     const int subsampling = tj3Get(handle, TJPARAM_SUBSAMP);
-    if (subsampling == TJSAMP_UNKNOWN) throw std::runtime_error("Jpeg::DecodePlanarYuv: planar decoding of an unusual chroma subsampling is not implemented");
+    if (subsampling == TJSAMP_UNKNOWN) {
+        if (!upsamplesByWholeFactors(jpeg)) throw std::runtime_error("Jpeg::DecodePlanarYuv: planar decoding of a fractional chroma subsampling is not implemented");
+        return decodeUpsampledYuv(jpeg, denominator);
+    }
     const int width = tj3Get(handle, TJPARAM_JPEGWIDTH);
     const int height = tj3Get(handle, TJPARAM_JPEGHEIGHT);
     if (width <= 0 || height <= 0) return std::nullopt;
