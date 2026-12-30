@@ -1,4 +1,5 @@
 #include <relinker/guest/GuestImage.hpp>
+#include <relinker/analysis/ReferencedTail.hpp>
 #include <relinker/analysis/SdkSyscallRouteImport.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
@@ -263,6 +264,31 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (unavailableSelf(name)) throw Domain::RelinkerException("Required SELF module unavailable: " + name);
     }
     for (const auto& image : images) for (const auto& name : image.Dependencies) resolveIdentity(name);
+    const auto neededModule = [&](const std::string& module, const std::vector<std::string>& names) {
+        std::string matched;
+        auto provider = images.size();
+        for (const auto& name : names) {
+            const auto guest = findGuest(name);
+            if (guest == guestNames.end() || guest->second == provider || !matchesIdentity(module, images[guest->second].ModuleNames)) continue;
+            if (provider != images.size()) return std::string{};
+            provider = guest->second;
+            matched = name;
+        }
+        return matched;
+    };
+    for (const auto& [address, module] : dynamic.UnmatchedImports) {
+        const auto name = neededModule(module, neededNames);
+        if (name.empty()) continue;
+        dynamic.ImportModules.emplace(address, name);
+        dynamic.UnmatchedImportModules.erase(module);
+    }
+    for (auto& image : images) {
+        for (auto& symbol : image.Symbols) {
+            if (symbol.UnmatchedModule.empty()) continue;
+            symbol.Library = neededModule(symbol.UnmatchedModule, image.Dependencies);
+            if (!symbol.Library.empty()) image.Dynamic.UnmatchedImportModules.erase(symbol.UnmatchedModule);
+        }
+    }
     const auto rejectSharedImport = [&](const std::string& name, const std::string& importer, const std::set<std::size_t>* scope = nullptr) {
         const auto shared = sharedExports.find(name);
         if (shared == sharedExports.end()) return;
@@ -470,7 +496,6 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 }
             }
             if (provider != nullptr) {
-                if (macos && scopedImport) rejectSharedImport(symbol.Name, Io::Utf8Path(images[index].SourcePath));
                 if (windows && symbol.Library.empty() && !scopedImport)
                     images[index].Symbols[symbolIndex].Library = Io::Utf8Path(images[provider->Provider].SourcePath.filename());
                 const auto type = symbol.Info & 15;
@@ -662,16 +687,21 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto unwindFunctions = hasEhFrame ? UnusedNidFilter::ReadExceptionFunctions(image.Bytes, image.Headers, {}, {}) : std::vector<UnusedNidFilter::StrictCodeRegion>{};
         const auto dataTables = DataTableRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size());
         auto loweredData = dataTables;
-        if (toIntel)
-            for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
+        for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : unwindFunctions)
                 if (function.End > function.Begin) unwindRanges.push_back({function.Begin, function.End});
         const auto loweringTarget = toIntel ? target : Codegen::Amd64OnlyTarget::FlushOnly;
-        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges);
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges, GamePatch::PatchedCode(image.PatchedRanges));
         image.Trampolines = std::move(converted.Trampolines);
         image.Bytes = std::move(converted.Bytes);
+        for (const auto& report : converted.Reports)
+            if (report.Lowering == Codegen::Amd64OnlyLowering::Kept) {
+                auto name = Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root));
+                std::replace(name.begin(), name.end(), '\\', '/');
+                progress.Message(Codegen::DescribeKept(report, name));
+            }
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RelaData = image.Dynamic.RelaData, .RelaPltData = image.Dynamic.RelaPltData});
         for (const auto& header : codeHeaders) {
@@ -795,6 +825,15 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 }
             }
         }
+        auto referencedTail = ScanReferencedTail(syscallScanner, progress, image.Bytes, image.Headers, Io::Utf8Path(image.SourcePath), [&](const SdkSyscallRoute& route, const Domain::VirtualAddress rip) { return FindGuestRouteImportAddress(image, route, rip); });
+        for (const auto& patch : referencedTail.Patches) {
+            if (!image.PatchedRanges.empty()) {
+                const GamePatch::WriterRange write{patch.Offset, patch.Bytes.size(), patch.Bytes.size() == 2 ? "syscall trap" : "syscall route"};
+                GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Traps = std::span<const GamePatch::WriterRange>(&write, 1)});
+            }
+            std::copy(patch.Bytes.begin(), patch.Bytes.end(), image.Bytes.begin() + static_cast<std::ptrdiff_t>(patch.Offset));
+        }
+        image.Dynamic.TailEntries = std::move(referencedTail.Continuations);
         if (redZoneCoverage != nullptr && windows) {
             const auto intelSites = image.Trampolines.size();
             const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)));
@@ -820,7 +859,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (runtime.DeferInitialization) for (const auto dependency : dependencies[index]) if (deferred(dependency)) runtime.DeferredDependencies.push_back(images[dependency].OutputName);
         std::vector<std::uint8_t> output;
         const auto message = [&](std::string_view text) { progress.Message(text); };
-        if (windows) output = Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, message);
+        const auto withTail = [&](const auto& write) { return WriteWithReferencedTail(image.Dynamic, Io::Utf8Path(image.SourcePath), message, write); };
+        if (windows) output = withTail([&](const auto& report) {
+            auto attempt = runtime;
+            auto written = Elfpatcher::GuestModuleWriter().WriteWindows(image, attempt, report);
+            runtime = std::move(attempt);
+            return written;
+        });
         else {
             std::string guestRunPath = runPath;
             const auto relativeRoot = Io::LexicallyRelative(outputDirectory, Io::NormalizePath(destination)).generic_string();
@@ -840,7 +885,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (deferLinuxStart && deferredLinuxStart(dependency)) deferredNeeded.push_back(relative);
             }
             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
-            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
+            output = macos ? withTail([&](const auto& report) { return Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, report); }) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
         }
         if (windows) {
             for (const auto& [name, provider] : guestNames) {

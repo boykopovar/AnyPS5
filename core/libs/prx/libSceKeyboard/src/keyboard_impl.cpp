@@ -281,13 +281,11 @@ void Publish(const KeyboardInputEvent& event) {
     } else if (!connected) {
         return;
     }
+    const bool ledChanged = event.keyCode != 0 && led != event.led;
+    if (ledChanged) led = event.led;
     if (!opened) return;
     if (event.resetKeys) clearKeys();
-    if (event.keyCode != 0) {
-        const bool ledChanged = led != event.led;
-        led = event.led;
-        if (!updateKey(event.keyCode, event.pressed) && !ledChanged) return;
-    }
+    if (event.keyCode != 0 && !updateKey(event.keyCode, event.pressed) && !ledChanged) return;
     enqueue(snapshot());
 }
 

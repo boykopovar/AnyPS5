@@ -99,16 +99,16 @@ std::filesystem::path ShaderCacheDirectory() {
 namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update the artifact encoder");
-static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
+static_assert(sizeof(CompiledShaderArtifact) == 344, "CompiledShaderArtifact changed: update the artifact encoder");
+static_assert(sizeof(ShaderInvocation) == 272, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 648, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 688, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
-static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
+static_assert(sizeof(CompiledShaderInfo) == 360, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
 static_assert(sizeof(BufferResource) == 64, "BufferResource changed: update the info encoder");
 static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
@@ -116,15 +116,15 @@ static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update th
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
 static_assert(sizeof(StageInput) == 56, "StageInput changed: update the info encoder");
 static_assert(sizeof(StageOutput) == 48, "StageOutput changed: update the info encoder");
-static_assert(sizeof(IrBindingLayout) == 80, "IrBindingLayout changed: update the layout encoder");
+static_assert(sizeof(IrBindingLayout) == 88, "IrBindingLayout changed: update the layout encoder");
 static_assert(sizeof(IrDescriptorBinding) == 32, "IrDescriptorBinding changed: update the layout encoder");
-static_assert(sizeof(BindingAllocationResult) == 184, "BindingAllocationResult changed: update the allocation encoder");
-static_assert(sizeof(CompiledBindingLayout) == 88, "CompiledBindingLayout changed: update the allocation encoder");
+static_assert(sizeof(BindingAllocationResult) == 192, "BindingAllocationResult changed: update the allocation encoder");
+static_assert(sizeof(CompiledBindingLayout) == 96, "CompiledBindingLayout changed: update the allocation encoder");
 static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildKey");
 static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
-static_assert(sizeof(MemoryInfo) == 84, "MemoryInfo changed: update the plan encoder");
+static_assert(sizeof(MemoryInfo) == 88, "MemoryInfo changed: update the plan encoder");
 static_assert(sizeof(DescriptorSource) == 248, "DescriptorSource changed: update the plan encoder");
 static_assert(sizeof(TableColumn) == 144, "TableColumn changed: update the plan encoder");
 static_assert(sizeof(KeyDomain) == 16, "KeyDomain changed: update the plan encoder");
@@ -156,7 +156,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 18, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 5, "SampledResourcePair changed: update the info encoder");
@@ -164,7 +164,7 @@ static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the inf
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
-static_assert(fieldCount<MemoryInfo>() == 33, "MemoryInfo changed: update the plan encoder");
+static_assert(fieldCount<MemoryInfo>() == 35, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
 static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
@@ -525,8 +525,8 @@ public:
         out.insert(out.end(), bytes.begin(), bytes.end());
     }
 
-    template<typename TValue, typename TEncode>
-    void List(const std::vector<TValue>& values, TEncode&& encode) {
+    template<typename TList, typename TEncode>
+    void List(const TList& values, TEncode&& encode) {
         Value<std::uint64_t>(values.size());
         for (const auto& value : values) encode(*this, value);
     }
@@ -551,7 +551,7 @@ constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMs
 constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
 constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
 constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
-constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::ViewportIndex; }
+constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::StereoX; }
 constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
 constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
@@ -867,6 +867,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.instanceOffsetSgpr);
     writer.Value(result.vertexOffsetShared);
     writer.Value(result.instanceOffsetShared);
+    writer.Value(result.observesVertexIndex);
     writer.Value(result.vertexOffsetConflict);
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
@@ -878,6 +879,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.dispatchThreadLimit);
     writer.Value(result.splitStateLanes);
     writer.Value(result.scratchPoolSlotDwords);
+    writer.Value(result.orderedAppend);
     writer.Value(result.geometryItemDwords);
     writer.Values(std::span<const std::uint32_t>(result.parameterExports));
     writer.List(result.fragmentParameters, [](Writer& out, const FragmentParameter& parameter) {
@@ -905,12 +907,15 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
             out.Value(parameter.perVertex);
         });
     }
+    writer.Value(result.meshLayerLocation);
     writer.Values(std::span<const std::uint32_t>(result.stencilReferences));
     writer.Value(result.stencilReplaySafe);
+    writer.Value(result.stencilAttachmentExport);
     writer.Value(result.bdaWrites);
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
     writer.Value(result.bindlessHeap);
+    writer.Values(std::span<const std::uint32_t>(result.liftedOffsetValues));
 }
 
 void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
@@ -940,6 +945,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.instanceOffsetSgpr);
     reader.Value(result.vertexOffsetShared);
     reader.Value(result.instanceOffsetShared);
+    reader.Value(result.observesVertexIndex);
     reader.Value(result.vertexOffsetConflict);
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);
@@ -951,6 +957,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.dispatchThreadLimit);
     reader.Value(result.splitStateLanes);
     reader.Value(result.scratchPoolSlotDwords);
+    reader.Value(result.orderedAppend);
     reader.Value(result.geometryItemDwords);
     reader.Values(result.parameterExports);
     reader.List(result.fragmentParameters, 10, [](Reader& in, FragmentParameter& parameter) {
@@ -982,12 +989,15 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
         });
         result.meshBarycentrics = std::move(layout);
     }
+    reader.Value(result.meshLayerLocation);
     reader.Values(result.stencilReferences);
     reader.Value(result.stencilReplaySafe);
+    reader.Value(result.stencilAttachmentExport);
     reader.Value(result.bdaWrites);
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);
     reader.Value(result.bindlessHeap);
+    reader.Values(result.liftedOffsetValues);
     result.variantId = 0;
 }
 
@@ -1051,7 +1061,9 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
         in.Value(constant.id);
         in.Value(constant.value);
     });
-    reader.List(invocation.bindings, 8, decodeBinding);
+    std::vector<DescriptorBinding> bindings;
+    reader.List(bindings, 8, decodeBinding);
+    invocation.bindings = std::move(bindings);
     std::vector<std::uint8_t> pushConstants;
     reader.Values(pushConstants);
     invocation.pushConstants.resize(pushConstants.size());
@@ -1114,6 +1126,7 @@ void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
     writer.Value(layout.runtimeImageCount);
     writer.Value(layout.runtimeStateDwords);
     writer.Value(layout.sampledImageStateCount);
+    writer.Value(layout.liftedOffsetCount);
     writer.Values(std::span<const std::uint32_t>(layout.userDataRegisters));
     writer.List(layout.descriptors, [](Writer& out, const IrDescriptorBinding& descriptor) {
         out.Value(descriptor.kind);
@@ -1130,6 +1143,11 @@ void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.runtimeImageCount);
     reader.Value(layout.runtimeStateDwords);
     reader.Value(layout.sampledImageStateCount);
+    reader.Value(layout.liftedOffsetCount);
+    if (layout.liftedOffsetCount > LiftedOffsetCapacity) {
+        reader.Fail();
+        layout.liftedOffsetCount = 0;
+    }
     reader.Values(layout.userDataRegisters);
     reader.List(layout.descriptors, 12, [](Reader& in, IrDescriptorBinding& descriptor) {
         in.Value(descriptor.kind);
@@ -1148,6 +1166,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.read);
         out.Value(buffer.written);
         out.Value(buffer.atomic);
+        out.Value(buffer.lds);
         out.Value(buffer.formatted);
         out.Value(buffer.descriptorFormatted);
         out.Value(buffer.formattedReadMask);
@@ -1156,6 +1175,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.dynamicAccess);
         out.Value(buffer.staticReadExtent);
         out.Value(buffer.baseFormattedReads);
+        out.Value(buffer.returnsData);
         out.List(buffer.baseReadZeroMasks, [](Writer& nested, const BufferReadZeroMask& proof) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
@@ -1272,7 +1292,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 41, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 42, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -1280,6 +1300,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.read);
         in.Value(buffer.written);
         in.Value(buffer.atomic);
+        in.Value(buffer.lds);
         in.Value(buffer.formatted);
         in.Value(buffer.descriptorFormatted);
         in.Value(buffer.formattedReadMask);
@@ -1288,6 +1309,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
         in.Value(buffer.baseFormattedReads);
+        in.Value(buffer.returnsData);
         in.List(buffer.baseReadZeroMasks, 8, [](Reader& nested, BufferReadZeroMask& proof) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
@@ -1470,12 +1492,14 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.idxen);
     out.Value(memory.offen);
     out.Value(memory.planningOnly);
+    out.Value(memory.lds);
     out.Value(memory.coherent);
     out.Value(memory.gpuDescriptor);
     out.Value(memory.flushDenormals);
     out.Value(memory.flushDenormalResults);
     out.Value(memory.descriptorWebArm);
     out.Value(memory.orderedConditionalExchange);
+    out.Value(memory.liftedOffsetSlot);
 }
 
 void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
@@ -1506,12 +1530,14 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.idxen);
     in.Value(memory.offen);
     in.Value(memory.planningOnly);
+    in.Value(memory.lds);
     in.Value(memory.coherent);
     in.Value(memory.gpuDescriptor);
     in.Value(memory.flushDenormals);
     in.Value(memory.flushDenormalResults);
     in.Value(memory.descriptorWebArm);
     in.Value(memory.orderedConditionalExchange);
+    in.Value(memory.liftedOffsetSlot);
 }
 
 bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
@@ -2018,6 +2044,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_LAYOUT_PAIR",
     "APS5_NO_RESULT_MEMO",
     "APS5_NO_RESULT_MEMO_GROWTH",
+    "APS5_NO_SHARED_RESULT_BINDINGS",
     "APS5_NO_SPECIALIZED_CACHE",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
@@ -2039,6 +2066,10 @@ std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)
         if (name == PipelineSpecialization::RuntimeDescriptorFieldsSwitch) {
             if (!PipelineSpecialization::SwitchValueOn(value)) continue;
             value = "1";
+        }
+        if (name == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) {
+            value = PipelineSpecialization::RuntimeGraphicsFieldsValue(value);
+            if (value == nullptr) continue;
         }
         writer.Text(text);
         writer.Text(value);
@@ -2861,8 +2892,14 @@ std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& 
 }
 
 std::string PipelineJournalName() {
-    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
-    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    const bool compute = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool graphics = PipelineSpecialization::RuntimeGraphicsFields(false);
+    if (!compute && !graphics) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
+        const std::string_view text(name);
+        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return std::getenv(name);
+        return compute && text == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr;
+    }));
     return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 
@@ -3035,6 +3072,7 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     bool completeModule = false;
     reader.Value(completeModule);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    if (decoded.artifact.liftedOffsetValues.size() != decoded.bindings.layout.liftedOffsetCount) return LoadStatus::Rejected;
     if (!completeModule) return LoadStatus::Rejected;
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);

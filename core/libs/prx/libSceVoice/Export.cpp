@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -352,10 +353,10 @@ int APS5_VABI sceVoiceGetPortInfo(uint32_t port_id, VoicePortInfo* info) {
     const auto& port = RequirePort(voice, port_id, __func__);
     if (!voice.everStarted) {
         const VoicePortInfo zeroInfo{};
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(info, &zeroInfo, sizeof(zeroInfo));
-        errno = savedErrno;
-        if (!copied) return InvalidArgument;
+        if (!GuestWritable_nid_no_patch(info, sizeof(zeroInfo)) ||
+            !GuestCopyOut_nid_no_patch(info, &zeroInfo, sizeof(zeroInfo))) {
+            return InvalidArgument;
+        }
         return NeverStarted;
     }
     struct PortHeader {
@@ -366,12 +367,20 @@ int APS5_VABI sceVoiceGetPortInfo(uint32_t port_id, VoicePortInfo* info) {
         std::uint32_t byte_count;
         std::uint32_t frame_size;
     };
+    const auto infoAddress = reinterpret_cast<std::uintptr_t>(info);
+    constexpr std::size_t metricsOffset = offsetof(VoicePortInfo, byte_count);
+    if (infoAddress > std::numeric_limits<std::uintptr_t>::max() - metricsOffset) {
+        return InvalidArgument;
+    }
+    auto* const metricsOut = reinterpret_cast<void*>(infoAddress + metricsOffset);
+    if (!GuestWritable_nid_no_patch(info, sizeof(PortHeader)) ||
+        !GuestWritable_nid_no_patch(metricsOut, sizeof(PortMetrics))) {
+        return InvalidArgument;
+    }
     const PortHeader header{port.type, PortStateReady};
     const PortMetrics metrics{0, port.bitrate != 0 ? port.frameSize : 2u};
-    const int savedErrno = errno;
-    const bool copiedHeader = GuestCopyOut_nid_no_patch(reinterpret_cast<PortHeader*>(info), &header, sizeof(header));
-    const bool copiedMetrics = copiedHeader && GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(info) + offsetof(VoicePortInfo, byte_count), &metrics, sizeof(metrics));
-    errno = savedErrno;
+    const bool copiedHeader = GuestCopyOut_nid_no_patch(info, &header, sizeof(header));
+    const bool copiedMetrics = copiedHeader && GuestCopyOut_nid_no_patch(metricsOut, &metrics, sizeof(metrics));
     if (!copiedHeader || !copiedMetrics) return InvalidArgument;
     return 0;
 }

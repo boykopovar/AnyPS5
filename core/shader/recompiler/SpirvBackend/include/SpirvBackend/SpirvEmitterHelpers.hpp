@@ -147,6 +147,9 @@ std::uint32_t EmitMemoryElementPointer(SpirvEmitterState& state, const MemoryRes
 std::uint32_t EmitValueOrZero(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t value);
 std::uint32_t LdsStorageDwords(const SpirvEmitterState& state);
 bool LoadsSelectable(const SpirvEmitterState& state, const MemoryResourceAccess& access);
+bool CoherentLoadNeedsBarrier(SpirvEmitterState& state);
+void EmitCoherentLoadBarrier(SpirvEmitterState& state);
+void EmitCoherentLoad(SpirvEmitterState& state, std::uint32_t value, std::uint32_t pointer, std::uint32_t memoryAccess);
 std::uint32_t GuardedElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t condition, std::uint32_t index);
 std::uint32_t EmitStorageBufferElementPointer(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t index, std::uint32_t pointerType);
 std::uint32_t EmitTBufferBitcastU32ToI32(SpirvEmitterState& state, std::uint32_t value);
@@ -158,6 +161,7 @@ std::uint32_t EmitD16FormatComponent(SpirvEmitterState& state, const SpirvBuffer
 std::uint32_t EmitFormatStoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t data, bool unormTiesUp = false);
 std::uint32_t EmitTruncatedUnormStoreComponent(SpirvEmitterState& state, std::uint32_t data, std::uint32_t maximum);
 std::uint32_t EmitD16StoreComponent(SpirvEmitterState& state, const SpirvBufferFormatInfo& info, std::uint32_t component, std::uint32_t half);
+void EmitMemoryFence(SpirvEmitterState& state, std::uint32_t scope, std::uint32_t memorySemantics);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state);
 void EmitDeviceAtomicMemoryBarrier(SpirvEmitterState& state, std::uint32_t memorySemantics);
 std::uint32_t EmitDsSwizzleTargetLane(SpirvEmitterState& state, std::uint32_t subid, std::uint32_t control);
@@ -343,7 +347,7 @@ std::uint32_t AtomicUpdateTyped(SpirvEmitterState& state, std::uint32_t pointer,
     state.module.AddFunction(spv::OpBranch, header);
     EmitLabel(state, merge);
     if (kind == ResourceKind::Lds) {
-        if (!state.insideLdsLock) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, LdsMemoryBarrierScope(state)), ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+        if (!state.insideLdsLock) EmitMemoryFence(state, LdsMemoryBarrierScope(state), memory);
     } else {
         EmitDeviceAtomicMemoryBarrier(state, memory);
     }
@@ -372,9 +376,7 @@ std::uint32_t LockedDeviceUpdate(SpirvEmitterState& state, std::uint32_t lock, s
     const auto result = state.module.AllocateId();
     const auto doneNext = state.module.AllocateId();
     const auto resultNext = state.module.AllocateId();
-    const auto fence = [&] {
-        state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask));
-    };
+    const auto fence = [&] { EmitMemoryFence(state, spv::ScopeDevice, spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask); };
     const auto skipped = EmitLockSkipsInvocation(state);
     state.module.AddFunction(spv::OpBranch, header);
     EmitLabel(state, header);

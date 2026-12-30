@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -95,13 +96,18 @@ struct MaterialState {
     std::uint32_t index = 0;
 };
 
-struct PathRender {
-    bool active = false;
-    const char* unsupported = nullptr;
+struct PathResponse {
     bool filtered = false;
     std::array<float, 6> absorption{};
     std::shared_ptr<const Dsp::FilterSpectrum> filterSpectrum;
     float delay = 0.0f;
+};
+
+struct PathRender {
+    bool active = false;
+    const char* unsupported = nullptr;
+    PathResponse response{};
+    std::optional<PathResponse> pendingResponse;
     std::array<float, 36> ambTarget{};
     std::array<float, 36> ambApplied{};
     std::array<float, 8> panTarget{};
@@ -780,7 +786,8 @@ bool StoreSourceAttribute(SourceInfo& info, const Attribute& attribute) {
             std::memcpy(&info.reserved20, values.data() + 3, sizeof(info.reserved20));
             break;
         case 1: {
-            const float length = std::sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]);
+            float length = std::sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]);
+            if (length < 1.1920928955078125e-07f) length = 1.0f;
             info.direction[0] = values[0] / length;
             info.direction[1] = values[1] / length;
             info.direction[2] = values[2] / length;
@@ -866,10 +873,9 @@ float coneGain(const SourceInfo& info, const float* toward) {
 PathRender buildPathRender(const Registry& state, const SourceState& sourceState, std::uint32_t slot, AudioPropagationHandle systemHandle, const PathState& updated) {
     PathRender render = sourceState.pathRenders[slot];
     const auto& data = updated.data;
+    render.pendingResponse.reset();
     render.active = false;
     render.unsupported = nullptr;
-    render.filtered = false;
-    render.filterSpectrum.reset();
     render.ambTarget.fill(0.0f);
     render.panTarget.fill(0.0f);
     render.weightTarget = 0.0f;
@@ -910,19 +916,20 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
     }
     const auto& material = state.materials.at(data.points[1].material);
     const auto& absorption = material.absorption;
-    render.absorption = absorption;
+    auto& response = render.pendingResponse.emplace();
+    response.absorption = absorption;
     if (material.uniform) {
         gain *= 1.0f - absorption[0];
     } else {
-        render.filtered = true;
-        render.filterSpectrum = material.spectrum;
+        response.filtered = true;
+        response.filterSpectrum = material.spectrum;
     }
     const float sourceDistance = std::sqrt(info.position[0] * info.position[0] + info.position[1] * info.position[1] + info.position[2] * info.position[2]);
     if (!std::isfinite(sourceDistance) || !std::isfinite(length)) throw std::runtime_error(std::string(__func__) + ": a source position or path length that is not finite is not measured");
     const float speed = system.propagationSpeed;
-    render.delay = std::max(0.0f, length - sourceDistance) * 48000.0f / speed + 256.0f + (sourceDistance > 0.0f ? static_cast<float>(system.frameSamples) : 0.0f);
+    response.delay = std::max(0.0f, length - sourceDistance) * 48000.0f / speed + 256.0f + (sourceDistance > 0.0f ? static_cast<float>(system.frameSamples) : 0.0f);
     const auto maximumDelay = static_cast<float>(HistorySize - system.frameSamples - MaterialBandTaps);
-    if (!std::isfinite(render.delay) || render.delay > maximumDelay) throw std::runtime_error(std::string(__func__) + ": a path delay above " + std::to_string(static_cast<std::uint64_t>(maximumDelay)) + " samples is not supported");
+    if (!std::isfinite(response.delay) || response.delay > maximumDelay) throw std::runtime_error(std::string(__func__) + ": a path delay above " + std::to_string(static_cast<std::uint64_t>(maximumDelay)) + " samples is not supported");
     const float toward[3] = {data.points[1].position[0] - info.position[0], data.points[1].position[1] - info.position[1], data.points[1].position[2] - info.position[2]};
     gain *= distanceGain(info, length) * coneGain(info, toward);
     const auto& arrival = data.points[1].position;
@@ -1030,7 +1037,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     if (localMemory.size_cpu_mem < requiredMemory.size_cpu_mem) return ErrorInsufficientMemory;
     if (localMemory.size_gpu_mem < requiredMemory.size_gpu_mem) return ErrorInsufficientMemory;
     if (localMemory.size_gpu_mem != 0 && !localMemory.p_gpu_mem) return ErrorNullPointer;
-    if ((localOptions.flags & 1u) != 0 && localMemory.size_gpu_mem != 0) require(false, __func__);
+    if ((localOptions.flags & 1u) != 0 && localMemory.size_gpu_mem != 0) NotImplemented_nid_no_patch(__func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     require(!state.systems.contains(address), __func__);
@@ -2078,7 +2085,12 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
                 if (!useAttr11 && fromZero && toZero && !path.active) {
                     continue;
                 }
-                Dsp::producePathSamples(source.history, start, frame, path.delay, path.filtered, path.absorption, path.filterSpectrum.get(), scratch, scratch.samples.data());
+                if (path.pendingResponse) {
+                    path.response = std::move(*path.pendingResponse);
+                    path.pendingResponse.reset();
+                }
+                const auto& response = path.response;
+                Dsp::producePathSamples(source.history, start, frame, response.delay, response.filtered, response.absorption, response.filterSpectrum.get(), scratch, scratch.samples.data());
                 if ((configuration.flags & 16u) != 0) {
                     Dsp::applyPathFilter(path.pathFilter, scratch.samples.data(), frame);
                 }

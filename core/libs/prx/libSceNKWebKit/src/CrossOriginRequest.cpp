@@ -121,11 +121,14 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -143,6 +146,7 @@ namespace {
 using NKWebKit::HttpAbi::CommonHeader;
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::HttpAbi::ProgramHeaderName;
 using NKWebKit::HttpAbi::UncommonHeader;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
@@ -151,6 +155,8 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
@@ -167,7 +173,7 @@ struct RawHeaderMap {
 };
 
 struct RawCommonHeader {
-    HTTPHeaderName key{};
+    ProgramHeaderName key{};
     StringImpl* value{nullptr};
 };
 
@@ -264,6 +270,18 @@ struct PlannedReleaseState {
     unsigned hashAndFlags;
 };
 
+void ValidateGuestStringReadable(const StringImpl* guestImpl, const char* function) {
+    if (!guestImpl) return;
+    const StringImpl header = ReadGuestStringImpl(guestImpl, function);
+    if (!header.length) return;
+    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
+    const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
+    const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
+    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
+}
+
 void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& states, const char* function, unsigned depth = 0) {
     if (!impl) return;
     if (depth >= 64u) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -285,8 +303,9 @@ void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& 
         return;
     }
     state->refCount = 0u;
-    if ((state->hashAndFlags & 48u) != 0u || (state->hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
+    if ((state->hashAndFlags & kStringImplFlagSymbol) != 0u || (state->hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if ((state->hashAndFlags & kStringImplFlagAtom) != 0u) ValidateGuestStringReadable(impl, function);
     if ((state->hashAndFlags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
         StringImpl* owner = nullptr;
@@ -294,18 +313,6 @@ void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& 
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         if (owner) ValidatePlannedRelease(owner, states, function, depth + 1u);
     }
-}
-
-void ValidateGuestStringReadable(const StringImpl* guestImpl, const char* function) {
-    if (!guestImpl) return;
-    const StringImpl header = ReadGuestStringImpl(guestImpl, function);
-    if (!header.length) return;
-    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
-    const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
-    const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
-    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
 }
 
 void ValidateGuestHeaderMapModifiable(const void* guestHeaderMap, const char* function) {
@@ -343,12 +350,6 @@ struct CopiedSecurityOrigin {
         return reinterpret_cast<SecurityOrigin*>(storage);
     }
 
-    ~CopiedSecurityOrigin() {
-        StringImpl* nullImpl = nullptr;
-        std::memcpy(storage + offsetof(SecurityOrigin, domain), &nullImpl, sizeof(nullImpl));
-        std::memcpy(storage + offsetof(SecurityOrigin, filePath), &nullImpl, sizeof(nullImpl));
-    }
-
     CopiedSecurityOrigin() = default;
     CopiedSecurityOrigin(const CopiedSecurityOrigin&) = delete;
     CopiedSecurityOrigin& operator=(const CopiedSecurityOrigin&) = delete;
@@ -357,8 +358,6 @@ struct CopiedSecurityOrigin {
 void CopyGuestSecurityOrigin(const SecurityOrigin* guestOrigin, CopiedSecurityOrigin& out, const char* function) {
     if (!GuestCopyIn_nid_no_patch(out.storage, guestOrigin, sizeof(out.storage)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    std::uint32_t variantIndex = 0;
-    std::memcpy(&variantIndex, out.storage + offsetof(SecurityOrigin, data) + offsetof(NKWebKit::WebCoreAbi::SecurityOriginData, index), sizeof(variantIndex));
     const auto cloneFieldAt = [&](std::size_t offset) {
         const StringImpl* rawImpl = nullptr;
         std::memcpy(&rawImpl, out.storage + offset, sizeof(rawImpl));
@@ -366,12 +365,18 @@ void CopyGuestSecurityOrigin(const SecurityOrigin* guestOrigin, CopiedSecurityOr
         StringImpl* hostImpl = out.ownedStrings.back().impl;
         std::memcpy(out.storage + offset, &hostImpl, sizeof(hostImpl));
     };
-    if (variantIndex == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex) {
-        cloneFieldAt(offsetof(SecurityOrigin, data) + offsetof(SecurityOriginTuple, protocol));
-        cloneFieldAt(offsetof(SecurityOrigin, data) + offsetof(SecurityOriginTuple, host));
-    }
-    cloneFieldAt(offsetof(SecurityOrigin, domain));
-    cloneFieldAt(offsetof(SecurityOrigin, filePath));
+    NKWebKit::WebCoreAbi::WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) {
+        static_assert(sizeof(TOrigin) == sizeof(out.storage));
+        std::uint32_t variantIndex = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
+        if constexpr (std::is_same_v<TOrigin, SecurityOrigin>)
+            std::memcpy(&variantIndex, out.storage + offsetof(TOrigin, data) + offsetof(NKWebKit::WebCoreAbi::SecurityOriginData, index), sizeof(variantIndex));
+        if (variantIndex == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex) {
+            cloneFieldAt(offsetof(TOrigin, data) + offsetof(SecurityOriginTuple, protocol));
+            cloneFieldAt(offsetof(TOrigin, data) + offsetof(SecurityOriginTuple, host));
+        }
+        cloneFieldAt(offsetof(TOrigin, domain));
+        cloneFieldAt(offsetof(TOrigin, filePath));
+    });
 }
 
 bool EqualIgnoringCase(std::u16string_view value, std::u16string_view expected) {
@@ -471,7 +476,7 @@ bool IsSafeHeader(HTTPHeaderName name, const String& value) {
             || EqualIgnoringCase(mime, u"multipart/form-data") || EqualIgnoringCase(mime, u"text/plain");
     }
     case HTTPHeaderName::Range:
-        return IsSafeRange(text);
+        return NKWebKit::HttpAbi::IsCrossOriginSafeRange(text);
     default:
         return false;
     }
@@ -526,15 +531,15 @@ bool IsSimpleRequestImpl(const String* method, const HTTPHeaderMap* headers, con
         if (!GuestCopyIn_nid_no_patch(commonEntries.data(), rawHeaders.common.buffer, totalBytes))
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         for (const auto& header : commonEntries) {
-            const auto index = static_cast<int>(header.key);
-            if (index < 0 || static_cast<std::size_t>(index) >= NKWebKit::HttpAbi::headerNames.size())
+            const auto name = header.key.Name();
+            if (!name)
                 throw std::invalid_argument("invalid HTTPHeaderName");
             if (header.value) {
                 const StringImpl valueHeader = ReadGuestStringImpl(header.value, function);
                 if (valueHeader.length > 128) return false;
             }
             const String copiedValue = CopyGuestString(header.value, function);
-            if (!IsSafeHeader(header.key, copiedValue)) return false;
+            if (!IsSafeHeader(*name, copiedValue)) return false;
         }
     }
     if (rawHeaders.uncommon.size && !rawHeaders.uncommon.buffer)
@@ -604,6 +609,10 @@ void UpdateRequestImpl(ResourceRequestBase* request, SecurityOrigin* securityOri
 }
 
 }  // namespace
+
+bool NKWebKit::HttpAbi::IsCrossOriginSafeRange(std::u16string_view value) {
+    return ProgramWebKitVersion() == WebKitVersion::V616 && IsSafeRange(value);
+}
 
 extern "C" bool APS5_VABI _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE(
     const String& method, const HTTPHeaderMap& headers) {

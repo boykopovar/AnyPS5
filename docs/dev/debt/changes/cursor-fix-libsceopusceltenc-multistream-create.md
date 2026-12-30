@@ -1,0 +1,9 @@
+# libSceOpusCeltEnc
+
+## change [sceOpusCeltEncCtl, sceOpusCeltMultistreamEncCreate, sceOpusCeltMultistreamEncCtl and sceOpusCeltMultistreamEncCreateEx]
+
+- [sceOpusCeltMultistreamEncCtl](../../../core/libs/prx/libSceOpusCeltEnc/Export.cpp) answers only the checks firmware 13.42 makes before it uses the state, read from disassembly, and throws through `NotImplemented_nid_no_patch` past them. On a PS5 (firmware 11.60, payload process, [one run](https://github.com/boykopovar/AnyPS5/pull/27400#issuecomment-7183542880)) it returned `0x813F0001` for a null state; the other checks were not measured. It dispatches requests 4000 to 4047 and -1 through a table that was not read. After `sceOpusCeltMultistreamEncCreateEx`, `sceOpusCeltEncTerminate` on that context always throws, because no export retires a multistream encoder. The declaration carries only the arguments those checks read, and its name is mine.
+
+## add Functional
+
+- [sceOpusCeltMultistreamEncCreate and sceOpusCeltMultistreamEncCreateEx](../../../core/libs/prx/libSceOpusCeltEnc/Export.cpp) keep the firmware 13.42 argument checks, then zero a 0x2A0-byte state (the size of the first post-check call in that disassembly), write the 0x17B2 marker at +0x98, and create a libopus multistream encoder as `OPUS_APPLICATION_RESTRICTED_CELT`. A create over a live single-stream or multistream state at the same pointer retires the previous registry entry only after the new guest-state write succeeds. If C++ allocation or registry insertion throws after that write, the replaced encoder is retired and the multistream state is cleared. The remaining state words, CreateEx context validation, and whether packets match the console are unmeasured. There is no multistream Destroy or Encode export in this library. Closes when: a console run records the created state and Ctl answers

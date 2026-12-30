@@ -15,7 +15,8 @@ import zlib
 from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
-from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
+from performance_compare import (CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unbound_counts,
+                                 unique_json_object, validate_trace_drops)
 
 DESCRIPTION = """Digest of an APS5_TRACE_FRAMES / APS5_TRACE_SECONDS capture (aps5-trace-*.json.gz) for an issue or a
 pull request: the summary line, the slowest frames with their largest slices, the busy and wait time of each
@@ -88,7 +89,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "gpu_idle", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):
@@ -236,7 +237,7 @@ class Trace:
         self.window_end = None
         self.folded = collections.defaultdict(list)
         self.batched = []
-        self.first_batches = []
+        self.batch_marks = []
         self.losses = []
         if not isinstance(document, (list, dict)):
             raise ValueError("trace must be an event array or object")
@@ -274,12 +275,13 @@ class Trace:
                         self.batched.append((tid, ts, dur, name, batch))
             elif phase == "i" and event.get("name") == "present":
                 args = _event_args(event, index)
-                self.presents.append((_event_number(event, "ts", index), args.get("present")))
+                ts = _event_number(event, "ts", index)
+                self.presents.append((ts, args.get("present")))
                 if "first_batch" in args:
                     first = args["first_batch"]
                     if isinstance(first, bool) or not isinstance(first, int) or first < 1:
                         raise ValueError(f"trace event {index}: args.first_batch must be a positive integer")
-                    self.first_batches.append(first)
+                    self.batch_marks.append((ts, first))
             elif phase == "i" and event.get("name") == "trace buffer full":
                 tid = _event_tid(event, index)
                 ts = _event_number(event, "ts", index)
@@ -527,7 +529,8 @@ def recorded_span(trace, tid, frames, full_at):
 
 
 def slowest_frames(trace, frames, worst):
-    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    limit = slice(worst).indices(len(frames))[1]
+    ranked = heapq.nsmallest(limit, frames, key=lambda frame: frame[1] - frame[2])
     if not ranked:
         return []
     chronological = sorted(ranked)
@@ -639,18 +642,20 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
                                           "recorded_by": [{"name": name, "thread": thread, "ms": us / 1000.0} for (name, thread), us in recorded[batch].most_common(4)]}
                                          for _, ts, dur, _, batch in sorted(batches, key=lambda entry: -entry[2])[:worst]]
         spans = [(batch, dur) for _, ts, dur, _, batch in batches if not frames or frames[0][1] <= ts < frames[-1][2]]
-        timed = {batch for batch, _ in spans if ranges[batch]}
+        in_window = {batch for batch, _ in spans}
+        timed = set()
+        classes = collections.defaultdict(lambda: [0, 0.0])
+        for tid, ts, dur, name, batch in trace.batched:
+            if tid in gpu and batch in in_window and name != "batch" and not name.startswith("program "):
+                timed.add(batch)
+                classes[name][0] += 1
+                classes[name][1] += dur
         if timed:
             timed_us = [dur for batch, dur in spans if batch in timed]
             untimed_us = [dur for batch, dur in spans if batch not in timed]
-            marks = sorted(trace.first_batches)
-            estimated = not marks or not all(isinstance(batch, int) for batch in timed)
+            marks = sorted(first for ts, first in trace.batch_marks if frames and ts < frames[-1][2])
+            estimated = len(marks) != count or not all(isinstance(batch, int) for batch in timed)
             presents = count * len(timed_us) / len(spans) if estimated else len({bisect.bisect_right(marks, batch) for batch in timed})
-            classes = collections.defaultdict(lambda: [0, 0.0])
-            for tid, ts, dur, name, batch in trace.batched:
-                if tid in gpu and name != "batch" and batch in timed:
-                    classes[name][0] += 1
-                    classes[name][1] += dur
             mean = lambda values: sum(values) / len(values) / 1000.0 if values else None
             result["gpu_classes"] = {"timed_batches": len(timed_us), "untimed_batches": len(untimed_us),
                                      "timed_batch_ms": mean(timed_us), "untimed_batch_ms": mean(untimed_us), "timed_presents": presents, "timed_presents_estimated": estimated,
@@ -782,7 +787,7 @@ def markdown(result):
         classes = result["gpu_classes"]
         mean = lambda value: f"{value:.2f} ms" if value is not None else "none"
         lines.append("")
-        basis = (f"about {classes['timed_presents']:.1f} presents' worth of batches, estimated from the share of batches with class ranges because the trace's presents carry no first_batch"
+        basis = (f"about {classes['timed_presents']:.1f} presents' worth of batches, estimated from the share of batches with class ranges"
                  if classes["timed_presents_estimated"] else f"the {classes['timed_presents']} presents whose batches hold class ranges")
         lines.append(f"**GPU time by class** (ms per present over {basis}: class ranges in {classes['timed_batches']} of "
                      f"{classes['timed_batches'] + classes['untimed_batches']} batches; mean batch {mean(classes['timed_batch_ms'])} with class ranges, {mean(classes['untimed_batch_ms'])} without)")
@@ -855,8 +860,10 @@ def validate_interval(record):
     gpu_write_waits_per_present(record)
     validate_cpu(record)
     validate_transfer_bytes(record)
-    if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
-        raise ValueError("trace_dropped must be a boolean")
+    if "trace_dropped" in record:
+        validate_trace_drops(record)
+        if not record["trace_dropped"] and unbound_counts(record):
+            raise ValueError("unbound counts disagree with trace_dropped")
     for field in INTERVAL_IDENTITY_STRINGS:
         if field in record and not isinstance(record[field], str):
             raise ValueError(f"{field} must be a string")
@@ -919,7 +926,8 @@ def markdown_intervals(result):
               "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
-        worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
+        worker = (f"{table_cell(row['busiest_worker']['thread'])} {row['busiest_worker']['pct']:.0f} %"
+                  if row["busiest_worker"] else "-")
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
         process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
@@ -1000,6 +1008,7 @@ def frame_duration_ms(start, end):
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
+    total_excess = 0
     current = None
     for _, begin, end, present in frames:
         duration = frame_duration_ms(begin, end)
@@ -1013,8 +1022,10 @@ def hitch_runs(frames, budget, top):
         current["last"] = present
         current["frames"] += 1
         current["peak_ms"] = max(current["peak_ms"], duration)
-        current["excess_ms"] += duration - budget
-    return {"over_budget": slow, "runs": len(runs),
+        excess = duration - budget
+        current["excess_ms"] += excess
+        total_excess += excess
+    return {"over_budget": slow, "runs": len(runs), "total_excess_ms": total_excess,
             "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
 
 
@@ -1168,7 +1179,8 @@ def frame_diagnostics(trace, end, budget, top):
 def diagnostic_markdown(report):
     batches = report["batches"]
     lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
-             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs, "
+             f"{report['total_excess_ms']:.3f} ms total excess.",
              "Only retained slices are measured. Gaps do not establish idle time.", ""]
     for run in report["hitches"]:
         lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
@@ -1267,11 +1279,15 @@ def main(arguments=None):
     if options.summary and summary is None:
         parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
+        end = trace.summary_end(summary)
+        if end is not None and trace.window_end is not None and abs(end - trace.window_end) > 0.5 + 0.001:
+            source = options.summary or Path(options.trace).with_name("aps5-summary.jsonl")
+            parser.exit(2, f"FAIL: {source}: the summary record for {Path(options.trace).name} ends its window at "
+                           f"{end / 1000:.3f} ms but the trace ends it at {trace.window_end / 1000:.3f} ms\n")
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:

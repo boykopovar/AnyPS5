@@ -19,6 +19,8 @@
 #include <unistd.h>
 #endif
 
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
 namespace {
 
 using NKWebKit::HttpAbi::CommonHeader;
@@ -93,6 +95,7 @@ String MakeString(const char* text) {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     GuardedPages pages;
     constexpr const char* kIsSimple =
         "_ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE";
@@ -191,6 +194,16 @@ int main() {
     validReq.url.impl = reinterpret_cast<StringImpl*>(pages.Guard());
     Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, &validOrigin, 0); }, kUpdate));
     Require(validReq.allowCookies && validReq.platformRequestUpdated);
+    for (const unsigned ownerFlags : {4u | 16u, 4u | 32u}) {
+        StringImpl owner{2, 3, pages.Guard(), ownerFlags};
+        struct {
+            StringImpl header;
+            StringImpl* owner;
+        } substring{{2, 1, "a", 4u | 2u}, &owner};
+        validReq.url.impl = &substring.header;
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, &validOrigin, 0); }, kUpdate));
+        Require(validReq.allowCookies && validReq.platformRequestUpdated && substring.header.refCount == 2 && owner.refCount == 2);
+    }
     validReq.url.impl = nullptr;
 
     return 0;

@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "FreeTypeFontFixture.hpp"
+#include "LongHostDirectory.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -2003,6 +2004,18 @@ int main() {
     Require(FT_New_Face_nid_postfix(nullptr, "/app0/font.ttf", 0, &face) == FT_Err_Invalid_Library_Handle);
     Require(FT_New_Face_nid_postfix(library, "/app0/missing.ttf", 0, &face) == FT_Err_Cannot_Open_Resource && face == nullptr);
     Require(FT_New_Face_nid_postfix(library, "/app0/font.ttf", 0, nullptr) == FT_Err_Invalid_Argument);
+    {
+        LongHostDirectory longFonts(root / "app0");
+        {
+            std::ofstream file(longFonts.File("font.ttf"), std::ios::binary);
+            file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
+            Require(static_cast<bool>(file));
+        }
+        GuestFaceRec* longFace = nullptr;
+        Require(FT_New_Face_nid_postfix(library, longFonts.GuestFile("/app0", "font.ttf").c_str(), 0, &longFace) == 0 && longFace != nullptr);
+        Require(FaceOf(longFace)->bytes == font);
+        Require(FT_Done_Face_nid_postfix(longFace) == 0);
+    }
     Require(FT_New_Face_nid_postfix(library, "/app0/font.ttf", -1, nullptr) == 0);
     Require(FT_New_Face_nid_postfix(library, "/app0/font.ttf", 1, &face) == secondFace && face == nullptr);
     Require(FT_New_Face_nid_postfix(library, "/app0/font.ttf", 0x80000001ll, &face) == secondFace && face == nullptr);
