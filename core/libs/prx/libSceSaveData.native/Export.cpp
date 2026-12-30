@@ -54,6 +54,7 @@
 
 extern "C" {
 static int publish_transactions(const std::vector<const MountSlot*>& mounts);
+static bool same_save_files(const std::string& left, const std::string& right);
 static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted);
 }
 
@@ -970,10 +971,16 @@ static void copy_directory_time(const std::filesystem::path& source, const std::
     require_no_error(error, "SaveData: cannot set the modification time of", destination);
 }
 
-static void copy_transaction_save(const std::string& source, const std::string& destination) {
+static void copy_transaction_save(const std::string& source, const std::string& destination, const std::string& live = {}) {
     require_plain_tree(source);
     copy_tree("transaction.copy", source, destination);
-    copy_directory_time(source, destination);
+    if (!live.empty() && path_exists(live) &&
+        std::filesystem::last_write_time(source) == std::filesystem::last_write_time(live) &&
+        !same_save_files(destination, live)) {
+        copy_directory_time(destination, source);
+    } else {
+        copy_directory_time(source, destination);
+    }
     for (const char* suffix : {".param", ".blocks"}) {
         if (plain_type(source + suffix) != std::filesystem::file_type::not_found) {
             copy_file_step("transaction.copy", source + suffix, destination + suffix);
@@ -1119,7 +1126,7 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
             require_plain_paths(dirName, {SAVE_DIR});
             const std::string staging = publication.path + "/prepared/" + dirName;
             make_directories(staging);
-            copy_transaction_save(mount->data_path(), staging + "/next");
+            copy_transaction_save(mount->data_path(), staging + "/next", mount->real_path);
             saves.push_back(mount->real_path);
         }
         publish_prepared(publication, saves);
@@ -1259,8 +1266,8 @@ static bool same_file_bytes(const std::filesystem::path& left, const std::filesy
     return leftFile.eof() && rightFile.eof();
 }
 
-static bool same_backup_copy(const std::string& left, const std::string& right) {
-    if (tree_sizes(left) != tree_sizes(right) || !same_file_bytes(param_path(left), param_path(right))) {
+static bool same_save_files(const std::string& left, const std::string& right) {
+    if (tree_sizes(left) != tree_sizes(right)) {
         return false;
     }
     std::error_code error;
@@ -1276,7 +1283,11 @@ static bool same_backup_copy(const std::string& left, const std::string& right) 
             return false;
         }
     }
-    if (error) {
+    return !error;
+}
+
+static bool same_backup_copy(const std::string& left, const std::string& right) {
+    if (!same_save_files(left, right) || !same_file_bytes(param_path(left), param_path(right))) {
         return false;
     }
     std::error_code leftError;

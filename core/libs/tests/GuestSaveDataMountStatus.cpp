@@ -1094,7 +1094,7 @@ void CheckTransactionSaveTime() {
     constexpr std::int64_t original = 1700000000;
     SetDirectoryTime(live, original);
     SetDirectoryTime("_sd/time-new", original + 3600);
-    const auto checkNewest = [](const char* expected, std::int64_t time, const char* step) {
+    const auto newestTime = [](const char* expected, const char* step) {
         SceSaveDataDirName pattern{"time-%"};
         SaveDataDirNameSearchCond cond{};
         cond.user_id = 7;
@@ -1108,9 +1108,10 @@ void CheckTransactionSaveTime() {
         result.dir_names_num = 1;
         result.params = &param;
         Check(sceSaveDataDirNameSearch2(&cond, &result) == 0 && result.hit_num == 2 && result.set_num == 1 &&
-              std::strcmp(found.data, expected) == 0 && param.mtime == time, step);
+              std::strcmp(found.data, expected) == 0, step);
+        return param.mtime;
     };
-    checkNewest("time-new", original + 3600, "find the newer save before prepare");
+    Check(newestTime("time-new", "find the newer save before prepare") == original + 3600, "initial time");
     SaveDataMountResult mounted{};
     Check(MountSave(&name, MountReadWrite, &mounted), "mount the older save");
     SaveDataPrepareParam prepare{};
@@ -1122,12 +1123,39 @@ void CheckTransactionSaveTime() {
     SaveDataCommitParam commit{};
     commit.resource = prepare.resource;
     Check(sceSaveDataCommit(&commit) == 0, "commit without changing the save");
-    checkNewest("time-new", original + 3600, "an unchanged commit must not move the older save to the front");
+    Check(newestTime("time-new", "an unchanged commit must not move the older save to the front") == original + 3600,
+          "keep the newer save time");
     const auto working = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(working / "data", "original");
+    Check(sceSaveDataCommit(&commit) == 0, "commit identical bytes");
+    Check(newestTime("time-new", "rewriting identical bytes must preserve save order") == original + 3600,
+          "keep the newer save time after an identical write");
+    WriteText(working / "data", "modified");
+    Check(sceSaveDataCommit(&commit) == 0 && ReadText(live / "data") == "modified", "publish a same-size overwrite");
+    const auto overwritten = newestTime("time-old", "overwriting a file must move the edited save to the front");
+    Check(overwritten > original + 3600, "an overwrite must advance the fallback save time");
+    Check(sceSaveDataGetParam(&mounted.mount_point, 5, &prepared, sizeof(prepared), nullptr) == 0 &&
+          prepared == overwritten, "the mounted save and the published save must report the same time");
+    Check(sceSaveDataCommit(&commit) == 0, "commit again without editing");
+    Check(newestTime("time-old", "keep the overwritten save first") == overwritten, "keep the time of the overwrite");
     WriteText(working / "extra", "new data");
     SetDirectoryTime(working, original + 7200);
     Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "unmount the edited save");
-    checkNewest("time-old", original + 7200, "unmount must publish the edited directory time");
+    Check(newestTime("time-old", "find the edited save after unmount") == original + 7200,
+          "unmount must publish the edited directory time");
+    Check(MountSave(&name, MountReadWrite, &mounted) && sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0,
+          "prepare the save again with a parameter file");
+    const std::int64_t unset = 0;
+    Check(sceSaveDataSetParam(&mounted.mount_point, 5, &unset, sizeof(unset)) == 0, "clear the stored time");
+    WriteText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "data", "restored");
+    Check(sceSaveDataCommit(&commit) == 0, "commit the overwrite with a zero parameter time");
+    Check(newestTime("time-old", "find the save with a zero parameter time") > original + 7200,
+          "zero parameter time must also use the updated directory time");
+    Check(sceSaveDataSetParam(&mounted.mount_point, 5, &original, sizeof(original)) == 0, "set an explicit save time");
+    WriteText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "data", "explicit");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "publish the overwrite with an explicit time");
+    Check(newestTime("time-new", "an explicit save time must take precedence") == original + 3600,
+          "keep the other save first when the stored time is older");
     Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "release the save time transaction");
 }
 
