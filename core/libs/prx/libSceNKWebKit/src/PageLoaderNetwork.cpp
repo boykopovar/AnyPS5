@@ -367,6 +367,7 @@ void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uin
 }
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
+    if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.isComplete = !error;
     if (provisionalLoad == load) {
         if (error) return webPageEndProvisionalLoad(*error, true);
