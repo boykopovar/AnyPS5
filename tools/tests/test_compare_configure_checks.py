@@ -76,9 +76,11 @@ class Tests(unittest.TestCase):
     def test_compare_equals_names(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
         prefix = "P" * 65
-        for name, help_lines in (("=PROBE", "//Test =PROBE"), (f"{prefix} =2", f"//Test {prefix}\n// =2")):
+        for name, help_lines in (("=PROBE", "//Test =PROBE"), (f"{prefix} =2", f"//Test {prefix}\n// =2"),
+                                 ('"A"=PROBE', '//Test "A"=PROBE'), ('FOO":bar=2', '//Test FOO":bar=2')):
             with self.subTest(name=name):
-                entry = f"{help_lines}\n{name}:INTERNAL="
+                key = f'"{name}"' if ":" in name else name
+                entry = f"{help_lines}\n{key}:INTERNAL="
                 baseline.write_text(entry + "TRUE\n", encoding="utf-8")
                 candidate.write_text(entry + "FALSE\n", encoding="utf-8")
                 result = self.run_tool(baseline, candidate)

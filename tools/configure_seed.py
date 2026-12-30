@@ -16,6 +16,37 @@ QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
 QUOTED_UNTYPED_ENTRY = re.compile(r'^"([^":]*)"=')
 
 
+def cache_entry(line, help_text, found):
+    if help_text.startswith("Test "):
+        name = help_text[5:]
+        key = f'"{name}"' if ":" in name or name.startswith("//") else name
+        prefix = key + ":INTERNAL="
+        if line.startswith(prefix):
+            return name, "INTERNAL", line[len(prefix):]
+
+    if line.startswith('"'):
+        key, _, tail = line.rpartition('":')
+        if key:
+            key = key[1:]
+        else:
+            key, _, tail = line.partition(":")
+        if key in found and "=" in tail:
+            kind, _, value = tail.partition("=")
+            return key, kind, value
+        if untyped := QUOTED_UNTYPED_ENTRY.match(line):
+            return untyped[1], None, ""
+        if quoted := QUOTED_ENTRY.match(line):
+            return quoted.groups() if len(QUOTED_DELIMITER.findall(line)) <= 1 else None
+
+    if match := ENTRY.match(line):
+        name, kind, value = match.groups()
+        if kind is None and help_text and not help_text.startswith("Test "):
+            key, _, tail = line.partition(":")
+            if tail.startswith("INTERNAL="):
+                return key, "INTERNAL", tail.removeprefix("INTERNAL=")
+        return name, kind, value
+
+
 def checks(cache, *, for_seed=True):
     cache = Path(cache)
     if not stat.S_ISREG(cache.stat().st_mode):
@@ -33,22 +64,11 @@ def checks(cache, *, for_seed=True):
             if line.startswith("//"):
                 doc.append(line)
                 continue
-            if untyped := QUOTED_UNTYPED_ENTRY.match(line):
-                found.pop(untyped[1], None)
-                doc = []
-                continue
-            quoted = QUOTED_ENTRY.match(line)
-            match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)
-            if match:
-                name, kind, value = match.groups()
-                help_text = ""
-                if doc and CHECK.match(doc[0]):
-                    help_text = "".join("\n" + part[4:] if part.startswith("//\\n") else part[2:] for part in doc)
-                if kind is None and help_text:
-                    key, _, tail = line.partition(":")
-                    matches_help = not help_text.startswith("Test ") or help_text == f"Test {key}"
-                    if matches_help and tail.startswith("INTERNAL="):
-                        name, kind, value = key, "INTERNAL", tail.removeprefix("INTERNAL=")
+            help_text = ""
+            if doc and CHECK.match(doc[0]):
+                help_text = "".join("\n" + part[4:] if part.startswith("//\\n") else part[2:] for part in doc)
+            if entry := cache_entry(line, help_text, found):
+                name, kind, value = entry
                 if kind == "INTERNAL" and help_text:
                     value = value.rstrip(" \t\r") or value
                     if len(value) >= 2 and value[0] == value[-1] == "'":

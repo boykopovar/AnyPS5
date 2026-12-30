@@ -453,9 +453,9 @@ class ConfigureSeedTests(ConfigureSeedProject):
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
     def test_equals_names_round_trip(self):
         prefix = "P" * 65
-        names = ("=PROBE", "=", "==PROBE", f"{prefix} =2")
+        names = ("=PROBE", "=", "==PROBE", f"{prefix} =2", '"A"=PROBE', 'FOO":bar=2', 'BAR":TYPE=value')
         initial = self.root / "equals.cmake"
-        initial.write_text("".join(f'set("{name}" TRUE CACHE INTERNAL "Test {name}")\n' for name in names),
+        initial.write_text("".join(f'set([[{name}]] TRUE CACHE INTERNAL [[Test {name}]])\n' for name in names),
                            encoding="utf-8")
         self.configure_cache_only("equals", "-C", str(initial))
         cache = self.root / "equals" / "CMakeCache.txt"
@@ -640,6 +640,7 @@ class ChecksParsingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"
             for later in ("//User option\nHAVE_EXAMPLE:BOOL=OFF\n",
+                          '//Test HAVE_EXAMPLE\n"HAVE_EXAMPLE"=manual:INTERNAL=1\n',
                           "//Manual entry\nHAVE_EXAMPLE:INTERNAL=manual\n",
                           "HAVE_EXAMPLE=manual\n",
                           '"HAVE_EXAMPLE"=manual\n',
@@ -822,6 +823,19 @@ class ChecksParsingTests(unittest.TestCase):
                 "MINI_TEXT:CHECK": ('path":mode=1', "Test MINI_TEXT"),
                 'MINI_"X":COLON': ("0", "Test MINI_COLON_QUOTE"),
             })
+            entry = '//Test FOO\nFOO:INTERNAL=1\n//Test FOO":bar=2\n"FOO":bar=2":INTERNAL=TRUE\n'
+            cache.write_text(entry, encoding="utf-8")
+            self.assertEqual(configure_seed.checks(cache), {
+                "FOO": ("1", "Test FOO"),
+                'FOO":bar=2': ("TRUE", 'Test FOO":bar=2'),
+            })
+            for kind in ("bool", "", "STRING"):
+                with self.subTest(kind=kind):
+                    cache.write_text(entry + f'"FOO":bar=2":{kind}=0\n', encoding="utf-8")
+                    self.assertEqual(configure_seed.checks(cache), {"FOO": ("1", "Test FOO")})
+            cache.write_text('//Test A\nA:INTERNAL=1\n//Test "A"=PROBE\n"A"=PROBE:INTERNAL=TRUE\n'
+                             '"A"=PROBE:BOOL=OFF\n', encoding="utf-8")
+            self.assertEqual(configure_seed.checks(cache), {"A": ("1", "Test A")})
 
     def test_checks_reads_cache_with_utf8_bom(self):
         with tempfile.TemporaryDirectory() as directory:
