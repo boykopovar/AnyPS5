@@ -212,10 +212,10 @@ unsigned Ownership(const StringImpl& impl) {
 }
 
 StringDestroyFunction RequiredDestroy(const StringImpl& impl) {
-    if (impl.hashAndFlags & Jsc::WtfAbi::StringImplFlagAtom) throw std::logic_error("WTF::StringImpl::destroy: atom strings are not modeled");
-    if (!(impl.hashAndFlags & Jsc::WtfAbi::StringImplFlagSymbol) && Ownership(impl) != OwnershipExternal) return nullptr;
+    constexpr unsigned listedKinds = Jsc::WtfAbi::StringImplFlagAtom | Jsc::WtfAbi::StringImplFlagSymbol;
+    if (!(impl.hashAndFlags & listedKinds) && Ownership(impl) != OwnershipExternal) return nullptr;
     const StringDestroyFunction destroy = registeredStringDestroy.load(std::memory_order_acquire);
-    if (!destroy) throw std::logic_error("WTF::StringImpl::destroy: symbol and external-buffer strings require libSceNKWebKit");
+    if (!destroy) throw std::logic_error("WTF::StringImpl::destroy: atom, symbol and external-buffer strings require libSceNKWebKit");
     return destroy;
 }
 

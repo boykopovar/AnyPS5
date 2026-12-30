@@ -531,21 +531,17 @@ CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
 
 struct HostForm {
     std::deque<curl_httppost> nodes;
-    std::unordered_set<const guest_curl_httppost*> visited;
     bool cyclic = false;
 };
 
-curl_httppost* HostFormFromGuest(const guest_curl_httppost* guest, HostForm& form) {
-    if (!guest) return nullptr;
-    if (!form.visited.insert(guest).second) {
-        form.cyclic = true;
-        return nullptr;
-    }
+guest_curl_httppost ReadFormNode(const guest_curl_httppost* guest) {
     guest_curl_httppost node;
-    if (!GuestCopyIn_nid_no_patch(&node, guest, sizeof(node))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    auto& host = form.nodes.emplace_back();
-    host.more = HostFormFromGuest(node.more, form);
-    host.next = HostFormFromGuest(node.next, form);
+    if (!GuestCopyIn_nid_no_patch(&node, guest, sizeof(node))) GuestFault_nid_no_patch(__func__);
+    return node;
+}
+
+curl_httppost HostFormNode(const guest_curl_httppost& node) {
+    curl_httppost host{};
     host.name = node.name;
     host.namelength = HostLong(node.namelength);
     host.contents = node.contents;
@@ -558,7 +554,38 @@ curl_httppost* HostFormFromGuest(const guest_curl_httppost* guest, HostForm& for
     host.showfilename = node.showfilename;
     host.userp = node.userp;
     host.contentlen = node.contentlen;
-    return &host;
+    return host;
+}
+
+curl_httppost* HostFormFromGuest(const guest_curl_httppost* guest, HostForm& form) {
+    curl_httppost* head = nullptr;
+    curl_httppost** nextLink = &head;
+    std::unordered_set<const guest_curl_httppost*> posts;
+    while (guest) {
+        if (!posts.insert(guest).second) {
+            form.cyclic = true;
+            return nullptr;
+        }
+        const auto post = ReadFormNode(guest);
+        auto& host = form.nodes.emplace_back(HostFormNode(post));
+        *nextLink = &host;
+        nextLink = &host.next;
+        curl_httppost** moreLink = &host.more;
+        std::unordered_set<const guest_curl_httppost*> files;
+        for (const auto* file = post.more; file;) {
+            if (file == guest || !files.insert(file).second) {
+                form.cyclic = true;
+                return nullptr;
+            }
+            const auto node = ReadFormNode(file);
+            auto& hostFile = form.nodes.emplace_back(HostFormNode(node));
+            *moreLink = &hostFile;
+            moreLink = &hostFile.more;
+            file = node.more;
+        }
+        guest = post.next;
+    }
+    return head;
 }
 
 struct FormGetTarget {
@@ -579,7 +606,7 @@ struct CallbackSlot {
 struct EasyContext {
     CurlSockets::Easy sockets;
     std::array<CallbackSlot, 314> slots{};
-    std::shared_ptr<const HostForm> form;
+    std::vector<CallbackSlot> formStreams;
     void* errorStream = &_Stderr_nid_postfix;
     EasyContext() {
         slots[1].data = &_Stdout_nid_postfix;
@@ -680,10 +707,17 @@ size_t Write(char* buffer, size_t size, size_t count, void* opaque) {
     return slot.data ? fwrite_nid_postfix(buffer, size, count, static_cast<FileStream*>(slot.data)) : 0;
 }
 
-size_t Read(char* buffer, size_t size, size_t count, void* opaque) {
-    auto& slot = static_cast<EasyContext*>(opaque)->slots[9];
+size_t ReadSlot(char* buffer, size_t size, size_t count, CallbackSlot& slot) {
     if (slot.function) return CallGuest<curl_read_callback>(slot, buffer, size, count, slot.data);
     return slot.data ? fread_nid_postfix(buffer, size, count, static_cast<FileStream*>(slot.data)) : CURL_READFUNC_ABORT;
+}
+
+size_t Read(char* buffer, size_t size, size_t count, void* opaque) {
+    return ReadSlot(buffer, size, count, static_cast<EasyContext*>(opaque)->slots[9]);
+}
+
+size_t ReadFormStream(char* buffer, size_t size, size_t count, void* opaque) {
+    return ReadSlot(buffer, size, count, *static_cast<CallbackSlot*>(opaque));
 }
 
 size_t Header(char* buffer, size_t size, size_t count, void* opaque) {
@@ -1017,6 +1051,17 @@ std::string HostFileName(CURLoption option, const char* name) {
     return ResolvePathError_nid_no_patch(name, host) == 0 ? host.string() : std::string{};
 }
 
+CURLcode SetPartFile(curl_mimepart* part, const char* filename) {
+    char base[1024];
+    if (!basename_r_nid_postfix(filename, base))
+        throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
+    std::filesystem::path host;
+    const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
+    const auto result = ::curl_mime_filedata(part, hostName.c_str());
+    const auto named = ::curl_mime_filename(part, base);
+    return named == CURLE_OK ? result : named;
+}
+
 CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext* context) {
     switch (option) {
     case CURLOPT_OPENSOCKETFUNCTION:
@@ -1029,23 +1074,6 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
     default: break;
     }
     switch (option) {
-    case CURLOPT_HTTPPOST: {
-        std::shared_ptr<HostForm> form;
-        curl_httppost* head = nullptr;
-        try {
-            form = std::make_shared<HostForm>();
-            head = HostFormFromGuest(static_cast<const guest_curl_httppost*>(value), *form);
-        } catch (const std::bad_alloc&) {
-            return CURLE_OUT_OF_MEMORY;
-        }
-        if (form->cyclic) return CURLE_BAD_FUNCTION_ARGUMENT;
-        for (const auto& node : form->nodes) {
-            if (node.flags & CURL_HTTPPOST_CALLBACK) NotImplemented_nid_no_patch(__func__);
-        }
-        auto result = ::curl_easy_setopt(easy, option, head);
-        if (result == CURLE_OK) context->form = std::move(form);
-        return result;
-    }
     case CURLOPT_WRITEFUNCTION: {
         auto result = ::curl_easy_setopt(easy, option, Write);
         if (result == CURLE_OK) context->slots[1].function = value;
@@ -1454,6 +1482,39 @@ char* CurlGuestGetenv_nid_no_patch(const char* variable) {
     }
 }
 #endif
+
+CURLcode Curl_getformdata(CURL* easy, curl_mimepart* form, curl_httppost* post, curl_read_callback read);
+
+CURLcode CurlFormData_nid_no_patch(CURL* easy, curl_mimepart* form, curl_httppost* post, curl_read_callback read) {
+    auto* const context = FindEasyRaw(easy);
+    if (!context) return Curl_getformdata(easy, form, post, read);
+    HostForm host;
+    std::vector<CallbackSlot> streams;
+    curl_httppost* head = nullptr;
+    try {
+        head = HostFormFromGuest(reinterpret_cast<const guest_curl_httppost*>(post), host);
+        streams.reserve(host.nodes.size());
+    } catch (const std::bad_alloc&) {
+        return CURLE_OUT_OF_MEMORY;
+    }
+    if (host.cyclic) return CURLE_BAD_FUNCTION_ARGUMENT;
+    for (auto& node : host.nodes) {
+        if (node.flags & CURL_HTTPPOST_CALLBACK)
+            node.userp = &streams.emplace_back(CallbackSlot{context->slots[9].function, node.userp});
+    }
+    context->formStreams.swap(streams);
+    return Curl_getformdata(easy, form, head, ReadFormStream);
+}
+
+CURLcode CurlFormFile_nid_no_patch(curl_mimepart* part, const char* filename) {
+    try {
+        return SetPartFile(part, filename);
+    } catch (const std::bad_alloc&) {
+        return CURLE_OUT_OF_MEMORY;
+    } catch (const std::exception&) {
+        return CURLE_READ_ERROR;
+    }
+}
 
 int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_pushheaders* headers, void* opaque) {
     auto* context = static_cast<MultiContext*>(opaque);
@@ -2181,15 +2242,9 @@ std::int32_t APS5_VABI curl_mime_filedata_nid_postfix(curl_mimepart* part, const
         if (part) ReplacePartContent(part, nullptr, nullptr);
         return result;
     }
-    char base[1024];
-    if (!basename_r_nid_postfix(filename, base))
-        throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
-    std::filesystem::path host;
-    const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
-    const auto result = ::curl_mime_filedata(part, hostName.c_str());
+    const auto result = SetPartFile(part, filename);
     ReplacePartContent(part, nullptr, nullptr);
-    const auto named = ::curl_mime_filename(part, base);
-    return named == CURLE_OK ? result : named;
+    return result;
 }
 
 std::int32_t APS5_VABI curl_multi_timeout_nid_postfix(CURLM* multi_handle, int64_t* milliseconds) {

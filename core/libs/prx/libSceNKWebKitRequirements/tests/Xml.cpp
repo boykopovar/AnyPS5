@@ -1,6 +1,11 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <libxml/parser.h>
+#include <libxml/xmlmemory.h>
+#include <libxml/xmlstring.h>
+#include <libxml/dict.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +15,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 
 namespace {
 
@@ -97,6 +107,110 @@ static void APS5_VABI SaxSerror(void* userData, NKWebKit::GuestXmlError* error) 
     (void)error;
     auto* ev = static_cast<ParserEvents*>(userData);
     if (ev) ev->errorOccurred = true;
+}
+
+template<typename TAction>
+void RequireGuestFault(TAction action, const char* exportName) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        AssertTrue(std::string(error.what()).find(exportName) != std::string::npos, "guest fault should name the export");
+        return;
+    }
+    AssertTrue(false, "expected GuestFaultError");
+}
+
+void TestGuestStringFaults() {
+    xmlInitParser_nid_postfix();
+    auto* unmapped = reinterpret_cast<const uint8_t*>(std::uintptr_t{0x10});
+    AssertTrue(xmlStrdup_nid_postfix(nullptr) == nullptr, "xmlStrdup of null is null");
+    AssertTrue(xmlStrndup_nid_postfix(nullptr, 4) == nullptr, "xmlStrndup of null is null");
+    AssertTrue(xmlStrndup_nid_postfix(reinterpret_cast<const uint8_t*>("Hello"), -1) == nullptr, "xmlStrndup of a negative length is null");
+    AssertTrue(xmlDictLookup_nid_postfix(nullptr, reinterpret_cast<const uint8_t*>("root"), 4) == nullptr, "xmlDictLookup of a null dict is null");
+    AssertTrue(xmlCreateMemoryParserCtxt_nid_postfix(nullptr, 4) == nullptr, "xmlCreateMemoryParserCtxt of a null buffer is null");
+    AssertTrue(xmlCreateMemoryParserCtxt_nid_postfix("<a/>", 0) == nullptr, "xmlCreateMemoryParserCtxt of a non-positive size is null");
+
+    const char hello[] = "Hello libxml2";
+    uint8_t* dup = xmlStrdup_nid_postfix(reinterpret_cast<const uint8_t*>(hello));
+    AssertTrue(dup != nullptr && std::strcmp(reinterpret_cast<char*>(dup), hello) == 0, "valid xmlStrdup");
+    xmlFree(dup);
+    uint8_t* ndup = xmlStrndup_nid_postfix(reinterpret_cast<const uint8_t*>(hello), 5);
+    AssertTrue(ndup != nullptr && std::strcmp(reinterpret_cast<char*>(ndup), "Hello") == 0, "valid xmlStrndup");
+    xmlFree(ndup);
+
+    xmlDictPtr dict = xmlDictCreate();
+    AssertTrue(dict != nullptr, "xmlDictCreate failed");
+    AssertTrue(xmlDictLookup_nid_postfix(dict, nullptr, 4) == nullptr, "xmlDictLookup of a null name is null");
+    const uint8_t* looked = xmlDictLookup_nid_postfix(dict, reinterpret_cast<const uint8_t*>("root"), 4);
+    AssertTrue(looked != nullptr && std::strcmp(reinterpret_cast<const char*>(looked), "root") == 0, "valid xmlDictLookup");
+    const uint8_t* lookedAll = xmlDictLookup_nid_postfix(dict, reinterpret_cast<const uint8_t*>("root"), -1);
+    AssertTrue(lookedAll != nullptr && std::strcmp(reinterpret_cast<const char*>(lookedAll), "root") == 0, "valid xmlDictLookup with computed length");
+    xmlDictFree(dict);
+
+    const char memXml[] = "<greeting>Hello Memory Parser</greeting>";
+    NKWebKit::GuestParserCtxt* ctxt = xmlCreateMemoryParserCtxt_nid_postfix(memXml, static_cast<int>(std::strlen(memXml)));
+    AssertTrue(ctxt != nullptr, "valid xmlCreateMemoryParserCtxt");
+    xmlFreeParserCtxt_nid_postfix(ctxt);
+
+    RequireGuestFault([&] { xmlStrdup_nid_postfix(unmapped); }, "xmlStrdup");
+    RequireGuestFault([&] { xmlStrndup_nid_postfix(unmapped, 4); }, "xmlStrndup");
+    dict = xmlDictCreate();
+    RequireGuestFault([&] { xmlDictLookup_nid_postfix(dict, unmapped, 4); }, "xmlDictLookup");
+    RequireGuestFault([&] { xmlDictLookup_nid_postfix(dict, unmapped, -1); }, "xmlDictLookup");
+    xmlDictFree(dict);
+    RequireGuestFault([&] { xmlCreateMemoryParserCtxt_nid_postfix(reinterpret_cast<const char*>(unmapped), 4); },
+        "xmlCreateMemoryParserCtxt");
+
+    {
+        GuardedBuffer readOnly;
+        std::memcpy(readOnly.Front<char>(), hello, sizeof(hello));
+        readOnly.ReadOnly();
+        uint8_t* copied = xmlStrdup_nid_postfix(readOnly.Front<uint8_t>());
+        AssertTrue(copied != nullptr && std::strcmp(reinterpret_cast<char*>(copied), hello) == 0, "read-only xmlStrdup");
+        xmlFree(copied);
+        uint8_t* partial = xmlStrndup_nid_postfix(readOnly.Front<uint8_t>(), 5);
+        AssertTrue(partial != nullptr && std::strcmp(reinterpret_cast<char*>(partial), "Hello") == 0, "read-only xmlStrndup");
+        xmlFree(partial);
+        dict = xmlDictCreate();
+        const uint8_t* fromReadOnly = xmlDictLookup_nid_postfix(dict, readOnly.Front<uint8_t>(), 5);
+        AssertTrue(fromReadOnly != nullptr && std::strcmp(reinterpret_cast<const char*>(fromReadOnly), "Hello") == 0, "read-only xmlDictLookup");
+        xmlDictFree(dict);
+        NKWebKit::GuestParserCtxt* fromBuffer = xmlCreateMemoryParserCtxt_nid_postfix(readOnly.Front<char>(), 5);
+        AssertTrue(fromBuffer != nullptr, "read-only xmlCreateMemoryParserCtxt");
+        xmlFreeParserCtxt_nid_postfix(fromBuffer);
+    }
+
+    {
+        GuardedBuffer crossing;
+        crossing.ReadableAfter();
+        char* place = crossing.At<char>(sizeof(hello));
+        std::memcpy(place, hello, sizeof(hello));
+        uint8_t* copied = xmlStrdup_nid_postfix(reinterpret_cast<const uint8_t*>(place));
+        AssertTrue(copied != nullptr && std::strcmp(reinterpret_cast<char*>(copied), hello) == 0, "page-straddling xmlStrdup");
+        xmlFree(copied);
+        uint8_t* partial = xmlStrndup_nid_postfix(reinterpret_cast<const uint8_t*>(place), 5);
+        AssertTrue(partial != nullptr && std::strcmp(reinterpret_cast<char*>(partial), "Hello") == 0, "page-straddling xmlStrndup");
+        xmlFree(partial);
+        dict = xmlDictCreate();
+        const uint8_t* fromCrossing = xmlDictLookup_nid_postfix(dict, reinterpret_cast<const uint8_t*>(place), -1);
+        AssertTrue(fromCrossing != nullptr && std::strcmp(reinterpret_cast<const char*>(fromCrossing), hello) == 0, "page-straddling xmlDictLookup");
+        xmlDictFree(dict);
+        NKWebKit::GuestParserCtxt* fromBuffer = xmlCreateMemoryParserCtxt_nid_postfix(place, static_cast<int>(sizeof(hello) - 1));
+        AssertTrue(fromBuffer != nullptr, "page-straddling xmlCreateMemoryParserCtxt");
+        xmlFreeParserCtxt_nid_postfix(fromBuffer);
+    }
+    {
+        GuardedBuffer truncated;
+        char* place = truncated.At<char>(4);
+        std::memcpy(place, "abcd", 4);
+        RequireGuestFault([&] { xmlStrdup_nid_postfix(reinterpret_cast<const uint8_t*>(place)); }, "xmlStrdup");
+        RequireGuestFault([&] { xmlStrndup_nid_postfix(reinterpret_cast<const uint8_t*>(place), 8); }, "xmlStrndup");
+        dict = xmlDictCreate();
+        RequireGuestFault([&] { xmlDictLookup_nid_postfix(dict, reinterpret_cast<const uint8_t*>(place), -1); }, "xmlDictLookup");
+        RequireGuestFault([&] { xmlDictLookup_nid_postfix(dict, reinterpret_cast<const uint8_t*>(place), 8); }, "xmlDictLookup");
+        xmlDictFree(dict);
+        RequireGuestFault([&] { xmlCreateMemoryParserCtxt_nid_postfix(place, 8); }, "xmlCreateMemoryParserCtxt");
+    }
 }
 
 void TestBasicStringsAndDict() {
@@ -744,6 +858,7 @@ bool TestCallbackContext() {
 
 int main() {
     if (!TestCallbackContext()) return 1;
+    TestGuestStringFaults();
     TestBasicStringsAndDict();
     TestPushParserChunks();
     TestSaxDeclarations();

@@ -1,7 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "Recompiler.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include "Optimization/TessellationLowering.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
@@ -10,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -33,6 +37,8 @@ alignas(256) constexpr std::array<std::uint32_t, 26> GcnLocal{
     0x100c08ff, 0x3f4ccccd, 0x060c0cff, 0xbf4ccccd, 0x340e0284, 0xd8340000, 0x00000507, 0xd8340004,
     0x00000607, 0xbf810000,
 };
+
+alignas(256) std::array<std::uint32_t, 2> GcnFetch{0x7e280300u, 0xbe802000u};
 
 alignas(256) constexpr std::array<std::uint32_t, 32> GcnHullOffChip{
     0xbefc03c1, 0xd2900002, 0x02151101, 0xd2900003, 0x02210101, 0x34080484, 0xd2860005, 0x04116103,
@@ -243,6 +249,32 @@ std::string PixelText(const std::array<std::uint8_t, 4>& pixel) {
     return text;
 }
 
+void RequireLinkedFetch(const ShaderRecompiler::SpirvTarget& target) {
+    using namespace AgcDriver::DriverDetail;
+    std::vector<std::uint32_t> code{0xbe802100u};
+    code.insert(code.end(), GcnLocal.begin(), GcnLocal.end());
+    const auto fetch = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(GcnFetch.data()));
+    const std::array<std::uint32_t, 2> users{static_cast<std::uint32_t>(fetch), static_cast<std::uint32_t>(fetch >> 32u)};
+    const ShaderSnapshot snapshot{reinterpret_cast<std::uintptr_t>(GcnLocal.data()), 0, 0, {code.begin(), code.end()}, {}};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Local, snapshot.codeAddress, snapshot.code, 0, {}},
+        {64, 0u, users, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, {}},
+        target,
+        ShaderRecompiler::BindingLayout{0, 0, 0, AgcDriver::Graphics::PipelinePushSlotBytes},
+        ShaderRecompiler::GraphicsCompileContext{0u, {}, std::nullopt, Patches(false), {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1}}
+    };
+    request.useCache = false;
+    std::shared_ptr<const PreparedShaderState::UserDataLink> first;
+    const auto invocation = InvocationFor(snapshot, 0, request, false, &first);
+    Require(first != nullptr && first->callees == std::vector<std::uint64_t>{fetch} && first->dependencies.size() == 1u && std::ranges::equal(first->dependencies.front()->words, GcnFetch), "a GCN local program was not linked with the fetch shader its user data points at");
+    ShaderRecompiler::SrtRuntime runtime{};
+    runtime.userData = users;
+    Require(!invocation.Materialize(*invocation.Capture(runtime))->spirv.empty(), "a GCN local program that calls a fetch shader was not compiled");
+    std::shared_ptr<const PreparedShaderState::UserDataLink> second;
+    static_cast<void>(InvocationFor(snapshot, 0, request, false, &second));
+    Require(second != nullptr && second->linked == first->linked && second->dependencies == first->dependencies, "a second draw of a GCN local program did not reuse the fetch shader link and its checked block");
+}
+
 std::uint32_t Column(std::uint32_t patch, float offset) {
     return static_cast<std::uint32_t>((-0.9f + 0.6f * static_cast<float>(patch) + offset + 1.0f) * 0.5f * Width);
 }
@@ -400,6 +432,7 @@ int main() {
             return VulkanTestSkipped;
         }
         ShaderRecompiler::SetGcnGuestShaders(true);
+        RequireLinkedFetch(target);
         RequirePatches(*device, GcnHullOffChip, GcnDomainOffChip, false, "GCN off-chip LS-HS-VS draw");
         RequirePatches(*device, GcnHullOnChip, GcnDomainOnChip, true, "GCN on-chip LS-HS-VS draw");
         ExpectRefusal(target, ShaderStage::TessellationControl, GcnHullOnChipLds, "keeps its outputs on chip");
