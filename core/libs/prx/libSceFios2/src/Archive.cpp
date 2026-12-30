@@ -529,36 +529,34 @@ std::int64_t ArchiveReadFile(const ArchiveFile& file, void* destination, std::ui
 bool ArchiveListDirectory(const std::string& path, std::vector<std::string>& outNames) {
     const std::string clean = CleanPath(path);
     const auto archives = SnapshotArchives();
-    bool matched = false;
+    bool archiveDirectory = false;
     std::unordered_set<std::string> seenNames;
     for (const std::string& existing : outNames) seenNames.insert(existing);
     for (std::size_t i = 0; i < archives.size(); ++i) {
         const auto& archive = archives[i];
-        std::string rel;
-        if (!MatchMountPrefix(archive->mountPath, clean, rel)) continue;
-        const std::string key = archive->KeyFor(rel);
-        if (archive->pathToEntry.count(key) != 0) break;
-        if (archive->directorySet.count(key) == 0) continue;
-        matched = true;
-        const auto it = archive->directories.find(key);
-        if (it == archive->directories.end()) continue;
-        for (const std::string& name : it->second.names) {
-            bool shadowed = false;
+        const auto addName = [&](const std::string& name) {
             for (std::size_t j = 0; j < i; ++j) {
                 std::string earlierRel;
                 if (!MatchMountPrefix(archives[j]->mountPath, clean, earlierRel)) continue;
                 const std::string earlierChildKey = archives[j]->KeyFor(earlierRel.empty() ? name : (earlierRel + "/" + name));
-                if (archives[j]->pathToEntry.count(earlierChildKey) != 0 || archives[j]->directorySet.count(earlierChildKey) != 0) {
-                    shadowed = true;
-                    break;
-                }
+                if (archives[j]->pathToEntry.count(earlierChildKey) != 0 || archives[j]->directorySet.count(earlierChildKey) != 0) return;
             }
-            if (!shadowed && seenNames.insert(name).second) {
-                outNames.push_back(name);
-            }
+            if (seenNames.insert(name).second) outNames.push_back(name);
+        };
+        std::string rel;
+        if (!MatchMountPrefix(archive->mountPath, clean, rel)) {
+            if (MatchMountPrefix(clean, archive->mountPath, rel) && rel.find('/') == std::string::npos) addName(rel);
+            continue;
         }
+        const std::string key = archive->KeyFor(rel);
+        if (archive->pathToEntry.count(key) != 0) break;
+        if (archive->directorySet.count(key) == 0) continue;
+        archiveDirectory = true;
+        const auto it = archive->directories.find(key);
+        if (it == archive->directories.end()) continue;
+        for (const std::string& name : it->second.names) addName(name);
     }
-    return matched;
+    return archiveDirectory;
 }
 
 } // namespace Fios
