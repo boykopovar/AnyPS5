@@ -886,6 +886,12 @@ class ProgressHistoryTests(unittest.TestCase):
             with self.subTest(chart=draw.__name__):
                 self.assertEqual([label for _, label in self.axis_text(draw(self.calendar_points(400)))], months)
 
+    def test_sparse_daily_bars_distinguish_the_same_date_in_different_years(self):
+        dates = ("2026-12-05", "2027-01-05", "2027-02-05", "2028-01-05")
+        points = [{**point, "date": day} for point, day in zip(self.calendar_points(len(dates)), dates)]
+        labels = [label for _, label in self.axis_text(progress_history.daily(points))]
+        self.assertEqual(labels, ["Jan 5 2027", "Feb 5", "Jan 5 2028"])
+
     def test_axis_labels_keep_clear_of_each_other(self):
         dejavu_width = {len("May"): 22.7, len("May 1"): 33.2, len("May 27"): 40.2, len("May 2036"): 54.2}
         for days in (15, 100, 134, 150, 365, 400, 900):
