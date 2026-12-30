@@ -113,15 +113,6 @@ private:
     std::size_t pageSize = 0;
 };
 
-bool LaunchAppThrows(const char* titleId, const char* const* arguments, const void* param) {
-    try {
-        static_cast<void>(sceSystemServiceLaunchApp(titleId, arguments, param));
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 }
 
 namespace {
@@ -632,18 +623,6 @@ int main(int argc, char** argv) {
     browserUri += 'a';
     Require(sceSystemServiceLaunchWebBrowser(browserUri.c_str()) == static_cast<int>(0x80a10007));
     TestLncUtilLaunchApp();
-    constexpr int gameProcess = static_cast<int>(0x8094000fu);
-    Require(sceSystemServiceLaunchApp("PPSA99109", nullptr, nullptr) == gameProcess);
-    Require(LaunchAppThrows(nullptr, nullptr, nullptr));
-    for (const char* malformed : {"", "PPSA9910", "PPSA991090"}) Require(LaunchAppThrows(malformed, nullptr, nullptr));
-    const char* launchArguments[] = {"--backup", nullptr};
-    unsigned char launchParam[0x20];
-    std::memset(launchParam, 0x5a, sizeof(launchParam));
-    errno = 71;
-    Require(sceSystemServiceLaunchApp("PPSA99110", launchArguments, launchParam) == gameProcess);
-    Require(errno == 71);
-    for (unsigned char byte : launchParam) Require(byte == 0x5a);
-    Require(std::strcmp(launchArguments[0], "--backup") == 0 && launchArguments[1] == nullptr);
     const char* childArguments[] = {"/app0/child.bin", nullptr};
     unsigned char processParam[0x90];
     std::memset(processParam, 0x5a, sizeof(processParam));

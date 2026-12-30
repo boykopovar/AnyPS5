@@ -115,6 +115,20 @@ if(BUILD_TESTING)
         set_property(TEST guest_system_service APPEND PROPERTY ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(guest_system_service_launch_app_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServiceLaunchApp.cpp)
+    target_include_directories(guest_system_service_launch_app_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_system_service_launch_app_tests PRIVATE libSceSystemService libkernel libc)
+    configure_windows_unwind(guest_system_service_launch_app_tests)
+    set(launchAppRun ${CMAKE_CURRENT_BINARY_DIR}/guest_system_service_launch_app)
+    file(MAKE_DIRECTORY ${launchAppRun}/app0/sce_sys)
+    file(WRITE ${launchAppRun}/app0/sce_sys/param.json
+        "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}")
+    add_test(NAME guest_system_service_launch_app COMMAND guest_system_service_launch_app_tests WORKING_DIRECTORY ${launchAppRun})
+    set_tests_properties(guest_system_service_launch_app PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_system_service_launch_app PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test(NAME guest_system_service_abnormal_termination_without_info COMMAND ${CMAKE_COMMAND}
         -DEXECUTABLE=$<TARGET_FILE:guest_system_service_tests> -P ${LIBS_INCLUDE_DIR}/tests/SystemServiceAbnormalTermination.cmake)
     set_tests_properties(guest_system_service_abnormal_termination_without_info PROPERTIES TIMEOUT 30)

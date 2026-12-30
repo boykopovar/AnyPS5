@@ -11,6 +11,7 @@
 #include <atomic>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -228,6 +229,40 @@ bool CopyLoadExecArguments(const char* const* arguments, std::vector<std::string
     for (const auto& value : values) pointers.push_back(value.c_str());
     pointers.push_back(nullptr);
     return true;
+}
+
+constexpr std::size_t LaunchAppArgumentLimit = 0x1000;
+constexpr std::size_t LaunchAppContextSize = 0x20;
+
+void ValidateLaunchAppArguments(const char* const* arguments) {
+    if (arguments == nullptr) return;
+    for (std::size_t index = 0;; ++index) {
+        const int vectorErrno = errno;
+        const char* guest = nullptr;
+        const bool copied = GuestCopyIn_nid_no_patch(&guest, arguments + index, sizeof(guest));
+        errno = vectorErrno;
+        if (!copied) throw std::runtime_error("sceSystemServiceLaunchApp: unreadable argument vector");
+        if (guest == nullptr) return;
+        std::string value;
+        const int stringErrno = errno;
+        const int error = CopyGuestString_nid_no_patch(guest, LaunchAppArgumentLimit, value);
+        errno = stringErrno;
+        if (error == 12) throw std::bad_alloc();
+        if (error == 14) throw std::runtime_error("sceSystemServiceLaunchApp: unreadable argument string");
+        if (error != 0) throw std::runtime_error("sceSystemServiceLaunchApp: argument string longer than 0x1000 bytes");
+    }
+}
+
+void ValidateLaunchAppContext(const void* param) {
+    if (param == nullptr) return;
+    std::uint8_t context[LaunchAppContextSize]{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(context, param, sizeof(context));
+    errno = savedErrno;
+    if (!copied) throw std::runtime_error("sceSystemServiceLaunchApp: unreadable launch context");
+    std::uint32_t size = 0;
+    std::memcpy(&size, context, sizeof(size));
+    if (size != LaunchAppContextSize) throw std::runtime_error("sceSystemServiceLaunchApp: launch context size other than 0x20");
 }
 
 std::string RunningTitleId() {
@@ -745,10 +780,19 @@ extern "C" void SystemServiceSetUrlHandlers_nid_no_patch(IUrlLauncher* launcher,
 }
 
 int APS5_VABI sceSystemServiceLaunchApp(const char* titleId, const char* const* arguments, const void* param) {
- (void)arguments;
- (void)param;
- std::string localTitle;
- if (!ReadTitleId(titleId, &localTitle)) NotImplemented_nid_no_patch("sceSystemServiceLaunchApp: malformed title ID");
+ const int savedErrno = errno;
+ try {
+  std::string localTitle;
+  if (!ReadTitleId(titleId, &localTitle)) throw std::runtime_error("sceSystemServiceLaunchApp: null, unreadable or malformed title ID");
+  ValidateLaunchAppArguments(arguments);
+  ValidateLaunchAppContext(param);
+  const std::string runningTitle = RunningTitleId();
+  if (runningTitle == localTitle) throw std::runtime_error("sceSystemServiceLaunchApp: the running title's own ID");
+ } catch (...) {
+  errno = savedErrno;
+  throw;
+ }
+ errno = savedErrno;
  return LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
