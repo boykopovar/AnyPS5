@@ -2957,6 +2957,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     state->samplerAnisotropy = true;
     state->textureCompressionBC = true;
     deviceInfo.pEnabledFeatures = &enabled;
+    if (hasExtension("VK_NVX_binary_import")) deviceExtensions.push_back("VK_NVX_binary_import");
+    if (hasExtension("VK_NVX_image_view_handle")) deviceExtensions.push_back("VK_NVX_image_view_handle");
     const char* calibratedTimestamps = !PerformanceTrace::Configured() ? nullptr : hasExtension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : hasExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ? VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : nullptr;
     if (calibratedTimestamps != nullptr) deviceExtensions.push_back(calibratedTimestamps);
     headsetExtensions = OpenXr::DeviceExtensions();
@@ -3248,6 +3250,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
         deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     }
+    deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
+    deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cacheControl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT};
     if (state->warm == CompileOnly::Warm::DryRun && options.probe && hasExtension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cacheControl};
@@ -3628,6 +3632,13 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         if (upscale.fsr) {
             state->upscaler = std::make_unique<PresentationUpscaler>(graphicsContext(), state->presentSlots.size(), upscale.sharpness);
             std::fprintf(stderr, "[present] ANYPS5_UPSCALE=fsr: FSR 1 EASU and RCAS when the window is larger than the display buffer, the normal scaler otherwise; RCAS sharpness %.2f\n", static_cast<double>(upscale.sharpness));
+        } else if (upscale.dlss) {
+            if (state->instance != VK_NULL_HANDLE && DlssUpscaler::SupportsDevice(state->instance, selected, state->device)) {
+                state->upscaler = std::make_unique<PresentationUpscaler>(graphicsContext(), state->presentSlots.size(), upscale, state->instance);
+                std::fprintf(stderr, "[present] ANYPS5_UPSCALE=dlss: NVIDIA DLSS Super Resolution when the window is larger than the display buffer, the normal scaler otherwise\n");
+            } else {
+                std::fprintf(stderr, "[present] ANYPS5_UPSCALE=dlss: NVIDIA DLSS is not supported or NGX is unavailable on this device; falling back to normal scaler\n");
+            }
         }
     }
     const auto probeCacheDirectory = StartupProbeCacheDirectory();
@@ -6662,6 +6673,10 @@ Graphics::Context VulkanDevice::graphicsContext() const {
     auto context = buildContext();
     clampDescriptorLimits(context);
     return context;
+}
+
+VkInstance VulkanDevice::Instance() const {
+    return state->instance;
 }
 
 void VulkanDevice::describeDescriptorIndexing(Graphics::Context& context) const {
