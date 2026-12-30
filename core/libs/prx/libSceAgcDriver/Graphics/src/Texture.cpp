@@ -11047,9 +11047,13 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         beneath.resize(original.size());
         GuestMemory::ReadCommitted(layerBegin(layer), std::span(beneath).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer))));
         skippedLayer[layer] = true;
-        if (!leftPending) layerGeneration[layer] = 0;
-        refreshGeneration();
     }
+    const auto loadMergedAgain = [&] {
+        for (std::uint32_t layer = 0; layer < trackedLayers && !leftPending; ++layer) {
+            if (merged[layer]) layerGeneration[layer] = 0;
+        }
+        refreshGeneration();
+    };
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
     std::transform(unsaved.begin(), unsaved.end(), merged.begin(), unsaved.begin(), std::greater<>{});
@@ -11117,6 +11121,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     if (stores.empty()) {
         reportGuest(leftToGuest);
         forgetStored();
+        loadMergedAgain();
         settle(true);
         return;
     }
@@ -11218,6 +11223,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         for (const auto& [begin, end] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (begin - descriptor.baseAddress), current.data() + (begin - descriptor.baseAddress), static_cast<std::size_t>(end - begin));
     }
     reportGuest(leftToGuest);
+    loadMergedAgain();
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
     traceKeyStore("cpu write-back", descriptor, guestBytes);
