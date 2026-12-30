@@ -37,6 +37,19 @@ int main(int count, char** arguments) {
     char role[] = "spawn-errors-child";
     char* childArguments[] = {program, role, nullptr};
     bool passed = true;
+#ifndef _WIN32
+    {
+        char loopProgram[] = "/app0/spawn-error-loop";
+        char* loopArguments[] = {loopProgram, nullptr};
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t process = Sentinel;
+        const int result = posix_spawn_nid_postfix(&process, loopProgram, nullptr, nullptr, loopArguments, nullptr);
+        if (result != 62 || process != Sentinel) {
+            std::fprintf(stderr, "Spawn program %s: expected guest error 62, observed %d (pid %d)\n", loopProgram, result, static_cast<int>(process));
+            passed = false;
+        }
+    }
+#endif
     for (auto spawn : std::array{&posix_spawn_nid_postfix, &posix_spawnp_nid_postfix}) {
         for (const auto& [path, expected] : cases) {
             PosixSpawnFileActions* actions = nullptr;
