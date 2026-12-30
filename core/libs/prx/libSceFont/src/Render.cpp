@@ -76,13 +76,7 @@ std::uint8_t* LayoutCacheBytes(FontHandleNative* font) {
     return reinterpret_cast<std::uint8_t*>(&font->cached_style) + offsetof(CachedStyle, layout_cache_bytes);
 }
 
-RenderSurfaceSystemUse* SurfaceSystemUse(FontRenderSurface* surface) {
-    return reinterpret_cast<RenderSurfaceSystemUse*>(surface->reserved_q);
-}
-
-bool SurfaceScaleFrame(FontRenderSurface* surface, const StyleStateBlock& base, StyleStateBlock& state, int& rc) {
-    if (!surface || (surface->styleFlag & 0x1) == 0) return false;
-    const FontStyleFrame* frame = SurfaceSystemUse(surface)->styleframe;
+bool SurfaceScaleFrame(const FontStyleFrame* frame, const StyleStateBlock& base, StyleStateBlock& state, int& rc) {
     if (!frame) return false;
     StyleStateBlock frameScale{};
     if ((frame->flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
@@ -93,8 +87,7 @@ bool SurfaceScaleFrame(FontRenderSurface* surface, const StyleStateBlock& base, 
         frameScale.scale_h = frame->scalePixelH;
     } else {
         if (base.scale_unit == 0) return false;
-        StyleStateBlock combined{};
-        frameScale = *ApplyStyleFrame(&base, frame, combined);
+        ApplyStyleFrameCopy(&base, *frame, frameScale);
         if (frameScale.dpi_x == base.dpi_x && frameScale.dpi_y == base.dpi_y) return false;
     }
     state = {};
@@ -187,15 +180,46 @@ int RenderGlyph(FontGlyph glyph, const FontStyleFrame* styleFrame, FontRenderer 
     if (!surface || !metrics || !result) return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     if (direction == 2) NotImplemented_nid_no_patch("sceFontGlyphRenderImageVertical");
     const FontHandle owner = generated->owner;
-    auto* font = TryGetState(owner) ? GetNativeFont(owner) : nullptr;
+    auto* font = TryGetGlyphOwner(*generated) ? GetNativeFont(owner) : nullptr;
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    if (!TryGetGlyphOwner(*generated)) {
+        ReleaseFontLock(font, fontLock);
+        return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    }
+    FontRenderSurface localSurface{};
+    if (!Font::CopyInGuest(localSurface, surface)) {
+        ReleaseFontLock(font, fontLock);
+        return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+    }
     StyleStateBlock glyphStyle{};
     glyphStyle.scale_w = generated->glyph.scale_x;
     glyphStyle.scale_h = generated->glyph.base_scale;
+    const StyleStateBlock* style = &glyphStyle;
     StyleStateBlock framed{};
-    const FontStyleFrame* surfaceFrame = SurfaceStyleFrame(surface);
-    const StyleStateBlock* style = ApplyStyleFrame(&glyphStyle, surfaceFrame ? surfaceFrame : styleFrame, framed);
+    FontStyleFrame localFrame{};
+    bool hasFrame = false;
+    if ((localSurface.styleFlag & 0x1) != 0) {
+        const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(localSurface.reserved_q);
+        if (systemUse->styleframe != nullptr) {
+            if (!ReadStyleFramePrefix(systemUse->styleframe, localFrame)) {
+                ReleaseFontLock(font, fontLock);
+                return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+            }
+            hasFrame = localFrame.magic == STYLE_FRAME_MAGIC;
+        }
+    }
+    if (!hasFrame && styleFrame != nullptr) {
+        if (!ReadStyleFramePrefix(styleFrame, localFrame)) {
+            ReleaseFontLock(font, fontLock);
+            return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
+        }
+        hasFrame = true;
+    }
+    if (hasFrame) {
+        ApplyStyleFrameCopy(&glyphStyle, localFrame, framed);
+        style = &framed;
+    }
     float yUsed = y;
     int rc = SCE_FONT_OK;
     if (direction == 0) {
@@ -209,7 +233,7 @@ int RenderGlyph(FontGlyph glyph, const FontStyleFrame* styleFrame, FontRenderer 
         direction = 1;
     }
     CachedStyleSetDirectionWord(font->cached_style, direction);
-    if (rc == SCE_FONT_OK) rc = RenderCodeWithStyle(owner, generated->codepoint, style, surface, x, yUsed, metrics, result);
+    if (rc == SCE_FONT_OK) rc = RenderCodeWithStyle(owner, generated->codepoint, style, localSurface, x, yUsed, metrics, result);
     ReleaseFontLock(font, fontLock);
     if (rc != SCE_FONT_OK) ClearRenderOutputs(metrics, result);
     return rc;
@@ -406,50 +430,76 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
         return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     }
     int preRc = SCE_FONT_OK;
+    FontRenderSurface localSurface{};
+    FontStyleFrame localFrame{};
+    bool hasFrame = false;
+    bool inputValid = !surface || Font::CopyInGuest(localSurface, surface);
+    if (inputValid && (localSurface.styleFlag & 0x1) != 0) {
+        const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(localSurface.reserved_q);
+        if (systemUse->styleframe != nullptr) {
+            if (!ReadStyleFramePrefix(systemUse->styleframe, localFrame)) {
+                inputValid = false;
+            } else {
+                hasFrame = true;
+            }
+        }
+    }
+    const FontStyleFrame* copiedFrame = hasFrame ? &localFrame : nullptr;
     StyleStateBlock frameState{};
     const bool horizontal = static_cast<std::int16_t>(font->flags) >= 0;
     float xUsed = x;
     float yUsed = y;
-    if (horizontal) {
-        float baseline = 0.0f;
-        if (!SurfaceScaleFrame(surface, font->cached_style.state, frameState, preRc)) {
-            preRc = CachedBaseline(fontHandle, font, baseline);
-        } else {
-            std::uint8_t layout[HORIZONTAL_LAYOUT_SIZE] = {};
-            if (preRc == SCE_FONT_OK) preRc = ComputeHorizontalLayout(fontHandle, &frameState, layout);
-            if (preRc == SCE_FONT_OK) {
-                baseline = LoadFloat(layout, HORIZONTAL_BASELINE);
-                SurfaceSystemUse(surface)->catchedScale = baseline;
-            }
-        }
-        yUsed = y + baseline;
-        CachedStyleSetDirectionWord(font->cached_style, 1);
-    } else {
-        float offset = 0.0f;
-        if (!SurfaceScaleFrame(surface, font->cached_style.state, frameState, preRc)) {
-            preRc = CachedColumnOffset(fontHandle, font, offset);
-        } else {
-            std::uint8_t layout[VERTICAL_LAYOUT_SIZE] = {};
-            if (preRc == SCE_FONT_OK) preRc = ComputeVerticalLayout(fontHandle, &frameState, layout);
-            if (preRc == SCE_FONT_OK) {
-                offset = LoadFloat(layout, VERTICAL_BASELINE_OFFSET_X);
-                SurfaceSystemUse(surface)->catchedScale = offset;
+    if (inputValid) {
+        auto* cachedScalePtr = reinterpret_cast<std::uint8_t*>(surface) + offsetof(FontRenderSurface, reserved_q) + offsetof(RenderSurfaceSystemUse, catchedScale);
+        if (horizontal) {
+            float baseline = 0.0f;
+            if (!SurfaceScaleFrame(copiedFrame, font->cached_style.state, frameState, preRc)) {
+                preRc = CachedBaseline(fontHandle, font, baseline);
             } else {
-                preRc = CachedColumnOffset(fontHandle, font, offset);
+                std::uint8_t layout[HORIZONTAL_LAYOUT_SIZE] = {};
+                if (preRc == SCE_FONT_OK) preRc = ComputeHorizontalLayout(fontHandle, &frameState, layout);
+                if (preRc == SCE_FONT_OK) {
+                    baseline = LoadFloat(layout, HORIZONTAL_BASELINE);
+                    if (!GuestCopyOut_nid_no_patch(cachedScalePtr, &baseline, sizeof(baseline))) preRc = SCE_FONT_ERROR_INVALID_PARAMETER;
+                }
             }
+            yUsed = y + baseline;
+            CachedStyleSetDirectionWord(font->cached_style, 1);
+        } else {
+            float offset = 0.0f;
+            if (!SurfaceScaleFrame(copiedFrame, font->cached_style.state, frameState, preRc)) {
+                preRc = CachedColumnOffset(fontHandle, font, offset);
+            } else {
+                std::uint8_t layout[VERTICAL_LAYOUT_SIZE] = {};
+                if (preRc == SCE_FONT_OK) preRc = ComputeVerticalLayout(fontHandle, &frameState, layout);
+                if (preRc == SCE_FONT_OK) {
+                    offset = LoadFloat(layout, VERTICAL_BASELINE_OFFSET_X);
+                    if (!GuestCopyOut_nid_no_patch(cachedScalePtr, &offset, sizeof(offset))) preRc = SCE_FONT_ERROR_INVALID_PARAMETER;
+                } else {
+                    preRc = CachedColumnOffset(fontHandle, font, offset);
+                }
+            }
+            xUsed = x + offset;
+            CachedStyleSetDirectionWord(font->cached_style, 2);
         }
-        xUsed = x + offset;
-        CachedStyleSetDirectionWord(font->cached_style, 2);
     }
     int rc;
     if (code == 0) {
         rc = SCE_FONT_ERROR_NO_SUPPORT_CODE;
-    } else if (!surface || !metrics || !result) {
+    } else if (!inputValid || !surface || !metrics || !result) {
         rc = SCE_FONT_ERROR_INVALID_PARAMETER;
     } else if (preRc != SCE_FONT_OK) {
         rc = preRc;
+    } else if (!font->renderer) {
+        rc = SCE_FONT_ERROR_NOT_BOUND_RENDERER;
     } else {
-        rc = RenderCharGlyphImageCore(fontHandle, code, surface, xUsed, yUsed, metrics, result);
+        const StyleStateBlock* style = &font->cached_style.state;
+        StyleStateBlock surfaceStyle{};
+        if (hasFrame && localFrame.magic == STYLE_FRAME_MAGIC) {
+            ApplyStyleFrameCopy(&font->cached_style.state, localFrame, surfaceStyle);
+            style = &surfaceStyle;
+        }
+        rc = RenderCodeWithStyle(fontHandle, code, style, localSurface, xUsed, yUsed, metrics, result);
     }
     ReleaseFontLock(font, fontLock);
     if (rc != SCE_FONT_OK) ClearRenderOutputs(metrics, result);
@@ -586,7 +636,8 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     if (!pGlyph || !Font::CopyOutGuest(pGlyph, FontGlyph{})) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!fontHandle) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     if (code == 0) return SCE_FONT_ERROR_NO_SUPPORT_CODE;
-    if (!TryGetState(fontHandle)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
+    std::uint64_t ownerGeneration = 0;
+    if (!TryGetState(fontHandle, &ownerGeneration)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     FontGenerateGlyphDetail request{};
     if (detail && !Font::CopyInGuest(request, detail)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const std::uint8_t glyphForm = request.glyph_form;
@@ -604,6 +655,8 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     float scaleH = 0.0f;
     const int rc = GetCharGlyphMetrics(fontHandle, code, &metrics, false, &scaleW, &scaleH);
     if (rc != SCE_FONT_OK) return rc;
+    std::uint64_t metricsGeneration = 0;
+    if (!TryGetState(fontHandle, &metricsGeneration) || metricsGeneration != ownerGeneration) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     auto* generated = new (std::nothrow) GeneratedGlyph();
     if (!generated) return SCE_FONT_ERROR_ALLOCATION_FAILED;
     generated->codepoint = code;
@@ -621,6 +674,7 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     generated->glyph.base_scale = scaleH;
     generated->glyph.memory = glyphMemory;
     generated->owner = fontHandle;
+    generated->ownerGeneration = ownerGeneration;
     generated->outline.outline_flags = generated->glyph.flags;
     TrackGeneratedGlyph(&generated->glyph);
     if (!Font::CopyOutGuest(pGlyph, static_cast<FontGlyph>(&generated->glyph))) {

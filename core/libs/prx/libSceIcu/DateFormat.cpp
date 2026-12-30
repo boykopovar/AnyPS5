@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -188,8 +189,10 @@ std::int32_t APS5_VABI udat_format_nid_postfix(const UDateFormat* format, double
             return udat_format(format, date, out, size, position ? &field : nullptr, ec);
         });
         if (position) {
-            CopyOut(&position->beginIndex, &field.beginIndex, sizeof(field.beginIndex), caller);
-            CopyOut(&position->endIndex, &field.endIndex, sizeof(field.endIndex), caller);
+            CopyOut(reinterpret_cast<std::uint8_t*>(position) + offsetof(UFieldPosition, beginIndex), &field.beginIndex,
+                    sizeof(field.beginIndex), caller);
+            CopyOut(reinterpret_cast<std::uint8_t*>(position) + offsetof(UFieldPosition, endIndex), &field.endIndex,
+                    sizeof(field.endIndex), caller);
         }
         return length;
     });

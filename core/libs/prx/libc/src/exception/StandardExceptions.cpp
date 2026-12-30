@@ -1,3 +1,7 @@
+/* Iostream category message derived from Microsoft STL stl/inc/system_error (7581ffdf333eb8d85f5daf254687a0cc332f9336)
+ * https://github.com/microsoft/STL/blob/7581ffdf333eb8d85f5daf254687a0cc332f9336/stl/inc/system_error */
+/* Copyright (c) Microsoft Corporation.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "LibcxxRegexErrorMessage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
@@ -313,9 +317,10 @@ static const char* SceV2SyserrorMessage(int value) {
 const TypeRecord ErrorCategoryType {ClassTypeVtable + 2, "St14error_category", nullptr};
 const TypeRecord GenericCategoryType {SingleTypeVtable + 2, "St23_Generic_error_category", &ErrorCategoryType};
 const TypeRecord SystemCategoryType {SingleTypeVtable + 2, "St22_System_error_category", &ErrorCategoryType};
+const TypeRecord IostreamCategoryType {SingleTypeVtable + 2, "St24_Iostream_error_category", &GenericCategoryType};
 static void APS5_VABI CategoryDestroy_nid_no_patch(CategoryObject*) {}
 static void APS5_VABI CategoryDelete_nid_no_patch(CategoryObject*) {
-    throw std::invalid_argument("std::error_category: the generic and system category objects are not heap allocated");
+    throw std::invalid_argument("std::error_category: the category singleton is not heap allocated");
 }
 static const char* APS5_VABI GenericCategoryName_nid_no_patch(const CategoryObject*) { return "generic"; }
 static const char* APS5_VABI SystemCategoryName_nid_no_patch(const CategoryObject*) { return "system"; }
@@ -340,6 +345,12 @@ static GuestLocale::String* APS5_VABI CategoryMessage_nid_no_patch(GuestLocale::
     const char* message = GenericErrorMessage(value);
     if (!message) message = "unknown error";
     return FillMessage(result, message);
+}
+static const char* APS5_VABI IostreamCategoryName_nid_no_patch(const CategoryObject*) { return "iostream"; }
+static GuestLocale::String* APS5_VABI IostreamCategoryMessage_nid_no_patch(GuestLocale::String* result, const CategoryObject* self, int value) {
+    constexpr int IostreamStreamError = 1;
+    if (value == IostreamStreamError) return FillMessage(result, "iostream stream error");
+    return CategoryMessage_nid_no_patch(result, self, value);
 }
 static GuestLocale::String* APS5_VABI FutureCategoryMessage_nid_no_patch(GuestLocale::String* result, const CategoryObject*, int value) {
     const char* message = FutureErrorMessage(value);
@@ -366,6 +377,15 @@ const void* const GenericCategoryVtable[] {
     reinterpret_cast<const void*>(CategoryEquivalentCode_nid_no_patch)
 };
 const CategoryObject GenericCategory {GenericCategoryVtable + 2};
+const void* const IostreamCategoryVtable[] {
+    nullptr, &IostreamCategoryType,
+    reinterpret_cast<const void*>(CategoryDestroy_nid_no_patch), reinterpret_cast<const void*>(CategoryDelete_nid_no_patch),
+    reinterpret_cast<const void*>(IostreamCategoryName_nid_no_patch), reinterpret_cast<const void*>(IostreamCategoryMessage_nid_no_patch),
+    reinterpret_cast<const void*>(CategoryCondition_nid_no_patch),
+    reinterpret_cast<const void*>(CategoryEquivalentCondition_nid_no_patch),
+    reinterpret_cast<const void*>(CategoryEquivalentCode_nid_no_patch)
+};
+const CategoryObject IostreamCategory {IostreamCategoryVtable + 2};
 static ErrorCode APS5_VABI SystemCategoryCondition_nid_no_patch(const CategoryObject* self, int value) {
     return {0, value, GenericErrorMessage(value) ? &GenericCategory : self};
 }
@@ -418,6 +438,12 @@ const LibcException::CategoryObject* APS5_VABI _ZSt16generic_categoryv_nid_postf
 }
 const LibcException::CategoryObject* APS5_VABI _ZSt15system_categoryv_nid_postfix() {
     return &LibcException::SystemCategory;
+}
+const LibcException::CategoryObject* APS5_VABI IostreamCategory_nid_no_patch() {
+    return &LibcException::IostreamCategory;
+}
+const LibcException::CategoryObject* APS5_VABI _ZSt17iostream_categoryv_nid_postfix() {
+    return IostreamCategory_nid_no_patch();
 }
 GuestLocale::String* APS5_VABI _ZNKSt23_Generic_error_category7messageEi_nid_postfix(
     GuestLocale::String* result, const LibcException::CategoryObject* self, int value) {
@@ -739,6 +765,9 @@ void APS5_VABI _ZNSt8ios_base7failureC1ERKS0__nid_postfix(LibcException::SystemE
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_postfix() {
     _ZSt11_Xbad_allocv_nid_no_patch();
 }
+[[noreturn]] void APS5_VABI _ZSt17__throw_bad_allocv_nid_postfix() {
+    _ZSt11_Xbad_allocv_nid_no_patch();
+}
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_no_patch(const char* message) { LibcException::ThrowMessage(_ZTVSt12out_of_range_nid_postfix, message); }
 
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_postfix(const char* message) {
@@ -770,8 +799,14 @@ static const LibcException::TypeRecord BadAnyCastType {LibcException::SingleType
 static const LibcException::ExceptionVtable BadAnyCastTable {0, &BadAnyCastType, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
 static const LibcException::TypeRecord BadNodeAccessType {LibcException::SingleTypeVtable + 2, "St16_Bad_node_access", &_ZTISt11logic_error_nid_postfix};
 static const LibcException::ExceptionVtable BadNodeAccessTable {0, &BadNodeAccessType, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
-[[noreturn]] void APS5_VABI _ZSt19_Throw_bad_any_castPKc_nid_postfix(const char* message) { LibcException::ThrowMessage(BadAnyCastTable, message); }
-[[noreturn]] void APS5_VABI _ZSt22_Throw_bad_node_accessPKc_nid_postfix(const char* message) { LibcException::ThrowMessage(BadNodeAccessTable, message); }
+[[noreturn]] void APS5_VABI _ZSt19_Throw_bad_any_castPKc_nid_postfix(const char* message) {
+    if (message == nullptr) GuestFault_nid_no_patch(__func__);
+    LibcException::ThrowMessage(BadAnyCastTable, message);
+}
+[[noreturn]] void APS5_VABI _ZSt22_Throw_bad_node_accessPKc_nid_postfix(const char* message) {
+    if (message == nullptr) GuestFault_nid_no_patch(__func__);
+    LibcException::ThrowMessage(BadNodeAccessTable, message);
+}
 [[noreturn]] void APS5_VABI _ZSt13_Xregex_errorNSt15regex_constants10error_typeE_nid_no_patch(std::regex_constants::error_type code) {
     struct RegexObject { LibcException::ExceptionObject base; std::regex_constants::error_type code; };
     auto* object = static_cast<RegexObject*>(__cxa_allocate_exception_nid_postfix(sizeof(RegexObject)));
@@ -929,9 +964,6 @@ const void* const FutureErrorCategoryVtable[] {
     reinterpret_cast<const void*>(FutureMessage_nid_no_patch)
 };
 const CategoryObject FutureErrorCategory {FutureErrorCategoryVtable + 2};
-const ExceptionVtable FutureErrorTable {
-    0, &_ZTINSt3__112future_errorE_nid_postfix, GuestDestroyMessage_nid_no_patch, GuestDeleteMessage_nid_no_patch, GuestMessageWhat_nid_no_patch,
-};
 const TypeRecord SharedCountType {ClassTypeVtable + 2, "NSt3__114__shared_countE", nullptr};
 }
 
@@ -948,6 +980,11 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__115system_categoryEv_nid_
 }
 void* APS5_VABI _ZNKSt3__110error_code7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
     if (!self || !self->category) throw std::invalid_argument("std::__1::error_code::message: null error category");
+    LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
+    return result;
+}
+void* APS5_VABI _ZNKSt3__115error_condition7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
+    if (!self || !self->category) throw std::invalid_argument("std::__1::error_condition::message: null error category");
     LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
     return result;
 }
@@ -1006,9 +1043,12 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__115future_categoryEv_nid_
 constinit const LibcException::TypeRecord _ZTINSt3__112future_errorE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112future_errorE", &_ZTISt11logic_error_nid_postfix,
 };
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112future_errorE_nid_postfix {
+    0, &_ZTINSt3__112future_errorE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
+};
 void APS5_VABI _ZNSt3__112future_errorC1ENS_10error_codeE_nid_postfix(LibcException::LibcxxFutureErrorObject* self, LibcException::LibcxxErrorCode code) {
     if (!code.category) throw std::invalid_argument("std::__1::future_error: null error category");
-    LibcException::Construct(&self->base, LibcException::Libcxx::FutureErrorTable, LibcException::Libcxx::CodeMessage(code).c_str());
+    LibcException::Construct(&self->base, _ZTVNSt3__112future_errorE_nid_postfix, LibcException::Libcxx::CodeMessage(code).c_str());
     self->code = code;
 }
 void APS5_VABI _ZNSt3__112future_errorD1Ev_nid_postfix(LibcException::LibcxxFutureErrorObject* self) noexcept {

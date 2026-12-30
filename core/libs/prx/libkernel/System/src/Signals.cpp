@@ -721,7 +721,7 @@ bool FillSiginfo(GuestSiginfo* info, int guest, const QueuedSignal& entry) {
     return GuestCopyOut_nid_no_patch(info, &local, sizeof(local));
 }
 
-void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
+void WaitForDeliverableSignal(bool cancellable, const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
     auto& pending = Pending();
     for (;;) {
         int guest = 0;
@@ -732,7 +732,9 @@ void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::o
             const bool taken = TakePendingUnblockedLocked(&guest, &entry);
             registered.unlock();
             if (!taken) {
-                pending.changed.Wait(lock);
+                if (cancellable && ThreadCancel::Requested()) return;
+                if (cancellable) ThreadCancel::Wait(pending.changed, lock, std::nullopt);
+                else pending.changed.Wait(lock);
                 continue;
             }
         }
@@ -1181,7 +1183,7 @@ bool RemoveValueSignalLocked(int guest, std::uint64_t ticket) {
     const auto found = std::find_if(queued.begin(), queued.end(), [ticket](const QueuedSignal& entry) { return entry.ticket == ticket; });
     if (found == queued.end()) return false;
     queued.erase(found);
-    if (queued.empty()) pending.words[SignalWord(guest)].fetch_and(~SignalBit(guest), std::memory_order_relaxed);
+    ClearPendingBitIfDrainedLocked(guest);
     return true;
 }
 
@@ -1554,12 +1556,14 @@ int APS5_VABI sigwait_nid_postfix(const GuestSignalSet* set, int* received) {
 }
 
 int APS5_VABI pause_nid_postfix(void) {
-    WaitForDeliverableSignal();
+    ThreadCancel::Check();
+    WaitForDeliverableSignal(true);
+    ThreadCancel::Check();
     *__error_nid_postfix() = GuestEintr;
     return -1;
 }
 
-static int SuspendWithMask(const GuestSignalSet* set) {
+static int SuspendWithMask(const GuestSignalSet* set, bool cancellable) {
     GuestSignalSet requested{};
     if (set == nullptr || !GuestCopyIn_nid_no_patch(&requested, set, sizeof(requested))) {
         *__error_nid_postfix() = 14;
@@ -1577,7 +1581,7 @@ static int SuspendWithMask(const GuestSignalSet* set) {
     }
     std::optional<GuestSignalSet> contextMask;
     try {
-        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(&interrupted, &contextMask);
+        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(cancellable, &interrupted, &contextMask);
     } catch (...) {
         std::lock_guard lock(registration);
         for (int word = 0; word < 4; ++word) self.blocked[word].store(previous.bits[word]);
@@ -1591,12 +1595,15 @@ static int SuspendWithMask(const GuestSignalSet* set) {
 }
 
 int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+    ThreadCancel::Check();
     if (set == nullptr) GuestFault_nid_no_patch(__func__);
-    return SuspendWithMask(set);
+    const int result = SuspendWithMask(set, true);
+    ThreadCancel::Check();
+    return result;
 }
 
 int APS5_VABI _sigsuspend_nid_postfix(const GuestSignalSet* set) {
-    return SuspendWithMask(set);
+    return SuspendWithMask(set, false);
 }
 
 constexpr std::uintptr_t GuestSigHold = 3;

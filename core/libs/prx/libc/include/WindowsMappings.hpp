@@ -17,6 +17,7 @@
 #include <mutex>
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <stdexcept>
@@ -58,6 +59,16 @@ public:
         if (next == residentRuns.begin()) return false;
         const auto run = std::prev(next);
         return address < run->second.end && run->second.hasNoAccess;
+    }
+
+    void UseLargeZeroViews(bool use) {
+        std::lock_guard lock(mutex);
+        largeZeroViews = use;
+    }
+
+    void UseShortcuts(bool use) {
+        std::lock_guard lock(mutex);
+        shortcuts = use;
     }
 #endif
 
@@ -137,14 +148,17 @@ public:
 
     void MapZero(void* address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
+        if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(zeroViewBytes), nullptr)) == nullptr) fail("create the read-only zero guest pages");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         const auto end = start + bytes;
         reset(start, bytes);
-        for (auto cursor = start; cursor < end; cursor += pageBytes) {
-            if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
-            if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
-            remember(zeroViews, cursor, cursor + pageBytes);
+        const auto largest = largeZeroViews ? zeroViewBytes : pageBytes;
+        for (auto cursor = start; cursor < end;) {
+            const auto size = std::min(end - cursor, largest - cursor % largest);
+            if (size != end - cursor && !VirtualFree(reinterpret_cast<void*>(cursor), size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest view");
+            mapZeroView(cursor, size);
+            remember(zeroViews, cursor, cursor + size);
+            cursor += size;
         }
     }
 
@@ -156,10 +170,8 @@ public:
         if (createdPrivate != nullptr) createdPrivate->reserve(createdPrivate->size() + bytes / pageBytes);
         reset(cursor, bytes);
         if (resident) watchResident = watched;
-        HANDLE duplicate = nullptr;
-        if (!DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) fail("keep shared guest section");
-        const auto owned = std::make_shared<Section>(duplicate);
         const auto key = reinterpret_cast<std::uintptr_t>(section);
+        const auto owned = ownedSection(section);
         const auto slotOf = [&](std::size_t done) -> const std::shared_ptr<Physical>& {
             auto& slot = physical[std::make_pair(key, offset + done)];
             if (!slot) slot = std::make_shared<Physical>();
@@ -188,7 +200,7 @@ public:
             if (single(done)) {
                 auto runBytes = pageBytes;
                 while (done + runBytes < bytes && (base + runBytes) % chunkBytes != 0 && single(done + runBytes)) runBytes += pageBytes;
-                split(base, runBytes);
+                takeFront(base, runBytes, bytes - done);
                 commitResident(base, runBytes);
                 if (createdPrivate != nullptr) {
                     if (!createdPrivate->empty() && createdPrivate->back().first + createdPrivate->back().second == base) createdPrivate->back().second += runBytes;
@@ -240,19 +252,22 @@ public:
             std::vector<std::pair<std::shared_ptr<Physical>, std::shared_ptr<SharedPage>>> pages;
             pages.reserve((bytes - done) / pageBytes);
             auto runBytes = std::size_t{0};
+            bool stored = shortcuts;
             do {
                 if (const auto run = residentRun(key, offset + done + runBytes); run != residentRuns.end()) demote(run->first);
                 const auto slot = slotOf(done + runBytes);
                 const auto shared = pageOf(*slot);
                 for (const auto alias : shared->aliases) views.at(alias).aliasDemoted = false;
+                stored = stored && slot->stored;
                 pages.emplace_back(slot, shared);
                 runBytes += pageBytes;
             } while (done + runBytes < bytes && !single(done + runBytes));
-            if (!perPage) commitSection(section, offset + done, runBytes);
-            split(base, runBytes);
+            if (!perPage && !stored) commitSection(section, offset + done, runBytes);
+            takeFront(base, runBytes, bytes - done);
             mapRun(base, runBytes, section, offset + done);
             DWORD previous;
             if (!VirtualProtect(reinterpret_cast<void*>(base), runBytes, protection, &previous)) fail("protect shared guest pages");
+            if (verifyShortcuts && !perPage && stored) requireCommitted(base, runBytes);
             collectableRanges.clear();
             for (std::size_t at = 0; at < runBytes; at += pageBytes) {
                 auto& [slot, shared] = pages[at / pageBytes];
@@ -404,9 +419,20 @@ public:
     bool HandleRead(std::uintptr_t address) {
         if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
-        if (!views.contains(address & ~(pageBytes - 1))) return false;
-        const auto memory = query(address);
-        return memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+        if (!views.contains(address & ~(pageBytes - 1)) && rangeEnd(zeroViews, address) == 0) return false;
+        return readable(query(address));
+    }
+
+    MEMORY_BASIC_INFORMATION QuerySettled(std::uintptr_t address) {
+        std::lock_guard lock(mutex);
+        return query(address);
+    }
+
+    bool ReadSettled(std::uintptr_t source, void* destination, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (!readable(query(source))) return false;
+        SIZE_T copied = 0;
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(source), destination, bytes, &copied) != 0 && copied == bytes;
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
@@ -438,6 +464,7 @@ public:
     bool ForgetSection(HANDLE section) {
         std::lock_guard lock(mutex);
         const auto key = reinterpret_cast<std::uintptr_t>(section);
+        ownedSections.erase(key);
         const auto first = physical.lower_bound(std::make_pair(key, std::uint64_t{0}));
         const auto last = physical.lower_bound(std::make_pair(key + 1, std::uint64_t{0}));
         bool blank = std::none_of(first, last, [](const auto& entry) { return entry.second->stored || !entry.second->page.expired(); });
@@ -459,7 +486,9 @@ public:
         if (store) waitForPointerImports(lock, address, end);
         const auto first = views.lower_bound(address & ~(pageBytes - 1));
         for (auto it = first; it != views.end() && it->first < end; ++it) {
-            if (!writable(it->second.protection)) return false;
+            if (writable(it->second.protection)) continue;
+            if (store) hostStoresEnded.fetch_add(1, std::memory_order_release);
+            return false;
         }
         disown(address, end);
         openArmed(address, end);
@@ -498,7 +527,10 @@ public:
         const auto end = address + bytes;
         disown(address, end);
         eraseOwnedRange(ownedHostAccess, address, end);
-        if (store) eraseOwnedRange(ownedHostStores, address, end);
+        if (store) {
+            eraseOwnedRange(ownedHostStores, address, end);
+            hostStoresEnded.fetch_add(1, std::memory_order_release);
+        }
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
             if (store) --it->second.hostWrites;
             else --it->second.hostImports;
@@ -507,10 +539,12 @@ public:
         }
     }
 
+    std::uint64_t HostStoresEnded() const noexcept { return hostStoresEnded.load(std::memory_order_acquire); }
+
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
-        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+        return hostStoresOverlap({{address, address + bytes}}) || hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
 
     bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
@@ -1765,6 +1799,7 @@ private:
         return bits;
     }
 
+    static constexpr std::size_t zeroViewBytes = 0x200000;
     struct SharedPage {
         std::array<std::uint64_t, subpages> generation = [] {
             std::array<std::uint64_t, subpages> initial{};
@@ -1978,6 +2013,50 @@ private:
         if (!map(section, GetCurrentProcess(), reinterpret_cast<void*>(base), offset, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0)) fail("map a run of shared guest pages");
     }
 
+    void mapZeroView(std::uintptr_t base, std::size_t bytes) {
+        if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(base), 0, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map a read-only zero guest view");
+    }
+
+    struct ViewPart {
+        std::uintptr_t base;
+        std::uintptr_t end;
+        DWORD protection;
+        bool committed;
+    };
+
+    static std::vector<ViewPart> viewParts(std::uintptr_t start) {
+        std::vector<ViewPart> parts;
+        for (auto cursor = start;;) {
+            const auto part = query(cursor);
+            if (reinterpret_cast<std::uintptr_t>(part.AllocationBase) != start) return parts;
+            const auto end = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
+            parts.push_back({cursor, end, part.Protect, part.State == MEM_COMMIT});
+            cursor = end;
+        }
+    }
+
+    static void protectSplitView(const std::vector<ViewPart>& parts, std::uintptr_t at) {
+        for (const auto& part : parts) {
+            if (!part.committed) continue;
+            for (const auto [from, to] : {std::pair{part.base, std::min(part.end, at)}, std::pair{std::max(part.base, at), part.end}}) {
+                DWORD previous;
+                if (from < to && !VirtualProtect(reinterpret_cast<void*>(from), to - from, part.protection, &previous)) fail("protect a split run of shared guest pages");
+            }
+        }
+    }
+
+    void breakZeroView(std::uintptr_t at) {
+        if (rangeEnd(zeroViews, at) == 0) return;
+        const auto start = reinterpret_cast<std::uintptr_t>(query(at).AllocationBase);
+        if (start == at) return;
+        const auto parts = viewParts(start);
+        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(start), MEM_PRESERVE_PLACEHOLDER)) fail("unmap a read-only zero guest view to split it");
+        if (!VirtualFree(reinterpret_cast<void*>(start), at - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder of a read-only zero guest view");
+        mapZeroView(start, at - start);
+        mapZeroView(at, parts.back().end - at);
+        protectSplitView(parts, at);
+    }
+
     void breakView(std::uintptr_t at) {
         const auto memory = query(at);
         if (memory.State == MEM_FREE || memory.Type != MEM_MAPPED) return;
@@ -1985,21 +2064,8 @@ private:
         if (start == at) return;
         const auto first = views.find(start);
         if (first == views.end()) return;
-        struct Part {
-            std::uintptr_t base;
-            std::uintptr_t end;
-            DWORD protection;
-            bool committed;
-        };
-        std::vector<Part> parts;
-        auto stop = start;
-        for (;;) {
-            const auto part = query(stop);
-            if (part.AllocationBase != memory.AllocationBase) break;
-            const auto partEnd = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
-            parts.push_back({stop, partEnd, part.Protect, part.State == MEM_COMMIT});
-            stop = partEnd;
-        }
+        const auto parts = viewParts(start);
+        const auto stop = parts.back().end;
         const auto section = first->second.section;
         const auto offset = first->second.offset;
         std::vector<unsigned char> saved;
@@ -2013,13 +2079,7 @@ private:
         split(start, at - start);
         mapRun(start, at - start, section->handle, offset);
         mapRun(at, stop - at, section->handle, offset + (at - start));
-        for (const auto& part : parts) {
-            if (!part.committed) continue;
-            for (const auto [from, to] : {std::pair{part.base, std::min(part.end, at)}, std::pair{std::max(part.base, at), part.end}}) {
-                DWORD previous;
-                if (from < to && !VirtualProtect(reinterpret_cast<void*>(from), to - from, part.protection, &previous)) fail("protect a split run of shared guest pages");
-            }
-        }
+        protectSplitView(parts, at);
         const auto* before = saved.data();
         for (auto it = views.lower_bound(start); it != views.end() && it->first < stop; ++it) {
             std::uint8_t written = 0;
@@ -2030,6 +2090,36 @@ private:
             }
             if (written != 0) invalidate(*it->second.page, written);
         }
+    }
+
+    std::optional<std::vector<bool>> touchedPages(const std::pair<const std::uintptr_t, Run>& entry) {
+        const auto& [start, run] = entry;
+        if (!run.watched || run.reset || run.imported) return std::nullopt;
+        std::vector<void*> dirty((run.end - start) / subpageBytes);
+        ULONG_PTR reported = dirty.size();
+        DWORD granularity = 0;
+        if (watchWrites(0, reinterpret_cast<void*>(start), run.end - start, dirty.data(), &reported, &granularity) != 0) return std::nullopt;
+        return TouchedPages(start, (run.end - start) / pageBytes, dirty.data(), reported);
+    }
+
+    std::shared_ptr<Section> ownedSection(HANDLE section) {
+        const auto key = reinterpret_cast<std::uintptr_t>(section);
+        if (shortcuts) {
+            if (const auto found = ownedSections.find(key); found != ownedSections.end()) {
+                if (auto owned = found->second.lock(); owned && sameSection(section, owned->handle)) return owned;
+            }
+        }
+        HANDLE duplicate = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) fail("keep shared guest section");
+        auto owned = std::make_shared<Section>(duplicate);
+        if (shortcuts) {
+            if (ownedSections.size() >= ownedSectionsSwept) {
+                std::erase_if(ownedSections, [](const auto& entry) { return entry.second.expired(); });
+                ownedSectionsSwept = std::max<std::size_t>(64, 2 * ownedSections.size());
+            }
+            ownedSections[key] = owned;
+        }
+        return owned;
     }
 
     static bool blank(std::uintptr_t page) {
@@ -2082,9 +2172,19 @@ private:
         DWORD previous;
         if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("fence resident guest pages");
         const auto section = views.at(start).section;
+        const auto touched = shortcuts ? touchedPages(*run) : std::nullopt;
         auto window = open(section->handle, views.at(start).offset, stop - start);
-        if (query(reinterpret_cast<std::uintptr_t>(window.bytes)).State == MEM_RESERVE && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) fail("commit direct memory pages");
-        std::memcpy(window.bytes, reinterpret_cast<const void*>(start), stop - start);
+        const auto backing = query(reinterpret_cast<std::uintptr_t>(window.bytes));
+        const bool uniform = backing.RegionSize >= stop - start;
+        const bool neverStored = uniform && backing.State == MEM_RESERVE;
+        if (backing.State == MEM_RESERVE && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) fail("commit direct memory pages");
+        if (!touched || !neverStored) std::memcpy(window.bytes, reinterpret_cast<const void*>(start), stop - start);
+        else {
+            for (auto page = start; page < stop; page += pageBytes) {
+                if ((*touched)[(page - start) / pageBytes]) std::memcpy(window.bytes + (page - start), reinterpret_cast<const void*>(page), pageBytes);
+                else if (verifyShortcuts && !blank(page)) fail("a guest page left out of a shared copy holds data");
+            }
+        }
         close(window);
         forgetArmed(start, stop);
         if (!VirtualFree(reinterpret_cast<void*>(start), stop - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release resident guest pages");
@@ -2092,8 +2192,8 @@ private:
         for (auto& [key, slot] : staged) physical.find(key)->second = std::move(slot);
         for (auto page = start; page < stop; page += pageBytes) {
             auto& view = views.at(page);
-            split(page, pageBytes);
-            mapShared(page, view.section->handle, view.offset, view.protection);
+            takeFront(page, pageBytes, stop - page);
+            mapShared(page, view.section->handle, view.offset, view.protection, PAGE_EXECUTE_READWRITE, pageBytes, shortcuts && uniform);
             auto& [shared, slot] = created[(page - start) / pageBytes];
             view.page = std::move(shared);
             view.slot = std::move(slot);
@@ -2131,23 +2231,12 @@ private:
         if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("open resident guest pages");
         const auto entry = indexEntry(run);
         const bool indexed = entry != residentIndex.end();
-        std::vector<void*> dirty;
-        std::vector<bool> touched;
-        bool filtered = false;
-        if (indexed && run->second.watched && !run->second.reset && !run->second.imported) {
-            dirty.resize((stop - start) / subpageBytes);
-            ULONG_PTR reported = dirty.size();
-            DWORD granularity = 0;
-            if (watchWrites(0, reinterpret_cast<void*>(start), stop - start, dirty.data(), &reported, &granularity) == 0) {
-                touched = TouchedPages(start, (stop - start) / pageBytes, dirty.data(), reported);
-                filtered = true;
-            }
-        }
+        const auto touched = indexed ? touchedPages(*run) : std::nullopt;
         std::shared_ptr<Saved> saved;
         for (auto page = start; page < stop; page += pageBytes) {
             const auto found = views.find(page);
             const auto& view = found->second;
-            const bool written = indexed && (!filtered || touched[(page - start) / pageBytes]) && !blank(page);
+            const bool written = indexed && (!touched || (*touched)[(page - start) / pageBytes]) && !blank(page);
             if (written || (indexed && view.comparedWhenShared)) {
                 auto& slot = physical[std::make_pair(run->second.key, view.offset)];
                 if (!slot) slot = std::make_shared<Physical>();
@@ -2274,6 +2363,11 @@ private:
     static bool writable(DWORD protection) {
         return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE;
     }
+    static bool readable(const MEMORY_BASIC_INFORMATION& memory) {
+        const auto protection = memory.Protect & 0xffu;
+        return memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 &&
+            (protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
+    }
     using AllocateFunction = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     using MapFunction = PVOID (WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     using UnmapFunction = BOOL (WINAPI*)(HANDLE, PVOID, ULONG);
@@ -2319,6 +2413,39 @@ private:
         return address + memory.RegionSize;
     }
 
+    void takeFront(std::uintptr_t address, std::size_t bytes, std::size_t placeholderBytes) {
+        if (!shortcuts) split(address, bytes);
+        else if (bytes != placeholderBytes && !VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split guest placeholder suffix");
+    }
+
+    static void requireCommitted(std::uintptr_t address, std::size_t bytes) {
+        for (auto cursor = address; cursor < address + bytes;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) fail("query guest memory");
+            if (memory.State != MEM_COMMIT) fail("a shared guest page taken for stored is not committed");
+            cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        }
+    }
+
+    void requireUnmapped(std::uintptr_t address, std::uintptr_t end) const {
+        const auto view = views.lower_bound(address);
+        const auto run = residentRuns.lower_bound(address);
+        if ((view != views.end() && view->first < end) || (run != residentRuns.end() && run->first < end)) fail("a reserved guest range still has mapped pages");
+    }
+
+    static bool cutPlaceholder(std::uintptr_t address, std::size_t bytes) {
+        const auto memory = query(address);
+        if (memory.State != MEM_RESERVE || memory.Type != MEM_PRIVATE || memory.RegionSize < bytes) return false;
+        const auto base = reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
+        if (base != address) {
+            const auto front = query(base);
+            if (front.State != MEM_RESERVE || front.RegionSize < address - base) return false;
+            if (!VirtualFree(reinterpret_cast<void*>(base), address - base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split guest placeholder prefix");
+        }
+        if (memory.RegionSize != bytes && !VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split guest placeholder suffix");
+        return true;
+    }
+
     void reset(std::uintptr_t address, std::size_t bytes) {
         mutex.Replace();
         disown(address, address + bytes);
@@ -2327,11 +2454,17 @@ private:
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        breakZeroView(address);
+        breakZeroView(end);
         forget(zeroViews, address, end);
         forgetClean(address, end);
         forgetArmed(address, end);
         breakRun(address);
         breakRun(end);
+        if (shortcuts && cutPlaceholder(address, bytes)) {
+            if (verifyShortcuts) requireUnmapped(address, end);
+            return;
+        }
         breakView(address);
         breakView(end);
         if (const auto run = residentRuns.find(address); run != residentRuns.end() && run->second.end == end) {
@@ -2433,6 +2566,7 @@ private:
     OwnedRanges ownedHostStores;
     std::vector<PointerImport> openPointerImports;
     std::vector<WaitingHostStore> waitingHostStores;
+    std::atomic<std::uint64_t> hostStoresEnded{0};
     std::condition_variable_any pointerImportsDone;
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;
@@ -2468,6 +2602,11 @@ private:
     std::map<std::uintptr_t, std::size_t> splitAliases;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
+    bool largeZeroViews = std::getenv("APS5_NO_LARGE_ZERO_VIEWS") == nullptr;
+    bool shortcuts = std::getenv("APS5_NO_MAPPING_SHORTCUT") == nullptr;
+    bool verifyShortcuts = std::getenv("APS5_VERIFY_MAPPING_SHORTCUT") != nullptr;
+    std::unordered_map<std::uintptr_t, std::weak_ptr<Section>> ownedSections;
+    std::size_t ownedSectionsSwept = 64;
     std::atomic<std::uint64_t> aliasSerial{1};
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};

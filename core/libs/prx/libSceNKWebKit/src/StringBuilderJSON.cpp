@@ -9,16 +9,17 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
-// Derived from Source/WTF/wtf/text/StringBuilderJSON.cpp (WebKit c55364d53f97)
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text/StringBuilderJSON.cpp
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 
-#include "WtfTextAbi.hpp"
+#include "WtfStringBuilderScope.hpp"
 
 namespace {
 
@@ -101,37 +102,46 @@ unsigned RoundUpToPowerOfTwo(unsigned value) {
 
 }  // namespace
 
-extern "C" {
-
-void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& string) {
-    if (!self) throw std::invalid_argument("null WTF::StringBuilder");
-    auto& builder = *self;
-    if (builder.overflowed) return;
+void NKWebKit::WtfAbi::AppendQuotedJSONString(StringBuilder& builder, const String& string) {
+    if (NKWebKit::WtfAbi::HasOverflowed(builder)) return;
     const auto* impl = string.impl;
     unsigned stringLength = impl ? impl->length : 0;
     bool stringIs8Bit = !impl || (impl->hashAndFlags & 4);
-    std::uint64_t maximumCapacityRequired = std::uint64_t(static_cast<unsigned>(builder.length)) + 2 + std::uint64_t(stringLength) * 6;
+    std::uint64_t maximumCapacityRequired = std::uint64_t(builder.length) + 2 + std::uint64_t(stringLength) * 6;
     if (maximumCapacityRequired > 0xFFFFFFFFULL) return NKWebKit::WtfAbi::DidOverflow(builder);
     unsigned allocationSize = static_cast<unsigned>(maximumCapacityRequired);
     allocationSize = std::max(allocationSize, RoundUpToPowerOfTwo(allocationSize));
     if (allocationSize > MaxLength) return NKWebKit::WtfAbi::DidOverflow(builder);
-    if (builder.is8Bit && !stringIs8Bit) NKWebKit::WtfAbi::AllocateBufferUpConvert(builder, builder.characters8, allocationSize);
+    if (NKWebKit::WtfAbi::Is8Bit(builder) && !stringIs8Bit) NKWebKit::WtfAbi::AllocateBufferUpConvert(builder, allocationSize);
     else NKWebKit::WtfAbi::ReserveCapacity(builder, allocationSize);
-    if (builder.overflowed) return;
-    if (builder.is8Bit) {
-        auto* output = builder.characters8 + static_cast<unsigned>(builder.length);
+    if (NKWebKit::WtfAbi::HasOverflowed(builder)) return;
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) builder.string = String();
+    if (!string.impl) {
+        impl = nullptr;
+        stringLength = 0;
+        stringIs8Bit = true;
+    }
+    if (builder.buffer->hashAndFlags & 4) {
+        if (!stringIs8Bit) throw std::logic_error("16-bit string for an 8-bit WTF::StringBuilder buffer");
+        auto* characters = static_cast<unsigned char*>(const_cast<void*>(builder.buffer->data));
+        auto* output = characters + builder.length;
         *output++ = '"';
         AppendQuotedJSONStringInternal(output, impl ? static_cast<const unsigned char*>(impl->data) : nullptr, stringLength);
         *output++ = '"';
-        builder.length = static_cast<std::int32_t>(output - builder.characters8);
+        builder.length = static_cast<unsigned>(output - characters);
     } else {
-        auto* output = builder.characters16 + static_cast<unsigned>(builder.length);
+        auto* characters = static_cast<char16_t*>(const_cast<void*>(builder.buffer->data));
+        auto* output = characters + builder.length;
         *output++ = '"';
         if (stringIs8Bit) AppendQuotedJSONStringInternal(output, impl ? static_cast<const unsigned char*>(impl->data) : nullptr, stringLength);
         else AppendQuotedJSONStringInternal(output, static_cast<const char16_t*>(impl->data), stringLength);
         *output++ = '"';
-        builder.length = static_cast<std::int32_t>(output - builder.characters16);
+        builder.length = static_cast<unsigned>(output - characters);
     }
 }
 
+void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& argument) {
+    if (!self) throw std::invalid_argument("null WTF::StringBuilder");
+    NKWebKit::WtfAbi::StringBuilderScope scope(*self);
+    NKWebKit::WtfAbi::AppendQuotedJSONString(scope.builder, &argument == &self->string ? scope.builder.string : argument);
 }
