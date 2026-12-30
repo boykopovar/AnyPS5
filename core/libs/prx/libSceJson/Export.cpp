@@ -1907,44 +1907,66 @@ Value* APS5_VABI _ZN3sce4Json5Value10referValueERKSbIcSt11char_traitsIcENS0_8Stl
 APS5_EXPORT("Z3mrBp7y1Lc", _ZN3sce4Json5Value10referValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 const String* APS5_VABI _ZNK3sce4Json5Value9getStringEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeString)) return _ZNK3sce4Json5Value9getStringEv_nid_no_patch(redirected);
-    return self->type == TypeString ? self->payload.string : _ZN3sce4Json5Value12s_nullstringE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeString)) return _ZNK3sce4Json5Value9getStringEv_nid_no_patch(redirected);
+    return local.type == TypeString ? local.payload.string : _ZN3sce4Json5Value12s_nullstringE_nid_no_patch;
 }
 APS5_EXPORT("epJ6x2LV0kU", _ZNK3sce4Json5Value9getStringEv_nid_no_patch);
 
 const Array* APS5_VABI _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeArray)) return _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(redirected);
-    return self->type == TypeArray ? self->payload.array : _ZN3sce4Json5Value11s_nullarrayE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeArray)) return _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(redirected);
+    return local.type == TypeArray ? local.payload.array : _ZN3sce4Json5Value11s_nullarrayE_nid_no_patch;
 }
 APS5_EXPORT("ONT8As5R1ug", _ZNK3sce4Json5Value8getArrayEv_nid_no_patch);
 
 const Object* APS5_VABI _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeObject)) return _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(redirected);
-    return self->type == TypeObject ? self->payload.object : _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeObject)) return _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(redirected);
+    return local.type == TypeObject ? local.payload.object : _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch;
 }
 APS5_EXPORT("IlsmvBtMkak", _ZNK3sce4Json5Value9getObjectEv_nid_no_patch);
 
 const std::int64_t* APS5_VABI _ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeInteger)) return _ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(redirected);
-    return self->type == TypeInteger || self->type == TypeUInteger ? &self->payload.integer : &_ZN3sce4Json5Value13s_nullintegerE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeInteger)) return _ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(redirected);
+    return local.type == TypeInteger || local.type == TypeUInteger
+        ? reinterpret_cast<const std::int64_t*>(reinterpret_cast<const std::uint8_t*>(self) + offsetof(Value, payload))
+        : &_ZN3sce4Json5Value13s_nullintegerE_nid_no_patch;
 }
 APS5_EXPORT("DIxvoy7Ngvk", _ZNK3sce4Json5Value10getIntegerEv_nid_no_patch);
 
 const std::uint64_t* APS5_VABI _ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeUInteger)) return _ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(redirected);
-    return self->type == TypeUInteger || self->type == TypeInteger ? &self->payload.uinteger : &_ZN3sce4Json5Value14s_nulluintegerE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeUInteger)) return _ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(redirected);
+    return local.type == TypeUInteger || local.type == TypeInteger
+        ? reinterpret_cast<const std::uint64_t*>(reinterpret_cast<const std::uint8_t*>(self) + offsetof(Value, payload))
+        : &_ZN3sce4Json5Value14s_nulluintegerE_nid_no_patch;
 }
 APS5_EXPORT("sn4HNCtNRzY", _ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch);
 
 const double* APS5_VABI _ZNK3sce4Json5Value7getRealEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeReal)) return _ZNK3sce4Json5Value7getRealEv_nid_no_patch(redirected);
-    return self->type == TypeReal ? &self->payload.real : &_ZN3sce4Json5Value10s_nullrealE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeReal)) return _ZNK3sce4Json5Value7getRealEv_nid_no_patch(redirected);
+    return local.type == TypeReal
+        ? reinterpret_cast<const double*>(reinterpret_cast<const std::uint8_t*>(self) + offsetof(Value, payload))
+        : &_ZN3sce4Json5Value10s_nullrealE_nid_no_patch;
 }
 APS5_EXPORT("3qrge7L-AU4", _ZNK3sce4Json5Value7getRealEv_nid_no_patch);
 
 const bool* APS5_VABI _ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(const Value* self) {
-    if (const Value* redirected = NullAccess(*self, TypeBoolean)) return _ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(redirected);
-    return self->type == TypeBoolean ? &self->payload.boolean : &_ZN3sce4Json5Value10s_nullboolE_nid_no_patch;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (const Value* redirected = NullAccess(local, TypeBoolean)) return _ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(redirected);
+    return local.type == TypeBoolean
+        ? reinterpret_cast<const bool*>(reinterpret_cast<const std::uint8_t*>(self) + offsetof(Value, payload))
+        : &_ZN3sce4Json5Value10s_nullboolE_nid_no_patch;
 }
 APS5_EXPORT("zTwZdI8AZ5Y", _ZNK3sce4Json5Value10getBooleanEv_nid_no_patch);
 

@@ -94,7 +94,7 @@ int ValidateVideoOutOutputMode_nid_no_patch(uint64_t mode, const VideoOutOutputO
     case VIDEO_OUT_OUTPUT_MODE_DEFAULT:
         break;
     case VIDEO_OUT_OUTPUT_MODE_119_88HZ:
-        if (displayRefreshRate < 120) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
+        if (displayRefreshRate < VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
         break;
     case 0x4: case 0x7: case 0x8: case 0xC: case 0xD: case 0xE: case 0x10: case 0x11: case 0x13:
         return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
@@ -343,7 +343,7 @@ static bool isFreshHandle(int handle) {
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    return !cfg->buffersEverRegistered;
+    return cfg->buffersEverRegistered.none();
 }
 
 int APS5_VABI sceVideoOutSetFlipMaster(std::int32_t handle, std::int32_t masterHandle) try {
