@@ -828,6 +828,35 @@ void EndedHostStoreWakesTheDeferredRange() {
     ClearHostImports(context.device);
 }
 
+void EndedHostStoresWakeOneRebuildAFrame() {
+    if (!HeapsWatched("one host store rebuild a frame")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto imported = [&](const Heap& heap) { return ExistingHostImportFor(context, heap.Address(), RangeBytes) != nullptr; };
+    const auto defer = [&](const Heap& heap) {
+        OpenStore blocking(heap.Address());
+        PromoteThroughBuild(context);
+        Expect(!imported(heap), "a range was imported under an open host store");
+    };
+    Heap first;
+    defer(first);
+    PromoteThroughBuild(context);
+    Expect(imported(first), "the first range deferred in a frame was not imported by the next build after its store ended");
+    Heap second;
+    defer(second);
+    const auto deferred = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    PromoteThroughBuild(context);
+    Expect(!imported(second) && AddressSpaceCounters().hits == deferred.hits + 2 && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth, "ended host stores rebuilt the address space more than once in one frame");
+    NoteHostImportFrame();
+    PromoteThroughBuild(context);
+    Expect(imported(second) && AddressSpaceCounters().rebuiltGrowth == deferred.rebuiltGrowth + 1, "the range deferred again was not imported by the first build of the next frame");
+    ClearHostImports(context.device);
+}
+
 void EndedHostStoreWakesTheDeferredGrowth(bool rebuiltMeanwhile) {
     const auto context = mockContext();
     ClearHostImports(context.device);
@@ -978,6 +1007,9 @@ int main() {
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();
+#ifdef _WIN32
+        EndedHostStoresWakeOneRebuildAFrame();
+#endif
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
