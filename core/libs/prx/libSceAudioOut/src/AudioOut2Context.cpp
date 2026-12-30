@@ -444,11 +444,9 @@ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
         }
         context->advancedMode = true;
     }
-    if (context->advancedMode) {
-        if (context->device == 0 && context->advancedGrains.size() >= context->queueCapacity) context->advancedGrains.pop_front();
-        context->advancedGrains.push_back(AudioOut2CaptureGrain(*context, true));
-        context->grainReady.notify_one();
-    }
+    if (context->device == 0 && context->advancedGrains.size() >= context->queueCapacity) context->advancedGrains.pop_front();
+    context->advancedGrains.push_back(AudioOut2CaptureGrain(*context, true));
+    context->grainReady.notify_one();
     context->advances++;
     context->summaryAdvances++;
     if (context->advances <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Advance ctx %p (pushes so far %llu)\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
@@ -583,8 +581,9 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
     context->queued++;
     context->playHead += GrainDuration(*context);
     UpdatePadDevice(*context, now);
-    auto grain = context->advancedMode ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
-    if (context->advancedMode) context->advancedGrains.pop_front();
+    const bool hasAdvancedGrain = !context->advancedGrains.empty();
+    auto grain = hasAdvancedGrain ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
+    if (hasAdvancedGrain) context->advancedGrains.pop_front();
     const auto mixed = static_cast<std::uint32_t>(grain.size());
     context->lastPush = Clock::now();
     if (context->device == 0) {
