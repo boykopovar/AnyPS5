@@ -17,7 +17,7 @@ public:
     [[nodiscard]] std::uint32_t ResourcePrograms() const;
 
 private:
-    friend IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation);
+    friend IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation, bool bufferLoadsIgnorePrevious);
     friend struct PreparedInterface;
     std::shared_ptr<const PreparedControlFlow> frontend;
     std::shared_ptr<SourceEntry> interfaceSource;
@@ -42,6 +42,7 @@ struct ResourceCapture {
     // APS5_PROFILE_DRAW: what CaptureResources spent resolving the source (the stage inputs, the
     // key over the code, the plan) before the walk.
     std::uint64_t sourceNanoseconds = 0;
+    std::optional<std::shared_ptr<SourceEntry>> bindlessBorderSource;
     bool runtimeBufferDescriptors = false;
 };
 [[nodiscard]] std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime);

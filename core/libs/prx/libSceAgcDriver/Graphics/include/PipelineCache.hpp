@@ -26,7 +26,7 @@ public:
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false, bool synchronizedMerge = false);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
@@ -40,6 +40,7 @@ public:
     static std::uint64_t PostponedSaves();
     static std::uint64_t LoadedBytes();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
+    static bool StopsGrowing(std::uint32_t vendorID, std::uint64_t dataBytes);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
 
     friend struct PipelineCacheTestAccess;
@@ -81,6 +82,8 @@ private:
     std::filesystem::path path;
     std::string pendingSeed;
     bool holdsFile = false;
+    bool readOnly = false;
+    bool synchronizedMerge = false;
     bool saving = true;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;

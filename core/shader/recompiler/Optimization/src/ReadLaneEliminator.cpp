@@ -1,6 +1,8 @@
 #include "Optimization/ReadLaneEliminator.hpp"
+#include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -15,7 +17,6 @@ struct ChainResult {
     IrValue* value = nullptr;
     IrValue* write = nullptr;
     IrValue* scalar = nullptr;
-    bool cycle = false;
 };
 
 ChainResult searchChain(IrValue* value, std::uint32_t lane, std::uint32_t waveSize);
@@ -24,18 +25,13 @@ bool isImmediateU32(const IrValue& value) {
     return value.HasImmediate() && value.Type() == IrType::U32;
 }
 
-struct WindowLane {
-    IrValue* value = nullptr;
-    bool known = false;
-};
-
 struct LaneState {
-    enum class Kind : std::uint8_t { Unreached, Known, Unknown };
+    enum class Kind : std::uint8_t { Unreached, Known, Merged, Unknown };
     Kind kind = Kind::Unreached;
     IrValue* value = nullptr;
 
     bool operator==(const LaneState& other) const {
-        return kind == other.kind && (kind != Kind::Known || value->Resolve() == other.value->Resolve());
+        return kind == other.kind && (value == nullptr || value->Resolve() == other.value->Resolve());
     }
 };
 
@@ -43,7 +39,15 @@ LaneState meetLanes(const LaneState& left, const LaneState& right) {
     if (left.kind == LaneState::Kind::Unreached) return right;
     if (right.kind == LaneState::Kind::Unreached) return left;
     if (left.kind == LaneState::Kind::Unknown || right.kind == LaneState::Kind::Unknown) return {LaneState::Kind::Unknown, nullptr};
-    return left.value->Resolve() == right.value->Resolve() ? left : LaneState{LaneState::Kind::Unknown, nullptr};
+    return left == right ? left : LaneState{LaneState::Kind::Unknown, nullptr};
+}
+
+bool markVisited(std::vector<std::uint8_t>& visited, std::uint32_t id) {
+    const auto index = static_cast<std::size_t>(id);
+    if (index >= visited.size()) visited.resize(index + 1u, 0u);
+    if (visited[index] != 0u) return false;
+    visited[index] = 1u;
+    return true;
 }
 
 constexpr std::uint32_t DynamicSlot = std::numeric_limits<std::uint32_t>::max();
@@ -136,6 +140,30 @@ thread_local WindowFlows* windowFlows = nullptr;
 
 LaneState windowLoadLane(const IrValue* load, std::uint32_t lane, std::uint32_t waveSize);
 
+LaneState mergedLane(IrValue* phi, std::uint32_t lane, std::uint32_t waveSize) {
+    LaneState merged;
+    std::vector<IrValue*> pending{phi};
+    std::vector<std::uint8_t> visited;
+    while (!pending.empty()) {
+        IrValue* value = pending.back()->Resolve();
+        pending.pop_back();
+        if (value->IsPhi() && value->ArgumentCount() != 0u) {
+            if (!markVisited(visited, value->Id())) continue;
+            for (std::size_t index = 0; index < value->ArgumentCount(); index++) pending.push_back(value->Argument(index));
+            continue;
+        }
+        if (value->Opcode() != IrOpcode::WriteLane || !isImmediateU32(*value->Argument(1)->Resolve())) return {LaneState::Kind::Unknown, nullptr};
+        if (value->Argument(1)->Resolve()->ImmediateU32() % waveSize != lane) {
+            pending.push_back(value->Argument(2));
+            continue;
+        }
+        const LaneState written{LaneState::Kind::Known, value->Argument(0)};
+        if (merged.kind == LaneState::Kind::Unreached) merged = written;
+        else if (!(merged == written)) merged = {LaneState::Kind::Merged, phi};
+    }
+    return merged;
+}
+
 LaneState storedLane(IrValue* value, std::uint32_t slot, std::uint32_t lane, std::uint32_t waveSize, const LaneFlow& flow) {
     for (;;) {
         value = value->Resolve();
@@ -146,6 +174,7 @@ LaneState storedLane(IrValue* value, std::uint32_t slot, std::uint32_t lane, std
             value = value->Argument(2);
             continue;
         }
+        if (value->IsPhi()) return mergedLane(value, lane, waveSize);
         if (value->Opcode() != IrOpcode::LoadVectorWindow) return {LaneState::Kind::Unknown, nullptr};
         const IrValue* index = value->Argument(0)->Resolve();
         if (!isImmediateU32(*index)) return {LaneState::Kind::Unknown, nullptr};
@@ -215,11 +244,10 @@ LaneState windowLoadLane(const IrValue* load, std::uint32_t lane, std::uint32_t 
     return loadIdx < flow->loads.size() ? flow->loads[loadIdx] : LaneState{LaneState::Kind::Unknown, nullptr};
 }
 
-WindowLane windowLane(IrValue* load, std::uint32_t lane, std::uint32_t waveSize) {
+LaneState windowLane(IrValue* load, std::uint32_t lane, std::uint32_t waveSize) {
     const LaneState state = windowLoadLane(load, lane, waveSize);
-    if (state.kind != LaneState::Kind::Known) return {};
-    if (windowFlows != nullptr && windowFlows->folded != nullptr) windowFlows->folded->emplace_back(load, lane);
-    return {state.value, true};
+    if (state.value != nullptr && windowFlows != nullptr && windowFlows->folded != nullptr) windowFlows->folded->emplace_back(load, lane);
+    return state;
 }
 
 IrValue* laneSource(IrValue* value, std::uint32_t lane, std::uint32_t waveSize) {
@@ -330,14 +358,6 @@ std::size_t guardSpilledLanes(IrProgram& program, WindowFlows& flows, const std:
     return guards;
 }
 
-bool markVisited(std::vector<std::uint8_t>& visited, std::uint32_t id) {
-    const auto index = static_cast<std::size_t>(id);
-    if (index >= visited.size()) visited.resize(index + 1u, 0u);
-    if (visited[index] != 0u) return false;
-    visited[index] = 1u;
-    return true;
-}
-
 bool isVisited(const std::vector<std::uint8_t>& visited, std::uint32_t id) {
     const auto index = static_cast<std::size_t>(id);
     return index < visited.size() && visited[index] != 0u;
@@ -347,11 +367,15 @@ ChainResult searchChain(IrValue* value, std::uint32_t lane, std::uint32_t waveSi
     for (;;) {
         value = value->Resolve();
         if (value->Opcode() == IrOpcode::LoadVectorWindow) {
-            const WindowLane found = windowLane(value, lane, waveSize);
-            if (found.known && found.value != nullptr) {
+            const LaneState found = windowLane(value, lane, waveSize);
+            if (found.kind == LaneState::Kind::Known) {
                 return ChainResult {value, value, found.value};
             }
-            return ChainResult {value, nullptr, nullptr, found.known};
+            if (found.kind != LaneState::Kind::Merged) {
+                return ChainResult {value, nullptr};
+            }
+            value = found.value;
+            continue;
         }
         if (value->Opcode() != IrOpcode::WriteLane) {
             return ChainResult {value, nullptr};
@@ -367,7 +391,7 @@ ChainResult searchChain(IrValue* value, std::uint32_t lane, std::uint32_t waveSi
     }
 }
 
-bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t waveSize) {
+bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t waveSize, bool acceptImmediates = false) {
     std::vector<IrValue*> queue{source};
     std::vector<std::uint8_t> visited;
 
@@ -377,6 +401,9 @@ bool isPossibleToEliminate(IrValue* source, std::uint32_t lane, std::uint32_t wa
             continue;
         }
         IrValue* inst = chain.value;
+        if (acceptImmediates && isImmediateU32(*inst)) {
+            continue;
+        }
         if (!inst->IsPhi() || inst->ArgumentCount() == 0u) {
             return false;
         }
@@ -399,6 +426,9 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
     }
 
     IrValue* inst = chain.value;
+    if (isImmediateU32(*inst)) {
+        return inst;
+    }
     if (!inst->IsPhi()) {
         throw std::runtime_error("ReadLaneEliminator::Eliminate reached a non-phi value while rewriting a lane chain");
     }
@@ -430,6 +460,7 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
 }
 
 struct LaneValues {
+    std::vector<IrValue*> writes;
     std::vector<IrValue*> values;
     std::vector<std::uint8_t> inValues;
     std::vector<std::uint8_t> visited;
@@ -461,6 +492,7 @@ void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSiz
         }
         if (selector->ImmediateU32() % waveSize == lane) {
             IrValue* stored = value->Argument(0)->Resolve();
+            out.writes.push_back(value);
             if (markVisited(out.inValues, stored->Id())) out.values.push_back(stored);
             return;
         }
@@ -549,6 +581,53 @@ bool dominates(IrProgram& program, const IrBlock* dominator, const IrBlock* bloc
         }
     }
     return true;
+}
+
+bool reaches(const IrValue* from, const IrValue* target, const std::vector<IrValue*>& barriers) {
+    std::vector<const IrBlock*> pending;
+    std::vector<std::uint8_t> visited;
+    const auto scan = [&](const IrBlock* block, bool started) {
+        for (const IrValue* instruction : block->Instructions()) {
+            if (!started) {
+                started = instruction == from;
+                continue;
+            }
+            if (instruction == target) return true;
+            if (std::ranges::find(barriers, instruction) != barriers.end()) return false;
+        }
+        for (const IrBlock* successor : block->Successors()) {
+            if (markVisited(visited, successor->Id())) pending.push_back(successor);
+        }
+        return false;
+    };
+    if (scan(from->Parent(), false)) return true;
+    while (!pending.empty()) {
+        const IrBlock* block = pending.back();
+        pending.pop_back();
+        if (scan(block, true)) return true;
+    }
+    return false;
+}
+
+bool isLoadedFromUserData(const IrValue* value) {
+    std::vector<const IrValue*> pending{value};
+    std::vector<std::uint8_t> visited;
+    while (!pending.empty()) {
+        const IrValue* current = pending.back()->Resolve();
+        pending.pop_back();
+        if (current->HasImmediate() || current->Opcode() == IrOpcode::GetUserData || !markVisited(visited, current->Id())) continue;
+        if (current->Opcode() != IrOpcode::LoadAddressU32 && !Detail::IsDescriptorHandle(current->Opcode()) && !Detail::IsRuntimeUniformOp(current->Opcode())) return false;
+        for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
+    }
+    return true;
+}
+
+bool isRecomputedAfterWrite(IrValue* stored, const IrValue* read, const std::vector<IrValue*>& writes) {
+    if (stored->Parent() == nullptr || isLoadedFromUserData(stored)) return false;
+    if (std::ranges::none_of(writes, [&](const IrValue* write) { return reaches(write, stored, {}); })) return false;
+    std::vector<IrValue*> barriers{stored};
+    std::ranges::copy_if(writes, std::back_inserter(barriers), [&](const IrValue* write) { return write->Argument(0)->Resolve() == stored; });
+    return reaches(stored, read, barriers);
 }
 
 class LaneValueAtBlocks {
@@ -834,17 +913,20 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                 LaneValues values;
                 collectLaneValues(inst->Argument(0), lane, waveSize, false, values);
                 if (values.failed || values.values.empty()) continue;
-                if (IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues)); unique != nullptr && !dependsOn(unique, inst)) {
+                IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues));
+                if (unique == nullptr || dependsOn(unique, inst)) continue;
+                if (!isRecomputedAfterWrite(unique, inst, values.writes)) {
                     inst->ReplaceUsesWith(LaneValueAtBlocks(program, unique).At(inst->Parent(), inst), true);
                     flows.MarkMutated();
                     stats.rewrittenReads++;
+                    continue;
                 }
-                continue;
+                if (!isPossibleToEliminate(chain.value, lane, waveSize, true)) continue;
             }
 
             PhiMap phiMap;
             flows.folded = &folded;
-            IrValue* real = getRealValue(program, phiMap, chain.value, lane, waveSize);
+            IrValue* real = getRealValue(program, phiMap, inst->Argument(0), lane, waveSize);
             flows.folded = nullptr;
             inst->ReplaceUsesWith(real, true);
             flows.MarkMutated();

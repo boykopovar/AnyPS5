@@ -292,12 +292,15 @@ void APS5_VABI RttiFreeMemory(void*, void* memory, void* context) {
     RttiCallbacks().free(memory, context);
 }
 
+void PrintNotification(int error, std::size_t size) {
+    if (error == JsonErrorOutOfMemory) std::printf("[libSceJson] Allocation Fail. size = %zu\n", size);
+    else std::printf("[libSceJson] unknown notification[%#x]\n", static_cast<unsigned>(error));
+}
+
 void APS5_VABI RttiNotifyError(void*, int error, std::size_t size, void* context) {
     const auto callback = RttiCallbacks().notify;
     if (callback) callback(error, size, context);
-    else if (error == JsonErrorOutOfMemory)
-        std::printf("[libSceJson] Allocation Fail. size = %zu\n", size);
-    else std::printf("[libSceJson] unknown notification[%#x]\n", static_cast<unsigned>(error));
+    else PrintNotification(error, size);
 }
 
 void* const RttiAllocatorVtable[] = {
@@ -635,7 +638,10 @@ void Construct(Array& array, Array* guestTarget = nullptr, const char* function 
     array.items->head = NewArrayHead();
     array.items->SetOwner(nullptr);
 }
-void Destroy(String& string);
+void Destroy(String& string, const void* guestOwner = nullptr);
+void ClearGuestJsonText(String& string, const char* function);
+Text LoadGuestJsonText(const Text* source, const char* function);
+void StoreGuestJsonText(Text* destination, const Text& text, const char* function);
 void BindChildren(Value& value);
 void AssignNode(Value& destination, const Value& source, const Value* sourceKey = nullptr);
 void TransferPayload(Value& destination, Value& source);
@@ -1122,14 +1128,20 @@ void CopyInto(Value& destination, const Value& source, const Value* sourceKey);
 
 void SetDefaultHeaderRetired(ValueType type, const void* owner, bool retired);
 
-void Destroy(String& s) {
+void Destroy(String& s, const void* guestOwner) {
     if (!s.text) return;
-    ClearText(s);
-    SetDefaultHeaderRetired(TypeString, &s, true);
-    PoisonText(*s.text);
+    if (guestOwner) ClearGuestJsonText(s, __func__);
+    else ClearText(s);
+    const void* owner = guestOwner ? guestOwner : static_cast<const void*>(&s);
+    SetDefaultHeaderRetired(TypeString, owner, true);
+    if (guestOwner) {
+        auto text = LoadGuestJsonText(s.text, __func__);
+        PoisonText(text);
+        StoreGuestJsonText(s.text, text, __func__);
+    } else PoisonText(*s.text);
     Release(s.text);
     s.text = nullptr;
-    SetDefaultHeaderRetired(TypeString, &s, false);
+    SetDefaultHeaderRetired(TypeString, owner, false);
 }
 void Destroy(Array& a, Array* guestTarget = nullptr, const char* function = nullptr) {
     if (!a.items) return;
@@ -1650,13 +1662,13 @@ void CreateDefault(ValueType type) {
 
 int InitializeResources(void* self, const void* parameter, std::int32_t format, bool modern) {
     auto& state = State();
-    AllocationContext context;
-    std::memcpy(&context, parameter, offsetof(AllocationContext, fileBufferSize));
-    auto* const* table = *static_cast<void* const* const*>(context.allocator);
-    const auto allocate = reinterpret_cast<void* (APS5_VABI*)(void*, std::size_t, void*)>(table[2]);
+    AllocationContext context{};
+    if (!GuestCopyIn_nid_no_patch(&context, parameter, offsetof(AllocationContext, fileBufferSize))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto* const* table = LoadGuest<void* const*>(context.allocator, __func__);
+    const auto allocate = LoadGuest<void* (APS5_VABI*)(void*, std::size_t, void*)>(table + 2, __func__);
     auto* allocation = static_cast<AllocationContext*>(allocate(context.allocator, sizeof(AllocationContext), context.userData));
     if (!allocation) return JsonErrorOutOfMemory;
-    std::memcpy(&context.fileBufferSize, static_cast<const std::byte*>(parameter) + offsetof(AllocationContext, fileBufferSize), sizeof(context.fileBufferSize));
+    if (!GuestCopyIn_nid_no_patch(&context.fileBufferSize, static_cast<const std::byte*>(parameter) + offsetof(AllocationContext, fileBufferSize), sizeof(context.fileBufferSize))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     *allocation = context;
     state.allocation = allocation;
     state.floatFormat = format;
@@ -1677,7 +1689,7 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     if (!admitted || !state.recoveryMutex) { ReleaseInitialization(); return JsonErrorOutOfMemory; }
     state.paddedStringGrowth.store(CompiledSdk() > 0x044fffff, std::memory_order_release);
     state.initialized = true;
-    *static_cast<std::uint8_t*>(self) = 1;
+    StoreGuest<std::uint8_t>(self, 1, __func__);
     return 0;
 }
 
@@ -1872,7 +1884,7 @@ int SetGlobalHandler(void* self, TCallback Handlers::* callbackMember, void* Han
         TCallback callback, void* context, bool modernOnly = false) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (modernOnly && !state.floatFormatEnabled) return static_cast<int>(0x80848113);
     if (!callback) return JsonErrorInvalidArgument;
     if (state.handlers.*callbackMember) return static_cast<int>(0x80848112);
@@ -2098,6 +2110,37 @@ bool GuestTextLength(const char* text, std::size_t& length) {
     }
 }
 
+bool CopyGuestText(const char* text, std::string& out) {
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            const std::size_t len = static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            out.append(chunk, len);
+            out.push_back('\0');
+            return true;
+        }
+        out.append(chunk, count);
+        offset += count;
+    }
+}
+
+bool CopyGuestBytes(const char* source, std::size_t size, std::string& out) {
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - address % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, step)) return false;
+        out.append(chunk, step);
+        offset += step;
+    }
+    return true;
+}
+
 bool GuestBufferReadable(const void* address, std::size_t size) {
     char chunk[4096];
     for (std::size_t offset = 0; offset < size;) {
@@ -2109,10 +2152,198 @@ bool GuestBufferReadable(const void* address, std::size_t size) {
     return true;
 }
 
+void FaultGuestJsonString(const char* function) {
+    GuestFault_nid_no_patch(function);
+}
+
+void RequireGuestJsonStringStorage(String* destination, const char* function) {
+    if (!destination) FaultGuestJsonString(function);
+}
+
+Text LoadGuestJsonText(const Text* source, const char* function) {
+    Text text{};
+    if (!source || !GuestCopyIn_nid_no_patch(&text, source, sizeof(text))) FaultGuestJsonString(function);
+    if (!text.characters) FaultGuestJsonString(function);
+    if (text.length == std::numeric_limits<std::uint32_t>::max()) FaultGuestJsonString(function);
+    return text;
+}
+
+String LoadGuestJsonString(const String* source, const char* function) {
+    String value{};
+    if (!source || !GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) FaultGuestJsonString(function);
+    if (value.text) static_cast<void>(LoadGuestJsonText(value.text, function));
+    return value;
+}
+
+void StoreGuestJsonString(String* destination, const String& value, const char* function) {
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) FaultGuestJsonString(function);
+}
+
+void CopyGuestJsonBytesIn(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) FaultGuestJsonString(function);
+}
+
+void CopyGuestJsonBytesOut(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) FaultGuestJsonString(function);
+}
+
+void StoreGuestJsonText(Text* destination, const Text& text, const char* function) {
+    CopyGuestJsonBytesOut(destination, &text, sizeof(text), function);
+}
+
+std::string CopyGuestJsonCharacters(const Text& text, std::size_t offset, std::size_t count, const char* function) {
+    if (offset > text.length || count > text.length - offset) FaultGuestJsonString(function);
+    std::string copy(count, '\0');
+    if (!count) return copy;
+    const char* source = text.characters == emptyCharacters ? emptyCharacters : text.characters + offset;
+    CopyGuestJsonBytesIn(copy.data(), source, count, function);
+    return copy;
+}
+
+char LoadGuestJsonCharacter(const Text& text, std::size_t index, const char* function) {
+    if (index >= text.length) return emptyCharacters[0];
+    char value = 0;
+    const char* source = text.characters == emptyCharacters ? emptyCharacters : text.characters + index;
+    CopyGuestJsonBytesIn(&value, source, 1, function);
+    return value;
+}
+
+void ClearGuestJsonText(String& string, const char* function) {
+    if (!string.text) return;
+    auto text = LoadGuestJsonText(string.text, function);
+    if (!GuestWritable_nid_no_patch(string.text, sizeof(Text))) FaultGuestJsonString(function);
+    auto* previous = text.characters;
+    text.characters = emptyCharacters;
+    text.length = 0;
+    text.capacity = 0;
+    StoreGuestJsonText(string.text, text, function);
+    if (previous != emptyCharacters) Release(previous);
+}
+
+bool GrowGuestJsonText(Text* destination, Text text, std::size_t requested, const char* function) {
+    if (requested > std::numeric_limits<std::uint32_t>::max())
+        throw std::length_error("sce::Json::String: capacity exceeds 32 bits");
+    if (requested <= text.capacity) return true;
+    std::uint32_t capacity = static_cast<std::uint32_t>(requested);
+    const bool padded = State().paddedStringGrowth.load(std::memory_order_acquire);
+    if (padded) {
+        capacity |= 0x10;
+        if (capacity / 3 < text.capacity / 2) {
+            const auto grown = std::uint64_t{text.capacity} + text.capacity / 2;
+            capacity = static_cast<std::uint32_t>(std::min(grown, std::uint64_t{std::numeric_limits<std::uint32_t>::max()}));
+        }
+    }
+    if (!GuestWritable_nid_no_patch(destination, sizeof(Text))) FaultGuestJsonString(function);
+    const auto existing = CopyGuestJsonCharacters(text, 0, text.length, function);
+    auto* memory = static_cast<char*>(Allocate(capacity));
+    if (!memory) return false;
+    if (text.length) std::memcpy(memory, existing.data(), text.length);
+    memory[text.length] = 0;
+    auto* previous = text.characters;
+    text.characters = memory;
+    text.capacity = capacity;
+    try {
+        StoreGuestJsonText(destination, text, function);
+    } catch (...) {
+        Release(memory);
+        throw;
+    }
+    if (previous != emptyCharacters) Release(previous);
+    return true;
+}
+
+void AssignGuestJsonText(String& string, std::string_view bytes, bool preserveBinary, const char* function) {
+    if (!string.text) return;
+    auto text = LoadGuestJsonText(string.text, function);
+    if (bytes.data() == text.characters) return;
+    if (bytes.size() >= std::numeric_limits<std::uint32_t>::max())
+        throw std::length_error("sce::Json::String: length exceeds 32 bits");
+    ClearGuestJsonText(string, function);
+    if (bytes.empty() || (!preserveBinary && !bytes.front())) return;
+    auto* memory = static_cast<char*>(Allocate(bytes.size() + 1));
+    if (!memory) return;
+    std::memcpy(memory, bytes.data(), bytes.size());
+    memory[bytes.size()] = 0;
+    text = LoadGuestJsonText(string.text, function);
+    text.characters = memory;
+    text.length = static_cast<std::uint32_t>(bytes.size());
+    text.capacity = static_cast<std::uint32_t>(bytes.size() + 1);
+    try {
+        StoreGuestJsonText(string.text, text, function);
+    } catch (...) {
+        Release(memory);
+        throw;
+    }
+}
+
+void AppendGuestJsonText(String& string, std::string_view bytes, const char* function) {
+    if (!string.text) return;
+    auto text = LoadGuestJsonText(string.text, function);
+    if (bytes.size() >= std::numeric_limits<std::uint32_t>::max() - text.length)
+        throw std::length_error("sce::Json::String: length exceeds 32 bits");
+    const auto sourceAddress = reinterpret_cast<std::uintptr_t>(bytes.data());
+    const auto destinationAddress = reinterpret_cast<std::uintptr_t>(text.characters);
+    const bool aliases = sourceAddress >= destinationAddress && sourceAddress - destinationAddress < text.capacity;
+    const auto offset = sourceAddress - destinationAddress;
+    if (!GrowGuestJsonText(string.text, text, text.length + bytes.size() + 1, function)) return;
+    text = LoadGuestJsonText(string.text, function);
+    std::string appended(bytes);
+    if (aliases) appended = CopyGuestJsonCharacters(text, offset, bytes.size(), function);
+    if (!bytes.empty()) CopyGuestJsonBytesOut(text.characters + text.length, appended.data(), bytes.size(), function);
+    text.length += static_cast<std::uint32_t>(bytes.size());
+    const char terminator = 0;
+    CopyGuestJsonBytesOut(text.characters + text.length, &terminator, 1, function);
+    StoreGuestJsonText(string.text, text, function);
+}
+
+std::size_t FindGuestJsonText(const Text& text, const char* needle, std::size_t position, std::size_t count, const char* function) {
+    constexpr auto missing = std::numeric_limits<std::size_t>::max();
+    const std::size_t length = text.length;
+    if (!count) return position <= length ? position : missing;
+    if (position >= length || count > length - position) return missing;
+    if (!needle) GuestFault_nid_no_patch(function);
+    auto characters = CopyGuestJsonCharacters(text, 0, length, function);
+    characters.push_back('\0');
+    String local{};
+    Text localText{characters.data(), static_cast<std::uint32_t>(length), static_cast<std::uint32_t>(length + 1), 0};
+    local.text = &localText;
+    return FindText(local, needle, position, count);
+}
+
+std::size_t ReverseFindGuestJsonText(const Text& text, const char* needle, std::size_t position, std::size_t count, const char* function) {
+    constexpr auto missing = std::numeric_limits<std::size_t>::max();
+    const std::size_t length = text.length;
+    if (!count) return std::min(position, length);
+    if (count > length) return missing;
+    if (!needle) GuestFault_nid_no_patch(function);
+    auto characters = CopyGuestJsonCharacters(text, 0, length, function);
+    characters.push_back('\0');
+    String local{};
+    Text localText{characters.data(), static_cast<std::uint32_t>(length), static_cast<std::uint32_t>(length + 1), 0};
+    local.text = &localText;
+    return ReverseFindText(local, needle, position, count);
+}
+
 struct ScopedString {
     String string{};
-    explicit ScopedString(std::string_view text) { Construct(string, text); }
-    explicit ScopedString(const String& source) { Construct(string, source); }
+    explicit ScopedString(std::string_view text) {
+        try {
+            Construct(string, text);
+        } catch (...) {
+            Destroy(string);
+            throw;
+        }
+    }
+    explicit ScopedString(const String& source) {
+        try {
+            Construct(string, source);
+        } catch (...) {
+            Destroy(string);
+            throw;
+        }
+    }
     ~ScopedString() { Destroy(string); }
 };
 
@@ -2469,7 +2700,7 @@ public:
             };
             return Collection(position, '{', '}',
                 [](ObjectLink* link) { return NextObjectLink(link); },
-                [this, &value](ObjectLink* link) { Escape(link->pair.key); Character(':'); return SerializeValue(link->pair.value, &value); });
+                [this, &value](ObjectLink* link) { Escape(link->pair.key, true); Character(':'); return SerializeValue(link->pair.value, &value); });
         }
         return 0;
     }
@@ -2489,13 +2720,14 @@ private:
         ClearText(buffer);
         return result;
     }
-    void Escape(const String& string) {
+    void Escape(const String& string, bool objectKey = false) {
         Character('"');
         const auto view = View(string);
         const char* data = view.data();
         const std::size_t size = view.size();
         for (std::size_t i = 0; i < size;) {
             const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (objectKey && c == 0) break;
             if (CallbackSafeChar[c]) {
                 if (const std::size_t copied = AppendToSpareCapacityWhileSafe(buffer, data + i, size - i, CallbackSafeChar)) {
                     i += copied;
@@ -2603,10 +2835,16 @@ double ParseDecimal(std::string_view text) {
         if (cursor < text.size() && (text[cursor] == '+' || text[cursor] == '-')) divide = text[cursor++] == '-';
         if (!digit(cursor)) return 0;
         std::uint32_t exponent = 0;
-        while (digit(cursor)) exponent = exponent * 10 + static_cast<unsigned>(text[cursor++] - '0');
+        while (digit(cursor)) {
+            const auto next = static_cast<std::uint32_t>(text[cursor++] - '0');
+            constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
+            exponent = exponent > (limit - next) / 10 ? limit : exponent * 10 + next;
+        }
         while (exponent-- && magnitude != 0 && !std::isinf(magnitude)) {
+            const double previous = magnitude;
             if (divide) magnitude /= 10.0;
             else magnitude *= 10.0;
+            if (magnitude == previous) break;
         }
     }
     return magnitude * sign;
@@ -2784,7 +3022,6 @@ private:
         if (peek() >= 0 && peek() == '.') {
             integral = false;
             append(static_cast<char>(take()));
-            if (peek() < 0 || peek() < '0' || peek() > '9') return false;
             while (peek() >= 0 && peek() >= '0' && peek() <= '9') append(static_cast<char>(take()));
         }
         if (peek() >= 0 && (peek() == 'e' || peek() == 'E')) {
@@ -2971,7 +3208,7 @@ void* const JsonMemAllocatorVtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN3sce4Json11InitializerC1Ev(void* self) {
-    *static_cast<std::uint8_t*>(self) = 0;
+    StoreGuest<std::uint8_t>(self, 0, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json11InitializerD1Ev(void* self) {
@@ -2982,9 +3219,9 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE(void*
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    if (state.allocation || state.initialized || *static_cast<const std::uint8_t*>(self)) return JsonErrorAlreadyInitialized;
+    if (state.allocation || state.initialized || LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorAlreadyInitialized;
     if (!parameter) return JsonErrorInvalidArgument;
-    if (!*static_cast<void* const*>(parameter)) return JsonErrorOutOfMemory;
+    if (!LoadGuest<void*>(parameter, __func__)) return JsonErrorOutOfMemory;
     ResetDefaults();
     return InitializeResources(self, parameter, 2, false);
 }
@@ -3015,7 +3252,7 @@ int APS5_VABI _ZN3sce4Json11Initializer9terminateEv(void* self) {
     std::lock_guard callbackLock(state.callbackMutex);
     KernelMutexLock recoveryLock(state.recoveryMutex);
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (state.internalMutexRetired || state.recoveryMutexRetired || state.retiredDefaultHeaders) NotImplemented_nid_no_patch(__func__);
     if (state.terminating || state.callbackActive || (allocatorCallbackDepth && state.allocationDepth)) NotImplemented_nid_no_patch(__func__);
     TerminationScope termination(state.terminating);
@@ -3025,14 +3262,14 @@ int APS5_VABI _ZN3sce4Json11Initializer9terminateEv(void* self) {
     ReleaseRecoveryState();
     recoveryLock.Unlock();
     ReleaseKernelResources();
-    *static_cast<std::uint8_t*>(self) = 0;
+    StoreGuest<std::uint8_t>(self, 0, __func__);
     return 0;
 }
 
 int APS5_VABI _ZN3sce4Json11Initializer27setGlobalNullAccessCallBackEPFRKNS0_5ValueENS0_9ValueTypeEPS3_PvES7_(void* self, NullAccessCallback callback, void* context) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.initialized || !*static_cast<const std::uint8_t*>(self)) return JsonErrorNotInitialized;
+    if (!state.initialized || !LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorNotInitialized;
     if (!callback) return JsonErrorInvalidArgument;
     if (state.callback) return static_cast<int>(0x80848112);
     state.callback = callback;
@@ -3057,7 +3294,7 @@ int APS5_VABI _ZN3sce4Json11Initializer36setGlobalElementAccessFailureHandlerEPF
 }
 
 void APS5_VABI _ZN3sce4Json12MemAllocatorC2Ev(void* self) {
-    *static_cast<void* const**>(self) = &JsonMemAllocatorVtable[2];
+    StoreGuest<void* const*>(self, &JsonMemAllocatorVtable[2], __func__);
 }
 
 void APS5_VABI _ZN3sce4Json12MemAllocatorD2Ev(void*) {}
@@ -3085,106 +3322,303 @@ Object* _ZN3sce4Json5Value12s_nullobjectE = nullptr;
 }
 std::size_t _ZN3sce4Json6String4nposE = static_cast<std::size_t>(-1);
 
-void APS5_VABI _ZN3sce4Json6StringC1Ev(String* self) { Construct(*self, std::string_view{}); }
+void APS5_VABI _ZN3sce4Json6StringC1Ev(String* self) {
+    RequireGuestJsonStringStorage(self, __func__);
+    ScopedString local{std::string_view{}};
+    StoreGuestJsonString(self, local.string, __func__);
+    local.string = {};
+}
 void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) {
+    RequireGuestJsonStringStorage(self, __func__);
     std::size_t length = 0;
     if (text && !GuestTextLength(text, length)) text = nullptr;
-    Construct(*self, text ? std::string_view{text, length} : std::string_view{""});
+    ScopedString local{text ? std::string_view{text, length} : std::string_view{""}};
+    StoreGuestJsonString(self, local.string, __func__);
+    local.string = {};
 }
-void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) { Construct(*self, *other); }
-void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) { Destroy(*self); }
+void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) {
+    const auto source = LoadGuestJsonString(other, __func__);
+    RequireGuestJsonStringStorage(self, __func__);
+    if (GuestRangesOverlap(self, sizeof(String), other, sizeof(String))) FaultGuestJsonString(__func__);
+    std::string characters;
+    if (source.text) {
+        const auto text = LoadGuestJsonText(source.text, __func__);
+        characters = CopyGuestJsonCharacters(text, 0, text.length, __func__);
+    }
+    ScopedString local{std::string_view{}};
+    if (source.text) AssignText(local.string, characters, true);
+    else {
+        Destroy(local.string);
+        local.string.text = nullptr;
+    }
+    StoreGuestJsonString(self, local.string, __func__);
+    local.string = {};
+}
+void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) {
+    if (!self || !GuestWritable_nid_no_patch(self, sizeof(String))) FaultGuestJsonString(__func__);
+    auto local = LoadGuestJsonString(self, __func__);
+    Destroy(local, self);
+    StoreGuestJsonString(self, local, __func__);
+}
 String* APS5_VABI _ZN3sce4Json6StringaSERKS1_(String* self, const String* other) {
-    if (self->text != other->text && other->text) AssignText(*self, View(*other), true);
+    auto destination = LoadGuestJsonString(self, __func__);
+    const auto source = LoadGuestJsonString(other, __func__);
+    if (self != other && GuestRangesOverlap(self, sizeof(String), other, sizeof(String))) FaultGuestJsonString(__func__);
+    if (destination.text != source.text && source.text) {
+        const auto text = LoadGuestJsonText(source.text, __func__);
+        const auto characters = CopyGuestJsonCharacters(text, 0, text.length, __func__);
+        AssignGuestJsonText(destination, characters, true, __func__);
+    }
     return self;
 }
-const char* APS5_VABI _ZNK3sce4Json6String5c_strEv(const String* self) { return Characters(*self); }
-bool APS5_VABI _ZNK3sce4Json6String5emptyEv(const String* self) { return View(*self).empty(); }
-std::size_t APS5_VABI _ZNK3sce4Json6String6lengthEv(const String* self) { return View(*self).size(); }
-std::size_t APS5_VABI _ZNK3sce4Json6String4sizeEv(const String* self) { return View(*self).size(); }
-std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) { return self->text ? self->text->capacity : 0; }
-bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
-    std::size_t length = 0;
-    return text != nullptr && GuestTextLength(text, length) && CompareText(Characters(*self), text) == 0;
+const char* APS5_VABI _ZNK3sce4Json6String5c_strEv(const String* self) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    return local.text ? LoadGuestJsonText(local.text, __func__).characters : emptyCharacters;
 }
-bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) { return other != nullptr && CompareText(Characters(*self), Characters(*other)) == 0; }
-void APS5_VABI _ZN3sce4Json6String5clearEv(String* self) { ClearText(*self); }
+bool APS5_VABI _ZNK3sce4Json6String5emptyEv(const String* self) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    return !local.text || LoadGuestJsonText(local.text, __func__).length == 0;
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String6lengthEv(const String* self) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    return local.text ? LoadGuestJsonText(local.text, __func__).length : 0;
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String4sizeEv(const String* self) {
+    return _ZNK3sce4Json6String6lengthEv(self);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    return local.text ? LoadGuestJsonText(local.text, __func__).capacity : 0;
+}
+bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestText;
+    if (text == nullptr || !CopyGuestText(text, guestText)) return false;
+    if (!local.text) return CompareText(emptyCharacters, guestText.c_str()) == 0;
+    const auto header = LoadGuestJsonText(local.text, __func__);
+    auto characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+    characters.push_back('\0');
+    return CompareText(characters.c_str(), guestText.c_str()) == 0;
+}
+bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    if (other == nullptr) return false;
+    const auto rhs = LoadGuestJsonString(other, __func__);
+    std::string left;
+    std::string right;
+    if (local.text) {
+        const auto header = LoadGuestJsonText(local.text, __func__);
+        left = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+    }
+    if (rhs.text) {
+        const auto header = LoadGuestJsonText(rhs.text, __func__);
+        right = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+    }
+    left.push_back('\0');
+    right.push_back('\0');
+    return CompareText(left.c_str(), right.c_str()) == 0;
+}
+void APS5_VABI _ZN3sce4Json6String5clearEv(String* self) {
+    auto local = LoadGuestJsonString(self, __func__);
+    ClearGuestJsonText(local, __func__);
+}
 void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
-    if (!self->text || count == self->text->length) return;
-    auto& text = *self->text;
-    if (count < text.length) { text.characters[count] = 0; text.length = static_cast<std::uint32_t>(count); }
-    else if (count < std::numeric_limits<std::uint32_t>::max() && Grow(text, count + 1)) {
-        std::memset(text.characters + text.length, 0, count - text.length + 1);
+    auto local = LoadGuestJsonString(self, __func__);
+    if (!local.text) return;
+    auto text = LoadGuestJsonText(local.text, __func__);
+    if (count == text.length) return;
+    if (count < text.length) {
+        if (!GuestWritable_nid_no_patch(local.text, sizeof(Text))) FaultGuestJsonString(__func__);
+        const char terminator = 0;
+        if (text.characters != emptyCharacters) CopyGuestJsonBytesOut(text.characters + count, &terminator, 1, __func__);
         text.length = static_cast<std::uint32_t>(count);
+        StoreGuestJsonText(local.text, text, __func__);
+    } else if (count < std::numeric_limits<std::uint32_t>::max() && GrowGuestJsonText(local.text, text, count + 1, __func__)) {
+        text = LoadGuestJsonText(local.text, __func__);
+        if (count > text.length) {
+            std::string zeros(count - text.length + 1, '\0');
+            CopyGuestJsonBytesOut(text.characters + text.length, zeros.data(), zeros.size(), __func__);
+        }
+        text.length = static_cast<std::uint32_t>(count);
+        StoreGuestJsonText(local.text, text, __func__);
     } else if (count >= std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("sce::Json::String: length exceeds 32 bits");
     }
 }
-void APS5_VABI _ZN3sce4Json6String7reserveEm(String* self, std::size_t capacity) { if (self->text) Grow(*self->text, capacity); }
+void APS5_VABI _ZN3sce4Json6String7reserveEm(String* self, std::size_t capacity) {
+    auto local = LoadGuestJsonString(self, __func__);
+    if (!local.text) return;
+    GrowGuestJsonText(local.text, LoadGuestJsonText(local.text, __func__), capacity, __func__);
+}
 String* APS5_VABI _ZN3sce4Json6String6appendERKS1_(String* self, const String* other) {
-    AppendText(*self, Characters(*other));
+    auto local = LoadGuestJsonString(self, __func__);
+    const auto source = LoadGuestJsonString(other, __func__);
+    std::string characters;
+    if (source.text) {
+        const auto text = LoadGuestJsonText(source.text, __func__);
+        characters = CopyGuestJsonCharacters(text, 0, text.length, __func__);
+        const auto prefix = characters.find('\0');
+        if (prefix != std::string::npos) characters.resize(prefix);
+    }
+    AppendGuestJsonText(local, characters, __func__);
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text) {
+    auto local = LoadGuestJsonString(self, __func__);
     if (!text) throw std::invalid_argument("sce::Json::String::append: null text");
     std::size_t length = 0;
     if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::append: unreadable text");
-    AppendText(*self, std::string_view{text, length});
+    std::string characters(length, '\0');
+    if (length) CopyGuestJsonBytesIn(characters.data(), text, length, __func__);
+    AppendGuestJsonText(local, characters, __func__);
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text, std::size_t length) {
+    auto local = LoadGuestJsonString(self, __func__);
     if (!text && length) throw std::invalid_argument("sce::Json::String::append: null text");
     if (length && !GuestBufferReadable(text, length))
         throw std::invalid_argument("sce::Json::String::append: unreadable text");
-    AppendText(*self, {text ? text : "", length});
+    std::string characters(length, '\0');
+    if (length) CopyGuestJsonBytesIn(characters.data(), text, length, __func__);
+    AppendGuestJsonText(local, characters, __func__);
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6StringpLEPKc(String* self, const char* text) { return _ZN3sce4Json6String6appendEPKc(self, text); }
 String* APS5_VABI _ZN3sce4Json6StringpLEh(String* self, unsigned char ch) {
-    const char text[]{static_cast<char>(ch), 0};
-    AppendText(*self, text);
+    auto local = LoadGuestJsonString(self, __func__);
+    if (ch) {
+        const char text[]{static_cast<char>(ch)};
+        AppendGuestJsonText(local, std::string_view{text, 1}, __func__);
+    }
     return self;
 }
 String* APS5_VABI _ZNK3sce4Json6String6substrEmm(String* result, const String* self, std::size_t position, std::size_t length) {
-    const auto source = View(*self);
-    if (position > source.size()) throw std::out_of_range("sce::Json::String::substr: position past the end");
-    Construct(*result, std::string_view{});
-    AssignText(*result, source.substr(position, length), true);
+    const auto local = LoadGuestJsonString(self, __func__);
+    const auto header = local.text ? LoadGuestJsonText(local.text, __func__) : Text{emptyCharacters, 0, 0, 0};
+    if (position > header.length) throw std::out_of_range("sce::Json::String::substr: position past the end");
+    RequireGuestJsonStringStorage(result, __func__);
+    if (GuestRangesOverlap(result, sizeof(String), self, sizeof(String))) FaultGuestJsonString(__func__);
+    const auto count = std::min(length, static_cast<std::size_t>(header.length) - position);
+    const auto characters = CopyGuestJsonCharacters(header, position, count, __func__);
+    ScopedString built{std::string_view{}};
+    AssignText(built.string, characters, true);
+    StoreGuestJsonString(result, built.string, __func__);
+    built.string = {};
     return result;
 }
 char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) {
-    return !self->text ? 0 : index < self->text->length ? self->text->characters[index] : emptyCharacters[0];
+    const auto local = LoadGuestJsonString(self, __func__);
+    if (!local.text) return 0;
+    return LoadGuestJsonCharacter(LoadGuestJsonText(local.text, __func__), index, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
     std::size_t count = 0;
-    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
-    return FindText(*self, needle, position, count);
+    if (needle) {
+        if (!CopyGuestText(needle, guestNeedle)) return static_cast<std::size_t>(-1);
+        count = guestNeedle.size() - 1;
+    }
+    if (!local.text) return static_cast<std::size_t>(-1);
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle ? guestNeedle.c_str() : nullptr, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
-    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
-    return FindText(*self, needle, position, count);
+    const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
+    if (needle && count && !CopyGuestBytes(needle, count, guestNeedle)) return static_cast<std::size_t>(-1);
+    if (!local.text) return static_cast<std::size_t>(-1);
+    const char* copied = needle ? (count ? guestNeedle.c_str() : "") : nullptr;
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), copied, position, count, __func__);
 }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) { return FindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
+std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    const auto other = LoadGuestJsonString(needle, __func__);
+    if (!local.text) return static_cast<std::size_t>(-1);
+    std::string characters;
     std::size_t count = 0;
-    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
-    return ReverseFindText(*self, needle, position, count);
+    if (other.text) {
+        const auto header = LoadGuestJsonText(other.text, __func__);
+        characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+        const auto prefix = characters.find('\0');
+        count = prefix == std::string::npos ? header.length : prefix;
+        characters.resize(count);
+    }
+    characters.push_back('\0');
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), characters.c_str(), position, count, __func__);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
+    std::size_t count = 0;
+    if (needle) {
+        if (!CopyGuestText(needle, guestNeedle)) return static_cast<std::size_t>(-1);
+        count = guestNeedle.size() - 1;
+    }
+    if (!local.text) return static_cast<std::size_t>(-1);
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), needle ? guestNeedle.c_str() : nullptr, position, count, __func__);
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
-    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
-    return ReverseFindText(*self, needle, position, count);
+    const auto local = LoadGuestJsonString(self, __func__);
+    std::string guestNeedle;
+    if (needle && count && !CopyGuestBytes(needle, count, guestNeedle)) return static_cast<std::size_t>(-1);
+    if (!local.text) return static_cast<std::size_t>(-1);
+    const char* copied = needle ? (count ? guestNeedle.c_str() : "") : nullptr;
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), copied, position, count, __func__);
 }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) { return ReverseFindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEcm(const String* self, char character, std::size_t position) { return FindText(*self, &character, position, 1); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char character, std::size_t position) { return ReverseFindText(*self, &character, position, 1); }
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    const auto other = LoadGuestJsonString(needle, __func__);
+    if (!local.text) return static_cast<std::size_t>(-1);
+    std::string characters;
+    std::size_t count = 0;
+    if (other.text) {
+        const auto header = LoadGuestJsonText(other.text, __func__);
+        characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+        const auto prefix = characters.find('\0');
+        count = prefix == std::string::npos ? header.length : prefix;
+        characters.resize(count);
+    }
+    characters.push_back('\0');
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), characters.c_str(), position, count, __func__);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEcm(const String* self, char character, std::size_t position) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    if (!local.text) return static_cast<std::size_t>(-1);
+    return FindGuestJsonText(LoadGuestJsonText(local.text, __func__), &character, position, 1, __func__);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char character, std::size_t position) {
+    const auto local = LoadGuestJsonString(self, __func__);
+    if (!local.text) return static_cast<std::size_t>(-1);
+    return ReverseFindGuestJsonText(LoadGuestJsonText(local.text, __func__), &character, position, 1, __func__);
+}
 int APS5_VABI _ZNK3sce4Json6String7compareEPKc(const String* self, const char* text) {
+    const auto local = LoadGuestJsonString(self, __func__);
     if (!text) throw std::invalid_argument("sce::Json::String::compare: null text");
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
-    return CompareText(Characters(*self), text);
+    std::string guestText;
+    if (!CopyGuestText(text, guestText)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
+    if (!local.text) return CompareText(emptyCharacters, guestText.c_str());
+    const auto header = LoadGuestJsonText(local.text, __func__);
+    auto characters = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+    characters.push_back('\0');
+    return CompareText(characters.c_str(), guestText.c_str());
 }
 int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const String* other) {
+    const auto local = LoadGuestJsonString(self, __func__);
     if (!other) throw std::invalid_argument("sce::Json::String::compare: null other");
-    return CompareText(Characters(*self), Characters(*other));
+    const auto rhs = LoadGuestJsonString(other, __func__);
+    std::string left;
+    std::string right;
+    if (local.text) {
+        const auto header = LoadGuestJsonText(local.text, __func__);
+        left = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+    }
+    if (rhs.text) {
+        const auto header = LoadGuestJsonText(rhs.text, __func__);
+        right = CopyGuestJsonCharacters(header, 0, header.length, __func__);
+    }
+    left.push_back('\0');
+    right.push_back('\0');
+    return CompareText(left.c_str(), right.c_str());
 }
 
 void APS5_VABI _ZN3sce4Json5ArrayC1Ev(Array* self) {
@@ -4037,11 +4471,13 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E(void
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    if (state.allocation || state.initialized || *static_cast<const std::uint8_t*>(self)) return JsonErrorAlreadyInitialized;
-    if (!parameter || !parameter->allocator || static_cast<std::uint32_t>(parameter->specialFloatFormatType) > 2)
+    if (state.allocation || state.initialized || LoadGuest<std::uint8_t>(self, __func__)) return JsonErrorAlreadyInitialized;
+    if (!parameter) return JsonErrorInvalidArgument;
+    const auto params = LoadGuest<InitParameter2>(parameter, __func__);
+    if (!params.allocator || static_cast<std::uint32_t>(params.specialFloatFormatType) > 2)
         return JsonErrorInvalidArgument;
     ResetDefaults();
-    return InitializeResources(self, parameter, parameter->specialFloatFormatType, true);
+    return InitializeResources(self, parameter, params.specialFloatFormatType, true);
 }
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv(Value* self) {
@@ -4052,9 +4488,8 @@ void APS5_VABI _ZN3sce4Json5Value5clearEv(Value* self) {
 
 void APS5_VABI _ZN3sce4Json12MemAllocator11notifyErrorEimPv(void* self, int error, std::size_t size, void* userData) {
     (void)self;
-    (void)error;
-    (void)size;
     (void)userData;
+    PrintNotification(error, size);
 }
 
 int APS5_VABI _ZN3sce4Json5Value21setNullAccessCallBackEPFRKS1_NS0_9ValueTypeEPS2_PvES6_(Value* self, NullAccessCallback callback, void* context) {

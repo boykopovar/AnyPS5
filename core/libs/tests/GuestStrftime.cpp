@@ -28,8 +28,6 @@ GuestTm MakeTime() {
     time.tm_sec = 9;
     time.tm_wday = 5;
     time.tm_yday = 274;
-    time.tm_gmtoff = 19800;
-    time.tm_zone = "XYZ";
     return time;
 }
 
@@ -123,7 +121,6 @@ int main() {
 
     GuestTm zone = base;
     zone.tm_isdst = 1;
-    zone.tm_gmtoff = -1;
     Check("zone in daylight time", zone, "%z", "-0200");
     zone.tm_isdst = -1;
     Check("zone with unknown daylight time", zone, "%z", "-0300");

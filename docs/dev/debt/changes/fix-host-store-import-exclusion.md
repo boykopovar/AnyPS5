@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Guest stores during a host-pointer import](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (libSceAgcDriver) - on Windows, `vkAllocateMemory` of a host-pointer import can lose a concurrent guest store to byte 0 of a 4 KiB page: it writes the old value back. Direct memory the guest already has is imported through an alias while its views are read-only, so guest stores wait. Still open: memory without a section, pages marked to be compared, ranges with a pinned guest stack, runs cut by the import's bounds or overlapping a live direct import, imports inside the guest's map call, stores by the importing thread, and the settle read. That memory stays write-tracked by protection: without complete `--frame-red-zone` framing a faulting store can overwrite the red zone of its leaf. Aliased memory gets no label read traps, so every label stores its small images. Linux and macOS: unmeasured. Closes when: every import of guest-writable memory holds guest stores back.

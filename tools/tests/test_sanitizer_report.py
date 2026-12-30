@@ -41,6 +41,15 @@ class SanitizerReportTests(unittest.TestCase):
             code = sanitizer_report.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_sanitizer_requires_known(self):
+        path = self.write(suite(case("ok")))
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            sanitizer_report.main([str(path), "--sanitizer", "address"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("--sanitizer needs --known", errors.getvalue())
+
     def test_stdout_and_stderr_have_separate_diagnostic_lines(self):
         split = "<system-out>ERROR: Address</system-out><system-err>Sanitizer: overflow</system-err>"
         whole = "<system-out>progress</system-out><system-err>ERROR: AddressSanitizer: overflow</system-err>"
@@ -89,6 +98,25 @@ class SanitizerReportTests(unittest.TestCase):
                 self.assertEqual((code, stderr), (0, ""))
                 self.assertEqual(json.loads(stdout)["tests"][0]["outcome"], "passed")
 
+    def test_timestamped_application_log_does_not_hide_ctest_failure(self):
+        log = "[INFO] 12:34:56: runtime error: invalid fixture argument"
+        diagnostic = "code.cc:12:3: runtime error: saw 12:34:56: runtime error: text"
+        fallback = "runtime error: signed integer overflow"
+        junit = self.write(suite(
+            case("unit", "fail", f'<failure message="Timeout"/><system-out>{log}\n</system-out>'),
+            case("source", "fail", f'<failure message="Failed"/><system-out>{diagnostic}</system-out>'),
+            case("fallback", "fail", f'<failure message="Failed"/><system-out>{log}\n{fallback}</system-out>'),
+        ))
+        summary = self.write("", "summary.md")
+        code, stdout, stderr = self.run_main(junit, "--json", "--summary", summary)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertEqual({test["name"]: test["report"] for test in json.loads(stdout)["tests"]},
+                         {"unit": None, "source": diagnostic, "fallback": fallback})
+        markdown = summary.read_text(encoding="utf-8")
+        self.assertIn("| `unit` | Timeout |", markdown)
+        self.assertIn(f"| `source` | {diagnostic} |", markdown)
+        self.assertIn(f"| `fallback` | {fallback} |", markdown)
+
     def test_runtime_error_can_reference_a_log_timestamp(self):
         report = r"D:\build folder\src\value.cpp:12:3: runtime error: saw log entry 12:34:56: runtime error: text"
         path = self.write(suite(case("undefined", body=f"<system-err>{report}</system-err>")))
@@ -102,6 +130,32 @@ class SanitizerReportTests(unittest.TestCase):
         code, stdout, stderr = self.run_main(path, "--json")
         self.assertEqual((code, stderr), (1, ""))
         self.assertEqual(json.loads(stdout)["tests"][0]["report"], report)
+
+    def test_json_stdout_may_not_be_the_summary_file_or_a_hard_link_to_it(self):
+        junit = self.write(suite(case("unit", "fail", '<failure message="Failed"/>')))
+        summary = self.write("", "summary.md")
+        for target in (summary, Path(self.directory.name) / "link.md"):
+            if target != summary:
+                os.link(summary, target)
+            with self.subTest(target=target.name), open(target, "a", encoding="utf-8") as redirected:
+                completed = subprocess.run([sys.executable, str(Path(sanitizer_report.__file__)), str(junit),
+                                            "--json", "--summary", str(summary)],
+                                           stdout=redirected, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(completed.returncode, 2, completed.stderr.decode("utf-8"))
+            self.assertIn(b"must not be the same file as stdout", completed.stderr)
+        self.assertEqual(summary.read_text(encoding="utf-8"), "")
+
+    def test_json_stdout_to_a_different_file_still_writes_both_outputs(self):
+        junit = self.write(suite(case("unit", "fail", '<failure message="Failed"/>')))
+        summary = self.write("", "summary.md")
+        other = self.write("", "stdout.json")
+        with open(other, "a", encoding="utf-8") as redirected:
+            completed = subprocess.run([sys.executable, str(Path(sanitizer_report.__file__)), str(junit),
+                                        "--json", "--summary", str(summary)],
+                                       stdout=redirected, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(completed.returncode, 1, completed.stderr.decode("utf-8"))
+        self.assertIn('"unexpected_failure": true', other.read_text(encoding="utf-8"))
+        self.assertIn("| `unit` |", summary.read_text(encoding="utf-8"))
 
     def test_summary_is_preferred_in_json_and_markdown(self):
         summary = "SUMMARY: AddressSanitizer: heap-buffer-overflow in Inspect"
@@ -149,6 +203,38 @@ class SanitizerReportTests(unittest.TestCase):
         code, stdout, _ = self.run_main(path)
         self.assertEqual(code, 1)
         self.assertIn("4 tests: 0 passed, 2 skipped, 2 failed.", stdout)
+
+    def test_ctest_skip_does_not_hide_a_sanitizer_finding(self):
+        skip_code = '<skipped message="SKIP_RETURN_CODE=77"/>'
+        skip_regex = '<skipped message="SKIP_REGULAR_EXPRESSION_MATCHED"/>'
+        overflow = "setup.cpp:10:15: runtime error: signed integer overflow"
+        summary = "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior setup.cpp:10:15"
+        path = self.write(suite(
+            case("code", "notrun", skip_code + f"<system-out>{overflow}</system-out>"),
+            case("regex", "notrun", skip_regex + f"<system-out>device unavailable\n{summary}</system-out>"),
+            case("clean", "notrun", skip_code + "<system-out>runtime error: device unavailable</system-out>"),
+        ))
+        output = Path(self.directory.name) / "summary.md"
+        code, stdout, stderr = self.run_main(path, "--json", "--summary", output)
+        self.assertEqual((code, stderr), (1, ""))
+        tests = json.loads(stdout)["tests"]
+        self.assertEqual([(test["name"], test["outcome"], test["unexpected"]) for test in tests],
+                         [("clean", "skipped", False), ("code", "failed", True), ("regex", "failed", True)])
+        markdown = output.read_text(encoding="utf-8")
+        self.assertIn("3 tests: 0 passed, 1 skipped, 2 failed.", markdown)
+        self.assertIn(f"| `code` | {overflow} |", markdown)
+        self.assertIn(f"| `regex` | {summary} |", markdown)
+
+    def test_unrun_and_disabled_tests_keep_their_status(self):
+        output = "<system-out>ERROR: AddressSanitizer: invalid access</system-out>"
+        path = self.write(suite(
+            case("missing", "notrun", '<skipped message="Unable to find executable"/>' + output),
+            case("disabled", "disabled", output),
+            case("skipped", "run", "<skipped/>" + output),
+        ))
+        self.assertEqual(sanitizer_report.results(path), {
+            "missing": "notrun", "disabled": "skipped", "skipped": "skipped",
+        })
 
     def test_known_failure_cannot_hide_a_test_that_did_not_run(self):
         path = self.write(suite(
