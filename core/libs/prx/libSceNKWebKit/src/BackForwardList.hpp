@@ -19,7 +19,7 @@ struct WebProcess;
 class BackForwardListItem final : public ObjectOf<ObjectType::BackForwardListItem> {
 public:
     BackForwardListItem() = default;
-    explicit BackForwardListItem(SessionItem state) : state(std::move(state)) {}
+    explicit BackForwardListItem(SessionItem state);
     BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL);
 
     static bool AnyOf(const std::function<bool(const std::string& url)>& isWanted);

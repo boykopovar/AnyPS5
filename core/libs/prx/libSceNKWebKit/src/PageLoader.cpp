@@ -424,6 +424,7 @@ std::shared_ptr<DocumentLoad> LoadOfItem(const Retained<BackForwardListItem>& it
     auto load = LoadOf(ParseURL(item->Address().value_or(std::string())));
     load->type = LoadType::BackForward;
     load->targetItem = item;
+    load->externalAddresses = static_cast<ExternalAddresses>(item->state.externalURLsPolicy);
     load->navigation = std::move(navigation);
     return load;
 }
@@ -918,6 +919,7 @@ void PageLoader::setPendingReload(std::uint64_t navigationID, const std::string&
 }
 
 void PageLoader::postLoadOfItem(const Load& load) {
+    load->pageSettings = settings;
     const bool isKnownToWebProcess = std::ranges::any_of(process->pages, [&load](const Page* other) {
         return static_cast<const BackForwardList&>(*other->backForwardList).Contains(*load->targetItem);
     });
@@ -1926,6 +1928,8 @@ void PageLoader::webPageReload(const Retained<Navigation>& navigation, const Ret
     load->type = type;
     load->navigation = navigation;
     load->reloadedItem = item;
+    load->externalAddresses = shown->externalAddresses;
+    load->pageSettings = shown->pageSettings;
     load->fields = shown->fields;
     if (!load->fields.reloadHeaders.empty()) load->fields.keptHeaders = std::exchange(load->fields.reloadHeaders, {});
     webPageAskPolicy(load);

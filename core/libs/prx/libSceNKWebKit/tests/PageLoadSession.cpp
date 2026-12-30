@@ -222,8 +222,89 @@ void TestRestoredList() {
     Require(history.items[2].itemIdentifier != 0 && history.items[3].itemIdentifier != history.items[2].itemIdentifier);
 }
 
+struct RestoredScene : NetworkScene {
+    RestoredScene() = default;
+    explicit RestoredScene(const void* state) { Restore(state); }
+
+    void Restore(const void* state) { WKPageRestoreFromSessionStateWithoutNavigation(page, state); }
+
+    void EndProcess() {
+        WKPageTerminate(page);
+        RunUntilIdle();
+        Take();
+    }
+
+    std::string Go(int offset) {
+        WKPageGoToBackForwardListItem(page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(page), offset));
+        return Wait();
+    }
+
+    void Expect(const char* title, double scale) const {
+        RequireText(TitleOf(*this), title);
+        Require(WKPageGetScaleFactor(page) == scale);
+    }
+};
+
+void TestLoadsOfARestoredList() {
+    NetworkScene first;
+    first.Run(kFile.c_str());
+    SetScale(first, 1.5);
+    first.RunURL("moved");
+    SetScale(first, 2);
+    first.RunURL("b.html");
+    const Owned state(WKPageCopySessionState(first.page, nullptr, nullptr));
+
+    RestoredScene scene(state.Get());
+    RequirePart(scene.Reload(), "\ncommit | b.html - b.html - 0.50\n");
+    scene.Expect("B", 1);
+    SetScale(scene, 1.25);
+    RequirePart(scene.Go(-1), "\naction | a.html - b.html a.html 0.10\n");
+    scene.Expect("A", 2);
+    RequireText(TextOf(SavedListOf(scene)), "A: " + kFile + " from " + kFile + " 1.50 0\nA: a.html from moved 2.00 1\nB: b.html from b.html 1.25 1\n");
+    scene.EndProcess();
+    scene.Go(-1);
+    scene.Expect("A", 1.5);
+    scene.EndProcess();
+    scene.Go(2);
+    scene.Expect("B", 1.25);
+}
+
+void TestAccessOfARestoredFile() {
+    const std::string address = "file:///page/in/b.html";
+    NetworkScene first;
+    first.Run(address.c_str(), "file:///page/in/");
+    const Owned state(WKPageCopySessionState(first.page, nullptr, nullptr));
+    for (const bool mayReadTheFile : {false, true}) {
+        RestoredScene scene;
+        if (mayReadTheFile) scene.Run(address.c_str(), "file:///page/in/");
+        scene.Restore(state.Get());
+        if (mayReadTheFile) scene.Go(0);
+        else scene.Reload();
+        scene.Expect("B", 1);
+        NetworkScene other(&scene);
+        const auto events = other.Run("file:///page/a.html", "file:///page/in/");
+        if (mayReadTheFile) RequireText(events, "");
+        else Require(events.ends_with("\nfinish | file:///page/a.html - file:///page/a.html - 1.00"));
+    }
+}
+
+void TestReloadAfterARestore() {
+    NetworkScene first;
+    first.RunURL("a.html");
+    const Owned state(WKPageCopySessionState(first.page, nullptr, nullptr));
+    RestoredScene scene;
+    scene.RunURL("b.html");
+    scene.Restore(state.Get());
+    scene.Reload();
+    scene.Expect("B", 1);
+    RequireText(TextOf(SavedListOf(scene)), "A: a.html from a.html 0.00 1\n");
+    scene.EndProcess();
+    scene.Reload();
+    scene.Expect("A", 1);
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList});
+    RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore});
 }

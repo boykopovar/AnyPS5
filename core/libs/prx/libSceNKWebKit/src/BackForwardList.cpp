@@ -95,6 +95,10 @@ bool BackForwardListItem::AnyOf(const std::function<bool(const std::string& url)
     });
 }
 
+BackForwardListItem::BackForwardListItem(SessionItem saved) : state(std::move(saved)) {
+    if (state.mainFrame.pageScaleFactor != 0) pageScaleFactor = state.mainFrame.pageScaleFactor;
+}
+
 BackForwardListItem::BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL)
     : BackForwardListItem(StateOf(url, title, originalURL)) {}
 
