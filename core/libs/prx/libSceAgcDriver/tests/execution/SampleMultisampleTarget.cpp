@@ -4331,6 +4331,14 @@ int main(int argc, char** argv) {
         Require(missing.empty(), "buffer aliases of live native MSAA color memory bypassed the guard:" + failures);
         Require(std::equal(controlBytes.begin(), controlBytes.end(), block.data), "the adjacent buffer control changed guest bytes");
         Require(Refused(block.Address(), static_cast<std::size_t>(colorBytes), "after refused buffer publication"), "refused buffer publication removed the live color guard");
+        Block overwritten(BlockBytes);
+        StoreWords(overwritten, BlockBytes, FillOnes);
+        Draw(*device, TargetState(DecodeTarget(overwritten)));
+        Require(AgcDriver::Graphics::MultisampleColorTargetOver(overwritten.Address(), BlockBytes).has_value(), "the drawn 4x target under a buffer store has no samples on the host");
+        dispatch(CompileBufferLoad(*device, block.Address() + colorBytes, overwritten.Address()));
+        Require(!AgcDriver::Graphics::MultisampleColorTargetOver(overwritten.Address(), BlockBytes).has_value(), "a buffer store over a drawn 4x target did not end it");
+        const std::span overwrittenWords(reinterpret_cast<const std::uint32_t*>(overwritten.data), Threads + 1u);
+        Require(std::all_of(overwrittenWords.begin(), overwrittenWords.end() - 1, [](auto word) { return word == 0u; }) && overwrittenWords.back() == FillOnes, "a buffer store over a drawn 4x target did not leave its words in the memory the target was drawn over");
         recipe.reset();
         prepared.reset();
         RequireRefused(*device, TargetDescriptor(block, 3u), "texture of 8 samples", "loading a 4x target as an 8x texture");

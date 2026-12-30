@@ -1583,6 +1583,19 @@ void VerifySingleSampleVersion63() {
     }
 }
 
+void VerifyCoherentLoopLoadBarriers() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    const auto without = serializer.Serialize(request);
+    Require(!serializer.Deserialize(without).request.target.coherentLoopLoadBarriers);
+    request.target.coherentLoopLoadBarriers = true;
+    const auto encoded = serializer.Serialize(request);
+    Require(encoded != without);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.coherentLoopLoadBarriers);
+    Require(serializer.Serialize(replay.request) == encoded);
+}
+
 void VerifySplitState() {
     const ShaderRecompiler::RequestSerializer serializer;
     const std::vector<std::uint32_t> state{3u, 7u, 11u};
@@ -1681,6 +1694,26 @@ void VerifyBindlessTargetFlags() {
     const auto replay = serializer.Deserialize(encoded);
     Require(replay.request.target.bindlessImages && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
     Require(serializer.Serialize(replay.request) == encoded);
+}
+
+void VerifyFmaFloatField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool half : {false, true}) {
+        for (const bool single : {false, true}) {
+            for (const bool heap : {false, true}) {
+                RecompileRequest request{};
+                request.target.fmaFloat16 = half;
+                request.target.fmaFloat32 = single;
+                request.target.bindlessImages = heap;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (half || single));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.fmaFloat16 == half && replay.request.target.fmaFloat32 == single && replay.request.target.bindlessImages == heap);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
 }
 
 void VerifyGcnGuestShadersOption() {
@@ -2358,8 +2391,10 @@ int main(int argc, char** argv) {
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
+    VerifyFmaFloatField();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
+    VerifyCoherentLoopLoadBarriers();
     VerifySplitState();
     VerifyTexelOffsetLimits();
     VerifySampleContexts();

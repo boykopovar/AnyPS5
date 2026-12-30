@@ -465,6 +465,12 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t inco
     const auto ceiling = budget + budget / 4u;
     while (!cache.entries.empty() && cache.bytes + incoming > budget) {
         const auto back = std::prev(cache.entries.end());
+        if (const auto kept = back->texture->LastKept(); kept.used > back->used) {
+            cache.entries.splice(cache.entries.begin(), cache.entries, back);
+            back->present = std::max(back->present, kept.present);
+            back->used = kept.used;
+            continue;
+        }
         const bool over = cache.bytes + incoming > ceiling;
         const bool inFrame = firstUse ? back->present + 1u >= present : back->present == present;
         if (scan && !over && inFrame && (recent.count() == 0 || now - back->used < recent)) {
@@ -3911,7 +3917,8 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                         const std::uint32_t extent = element < binding.bufferExtent.size() ? binding.bufferExtent[element] : 0u;
                         const auto index = addGuestBuffer(binding, element, target, indexAddress, indexBytes, written, atomic, read, extent);
                         const bool classified = element < binding.bufferWritten.size() && element < binding.bufferRead.size() && element < binding.bufferAtomic.size();
-                        allocations[index].writeOnly = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element] && !read && !atomic;
+                        allocations[index].stored = classified && allocations[index].guest && allocations[index].written && binding.bufferWritten[element];
+                        allocations[index].writeOnly = allocations[index].stored && !read && !atomic;
                         const auto& push = shader.program->pushConstants;
                         const auto pushDataBytes = shader.program->stencilReferences.empty() ? push.size() : shader.program->stencilReferenceDword * sizeof(std::uint32_t);
                         if (pushDataBytes != 0u) {
@@ -3996,7 +4003,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        synchronizeGuestBuffers();
+        requireGuestBuffers({}, unlockedPrepare ? BufferPhase::UnlockedPrepare : BufferPhase::Record);
         guestMemory.UploadPrepare(usesBda);
         timing.uploadMs = phase(BuildPhase::Upload);
         splitSets = SplitsSets(context, shaders);
@@ -4398,7 +4405,7 @@ void ShaderResources::buildComplete() {
         resolveImageTables();
         Require(registeredImageViewsCurrent(registeredImageViews), "AGC graphics: registered image range changed during resource materialization");
         timing.bindingsMs += phase(BuildPhase::Images);
-        synchronizeGuestBuffers();
+        requireGuestBuffers();
         guestMemory.UploadFinish(usesBda, htileClear);
         timing.uploadMs += phase(BuildPhase::Upload);
         if (usesBda) bda = std::make_unique<BdaResources>(context, guestMemory, faultReportOnly);
@@ -6429,7 +6436,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         proved.epoch = 0;
         return false;
     }
-    synchronizeGuestBuffers(moved, true);
+    requireGuestBuffers(moved, BufferPhase::Revalidate);
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
         const auto stamp = currentExitStamp();
@@ -10079,7 +10086,7 @@ bool SameDrawSnapshots(std::span<const ShaderResources::DrawBindings::Snapshot> 
 }
 
 std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved, bool movedOnly, const BdaResources* faultRecord, DrawUse* use) const {
-    synchronizeGuestBuffers(moved);
+    requireGuestBuffers(moved);
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return {};
     prepareFaultSlot();
     auto split = guestMemory.SplitInPlaceReads();
@@ -10456,27 +10463,6 @@ void ShaderResources::RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout l
     if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
 }
 
-void ShaderResources::synchronizeGuestBuffers(std::span<const MovedBuffer> moved, bool revalidating) const {
-    for (const auto written : {true, false}) {
-        for (std::size_t index = 0; index < allocations.size(); ++index) {
-            const auto& item = allocations[index];
-            if (!item.guest || item.written != written) continue;
-            const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
-            const auto address = override != moved.end() ? override->address : item.address;
-            const auto bytes = override != moved.end() ? override->size : item.size;
-            if (written) {
-                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, DepthReadCause::Write);
-                RequireNoMultisampleColorTarget(address, bytes, "a shader buffer write");
-            }
-            else {
-                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, revalidating ? DepthReadCause::CachedRead : DepthReadCause::Access);
-                PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
-                RequireNoMultisampleColorTarget(address, bytes, "a shader buffer read");
-            }
-        }
-    }
-}
-
 void ShaderResources::prepareFaultSlot() const {
     if (bda == nullptr) return;
     const auto* recorder = Recorder::Active();
@@ -10499,17 +10485,30 @@ void ShaderResources::prepareFaultSlot() const {
     }
 }
 
-void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) const {
-    for (std::size_t index = 0; index < allocations.size(); ++index) {
-        const auto& item = allocations[index];
-        if (!item.guest) continue;
-        const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
-        const auto address = override != moved.end() ? override->address : item.address;
-        const auto bytes = override != moved.end() ? override->size : item.size;
-        RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : DepthReadCause::Access);
+void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved, BufferPhase phase) const {
+    const auto visit = [&](auto&& check) {
+        for (std::size_t index = 0; index < allocations.size(); ++index) {
+            const auto& item = allocations[index];
+            if (!item.guest) continue;
+            const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
+            if (override != moved.end()) check(item, override->address, override->size);
+            else check(item, item.address, item.size);
+        }
+    };
+    bool claimed = false;
+    visit([&](const Allocation& item, std::uint64_t address, std::size_t bytes) {
+        const auto read = phase == BufferPhase::Revalidate ? DepthReadCause::CachedRead : DepthReadCause::Access;
+        RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : read);
         PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
+        if (item.stored && StoreClaimsMultisampleTargets(address, bytes)) claimed = true;
+        else RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
+    });
+    if (!claimed || phase != BufferPhase::Record) return;
+    visit([&](const Allocation& item, std::uint64_t address, std::size_t bytes) {
+        if (!item.stored) return;
+        ClaimMultisampleTargetsUnderStore(address, bytes);
         RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
-    }
+    });
 }
 
 void ShaderResources::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const {

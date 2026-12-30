@@ -476,6 +476,7 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
                 state.hasMotion = true;
                 state.accel = {sign * ShakeAcceleration, 9.80665f, 0.0f};
                 state.gyro = {0.0f, 0.0f, sign * ShakeAngularVelocity};
+                state.gyroSource = PadGyroSource::Simulated;
                 break;
             }
             case InputControl::ToggleMouse: break;
@@ -506,6 +507,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
         state.analogButtonsR2 = std::max(state.analogButtonsR2, triggerByte(triggerAxes[1]));
     }
     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
+        const bool measured = state.hasMotion && state.gyroSource != PadGyroSource::Simulated;
+        state.gyroSource = measured ? PadGyroSource::ControllerAndSimulated : PadGyroSource::Simulated;
         state.hasMotion = true;
         state.gyro[0] -= static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
         state.gyro[1] -= static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);
