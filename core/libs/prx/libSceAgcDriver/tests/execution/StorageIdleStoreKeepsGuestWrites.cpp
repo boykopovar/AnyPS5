@@ -312,7 +312,7 @@ void WriteIntoUnchangedUnit(GuestSurface& surface, std::span<const std::byte> pr
 
 void SetCpuWritable(GuestSurface& surface, std::size_t offset, std::size_t bytes, bool writable) {
     GuestAllocations::Mutation mutation;
-    mutation.Protect(surface.Data() + offset, bytes, true, writable, true, true, [&] {
+    mutation.Protect(surface.Data() + offset, bytes, true, writable, true, writable, [&] {
 #ifdef _WIN32
         DWORD previous = 0;
         Require(VirtualProtect(surface.Data() + offset, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0, "idle store guest writes: cannot change the protection of the guest surface");
@@ -326,6 +326,7 @@ struct ReadOnlySpan {
     const char* name;
     std::size_t offset;
     std::size_t bytes;
+    bool beforeDispatch;
 };
 
 void StoreBesideReadOnlyMemory(GuestSurface& surface, std::span<const std::byte> produced, const ReadOnlySpan& readOnly) {
@@ -336,10 +337,17 @@ void StoreBesideReadOnlyMemory(GuestSurface& surface, std::span<const std::byte>
     };
     std::vector<std::byte> stored(SurfaceBytes);
     std::vector<std::byte> held(SurfaceBytes);
-    Produce(surface, Tiled, [&] { SetCpuWritable(surface, readOnly.offset, readOnly.bytes, false); });
+    const auto protect = [&] { SetCpuWritable(surface, readOnly.offset, readOnly.bytes, false); };
+    if (readOnly.beforeDispatch) {
+        Produce(surface, Tiled, protect);
+    } else {
+        Produce(surface, Tiled);
+        protect();
+    }
     IdleStore();
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
     const auto reused = RefreshAfterGuestWrite(surface).reused;
+    SetCpuWritable(surface, readOnly.offset, readOnly.bytes, true);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
@@ -353,10 +361,10 @@ void StoreBesideReadOnlyMemory(GuestSurface& surface, std::span<const std::byte>
         image->SetWriteBackObserver({});
         Require(observed, "idle store guest writes: the second store of the image was not observed");
     }
-    SetCpuWritable(surface, readOnly.offset, readOnly.bytes, true);
-    std::printf("idle store guest writes: %s read-only for the CPU: the store left %zu of its bytes and %zu other bytes out of guest memory, the next use reused the image: %s, the image lost %zu bytes there and %zu elsewhere\n", readOnly.name, lost(stored, true), lost(stored, false), reused ? "yes" : "no", lost(held, true), lost(held, false));
+    std::printf("idle store guest writes: %s read-only for the CPU %s the dispatch: the store left %zu of its bytes and %zu other bytes out of guest memory, the next use reused the image: %s, the image lost %zu bytes there and %zu elsewhere\n", readOnly.name, readOnly.beforeDispatch ? "before" : "after", lost(stored, true), lost(stored, false), reused ? "yes" : "no", lost(held, true), lost(held, false));
     Require(lost(stored, true) != 0 && lost(stored, false) == 0, "idle store guest writes: a store beside read-only memory did not store exactly the writable memory");
-    Require(reused && lost(held, true) == 0 && lost(held, false) == 0, "idle store guest writes: the image lost its results over read-only memory");
+    Require(lost(held, false) == 0, "idle store guest writes: the image lost its results beside read-only memory");
+    Require(readOnly.beforeDispatch ? !reused && lost(held, true) == lost(stored, true) : reused && lost(held, true) == 0, readOnly.beforeDispatch ? "idle store guest writes: the image kept what a dispatch stored over read-only memory" : "idle store guest writes: the image lost its results over memory made read-only after the dispatch");
 }
 
 struct WrittenPage {
@@ -1068,8 +1076,10 @@ int main(int argc, char** argv) {
 
         WriteTwiceAroundSnapshot(surface, produced);
         WriteIntoUnchangedUnit(surface, produced);
-        StoreBesideReadOnlyMemory(surface, produced, {"a page", UnitBytes + 0x3000, 0x1000});
-        StoreBesideReadOnlyMemory(surface, produced, {"a unit", UnitBytes, UnitBytes});
+        for (const bool beforeDispatch : {false, true}) {
+            StoreBesideReadOnlyMemory(surface, produced, {"a page", UnitBytes + 0x3000, 0x1000, beforeDispatch});
+            StoreBesideReadOnlyMemory(surface, produced, {"a unit", UnitBytes, UnitBytes, beforeDispatch});
+        }
         WriteBesideImageBeforeSnapshot(surface, {"", 0, 0});
         WriteBesideImageBeforeSnapshot(surface, {" and to the page before its last", 0x1000, GuestPattern});
         WriteBesideImageBeforeSnapshot(surface, {" and of the old value to a page of its first unit", UnitBytes, 0});
