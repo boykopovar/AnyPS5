@@ -28,10 +28,6 @@ int main() {
     Require(_ZNK7WebCore24CoordinatedGraphicsLayer16compositionLayerEv(object) == object + 2104);
     Require(_ZNK7WebCore25DropShadowFilterOperation5colorEv(object) == object + 32);
     Require(_ZNK7WebCore26ISOProtectionSchemeInfoBox17originalFormatBoxEv(object) == object + 40);
-    Require(_ZNK7WebCore27AuthenticationChallengeBase15failureResponseEv(object) == object + 112);
-    Require(_ZNK7WebCore27AuthenticationChallengeBase15protectionSpaceEv(object) == object + 8);
-    Require(_ZNK7WebCore27AuthenticationChallengeBase18proposedCredentialEv(object) == object + 80);
-    Require(_ZNK7WebCore27AuthenticationChallengeBase5errorEv(object) == object + 384);
     Require(_ZNK7WebCore6Path2D4pathEv(object) == object + 8);
     Require(_ZNK9Inspector14ConsoleMessage3urlEv(object) == object + 48);
     Require(_ZNK9Inspector14ConsoleMessage7messageEv(object) == object + 8);
@@ -311,15 +307,9 @@ int main() {
     const std::uint32_t word107 = 0x89abcdefu;
     std::memcpy(object + 20, &word107, sizeof(word107));
     Require(_ZNK7WebCore25DropShadowFilterOperation1yEv(object) == word107);
-    const std::uint32_t word108 = 0x89abcdefu;
-    std::memcpy(object + 104, &word108, sizeof(word108));
-    Require(_ZNK7WebCore27AuthenticationChallengeBase20previousFailureCountEv(object) == word108);
     const std::uint32_t word109 = 0x89abcdefu;
     std::memcpy(object + 840, &word109, sizeof(word109));
     Require(_ZNK7WebCore4Page20renderingUpdateCountEv(object) == word109);
-    const std::uint32_t word110 = 0x89abcdefu;
-    std::memcpy(object + 2200, &word110, sizeof(word110));
-    Require(_ZNK7WebCore8Document16styleRecalcCountEv(object) == word110);
     const std::uint32_t word111 = 0x89abcdefu;
     std::memcpy(object + 20, &word111, sizeof(word111));
     Require(_ZNK7bmalloc11IsoTLSEntry4sizeEv(object) == word111);

@@ -64,22 +64,6 @@ void* APS5_VABI _ZNK7WebCore26ISOProtectionSchemeInfoBox17originalFormatBoxEv(co
     return const_cast<char*>(static_cast<const char*>(self)) + 0x28;
 }
 
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase15failureResponseEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x70;
-}
-
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase15protectionSpaceEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x8;
-}
-
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase18proposedCredentialEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x50;
-}
-
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase5errorEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x180;
-}
-
 void* APS5_VABI _ZNK7WebCore6Path2D4pathEv(const void* self) {
     return const_cast<char*>(static_cast<const char*>(self)) + 0x8;
 }
@@ -463,16 +447,8 @@ std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation1yEv(const void* 
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x14);
 }
 
-std::uint32_t APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase20previousFailureCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x68);
-}
-
 std::uint32_t APS5_VABI _ZNK7WebCore4Page20renderingUpdateCountEv(const void* self) {
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x348);
-}
-
-std::uint32_t APS5_VABI _ZNK7WebCore8Document16styleRecalcCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x898);
 }
 
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry4sizeEv(const void* self) {

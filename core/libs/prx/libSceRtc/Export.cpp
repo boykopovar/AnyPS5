@@ -167,13 +167,13 @@ bool hostLocalTime(std::time_t seconds, std::tm& local) {
     return converted;
 }
 
-std::int64_t localOffsetSeconds(std::uint64_t utcTick) {
+std::int64_t localOffsetSeconds(std::int64_t utcTick) {
     std::int32_t guestMinutesEast = 0;
     std::int32_t guestDaylightMinutes = 0;
     if (StoredGuestTimezone_nid_no_patch(&guestMinutesEast, &guestDaylightMinutes))
         return (static_cast<std::int64_t>(guestMinutesEast) + guestDaylightMinutes) * 60;
     constexpr std::int64_t GREGORIAN_CYCLE_SECONDS = 146097LL * 86400;
-    const auto elapsed = std::chrono::microseconds{static_cast<std::int64_t>(utcTick) - static_cast<std::int64_t>(UNIX_EPOCH_TICK)};
+    const auto elapsed = std::chrono::microseconds{utcTick - static_cast<std::int64_t>(UNIX_EPOCH_TICK)};
     auto seconds = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(elapsed).count());
     std::tm local{};
     if (!hostLocalTime(seconds, local)) {
@@ -616,11 +616,12 @@ int APS5_VABI sceRtcConvertLocalTimeToUtc(const RtcTick* local_time, RtcTick* ut
     RtcTick source{};
     if (!readGuest(local_time, source)) return SCE_RTC_ERROR_INVALID_POINTER;
     if (source.tick > MAX_TICK) return SCE_RTC_ERROR_INVALID_VALUE;
-    RtcTick estimate{};
-    if (const int result = addTicks(&estimate, &source, -localOffsetSeconds(source.tick), TICKS_PER_SECOND); result != 0) return result;
-    const std::int64_t offset = localOffsetSeconds(estimate.tick);
-    RtcTick converted{};
-    if (const int result = addTicks(&converted, &source, -offset, TICKS_PER_SECOND); result != 0) return result;
+    const auto local = static_cast<std::int64_t>(source.tick);
+    const std::int64_t estimate = local - localOffsetSeconds(local) * TICKS_PER_SECOND;
+    if (estimate > static_cast<std::int64_t>(MAX_TICK)) return SCE_RTC_ERROR_INVALID_VALUE;
+    const std::int64_t tick = local - localOffsetSeconds(estimate) * TICKS_PER_SECOND;
+    if (tick > static_cast<std::int64_t>(MAX_TICK)) return SCE_RTC_ERROR_INVALID_VALUE;
+    const RtcTick converted{static_cast<std::uint64_t>(tick)};
     return writeGuest(utc, &converted, sizeof(converted)) ? 0 : SCE_RTC_ERROR_INVALID_POINTER;
 }
 
