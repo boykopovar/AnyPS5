@@ -125,8 +125,9 @@ def layout(slices, start_us, end_us, width_px, max_slices=5000, presents=()):
                for ts, number in visible_presents]
     bars = []
     for slice_ in kept:
-        w = max(slice_["dur"] / span * width_px, 1.0)
-        x = axis_x + min(add_time(slice_["ts"], -start_us) / span * width_px, width_px - w)
+        offset = min(add_time(slice_["ts"], -start_us) / span * width_px, width_px - 1)
+        w = min(max(slice_["dur"] / span * width_px, 1.0), width_px - offset)
+        x = axis_x + offset
         bars.append({"thread": slice_["thread"], "tid": slice_["tid"], "name": slice_["name"],
                      "ms": slice_["dur"] / 1000.0, "full_ms": slice_["full_dur"] / 1000.0,
                      "clipped": slice_["clipped"], "x": x, "w": w,

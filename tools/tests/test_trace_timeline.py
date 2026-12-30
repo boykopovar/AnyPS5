@@ -360,6 +360,16 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(inner["x"], outer["x"] + 300)
         self.assertEqual(laid["presents"][0][0], inner["x"])
 
+    def test_bar_stays_in_narrow_window(self):
+        for begin, end, offset in [(1000, 1000.0000000000001, 0), (1000.0000000000001, 1000.0000000000002, 500)]:
+            with self.subTest(begin=begin):
+                trace = trace_of([complete(1, "brief", begin, 1.4e-13)])
+                slices = trace_timeline.window_slices(trace, 1000, end)
+                bar = trace_timeline.layout(slices, 1000, end, 1000)["bars"][0]
+                self.assertEqual(bar["x"], trace_timeline.LABEL_WIDTH + offset)
+                self.assertEqual(bar["w"], 1000 - offset)
+                self.assertEqual(bar["ms"], 1.4e-16)
+
     def test_last_subpixel_slice_keeps_its_visible_width_inside_the_plot(self):
         slices = trace_timeline_slices([complete(1, "last", 9999, 1)])
         result = trace_timeline.layout(slices, 0, 10000, 100)
