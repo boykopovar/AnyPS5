@@ -416,6 +416,31 @@ void testSharedEnumValues() {
     check(other != nullptr && other != first && other->size() == 1 && other->at("value1") == 1, "a statistic shares the values of an enum it does not name");
 }
 
+void testInitialEnumSets() {
+    const char enums[] = R"({"enumArray":[{"enumId":1,"enumValueArray":[{"id":0,"name":"first"},{"id":1,"name":"next"},{"id":63,"name":"last"}]}]})";
+    const char definitions[] = R"({"statDefinitionArray":[
+        {"statId":1,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":["first","63",0]},
+        {"statId":2,"dataType":"enumStatusSet","aggregation":"eachLatest","enumDefinition":{"enumId":1},"initialValueArray":[0,1]},
+        {"statId":3,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":[0,64]},
+        {"statId":4,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":["unknown"]},
+        {"statId":5,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":[],"initialValue":2},
+        {"statId":6,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":[0],"initialValue":2},
+        {"statId":7,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":[1],"maxValue":1}]})";
+    const char extraction[] = R"({"statsExtractionRuleArray":[
+        {"condition":{"eventName":"ADD"},"action":{"input":"$.items","output":{"statId":1}}},
+        {"condition":{"eventName":"REMOVE"},"action":{"input":"$.items","convert":"reverse","output":{"statId":2}}}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
+    const auto high = std::uint64_t{1} << 63;
+    check(rules.stats.at(1).initial == (high | 1) && rules.stats.at(2).initial == 3, "initial enum members were dropped");
+    check(rules.stats.size() == 3 && rules.stats.at(5).initial == 2 && rules.skipped.size() == 4, "invalid initial enum members were silently accepted");
+    NpTrophy2::StatStore stats("initial-sets");
+    const auto items = NpTrophy2EventProperty{"items", std::nullopt, "[next]", false, {"next"}};
+    const auto added = NpTrophy2::ApplyStatRules(rules, event("ADD", {items}), stats, InitialUser, 0);
+    check(added.updates.size() == 1 && added.updates.front().value == (high | 3), "the first addition replaced the initial collection");
+    const auto removed = NpTrophy2::ApplyStatRules(rules, event("REMOVE", {items}), stats, InitialUser, 0);
+    check(removed.updates.size() == 1 && removed.updates.front().value == 1, "the first removal ignored the initial status set");
+}
+
 void testStatRules() {
     const auto rules = NpTrophy2::ParseStatRules(statPackage());
     check(rules.stats.size() == 7 && rules.stats.at(10).type == NpTrophy2::StatType::UInt64 && rules.stats.at(30).type == NpTrophy2::StatType::UInt32 && rules.stats.at(30).maximum == UINT32_MAX &&
@@ -716,6 +741,7 @@ int main() {
     testProgressAndPlatinum();
     testEnumStats();
     testSharedEnumValues();
+    testInitialEnumSets();
     testStatRules();
     testConditions();
     testStatStore();

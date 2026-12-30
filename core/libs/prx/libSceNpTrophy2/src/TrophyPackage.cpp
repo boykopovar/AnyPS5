@@ -473,6 +473,34 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules, const
         }
         stat.initial = *value;
     }
+    if (stat.aggregation == StatAggregation::Collection || stat.aggregation == StatAggregation::EachLatest) {
+        if (const auto* initial = definition.Find("initialValueArray")) {
+            if (initial->kind != Json::Kind::Array) {
+                rules.skipped.push_back(name + " has a non-array initialValueArray");
+                return;
+            }
+            std::uint64_t mask = 0;
+            for (const auto& member : initial->items) {
+                auto value = member.Unsigned();
+                if (member.kind == Json::Kind::String) {
+                    const auto found = stat.enumValues->find(member.text);
+                    if (found != stat.enumValues->end()) value = found->second;
+                }
+                if (!value || *value >= 64) {
+                    rules.skipped.push_back(name + " has an unsupported initialValueArray member " + describe(member));
+                    return;
+                }
+                mask |= std::uint64_t{1} << *value;
+            }
+            if (!initial->items.empty()) {
+                if (mask < stat.minimum || mask > stat.maximum || (definition.Find("initialValue") != nullptr && stat.initial != mask)) {
+                    rules.skipped.push_back(name + " has an initialValueArray inconsistent with its bounds or initialValue");
+                    return;
+                }
+                stat.initial = mask;
+            }
+        }
+    }
     if (!rules.stats.emplace(*statId, std::move(stat)).second) rules.skipped.push_back(name + " is defined twice; the first definition is used");
 }
 
