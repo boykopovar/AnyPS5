@@ -1193,6 +1193,16 @@ static void TestPortGainRampResetsLikePs5() {
     }
     {
         GainRig rig(256, 1, 8192, 256 * 4);
+        rig.Volume(0.5f);
+        rig.Render();
+        Patch(rig.sampler, 0);
+        rig.Volume(0.25f);
+        Patch(rig.sampler, rig.master);
+        if (Ps4Library) ExpectFlatFrames(rig.Render(), 1, 0.0625f, 0, 256);
+        else ExpectRampFrames(rig.Render(), 1, 0.25f, 0.5f, 0.25f, 256);
+    }
+    {
+        GainRig rig(256, 1, 8192, 256 * 4);
         rig.Volume(1.0f);
         rig.Render();
         rig.Volume(4.0f);
