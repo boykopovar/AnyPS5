@@ -475,6 +475,7 @@ int APS5_VABI sceHttp2Init(int libnetMemId, int libsslCtxId, size_t poolSize, in
     Http2Handle handle{Http2Kind::Context, 0, mappedSize, std::move(pool)};
     handle.sslContext = libsslCtxId;
     handle.capacity = Http2::CreateCapacity_nid_no_patch(maxConcurrentRequest);
+    handle.settings.authCache = std::make_shared<Http2::AuthCache>();
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(g_handlesMutex);
     g_handles.emplace(id, std::move(handle));
@@ -881,7 +882,10 @@ int APS5_VABI sceHttp2WebSocketSetPingTimeout(std::int32_t requestId, std::uint3
 
 int APS5_VABI sceHttp2AuthCacheFlush(int lib_http2_ctx_id) {
     std::lock_guard lock(g_handlesMutex);
-    return FindHandle(lib_http2_ctx_id, Http2Kind::Context) ? 0 : ERROR_INVALID_ID;
+    const auto* context = FindHandle(lib_http2_ctx_id, Http2Kind::Context);
+    if (!context) return ERROR_INVALID_ID;
+    context->settings.authCache->Clear();
+    return 0;
 }
 
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* is_enable) {
@@ -928,7 +932,7 @@ int APS5_VABI sceHttp2RemoveRequestHeader(int id, const char* name) {
 
 int APS5_VABI sceHttp2SetAuthInfoCallback(int id, Http2AuthInfoCallback cb_func, void* user_arg) {
     return Update(id, __func__, [&](auto& settings) {
-        settings.authInfoCallback = reinterpret_cast<void*>(cb_func);
+        settings.authInfoCallback = cb_func;
         settings.authInfoArgument = user_arg;
     }, true);
 }
