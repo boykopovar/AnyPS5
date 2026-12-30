@@ -6,6 +6,7 @@
 #include <vector>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -78,6 +79,59 @@ bool FindIndexEntry(const void* header, std::uint16_t indexCount, std::uint64_t 
 
 constexpr std::uint64_t HalfBlock = 0x20000;
 constexpr std::uint64_t FullBlock = 2 * HalfBlock;
+constexpr std::uint64_t ShufflePatternMask = 0xf;
+constexpr std::size_t ShuffleUnitSize = 0x10000;
+
+struct ShuffleLayout {
+    std::uint8_t stride;
+    std::uint8_t fieldCount;
+    std::uint8_t fields[8];
+};
+
+constexpr ShuffleLayout ShuffleLayouts[] = {
+    {0, 0, {}},
+    {8, 2, {4, 4}},
+    {8, 3, {2, 2, 4}},
+    {8, 3, {1, 1, 6}},
+    {8, 8, {1, 1, 1, 1, 1, 1, 1, 1}},
+    {16, 4, {8, 2, 2, 4}},
+    {16, 6, {1, 1, 6, 2, 2, 4}},
+    {16, 6, {1, 1, 6, 1, 1, 6}},
+    {16, 4, {4, 4, 4, 4}},
+    {16, 2, {8, 8}},
+    {16, 3, {8, 4, 4}},
+    {8, 2, {2, 6}},
+    {16, 4, {2, 6, 2, 6}},
+};
+
+const ShuffleLayout* FindShuffleLayout(std::uint64_t pattern) {
+    if (pattern >= sizeof(ShuffleLayouts) / sizeof(ShuffleLayouts[0])) return nullptr;
+    return &ShuffleLayouts[pattern];
+}
+
+bool DeshuffleStored(std::vector<std::uint8_t>& bytes, std::uint64_t pattern) {
+    const ShuffleLayout* layout = FindShuffleLayout(pattern);
+    if (!layout) return false;
+    const std::size_t stride = layout->stride;
+    if (stride == 0) return true;
+    std::vector<std::uint8_t> restored = bytes;
+    for (std::size_t start = 0; start < bytes.size(); start += ShuffleUnitSize) {
+        const std::size_t unit = std::min(ShuffleUnitSize, bytes.size() - start);
+        const std::size_t vectors = unit / stride;
+        std::size_t grouped = start;
+        std::size_t inside = start;
+        for (std::size_t field = 0; field < layout->fieldCount; ++field) {
+            const std::size_t size = layout->fields[field];
+            for (std::size_t i = 0; i < vectors; ++i, grouped += size) {
+                const std::size_t single = inside + i * stride;
+                std::memcpy(restored.data() + single, bytes.data() + grouped, size);
+            }
+            inside += size;
+        }
+    }
+    bytes.swap(restored);
+    return true;
+}
 
 template<class T>
 T* AtOffset(T* base, std::uint64_t offset) {
@@ -110,13 +164,16 @@ int CopyStoredBlock(const void* source, void* destination, const BlockCommand& b
     const auto end = std::min(start + length, offset + size);
     if (end < begin || (block.SingleStoredHalf() && size != 0 && offset == start + length)) return OutOfRange;
 
+    std::uint64_t shufflePattern = 0;
     if (block.Version3()) {
+        shufflePattern = (block.first >> 44) & ShufflePatternMask;
         const auto firstSize = ((block.second >> 44) & 0x1ffff) + 1;
         const bool firstStored = (block.first & (1ULL << 51)) != 0;
         const bool secondStored = length <= HalfBlock || (block.first & (1ULL << 55)) != 0;
-        if (!firstStored || !secondStored || ((block.first >> 44) & 0xf) != 0) {
+        if (!firstStored || !secondStored) {
             NotImplemented_nid_no_patch(function);
         }
+        if (!FindShuffleLayout(shufflePattern)) return InvalidTable;
         if (firstSize != std::min(length, HalfBlock) || block.encodedSize != length) return InvalidTable;
     } else if (block.extent != HalfBlock || (block.encodedSize != HalfBlock && block.encodedSize != FullBlock)) {
         NotImplemented_nid_no_patch(function);
@@ -125,6 +182,7 @@ int CopyStoredBlock(const void* source, void* destination, const BlockCommand& b
     const auto copySize = static_cast<std::size_t>(end - begin);
     bytes.resize(block.encodedSize);
     if (!CopyIn(bytes.data(), source, block.encodedSize) || !CopyOut(work, bytes.data(), block.encodedSize)) return InvalidArgument;
+    if (!DeshuffleStored(bytes, shufflePattern)) return InvalidTable;
     if (copySize && !CopyOut(AtOffset(destination, begin - offset), bytes.data() + (begin - start), copySize)) return InvalidArgument;
     return 0;
 }

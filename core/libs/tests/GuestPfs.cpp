@@ -39,6 +39,51 @@ struct IndexEntry {
     std::uint64_t words[2];
 };
 
+struct ShuffleLayout {
+    std::uint8_t stride;
+    std::uint8_t fieldCount;
+    std::uint8_t fields[8];
+};
+
+constexpr ShuffleLayout ShuffleLayouts[] = {
+    {0, 0, {}},
+    {8, 2, {4, 4}},
+    {8, 3, {2, 2, 4}},
+    {8, 3, {1, 1, 6}},
+    {8, 8, {1, 1, 1, 1, 1, 1, 1, 1}},
+    {16, 4, {8, 2, 2, 4}},
+    {16, 6, {1, 1, 6, 2, 2, 4}},
+    {16, 6, {1, 1, 6, 1, 1, 6}},
+    {16, 4, {4, 4, 4, 4}},
+    {16, 2, {8, 8}},
+    {16, 3, {8, 4, 4}},
+    {8, 2, {2, 6}},
+    {16, 4, {2, 6, 2, 6}},
+};
+
+void ShuffleBytes(std::vector<std::uint8_t>& bytes, std::size_t pattern) {
+    const ShuffleLayout& layout = ShuffleLayouts[pattern];
+    const std::size_t stride = layout.stride;
+    if (stride == 0) return;
+    std::vector<std::uint8_t> ordered = bytes;
+    constexpr std::size_t unitSize = 0x10000;
+    for (std::size_t start = 0; start < bytes.size(); start += unitSize) {
+        const std::size_t unit = std::min(unitSize, bytes.size() - start);
+        const std::size_t vectors = unit / stride;
+        std::size_t grouped = start;
+        std::size_t inside = start;
+        for (std::size_t field = 0; field < layout.fieldCount; ++field) {
+            const std::size_t size = layout.fields[field];
+            for (std::size_t i = 0; i < vectors; ++i, grouped += size) {
+                const std::size_t single = inside + i * stride;
+                std::memcpy(ordered.data() + grouped, bytes.data() + single, size);
+            }
+            inside += size;
+        }
+    }
+    bytes.swap(ordered);
+}
+
 #define Require(value) do { if (!(value)) { std::fprintf(stderr, "Require failed %s:%d\n", __FILE__, __LINE__); std::abort(); } } while (0)
 
 template <typename T>
@@ -198,6 +243,106 @@ void StoredReads(std::uint16_t version, bool shortBlocks) {
         Require(scePfsPreadDecompressBlock(last, output.data(), command.data(), 1, dataSize, work.data()) == OutOfRange);
         Require(scePfsPreadDecompressBlock(last, output.data(), command.data(), 1, dataSize + 1, work.data()) == OutOfRange);
         Require(output == saved);
+    }
+}
+
+void ShuffledStoredReads() {
+    constexpr std::uint64_t half = 0x20000;
+    constexpr std::uint64_t tableOffset = 0x100;
+    constexpr std::uint64_t dataOffset = 0x1000;
+    const std::array<std::uint64_t, 3> lengths{0x40000, 0x1f005, 0x28003};
+    std::array<std::uint64_t, 4> ends{};
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < lengths.size(); ++i) {
+        ends[i] = total;
+        total += lengths[i];
+    }
+    ends[3] = total;
+    std::vector<std::uint8_t> original(static_cast<std::size_t>(total));
+    for (std::uint64_t i = 0; i < total; ++i) original[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(i * 29 + (i >> 7) * 37 + 11);
+    std::vector<std::uint8_t> work(static_cast<std::size_t>(scePfsGetWorkBufferSize()));
+    struct Read { std::uint64_t offset, count; };
+    const Read reads[] = {{0, 1}, {0, 17}, {ends[1] - 5, 20}, {ends[1], lengths[1]}, {ends[2] - 3, 64}, {ends[2], lengths[2]}, {total - 1, 1}};
+    for (std::size_t pattern = 1; pattern < sizeof(ShuffleLayouts) / sizeof(ShuffleLayouts[0]); ++pattern) {
+        std::vector<std::uint8_t> image(static_cast<std::size_t>(dataOffset + total + 0x40), 0xa5);
+        const auto put = [&](std::size_t offset, const auto& value) {
+            std::memcpy(image.data() + offset, &value, sizeof(value));
+        };
+        PfsHeader header{};
+        header.magic = PfsMagic;
+        header.version = 3;
+        header.indexCount = 2;
+        header.uncompressedSize = total;
+        header.layoutTag = 2;
+        header.tableOffset = tableOffset;
+        put(0, header);
+        put(sizeof(header), IndexEntry{{(tableOffset << 16) | 3, 4ULL << 20}});
+        put(sizeof(header) + sizeof(IndexEntry), IndexEntry{{(dataOffset << 16) | 7, total << 16}});
+        for (std::size_t i = 0; i < lengths.size(); ++i) {
+            const std::uint64_t length = lengths[i];
+            const std::uint64_t start = ends[i];
+            const std::uint64_t firstSize = std::min(length, half);
+            const std::uint64_t flags = 0x0c | (length > half ? 0xc0 : 0);
+            const std::size_t blockPattern = 1 + ((pattern - 1 + i * 5) % 12);
+            put(tableOffset + i * sizeof(IndexEntry),
+                IndexEntry{{start | (static_cast<std::uint64_t>(blockPattern) << 44) | (flags << 48), start | ((firstSize - 1) << 44)}});
+            std::vector<std::uint8_t> block(original.begin() + static_cast<std::ptrdiff_t>(start),
+                                           original.begin() + static_cast<std::ptrdiff_t>(start + length));
+            ShuffleBytes(block, blockPattern);
+            std::memcpy(image.data() + dataOffset + start, block.data(), block.size());
+        }
+        put(tableOffset + lengths.size() * sizeof(IndexEntry), IndexEntry{{total, total}});
+        std::vector<std::uint8_t> whole(static_cast<std::size_t>(total + 2), 0xb5);
+        Require(scePfsPread(whole.data() + 1, total, 0, image.data(), work.data()) == 0);
+        Require(std::memcmp(whole.data() + 1, original.data(), original.size()) == 0);
+        Require(whole.front() == 0xb5 && whole.back() == 0xb5);
+        for (const auto& read : reads) {
+            std::vector<std::uint8_t> part(static_cast<std::size_t>(read.count + 2), 0xb5);
+            Require(scePfsPread(part.data() + 1, read.count, read.offset, image.data(), work.data()) == 0);
+            Require(std::memcmp(part.data() + 1, original.data() + read.offset, static_cast<std::size_t>(read.count)) == 0);
+            Require(part.front() == 0xb5 && part.back() == 0xb5);
+        }
+        for (std::size_t i = 0; i < lengths.size(); ++i) {
+            std::array<std::uint64_t, 6> command{};
+            Require(scePfsGetSingleBlockReadCommand(image.data(), image.data() + tableOffset, static_cast<int>(i), command.data()) == 0);
+            std::vector<std::uint8_t> output(static_cast<std::size_t>(lengths[i] + 2), 0xb5);
+            Require(scePfsPreadDecompressBlock(image.data() + command[1], output.data() + 1, command.data(), lengths[i], ends[i], work.data()) == 0);
+            Require(std::memcmp(output.data() + 1, original.data() + ends[i], static_cast<std::size_t>(lengths[i])) == 0);
+            Require(output.front() == 0xb5 && output.back() == 0xb5);
+        }
+    }
+}
+
+void InvalidShufflePattern() {
+    constexpr std::uint64_t total = 0x20000;
+    constexpr std::uint64_t tableOffset = 0x100;
+    constexpr std::uint64_t dataOffset = 0x1000;
+    std::vector<std::uint8_t> image(static_cast<std::size_t>(dataOffset + total), 0xa5);
+    const auto put = [&](std::size_t offset, const auto& value) {
+        std::memcpy(image.data() + offset, &value, sizeof(value));
+    };
+    PfsHeader header{};
+    header.magic = PfsMagic;
+    header.version = 3;
+    header.indexCount = 2;
+    header.uncompressedSize = total;
+    header.layoutTag = 2;
+    header.tableOffset = tableOffset;
+    put(0, header);
+    put(sizeof(header), IndexEntry{{(tableOffset << 16) | 3, 2ULL << 20}});
+    put(sizeof(header) + sizeof(IndexEntry), IndexEntry{{(dataOffset << 16) | 7, total << 16}});
+    put(tableOffset + sizeof(IndexEntry), IndexEntry{{total, total}});
+    std::vector<std::uint8_t> work(static_cast<std::size_t>(scePfsGetWorkBufferSize()), 0xa5);
+    for (std::uint64_t pattern : {13ULL, 14ULL, 15ULL}) {
+        put(tableOffset, IndexEntry{{(static_cast<std::uint64_t>(pattern) << 44) | (0x0cULL << 48), (total - 1) << 44}});
+        std::vector<std::uint8_t> output(0x40, 0xb5);
+        Require(scePfsPread(output.data() + 1, 0x20, 0, image.data(), work.data()) == InvalidTable);
+        Require(output.front() == 0xb5 && output.back() == 0xb5);
+        std::array<std::uint64_t, 6> command{};
+        Require(scePfsGetSingleBlockReadCommand(image.data(), image.data() + tableOffset, 0, command.data()) == 0);
+        Require(scePfsPreadDecompressBlock(image.data() + command[1], output.data() + 1, command.data(), 0x20, 0, work.data()) == InvalidTable);
+        Require(output.front() == 0xb5 && output.back() == 0xb5);
+        for (std::size_t i = 1; i + 1 < output.size(); ++i) Require(output[i] == 0xb5);
     }
 }
 
@@ -461,6 +606,8 @@ int main() {
         StoredReads(2, shortBlocks);
         StoredReads(3, shortBlocks);
     }
+    ShuffledStoredReads();
+    InvalidShufflePattern();
     HeaderReadCommand();
     BlockTableReadCommand();
     BlockTableReadCommandV3();
