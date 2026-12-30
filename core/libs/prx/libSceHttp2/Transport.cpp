@@ -1277,10 +1277,11 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
     Require(!state->started, "sceHttp2SendRequest: request reuse is not implemented");
     Require(data || size == 0, "sceHttp2SendRequest: null body");
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
-    const bool declared = !disconnected && !state->settings.noContentLength && !state->cancelled.load();
+    const bool offline = disconnected || !state->supportedScheme;
+    const bool declared = !offline && !state->settings.noContentLength && !state->cancelled.load();
     const std::size_t collected = state->partialBody.size();
     Require(!declared || (collected <= state->settings.contentLength && size <= state->settings.contentLength - collected), "sceHttp2SendRequest: body length mismatch");
-    Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
+    Require(offline || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
     if (size && nativeBody.empty()) {
         std::array<std::uint8_t, 16384> staging;
         try {

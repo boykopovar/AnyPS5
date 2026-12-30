@@ -178,6 +178,21 @@ int main() {
         Require(completion.result == UnsupportedScheme);
         Require(sceHttp2AbortRequest(asynchronous) == 0);
         Require(sceHttp2DeleteRequest(asynchronous) == 0);
+
+        const int partial = sceHttp2CreateRequestWithURL(tmpl, "POST", url, 2);
+        Require(partial > 0);
+        Require(sceHttp2SendRequest(partial, "a", 1) == UnsupportedScheme);
+        Require(sceHttp2DeleteRequest(partial) == 0);
+
+        const int partialAsync = sceHttp2CreateRequestWithURL(tmpl, "POST", url, 2);
+        Require(partialAsync > 0);
+        Require(sceHttp2SendRequestAsync(partialAsync, "a", 1, nullptr, nullptr) == 0);
+        completion = {};
+        timeout = 5000000;
+        Require(sceHttp2WaitAsync(partialAsync, &completion, &timeout, nullptr) == 0);
+        Require(completion.result == UnsupportedScheme);
+        Require(sceHttp2AbortRequest(partialAsync) == 0);
+        Require(sceHttp2DeleteRequest(partialAsync) == 0);
     }
 
     Require(sceHttp2DeleteRequest(request) == 0);
