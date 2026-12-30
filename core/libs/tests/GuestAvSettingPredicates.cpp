@@ -180,7 +180,8 @@ void TestModeSettersAndCallbacks() {
     sceAvSettingSetVideoOutSource(&source, 3);
     Require(errno == EAGAIN && source == 3, "sceAvSettingSetVideoOutSource modified errno or missed value");
     errno = EAGAIN;
-    sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), 3);
+    Require(Faults([&] { sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), 3); }),
+            "unmapped sceAvSettingSetVideoOutSource is a guest fault");
     Require(errno == EAGAIN, "unmapped sceAvSettingSetVideoOutSource modified errno");
 }
 

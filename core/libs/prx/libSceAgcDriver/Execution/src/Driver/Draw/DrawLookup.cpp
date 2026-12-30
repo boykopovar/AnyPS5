@@ -60,6 +60,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 mix(std::bit_cast<std::uint32_t>(vertex.pointSize));
                 mix(std::bit_cast<std::uint32_t>(vertex.pointSizeMin));
                 mix(std::bit_cast<std::uint32_t>(vertex.pointSizeMax));
+                mix(vertex.instanceStepRate);
                 for (std::uint32_t r = 0; r < vertex.resourcesNum; ++r) {
                     for (const auto field : vertex.resources[r].fields) mix(field);
                     const auto& destination = vertex.resourcesDst[r];
@@ -155,7 +156,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                     for (std::size_t rank = 0; rank < variants.size(); ++rank) {
                         const auto& variant = variants[rank];
                         if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
-                        if (variant->pushOffset != cursor || variant->compiled->pushConstants.size() > pushBudget) continue;
+                        if (variant->pushOffset != cursor || variant->compiled->pushConstants.size() > pushBudget || (specializedImageSelectors() && !variant->specializedSelectors)) continue;
                         if (programs[i].binary.stage == ShaderRecompiler::ShaderStage::Mesh && !std::equal(variant->meshIndexDescriptor.begin(), variant->meshIndexDescriptor.end(), programs[i].userData.begin() + ShaderRecompiler::MeshIndexBufferUserWord)) {
                             if (!anyLayout) outcome = EntryOutcome::Differing;
                             anyLayout = true;
@@ -176,7 +177,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                             for (const auto& [position, value] : liveData) hit.words[position] = value;
                             regions.clear();
                             appendEntryRegions(*variant, regions, &hit.words);
-                            hit.compiled = patchDataWords(*variant, hit.words);
+                            hit.compiled = variant->PatchesPending() ? variant->compiled : patchDataWords(*variant, hit.words);
                             ++dataStages;
                             dataWords += liveData.size();
                         }
@@ -260,7 +261,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                         if (now[w] != was[w] && (w >= 64u || ((variant->userDataMask >> w) & 1u) != 0)) usedEqual = false;
                     }
                     if (!usedEqual) continue;
-                    if ((i == 0 && variant->pushOffset != 0) || std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) { return candidate.first->pushOffset == variant->pushOffset; })) continue;
+                    if (!AdmitsDataCandidate(candidates, *variant, i == 0, [](const DispatchVariant& kept) { return !specializedImageSelectors() || kept.specializedSelectors; })) continue;
                     std::vector<ShaderRecompiler::MemoryRegion> regions;
                     appendEntryRegions(*variant, regions);
                     auto result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling);

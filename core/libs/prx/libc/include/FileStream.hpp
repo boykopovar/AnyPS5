@@ -24,6 +24,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #include "prx/libc/include/FileLock.hpp"
+#include "prx/libc/include/PipeSize.hpp"
 extern "C" void* HostStandardHandle_nid_no_patch(int descriptor);
 extern "C" void KeepStandardHandle_nid_no_patch(int descriptor, void* handle);
 extern "C" void PrepareStandardStreams_nid_no_patch();
@@ -39,6 +40,8 @@ struct UcrtStreamState {
 extern "C" void LibcRegisterDirectoryStreams_nid_no_patch(int (*open)(const wchar_t* path), void (*forget)(int descriptor), void (*duplicate)(int from, int to));
 extern "C" void ForgetDirectoryStream_nid_no_patch(int descriptor);
 extern "C" void DuplicateDirectoryStream_nid_no_patch(int from, int to);
+extern "C" void LibcRegisterPipes_nid_no_patch(bool (*isPipe)(int descriptor));
+extern "C" bool IsGuestPipe_nid_no_patch(int descriptor);
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -46,6 +49,7 @@ extern "C" void DuplicateDirectoryStream_nid_no_patch(int from, int to);
 #if defined(__GLIBC__)
 #include <stdio_ext.h>
 extern "C" int _IO_switch_to_get_mode(std::FILE* stream);
+extern "C" void _IO_free_backup_area(std::FILE* stream);
 #endif
 extern "C" int DuplicateHostDescriptor_nid_no_patch(int descriptor);
 extern "C" void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int descriptor), void (*end)(void* closing));
@@ -127,7 +131,6 @@ static_assert(std::is_standard_layout_v<FileStreamHostProbeLayout>);
 static_assert(offsetof(FileStreamHostProbeLayout, handle) == 256);
 
 static constexpr const char* FOPEN_EXT_VERT = ".vert";
-static constexpr const char* FOPEN_MSG_NULL_ARG = "null argument";
 static constexpr const char* FOPEN_MSG_NOT_FOUND = "file not found";
 static constexpr const char* FOPEN_MSG_OPEN_FAILED = "open failed";
 
@@ -143,6 +146,7 @@ struct FileStreamGate {
 
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
 extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
+extern "C" bool FileStreamIsClosed_nid_no_patch(FileStream* stream);
 void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate = {});
 void UnlinkFileStream_nid_no_patch(FileStream* stream);
 std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
@@ -214,8 +218,10 @@ class FileStream {
     signed char seekableCache = -1;
 #ifdef _WIN32
     char* pushbackBuffer = nullptr;
+    bool bufferHoldsPushback = false;
 
     void ReleasePushbackBuffer(std::FILE* native) {
+        bufferHoldsPushback = false;
         if (!pushbackBuffer) return;
         if (native) {
             auto* state = reinterpret_cast<UcrtStreamState*>(native);
@@ -275,6 +281,12 @@ public:
         }
         return seekableCache == 1;
     }
+
+#ifdef _WIN32
+    std::size_t LargestRead(std::size_t bytes) {
+        return bytes > LargestPipeStreamRead && IsGuestPipe_nid_no_patch(::_fileno(GetHandle())) ? LargestPipeStreamRead : bytes;
+    }
+#endif
 
     std::int64_t TellSeekable() {
         if (!IsRegularFile()) return -1;
@@ -686,6 +698,22 @@ public:
         return SwitchToReadingUnlocked();
     }
 
+    bool ReadyToReadUnlocked() {
+        if (!SwitchToReadingUnlocked()) return false;
+#ifdef _WIN32
+        const bool ended = std::feof(GetHandle()) != 0;
+#else
+        const bool ended = feof_unlocked(GetHandle()) != 0;
+#endif
+        if (ended) RefreshUnlockedStatus();
+        return !ended;
+    }
+
+    bool ReadyToRead() {
+        const NativeStreamLock lock(GetHandle());
+        return ReadyToReadUnlocked();
+    }
+
     bool OpenForReading() {
 #ifdef _WIN32
         constexpr long UcrtReading = 0x0001;
@@ -790,7 +818,20 @@ public:
         SyncUnlockedStatus();
         return true;
 #else
-        if (!randomDevice && OpenForWriting()) return true;
+        if (!randomDevice && OpenForWriting()) {
+#ifdef __GLIBC__
+            auto* native = GetHandle();
+            if (!::__fwriting(native)) {
+                if (native->_IO_write_base == nullptr) {
+                    ::_IO_free_backup_area(native);
+                    ClearPushback();
+                }
+                native->_flags &= ~_IO_EOF_SEEN;
+                RefreshUnlockedStatus();
+            }
+#endif
+            return true;
+        }
         guestError = true;
         SyncUnlockedStatus();
         return false;
@@ -801,12 +842,37 @@ public:
 #ifdef _WIN32
         auto* native = GetHandle();
         const NativeStreamLock lock(native);
-        if (value != EOF) MakePushbackRoomUnlocked();
+        if (value != EOF) {
+            MakePushbackRoomUnlocked();
+            bufferHoldsPushback = true;
+        }
         return ::_ungetc_nolock(value, native);
 #else
         return std::ungetc(value, GetHandle());
 #endif
     }
+
+#ifdef _WIN32
+    void DropPushbackBuffer() {
+        if (!bufferHoldsPushback || !IsRegularFile()) return;
+        bufferHoldsPushback = false;
+        auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
+        state->pointer = state->base;
+        state->count = 0;
+    }
+
+    bool HasUnreadInput() const {
+        constexpr long UcrtWriting = 0x0002;
+        auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
+        return (std::atomic_ref<long>(state->flags).load() & UcrtWriting) == 0 && state->count > 0;
+    }
+
+    void ClearEndOfFile() {
+        constexpr long UcrtEndOfFile = 0x0008;
+        std::atomic_ref<long>(reinterpret_cast<UcrtStreamState*>(GetHandle())->flags).fetch_and(~UcrtEndOfFile);
+        SyncStatus();
+    }
+#endif
 
     void KeepDirectoryReadError(bool failed) {
         if (failed && directory && (__atomic_load_n(&_guest.flags, __ATOMIC_RELAXED) & 0x40) != 0) errno = 21;
@@ -840,6 +906,11 @@ public:
 
     void NotePushback() {
         if (lowSurrogate != 0) ++pushedBack;
+    }
+
+    void DiscardPushback() {
+        ClearPushback();
+        pushedBack = 0;
     }
 
     void NoteWideRead() {

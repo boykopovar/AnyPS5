@@ -1,8 +1,10 @@
+#include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "SceTypes.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -34,7 +36,9 @@ static int AutoRedirect(int id) {
 }
 
 int main() {
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
     Require(context > 0);
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 3, 0);
     Require(tmpl > 0);
@@ -115,7 +119,17 @@ int main() {
     Require(sceHttp2GetAutoRedirect(request, nullptr) == InvalidValue);
     Require(sceHttp2GetAutoRedirect(0, nullptr) == InvalidId);
     Require(sceHttp2GetAuthEnabled(0, nullptr) == InvalidId);
-    Require(Throws([&] { sceHttp2GetAuthEnabled(request, nullptr); }));
+    {
+        bool namedFault = false;
+        try {
+            sceHttp2GetAuthEnabled(request, nullptr);
+        } catch (const std::exception& error) {
+            const std::string message = error.what();
+            namedFault = message.find("sceHttp2GetAuthEnabled") != std::string::npos &&
+                message.find("the console module faults on") != std::string::npos;
+        }
+        Require(namedFault);
+    }
 
     Require(sceHttp2AuthCacheFlush(context) == 0);
     Require(sceHttp2AuthCacheFlush(tmpl) == InvalidId);
@@ -172,6 +186,7 @@ int main() {
 
     Require(sceHttp2DeleteCookieBox(box) == 0);
     Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
     Require(sceHttp2AuthCacheFlush(context) == InvalidId);
     Require(sceHttp2SetAuthEnabled(tmpl, 1) == InvalidId);
 }

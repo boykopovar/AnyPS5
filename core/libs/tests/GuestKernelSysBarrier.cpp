@@ -4,9 +4,12 @@
 #include "SceTypes.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 static constexpr int PROCESS_PRIVATE = 0;
 static constexpr int PROCESS_SHARED = 1;
@@ -17,6 +20,16 @@ static constexpr unsigned WAITERS = 4;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 struct Context {
     PthreadBarrierPrivate* barrier = nullptr;
     std::atomic<int> serial{0};
@@ -122,7 +135,9 @@ int main() {
     Require(pthread_getcpuclockid_nid_postfix(scePthreadSelf(), &posixClock) == 0 && posixClock != ClockThreadCpuTimeId);
     Require(scePthreadGetcpuclockid(scePthreadSelf(), nullptr) == SCE_KERNEL_ERROR_EFAULT);
     Require(scePthreadGetcpuclockid(scePthreadSelf(), reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    Require(pthread_getcpuclockid_nid_postfix(scePthreadSelf(), reinterpret_cast<int*>(0x10)) == 14);
+    errno = 71;
+    Require(Faults([] { pthread_getcpuclockid_nid_postfix(scePthreadSelf(), reinterpret_cast<int*>(0x10)); }, "pthread_getcpuclockid"));
+    Require(errno == 71);
     Require(scePthreadGetcpuclockid(nullptr, &clock) == SCE_KERNEL_ERROR_EINVAL);
 
     Context clockContext;

@@ -98,6 +98,13 @@ class ParseTests(FeatureRequired):
         with self.assertRaisesRegex(ValueError, "line 1: protect event has no address range"):
             trace.parse_events(["[memory] protect with a truncated record\n"])
 
+    def test_truncated_operation_at_end_of_log(self):
+        for operation in trace.OPERATIONS:
+            for ending in ("", "\r", "\n", "\r\n"):
+                with self.subTest(operation=operation, ending=ending):
+                    with self.assertRaisesRegex(ValueError, f"line 2: {operation} event has no address range"):
+                        trace.parse_events(["other output\n", f"[memory] {operation}{ending}"])
+
     def test_rejects_corrupt_mapping_ranges_at_the_source_line(self):
         invalid = (
             ("protect unavailable fallback=0x2000+0x10", "no address range"),
@@ -178,6 +185,24 @@ class SelectionTests(FeatureRequired):
         self.assertTrue(trace.overlaps(event, 0x500, 0x2000))
         self.assertTrue(trace.overlaps(event, 0x1800, 0x1000))
         self.assertFalse(trace.overlaps(event, 0x2000, 0x1000))
+
+    def test_summary_counts_operations_before_the_latest_event_limit(self):
+        events = [trace.MappingEvent(1, "reserve", 0x1000, 0x1000, "reserve 0x1000+0x1000"),
+                  trace.MappingEvent(2, "protect", 0x1000, 0x1000, "protect 0x1000+0x1000"),
+                  trace.MappingEvent(3, "protect", 0x1000, 0x1000, "protect 0x1000+0x1000"),
+                  trace.MappingEvent(4, "unmap", 0x1000, 0x1000, "unmap 0x1000+0x1000")]
+        output = trace.render_events(events, "run.log", 0x1000, 0x1000, 1, summary=True)
+        self.assertIn("  reserve: 1 (lines 1-1)", output)
+        self.assertIn("  protect: 2 (lines 2-3)", output)
+        self.assertIn("  unmap: 1 (lines 4-4)", output)
+        self.assertIn("Showing the last 1 of 4 matching events.", output)
+        self.assertIn("line 4: unmap 0x1000+0x1000", output)
+        self.assertNotIn("line 2:", output)
+        self.assertNotIn("line 3:", output)
+        self.assertLess(output.index("  protect:"), output.index("  unmap:"))
+        self.assertLess(output.index("  unmap:"), output.index("  reserve:"))
+        plain = trace.render_events(events, "run.log", 0x1000, 0x1000, 1)
+        self.assertNotIn("Operations over all matching events", plain)
 
     def test_render_without_limit_truncation(self):
         output = trace.render_events(self.events, "run.log", 0x1800, 0x100, 10)
@@ -359,6 +384,16 @@ class CliTests(FeatureRequired):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("error:", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_rejects_truncated_final_unmap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "truncated.log"
+            path.write_text("[memory] map anon 0x1000+0x1000\n[memory] unmap", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("line 2: unmap event has no address range", result.stderr)
 
     def test_cli_identifies_the_file_of_a_corrupt_mapping(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -115,7 +115,7 @@ std::optional<VirtualAddress> SceRoutineEnd(std::span<const std::uint8_t> code, 
             end = std::max(end, position);
             using enum Codegen::ControlFlowKind;
             const auto target = static_cast<std::int64_t>(position) + info.BranchDisp;
-            const bool local = info.HasBranchTarget && target >= static_cast<std::int64_t>(root - base) && target < static_cast<std::int64_t>(code.size());
+            const bool local = info.HasBranchTarget && !info.HasRipRelativeDisp && target >= static_cast<std::int64_t>(root - base) && target < static_cast<std::int64_t>(code.size());
             if (info.FlowKind == ConditionalBranch) {
                 if (local) pending.push_back(static_cast<std::size_t>(target));
                 continue;

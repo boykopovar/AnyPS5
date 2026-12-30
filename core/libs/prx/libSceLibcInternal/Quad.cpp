@@ -1,8 +1,12 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -176,37 +180,70 @@ unsigned int ReduceRadians(T* px) {
 }
 
 template <typename T>
-unsigned int Quad(T* px, int retcode, const char* function) {
-    if (px == nullptr) throw std::invalid_argument(std::string(function) + ": null argument pointer");
-    if (!std::isfinite(*px)) {
-        *px -= *px;
+unsigned int Reduce(T& x, int retcode) {
+    if (!std::isfinite(x)) {
+        x -= x;
         return (retcode & 1) != 0 ? static_cast<unsigned int>(std::numeric_limits<int>::min()) : 0u;
     }
-    return (retcode & 1) != 0 ? ReduceQuadrantUnits(px) : ReduceRadians(px);
+    return (retcode & 1) != 0 ? ReduceQuadrantUnits(&x) : ReduceRadians(&x);
 }
 
 template <typename T>
-unsigned int Quadph(T* px, T phase, const char* function) {
+unsigned int ReducePhase(T& x, T phase) {
     using C = QuadConstants<T>;
-    unsigned int quadrant = Quad(px, 0, function);
+    unsigned int quadrant = Reduce(x, 0);
     T whole = DropFraction(phase, 1);
     phase -= whole;
     const T limit = static_cast<T>(std::numeric_limits<std::int64_t>::max() / 2);
     if (whole < -limit || limit < whole) whole = std::fmod(whole, limit + T(1));
     quadrant += static_cast<unsigned int>(TruncateToInt64(whole * T(2))) & 3u;
-    const T shifted = *px + phase * C::Pi;
+    const T shifted = x + phase * C::Pi;
     if (C::PiBy4 <= shifted) {
         phase -= T(0.5);
         ++quadrant;
-        *px += phase * C::Pi;
+        x += phase * C::Pi;
     } else if (shifted <= -C::PiBy4) {
         phase += T(0.5);
         --quadrant;
-        *px += phase * C::Pi;
+        x += phase * C::Pi;
     } else {
-        *px = shifted;
+        x = shifted;
     }
     return quadrant;
+}
+
+template <typename T>
+constexpr std::size_t ValueBytes = std::is_same_v<T, long double> ? 10 : sizeof(T);
+
+template <typename T, typename TReduce>
+unsigned int WithArgument(T* px, const char* function, TReduce reduce) {
+    const auto require = [function](bool condition, const char* problem) {
+        if (!condition) throw std::invalid_argument(std::string(function) + problem);
+    };
+    require(px != nullptr, ": null argument pointer");
+    const int savedErrno = errno;
+    T x{};
+    const bool readable = GuestCopyIn_nid_no_patch(&x, px, ValueBytes<T>);
+    errno = savedErrno;
+    require(readable, ": unreadable argument");
+    const T argument = x;
+    const unsigned int quadrant = reduce(x);
+    if (std::memcmp(&x, &argument, ValueBytes<T>) == 0) return quadrant;
+    const int reducedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(px, &x, ValueBytes<T>);
+    errno = reducedErrno;
+    require(written, ": unwritable argument");
+    return quadrant;
+}
+
+template <typename T>
+unsigned int Quad(T* px, int retcode, const char* function) {
+    return WithArgument(px, function, [&](T& x) { return Reduce(x, retcode); });
+}
+
+template <typename T>
+unsigned int Quadph(T* px, T phase, const char* function) {
+    return WithArgument(px, function, [&](T& x) { return ReducePhase(x, phase); });
 }
 
 }

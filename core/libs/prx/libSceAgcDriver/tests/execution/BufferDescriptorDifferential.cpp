@@ -80,7 +80,7 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-constexpr std::array<std::uint32_t, 8> Prologue{0x2c020082u, 0x36040083u, 0x34040482u, 0x34060084u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u};
+constexpr std::array<std::uint32_t, 8> Prologue{0x2c020082u, 0x36040083u, 0x34040482u, 0x34060084u, 0x7e080281u, 0x7e0a0282u, 0x7e0c0283u, 0x7e0e0284u};
 
 constexpr std::array<std::uint32_t, 14> LoadProgram(std::uint32_t opcode) {
     std::array<std::uint32_t, 14> code{};
@@ -171,10 +171,11 @@ std::uint32_t WordAt(const std::vector<std::uint8_t>& bytes, std::size_t word) {
 
 std::uint64_t ComponentByte(const Descriptor& descriptor, std::uint32_t soffset, std::uint32_t lane, std::uint32_t component) {
     const auto index = lane >> 2u;
-    const auto offset = (lane & 3u) * 4u + component * 4u;
+    const auto offset = (lane & 3u) * 4u;
+    const auto tail = component * 4u;
     const auto indices = 8u << descriptor.indexStride;
     const std::uint64_t byte = descriptor.swizzle && descriptor.stride != 0u ? std::uint64_t{(index / indices) * descriptor.stride + (offset & ~3u)} * indices + (index % indices) * 4u + (offset & 3u) : std::uint64_t{index} * descriptor.stride + offset;
-    return byte + soffset;
+    return byte + tail + soffset;
 }
 
 std::vector<std::uint32_t> StoreLaneGroups(const Descriptor& descriptor, std::uint32_t soffset) {
@@ -210,7 +211,7 @@ enum SideKind : std::size_t { Specialized, Runtime, SideCount };
 
 constexpr std::array<const char*, SideCount> SideNames{"specialized", "run-time"};
 
-enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, RuntimeStops };
+enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, RuntimeStops, Preserved };
 
 struct Side {
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
@@ -271,9 +272,25 @@ public:
             return;
         }
         if (expect == Expect::RuntimeStops) {
-            const bool zero = std::all_of(expected.bytes.begin(), expected.bytes.end(), [](std::uint8_t byte) { return byte == 0u; });
+            const bool d16 = current->code.data() == LoadFormatD16Xyzw.data();
+            bool zero = true;
+            for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
+                const auto component = static_cast<std::uint32_t>(word % 4u);
+                zero = zero && WordAt(expected.bytes, word) == (d16 && component >= 2u ? component + 1u : 0u);
+            }
             if (!zero || !untouched(runtime)) note(label + ": expected " + SideNames[Specialized] + " to load zero and the run-time side to stop before its store");
             else ++stops;
+            return;
+        }
+        if (expect == Expect::Preserved) {
+            for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
+                const auto previous = static_cast<std::uint32_t>(word % 4u) + 1u;
+                const auto left = WordAt(expected.bytes, word);
+                const auto right = WordAt(runtime.bytes, word);
+                if (left == previous && right == previous) continue;
+                note(label + ": lane " + std::to_string(word / 4u) + " component " + std::to_string(word % 4u) + " is " + Hex(left) + " and " + Hex(right) + ", expected the previous register value " + Hex(previous));
+                break;
+            }
             return;
         }
         bool clamped = false;
@@ -413,15 +430,16 @@ std::vector<std::uint32_t> RecordEdges(const Addressing& addressing, std::uint32
     std::set<std::uint32_t> edges;
     for (std::uint32_t index = 0; index <= 9u; ++index) edges.insert(index);
     const auto indices = 8u << addressing.indexStride;
-    std::array<std::uint32_t, 3> lowest{~0u, ~0u, ~0u};
-    std::array<std::uint32_t, 3> highest{};
+    std::array<std::uint32_t, 4> lowest{~0u, ~0u, ~0u, ~0u};
+    std::array<std::uint32_t, 4> highest{};
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto index = lane >> 2u;
         for (std::uint32_t component = 0; component < 4u; ++component) {
             const auto offset = (lane & 3u) * 4u + component * 4u;
             const auto linear = index * addressing.stride + offset;
             const auto swizzled = ((index / indices) * addressing.stride + (offset & ~3u)) * indices + (index % indices) * 4u + (offset & 3u);
-            const std::array<std::uint32_t, 3> ends{offset + 4u, linear + 4u, swizzled + 4u};
+            const auto contiguous = ((index / indices) * addressing.stride + (lane & 3u) * 4u) * indices + (index % indices) * 4u + component * 4u;
+            const std::array<std::uint32_t, 4> ends{offset + 4u, linear + 4u, swizzled + 4u, contiguous + 4u};
             for (std::size_t kind = 0; kind < ends.size(); ++kind) {
                 lowest[kind] = std::min(lowest[kind], ends[kind]);
                 highest[kind] = std::max(highest[kind], ends[kind]);
@@ -511,7 +529,7 @@ void TypeMatrix(Differential& differential, const GuestBlock& guest) {
             descriptor.records = 64u;
             descriptor.format = program.formatted ? Formats : RawFormat;
             descriptor.type = type;
-            differential.Run("TYPE " + std::to_string(type), descriptor, 0u, program.store && type != 1u ? Expect::Equal : Expect::BaselineRefuses);
+            differential.Run("TYPE " + std::to_string(type), descriptor, 0u, type == 1u || (type == 3u && !program.store) ? Expect::BaselineRefuses : program.store ? Expect::Equal : Expect::Preserved);
         }
     }
 }
@@ -527,7 +545,7 @@ void ReservedSelectorMatrix(Differential& differential, const GuestBlock& guest)
             descriptor.records = 64u;
             descriptor.format = Formats;
             descriptor.selectors = (0xfacu & ~7u) | selector;
-            differential.Run("reserved dst_sel " + std::to_string(selector), descriptor, 0u, Expect::BaselineRefuses);
+            differential.Run("dst_sel " + std::to_string(selector), descriptor, 0u, selector == 2u ? Expect::Equal : Expect::BaselineRefuses);
         }
     }
 }

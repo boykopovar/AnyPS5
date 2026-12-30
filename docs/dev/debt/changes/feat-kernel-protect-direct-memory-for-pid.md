@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelProtectDirectMemoryForPID]
+
+- [sceKernelProtectDirectMemoryForPID](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) - only the guest's own pid can take a range, as it runs as the only process: any other pid returns 0x80020003 with `errno` 3, where a console grants the range to that process. Measured from a payload on 14.42: pid 0 returns 0x80020016 without `errno`, a missing pid 0x80020003, an unaligned or unallocated range 0x80020016 with `errno` 22, length 0 returns 0. The protection caps later maps of the range, `sceKernelMapDirectMemory` above it returning 0x8002000D, existing mappings keep theirs, and release clears it. A partial cap splits the range in `sceKernelDirectMemoryQuery` on a console; here the query still reports the whole allocation. Not measured: GPU bits, whether other direct map calls honour it (they do here, except AMM's own maps, so a cap cannot abort its command queue) and `sceKernelMprotect` (it does not here), and which check wins when several fail

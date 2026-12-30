@@ -10,7 +10,10 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "SceTypes.hpp"
 #include <cstddef>
-#include <system_error>
+
+namespace LibcException {
+struct CategoryObject;
+}
 
 using ErrExit = void (APS5_VABI*)(int);
 
@@ -38,6 +41,25 @@ struct GuestCmsghdr {
 struct GuestIp6Ext {
     std::uint8_t ip6e_nxt;
     std::uint8_t ip6e_len;
+};
+
+struct GuestRthdr {
+    std::uint8_t ip6r_nxt;
+    std::uint8_t ip6r_len;
+    std::uint8_t ip6r_type;
+    std::uint8_t ip6r_segleft;
+};
+
+struct GuestRthdr0 {
+    std::uint8_t ip6r0_nxt;
+    std::uint8_t ip6r0_len;
+    std::uint8_t ip6r0_type;
+    std::uint8_t ip6r0_segleft;
+    std::uint32_t ip6r0_reserved;
+};
+
+struct GuestInAddr6 {
+    std::uint8_t s6_addr[16];
 };
 
 struct GuestDirectoryEntry;
@@ -113,6 +135,10 @@ int APS5_VABI eui64_aton_nid_postfix(const char* text, GuestEui64* id);
 int APS5_VABI eui64_ntoa_nid_postfix(const GuestEui64* id, char* text, std::size_t length);
 EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text);
 char* APS5_VABI ether_ntoa_nid_postfix(const EtherAddress* address);
+int APS5_VABI inet_net_pton_nid_postfix(int af, const char* source, void* destination, std::size_t size);
+char* APS5_VABI inet_net_ntop_nid_postfix(int af, const void* source, int bits, char* destination, std::size_t size);
+std::uint32_t APS5_VABI inet_nsap_addr_nid_postfix(const char* ascii, std::uint8_t* binary, int maxlen);
+char* APS5_VABI inet_nsap_ntoa_nid_postfix(int binlen, const std::uint8_t* binary, char* ascii);
 int APS5_VABI inet6_option_space_nid_postfix(int nbytes);
 int APS5_VABI inet6_option_init_nid_postfix(void* bp, GuestCmsghdr** cmsgp, int type);
 int APS5_VABI inet6_option_append_nid_postfix(GuestCmsghdr* cmsg, const std::uint8_t* typep, int multx, int plusy);
@@ -126,6 +152,19 @@ int APS5_VABI inet6_opt_set_val_nid_postfix(void* databuf, int offset, void* val
 int APS5_VABI inet6_opt_next_nid_postfix(void* extbuf, std::uint32_t extlen, int offset, std::uint8_t* typep, std::uint32_t* lenp, void** databufp);
 int APS5_VABI inet6_opt_find_nid_postfix(void* extbuf, std::uint32_t extlen, int offset, std::uint8_t type, std::uint32_t* lenp, void** databufp);
 int APS5_VABI inet6_opt_get_val_nid_postfix(void* databuf, int offset, void* val, std::uint32_t vallen);
+std::size_t APS5_VABI inet6_rthdr_space_nid_postfix(int type, int seg);
+GuestCmsghdr* APS5_VABI inet6_rthdr_init_nid_postfix(void* bp, int type);
+int APS5_VABI inet6_rthdr_add_nid_postfix(GuestCmsghdr* cmsg, const GuestInAddr6* addr, unsigned int flags);
+int APS5_VABI inet6_rthdr_lasthop_nid_postfix(GuestCmsghdr* cmsg, unsigned int flags);
+int APS5_VABI inet6_rthdr_segments_nid_postfix(const GuestCmsghdr* cmsg);
+GuestInAddr6* APS5_VABI inet6_rthdr_getaddr_nid_postfix(GuestCmsghdr* cmsg, int idx);
+int APS5_VABI inet6_rthdr_getflags_nid_postfix(const GuestCmsghdr* cmsg, int idx);
+std::uint32_t APS5_VABI inet6_rth_space_nid_postfix(int type, int segments);
+void* APS5_VABI inet6_rth_init_nid_postfix(void* bp, std::uint32_t bp_len, int type, int segments);
+int APS5_VABI inet6_rth_add_nid_postfix(void* bp, const GuestInAddr6* addr);
+int APS5_VABI inet6_rth_reverse_nid_postfix(const void* in, void* out);
+int APS5_VABI inet6_rth_segments_nid_postfix(const void* bp);
+GuestInAddr6* APS5_VABI inet6_rth_getaddr_nid_postfix(const void* bp, int idx);
 std::uint32_t APS5_VABI __inet_network_nid_postfix(const char* text);
 char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* destination, std::size_t size);
 int APS5_VABI statvfs_nid_postfix(const char* path, LibcStatvfs* output);
@@ -201,6 +240,14 @@ void APS5_VABI _ZNSt7collateIcEC2EPKcm_nid_postfix(GuestLocale::CollateFacet* se
 void APS5_VABI _ZNSt7collateIcEC2Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references);
 void APS5_VABI _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references);
 void APS5_VABI _ZNSt7collateIcED0Ev_nid_postfix(GuestLocale::CollateFacet* self);
+void APS5_VABI _ZNSt7collateIwEC1Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references);
+void APS5_VABI _ZNSt7collateIwEC1EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references);
+void APS5_VABI _ZNSt7collateIwEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references);
+void APS5_VABI _ZNSt7collateIwEC2Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references);
+void APS5_VABI _ZNSt7collateIwEC2EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references);
+void APS5_VABI _ZNSt7collateIwEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references);
+void APS5_VABI _ZNSt7collateIcE5_InitERKSt8_Locinfo_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo);
+void APS5_VABI _ZNSt7collateIwE5_InitERKSt8_Locinfo_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo);
 int APS5_VABI _ZNSt10filesystem7_UnlinkEPKc_nid_postfix(const char* path);
 int APS5_VABI _ZNSt10filesystem6_ChmodEPKcNS_5permsE_nid_postfix(const char* path, int perms);
 bool APS5_VABI _ZNSt10filesystem12_Current_getERA260_c_nid_postfix(char* target);
@@ -226,7 +273,7 @@ void* APS5_VABI sceLibcInternalAlignedArrayNewNothrow_nid_no_patch(std::size_t s
 void APS5_VABI sceLibcInternalAlignedArrayDelete_nid_no_patch(void* pointer, std::size_t alignment);
 void APS5_VABI sceLibcInternalSizedNothrowDelete_nid_no_patch(void* pointer, std::size_t size, const void* tag) noexcept;
 void APS5_VABI sceLibcInternalSizedNothrowArrayDelete_nid_no_patch(void* pointer, std::size_t size, const void* tag) noexcept;
-const std::error_category* APS5_VABI sceLibcInternalIostreamCategory_nid_no_patch();
+const LibcException::CategoryObject* APS5_VABI sceLibcInternalIostreamCategory_nid_no_patch();
 void APS5_VABI sceLibcInternalFutureErrorBaseDestructor_nid_no_patch(void* self);
 void APS5_VABI sceLibcInternalOverflowErrorBaseDestructor_nid_no_patch(void* self);
 void APS5_VABI sceLibcInternalUnderflowErrorBaseDestructor_nid_no_patch(void* self);
@@ -239,6 +286,7 @@ void APS5_VABI sceLibcInternalSystemErrorCategoryDestructor_nid_no_patch(void* s
 void APS5_VABI sceLibcInternalGenericErrorCategoryDestructor_nid_no_patch(void* self);
 void APS5_VABI _ZNSt22_Future_error_categoryD1Ev_nid_postfix(void* self);
 void APS5_VABI _ZNSt23_Generic_error_categoryD0Ev_nid_postfix(void* self);
+void APS5_VABI _ZNSt24_Iostream_error_categoryD1Ev_nid_postfix(void* self);
 void APS5_VABI _ZNSt18bad_variant_accessD1Ev_nid_postfix(void* self);
 void APS5_VABI _ZNSt18bad_variant_accessD0Ev_nid_postfix(void* self);
 void APS5_VABI _ZNSt13bad_exceptionD0Ev_nid_postfix(void* self);
@@ -394,7 +442,25 @@ void APS5_VABI _rtld_atfork_post_nid_postfix(int* locks);
 int APS5_VABI _rtld_addr_phdr_nid_postfix(const void* address, void* info);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(void* self, const void* locinfo);
 void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_postfix(void* self);
+void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+std::size_t APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale);
+GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE4_RepES3_wm_nid_postfix(GuestLocale::OutputIterator out, std::uint16_t element, std::size_t count);
 void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_postfix(void* self);
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
 void APS5_VABI _ZNSt8messagesIwE5_InitERKSt8_Locinfo_nid_postfix(void* self, const void* locinfo);
 void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_postfix(void* self);
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED2Ev_nid_postfix(void* self);
@@ -439,6 +505,10 @@ void APS5_VABI _ZNSt16nested_exceptionD2Ev_nid_postfix(void* self);
 GuestLocaleFacade* APS5_VABI _ZNSt6locale6globalERKS__nid_postfix(GuestLocaleFacade* result, const GuestLocaleFacade* locale);
 void APS5_VABI _ZNSt6locale7_LocimpC2Eb_nid_postfix(GuestLocale::Implementation* self, bool transparent);
 void APS5_VABI _ZNSt8_LocinfoC1EiPKc_nid_postfix(GuestLocale::LocinfoStorage* self, int category, const char* localeName);
+void APS5_VABI _ZNSt8_LocinfoC2EiPKc_nid_postfix(GuestLocale::LocinfoStorage* self, int category, const char* localeName);
+void APS5_VABI _ZNSt8_LocinfoC1ERKSs_nid_postfix(GuestLocale::LocinfoStorage* self, const GuestLocale::String* localeName);
+void APS5_VABI _ZNSt8_LocinfoC2ERKSs_nid_postfix(GuestLocale::LocinfoStorage* self, const GuestLocale::String* localeName);
+GuestLocale::LocinfoStorage* APS5_VABI _ZNSt8_Locinfo8_AddcatsEiPKc_nid_postfix(GuestLocale::LocinfoStorage* self, int category, const char* localeName);
 
 
 }

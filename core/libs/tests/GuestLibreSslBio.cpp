@@ -827,6 +827,26 @@ void TestPkcs12BioReadErrors() {
     bio->initialized = 1;
     Require(BIO_free_nid_postfix(bio) == 1, "free empty PKCS12 BIO");
 
+    Bio customBio{};
+    BioMethod customMethod{};
+    customMethod.read = [](Bio* target, char*, int) APS5_VABI -> int {
+        target->bytesRead = 100;
+        return 3;
+    };
+    customBio.method = &customMethod;
+    customBio.initialized = 0;
+    customBio.bytesRead = 5;
+    customBio.callback = [](Bio* target, int operation, const char*, int, std::int64_t, std::int64_t result) APS5_VABI -> std::int64_t {
+        if (operation == 2) target->initialized = 1;
+        if (operation == 0x82) return 0;
+        return result;
+    };
+    ERR_clear_error_nid_postfix();
+    Require(d2i_PKCS12_bio_nid_postfix(&customBio, nullptr) == nullptr, "short custom PKCS12 BIO returns null");
+    Require(customBio.initialized == 1, "callback can initialize BIO before read");
+    Require(customBio.bytesRead == 103, "bytesRead re-read after custom read returns");
+    Require(ERR_get_error_nid_postfix() == headerTooLong && ERR_get_error_nid_postfix() == 0, "short custom read publishes HEADER_TOO_LONG");
+
 }
 
 int passwordCallbackCalls = 0;
@@ -1449,7 +1469,7 @@ void TestPrintfShortWrite() {
     method.create = InitShort;
     Bio* bio = BIO_new_nid_postfix(&method);
     Require(bio != nullptr, "new short-write BIO");
-    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 1, "BIO_printf returns what BIO_write returns on a short write");
+    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 3, "BIO_printf returns the formatted length on a short write");
     Require(bio->bytesWritten == 1, "a short write counts the bytes it wrote");
     Require(BIO_free_nid_postfix(bio) == 1, "free short-write BIO");
 }
@@ -1466,8 +1486,11 @@ void TestPrintf() {
 
     Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
     Require(readOnly != nullptr, "read-only memory BIO for BIO_printf");
-    Require(BIO_printf_nid_postfix(readOnly, "y") == -1, "BIO_printf on a read-only BIO fails");
+    Require(BIO_printf_nid_postfix(readOnly, "y") == 1, "BIO_printf returns the formatted length on a read-only BIO");
     RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(readOnly, "%0600d", 7) == 600, "BIO_printf returns the length of long output on a read-only BIO");
+    RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(nullptr, "%s", "abc") == 3, "BIO_printf returns the formatted length for a null BIO");
     Require(BIO_free_nid_postfix(readOnly) == 1, "free read-only BIO_printf BIO");
 }
 #endif
