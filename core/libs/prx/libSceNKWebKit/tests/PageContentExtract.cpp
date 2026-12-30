@@ -90,6 +90,15 @@ int main() {
 
         {
             CallbackState state{};
+            WKPageGetSourceForFrame(pageRef, frame.Get(), &state, OnResult);
+            Require(state.callCount == 0);
+            RunLoopOnce();
+            Require(state.callCount == 1 && state.type == WKStringGetTypeID() && state.size == 0);
+            WKPageGetSourceForFrame(pageRef, frame.Get(), nullptr, nullptr);
+        }
+
+        {
+            CallbackState state{};
             WKPageGetSelectionAsWebArchiveData(pageRef, &state, OnResult);
             Require(state.callCount == 0);
             RunLoopOnce();
@@ -131,6 +140,10 @@ int main() {
     RequireInvalidArgument([] { WKPageGetSamplingProfilerOutput(nullptr, nullptr, nullptr); });
     RequireInvalidArgument([] { WKPageGetContentsAsMHTMLData(nullptr, nullptr, nullptr); });
     RequireInvalidArgument([] { WKPageGetSelectionAsWebArchiveData(nullptr, nullptr, nullptr); });
+
+    RequireInvalidArgument([&] { WKPageGetSourceForFrame(nullptr, frame.Get(), nullptr, nullptr); });
+    RequireInvalidArgument([&] { WKPageGetSourceForFrame(pageRef, nullptr, nullptr, nullptr); });
+    RequireInvalidArgument([&] { WKPageGetSourceForFrame(pageRef, pageRef, nullptr, nullptr); });
 
     RequireInvalidArgument([&] { WKPageGetContentsAsString(frame.Get(), nullptr, nullptr); });
     RequireInvalidArgument([&] { WKPageRenderTreeExternalRepresentation(frame.Get(), nullptr, nullptr); });

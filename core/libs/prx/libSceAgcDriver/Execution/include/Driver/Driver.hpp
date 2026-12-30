@@ -253,6 +253,7 @@ private:
     void wakeQueueZeroForCompletions();
     void completeSubmission(std::uint64_t serial, std::uint64_t received, std::span<const std::uint64_t> labelWrites, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork);
     static bool waitFree(const Submission& submission);
+    static bool endWaitFree(QueueWorker& worker, const Submission& submission);
     bool queue0Before(std::uint64_t received) const;
     bool waitFreeBefore(std::uint64_t received) const;
     bool orderReleased(std::uint32_t queue, std::uint64_t received) const;
@@ -475,6 +476,8 @@ private:
     static bool pollTryEach();
     static bool traceLateLabels();
     void waitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit, bool requireMemory = false, std::span<const std::uint32_t> following = {});
+    void waitSemaphore(std::span<const std::uint32_t> packet, std::uint32_t queue);
+    void parkOnSemaphore(std::span<const std::uint32_t> packet, std::uint32_t queue);
     struct PendingWait {
         std::array<std::uint32_t, 9> words;
         std::size_t count;
@@ -545,6 +548,7 @@ private:
     static std::uint64_t batchCap();
     static std::uint64_t batchIdleCap();
     static bool submitIfGpuIdle(VulkanDevice& localDevice, bool draws);
+    bool submitStrandedWork(VulkanDevice& localDevice);
     void recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue);
     bool recordLabelsForPacket(VulkanDevice* localDevice, std::uint32_t queue);
     void recordQueuedLabelsBeforeRead(std::uint32_t queue);
@@ -681,8 +685,10 @@ private:
         std::uint32_t flipHandle = 0;
         std::uint64_t address = 0;
         std::size_t bytes = 0;
+        bool passed = false;
     };
     std::map<std::uint64_t, ReopenExemption> reopenExemptions;
+    static std::optional<ReopenExemption> reopenExemptionOf(const Submission& submission);
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;

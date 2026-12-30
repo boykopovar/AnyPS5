@@ -211,7 +211,7 @@ enum SideKind : std::size_t { Specialized, Runtime, SideCount };
 
 constexpr std::array<const char*, SideCount> SideNames{"specialized", "run-time"};
 
-enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, RuntimeStops, Preserved };
+enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, LoadsZero, Preserved };
 
 struct Side {
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
@@ -271,15 +271,17 @@ public:
             note(label + ": " + SideNames[Specialized] + " failed: " + expected.error);
             return;
         }
-        if (expect == Expect::RuntimeStops) {
+        if (expect == Expect::LoadsZero) {
             const bool d16 = current->code.data() == LoadFormatD16Xyzw.data();
-            bool zero = true;
-            for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
-                const auto component = static_cast<std::uint32_t>(word % 4u);
-                zero = zero && WordAt(expected.bytes, word) == (d16 && component >= 2u ? component + 1u : 0u);
-            }
-            if (!zero || !untouched(runtime)) note(label + ": expected " + SideNames[Specialized] + " to load zero and the run-time side to stop before its store");
-            else ++stops;
+            const auto zero = [&](const Outcome& outcome) {
+                for (std::size_t word = 0; word < outcome.bytes.size() / 4u; ++word) {
+                    const auto component = static_cast<std::uint32_t>(word % 4u);
+                    if (WordAt(outcome.bytes, word) != (d16 && component >= 2u ? component + 1u : 0u)) return false;
+                }
+                return true;
+            };
+            if (!zero(expected) || !zero(runtime)) note(label + ": expected both sides to load zero; " + SideNames[Specialized] + (zero(expected) ? " did" : " did not") + ", run-time " + (zero(runtime) ? "did" : untouched(runtime) ? "stopped before its store" : "did not"));
+            else ++zeroLoads;
             return;
         }
         if (expect == Expect::Preserved) {
@@ -322,7 +324,7 @@ public:
     std::uint64_t RuntimeFieldPrograms() const { return runtimeFieldPrograms; }
     std::uint64_t Clamped() const { return clampedCases; }
     std::uint64_t Refusals() const { return refusals; }
-    std::uint64_t Stops() const { return stops; }
+    std::uint64_t ZeroLoads() const { return zeroLoads; }
     std::uint64_t Written() const { return written; }
     const std::vector<std::string>& Differences() const { return differences; }
     std::uint64_t DifferenceCount() const { return differenceCount; }
@@ -406,7 +408,7 @@ private:
     std::uint64_t runtimeFieldPrograms = 0;
     std::uint64_t clampedCases = 0;
     std::uint64_t refusals = 0;
-    std::uint64_t stops = 0;
+    std::uint64_t zeroLoads = 0;
     std::uint64_t written = 0;
     std::uint64_t differenceCount = 0;
     std::vector<std::string> differences;
@@ -515,7 +517,7 @@ void NullMatrix(Differential& differential, const GuestBlock& guest) {
         descriptors.push_back(Descriptor{base, 16u, false, 0u, 0xfacu, format, 0u, 0u, 0u});
         descriptors.push_back(Descriptor{base, 0u, false, 0u, 0xfacu, format, 0u, 3u, 0u});
         for (const auto& descriptor : descriptors) differential.Run("null or empty V#", descriptor, 0u);
-        differential.Run("FORMAT 0", Descriptor{base, 16u, false, 64u, 0xfacu, 0u, 0u, 0u, 0u}, 0u, program.formatted && !program.store ? Expect::RuntimeStops : Expect::Equal);
+        differential.Run("FORMAT 0", Descriptor{base, 16u, false, 64u, 0xfacu, 0u, 0u, 0u, 0u}, 0u, program.formatted && !program.store ? Expect::LoadsZero : Expect::Equal);
     }
 }
 
@@ -618,7 +620,7 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "type") TypeMatrix(differential, guest);
         if (only.empty() || only == "reserved") ReservedSelectorMatrix(differential, guest);
         if (only.empty() || only == "vertex") VertexAttributeRefusal(*device, guest);
-        std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the specialized side, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads stopped at run time; %llu program matrices whose specialized side reads V# dwords 1 and 3 at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.Stops()), static_cast<unsigned long long>(differential.RuntimeFieldPrograms()), static_cast<unsigned long long>(differential.DifferenceCount()));
+        std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the specialized side, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads read zero on both sides; %llu program matrices whose specialized side reads V# dwords 1 and 3 at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.ZeroLoads()), static_cast<unsigned long long>(differential.RuntimeFieldPrograms()), static_cast<unsigned long long>(differential.DifferenceCount()));
         for (const auto& difference : differential.Differences()) std::printf("difference: %s\n", difference.c_str());
         return differential.DifferenceCount() == 0u ? 0 : 1;
     } catch (const std::exception& error) {

@@ -75,8 +75,10 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceNKWebKit/include/WtfAtomStringExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -148,6 +150,9 @@ struct AtomEqual {
     }
 };
 
+struct HasTableEndedTag;
+using HasTableEnded = HostThreadSlot<bool, HasTableEndedTag>;
+
 class AtomTable {
 public:
     AtomTable() = default;
@@ -155,10 +160,11 @@ public:
     AtomTable& operator=(const AtomTable&) = delete;
 
     ~AtomTable() {
-        const std::vector<StringImpl*> released = takeReleasedAtoms();
+        for (auto released = takeReleasedAtoms(); !released.empty(); released = takeReleasedAtoms()) {
+            for (StringImpl* impl : released) FreeStringImpl(impl);
+        }
         unmarkAtoms();
-        for (StringImpl* impl : released) FreeStringImpl(impl);
-        unmarkAtoms();
+        HasTableEnded::Set(true);
     }
 
     StringImpl* Find(const StringView& view) const {
@@ -208,9 +214,13 @@ private:
 };
 
 struct AtomTableTag;
+struct LateAtomTableTag;
+using LateAtomTable = HostThreadSlot<AtomTable*, LateAtomTableTag>;
 
 AtomTable& CurrentAtomTable() {
-    return HostThreadLocal<AtomTable, AtomTableTag>();
+    if (!HasTableEnded::Get()) return HostThreadLocal<AtomTable, AtomTableTag>();
+    if (!LateAtomTable::Get()) LateAtomTable::Set(new AtomTable);
+    return *LateAtomTable::Get();
 }
 
 String Retained(StringImpl* impl) {
@@ -231,6 +241,11 @@ String FindOrInsert(const StringView& view, TCreate create) {
     table.Sweep();
     if (StringImpl* existing = table.Find(view)) return Retained(existing);
     return InsertNewAtom(create());
+}
+
+unsigned LengthOf(std::size_t length) {
+    if (length > std::numeric_limits<unsigned>::max()) throw std::length_error("WTF string exceeds maximum length");
+    return static_cast<unsigned>(length);
 }
 
 String CopyOf(const StringView& view) {
@@ -274,7 +289,7 @@ String MakeString(std::u16string_view characters) {
     if (characters.empty()) return String(EmptyStringImpl());
     const bool is8Bit = std::all_of(characters.begin(), characters.end(), [](char16_t unit) { return unit <= 0xff; });
     void* data = nullptr;
-    String result(CreateUninitialized(static_cast<unsigned>(characters.size()), is8Bit, data));
+    String result(CreateUninitialized(LengthOf(characters.size()), is8Bit, data));
     if (is8Bit) std::copy(characters.begin(), characters.end(), static_cast<unsigned char*>(data));
     else std::copy(characters.begin(), characters.end(), static_cast<char16_t*>(data));
     return result;
@@ -282,11 +297,11 @@ String MakeString(std::u16string_view characters) {
 
 String AtomFrom(std::u16string_view characters) {
     const char16_t* data = characters.data() ? characters.data() : u"";
-    return FindOrInsert({data, static_cast<unsigned>(characters.size()), false}, [&] { return MakeString(characters); });
+    return FindOrInsert({data, LengthOf(characters.size()), false}, [&] { return MakeString(characters); });
 }
 
 String AtomFrom(std::string_view latin1) {
-    const StringView view{latin1.data() ? latin1.data() : "", static_cast<unsigned>(latin1.size()), true};
+    const StringView view{latin1.data() ? latin1.data() : "", LengthOf(latin1.size()), true};
     return FindOrInsert(view, [&] { return CopyOf(view); });
 }
 
@@ -325,15 +340,17 @@ bool EqualsLiteral(const StringImpl* string, std::string_view literal) {
     return string && EqualUnits(ViewOfImpl(string), {literal.data(), static_cast<unsigned>(literal.size()), true});
 }
 
-bool EqualsLettersIgnoringAsciiCase(const StringImpl* string, std::string_view lowercaseLetters) {
-    if (!string || string->length != lowercaseLetters.size()) return false;
+bool EqualsIgnoringAsciiCase(const StringImpl* string, std::string_view lowercase) {
+    if (!string || string->length != lowercase.size()) return false;
     const StringView view = ViewOfImpl(string);
     for (unsigned index = 0; index < view.length; ++index) {
-        const char16_t unit = UnitAt(view, index);
-        const char16_t lower = unit >= 'A' && unit <= 'Z' ? unit + ('a' - 'A') : unit;
-        if (lower != static_cast<unsigned char>(lowercaseLetters[index])) return false;
+        if (ToASCIILower(UnitAt(view, index)) != static_cast<unsigned char>(lowercase[index])) return false;
     }
     return true;
+}
+
+bool EqualsLettersIgnoringAsciiCase(const StringImpl* string, std::string_view lowercaseLetters) {
+    return string && EqualLettersIgnoringASCIICase(ViewOfImpl(string), lowercaseLetters);
 }
 
 }  // namespace NKWebKit::WtfAbi
