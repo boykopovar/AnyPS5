@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -70,8 +71,45 @@ void TestRegexNames() {
     }
 }
 
+void TestExtendedTypes() {
+    struct RangeEntry {
+        std::int32_t min;
+        std::int32_t max;
+        std::int32_t map;
+        const std::uint64_t* types;
+    };
+    static_assert(sizeof(RangeEntry) == 24 && offsetof(RangeEntry, types) == 16);
+    const unsigned char* const original = _CurrentRuneLocale_nid_postfix;
+    Require(__getCurrentRuneLocale_nid_postfix() == original);
+    for (const std::int32_t rune : {INT32_MIN, -1, 0, 0x41, 0xff, 0x100, 0x20ac, INT32_MAX}) Require(___runetype_nid_postfix(rune) == 0);
+
+    const std::uint64_t types[] = {0x100000000100, 0x200, 0x300};
+    const RangeEntry entries[] = {{0x100, 0x102, 0, types}, {0x200, 0x2ff, 0x1100, nullptr}, {0x400, 0x400, INT32_MIN, nullptr}};
+    const std::int32_t count = 3;
+    const RangeEntry* const table = entries;
+    alignas(8) std::array<unsigned char, 4224> custom;
+    std::memcpy(custom.data(), original, custom.size());
+    std::memcpy(custom.data() + 4160, &count, sizeof(count));
+    std::memcpy(custom.data() + 4168, &table, sizeof(table));
+    _CurrentRuneLocale_nid_postfix = custom.data();
+    Require(__getCurrentRuneLocale_nid_postfix() == custom.data());
+    const struct {
+        std::int32_t rune;
+        std::uint64_t type;
+    } cases[] = {
+        {-1, 0}, {'A', 0}, {0xff, 0}, {0x100, types[0]}, {0x101, types[1]}, {0x102, types[2]}, {0x103, 0}, {0x1ff, 0},
+        {0x200, 0x1100}, {0x2ff, 0x1100}, {0x300, 0}, {0x3ff, 0}, {0x400, 0xffffffff80000000}, {0x401, 0},
+    };
+    for (const auto& entry : cases) Require(___runetype_nid_postfix(entry.rune) == entry.type);
+    Require(iswalpha_nid_postfix(0x100) != 0 && iswlower_nid_postfix(0x250) != 0);
+    _CurrentRuneLocale_nid_postfix = nullptr;
+    Require(__getCurrentRuneLocale_nid_postfix() == _DefaultRuneLocale_nid_postfix && ___runetype_nid_postfix(0x100) == 0);
+    _CurrentRuneLocale_nid_postfix = original;
+}
+
 int main() {
     TestRegexNames();
+    TestExtendedTypes();
     const unsigned char* locale = _DefaultRuneLocale_nid_postfix;
     Require(_CurrentRuneLocale_nid_postfix == locale);
     Require(__mb_sb_limit_nid_postfix == 256);

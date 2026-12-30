@@ -1,9 +1,9 @@
 #include "prx/libSceAudio3d/include/Audio3d.hpp"
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -111,7 +111,7 @@ void CheckBeforeInitialize() {
     float value = 0.0f;
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, sizeof(value)) == INVALID_PORT, "set attribute needs an open port");
     Require(sceAudio3dInitialize(0) == 0, "initialize");
-    RequireThrows([] { sceAudio3dInitialize(0); }, "repeated initialize must throw");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "a second initialize returns NOT_READY");
 }
 
 void CheckOpenParameters() {
@@ -409,6 +409,53 @@ void CheckFlush() {
     Require(sceAudioOutGetLastOutputTime(nextHandle, &outputTime) == 0 && outputTime == 0,
             "the replacement output remains open and received none of the queued frames");
     Require(sceAudioOutClose(nextHandle) == 0, "close the independently opened output");
+}
+
+void CheckPushWithConcurrentOutput() {
+    auto parameters = Defaults();
+    parameters.queue_depth = 2;
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for concurrent push");
+    const int first = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
+    const int second = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
+    Require(first > 0 && second > first, "open two associated outputs");
+    const std::vector<std::int16_t> block(parameters.granularity * 2, 256);
+    for (std::uint32_t i = 0; i < parameters.queue_depth; ++i) {
+        Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "fill first output");
+    }
+    Require(sceAudio3dAudioOutOutput(second, block.data()) == 0, "queue second output");
+    struct Refill {
+        int first;
+        const void* block;
+        unsigned submissions = 0;
+    } refill{first, block.data()};
+    GuestAudio3dTest::SetSubmissionHook_nid_no_patch([](int handle, void* data) {
+        auto& state = *static_cast<Refill*>(data);
+        if (handle != state.first) {
+            Require(state.submissions >= 2, "refill before the second output");
+            return;
+        }
+        if (++state.submissions != 2) return;
+        std::thread producer([&] {
+            Require(sceAudio3dAudioOutOutput(state.first, state.block) == 0, "refill during the second submission");
+            Require(sceAudio3dAudioOutOutput(state.first, state.block) == NOT_READY, "in-flight block counts toward capacity");
+        });
+        producer.join();
+    }, &refill);
+    const int result = sceAudio3dPortPush(0, 1);
+    GuestAudio3dTest::SetSubmissionHook_nid_no_patch(nullptr, nullptr);
+    Require(result == 0, "push both associated outputs");
+    Require(refill.submissions == parameters.queue_depth, "push must leave the refill for the next push");
+    std::uint64_t secondTime = 0;
+    Require(sceAudioOutGetLastOutputTime(second, &secondTime) == 0 && secondTime != 0, "push reached the second output");
+    for (std::uint32_t i = 1; i < parameters.queue_depth; ++i) {
+        Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "fill the remaining queue slots");
+    }
+    Require(sceAudio3dAudioOutOutput(first, block.data()) == NOT_READY, "refill occupies a queue slot");
+    Require(sceAudio3dPortPush(0, 1) == 0, "push the refilled queue");
+    Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "next push freed queue space");
+    Require(sceAudio3dAudioOutClose(first) == 0 && sceAudio3dAudioOutClose(second) == 0, "close associated outputs");
+    Require(sceAudio3dPortClose(0) == 0, "close port after concurrent push");
 }
 
 void CheckAudioOutPorts() {
@@ -770,6 +817,12 @@ void CheckReportHandlers() {
 
     int user = 0;
     Require(sceAudio3dReportRegisterHandler(0, RecordReport, &user, &handle) == 0, "register a call handler");
+    Require(sceAudio3dInitialize(1) == INVALID_PARAMETER, "a PS5 repeat checks the reserved argument first");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "repeated initialize after audio output");
+    Require(g_reports.size() == 2, "both failed initialize calls are reported");
+    RequireReport(g_reports[0], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, INVALID_PARAMETER, {}, "invalid reserved report");
+    RequireReport(g_reports[1], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, NOT_READY, {}, "repeated initialize report");
+    g_reports.clear();
     id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open with a call handler");
     Require(g_reports.size() == 1 && g_reports[0].user_data == &user, "the open is reported with the user data");
@@ -831,6 +884,71 @@ void CheckTerminate() {
     Require(Open(parameters, &id) == 0 && id == 0, "open after reinitialize");
     Require(sceAudio3dPortClose(0) == 0, "close after reinitialize");
     Require(sceAudio3dTerminate() == 0, "terminate after reinitialize");
+}
+
+struct SurroundCase {
+    const char* mode;
+    bool ps4;
+    std::uint32_t sdk;
+    bool standardOrder;
+};
+
+constexpr SurroundCase surroundCases[] = {
+    {"ps4-surround-legacy", true, 0x03ffffff, false},
+    {"ps4-surround-standard", true, 0x04000000, true},
+    {"ps5-surround", false, 0x03ffffff, true},
+};
+
+void SetCaptureFile(const char* path) {
+#ifdef _WIN32
+    _putenv_s("SDL_DISKAUDIOFILE", path);
+#else
+    setenv("SDL_DISKAUDIOFILE", path, 1);
+#endif
+}
+
+template<typename Sample>
+void CheckSurroundOutput(std::uint32_t format, std::array<Sample, 8> frame, bool standardOrder) {
+    const auto parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open the surround port");
+    SetCaptureFile("surround.raw");
+    const int handle = sceAudio3dAudioOutOpen(id, SYSTEM_USER, 0, 0, parameters.granularity, 48000, format);
+    Require(handle > 0, "open an eight-channel output");
+    const std::vector<std::array<Sample, 8>> block(parameters.granularity, frame);
+    Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "queue the eight-channel block");
+    SetCaptureFile("mixer.raw");
+    Require(sceAudio3dPortPush(id, 1) == 0, "push the eight-channel block");
+    Require(sceAudioOutOutput(handle, nullptr) == static_cast<int>(parameters.granularity), "drain the eight-channel output");
+    Require(sceAudio3dAudioOutClose(handle) == 0, "close the eight-channel output");
+    Require(sceAudio3dPortClose(id) == 0, "close the surround port");
+
+    if (standardOrder) {
+        std::swap(frame[4], frame[6]);
+        std::swap(frame[5], frame[7]);
+    }
+    std::ifstream capture("surround.raw", std::ios::binary);
+    std::array<Sample, 8> played{};
+    std::size_t frames = 0;
+    while (capture.read(reinterpret_cast<char*>(played.data()), sizeof(played))) {
+        if (played == std::array<Sample, 8>{}) continue;
+        Require(played == frame, "wrong channel order for the process and SDK");
+        ++frames;
+    }
+    Require(capture.eof() && capture.gcount() == 0 && frames == block.size(), "the entire eight-channel block was played once");
+}
+
+void CheckSurroundFormats(const SurroundCase& test) {
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(test.sdk), "install the compiled SDK version");
+#ifdef _WIN32
+    _putenv_s("SDL_AUDIODRIVER", "disk");
+#else
+    setenv("SDL_AUDIODRIVER", "disk", 1);
+#endif
+    Require(sceAudio3dInitialize(0) == 0, "initialize for surround output");
+    CheckSurroundOutput<std::int16_t>(6, {1, 2, 3, 4, 5, 6, 7, 8}, test.standardOrder);
+    CheckSurroundOutput<float>(7, {0.125f, 0.25f, 0.375f, 0.5f, -0.125f, -0.25f, -0.375f, -0.5f}, test.standardOrder);
+    Require(sceAudio3dTerminate() == 0, "terminate after surround output");
 }
 
 void CheckPs4Process() {
@@ -905,8 +1023,8 @@ void CheckPs4Process() {
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects param bit 17 on port type 3");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 5, 0, granularity, 48000, 1) == AUDIO_OUT_INVALID_PORT_TYPE, "a PS4 process checks the port type");
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 8) == AUDIO_OUT_INVALID_FORMAT, "a PS4 process rejects an unknown format");
-    RequireThrows([&] { sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 6); }, "a PS4 process with format 6 depends on the SDK version");
-    RequireThrows([&] { sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 7); }, "a PS4 process with format 7 depends on the SDK version");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 6 | (1u << 17)) == AUDIO_OUT_INVALID_FORMAT,
+            "a PS4 personal port rejects bit 17 even for eight-channel output");
     const int handle = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, granularity, 48000, 1);
     Require(handle > 0 && sceAudio3dAudioOutClose(handle) == 0, "a PS4 process opens port type 3 without bit 17");
     Require(sceAudio3dPortClose(0) == 0, "close in a PS4 process");
@@ -1015,28 +1133,18 @@ void CheckObjectSpatializationAndFlush() {
             "the failed reset preserves the queued object PCM in the right channel");
 }
 
-void CheckFlushRetainsConcurrentObjectPcm() {
+void CheckFlushRetainsConcurrentObjectPcm(bool advanceDuringFlush) {
     Require(sceAudio3dInitialize(0) == 0, "initialize for concurrent flush");
     Audio3dOpenParameters parameters = Defaults();
     parameters.granularity = 0x1800;
-    parameters.queue_depth = 3;
+    constexpr std::uint32_t silentFrames = 3;
+    parameters.queue_depth = silentFrames + (advanceDuringFlush ? 1 : 0);
     std::uint32_t id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open for concurrent flush");
     std::uint32_t obj = 0;
     Require(sceAudio3dObjectReserve(0, &obj) == 0 && obj == 1, "reserve object for concurrent flush");
 
-    const int audioOutHandle = sceAudioOutOpen(SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
-    Require(audioOutHandle > 0 && sceAudioOutClose(audioOutHandle) == 0,
-            "identify the audio out handle for concurrent flush");
-
-    Require(sceAudio3dPortAdvance(0) == 0, "advance warmup frame");
-    Require(sceAudio3dPortFlush(0) == 0, "flush warmup frame");
-
-    std::uint64_t beforeTime = 0;
-    Require(sceAudioOutGetLastOutputTime(audioOutHandle, &beforeTime) == 0 && beforeTime != 0,
-            "read output time after warmup flush");
-
-    for (std::uint32_t i = 0; i < parameters.queue_depth; ++i) {
+    for (std::uint32_t i = 0; i < silentFrames; ++i) {
         Require(sceAudio3dPortAdvance(0) == 0, "advance silent frame before concurrent flush");
     }
 
@@ -1049,35 +1157,19 @@ void CheckFlushRetainsConcurrentObjectPcm() {
     const Audio3dPcm postDesc{1, postFlushPcm.data(), parameters.granularity};
     const Audio3dAttribute postAttr{1, 0, &postDesc, sizeof(postDesc)};
 
-    std::atomic<bool> flushFinished{false};
+    GuestAudio3dTest::FlushGate gate;
+    GuestAudio3dTest::SetFlushGate_nid_no_patch(&gate);
     int flushResult = -1;
-    std::thread flushThread([&] {
-        flushResult = sceAudio3dPortFlush(0);
-        flushFinished.store(true, std::memory_order_release);
-    });
-
-    std::uint64_t currentTime = beforeTime;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (currentTime == beforeTime && std::chrono::steady_clock::now() < deadline) {
-        Require(sceAudioOutGetLastOutputTime(audioOutHandle, &currentTime) == 0,
-                "poll output time during concurrent flush");
-        if (currentTime == beforeTime) {
-            std::this_thread::yield();
-        }
-    }
-    Require(currentTime != beforeTime, "concurrent flush must enter AudioOut submission");
-
-    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &postAttr) == 0, "queue object pcm during flush submission");
-    Require(!flushFinished.load(std::memory_order_acquire),
-            "post-flush object pcm must be enqueued before flush finishes");
-    std::uint32_t level = 0;
-    Require(sceAudio3dPortGetQueueLevel(0, &level, nullptr) == 0 && level == parameters.queue_depth,
-            "flush must still be in flight after concurrent object pcm enqueue");
-
+    std::thread flushThread([&] { flushResult = sceAudio3dPortFlush(0); });
+    Require(gate.snapshot.try_acquire_for(std::chrono::seconds(5)), "flush must take its object pcm snapshot");
+    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &postAttr) == 0, "queue object pcm after the flush snapshot");
+    RequireLevel(silentFrames, advanceDuringFlush ? 1 : 0, "the flush holds the queued frames until advance enters");
+    Require(sceAudio3dPortAdvance(0) == (advanceDuringFlush ? 0 : NOT_READY), "advance during flush requires a spare slot");
     flushThread.join();
     Require(flushResult == 0, "concurrent flush must succeed");
 
-    Require(sceAudio3dPortAdvance(0) == 0, "advance mixes concurrently queued object pcm");
+    RequireLevel(advanceDuringFlush ? 1 : 0, silentFrames, "only a concurrent advance remains queued after the flush");
+    if (!advanceDuringFlush) Require(sceAudio3dPortAdvance(0) == 0, "advance after the concurrent flush");
     Require(sceAudio3dPortFlush(0) == 0, "flush submits concurrently queued object pcm");
 
     Require(sceAudio3dObjectUnreserve(0, obj) == 0, "unreserve object after concurrent flush");
@@ -1164,6 +1256,12 @@ void CheckObjectRouting() {
 }
 
 int main(int argc, char** argv) {
+    for (const auto& test : surroundCases) {
+        if (argc == 2 && std::string_view(argv[1]) == test.mode) {
+            CheckSurroundFormats(test);
+            return 0;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "capture-mix") {
 #ifdef _WIN32
         _putenv_s("SDL_AUDIODRIVER", "disk");
@@ -1175,7 +1273,7 @@ int main(int argc, char** argv) {
         CheckObjectSpatializationAndFlush();
         return 0;
     }
-    if (argc == 2 && std::string_view(argv[1]) == "capture-flush-race") {
+    if (argc == 2 && (std::string_view(argv[1]) == "capture-flush-race" || std::string_view(argv[1]) == "capture-flush-advance")) {
 #ifdef _WIN32
         _putenv_s("SDL_AUDIODRIVER", "disk");
         _putenv_s("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw");
@@ -1183,7 +1281,7 @@ int main(int argc, char** argv) {
         setenv("SDL_AUDIODRIVER", "disk", 1);
         setenv("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw", 1);
 #endif
-        CheckFlushRetainsConcurrentObjectPcm();
+        CheckFlushRetainsConcurrentObjectPcm(std::string_view(argv[1]) == "capture-flush-advance");
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "capture-routing") {
@@ -1216,6 +1314,7 @@ int main(int argc, char** argv) {
     CheckPushKeepsRealTime();
     CheckFlush();
     CheckAudioOutPorts();
+    CheckPushWithConcurrentOutput();
     CheckRejectedOpenKeepsFrameSize();
     CheckObjectAttributes();
     CheckObjectAttributeGuestMemory();
@@ -1223,8 +1322,12 @@ int main(int argc, char** argv) {
     CheckBedQueue();
     CheckReportHandlers();
     CheckTerminate();
+    for (const auto& test : surroundCases) {
+        Require(RunInTestDirectory(argv[0], test.mode, test.ps4) == 0, test.mode);
+    }
     Require(RunInTestDirectory(argv[0], "ps4-process", true) == 0, "the PS4 process checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-mix", false) == 0, "the object PCM capture checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-flush-race", false) == 0, "the concurrent flush object PCM checks must pass");
+    Require(RunInTestDirectory(argv[0], "capture-flush-advance", false) == 0, "the concurrent flush and advance checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-routing", false) == 0, "the object routing checks must pass");
 }

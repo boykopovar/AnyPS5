@@ -1,3 +1,4 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
@@ -739,6 +740,33 @@ static void CheckGuestFaultPropagates() {
 }
 #endif
 
+static void CheckSecureGuardedBuffer() {
+    GuardedBuffer guarded;
+    auto* const exact = guarded.At<char16_t>(4);
+    Require(swprintf_s_nid_postfix(exact, 100, u"%d", 123) == 3 && std::u16string_view(exact) == u"123", "swprintf_s before a guard page");
+    Require(snwprintf_s_nid_postfix(exact, 4, u"%d", 12345) == 5 && std::u16string_view(exact) == u"123", "snwprintf_s truncates before a guard page");
+    Require(swprintf_s_nid_postfix(exact, 4, u"%d", 12345) == 0 && exact[0] == 0 && exact[1] == u'2' && exact[2] == u'3', "swprintf_s clears an overflow before a guard page");
+    int written = -7;
+    Require(snwprintf_s_nid_postfix(exact, 100, u"abcd%n", &written) == -23 && exact[0] == 0 && exact[3] == u'd' && written == -7, "snwprintf_s keeps the text before %n");
+
+    const auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const GuestFaultError&) {
+            return true;
+        }
+        return false;
+    };
+    Require(faults([&] { swprintf_s_nid_postfix(exact, 100, u"%d", 1234); }), "swprintf_s across a guard page");
+    Require(faults([&] { snwprintf_s_nid_postfix(exact, 100, u"%d", 1234); }), "snwprintf_s across a guard page");
+    guarded.ReadOnly();
+    Require(faults([&] { swprintf_s_nid_postfix(exact, 4, nullptr); }), "swprintf_s null format with a read-only buffer");
+    Require(faults([&] { vswprintf_s_nid_postfix(exact, 4, u"a", nullptr); }), "vswprintf_s rejected format with a read-only buffer");
+    Require(faults([&] { vsnwprintf_s_nid_postfix(exact, 4, u"a", nullptr); }), "vsnwprintf_s rejected format with a read-only buffer");
+    Require(faults([&] { snwprintf_s_nid_postfix(exact, 4, u"%n", &written); }), "snwprintf_s violation with a read-only buffer");
+    Require(faults([&] { swprintf_s_nid_postfix(exact, 2, u"abc"); }), "swprintf_s overflow with a read-only buffer");
+}
+
 int main() {
     set_constraint_handler_s_nid_postfix(reinterpret_cast<void*>(&RecordViolation));
     CheckAlternateOctalZero();
@@ -751,6 +779,7 @@ int main() {
     CheckNullBuffer();
     CheckLargeFields();
     CheckUnwritableBuffer();
+    CheckSecureGuardedBuffer();
     CheckFloat();
     CheckSecureWideBoundary();
     CheckSecureWideConstraints();
