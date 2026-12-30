@@ -283,7 +283,6 @@ std::uint64_t RetiredImportSerial();
 enum class ImportChangeOverlap : std::uint8_t { Disjoint, Overlapping, Unknown };
 using ImportChangeProbe = bool (*)(const void*, std::uint64_t, std::uint64_t);
 ImportChangeOverlap ImportChangesOverlap(std::uint64_t importSetAfter, bool checkImportSet, std::uint64_t retiredAfter, bool checkRetired, ImportChangeProbe probe, const void* context);
-// Tests only: records one import change in the overlap history without touching the import table.
 void NoteImportChangeForTests(std::uint64_t begin, std::uint64_t end, bool retired);
 void SetDeviceLocalFullForTests(bool full);
 std::uint64_t StagingShadowsRefused();
