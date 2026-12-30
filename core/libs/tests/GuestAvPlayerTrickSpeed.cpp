@@ -4,6 +4,43 @@
 
 namespace {
 
+void CheckLoopAudioAtTrickSpeed() {
+    WriteShortAudioMovie();
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "loop trick initialization failed");
+    const auto close = [](AvPlayerInternal* handle) { sceAvPlayerClose(handle); };
+    std::unique_ptr<AvPlayerInternal, decltype(close)> cleanup(player, close);
+    Check(sceAvPlayerAddSource(player, "/app0/short-audio.mp4") == 0, "loop trick source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "loop trick ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "loop trick video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "loop trick audio failed");
+    Check(sceAvPlayerSetLooping(player, true) == 0, "loop trick looping failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerStart(player) == 0, "loop trick start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame); }), "first picture missing");
+    AvPlayerFrameInfo sound{};
+    Check(WaitFor([&] {
+        std::uint64_t next = 0;
+        if (!AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &next)) return false;
+        if (next < sound.timestamp) return next == 0 && AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1;
+        sceAvPlayerGetAudioData(player, &sound);
+        return false;
+    }), "next pass did not buffer behind short audio");
+    Check(sceAvPlayerSetTrickSpeed(player, 400) == 0, "loop fast forward failed");
+    sceAvPlayerGetVideoDataEx(player, &frame);
+    std::uint64_t queued = 0;
+    Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == 0, "lost loop audio during fast forward");
+    Check(events.Count(EventWarning, LoopingBack) == 0, "loop announced during fast forward");
+    Check(sceAvPlayerSetTrickSpeed(player, 100) == 0, "loop normal speed failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 1000.0);
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound); }), "loop audio missing");
+    Check(events.Count(EventWarning, LoopingBack) == 1, "expected one warning at loop audio delivery");
+    Check(sound.timestamp == 0, "lost loop audio, first timestamp " + std::to_string(sound.timestamp));
+}
+
 void WriteWebmMovie() {
     std::ofstream file(WebmPath, std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(WebmMovie.data()), static_cast<std::streamsize>(WebmMovie.size()));
@@ -36,6 +73,7 @@ void CheckAudioOnlyFastForwardEnds() {
 
 int main() {
     try {
+        CheckLoopAudioAtTrickSpeed();
         WriteMovie();
         WriteWebmMovie();
         std::filesystem::create_directories("app0/archive.mp4");
