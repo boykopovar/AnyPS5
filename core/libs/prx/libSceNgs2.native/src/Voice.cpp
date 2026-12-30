@@ -118,7 +118,7 @@ private:
 std::uint32_t Ngs2Voice::UserFxFlags(std::uint32_t flags) const {
     if (outputTransition == Ngs2VoiceTransition::Stop) flags |= 8;
     else if (outputTransition == Ngs2VoiceTransition::Kill) flags |= 32;
-    else if (state == Ngs2PlayState::Paused && outputTransition != Ngs2VoiceTransition::Pause) flags |= 4;
+    else if (state == Ngs2PlayState::Paused && !Ngs2IsPauseTransition(outputTransition)) flags |= 4;
     return flags;
 }
 
@@ -206,13 +206,22 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
         case SCE_NGS2_VOICE_EVENT_PAUSE:
             if (state == Ngs2PlayState::Playing) {
                 state = Ngs2PlayState::Paused;
-                if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) outputTransition = Ngs2VoiceTransition::Pause;
+                if (!PS4_LIBRARY && rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && outputTransition == Ngs2VoiceTransition::Resume) {
+                    outputTransition = Ngs2VoiceTransition::PauseAfterResume;
+                } else if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) {
+                    outputTransition = Ngs2VoiceTransition::Pause;
+                }
             }
             break;
         case SCE_NGS2_VOICE_EVENT_RESUME:
             if (state == Ngs2PlayState::Paused) {
                 state = Ngs2PlayState::Playing;
-                if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) outputTransition = Ngs2VoiceTransition::Resume;
+                if (!PS4_LIBRARY && rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && outputTransition == Ngs2VoiceTransition::Pause &&
+                    (stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) == 0) {
+                    outputTransition = Ngs2VoiceTransition::None;
+                } else if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) {
+                    outputTransition = Ngs2VoiceTransition::Resume;
+                }
             }
             break;
         default: throw std::invalid_argument("NGS2: unknown voice event " + Ngs2Hex(eventId));
