@@ -586,6 +586,10 @@ class ChecksParsingTests(unittest.TestCase):
             cache = Path(directory) / "CMakeCache.txt"
             for later in ("//User option\nHAVE_EXAMPLE:BOOL=OFF\n",
                           "//Manual entry\nHAVE_EXAMPLE:INTERNAL=manual\n",
+                          "HAVE_EXAMPLE=manual\n",
+                          '"HAVE_EXAMPLE"=manual\n',
+                          '"HAVE_EXAMPLE"=path":INTERNAL=1\n',
+                          "HAVE_EXAMPLE:=manual\n",
                           '"HAVE_EXAMPLE":INTERNAL=undocumented'):
                 with self.subTest(later=later):
                     cache.write_text("//Have function example\nHAVE_EXAMPLE:INTERNAL=1\n" + later, encoding="utf-8")
@@ -753,12 +757,14 @@ class ChecksParsingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"
             cache.write_text('//Test MINI_COLON\n"MINI_COLON:CHECK":INTERNAL=1\n'
+                             '//Test MINI_TEXT\n"MINI_TEXT:CHECK":INTERNAL=path":mode=1\n'
                              '//Test MINI_COLON_QUOTE\n"MINI_"X":COLON":INTERNAL=0\n'
                              '//An ordinary entry\n"ORDINARY:COLON":INTERNAL=1\n'
                              '"MALFORMED:COLON":INTERNAL=1\n'
                              '//Test AMBIGUOUS\n"A:B":INTERNAL=abc":INTERNAL=1\n', encoding="utf-8")
             self.assertEqual(configure_seed.checks(cache), {
                 "MINI_COLON:CHECK": ("1", "Test MINI_COLON"),
+                "MINI_TEXT:CHECK": ('path":mode=1', "Test MINI_TEXT"),
                 'MINI_"X":COLON': ("0", "Test MINI_COLON_QUOTE"),
             })
 

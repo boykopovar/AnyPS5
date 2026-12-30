@@ -10,9 +10,10 @@ import sys
 from pathlib import Path
 
 CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable|correct prototype) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
-ENTRY = re.compile(r"^([^:]+):([A-Z]+)=(.*)$")
-QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
+ENTRY = re.compile(r"^([^:=]+)(?::([^=]*))?=(.*)$")
+QUOTED_ENTRY = re.compile(r'^"(.*?)":([^"=]*)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
+QUOTED_UNTYPED_ENTRY = re.compile(r'^"([^":]*)"=')
 
 
 def checks(cache, *, for_seed=True):
@@ -31,6 +32,10 @@ def checks(cache, *, for_seed=True):
                     continue
             if line.startswith("//"):
                 doc.append(line)
+                continue
+            if untyped := QUOTED_UNTYPED_ENTRY.match(line):
+                found.pop(untyped[1], None)
+                doc = []
                 continue
             quoted = QUOTED_ENTRY.match(line)
             match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)

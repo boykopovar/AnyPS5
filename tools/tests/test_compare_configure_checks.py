@@ -55,6 +55,20 @@ class Tests(unittest.TestCase):
             {"name": " PADDED", "value": "1", "help": "Test PADDED continuation"},
         ])
 
+    def test_untyped_assignments_replace_checks(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        checks = '//Test A\nA:INTERNAL=1\n//Test B\n"B=C":INTERNAL=0\n'
+        baseline.write_text(checks, encoding="utf-8")
+        candidate.write_text(checks + '//Test A\nA=manual:INTERNAL=1\n"B=C"=manual\n', encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "changed": [], "removed": [
+                {"name": "A", "value": "1", "help": "Test A"},
+                {"name": "B=C", "value": "0", "help": "Test B"},
+            ],
+        })
+
     def test_empty_and_invalid_inputs(self):
         a,b=self.root/"a",self.root/"b"
         a.write_text("OPT:BOOL=ON\n",encoding="utf-8")
