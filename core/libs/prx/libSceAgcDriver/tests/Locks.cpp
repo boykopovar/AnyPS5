@@ -129,13 +129,18 @@ void RefusedWordWait() {
 #ifdef __linux__
     std::atomic<std::uint32_t> word{1};
     refusedWaits = 3;
-    std::thread waiter([&] { AgcDriver::WaitWhile(word, 1); });
+    std::uint32_t observed = 0;
+    std::thread waiter([&] {
+        AgcDriver::WaitWhile(word, 1);
+        observed = word.load();
+    });
     while (refusedWaits.load() > 0) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     word.store(2);
     AgcDriver::WakeAll(word);
     waiter.join();
     refusedWaits = 0;
-    Check(word.load() == 2, "a wait the kernel refuses keeps watching the word instead of ending the process");
+    Check(observed == 2, "a wait the kernel refuses returns only after the word changes");
 #endif
 }
 
