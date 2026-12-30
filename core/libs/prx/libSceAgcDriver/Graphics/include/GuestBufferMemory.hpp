@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_GUESTBUFFERMEMORY_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_GUESTBUFFERMEMORY_HPP
 
+#include "prx/libSceAgcDriver/Graphics/include/ResidentOwed.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "BdaAbi.hpp"
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -22,6 +24,9 @@
 namespace AgcDriver::Graphics {
 
 std::uint64_t GuestAliasSerial();
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestViewsOf(std::uint64_t address, std::size_t bytes);
+void FlushGpuWritesAtEveryView(std::uint64_t address, std::size_t bytes);
 
 void ShutdownGuestBufferWorkers();
 
@@ -226,6 +231,7 @@ struct RegisteredPiece {
     bool gpu;
 };
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
+bool RegisteredAroundUnreadable(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
 std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t bytes);
 
@@ -416,6 +422,28 @@ ResidentStatistics ResidentCounts();
 using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
 void SetResidentCopyHookForTests(ResidentCopyHook hook);
 
+bool ResidentDeferEnabled();
+bool ResidentOwedAny();
+void LandResidentOwed(Recorder& recorder, std::uint64_t address, std::size_t bytes, ResidentOwed::Landing reason);
+bool LandResidentOwedTouching(Recorder& recorder, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all, std::span<const ResidentOwed::Key> own, ResidentOwed::Landing reason);
+void LandAllResidentOwed(Recorder& recorder, ResidentOwed::Landing reason);
+void NoteResidentLateAccess(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const ResidentOwed::Key> own);
+void FailNextResidentLandingsForTests(std::uint32_t count);
+
+struct ResidentDeferStatistics {
+    std::uint64_t owed = 0;
+    std::uint64_t current = 0;
+    std::uint64_t whole = 0;
+    std::uint64_t partial = 0;
+    std::uint64_t copiedBytes = 0;
+    std::uint64_t direct = 0;
+    std::uint64_t landed = 0;
+    std::uint64_t landedBytes = 0;
+    std::uint64_t late = 0;
+    std::uint64_t dropped = 0;
+};
+ResidentDeferStatistics ResidentDeferCounts();
+
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
     VkDevice device = VK_NULL_HANDLE;
@@ -487,6 +515,10 @@ public:
     // guest memory by that copy alone. Call before Upload.
     void AllowDeviceStaging() { stagingAllowed = true; }
     void AllowPassStaging() { passStaging = true; }
+    void AllowResidentDefer() { residentDefer = ResidentDeferEnabled(); }
+    std::vector<ResidentOwed::Key> ResidentOwnerKeys() const;
+    bool ResidentUseUnfinished() const;
+    void DeferResidentCopyBacks(Recorder& recorder);
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
     std::vector<const ImageMirror*> HeldMirrors() const;
@@ -609,7 +641,7 @@ public:
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const;
     std::size_t CopiedBytes() const {
         std::size_t bytes = 0;
-        for (const auto& region : regions) if (region.buffer != nullptr) bytes += static_cast<std::size_t>((region.bufferEnd != 0 ? region.bufferEnd : region.end) - region.begin);
+        for (const auto& region : regions) if (region.buffer != nullptr && !region.deferBack) bytes += static_cast<std::size_t>((region.bufferEnd != 0 ? region.bufferEnd : region.end) - region.begin);
         return bytes;
     }
     // Every uploaded region as [begin, end) when all of them are served by host imports, in place or
@@ -705,6 +737,8 @@ private:
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
+        bool deferBack = false;
+        std::shared_ptr<void> deferred;
     };
 
     // How [begin, end) lies against the space's base regions.
@@ -770,6 +804,7 @@ private:
     bool residentSnapshot(Region& region) const;
     bool stageResident(Region& region, const HostImport* entry, bool addressable) const;
     void unstageResident(Region& region) const;
+    bool useDeferredResident(Recorder& recorder, Region& region);
     void takeHeapReferences();
     void recordHeapReferences();
     std::span<const std::byte> heapReference(std::uint64_t begin);
@@ -779,6 +814,7 @@ private:
     Context context;
     bool stagingAllowed = false;
     bool passStaging = false;
+    bool residentDefer = false;
     bool addressStaging = true;
     bool adjustedRegions = false;
     bool addressStores = false;
