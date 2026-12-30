@@ -1430,7 +1430,7 @@ int Request::Read(void* data, std::size_t size) {
     auto lock = state->Lock();
     if (state->networkResult) return ResponseUnavailable;
     if (state->readResult) return state->readResult;
-    Require(state->ready, "sceHttp2ReadData: response unavailable");
+    if (!state->ready) return ResponseUnavailable;
     Require(data || size == 0, "sceHttp2ReadData: null buffer");
     if (!size) return 0;
     if (state->ended && state->body.empty()) return 0;

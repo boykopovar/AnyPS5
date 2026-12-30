@@ -3456,8 +3456,27 @@ void ReadsWithGetters(int ssl, Mode mode) {
     Require(body == "response body", "body read with getters running");
 }
 
+void ReadBeforeResponse(int ssl) {
+    constexpr int unavailable = static_cast<int>(0x817b1065);
+    Server server(Mode::Http1Plain);
+    Client client(ssl);
+    client.Create(server.Url(), "POST", 10);
+    Require(sceHttp2SendRequest(client.request, "hello", 5) == 0, "part of a declared body");
+    char byte = 'z';
+    Require(sceHttp2ReadData(client.request, &byte, 1) == unavailable, "read after part of a body");
+    Require(sceHttp2ReadDataAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "asynchronous read after part of a body");
+    ExpectCompletion(client.request, 1, unavailable, "asynchronous read without a response");
+    Require(byte == 'z', "output of a read without a response");
+    ExpectNoResponse(client.request);
+    Require(sceHttp2SendRequest(client.request, "world", 5) == 0, "rest of a declared body");
+    Response(client, 200);
+    server.Join();
+    Require(server.Upload() == "helloworld", "body around an early read");
+}
+
 void RunningRequests(int ssl) {
     std::fprintf(stderr, "HTTP2 running request scenarios\n");
+    ReadBeforeResponse(ssl);
     for (const auto mode : {Mode::Normal, Mode::Http1Plain}) ReadsWithGetters(ssl, mode);
     for (const auto mode : {Mode::StallBody, Mode::Http11StallBody}) {
         Server server(mode);

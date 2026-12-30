@@ -90,7 +90,7 @@ public:
     explicit Capacity(int maximum) : maximum(maximum) {}
     bool Acquire(std::chrono::steady_clock::time_point until) {
         std::unique_lock lock(mutex);
-        if (!changed.wait_until(lock, until, [&] { return active < maximum; })) return false;
+        if (active >= maximum && (!changed.wait_until(lock, until, [&] { return active < maximum; }) || std::chrono::steady_clock::now() >= until)) return false;
         ++active;
         return true;
     }
