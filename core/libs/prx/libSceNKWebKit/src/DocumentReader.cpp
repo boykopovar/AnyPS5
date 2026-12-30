@@ -91,8 +91,9 @@ LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings
     Html::DocumentParser parser(*result.document);
     parser.Append(*result.decoded.text);
     const auto* openText = parser.OpenTextElement();
-    parser.Finish();
+    if (source.isComplete) parser.Finish();
     CheckDocument(*result.document, settings, caller);
+    parser.Finish();
     result.title = TitleOf(*result.document);
     result.isTitleOpen = openText && openText == TitleElementOf(*result.document);
     result.insecureContent = Dom::UnsupportedStateOf(*result.document).insecureContent;

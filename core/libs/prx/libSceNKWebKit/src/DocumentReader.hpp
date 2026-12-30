@@ -21,6 +21,7 @@ struct DocumentSource {
     std::u16string contentLanguage{};
     bool hasContentSecurityPolicy = false;
     std::string lastModified{};
+    bool isComplete = true;
 };
 
 struct LoadedDocument {

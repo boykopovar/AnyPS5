@@ -176,6 +176,17 @@ void TestLateData() {
     }
 }
 
+void TestLateRefusal() {
+    server->Serve("closed", {{"", true, PageOf("", "WWW-Authenticate: Basic realm=\"x\"\r\n", "401 Unauthorized").text}});
+    NetworkScene scene;
+    scene.LoadURL(AddressWithName("closed"));
+    scene.RunUntil({"\nstart"});
+    WKPageStopLoading(scene.page);
+    server->SendRest();
+    RequireText(Stopped(&RunUntilIdle), "no error");
+    Require(scene.Take().find("Load request cancelled") != std::string::npos);
+}
+
 void TestLateTitle() {
     server->Serve("half", {{PartOf("<title>Ha", false).text, false, "lf</title>x"}});
     NetworkScene scene;
@@ -237,6 +248,81 @@ void TestTitleInParts() {
     }
 }
 
+void SetEncoding(const NetworkScene& scene, const char* defaultEncoding, bool usesDetector) {
+    const void* const preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+    WKPreferencesSetDefaultTextEncodingName(preferences, Owned(WKStringCreateWithUTF8CString(defaultEncoding)).Get());
+    WKPreferencesSetEncodingDetectorEnabled(preferences, usesDetector);
+}
+
+void TestNeedsInParts() {
+    struct Case {
+        std::string first;
+        std::string rest;
+        std::string stop;
+        const char* headers = "Content-Type: text/html; charset=utf-8\r\n";
+        const char* defaultEncoding = "windows-1252";
+        bool usesDetector = false;
+    };
+    constexpr const char* kNoEncoding = "Content-Type: text/html\r\n";
+    const std::string fragment = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? "a document with the style text url(" : "";
+    const std::vector<Case> cases{
+        {"<style>a{fill:url(", "#b)}</style>x", fragment},
+        {"<svg><style>a{fill:url(&#3", "5;b)}</style></svg>x", fragment},
+        {"<!-- <img src=x>", "-->x", ""},
+        {"<p title='<img src=x>", "'>x", ""},
+        {"<p>x", "<meta charset=utf-8>", "", kNoEncoding, "shift_jis"},
+        {"<p>x", "<meta charset=utf-8>", "", kNoEncoding, "windows-1252", true},
+        {"<p>x", "<p>y", "the encoding \"shift_jis\"", kNoEncoding, "shift_jis"},
+        {"<p>x", "<p>y", "the encoding detector", kNoEncoding, "windows-1252", true},
+        {"<style>@import ", "'x';</style>", "a document with the style text @import"},
+        {"<style>a{fill:url(", "x)}", "a document with the style text url("},
+        {"<img alt='>' src", "=x>", "a document with the element img"},
+        {"<meta http-equiv=refresh conte", "nt=0>", "a document with the http-equiv refresh"},
+        {"<svg><style>@import 'x';", "", "a document with the style text @import"},
+        {"<p>x", "", "the encoding \"shift_jis\"", kNoEncoding, "shift_jis"},
+    };
+    std::deque<NetworkScene> scenes;
+    std::vector<std::string> expected, stops;
+    for (const auto& test : cases) {
+        const auto path = "need" + std::to_string(scenes.size());
+        const auto text = PageOf(test.first + test.rest, test.headers).text;
+        server->Serve(path, {{text.substr(0, text.size() - test.rest.size()), false, test.rest}});
+        auto& scene = scenes.emplace_back();
+        SetEncoding(scene, test.defaultEncoding, test.usesDetector);
+        scene.LoadURL(path);
+        if (!test.rest.empty()) scene.RunUntil({"\ncommit"});
+        if (!test.stop.empty()) expected.push_back("NKWebKit page load: " + test.stop + " not implemented");
+    }
+    const auto takeStops = [&stops] {
+        for (auto reason = Stopped(&RunUntilIdle); reason != "no error"; reason = Stopped(&RunUntilIdle)) stops.push_back(reason);
+    };
+    const auto isFinished = [](const NetworkScene& scene) { return scene.events.find("\nfinish") != std::string::npos; };
+    for (int tries = 0; tries < 100 && stops.size() + std::ranges::count_if(scenes, isFinished) < cases.size(); ++tries) {
+        server->SendRest();
+        takeStops();
+    }
+    std::ranges::sort(expected);
+    std::ranges::sort(stops);
+    Require(stops == expected);
+    for (std::size_t index = 0; index < cases.size(); ++index) Require(isFinished(scenes[index]) == cases[index].stop.empty() && scenes[index].events.find("\ncommit") != std::string::npos);
+
+    server->Serve("import", {PartOf("<style>@import 'x';</style>", true)});
+    server->Serve("importcut", {PartOf("<style>@import 'x';", false)});
+    server->Serve("importopen", {PartOf("<style>@import 'x';", true)});
+    NetworkScene scene;
+    scene.LoadURL("importcut");
+    scene.RunUntil({"\nbroken"});
+    scene.Take();
+    scene.LoadURL("importopen");
+    scene.RunUntil({"\ncommit"});
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+    scene.Take();
+    scene.LoadURL("import");
+    RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the style text @import not implemented");
+    Require(scene.Take().find("\ncommit") == std::string::npos);
+}
+
 void TestHeldText() {
     const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n", text = "<title>Held</title><p>x";
     server->Serve("held", {{head + text, true}});
@@ -256,6 +342,12 @@ void TestHeldText() {
             "\nbroken CurlErrorDomain 18 'Transferred a partial file' heldcut | heldcut - heldcut - 1.00");
         requireNoText(scene);
     }
+    {
+        NetworkScene scene;
+        SetEncoding(scene, "shift_jis", false);
+        RequirePart(scene.RunURL("heldcut"), "\nbroken CurlErrorDomain 18 ");
+        RequireText(TitleOf(scene) + AnswersOf(scene), "source '' data '' ");
+    }
     NetworkScene scene;
     scene.ListenToHistory();
     scene.LoadURL("held");
@@ -270,5 +362,5 @@ void TestHeldText() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateTitle, &TestTitleInParts, &TestHeldText});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText});
 }

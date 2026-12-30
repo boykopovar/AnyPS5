@@ -293,6 +293,7 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
     postToWebPage([load, received = std::move(response)](PageLoader& loader) {
         load->response = received;
         load->mimeType = received.MimeType();
+        load->source.isComplete = false;
         load->source.encoding = received.Encoding();
         load->source.contentLanguage = received.ContentLanguage();
         load->source.hasContentSecurityPolicy = !received.Header("content-security-policy").empty();
@@ -366,13 +367,14 @@ void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uin
 }
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
+    load->source.isComplete = !error;
     if (provisionalLoad == load) {
         if (error) return webPageEndProvisionalLoad(*error, true);
         webPageCommitArrivingDocument(load);
     }
     if (arrivingLoad != load) return;
     arrivingLoad = nullptr;
-    webPageReadArrived(load, !error);
+    webPageReadArrived(load);
     if (error) {
         load->hasLostData = true;
         load->isStillParsing = true;
@@ -390,7 +392,7 @@ void PageLoader::webPageCancelArrivingLoad() {
     if (!load) return;
     load->transfer = nullptr;
     load->hasLostData = true;
-    webPageReadArrived(load, false);
+    webPageReadArrived(load);
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post(&PageLoader::didFinishProgress);
@@ -408,12 +410,14 @@ void PageLoader::webPageCommitArrivingDocument(const Load& load) {
     webPageTellTitle(load);
 }
 
-void PageLoader::webPageReadArrived(const Load& load, bool isComplete) {
+void PageLoader::webPageReadArrived(const Load& load) {
     if (load->readLength != load->source.bytes.size()) {
         if (load->content.document) Dom::LeavePage(*load->content.document);
         webPageReadSource(*load);
+    } else if (load->source.isComplete && load->content.document) {
+        CheckDocument(*load->content.document, load->settings, kPageLoad);
     }
-    if (!isComplete && load->content.decoded.isReadAtEnd) return webPageDropHeldText(*load);
+    if (!load->source.isComplete && load->content.decoded.isReadAtEnd) return webPageDropHeldText(*load);
     if (load->source.isMarkup) RequireEncoding(load->content.decoded, load->settings, kPageLoad);
     load->isTitleArriving = false;
     webPageTellWhatParsingFinds(load);
