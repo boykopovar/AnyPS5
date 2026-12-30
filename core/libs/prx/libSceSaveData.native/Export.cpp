@@ -978,6 +978,7 @@ static void copy_transaction_save(const std::string& source, const std::string& 
         copy_directory_time(source, destination);
     } else if (same_save_files(destination, live)) {
         copy_directory_time(live, destination);
+        copy_directory_time(live, source);
     } else if (std::filesystem::last_write_time(source) > std::filesystem::last_write_time(live)) {
         copy_directory_time(source, destination);
     } else {

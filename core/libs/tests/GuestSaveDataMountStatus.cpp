@@ -1139,10 +1139,14 @@ void CheckTransactionSaveTime() {
     Check(sceSaveDataCommit(&commit) == 0, "commit again without editing");
     Check(newestTime("time-old", "keep the overwritten save first") == overwritten, "keep the time of the overwrite");
     SetDirectoryTime(live, original + 5400);
-    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0 && sceSaveDataCommit(&commit) == 0,
-          "prepare and commit again after the published time changes");
-    Check(newestTime("time-old", "find the republished save") == original + 5400,
-          "an unchanged commit must keep the live time even when the working time differs");
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare again after the published time changes");
+    WriteText(working / "temp", "temporary");
+    Check(std::filesystem::remove(working / "temp"), "remove the temporary file before commit");
+    Check(sceSaveDataCommit(&commit) == 0, "commit after removing the temporary file");
+    const auto retained = newestTime("time-old", "find the republished save");
+    Check(retained == original + 5400, "an unchanged commit must keep the live time even when the working time differs");
+    Check(sceSaveDataGetParam(&mounted.mount_point, 5, &prepared, sizeof(prepared), nullptr) == 0 &&
+          prepared == retained, "the mounted save must report the retained live time");
     WriteText(working / "extra", "new data");
     SetDirectoryTime(working, original + 7200);
     Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "unmount the edited save");
