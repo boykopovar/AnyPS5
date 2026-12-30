@@ -43,6 +43,7 @@ public:
     virtual void GpuReached() {}
     virtual void GpuReady(const std::shared_ptr<FrameTiming>& timing) = 0;
     virtual void Fail(std::exception_ptr error) noexcept = 0;
+    virtual void Submitted() {}
 };
 
 class IVideoOutput {
