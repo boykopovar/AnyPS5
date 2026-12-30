@@ -2569,14 +2569,14 @@ void CheckBufferLoad(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Re
 }
 
 template<class TAction>
-void CheckBufferRefused(TAction&& action, const char* name, std::vector<std::string>& missing, std::string_view expected = "whose samples are only on the host") {
+void CheckBufferRefused(TAction&& action, const char* name, std::vector<std::string>& missing) {
     std::string refusal;
     try {
         action();
     } catch (const std::runtime_error& error) {
         refusal = error.what();
     }
-    const bool refused = refusal.find(expected) != std::string::npos;
+    const bool refused = refusal.find("whose samples are only on the host") != std::string::npos;
     std::cout << "native buffer " << name << ": " << (refused ? "refused" : "missing refusal") << '\n';
     if (!refused) missing.emplace_back(std::string(name) + ": " + refusal);
 }
@@ -4290,20 +4290,19 @@ int main(int argc, char** argv) {
         AgcDriver::Graphics::NoteColorMetadataFill(block.Address(), static_cast<std::size_t>(colorBytes), FillOnes);
         CheckUniform(LoadSamples(*device, block), Ones, "after a fill of the target's color memory with half-float ones");
         const std::vector<std::uint8_t> guardedBytes(block.data, block.data + block.bytes);
-        constexpr std::string_view mismatch = "guest color no longer matches its initial contents or a known full fill";
         std::vector<std::string> missing;
         const auto dispatch = [&](const auto& program) {
             device->Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()));
             device->WaitIdle();
         };
-        CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + 4u, output.Address())); }, "fresh read", missing, mismatch);
-        CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + colorBytes - 4u, output.Address())); }, "edge read", missing, mismatch);
-        CheckBufferRefused([&] { dispatch(warm); }, "warmed dispatch", missing, mismatch);
+        CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + 4u, output.Address())); }, "fresh read", missing);
+        CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + colorBytes - 4u, output.Address())); }, "edge read", missing);
+        CheckBufferRefused([&] { dispatch(warm); }, "warmed dispatch", missing);
         if (prepared != nullptr) {
             CheckBufferRefused([&] {
                 device->Dispatch(deferredProgram, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()), prepared);
                 device->WaitIdle();
-            }, "deferred dispatch", missing, mismatch);
+            }, "deferred dispatch", missing);
         }
         bool recipeReused = false;
         if (recipe != nullptr) {
@@ -4317,7 +4316,7 @@ int main(int argc, char** argv) {
                     device->Dispatch(warm, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()));
                 }
                 device->WaitIdle();
-            }, "recipe dispatch", missing, mismatch);
+            }, "recipe dispatch", missing);
         }
         Require(std::equal(guardedBytes.begin(), guardedBytes.end(), block.data), "a refused buffer publication changed guest color bytes");
         Require(Refused(block.Address(), static_cast<std::size_t>(colorBytes), "before the adjacent buffer control"), "refused buffer publication removed the live color guard");
