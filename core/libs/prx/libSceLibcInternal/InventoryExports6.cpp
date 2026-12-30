@@ -85,11 +85,6 @@ int APS5_VABI sceLibcMspaceGetAddressRanges_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _ZNSt6locale7_LocimpC1Eb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI malloc_report_memory_blocks_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -167,11 +162,6 @@ void APS5_VABI _ZNSt7codecvtIDsc9_MbstatetED1Ev_nid_postfix(void* self) {
 
 void APS5_VABI _rtld_atfork_post_nid_postfix(int* locks) {
     (void)locks;
-}
-
-int APS5_VABI _ZNSt6locale7_LocimpD0Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI _rtld_addr_phdr_nid_postfix(const void* address, void* info) {

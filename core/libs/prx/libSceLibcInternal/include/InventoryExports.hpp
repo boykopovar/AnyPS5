@@ -6,6 +6,8 @@
 #include "SceTypes.hpp"
 #include <streambuf>
 
+struct GuestLocaleFacade;
+
 namespace LibcException {
 struct ExceptionObject;
 struct SystemErrorObject;
@@ -40,13 +42,13 @@ std::streamsize APS5_VABI _ZNSt15basic_streambufIwSt11char_traitsIwEE9showmanycE
 int APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch();
 void APS5_VABI _ZNSt6_WinitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt6_WinitC2Ev_nid_no_patch(void* self);
-int APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch();
+GuestLocaleFacade* APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch(GuestLocaleFacade* result);
 int APS5_VABI _ZNSt6locale7_Locimp8_MakelocERKSt8_LocinfoiPS0_PKS__nid_no_patch();
 int APS5_VABI _ZNSt6locale7_Locimp9_MakewlocERKSt8_LocinfoiPS0_PKS__nid_no_patch();
 int APS5_VABI _ZNSt6locale7_Locimp9_MakexlocERKSt8_LocinfoiPS0_PKS__nid_no_patch();
-int APS5_VABI _ZNSt6locale7_LocimpD1Ev_nid_no_patch();
-int APS5_VABI _ZNSt6locale7_LocimpD2Ev_nid_no_patch();
-int APS5_VABI _ZNSt6localeD1Ev_nid_no_patch();
+void APS5_VABI _ZNSt6locale7_LocimpD1Ev_nid_no_patch(GuestLocale::Implementation* self);
+void APS5_VABI _ZNSt6locale7_LocimpD2Ev_nid_no_patch(GuestLocale::Implementation* self);
+void APS5_VABI _ZNSt6localeD1Ev_nid_no_patch(GuestLocaleFacade* self);
 void APS5_VABI _ZNSt7codecvtIDic9_MbstatetED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7codecvtIDic9_MbstatetED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7codecvtIDsc9_MbstatetED0Ev_nid_no_patch(void* self);
