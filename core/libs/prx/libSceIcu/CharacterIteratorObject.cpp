@@ -11,6 +11,7 @@
 //   others. All Rights Reserved.
 
 #include "prx/libSceIcu/CharacterIteratorObject.hpp"
+#include "prx/libSceIcu/StringIteratorObjects.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/Api.hpp"

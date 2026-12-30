@@ -96,4 +96,5 @@
 #include "NormalizationObjects.hpp"
 #include "CanonicalIteratorObject.hpp"
 #include "UnicodeStringObject.hpp"
+#include "StringIteratorObjects.hpp"
 #include "BreakIterator.hpp"
