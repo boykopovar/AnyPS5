@@ -31,6 +31,25 @@
 #define NKWEBKIT_DOCUMENT_TYPE_LAYOUT(X) \
     X(name, 0x50) X(publicId, 0x58) X(systemId, 0x60)
 
+#define NKWEBKIT_ATTR_LAYOUT(X) \
+    X(element, 0x50) X(name, 0x58) X(standaloneValue, 0x60) X(style, 0x68)
+
+#define NKWEBKIT_NAMED_NODE_MAP_LAYOUT(X) \
+    X(wrapper, 0x0) X(element, 0x8)
+
+#define NKWEBKIT_DOM_TOKEN_LIST_LAYOUT(X) \
+    X(element, 0x0) X(attributeName, 0x8) X(inUpdateAssociatedAttributeFromTokens, 0x10) X(tokensNeedUpdating, 0x11) \
+    X(tokens, 0x18) X(isSupportedToken, 0x28)
+
+#define NKWEBKIT_NODE_RARE_DATA_LAYOUT(X) \
+    X(unusualTabIndex, 0x0) X(childIndex, 0x4) X(isElementRareData, 0x6) X(nodeLists, 0x8) X(mutationObserverData, 0x10)
+
+#define NKWEBKIT_ELEMENT_RARE_DATA_LAYOUT(X) \
+    X(minimumSizeForResizing, 0x18) X(savedLayerScrollPosition, 0x20) X(computedStyle, 0x28) X(dataset, 0x30) \
+    X(classList, 0x38) X(shadowRoot, 0x40) X(customElementReactionQueue, 0x48) X(attributeMap, 0x50) \
+    X(intersectionObserverData, 0x58) X(resizeObserverData, 0x60) X(animationRareData, 0x68) \
+    X(beforePseudoElement, 0x78) X(afterPseudoElement, 0x80) X(partList, 0x88) X(partNames, 0x90) X(nonce, 0x98)
+
 #define NKWEBKIT_ATTRIBUTE_LAYOUT(X) \
     X(name, 0x0) X(value, 0x8)
 

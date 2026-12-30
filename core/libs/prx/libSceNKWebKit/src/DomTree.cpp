@@ -280,6 +280,8 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentMetadata.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
+#include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
@@ -354,6 +356,7 @@ void* VirtualTableFor() {
 
 void DestroyElement(Node& node, DeletionQueue& queue);
 void DestroyTemplateElement(Node& node, DeletionQueue& queue);
+void DestroyAttributeNode(Node& node, DeletionQueue& queue);
 void DestroyCharacterData(Node& node, DeletionQueue& queue);
 void DestroyDocument(Node& node, DeletionQueue& queue);
 void DestroyDocumentType(Node& node, DeletionQueue& queue);
@@ -361,6 +364,7 @@ void DestroyDocumentFragment(Node& node, DeletionQueue& queue);
 
 constexpr NodeClass ElementClass{NodeType::Element, DestroyElement};
 constexpr NodeClass TemplateElementClass{NodeType::Element, DestroyTemplateElement};
+constexpr NodeClass AttributeClass{NodeType::Attribute, DestroyAttributeNode};
 constexpr NodeClass TextClass{NodeType::Text, DestroyCharacterData};
 constexpr NodeClass CommentClass{NodeType::Comment, DestroyCharacterData};
 constexpr NodeClass DocumentClass{NodeType::Document, DestroyDocument};
@@ -372,7 +376,7 @@ const NodeClass* ClassOf(const Node& node) {
     if (!node.vtable) return nullptr;
     for (void* table : {VirtualTableFor<ElementClass>(), VirtualTableFor<TextClass>(), VirtualTableFor<CommentClass>(),
              VirtualTableFor<TemplateElementClass>(), VirtualTableFor<DocumentClass>(), VirtualTableFor<DocumentTypeClass>(),
-             VirtualTableFor<DocumentFragmentClass>(), VirtualTableFor<TemplateContentClass>()}) {
+             VirtualTableFor<DocumentFragmentClass>(), VirtualTableFor<TemplateContentClass>(), VirtualTableFor<AttributeClass>()}) {
         if (node.vtable == table) return static_cast<const NodeClass* const*>(table)[-1];
     }
     return nullptr;
@@ -380,9 +384,13 @@ const NodeClass* ClassOf(const Node& node) {
 
 const NodeClass& DestructibleClassOf(const Node& node) {
     const NodeClass* nodeClass = ClassOf(node);
-    if (!nodeClass || node.wrapper || node.rendererWithStyleFlags & CompactPointerMask || node.rareDataWithBitfields & CompactPointerMask)
+    const Element* element = As<Element>(&node);
+    const bool hasUnknownRareData = !element && node.rareDataWithBitfields & CompactPointerMask;
+    const bool hasStyle = TypeOf(node) == NodeType::Attribute && static_cast<const Attr&>(node).style;
+    if (!nodeClass || node.wrapper || node.rendererWithStyleFlags & CompactPointerMask || hasUnknownRareData || hasStyle)
         NotImplemented_nid_no_patch("WebCore::Node::~Node");
     if (HasFlag(node, NodeFlagHasEventTargetData)) NotImplemented_nid_no_patch("WebCore::EventTarget::~EventTarget");
+    if (element) RequireDestructibleRareData(*element);
     return *nodeClass;
 }
 
@@ -529,6 +537,7 @@ void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
     Document& newDocument = *newScope.documentScope;
     for (const Node* node = &root; node && &oldDocument != &newDocument; node = NextInTree(*node, &root)) {
         if (TemplateContentIfExists(*node)) NotImplemented_nid_no_patch("WebCore::HTMLTemplateElement::didMoveToNewDocument");
+        if (HasFlag(*node, NodeFlagHasSyntheticAttrChildNodes)) NotImplemented_nid_no_patch("WebCore::Element::didMoveToNewDocument");
     }
     ++RequireDocument(oldDocument).referencingNodeCount;
     for (const Node* current = &root; current; current = NextInTree(*current, &root)) {
@@ -653,6 +662,7 @@ void DestroyElementData(ElementData* data) {
 void DestroyElement(Node& node, DeletionQueue& queue) {
     auto& element = static_cast<Element&>(node);
     RemoveDetachedChildren(element, queue);
+    DestroyRareData(element);
     DestroyElementData(std::exchange(element.elementData, nullptr));
     Name::ReleaseImpl(std::exchange(element.tagName, nullptr));
     FreeNode(element);
@@ -666,6 +676,13 @@ void DestroyTemplateElement(Node& node, DeletionQueue& queue) {
         return;
     }
     DestroyElement(node, queue);
+}
+
+void DestroyAttributeNode(Node& node, DeletionQueue&) {
+    auto& attribute = static_cast<Attr&>(node);
+    Name::ReleaseImpl(std::exchange(attribute.name, nullptr));
+    WtfAbi::Release(std::exchange(attribute.standaloneValue, nullptr));
+    FreeNode(attribute);
 }
 
 void DestroyCharacterData(Node& node, DeletionQueue&) {
@@ -739,7 +756,17 @@ UniqueElementData* CreateUniqueElementData(const Element& element, std::size_t e
     return data;
 }
 
+bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
+    const bool isXLink = IsAttributeNamed(attribute, NodeName::XLink_hrefAttr);
+    if (!isXLink && !IsAttributeNamed(attribute, NodeName::hrefAttr)) return false;
+    const ElementName name = ElementNameOf(element);
+    return name == ElementName::SVG_a || (!isXLink && (name == ElementName::HTML_a || name == ElementName::HTML_area));
+}
+
 void AttributeAdded(Element& element, const Attribute& attribute) {
+    if (!attribute.value) return;
+    if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
+    if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
     const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
     if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
     if (IsAttributeNamed(attribute, NodeName::nameAttr)) {
@@ -1027,6 +1054,14 @@ Ref<Element> CreateElement(Document& document, const Name& name) {
     return Ref<Element>::Adopt(element);
 }
 
+Ref<Attr> CreateAttributeNode(Element& element, const Name& name) {
+    auto* node = AllocateNode<Attr>(&DocumentOf(element), VirtualTableFor<AttributeClass>(), 0);
+    node->treeScope = element.treeScope;
+    node->element = &element;
+    node->name = Name(name).Leak();
+    return Ref<Attr>::Adopt(node);
+}
+
 Ref<CharacterData> CreateTextNode(Document& document, const String& data) {
     auto* node = AllocateNode<CharacterData>(&document, VirtualTableFor<TextClass>(), NodeFlagIsCharacterData | NodeFlagIsText);
     node->data = LeakRef(data.impl ? data : String(WtfAbi::EmptyStringImpl()));
@@ -1207,6 +1242,10 @@ String TextContent(const Node& node, bool convertBreaksToNewlines) {
     case NodeType::Comment:
         AppendCharacters(node, content);
         return WtfAbi::MakeString(content);
+    case NodeType::Attribute: {
+        const String& value = ValueOf(static_cast<const Attr&>(node)).string;
+        return value.impl ? value : String(WtfAbi::EmptyStringImpl());
+    }
     case NodeType::Element:
     case NodeType::DocumentFragment:
         break;
