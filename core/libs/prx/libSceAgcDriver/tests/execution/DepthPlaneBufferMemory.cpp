@@ -618,7 +618,9 @@ struct StoreOverDraw {
 };
 constexpr std::array<StoreOverDraw, 5> StoresOverDraw{{{{256, 255}, {256, 256}}, {{256, 256}, {256, 255}}, {{256, 255}, {256, 255}}, {{256, 256}, {128, 128}}, {{128, 100}, {128, 128}}}};
 
-void StoreOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, const StoreOverDraw& extents, bool reads) {
+enum class LoadBehindDraw { None, Drawn, StoredAfterQueuedFlush };
+
+void StoreOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, const StoreOverDraw& extents, LoadBehindDraw load) {
     constexpr std::size_t depthBytes = 4u * Block;
     alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
     auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
@@ -631,9 +633,13 @@ void StoreOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     {
         const QueuedRead read(target.depth, depthBytes);
         Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, extents.drawn, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "the draw before " + name + " did not cover the target");
+        if (load == LoadBehindDraw::StoredAfterQueuedFlush) AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([&] { static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes)); }, {}, 0, {}, {{target.depth, target.depth + depthBytes}});
         static_cast<void>(RunRow(device, StoreDepthCode, target.depth, extents.stored.width, extents.stored.height, any.swizzle, 22u, 0u));
     }
-    if (reads) Require(RowHolds(RunRow(device, LoadSecondRowCode, target.depth, extents.drawn.width, extents.drawn.height, any.swizzle, 22u, 0u), 0.5f), "a load does not see the draw behind " + name);
+    if (load != LoadBehindDraw::None) {
+        const auto& loaded = load == LoadBehindDraw::Drawn ? extents.drawn : extents.stored;
+        Require(RowHolds(RunRow(device, LoadSecondRowCode, target.depth, loaded.width, loaded.height, any.swizzle, 22u, 0u), 0.5f), "a load of " + std::to_string(loaded.width) + "x" + std::to_string(loaded.height) + " texels does not see the draw behind " + name);
+    }
     static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
     device.WaitIdle();
     const auto drawn = static_cast<std::uint32_t>(std::ranges::count(plane, 0.5f));
@@ -925,7 +931,7 @@ int main(int argc, char** argv) {
         drawBesideQueuedReads();
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             for (const auto& extents : StoresOverDraw) {
-                for (const bool reads : {false, true}) StoreOverHeldDraw(*device, shaders, depth, extents, reads);
+                for (const auto load : {LoadBehindDraw::None, LoadBehindDraw::Drawn, LoadBehindDraw::StoredAfterQueuedFlush}) StoreOverHeldDraw(*device, shaders, depth, extents, load);
             }
         }
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
