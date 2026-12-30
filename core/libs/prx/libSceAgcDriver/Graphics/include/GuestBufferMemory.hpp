@@ -22,6 +22,7 @@
 namespace AgcDriver::Graphics {
 
 std::uint64_t GuestAliasSerial();
+bool GuestHasOneView(std::uint64_t begin, std::uint64_t end);
 
 void ShutdownGuestBufferWorkers();
 
@@ -30,6 +31,8 @@ struct GuestMemorySnapshot {
     std::span<const std::byte> bytes;
     bool compared = false;
 };
+
+class ImportArmingHold;
 
 // A guest allocation imported with VK_EXT_external_memory_host, usable by the GPU in place.
 struct HostImport {
@@ -49,6 +52,7 @@ struct HostImport {
     bool joined = false;
     bool label = false;
     std::shared_ptr<void> chunk;
+    std::shared_ptr<const void> writableHold;
     mutable std::uint64_t lastUse = 0;
     std::uint64_t lead = 0;
     std::uint64_t memoryBase = 0;
@@ -58,6 +62,7 @@ struct HostImport {
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
     bool carried = false;
+    std::shared_ptr<ImportArmingHold> armingHold {};
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -203,10 +208,13 @@ struct HostImportSettleCounts {
     std::uint64_t parked = 0;
     std::uint64_t unmapWaits = 0;
     std::uint64_t keptCompared = 0;
+    std::uint64_t recorded = 0;
+    std::uint64_t examined = 0;
 };
 HostImportSettleCounts HostImportSettles();
 // Tests: how many imports settleImport has used on the settle queue.
 std::uint64_t HostImportsSettled();
+void RecordHeldImportUses(const Context& context, Recorder& recorder);
 bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
 // Whether an existing import covers [address, address + bytes), without reconciling the imports
 // with the registry or making one (HostImportFor may take a registry lease): a hint for choices
@@ -232,6 +240,7 @@ std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t byte
 // A persistent device copy of one registered range of the main guest image (which cannot be host
 // imported); see GuestBufferMemory.cpp.
 struct ImageMirror;
+class GuestMirror;
 class Recorder;
 class StorageTexture;
 
@@ -489,6 +498,9 @@ public:
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
+    const std::shared_ptr<GuestMirror>& ServicedMirror() const { return guestMirror; }
+    bool ServeMirrorRegions(Recorder& recorder) const;
+    bool SettleMirrorRegions(Recorder& recorder) const;
     std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
@@ -704,6 +716,10 @@ private:
         bool partialOverlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool readOnlyView = false;
+        bool guestMirror = false;
+        bool mirrorCandidate = false;
+        VkDeviceAddress guestMirrorAddress = 0;
         std::shared_ptr<void> passShadow;
     };
 
@@ -740,6 +756,10 @@ private:
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
+    bool guestMirrorCandidate(const Region& region, bool addressable) const;
+    bool guestMirrorDefers(Region& region, bool addressable);
+    bool guestMirrorReachable(bool addressable) const;
+    void refuseMirrorWrites(GuestMirror& mirror, Recorder& recorder, bool addressable) const;
     // Gives a region a buffer of its own with its bytes (guest memory for host-backed and writable
     // ranges, plus the write-back's reference copy for a range a descriptor writes; else its snapshot).
     void copyRegion(Region& region, bool addressable);
@@ -777,6 +797,9 @@ private:
     void publishIntoMirrors();
     std::vector<MirrorPublishEntry> mirrorPublishes;
     Context context;
+    std::shared_ptr<GuestMirror> guestMirror;
+    bool mirrorAddressable = false;
+    mutable std::uint64_t mirrorClears = 0;
     bool stagingAllowed = false;
     bool passStaging = false;
     bool addressStaging = true;

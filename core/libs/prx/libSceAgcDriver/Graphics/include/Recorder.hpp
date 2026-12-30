@@ -340,6 +340,9 @@ public:
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
     void OnDiscard(std::function<void()> action);
+    void OnFinished(std::function<void()> action);
+    void RunFinished();
+    std::uint64_t FinishedChecks() const { return finishedChecks; }
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
     void NotePendingWrite(std::uint64_t address, std::size_t bytes);
@@ -455,6 +458,7 @@ public:
     // Ends and submits the open batch without waiting.
     void Submit();
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
+    void WaitBeforeNextSubmit(VkSemaphore semaphore, std::uint64_t value);
     bool SubmitHeld() const;
     // Submits the open batch and returns the serial of the newest submitted batch (0 when nothing was
     // ever submitted); WaitSerial(serial) then covers all recorded work.
@@ -659,6 +663,7 @@ public:
     static bool RecordQueuedLabelsOver(std::uint64_t address, std::size_t bytes);
     static void SubmitActiveBatch();
     static std::uint64_t HookSyncCount();
+    static std::uint64_t WorkSyncCount();
     // A label a queue worker decoded but has not recorded yet (Driver.cpp DeferredLabels): it
     // enters the table with no batch, and only a lookup made on the noting thread (a WAIT_REG_MEM
     // of the same queue) takes its value, since that queue's later work follows the label in queue
@@ -678,6 +683,8 @@ public:
     // The function the flush hook calls, on the accessing thread (which may hold the GPU mutex),
     // when an access overlaps one of that thread's queued labels; it records them. Set once.
     static void SetQueuedLabelRecorder(void (*recorder)());
+    using WriteObserver = void (*)(std::uint64_t begin, std::uint64_t end);
+    static void SetWriteObserver(WriteObserver observer);
     static void RefuseGpuSampleCounterForTest(bool refuse);
     static void FailNextSubmitsForTest(unsigned count);
     static void FailNextOpensForTest(unsigned count);
@@ -953,6 +960,7 @@ private:
         std::vector<Validation> validations;
         std::uint32_t validationCount = 0;
         std::vector<std::function<void()>> discards;
+        std::vector<std::function<void()>> finished;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
         std::vector<std::uint64_t> writeNotes;
         std::vector<std::uint64_t> stampedNotes;
@@ -1294,6 +1302,8 @@ private:
     mutable std::uint64_t reachedSerial = 0;
     VkSemaphore submitHold = VK_NULL_HANDLE;
     std::uint64_t submitHoldValue = 0;
+    VkSemaphore submitWait = VK_NULL_HANDLE;
+    std::uint64_t submitWaitValue = 0;
     std::uint64_t heldSerial = 0;
     struct ProgressWatcher;
     std::unique_ptr<ProgressWatcher> progressWatcher;
@@ -1343,6 +1353,8 @@ private:
     std::vector<const Batch*> finishing;
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
+    std::uint64_t finishedCheckedAt = 0;
+    std::uint64_t finishedChecks = 0;
     std::size_t inFlightKeptBytes = 0;
     std::uint64_t writeNoteCount = 0;
     std::shared_ptr<Buffer> drawUpload;

@@ -73,7 +73,7 @@ constexpr std::uint32_t LinearHeight = 64;
 constexpr std::uint32_t TileLinear = 0;
 constexpr std::uint32_t TgidYEnable = 1u << 8u;
 
-enum class Mode { Enabled, Disabled, Unimported, LargePartialEdge };
+enum class Mode { Enabled, Disabled, Unimported, LargePartialEdge, RepeatedStore };
 
 alignas(256) std::array<std::uint32_t, RowThreads> Output{};
 
@@ -229,7 +229,27 @@ void LoadRow(const Surface& surface) {
     SubmitWords(words);
 }
 
-void RefreshAfterStore(const Surface& surface) {
+void RepeatStoreUnderView(const Surface& surface) {
+    const auto begin = AddressOf(surface.Texels());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, begin + SurfaceBytes}}};
+    LoadRow(surface);
+    Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t value) { return value == Untouched; }), "repeated store: the linear view did not read the untouched guest bytes");
+    for (int round = 0; round < 6; ++round) {
+        const bool again = round % 2 != 0;
+        std::vector<std::uint32_t> words;
+        Store(words, surface.Texels(), Side, Side, TileR64KBX, again ? std::span<const std::uint32_t>(StoreRowsAgainCode) : std::span<const std::uint32_t>(StoreRowsCode), Side, Side);
+        SubmitWords(words);
+        for (int read = 0; read < 3; ++read) {
+            LoadRow(surface);
+            const auto expected = again ? StoredAgain : Stored;
+            for (std::uint32_t index = 0; index < RowThreads; ++index) Require(Output[index] == expected, "repeated store: read " + std::to_string(read) + " after store " + std::to_string(round) + " got " + std::to_string(Output[index]) + " at texel " + std::to_string(index) + " instead of " + std::to_string(expected));
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(StorageTexture::AnyPendingOverlaps(range), "repeated store: the store's results did not stay pending under the view converted from them");
+        }
+    }
+}
+
+void RefreshAfterStore(const Surface& surface, Mode mode) {
     LoadRow(surface);
     Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t value) { return value == Untouched; }), "label ordered flush: the linear view did not read the untouched guest bytes");
     std::array<std::uint32_t, 16> userData{};
@@ -240,10 +260,20 @@ void RefreshAfterStore(const Surface& surface) {
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, 0);
     LoadRow(surface);
-    for (std::uint32_t index = 0; index < RowThreads; ++index) {
-        Require(Output[index] == Stored, "label ordered flush: the refreshed linear view reads " + std::to_string(Output[index]) + " at texel " + std::to_string(index) + " instead of the tiled store");
-        Require(Output[index] == surface.Texels()[index], "label ordered flush: the refreshed linear view disagrees with guest memory at texel " + std::to_string(index));
+    for (std::uint32_t index = 0; index < RowThreads; ++index) Require(Output[index] == Stored, "label ordered flush: the refreshed linear view reads " + std::to_string(Output[index]) + " at texel " + std::to_string(index) + " instead of the tiled store");
+    const auto begin = AddressOf(surface.Texels());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, begin + SurfaceBytes}}};
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const bool pending = StorageTexture::AnyPendingOverlaps(range);
+        if (mode == Mode::Unimported && std::getenv("APS5_NO_GPU_CONVERTED_SAMPLING") == nullptr) Require(pending, "label ordered flush: no storage results stayed pending under the linear view converted on the GPU");
+        if (pending) {
+            Require(std::all_of(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, [](std::uint32_t value) { return value == Untouched; }), "label ordered flush: guest memory changed while the storage results over it were still pending");
+            Require(StorageTexture::FlushPending(begin, SurfaceBytes, nullptr, "label ordered flush test"), "label ordered flush: an explicit flush stored none of the pending storage results");
+            Require(!StorageTexture::AnyPendingOverlaps(range), "label ordered flush: storage results stayed pending after an explicit flush");
+        }
     }
+    for (std::uint32_t index = 0; index < RowThreads; ++index) Require(Output[index] == surface.Texels()[index], "label ordered flush: the refreshed linear view disagrees with guest memory at texel " + std::to_string(index) + " once the storage results are stored");
 }
 
 }
@@ -273,7 +303,7 @@ int main(int argc, char** argv) {
             ~Unregister() { GuestAllocations::Mutation().Remove(words); }
         } unregister;
         const std::string option = argc > 1 ? argv[1] : "";
-        const Mode mode = option == "--disabled" ? Mode::Disabled : option == "--unimported" ? Mode::Unimported : option == "--large-partial-edge" ? Mode::LargePartialEdge : Mode::Enabled;
+        const Mode mode = option == "--disabled" ? Mode::Disabled : option == "--unimported" ? Mode::Unimported : option == "--large-partial-edge" ? Mode::LargePartialEdge : option == "--repeated-store" ? Mode::RepeatedStore : Mode::Enabled;
         if (mode == Mode::LargePartialEdge) {
             Surface surface(LargeSurfaceBytes, LargeSurfaceOffset);
             const auto descriptor = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(surface.Texels(), 256, 256, TileStandard4KB));
@@ -345,13 +375,22 @@ int main(int argc, char** argv) {
         struct UnregisterOutput {
             ~UnregisterOutput() { GuestAllocations::Mutation().Remove(Output.data()); }
         } unregisterOutput;
+        if (mode == Mode::RepeatedStore) {
+            {
+                Surface surface;
+                RepeatStoreUnderView(surface);
+            }
+            AgcDriverShutdown_nid_postfix();
+            std::puts("repeated store tests passed");
+            return 0;
+        }
         const int refreshRuns = mode == Mode::Enabled ? 64 : 2;
         StorageTexture::OrderedSkipCounts refreshCounts{};
         {
             Surface surface;
             for (int run = 0; run < refreshRuns; ++run) {
                 std::fill(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, Untouched);
-                RefreshAfterStore(surface);
+                RefreshAfterStore(surface, mode);
                 const auto counts = StorageTexture::TakeOrderedSkipCounts();
                 refreshCounts.refreshes += counts.refreshes;
                 if (refreshCounts.refreshes != 0) break;

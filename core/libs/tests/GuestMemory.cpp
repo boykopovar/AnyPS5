@@ -3735,6 +3735,16 @@ static void CheckLargeResidentWritesDoNotFault() {
     }
     for (unsigned int round = 0; round < 16; ++round) Require(collect() == 0);
     Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == settled);
+    const auto address = reinterpret_cast<std::uintptr_t>(mapped);
+    {
+        GuestArena::HostImportAccess access(mapped, bytes);
+        GuestArena::GuestArenaHoldArming_nid_no_patch(address, 65536);
+    }
+    for (unsigned int round = 0; round < 4; ++round) Require(collect() == 0);
+    Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READWRITE);
+    GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 65536);
+    Require(collect() == 0);
+    Require(VirtualQuery(mapped, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == settled);
     const auto before = g_accessViolations;
     const auto handler = AddVectoredExceptionHandler(1, CountAccessViolations);
     Require(handler != nullptr);

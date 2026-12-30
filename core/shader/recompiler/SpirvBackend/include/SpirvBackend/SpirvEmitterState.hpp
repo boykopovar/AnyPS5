@@ -285,6 +285,7 @@ struct SpirvEmitterState {
     std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
     std::uint32_t bdaFaultFunction = 0;
+    std::uint32_t bdaResidentFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
     bool f64DenormPreserveEmitted = false;

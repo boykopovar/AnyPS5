@@ -317,6 +317,7 @@ struct Context {
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
+    VkDeviceSize maxBufferSize = 0;
     bool residencyNonResidentStrict = false;
     PFN_vkGetPhysicalDeviceSparseImageFormatProperties sparseImageFormatProperties = nullptr;
     std::uint32_t queueFamily = 0;

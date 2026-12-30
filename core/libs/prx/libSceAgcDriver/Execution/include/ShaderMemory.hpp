@@ -154,6 +154,8 @@ private:
     static ShaderRecompiler::SrtWriteStamp stampWrites(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp);
     static bool supplyWords(void* context, const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>& words);
+    static std::uint64_t pushWatch(void* context, std::uint64_t address, std::uint64_t bytes);
+    static bool pushUnchanged(void* context, std::uint64_t address, std::uint64_t bytes, std::uint64_t token);
     bool invalidateRawPages();
     bool pagesCurrent();
     static bool snapshotCurrent(void* context, std::span<const ShaderRecompiler::RegisteredImageView> views);
@@ -162,6 +164,7 @@ private:
     void preparePage(Page& page, std::uint64_t base);
     [[nodiscard]] std::size_t pageAtOrAfter(std::uint64_t base) const;
     Page& addPage(std::size_t position, std::uint64_t base);
+    [[nodiscard]] bool fetchedCurrent(std::uint64_t address, std::uint64_t bytes) const;
     [[nodiscard]] bool overlapsInitial(std::uint64_t begin, std::uint64_t end) const;
     bool place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent);
     void spill(std::size_t index);

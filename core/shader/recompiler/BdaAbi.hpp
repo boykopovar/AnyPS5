@@ -66,7 +66,21 @@ static_assert(std::is_standard_layout_v<Fault> && std::is_trivially_copyable_v<F
 static_assert(offsetof(Fault, address) == 8 && offsetof(Fault, instruction) == 24 && offsetof(Fault, claim) == 28 && offsetof(Fault, discard) == 32);
 
 inline constexpr std::uint32_t WrittenPageShift = 12;
-inline constexpr std::uint32_t WrittenDirtyWord = sizeof(Fault) / sizeof(std::uint32_t);
+inline constexpr std::uint32_t MirrorTableWord = sizeof(Fault) / sizeof(std::uint32_t);
+inline constexpr std::uint32_t MirrorBaseWord = MirrorTableWord + 2;
+inline constexpr std::uint32_t MirrorAddressWord = MirrorBaseWord + 2;
+inline constexpr std::uint32_t MirrorBlocksWord = MirrorAddressWord + 2;
+inline constexpr std::uint32_t MirrorMissWord = MirrorBlocksWord + 1;
+inline constexpr std::uint32_t MirrorMissSlots = 4;
+inline constexpr std::uint32_t MirrorHitWord = MirrorMissWord + MirrorMissSlots;
+inline constexpr std::uint32_t MirrorHitSlots = 4;
+inline constexpr std::uint32_t ReportWords = MirrorHitWord + MirrorHitSlots;
+inline constexpr std::size_t ReportBytes = ReportWords * sizeof(std::uint32_t);
+inline constexpr std::uint32_t MirrorBlockShift = 16;
+inline constexpr std::uint32_t MirrorBlockBytes = 1u << MirrorBlockShift;
+inline constexpr std::uint32_t MirrorNotResident = 0;
+inline constexpr std::uint32_t MirrorRefused = 0xffffffffu;
+inline constexpr std::uint32_t WrittenDirtyWord = ReportWords;
 inline constexpr std::uint32_t WrittenPageMapWord = WrittenDirtyWord + 1;
 inline constexpr std::uint32_t WrittenPageMapWords = 4096;
 inline constexpr std::uint64_t WrittenPageMapBits = std::uint64_t{WrittenPageMapWords} * 32u;

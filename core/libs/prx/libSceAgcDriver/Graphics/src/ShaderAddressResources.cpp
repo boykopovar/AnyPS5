@@ -321,7 +321,7 @@ AddressStores SpirvAddressStores(std::span<const std::uint32_t> words) {
 }
 
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding) {
-    constexpr std::uint32_t reportWords = sizeof(ShaderRecompiler::BdaAbi::Fault) / sizeof(std::uint32_t);
+    constexpr std::uint32_t reportWords = ShaderRecompiler::BdaAbi::ReportWords;
     if (words.size() < 5 || words[0] != spv::MagicNumber) return false;
     std::unordered_map<std::uint32_t, std::uint32_t> sets;
     std::unordered_map<std::uint32_t, std::uint32_t> bindings;

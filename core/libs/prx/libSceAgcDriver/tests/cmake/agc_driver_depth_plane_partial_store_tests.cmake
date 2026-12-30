@@ -20,6 +20,20 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_depth_plane_cpu_write_after_memo PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_depth_plane_deferred_store_redraw COMMAND agc_driver_depth_plane_partial_store_tests --deferred-store-redraw)
+    set_tests_properties(agc_driver_depth_plane_deferred_store_redraw PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_deferred_store_redraw PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_depth_plane_deferred_store_redraw_shared COMMAND agc_driver_depth_plane_partial_store_tests --deferred-store-redraw-shared)
+    set_tests_properties(agc_driver_depth_plane_deferred_store_redraw_shared PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_deferred_store_redraw_shared PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_depth_plane_cpu_write_after_memo_retire COMMAND agc_driver_depth_plane_partial_store_tests --cpu-write-after-memo-retire)
     set_tests_properties(agc_driver_depth_plane_cpu_write_after_memo_retire PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

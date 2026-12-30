@@ -4,10 +4,16 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_image_table PROPERTIES TIMEOUT 30
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     add_test(NAME agc_driver_image_table_lazy_alias COMMAND agc_driver_image_table_tests --lazy-alias)
-    set_tests_properties(agc_driver_image_table_lazy_alias PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_LAZY=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    set_tests_properties(agc_driver_image_table_lazy_alias PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_LAZY=1;APS5_NO_HEAP_LATE_BINDING=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
         set_tests_properties(agc_driver_image_table_lazy_alias PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_image_table_late_alias COMMAND agc_driver_image_table_tests --late-alias)
+    set_tests_properties(agc_driver_image_table_late_alias PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_LAZY=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_image_table_late_alias PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_driver_image_table_lazy_sampler_table COMMAND agc_driver_image_table_tests --lazy-sampler-table)
     set_tests_properties(agc_driver_image_table_lazy_sampler_table PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_LAZY=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -85,6 +91,12 @@ if(BUILD_TESTING)
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
         set_tests_properties(${bindlessImageTableTests} agc_driver_image_table_runtime_address agc_driver_image_table_runtime_address_sync agc_driver_mesh_image_table agc_driver_mesh_image_table_bindless agc_driver_image_table_pointer_record_byte_reads agc_driver_image_table_layout_only agc_driver_image_table_layout_only_off PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_image_table_variants_heap COMMAND agc_driver_image_table_variants_tests --heap)
+    set_tests_properties(agc_driver_image_table_variants_heap PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_image_table_variants_heap PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     set_property(TEST agc_driver_image_table_runtime_address APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_SYNC_COMPLETION_DRAWS=unset:")
     set_property(TEST agc_driver_image_table_runtime_address_sync APPEND PROPERTY ENVIRONMENT "APS5_SYNC_COMPLETION_DRAWS=1")

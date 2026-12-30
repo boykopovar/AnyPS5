@@ -366,7 +366,7 @@ static void RunBdaAnchorTests(const Context& context) {
         {highest, highest + 0x10, above.DeviceAddress(), Abi::Read, 0}};
     Require(Abi::RangesOrdered(ranges.data(), ranges.size()), "the BDA anchor test table does not ascend by begin");
     Buffer table(context, sizeof(Abi::Header) + ranges.size() * sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    Buffer fault(context, sizeof(Abi::Fault), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::ReportBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer output(context, (BdaAnchoredReadInputWord + 3u + lanes) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     struct Outcome {
         Abi::Fault fault{};
@@ -566,7 +566,7 @@ void RunBdaExecutionTests(const Context& context) {
     constexpr std::uint64_t guest = 0x7fff12340001ULL;
     std::array<Abi::Range, 2> ranges{{{guest, guest + 3, first.DeviceAddress(), Abi::Read, 0}, {guest + 3, guest + 5, second.DeviceAddress(), Abi::Read, 0}}};
     Buffer table(context, sizeof(Abi::Header) + sizeof(ranges), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    Buffer fault(context, sizeof(Abi::Fault), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::ReportBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto run = [&](std::uint64_t address, std::uint32_t bits, std::uint32_t expected, Abi::FaultReason reason, std::uint32_t count = 2, std::uint32_t groups = 1, std::int64_t offset = 0) {
         const Abi::Header header{Abi::Version, count, sizeof(Abi::Range), 0};
@@ -1110,7 +1110,7 @@ void RunBdaFaultSlotExecutionTests(const Context& context) {
     BdaResources second(context, true);
     const auto firstSlot = first.Fault();
     const auto secondSlot = second.Fault();
-    Require(firstSlot.buffer == secondSlot.buffer && firstSlot.range == sizeof(Abi::Fault) && secondSlot.range == sizeof(Abi::Fault) && firstSlot.offset != secondSlot.offset, "two report-only BdaResources did not take 32-byte slots of one fault chunk");
+    Require(firstSlot.buffer == secondSlot.buffer && firstSlot.range == Abi::ReportBytes && secondSlot.range == Abi::ReportBytes && firstSlot.offset != secondSlot.offset, "two report-only BdaResources did not take 32-byte slots of one fault chunk");
     Pipeline firstPipeline(context, MakeBdaFaultSequenceTestShader({Abi::FaultReason::Unmapped}, 0x7fff11110000ULL), {tableInfo, firstSlot, outputInfo});
     Pipeline secondPipeline(context, MakeBdaFaultSequenceTestShader({Abi::FaultReason::Unmapped}, 0x7fff22220000ULL), {tableInfo, secondSlot, outputInfo});
     Pipeline::RunTogether(context, {&firstPipeline, &secondPipeline});

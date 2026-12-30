@@ -52,6 +52,29 @@ VKAPI_ATTR VkResult VKAPI_CALL SlowSubmit(VkQueue, std::uint32_t, const VkSubmit
     return VK_SUCCESS;
 }
 
+struct SeenWaits {
+    std::vector<std::uintptr_t> semaphores;
+    std::vector<std::uint64_t> values;
+    std::uint32_t valueCount = 0;
+    bool staged = true;
+};
+
+std::vector<SeenWaits> seenWaits;
+
+VKAPI_ATTR VkResult VKAPI_CALL WaitsSubmit(VkQueue, std::uint32_t, const VkSubmitInfo* infos, VkFence) {
+    SeenWaits seen;
+    const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfoKHR*>(infos[0].pNext);
+    if (timeline != nullptr) seen.valueCount = timeline->waitSemaphoreValueCount;
+    for (std::uint32_t index = 0; index < infos[0].waitSemaphoreCount; ++index) {
+        seen.semaphores.push_back(reinterpret_cast<std::uintptr_t>(infos[0].pWaitSemaphores[index]));
+        if (timeline != nullptr && index < seen.valueCount) seen.values.push_back(timeline->pWaitSemaphoreValues[index]);
+        seen.staged = seen.staged && infos[0].pWaitDstStageMask[index] != 0;
+    }
+    std::lock_guard lock(submitsMutex);
+    seenWaits.push_back(std::move(seen));
+    return VK_SUCCESS;
+}
+
 std::atomic<int> failingCalls{0};
 
 VKAPI_ATTR VkResult VKAPI_CALL FailingSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence) {
@@ -132,6 +155,31 @@ void ordered() {
     }
     submitter.Drain();
     Require(submitter.Submitted() == 64, "the submitter does not count its submits");
+    QueueSubmitter::RetireDevice(device);
+}
+
+void waitsForHoldAndBind() {
+    const auto device = Fake<VkDevice>(0x9100);
+    auto& submitter = QueueSubmitter::For(device, Fake<VkQueue>(0x9200), WaitsSubmit);
+    const auto hold = Fake<VkSemaphore>(0x9300);
+    const auto bind = Fake<VkSemaphore>(0x9400);
+    auto job = JobFor(1, nullptr, 1);
+    submitter.Enqueue(job);
+    job.wait = hold;
+    job.waitValue = 5;
+    submitter.Enqueue(job);
+    job.bindWait = bind;
+    job.bindWaitValue = 7;
+    submitter.Enqueue(job);
+    job.wait = VK_NULL_HANDLE;
+    submitter.WaitSubmitReturned(submitter.Enqueue(job));
+    const std::vector<std::vector<std::uintptr_t>> semaphores{{}, {0x9300}, {0x9300, 0x9400}, {0x9400}};
+    const std::vector<std::vector<std::uint64_t>> values{{}, {5}, {5, 7}, {7}};
+    {
+        std::lock_guard lock(submitsMutex);
+        Require(seenWaits.size() == semaphores.size(), "not every job with a wait was submitted");
+        for (std::size_t index = 0; index < seenWaits.size(); ++index) Require(seenWaits[index].semaphores == semaphores[index] && seenWaits[index].values == values[index] && seenWaits[index].valueCount == values[index].size() && seenWaits[index].staged, "queued job " + std::to_string(index) + " did not wait for the semaphores it was given");
+    }
     QueueSubmitter::RetireDevice(device);
 }
 
@@ -318,6 +366,7 @@ void cleanupBetweenRetirements() {
 int main() {
     constexpr std::pair<const char*, void (*)()> cases[]{
         {"ordered", ordered},
+        {"waits for hold and bind", waitsForHoldAndBind},
         {"retired with its device", retiredWithItsDevice},
         {"stale device replaced", staleDeviceReplaced},
         {"drained before access and retirement", drainedBeforeAccessAndRetirement},

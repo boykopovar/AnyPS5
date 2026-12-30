@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TablePushWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -1129,6 +1131,18 @@ bool ShaderMemory::pending(void* context, std::uint64_t address, std::uint64_t b
     return policy == PendingWrite::Sync || policy == PendingWrite::VerifyRaw || policy == PendingWrite::VerifyKnownValue;
 }
 
+bool ShaderMemory::fetchedCurrent(std::uint64_t address, std::uint64_t bytes) const {
+    std::array<std::uint32_t, PageWords> current{};
+    for (auto index = pageAtOrAfter(address & ~static_cast<std::uint64_t>(PageBytes - 1)); index < pages.size() && pages[index].first < address + bytes; ++index) {
+        const auto& page = *pages[index].second;
+        if (page.wordwise || GuestMemory::CopyMapped(pages[index].first, std::as_writable_bytes(std::span(current))) != GuestMemory::Compare::Equal) return false;
+        for (std::size_t word = 0; word < PageWords; ++word) {
+            if (page.valid.Test(word) && page.words[word] != current[word]) return false;
+        }
+    }
+    return true;
+}
+
 ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::uint64_t address, std::uint64_t bytes) {
     const auto& self = *static_cast<const ShaderMemory*>(context);
     if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || self.overlapsInitial(address, address + bytes)) return {};
@@ -1140,16 +1154,7 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
     const auto generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes));
     if (generation == 0) return {};
     if (self.pendingSpan != nullptr && self.pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return {};
-    if (anyFetched) {
-        std::array<std::uint32_t, PageWords> current{};
-        for (auto index = fetched; index < self.pages.size() && self.pages[index].first < address + bytes; ++index) {
-            const auto& page = *self.pages[index].second;
-            if (page.wordwise || GuestMemory::CopyMapped(self.pages[index].first, std::as_writable_bytes(std::span(current))) != GuestMemory::Compare::Equal) return {};
-            for (std::size_t word = 0; word < PageWords; ++word) {
-                if (page.valid.Test(word) && page.words[word] != current[word]) return {};
-            }
-        }
-    }
+    if (anyFetched && !self.fetchedCurrent(address, bytes)) return {};
     return {generation, layout};
 }
 
@@ -1160,6 +1165,34 @@ bool ShaderMemory::Vouched(PendingWriteQuery pending, std::uint64_t address, std
     GuestMemory::FlushGpuWrites(address, static_cast<std::size_t>(bytes));
     if ((uncached ? GuestMemory::CollectWritesUncached(address, static_cast<std::size_t>(bytes)) : GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes))) == 0) return false;
     return GuestMemory::UnchangedSince(address, static_cast<std::size_t>(bytes), stamp.generation);
+}
+
+namespace {
+
+TablePushWatch& tablePushWatch() {
+    static GuestPushPages pages;
+    static TablePushWatch watch(pages);
+    return watch;
+}
+
+}
+
+std::uint64_t ShaderMemory::pushWatch(void* context, std::uint64_t address, std::uint64_t bytes) {
+    static const bool lateBinding = std::getenv("APS5_NO_HEAP_LATE_BINDING") == nullptr;
+    if (!lateBinding || bytes == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return 0;
+    auto& self = *static_cast<ShaderMemory*>(context);
+    if (self.overlapsInitial(address, address + bytes)) return 0;
+    if (!self.supplied.empty()) self.spillTouching(address, address + bytes);
+    const auto token = tablePushWatch().Watch(address, bytes);
+    if (token == TablePushWatch::Deferred) return ShaderRecompiler::SrtPushDeferred;
+    return token != 0u && self.fetchedCurrent(address, bytes) ? token : 0u;
+}
+
+bool ShaderMemory::pushUnchanged(void* context, std::uint64_t address, std::uint64_t bytes, std::uint64_t token) {
+    if (token == 0u || token == ShaderRecompiler::SrtPushDeferred || bytes == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
+    const auto* self = static_cast<const ShaderMemory*>(context);
+    if (self->pendingSpan != nullptr && self->pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return false;
+    return tablePushWatch().Unchanged(address, bytes, token);
 }
 
 bool ShaderMemory::unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp) {
@@ -1357,6 +1390,8 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.stampWrites = &stampWrites;
     runtime.unchangedSince = &unchangedSince;
     runtime.supplyWords = &supplyWords;
+    runtime.pushWatch = &pushWatch;
+    runtime.pushUnchanged = &pushUnchanged;
     runtime.descriptorScope = &descriptorScope;
     runtime.normalizeImageView = &NormalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;

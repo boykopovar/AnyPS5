@@ -16,6 +16,7 @@ namespace AgcDriver::Graphics {
 bool LoopGuardTripped();
 
 struct BdaFaultChunk;
+class GuestMirror;
 class TextureService;
 
 class BdaResources {
@@ -40,6 +41,7 @@ public:
     static std::uint32_t StorePageSlots();
     void CheckUse(const BdaResources* record) const;
     void NoteUse(std::uint64_t serial);
+    void ShareMirror(const BdaResources& from);
     bool TakeFaultSlot(const Context& context);
     bool HoldsFaultSlot() const { return faultChunk != nullptr; }
     void KeepBytes(Recorder& recorder) const;
@@ -94,6 +96,8 @@ private:
     void collectStorePages() const;
     void attachStorePages() const;
     void buildStoreTargets(const Context& context, const std::vector<GuestBufferMemory::StoreSpan>& spans);
+    void attachMirror() const;
+    void collectMirrorMisses(const BdaResources& record) const;
     void checkSrtGuard(const BdaResources& faults) const;
     std::span<std::byte> faultBytes() const;
     std::shared_ptr<Buffer> table;
@@ -115,6 +119,9 @@ private:
     std::size_t tableBytes = 0;
     std::uint32_t writtenWords = 0;
     std::uint64_t tableGuardSerial = 0;
+    bool tableFiltered = false;
+    bool mirrorAllowed = false;
+    std::shared_ptr<GuestMirror> mirror;
     std::vector<ImageTableFaults> imageTables;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
