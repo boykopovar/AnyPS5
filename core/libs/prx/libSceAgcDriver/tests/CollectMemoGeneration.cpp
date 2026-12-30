@@ -83,7 +83,7 @@ bool GuestWriteWatchCovers_nid_postfix(std::uintptr_t address, std::size_t bytes
     return address >= Base && bytes <= Span && address - Base <= Span - bytes && (limit == 0 || bytes <= limit);
 }
 
-bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+bool GuestWriteWatchCollectReporting_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void (*)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
     auto& fake = Fake();
     const auto end = address + bytes;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
@@ -106,6 +106,10 @@ bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t byte
     }
     for (const auto& [from, to] : runs) written(context, from, to);
     return true;
+}
+
+bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+    return GuestWriteWatchCollectReporting_nid_postfix(address, bytes, written, nullptr, context);
 }
 
 }
@@ -782,6 +786,74 @@ void CheckStoreAfterSubmit() {
     }
 }
 
+void CheckGpuUseSharesWalks() {
+    const auto range = Base + 95 * Block;
+    const auto probe = range + 5 * Page;
+    const auto page = probe & ~(Page - 1);
+    const auto store = [&] {
+        const auto generation = TrackerGeneration();
+        Store(probe);
+        return generation;
+    };
+    OnThread([&] {
+        MarkProofThread();
+        UnchangedQuery query{range, Block, TrackerGeneration()};
+        GpuUseObservation observation;
+        const auto use = [&] { CollectWritesForGpuUse(query, observation); };
+        const auto found = [&](std::uint64_t before) { return !UnchangedSince(page, Page, before); };
+        const auto walkElsewhere = [&] {
+            OnThread([&] {
+                BumpCollectEpoch();
+                Require(CollectWrites(range, Block) != 0, "another thread's collect of the range failed");
+            });
+        };
+        BumpCollectEpoch();
+        use();
+
+        BumpCollectEpoch();
+        Require(CollectWrites(range, Block) != 0, "the collect before the store failed");
+        auto before = store();
+        use();
+        Require(found(before), "a use missed a store made after its thread's walk in the same epoch");
+
+        BumpCollectEpoch();
+        before = store();
+        use();
+        Require(found(before), "a use missed a store made at the start of its epoch");
+
+        const auto submitted = SteadyNanoseconds();
+        walkElsewhere();
+        before = store();
+        BumpCollectEpochSince(submitted);
+        use();
+        Require(found(before), "a use missed a store made after another thread's walk");
+
+        before = store();
+        BumpCollectEpochSince(submitted);
+        use();
+        Require(!found(before), "a use submitted before the previous use's walk walked again");
+        BumpCollectEpochSince(0);
+        use();
+        Require(found(before), "a use ordered after the store took the previous use's walk");
+
+        const auto rebased = SteadyNanoseconds();
+        BumpCollectEpochSince(rebased);
+        use();
+        before = store();
+        BumpCollectEpochSince(rebased);
+        ++query.generation;
+        use();
+        Require(found(before), "a use with a new baseline took a walk made for the old one");
+
+        before = store();
+        ShareCollectWalks(false);
+        BumpCollectEpochSince(rebased);
+        use();
+        ShareCollectWalks(true);
+        Require(found(before), "a use shared a walk with sharing off");
+    });
+}
+
 bool WaitForPrefetch(std::uint64_t before) {
     const auto until = std::chrono::steady_clock::now() + Patience;
     while (CollectPrefetchWalks() <= before) {
@@ -923,6 +995,7 @@ int main(int argc, char** argv) {
 #endif
         CheckSharedWalks();
         CheckStoreAfterSubmit();
+        CheckGpuUseSharesWalks();
         CheckPrefetchAnswersNextPeriod();
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";

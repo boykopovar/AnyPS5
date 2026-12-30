@@ -30,10 +30,10 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libScePosixForWebKit/include/Api.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <cerrno>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -50,7 +50,7 @@ int Failure(int error) {
     return -1;
 }
 
-bool NextName(char* pattern, std::size_t start, std::size_t length, const std::string& initial) {
+bool NextName(std::string& pattern, std::size_t start, std::size_t length, const std::string& initial) {
     auto position = start;
     for (; position < length; ++position) {
         const auto index = std::strchr(Characters, pattern[position]) - Characters;
@@ -58,6 +58,15 @@ bool NextName(char* pattern, std::size_t start, std::size_t length, const std::s
         if (pattern[position] != initial[position - start]) break;
     }
     return position != length;
+}
+
+bool StoreTemplateSuffix(char* pattern, const std::string& copy, std::size_t start, std::size_t end) {
+    if (start == end) return true;
+    const int savedErrno = errno;
+    const bool copied = GuestWritable_nid_no_patch(pattern + start, end - start) &&
+                        GuestCopyOut_nid_no_patch(pattern + start, copy.data() + start, end - start);
+    errno = savedErrno;
+    return copied;
 }
 
 template <typename Attempt>
@@ -72,26 +81,26 @@ int CreateFromTemplate(char* pattern, int suffixLength, Attempt attempt) {
     if (copy.find('/', end) != std::string::npos) return Failure(22);
     auto start = end;
     while (start > 0 && copy[start - 1] == 'X') --start;
-    const GuestArena::HostWrite destination(pattern + start, end - start);
-    if (!destination.Open() || !GuestWritable_nid_no_patch(pattern + start, end - start)) return Failure(14);
     if (start != end) {
         std::random_device random;
         std::uniform_int_distribution<unsigned int> character(0, sizeof(Characters) - 2);
         for (auto position = start; position < end; ++position)
-            pattern[position] = Characters[character(random)];
+            copy[position] = Characters[character(random)];
+        if (!StoreTemplateSuffix(pattern, copy, start, end)) return Failure(14);
     }
-    const std::string initial(pattern + start, end - start);
-    if (const auto slash = std::string_view(pattern, start).find_last_of('/'); slash != std::string_view::npos && slash > 0) {
-        const std::string directory(pattern, slash);
+    const std::string initial(copy.data() + start, end - start);
+    if (const auto slash = std::string_view(copy.data(), start).find_last_of('/'); slash != std::string_view::npos && slash > 0) {
+        const std::string directory(copy.data(), slash);
         FileStat status{};
         if (stat_nid_postfix(directory.c_str(), &status) != 0) return -1;
         if ((status.st_mode & 0170000) != 0040000) return Failure(20);
     }
     for (;;) {
-        const int result = attempt(pattern);
+        const int result = attempt(copy.data());
         if (result >= 0) return result;
         if (*__error_nid_postfix() != 17) return -1;
-        if (!NextName(pattern, start, end, initial)) return -1;
+        if (!NextName(copy, start, end, initial)) return -1;
+        if (!StoreTemplateSuffix(pattern, copy, start, end)) return Failure(14);
     }
 }
 

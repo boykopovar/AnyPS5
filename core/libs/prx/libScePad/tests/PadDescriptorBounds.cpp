@@ -40,6 +40,16 @@ bool Faults(TCall call, const char* function) {
     return false;
 }
 
+void TestCallsBeforeInit() {
+    const PadVibrationParam vibration{};
+    Require(scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_STANDARD, 0, nullptr) == PAD_ERROR_NOT_INITIALIZED);
+    Require(scePadGetHandle(0x10000000, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_NOT_INITIALIZED);
+    for (int handle : {-9999, -1, 0, 5, 15, 32, 100, 9999}) {
+        Require(scePadClose_nid_postfix(handle) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetVibrationForce(handle, &vibration) == PAD_ERROR_NOT_INITIALIZED);
+    }
+}
+
 void TestPortIndexLimits() {
     constexpr int initialUserId = 0x10000000;
     constexpr int invalidUserId = -1;
@@ -64,13 +74,6 @@ void TestPortIndexLimits() {
 void TestDescriptorBounds() {
     constexpr int invalidHandleError = static_cast<int>(0x80920003);
     PadVibrationParam vibration{};
-
-    for (int invalidHandle : {-9999, -1, 0, 5, 15, 32, 100, 9999}) {
-        Require(scePadClose_nid_postfix(invalidHandle) == invalidHandleError);
-        Require(scePadSetVibrationForce(invalidHandle, &vibration) == PAD_ERROR_NOT_INITIALIZED);
-    }
-
-    Require(scePadInit_nid_postfix() == PAD_OK);
 
     for (int invalidHandle : {-9999, -1, 0, 5, 15, 32, 100, 9999}) {
         Require(scePadClose_nid_postfix(invalidHandle) == invalidHandleError);
@@ -212,6 +215,8 @@ void TestTransactionalOutputPointerSafety() {
 }
 
 int main() {
+    TestCallsBeforeInit();
+    Require(scePadInit_nid_postfix() == PAD_OK);
     TestPortIndexLimits();
     TestDescriptorBounds();
     TestTransactionalOutputPointerSafety();
