@@ -297,16 +297,9 @@ void reportStorageTraffic(StorageTraffic& traffic) {
     traffic.directWriteBacks = 0;
 }
 
-bool ResidentGuestMemory(std::uint64_t address, std::size_t bytes) {
+bool MappedOnceGuestMemory(std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
-    constexpr std::uint64_t block = 65536;
-    const auto end = address + bytes;
-    for (auto at = address; at < end; at = (at / block + 1) * block) {
-        std::uintptr_t runBegin = 0;
-        std::uintptr_t runEnd = 0;
-        if (!GuestArena::GuestArenaResidentSpan_nid_postfix(static_cast<std::uintptr_t>(at), 1, &runBegin, &runEnd) || runBegin > at || runEnd < std::min(end, (at / block + 1) * block)) return false;
-    }
-    return true;
+    return GuestArena::GuestArenaMappedOnce_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
@@ -4592,7 +4585,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         if (!enabled || layers != nullptr || (now == 0 && trackedLayers > 1) || uploadedKeys != DccKeys::Uncompressed || guestBytes < 16 || guestBytes % 16 != 0 || descriptor.baseAddress % 16 != 0) return false;
         const auto bytes = static_cast<std::size_t>(guestBytes);
         if (ExistingHostImportFor(context, descriptor.baseAddress, bytes) == nullptr) return false;
-        if (!ResidentGuestMemory(descriptor.baseAddress, bytes)) return false;
+        if (!MappedOnceGuestMemory(descriptor.baseAddress, bytes)) return false;
         const auto pendingWrites = Recorder::PendingWriteSnapshot();
         const auto* recorder = Recorder::Active();
         if ((pendingWrites != nullptr && !pendingWrites->empty()) || (recorder != nullptr && recorder->HasQueuedStores())) return false;
@@ -5263,7 +5256,7 @@ std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segme
             const auto bytes = source.end - source.begin;
             const auto address = descriptor.baseAddress + source.begin;
             if (source.shadow || bytes < 4 || bytes % 4 != 0 || address % 4 != 0) continue;
-            if (otherPendingInside(address, static_cast<std::size_t>(bytes)) || !ResidentGuestMemory(address, static_cast<std::size_t>(bytes))) continue;
+            if (otherPendingInside(address, static_cast<std::size_t>(bytes)) || !MappedOnceGuestMemory(address, static_cast<std::size_t>(bytes))) continue;
             const auto* words = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(address));
             if (!GuestMemory::Accessible(words, static_cast<std::size_t>(bytes))) continue;
             const auto value = words[0];

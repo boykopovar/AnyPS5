@@ -550,6 +550,7 @@ struct HostImports {
     std::map<std::pair<std::uint64_t, std::uint64_t>, TrapRefusal> trapRefusals;
     std::uint64_t trapRefusalOrder = 0;
     std::uint64_t mapGeneration = 0;
+    const GuestAllocations::Mapped* mapping = nullptr;
     std::atomic<std::size_t> trapRefusalCount{0};
     // Registry generation the imports were last reconciled with.
     std::uint64_t refreshedGeneration = 0;
@@ -1093,7 +1094,7 @@ const char* createHostPointerImport(const Context& context, HostImport& entry, V
         return "VK_EXT_external_memory_host";
     }
 #ifdef _WIN32
-    const GuestArena::PointerImportWindow window(reinterpret_cast<const void*>(entry.base), static_cast<std::size_t>(entry.bytes));
+    const GuestArena::PointerImportWindow window(reinterpret_cast<const void*>(entry.base), static_cast<std::size_t>(entry.bytes), entry.alias != nullptr);
     if (!window.Open()) {
         failure = VK_NOT_READY;
         return hostStoresOpen;
@@ -3291,6 +3292,15 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
     return reserved;
 }
 
+#ifdef _WIN32
+bool importsOnlyNewMappings(const HostImports& state, const ImportRun& run, ImportRequester requester) {
+    if (requester != ImportRequester::Map || state.mapping == nullptr) return false;
+    return std::all_of(run.ranges.begin(), run.ranges.end(), [&](const auto& range) {
+        return std::any_of(state.mapping->begin(), state.mapping->end(), [&](const auto& mapped) { return !mapped.owner_before(range) && !range.owner_before(mapped); });
+    });
+}
+#endif
+
 const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester) {
     auto& counts = state.counts[static_cast<std::size_t>(requester)];
     const auto base = run.base;
@@ -3312,9 +3322,13 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (GuestWriteWatch::GuestWriteWatchResolveReadTrapsLater_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes))) return nullptr;
 #endif
 #ifdef _WIN32
-    if (aliasOverlapsDirectImport(state, base, bytes)) {
+    const bool inUse = !importsOnlyNewMappings(state, run, requester);
+    const bool aliasable = inUse && GuestArena::GuestArenaAliasable_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+    const bool overlapsDirect = aliasOverlapsDirectImport(state, base, bytes);
+    const bool fenced = aliasable && (stepDown || !overlapsDirect);
+    if (overlapsDirect) {
         const auto pages = importPages(base, bytes);
-        if (pages.committed && !pages.writable && !pages.readOnly) {
+        if (pages.committed && !pages.readOnly && (!pages.writable || fenced)) {
             if (stepDown) return importAllocation(context, state, address, lease, requester, end, evict, bytes / 2);
             if (!joined || !joinRetiresDirectImports()) return nullptr;
             const auto [retired, retiredBytes] = retireDirectImportsUnderJoin(context, state, lease, base, bytes);
@@ -3484,15 +3498,15 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const GuestArena::HostImportAccess importAccess(reinterpret_cast<void*>(base), static_cast<std::size_t>(bytes));
     const auto pages = importPages(base, bytes);
     if (!pages.committed) return failedImport();
-    const bool writable = pages.writable;
-    if (!writable && pages.readOnly) return failedImport();
+    const bool writable = pages.writable && !fenced;
+    if (!pages.writable && pages.readOnly) return failedImport();
     if (!writable) {
-        if (pages.refused.BaseAddress != nullptr) {
+        if (!pages.writable && pages.refused.BaseAddress != nullptr) {
             char text[256];
             std::snprintf(text, sizeof(text), "AGC graphics: host import of 0x%llx+0x%llx: memory at 0x%llx (type 0x%lx, protection 0x%lx) is neither read-write, read-only nor a shared mapping", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), reinterpret_cast<unsigned long long>(pages.refused.BaseAddress), pages.refused.Type, pages.refused.Protect);
             throw std::runtime_error(text);
         }
-        if (stepDown && !pages.shared) {
+        if (stepDown && !pages.writable && !pages.shared) {
             state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
             return importAllocation(context, state, address, lease, requester, end, evict);
         }
@@ -3511,6 +3525,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             return joined ? failedImport() : failedBlockImport();
         }
         if (entry.alias == nullptr) return nullptr;
+        if (fenced) GuestArena::GuestArenaKeepTracking_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
     }
 #else
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes), true)) return failedImport();
@@ -3669,6 +3684,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         state.labelBytes += bytes;
     }
     state.allocationFailures = 0;
+#ifdef _WIN32
+    if (entry.alias != nullptr) ++counts.fenced;
+    else if (inUse) ++counts.unfenced;
+#endif
     ++counts.made;
     counts.madeBytes += bytes;
     if (!freed && immediate && pinned + reserved + bytes > budget) {
@@ -6472,6 +6491,8 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
         total.failed += requested.failed;
         total.remembered += requested.remembered;
         total.deferredByHostStores += requested.deferredByHostStores;
+        total.fenced += requested.fenced;
+        total.unfenced += requested.unfenced;
         char part[96];
         std::snprintf(part, sizeof(part), "%s%s %llu/%llu/%llu", index == 0 ? "" : ", ", ImportRequesterName(static_cast<ImportRequester>(index)), static_cast<unsigned long long>(requested.made), static_cast<unsigned long long>(requested.refused), static_cast<unsigned long long>(requested.failed));
         requesters += part;
@@ -6492,6 +6513,11 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
         char deferred[96];
         std::snprintf(deferred, sizeof(deferred), "; %llu deferred while host stores were open", static_cast<unsigned long long>(total.deferredByHostStores));
         requesters += deferred;
+    }
+    if (total.fenced != 0 || total.unfenced != 0) {
+        char stores[128];
+        std::snprintf(stores, sizeof(stores), "; %llu made while guest stores waited, %llu without holding guest stores back", static_cast<unsigned long long>(total.fenced), static_cast<unsigned long long>(total.unfenced));
+        requesters += stores;
     }
     if (counts.labelBytes != 0) {
         char label[64];
@@ -6841,6 +6867,11 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
             }
             if (!state.importedAtMap.emplace(range->address, range->bytes).second && findImport(state, range->address, range->address + range->bytes) == nullptr) continue;
             state.mapGeneration = generation;
+            struct Mapping {
+                HostImports& state;
+                ~Mapping() { state.mapping = nullptr; }
+            } mapping{state};
+            state.mapping = &ranges;
             importAllocation(context, state, range->address, current, ImportRequester::Map, 0, false);
         } catch (const DmaBufImportFailure&) {
             throw;
