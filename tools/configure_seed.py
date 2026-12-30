@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable|correct prototype) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
-ENTRY = re.compile(r"^([^:=]+)(?::([^=]*))?=(.*)$")
+ENTRY = re.compile(r"^([^:][^:=]*)(?::([^=]*))?=(.*)$")
 QUOTED_ENTRY = re.compile(r'^"(.*?)":([^"=]*)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
 QUOTED_UNTYPED_ENTRY = re.compile(r'^"([^":]*)"=')
@@ -41,14 +41,15 @@ def checks(cache, *, for_seed=True):
             match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)
             if match:
                 name, kind, value = match.groups()
-                is_check = doc and CHECK.match(doc[0])
-                if kind is None and is_check:
+                help_text = ""
+                if doc and CHECK.match(doc[0]):
+                    help_text = "".join("\n" + part[4:] if part.startswith("//\\n") else part[2:] for part in doc)
+                if kind is None and help_text:
                     key, _, tail = line.partition(":")
-                    matches_help = not doc[0].startswith("//Test ") or doc[0] == f"//Test {key}"
+                    matches_help = not help_text.startswith("Test ") or help_text == f"Test {key}"
                     if matches_help and tail.startswith("INTERNAL="):
                         name, kind, value = key, "INTERNAL", tail.removeprefix("INTERNAL=")
-                if kind == "INTERNAL" and is_check:
-                    help_text = "".join("\n" + line[4:] if line.startswith("//\\n") else line[2:] for line in doc)
+                if kind == "INTERNAL" and help_text:
                     value = value.rstrip(" \t\r") or value
                     if len(value) >= 2 and value[0] == value[-1] == "'":
                         value = value[1:-1]

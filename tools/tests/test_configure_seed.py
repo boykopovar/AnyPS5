@@ -451,6 +451,19 @@ class ConfigureSeedTests(ConfigureSeedProject):
 
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
+    def test_equals_names_round_trip(self):
+        prefix = "P" * 65
+        names = ("=PROBE", "=", "==PROBE", f"{prefix} =2")
+        initial = self.root / "equals.cmake"
+        initial.write_text("".join(f'set("{name}" TRUE CACHE INTERNAL "Test {name}")\n' for name in names),
+                           encoding="utf-8")
+        self.configure_cache_only("equals", "-C", str(initial))
+        cache = self.root / "equals" / "CMakeCache.txt"
+        expected = {name: ("TRUE", f"Test {name}") for name in names}
+        self.assertEqual(configure_seed.checks(cache), expected)
+        self.configure_cache_only("equals-seeded", "-C", str(self.seed(cache, "equals-seed.cmake")))
+        self.assertEqual(configure_seed.checks(self.root / "equals-seeded" / "CMakeCache.txt"), expected)
+
     def test_flag_with_value_round_trips(self):
         cache = self.root / "flag.txt"
         cache.write_text("//Test SUPPORTS_Wformat=2\nSUPPORTS_Wformat=2:INTERNAL=1\n"

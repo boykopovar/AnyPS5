@@ -73,15 +73,32 @@ class Tests(unittest.TestCase):
             "after": {"value": "FALSE", "help": "Result of TRY_COMPILE"},
         }])
 
+    def test_compare_equals_names(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        prefix = "P" * 65
+        for name, help_lines in (("=PROBE", "//Test =PROBE"), (f"{prefix} =2", f"//Test {prefix}\n// =2")):
+            with self.subTest(name=name):
+                entry = f"{help_lines}\n{name}:INTERNAL="
+                baseline.write_text(entry + "TRUE\n", encoding="utf-8")
+                candidate.write_text(entry + "FALSE\n", encoding="utf-8")
+                result = self.run_tool(baseline, candidate)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["changed"], [{
+                    "name": name,
+                    "before": {"value": "TRUE", "help": f"Test {name}"},
+                    "after": {"value": "FALSE", "help": f"Test {name}"},
+                }])
+
     def test_untyped_assignments_replace_checks(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
-        checks = '//Test A\nA:INTERNAL=1\n//Test B\n"B=C":INTERNAL=0\n'
+        checks = '//Test A\nA:INTERNAL=1\n//Test B\n"B=C":INTERNAL=0\n//Test =C\n=C:INTERNAL=1\n'
         baseline.write_text(checks, encoding="utf-8")
-        candidate.write_text(checks + '//Test A\nA=manual:INTERNAL=1\n"B=C"=manual\n', encoding="utf-8")
+        candidate.write_text(checks + '//Test A\nA=manual:INTERNAL=1\n"B=C"=manual\n=C=manual\n', encoding="utf-8")
         result = self.run_tool(baseline, candidate)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout), {
             "added": [], "changed": [], "removed": [
+                {"name": "=C", "value": "1", "help": "Test =C"},
                 {"name": "A", "value": "1", "help": "Test A"},
                 {"name": "B=C", "value": "0", "help": "Test B"},
             ],
