@@ -756,8 +756,13 @@ int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffect(std::int32_t handle, const PadVrTriggerEffect* effect) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (effect == nullptr) return PAD_ERROR_INVALID_ARG;
+ std::array<std::uint8_t, 56> local{};
+ const int savedErrno = errno;
+ const bool copied = GuestCopyIn_nid_no_patch(local.data(), effect, local.size());
+ errno = savedErrno;
+ if (!copied || !ValidTriggerCommand(local.data())) return PAD_ERROR_INVALID_ARG;
+ return Pad::IsInitialized() && VrHandle(handle) ? PAD_OK : VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffects(std::int32_t leftHandle, std::int32_t rightHandle, const PadVrTriggerEffects* effects) {

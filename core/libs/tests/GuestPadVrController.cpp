@@ -60,6 +60,14 @@ std::array<std::uint8_t, 120> Effects(std::uint8_t mask) {
     return effects;
 }
 
+std::array<std::uint8_t, 56> VrEffect(std::uint32_t mode, std::initializer_list<std::uint8_t> values) {
+    std::array<std::uint8_t, 56> effect{};
+    std::memcpy(effect.data(), &mode, sizeof(mode));
+    std::size_t index = 8;
+    for (std::uint8_t value : values) effect[index++] = value;
+    return effect;
+}
+
 void RequireAnswers(int handle, int status) {
     Require(scePadVrControllerSetVibration(handle, 0) == status);
     Require(scePadVrControllerSetVibration(handle, 0xff) == status);
@@ -106,6 +114,21 @@ void RequireAnswers(int handle, int status) {
     for (std::uint8_t mask : {1, 2, 3}) {
         const auto effects = Effects(mask);
         Require(scePadVrControllerSetTriggerEffects(handle, handle, reinterpret_cast<const PadVrTriggerEffects*>(effects.data())) == status);
+    }
+
+    const auto setVrTriggerEffect = [handle](const std::array<std::uint8_t, 56>& bytes) {
+        return scePadVrControllerSetTriggerEffect(handle, reinterpret_cast<const PadVrTriggerEffect*>(bytes.data()));
+    };
+    Require(scePadVrControllerSetTriggerEffect(handle, nullptr) == kInvalidArg);
+    errno = kCallerErrno;
+    Require(scePadVrControllerSetTriggerEffect(handle, reinterpret_cast<const PadVrTriggerEffect*>(kUnmappedAddress)) == kInvalidArg);
+    Require(errno == kCallerErrno);
+    for (const auto& bytes : {VrEffect(7, {}), VrEffect(1, {10, 1}), VrEffect(1, {0, 9}), VrEffect(2, {2, 8, 9}), VrEffect(5, {0, 9, 0, 1})}) {
+        Require(setVrTriggerEffect(bytes) == kInvalidArg);
+    }
+    Require(setVrTriggerEffect(VrEffect(0, {})) == status);
+    for (const auto& bytes : {VrEffect(1, {3, 5}), VrEffect(2, {2, 8, 8}), VrEffect(3, {9, 8}), VrEffect(4, {8, 8, 8, 8, 8, 8, 8, 8, 8, 8}), VrEffect(5, {0, 9, 1, 8}), VrEffect(6, {10, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8})}) {
+        Require(setVrTriggerEffect(bytes) == status);
     }
 }
 
