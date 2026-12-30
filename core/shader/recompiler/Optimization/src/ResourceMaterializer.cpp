@@ -1307,7 +1307,7 @@ private:
                 records.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
                 return;
             }
-            records.base = heap.Base48();
+            records.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
             records.size = heap.GetSize();
             if (column.selected) {
                 Select(column, records);
@@ -2102,7 +2102,7 @@ private:
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
-                child.base = heap.Base48();
+                child.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
                 child.size = heap.GetSize();
                 child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
