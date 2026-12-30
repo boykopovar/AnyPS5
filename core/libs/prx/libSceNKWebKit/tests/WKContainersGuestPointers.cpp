@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,19 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 #ifndef _WIN32
 static std::size_t hostAllocationLimit = SIZE_MAX;
@@ -68,14 +81,14 @@ static bool FaultsAsNotImplemented(Function function, const char* name) {
 
 static unsigned char* MapGuardedPage() {
 #ifdef _WIN32
-    void* pages = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* pages = VirtualAlloc(nullptr, HostPageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(pages != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(static_cast<unsigned char*>(pages) + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(static_cast<unsigned char*>(pages) + HostPageSize(), HostPageSize(), PAGE_NOACCESS, &previous) != 0);
 #else
-    void* pages = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* pages = mmap(nullptr, HostPageSize() * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(pages != MAP_FAILED);
-    Require(mprotect(static_cast<unsigned char*>(pages) + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(static_cast<unsigned char*>(pages) + HostPageSize(), HostPageSize(), PROT_NONE) == 0);
 #endif
     return static_cast<unsigned char*>(pages);
 }
@@ -83,9 +96,9 @@ static unsigned char* MapGuardedPage() {
 static void ProtectReadOnly(void* page) {
 #ifdef _WIN32
     DWORD previous = 0;
-    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+    Require(VirtualProtect(page, HostPageSize(), PAGE_READONLY, &previous) != 0);
 #else
-    Require(mprotect(page, 4096, PROT_READ) == 0);
+    Require(mprotect(page, HostPageSize(), PROT_READ) == 0);
 #endif
 }
 
@@ -93,17 +106,18 @@ static void UnmapPages(void* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
 int main() {
+    const std::size_t pageSize = HostPageSize();
     const auto** unreadable = reinterpret_cast<const void**>(0x10);
     const void* one = WKStringCreateWithUTF8CString("one");
     const void* two = WKStringCreateWithUTF8CString("two");
 
     unsigned char* guarded = MapGuardedPage();
-    auto** lastSlot = reinterpret_cast<const void**>(guarded + 4096 - sizeof(void*));
+    auto** lastSlot = reinterpret_cast<const void**>(guarded + pageSize - sizeof(void*));
     *lastSlot = one;
 
     Require(FaultsAsNotImplemented([&] { return WKArrayCreate(unreadable, 1); }, "WKArrayCreate"));
@@ -157,14 +171,14 @@ int main() {
 
     guarded = MapGuardedPage();
     auto* text = reinterpret_cast<char*>(guarded);
-    std::memcpy(text + 4096 - 3, "en", 3);
-    Require(WKImeEventGetInputLanguage(text + 4096 - 3) == WKImeEventGetInputLanguage("en_Latn_US"));
-    std::memset(text + 4096 - 300, 'a', 299);
-    Require(WKImeEventGetInputLanguage(text + 4096 - 300) == static_cast<WKInputLanguage>(-1));
-    std::memcpy(text + 4096 - 300, "de-DE", 6);
-    Require(WKImeEventGetInputLanguage(text + 4096 - 300) == WKImeEventGetInputLanguage("de_Latn_DE"));
-    std::memset(text + 4096 - 300, 'a', 300);
-    Require(FaultsAsNotImplemented([&] { return WKImeEventGetInputLanguage(text + 4096 - 300); }, "WKImeEventGetInputLanguage"));
+    std::memcpy(text + pageSize - 3, "en", 3);
+    Require(WKImeEventGetInputLanguage(text + pageSize - 3) == WKImeEventGetInputLanguage("en_Latn_US"));
+    std::memset(text + pageSize - 300, 'a', 299);
+    Require(WKImeEventGetInputLanguage(text + pageSize - 300) == static_cast<WKInputLanguage>(-1));
+    std::memcpy(text + pageSize - 300, "de-DE", 6);
+    Require(WKImeEventGetInputLanguage(text + pageSize - 300) == WKImeEventGetInputLanguage("de_Latn_DE"));
+    std::memset(text + pageSize - 300, 'a', 300);
+    Require(FaultsAsNotImplemented([&] { return WKImeEventGetInputLanguage(text + pageSize - 300); }, "WKImeEventGetInputLanguage"));
     Require(FaultsAsNotImplemented([&] { return WKImeEventGetInputLanguage(reinterpret_cast<const char*>(0x10)); }, "WKImeEventGetInputLanguage"));
     UnmapPages(guarded);
 

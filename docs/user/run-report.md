@@ -86,11 +86,12 @@ Every text value in the report goes through the same filter for user names, host
 | `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window. Both are null with fewer than two presented frames. |
 | `frameMs` | Frame-time percentiles in milliseconds: `p50`, `p90` and `p99` of the intervals between presented frames, over the most recent 2,048 intervals. Null with fewer than two presented frames, or when milestones are not covered. For `n` sorted intervals, percentile `p` is the value at zero-based position `floor(p * n)`, or the last value when that position is past the end. This is the same math the optional performance trace uses. It is not nearest-rank: with 10 intervals, `p50` is the 6th value and `p90` the 10th, where nearest-rank gives the 5th and the 9th. `tools/presentmon_compare.py` reports nearest-rank, so its `p99` can be one rank lower than this one for the same frames. |
 | `longestFrameMs` | The longest interval between two presented frames over the whole run, in milliseconds. A frame that stays on screen for most of the run, because the app froze or sat on a screen that does not redraw, shows here even when `averageFps` and `frameMs` look ordinary. Null with fewer than two presented frames, or when milestones are not covered. Reports from builds before this field have no `longestFrameMs`. |
+| `redZone` | Red-zone framing counts read from the executable's `.rzframe` section on Windows: `leaves` (red-zone leaves found), `unframed` (leaves left unframed), and `imagesWithoutBounds` (images without `.eh_frame` bounds). Omitted on other platforms or when the executable has no `.rzframe` section. |
 | `recovered`, `incomplete` | `incomplete` is true when an observation had to be dropped. |
 
 ## Run recipe
 
-After writing `anyps5-report.json`, the runtime tries to write `anyps5-recipe.json` beside it. The recipe records `run.id`, `anyps5.commit` (the build commit, or null), `argv` (the process arguments), and `environment` (set `ANYPS5_*` variables that pass the name filter). `configFiles` records the filename from `ANYPS5_INPUT_CONFIG` when supplied. The runtime does not discover default input mappings or per-title profiles for this list.
+After writing `anyps5-report.json`, the runtime tries to write `anyps5-recipe.json` beside it. The recipe records `run.id`, `anyps5.commit` (the build commit, or null), `argv` (the process arguments), and `environment` (`ANYPS5_*` variables that were set when the process started and pass the name filter; values from the [settings file](USAGE.md#settings-file) are not among them, and the log names those). `configFiles` records the filename from `ANYPS5_INPUT_CONFIG` when supplied. The runtime does not discover default input mappings or per-title profiles for this list.
 
 `input` records where the controller input came from. `recording` is `anyps5-pad.txt` when the runtime wrote the run's input beside the report (see below), otherwise null, and `recordingTruncated` is true when that file stopped at its size limit. `script`, `replay` and `record` are the file names, without folders, given in `APS5_PAD_SCRIPT`, `APS5_PAD_REPLAY` and `APS5_PAD_RECORD`, or null; `scriptLoopMs` is `APS5_PAD_SCRIPT_LOOP_MS` when a script loops. `live` is true when `APS5_PAD_INPUT_FILE` or `APS5_PAD_SCRIPT_LIVE` was set, so some input arrived while the app ran and only a recording holds it. `keyboardIgnored` is true when `APS5_NO_PAD_INPUT` was set.
 
@@ -126,6 +127,27 @@ Values pass through the same text filter as the report, so a path or a user name
 - `shaders.imageFormats` counts guest format lookups, internal ones included, with the use shown as `other`, plus the formats the runtime rejected. It measures how often a format was looked up, not how many images used it. `shaders.descriptors` counts the bindings of shaders as they were prepared for a draw; the count measures use, not distinct shaders.
 - `truncated` counts entries (a function, an instruction, a format, a binding kind) that were dropped, once each however many calls they made. When a hook had to give up an observation because the collector was busy, the matching count is at least 1 and the report is marked `incomplete`.
 - Nothing in this list is collected, counted or scanned when the report is off.
+
+## Graphics warnings
+
+`graphics.warnings` counts events after which a picture can be wrong although the run goes on. Look here first when a title runs and shows something wrong. An entry is a sign, not a proof: some titles overwrite results on purpose and look right.
+
+| `id` | What happened |
+|---|---|
+| `image-results-dropped` | Memory of an image was written while the image still held results of the GPU for the same block or page. The written bytes were kept and the results of that block or page were dropped. This is normal when a title overwrites all of it. Results that the runtime could compare are dropped only in the 16 bytes around a write, and those are not counted. |
+| `image-destroyed-with-results` | An image was released before its results reached the app's memory. This is normal at the very end of a run. |
+| `shadow-results-lost` | Results that the runtime held beside imported memory were lost when the import ended or changed. |
+| `multisample-target-not-published` | A multisampled color target could not be stored to memory before the GPU read it there. |
+| `write-back-failed` | A step after the end of GPU work failed, so its results can be missing in the app's memory. |
+| `labels-dropped` | Recording labels that the app may wait for failed. Some of them may not have been written. |
+| `occlusion-samples-lost` | Counted samples of an occlusion query were lost with discarded work. |
+| `snapshot-changed` | Constants or descriptors changed after the draw or dispatch that reads them had been prepared. |
+| `draw-skipped`, `dispatch-skipped` | A switch such as `APS5_SKIP_REFUSED_DRAWS`, `APS5_SKIP_REFUSED_DISPATCHES` or `APS5_SKIP_SHADER` left out a draw or dispatch. |
+| `draw-not-compiled`, `dispatch-not-compiled` | A draw or dispatch was left out because its shader was still being compiled. |
+| `viewport-index-ignored`, `layer-export-ignored` | A shader can select a viewport or layer that the draw does not follow. |
+| `mip-dcc-keys-ignored` | Compression metadata of a mipmapped array or 3D color target is not read. |
+
+`count` is how often it happened, and `firstSeconds` the time since the start when it happened first. The last three ids are settings: their `count` says how often the setting was decoded, not how many draws it changed. The list is empty when nothing was noted. `graphics` is missing when the app loaded no graphics library, and in reports of older builds.
 
 ## Lists, coverage and truncation
 

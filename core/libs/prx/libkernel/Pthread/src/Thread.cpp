@@ -194,19 +194,8 @@ static void ReleaseFinishedStack(const FinishedStack& stack) {
     DoMunmap(stack.address, stack.bytes);
 }
 
-static bool DiscardFinishedStackPages(const FinishedStack& stack) {
-    auto* usable = static_cast<std::byte*>(stack.address) + GUEST_STACK_GUARD;
-    const auto bytes = stack.bytes - GUEST_STACK_GUARD;
-    return madvise(usable, bytes, MADV_DONTNEED) == 0;
-}
-
 static void CollectFinishedStack(void* address, std::size_t bytes) {
     UnregisterGuestStackMapping(address);
-    const FinishedStack finished{address, bytes};
-    if (!DiscardFinishedStackPages(finished)) {
-        ReleaseFinishedStack(finished);
-        return;
-    }
     std::vector<FinishedStack> release;
     {
         std::lock_guard lock(retiredStacksLock);
@@ -2098,7 +2087,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             std::lock_guard lock(thread->cancelLock);
             if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
-            if (thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
+            if (thread == CurrentGuestState().current || thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
         scePthreadYield();
     }
@@ -2112,7 +2101,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             else thread->cancelWait->NotifyAll();
         }
         TimedWait::DeliverDeferred();
-        if (done) return SCE_OK;
+        if (done || thread == CurrentGuestState().current) return SCE_OK;
         scePthreadYield();
     }
 #endif

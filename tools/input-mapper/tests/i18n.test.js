@@ -148,6 +148,9 @@ test('TURBO and TurboRateHz diagnostics are translated in each locale that trans
     assert.equal(diagnostic('es', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz debe ser un número entero de 1 a 30.');
     assert.equal(diagnostic('fr', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross : Turbo ne peut pas utiliser la molette de la souris.');
     assert.equal(diagnostic('fr', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz doit être un nombre entier de 1 à 30.');
+    assert.equal(diagnostic('de', 'Cross: Turbo can only be used on a pad button.'), 'Cross: Turbo lässt sich nur auf einer Controller-Taste verwenden.');
+    assert.equal(diagnostic('de', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross: Turbo kann das Mausrad nicht verwenden.');
+    assert.equal(diagnostic('de', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz muss eine ganze Zahl von 1 bis 30 sein.');
     assert.equal(diagnostic('sv', 'Cross: Turbo can only be used on a pad button.'), 'Cross: Turbo kan bara användas på en pad-knapp.');
     assert.equal(diagnostic('sv', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz måste vara ett heltal från 1 till 30.');
     assert.equal(diagnostic('ar-EG', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross: Turbo مينفعش يستخدم عجلة الماوس.');

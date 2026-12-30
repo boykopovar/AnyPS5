@@ -28,15 +28,16 @@
 
 #include "prx/libSceNKWebKit/include/HTTPHeaderFieldExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedOptional.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace {
 
 using NKWebKit::WebCoreAbi::HTTPHeaderField;
-using NKWebKit::WebCoreAbi::OptionalHTTPHeaderField;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
@@ -213,19 +214,15 @@ String TakeOrCopy(String& original, const Characters& stripped) {
     return _ZN3WTF10StringImpl6createEPKDsj(static_cast<const char16_t*>(original.impl->data) + stripped.start, stripped.length);
 }
 
-OptionalHTTPHeaderField Create(String* unparsedName, String* unparsedValue) {
+std::optional<HTTPHeaderField> Create(String* unparsedName, String* unparsedValue) {
     auto& nameString = Checked(unparsedName);
     auto& valueString = Checked(unparsedValue);
     auto strippedName = StripWhitespace(nameString);
     auto strippedValue = StripWhitespace(valueString);
-    OptionalHTTPHeaderField result;
-    if (!IsValidName(strippedName) || !IsValidValue(strippedValue)) return result;
+    if (!IsValidName(strippedName) || !IsValidValue(strippedValue)) return std::nullopt;
     String name = TakeOrCopy(nameString, strippedName);
     String value = TakeOrCopy(valueString, strippedValue);
-    result.field.name.impl = std::exchange(name.impl, nullptr);
-    result.field.value.impl = std::exchange(value.impl, nullptr);
-    result.hasValue = true;
-    return result;
+    return HTTPHeaderField{std::move(name), std::move(value)};
 }
 
 void Destroy(HTTPHeaderField* self) {
@@ -272,8 +269,9 @@ HTTPHeaderField& APS5_VABI _ZN7WebCore15HTTPHeaderFieldaSERKS0_(HTTPHeaderField*
     return field;
 }
 
-OptionalHTTPHeaderField APS5_VABI _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(String* name, String* value) {
-    return Create(name, value);
+void* APS5_VABI _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(void* result, String* name, String* value) {
+    if (!result) throw std::invalid_argument("null result of WebCore::HTTPHeaderField::create");
+    return NKWebKit::WebCoreAbi::ReturnOptional(result, Create(name, value));
 }
 
 const String& APS5_VABI _ZNK7WebCore15HTTPHeaderField4nameEv(const HTTPHeaderField* self) {

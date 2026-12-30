@@ -1,0 +1,6 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [Page zoom below SDK version 5.00](../../../core/libs/prx/libSceNKWebKit/src/PageZoom.cpp) (libSceNKWebKit) - programs below 5.00 get an answer of a later WebKit. `WKPageSetPageZoomFactor` ignores a factor of 0 or less. In the source texts that Sony published for 3.00 and 4.00 the factor is taken; the text for 5.00 is the first with the later behaviour. Closes when: the factor follows the SDK version of the program.
+- [Commit of a load after an answer that ends the web process](../../../core/libs/prx/libSceNKWebKit/src/PageLoader.cpp) (libSceNKWebKit) - below 6.00 the commit of a load answers open questions about page contents, and such an answer can end the web process. Upstream then frees the main frame, still writes the commit to it and hands it to `didCommitLoadForFrame`, so a program that did not retain the frame gets freed memory; here the frame stays alive until the program has been told. With several open questions the others are answered in the order they were asked, upstream in hash table order. The rest matches a PC build of upstream 610.2.8. A new load inside such an answer was only read in the source text, because that build cannot start a second web process. Not compared with a console module. Closes when: compared with a console module.
