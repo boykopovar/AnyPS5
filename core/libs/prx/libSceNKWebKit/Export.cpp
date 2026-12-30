@@ -7727,10 +7727,6 @@ int APS5_VABI WKPageComputePagesForPrinting() {
 
 
 
-int APS5_VABI WKPageCopySessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageCountStringMatches() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7842,10 +7838,6 @@ int APS5_VABI WKPageRequestStorageAccessConfirmResultListenerCall() {
 }
 
 int APS5_VABI WKPageRestoreFromSessionState() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation() {
     NotImplemented_nid_no_patch(__func__);
 }
 

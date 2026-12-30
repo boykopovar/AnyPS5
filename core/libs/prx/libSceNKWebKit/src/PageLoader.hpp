@@ -86,6 +86,7 @@
 namespace NKWebKit {
 
 class BackForwardListItem;
+struct SessionHistory;
 class FirstError;
 class Page;
 
@@ -100,6 +101,8 @@ struct WebProcess {
     bool launched = false;
     std::atomic<bool> running = false;
     std::int32_t identifier = 0;
+    std::uint64_t objectIdentifier = 0;
+    std::uint64_t lastItemIdentifier = 0;
     Retained<Object> context;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
@@ -185,6 +188,7 @@ public:
     bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
     void LogBackNavigation(std::size_t delta);
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
+    void RestoreBackForwardList(SessionHistory history);
     void FocusMainFrame();
     void Close();
     void Terminate();
@@ -265,6 +269,7 @@ private:
     std::shared_ptr<WebProcess> replaceProcess(std::shared_ptr<WebProcess> next);
     void dispatchInOrder(std::function<void()> message);
     void runInOrder(std::function<void()> task);
+    void updateCanGoBackAndForward();
     std::function<void()> deliveryOf(Message message) const;
     void post(Message message);
     void dispatchToWebPage(std::function<void()> message);
