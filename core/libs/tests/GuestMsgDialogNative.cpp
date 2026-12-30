@@ -135,6 +135,14 @@ void CancelAndFallbacks() {
     Require(Faults([] { sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)); }, "sceMsgDialogGetResult") && errno == 71);
     Require(sceMsgDialogGetResult(nullptr) == kErrArgNull);
 
+    UserMessage missing{MsgDialog::ButtonTypeYesNoFocusNo, 0, nullptr};
+    UserParam missingParam(MsgDialog::ModeUserMsg, &missing);
+    Require(sceMsgDialogOpen(&missingParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdNo);
+    missing.buttonType = MsgDialog::ButtonTypeOkCancelFocusCancel;
+    Require(sceMsgDialogOpen(&missingParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0);
+
     ModalDialogSetPresenter_nid_postfix(false);
     UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};
     UserParam focusParam(MsgDialog::ModeUserMsg, &focusNo);

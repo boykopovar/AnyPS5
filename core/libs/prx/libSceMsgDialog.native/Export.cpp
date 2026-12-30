@@ -81,7 +81,7 @@ int APS5_VABI sceMsgDialogOpen(const void* param) {
     bool presented = MsgDialog::BuildRequest(parsed, request);
     request.owner = ModalDialogOwnerMsgDialog;
     presented = presented && ModalDialogOpen_nid_postfix(request);
-    g_choice = {parsed.buttonType, request.focus};
+    g_choice = {parsed.buttonType, MsgDialog::InitialFocus(parsed.buttonType)};
     g_presented = presented;
     g_status = presented ? COMMON_DIALOG_STATUS_RUNNING : COMMON_DIALOG_STATUS_FINISHED;
     return 0;

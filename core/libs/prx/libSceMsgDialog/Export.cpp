@@ -49,9 +49,7 @@ std::chrono::steady_clock::time_point g_openedAt;
 
 void Inspect(const MsgDialog::ParsedParam& parsed) {
     g_mode = parsed.mode;
-    g_choice = {parsed.buttonType};
-    if (!parsed.hasUserMessage) return;
-    if (parsed.buttonType == MsgDialog::ButtonTypeYesNoFocusNo || parsed.buttonType == MsgDialog::ButtonTypeOkCancelFocusCancel) g_choice.index = 1;
+    g_choice = {parsed.buttonType, MsgDialog::InitialFocus(parsed.buttonType)};
 }
 
 bool Present(const MsgDialog::ParsedParam& parsed) {

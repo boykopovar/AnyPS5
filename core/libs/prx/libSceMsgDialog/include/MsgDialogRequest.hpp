@@ -15,6 +15,10 @@ struct Choice {
     std::size_t index = 0;
 };
 
+inline std::size_t InitialFocus(int buttonType) {
+    return buttonType == ButtonTypeYesNoFocusNo || buttonType == ButtonTypeOkCancelFocusCancel ? 1 : 0;
+}
+
 inline bool BuildRequest(const ParsedParam& parsed, ModalDialogRequest& request) {
     if (parsed.mode != ModeUserMsg || !parsed.hasUserMessage || !parsed.hasText) return false;
     ModalDialogRequest built;
@@ -24,21 +28,13 @@ inline bool BuildRequest(const ParsedParam& parsed, ModalDialogRequest& request)
             built.cancel = 0;
             break;
         case ButtonTypeYesNo:
+        case ButtonTypeYesNoFocusNo:
             built.buttons = {u"Yes", u"No"};
             built.cancel = 1;
             break;
         case ButtonTypeOkCancel:
-            built.buttons = {u"OK", u"Cancel"};
-            built.cancel = 1;
-            break;
-        case ButtonTypeYesNoFocusNo:
-            built.buttons = {u"Yes", u"No"};
-            built.focus = 1;
-            built.cancel = 1;
-            break;
         case ButtonTypeOkCancelFocusCancel:
             built.buttons = {u"OK", u"Cancel"};
-            built.focus = 1;
             built.cancel = 1;
             break;
         case ButtonTypeTwoButtons:
@@ -49,6 +45,7 @@ inline bool BuildRequest(const ParsedParam& parsed, ModalDialogRequest& request)
         default:
             return false;
     }
+    built.focus = InitialFocus(parsed.buttonType);
     built.message = DecodeUtf8(parsed.text);
     request = std::move(built);
     return true;
