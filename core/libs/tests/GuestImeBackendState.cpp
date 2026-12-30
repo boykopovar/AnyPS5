@@ -369,6 +369,18 @@ void CheckStringCapacity() {
     Require(sceImeBackendGetConfirmString(text) == 0 && text[4] == 0 && text[5] == u'~');
 
     Require(sceImeBackendClose() == 0);
+
+    param.initialString = u"A\U0001F600B";
+    Require(sceImeBackendOpen(&param, nullptr) == 0);
+    for (int which : {0, 1}) {
+        for (char16_t& character : text) character = u'~';
+        Require(sceImeBackendGetString(which, text, 2) == 0);
+        Require(TextEquals(text, u"A") && text[2] == u'~');
+        Require(sceImeBackendGetString(which, text, 3) == 0);
+        Require(TextEquals(text, u"A\U0001F600") && text[4] == u'~');
+    }
+    Require(sceImeBackendGetConfirmString(text) == 0 && TextEquals(text, param.initialString));
+    Require(sceImeBackendClose() == 0);
 }
 
 }
