@@ -130,8 +130,56 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(len(graph["external"]), 1)
 
     def test_wait_log(self):
-        line = "[waits] | read x3 0.1s (avg 12.1 ms, max 30 ms, 2 timeouts, tid 8)"
-        self.assertEqual(subject.hotspots([line])[0]["timeouts"], 2)
+        lines = [
+            "[waits] | frequent x100 5s (avg 5 ms, max 5 ms, 2 timeouts, tid 8)",
+            "[waits] | slow x10 1s (avg 100 ms, max 100 ms, 1 timeouts, tid 9)",
+        ]
+        by_max = subject.hotspots(lines)
+        by_cumulative = subject.hotspots(lines, sort_by="cumulative")
+        self.assertEqual([row["site"] for row in by_max], ["slow", "frequent"])
+        self.assertEqual([row["site"] for row in by_cumulative], ["frequent", "slow"])
+        self.assertEqual(by_cumulative[0]["total_s"], 5)
+        self.assertEqual(by_cumulative[0]["avg_ms"], 5)
+        self.assertEqual(by_cumulative[0]["timeouts"], 2)
+
+    def test_wait_log_preserves_site_bars_and_isolates_malformed_records(self):
+        lines = [
+            "[waits] | read a|b.so+0x1 x3 0.1s (avg 12.1 ms, max 30 ms, "
+            "2 timeouts, tid 8) | ordinary x10 0.2s (avg 4 ms, max 40 ms, "
+            "1 timeouts, tid 9)",
+            "[waits] | broken x4 malformed | healthy x2 1s "
+            "(avg 10 ms, max 20 ms, 0 timeouts, tid 10)",
+        ]
+
+        rows = subject.hotspots(lines)
+
+        self.assertEqual([row["site"] for row in rows],
+                         ["ordinary", "read a|b.so+0x1", "healthy"])
+        self.assertEqual(rows[1]["calls"], 3)
+        self.assertEqual(rows[1]["timeouts"], 2)
+        self.assertEqual(rows[1]["last_tid"], 8)
+
+    def test_wait_log_cli_selects_cumulative_order(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            log = root / "waits.log"
+            log.write_text(
+                "[waits] | frequent x100 5s (avg 5 ms, max 5 ms, 2 timeouts, tid 8)\n"
+                "[waits] | slow x10 1s (avg 100 ms, max 100 ms, 1 timeouts, tid 9)\n",
+                encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, subject.__file__, str(trace), "--wait-log", str(log),
+                 "--wait-sort", "cumulative"],
+                capture_output=True, text=True, timeout=10)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["site"] for row in json.loads(result.stdout)["hotspots"]],
+                         ["frequent", "slow"])
 
     def test_wait_log_encodings_are_read_or_refused(self):
         import subprocess
@@ -149,7 +197,8 @@ class DependencyTests(unittest.TestCase):
                     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["hotspots"],
-                                     [dict(site="read", calls=3, max_ms=30, timeouts=2, last_tid=8)])
+                                     [dict(site="read", calls=3, total_s=0.1, avg_ms=12.1,
+                                           max_ms=30, timeouts=2, last_tid=8)])
             log.write_bytes(line.encode("utf-16"))
             result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=10)
             self.assertEqual(result.returncode, 2, result.stdout)
