@@ -167,7 +167,8 @@ struct HostLaunch {
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
     const char* recorded = std::getenv(MainExecutableVariable);
-    const std::filesystem::path main = recorded != nullptr && *recorded != '\0' ? std::filesystem::path(recorded) : own;
+    const bool hasMain = recorded != nullptr && *recorded != '\0';
+    const std::filesystem::path main = hasMain ? std::filesystem::path(recorded) : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
         launch.executable = main.string();
@@ -179,7 +180,7 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
         }
         launch.executable = target.string();
     }
-    if (setenv(MainExecutableVariable, own.c_str(), 0) != 0) {
+    if (!hasMain && setenv(MainExecutableVariable, own.c_str(), 1) != 0) {
         throw std::runtime_error(std::string("sceSystemServiceLoadExec: cannot set ") + MainExecutableVariable);
     }
     launch.arguments.push_back(launch.executable);
@@ -245,7 +246,7 @@ void CopyRunningTitleId(const std::string& caller, bool running, char* destinati
     if (!copied) throw std::runtime_error(caller + ": unwritable title ID buffer");
 }
 
-bool ReadTitleId(const char* titleId, std::string* value) {
+bool ReadTitleId(const char* titleId, std::string* value, const char* faultingCaller = nullptr) {
     if (titleId == nullptr) return false;
     const int savedErrno = errno;
     std::string local;
@@ -254,6 +255,7 @@ bool ReadTitleId(const char* titleId, std::string* value) {
         char byte = 0;
         if (!GuestCopyIn_nid_no_patch(&byte, titleId + index, sizeof(byte))) {
             errno = savedErrno;
+            if (faultingCaller != nullptr) GuestFault_nid_no_patch(faultingCaller);
             return false;
         }
         if (byte == '\0') {
@@ -269,7 +271,7 @@ bool ReadTitleId(const char* titleId, std::string* value) {
 
 int RunningAppId(const std::string& caller, const char* titleId) {
     std::string localTitle;
-    if (!ReadTitleId(titleId, &localTitle)) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
+    if (!ReadTitleId(titleId, &localTitle, caller.c_str())) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
     if (RunningTitleId() != localTitle) NotImplemented_nid_no_patch((caller + ": title other than the running title").c_str());
     return SYSTEM_SERVICE_RUNNING_APP_ID;
 }
@@ -323,6 +325,19 @@ int ListRunningBigApp(const std::string& caller, std::int32_t* appIds, std::uint
     GuestCopyOut_nid_no_patch(count, &one, sizeof(one));
     errno = savedErrno;
     return SYSTEM_SERVICE_OK;
+}
+
+constexpr std::uint32_t LocalProcessListCapacityLimit = 16;
+
+int ListLocalProcesses(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    if (statuses == nullptr || count == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (capacity > LocalProcessListCapacityLimit) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
+    const int savedErrno = errno;
+    const std::uint32_t none = 0;
+    const bool copied = GuestCopyOut_nid_no_patch(count, &none, sizeof(none));
+    errno = savedErrno;
+    return copied ? SYSTEM_SERVICE_OK : LNC_UTIL_ERROR_INVALID_ARGUMENT;
 }
 
 constexpr std::uint32_t GpuLoadEmulationModeOff = 0;
@@ -831,7 +846,7 @@ int APS5_VABI sceLncUtilGetAppId(const char* titleId) {
 
 int APS5_VABI sceLncUtilIsAppLaunched(const char* titleId, bool* launched) {
     std::string localTitle;
-    if (!ReadTitleId(titleId, &localTitle) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!ReadTitleId(titleId, &localTitle, __func__) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
  if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
  static_cast<void>(sceSystemServiceGetAppId(titleId));
  const bool localLaunched = true;
@@ -850,6 +865,14 @@ int APS5_VABI sceLncUtilGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t
 
 int APS5_VABI sceSystemServiceGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t capacity, std::uint32_t* count) {
  return sceLncUtilGetAppIdListOfBigApp(appIds, capacity, count);
+}
+
+int APS5_VABI sceLncUtilGetLocalProcessStatusList(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    return ListLocalProcesses(statuses, capacity, count);
+}
+
+int APS5_VABI sceSystemServiceGetLocalProcessStatusList(SystemServiceLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    return sceLncUtilGetLocalProcessStatusList(reinterpret_cast<LncLocalProcessStatus*>(statuses), capacity, count);
 }
 
 int APS5_VABI sceLncUtilGetAppCategoryType(std::int32_t appId, std::uint32_t* categoryType) {

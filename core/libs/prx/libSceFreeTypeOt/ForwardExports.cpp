@@ -426,16 +426,6 @@ int APS5_VABI FT_Sfnt_Table_InfoForward_nid_no_patch(FreeType::GuestFaceRec* fac
 }
 APS5_EXPORT("oiRP-fp3SN4", FT_Sfnt_Table_InfoForward_nid_no_patch);
 
-int APS5_VABI FT_Get_AdvanceForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t flags, std::int64_t* advance) {
-    return FT_Get_Advance_nid_postfix(face, glyphIndex, flags, advance);
-}
-APS5_EXPORT("dMSDtQsYuJM", FT_Get_AdvanceForward_nid_no_patch);
-
-int APS5_VABI FT_Get_AdvancesForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t start, std::uint32_t count, std::int32_t flags, std::int64_t* advances) {
-    return FT_Get_Advances_nid_postfix(face, start, count, flags, advances);
-}
-APS5_EXPORT("l55oKq6zmrA", FT_Get_AdvancesForward_nid_no_patch);
-
 int APS5_VABI FT_Stroker_NewForward_nid_no_patch(FreeType::GuestLibrary* library, void** stroker) {
     return FT_Stroker_New_nid_postfix(library, stroker);
 }

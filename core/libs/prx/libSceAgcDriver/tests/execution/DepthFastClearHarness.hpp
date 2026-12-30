@@ -43,6 +43,7 @@ struct Surface {
     std::uint8_t clearStencil = 0;
     std::uint32_t swizzle = 0;
     std::uint32_t vrsEncoding = 0;
+    std::optional<AgcDriver::Graphics::TextureTileMode> gcnTileMode;
 };
 
 struct DrawOptions {
@@ -53,6 +54,7 @@ struct DrawOptions {
     VkStencilOpState stencil{};
     float minDepth = 0.0f;
     float maxDepth = 1.0f;
+    std::optional<VkRect2D> scissor;
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
     AgcDriver::Graphics::DepthBiasUnits depthBiasUnits = AgcDriver::Graphics::DepthBiasUnits::Target;
@@ -115,12 +117,18 @@ inline Shaders Compile(AgcDriver::VulkanDevice& device, const void* vertices = T
     return shaders;
 }
 
-inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
-    std::fill(pixels.begin(), pixels.end(), std::byte{0});
-    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
+inline std::array<AgcDriver::Graphics::CompiledShader, 2> Stages(AgcDriver::VulkanDevice& device, const Shaders& compiled) {
+    return {{
         {ShaderStage::Vertex, &compiled.vertex, 0},
         {ShaderStage::Fragment, &compiled.pixel, PixelPushOffset(compiled.vertexPush, device.Target())}
     }};
+}
+
+inline AgcDriver::Pm4::DrawParameters DrawTriangles() {
+    return {0, static_cast<std::uint32_t>(Triangles().size()), 0, 1, 0, false};
+}
+
+inline AgcDriver::Graphics::State TargetState(const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
     state.color = {reinterpret_cast<std::uintptr_t>(pixels.data()), extent, VK_FORMAT_R8G8B8A8_UNORM, pixels.size(), 0xe4u};
@@ -129,6 +137,7 @@ inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compil
     state.depth = AgcDriver::Graphics::DepthTarget{surface.depth, surface.stencil, extent, surface.format, 1.0f, surface.clearStencil, surface.htile, surface.htileStencil};
     state.depth->firstSlice = surface.slice;
     state.depth->depthSwizzle = surface.swizzle;
+    state.depth->gcnTileMode = surface.gcnTileMode;
     state.depth->htileVrsEncoding = surface.vrsEncoding;
     state.depthTest = options.depthTest;
     state.depthWrite = options.depthWrite;
@@ -144,14 +153,18 @@ inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compil
     state.topology = options.topology;
     state.viewport = {0, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), options.minDepth, options.maxDepth};
     state.negativeOneToOne = false;
-    state.scissor = {{0, 0}, extent};
+    state.scissor = options.scissor.value_or(VkRect2D{{0, 0}, extent});
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {};
-    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangles().size()), 0, 1, 0, false};
-    device.Draw(state, draw, shaders);
+    return state;
+}
+
+inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
+    std::fill(pixels.begin(), pixels.end(), std::byte{0});
+    device.Draw(TargetState(surface, options, extent, pixels), DrawTriangles(), Stages(device, compiled));
     device.WaitIdle();
     std::uint32_t covered = 0;
     for (std::size_t pixel = 0; pixel < pixels.size() / 4u; ++pixel) {

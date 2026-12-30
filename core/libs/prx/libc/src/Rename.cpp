@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #endif
 #ifdef _WIN32
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <cstddef>
 #include <cstring>
@@ -40,7 +41,7 @@ static bool IsWindowsLink(const std::filesystem::path&) {
 }
 #endif
 
-std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination, [[maybe_unused]] bool replacesExisting) {
+static std::error_code RenameOnce(const std::filesystem::path& source, const std::filesystem::path& destination, [[maybe_unused]] bool replacesExisting) {
     namespace fs = std::filesystem;
     std::error_code error;
 #ifdef _WIN32
@@ -79,7 +80,8 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     if (error) return error;
     const auto verbatimDest = NativeVerbatimPath_nid_no_patch(destination, error);
     if (error) return error;
-    fs::rename(verbatimSource, verbatimDest, error);
+    if (!MoveFileExW(verbatimSource.c_str(), verbatimDest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     return error;
 #else
     fs::rename(source, destination, error);
@@ -101,6 +103,30 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
 #endif
     if (error == std::errc::file_exists) return std::make_error_code(std::errc::directory_not_empty);
     return error;
+#endif
+}
+
+#ifdef _WIN32
+static bool RegularFile(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
+    const auto attributes = GetFileAttributesW((error ? path : verbatim).c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+
+static bool FileHeld(const std::error_code& error, const std::filesystem::path& source, const std::filesystem::path& destination) {
+    if (error.category() != std::system_category()) return false;
+    if (error.value() == ERROR_SHARING_VIOLATION) return true;
+    return error.value() == ERROR_ACCESS_DENIED && RegularFile(source) && RegularFile(destination);
+}
+#endif
+
+std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination, bool replacesExisting) {
+#ifdef _WIN32
+    return File::RetryWhileHeld([&] { return RenameOnce(source, destination, replacesExisting); },
+        [&](const std::error_code& error) { return FileHeld(error, source, destination); });
+#else
+    return RenameOnce(source, destination, replacesExisting);
 #endif
 }
 
@@ -199,6 +225,7 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
 #ifdef _WIN32
+    if (destinationExists && IsOtherHardLink_nid_no_patch(actualSource, checkedDest)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
         if (!fs::is_empty(checkedDest, error)) {

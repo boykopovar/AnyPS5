@@ -195,8 +195,8 @@ static_assert(offsetof(X509Extension, object) == 0);
 static_assert(offsetof(X509Extension, critical) == 8);
 static_assert(offsetof(X509Extension, value) == 16);
 
-int writeFormatted(LibreSsl::Bio* bio, const char* data, int length) {
-    return LibreSslBioWrite_nid_no_patch(bio, data, length);
+void writeFormatted(LibreSsl::Bio* bio, const char* data, int length) {
+    LibreSslBioWrite_nid_no_patch(bio, data, length);
 }
 
 } // namespace
@@ -224,20 +224,19 @@ int APS5_VABI BIO_printf_nid_postfix(LibreSsl::Bio* bio, const char* format, ...
 #else
     va_end(arguments);
 #endif
-    int result = -1;
     if (length >= 0 && static_cast<std::size_t>(length) < small.size()) {
-        result = writeFormatted(bio, small.data(), length);
+        writeFormatted(bio, small.data(), length);
     } else if (length >= 0) {
         std::vector<char> large(static_cast<std::size_t>(length) + 1);
         vsnprintf_nid_postfix(large.data(), large.size(), format, reinterpret_cast<VaList*>(again));
-        result = writeFormatted(bio, large.data(), length);
+        writeFormatted(bio, large.data(), length);
     }
 #ifdef _WIN32
     __builtin_sysv_va_end(again);
 #else
     va_end(again);
 #endif
-    return result;
+    return length < 0 ? -1 : length;
 }
 
 int APS5_VABI BIO_write_nid_postfix(LibreSsl::Bio* bio, const void* source, int size) {
@@ -495,7 +494,10 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
 }
 
 LibreSslStack* APS5_VABI SSL_get_peer_cert_chain_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl || !ssl->session) return nullptr;
+    if (!ssl) return nullptr;
+    LibreSslSession* session = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&session, &ssl->session, sizeof(session))) GuestFault_nid_no_patch(__func__);
+    if (!session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -634,19 +636,33 @@ void* APS5_VABI d2i_PKCS12_bio_nid_postfix(LibreSsl::Bio* bio, void** output) {
     constexpr int HeaderSize = 8;
     char header[HeaderSize]{};
     int count = 0;
-    if (!bio || !bio->method || !bio->method->read) {
+    const char* const function = __func__;
+    const auto readField = [function]<typename TValue>(const TValue* source) {
+        TValue value{};
+        if (!source || !GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) GuestFault_nid_no_patch(function);
+        return value;
+    };
+    const LibreSsl::BioMethod* method = bio ? readField(&bio->method) : nullptr;
+    auto read = method ? readField(&method->read) : nullptr;
+    if (!bio || !method || !read) {
         LibreSslPutError_nid_no_patch(32, 0xfff, 121, __FILE__, __LINE__);
         count = -2;
     } else {
-        const auto callback = bio->callback;
+        const auto callback = readField(&bio->callback);
         count = callback ? static_cast<int>(callback(bio, 2, header, HeaderSize, 0, 1)) : 1;
         if (count > 0) {
-            if (!bio->initialized) {
+            if (!readField(&bio->initialized)) {
                 LibreSslPutError_nid_no_patch(32, 0xfff, 120, __FILE__, __LINE__);
                 count = -2;
             } else {
-                count = bio->method->read(bio, header, HeaderSize);
-                if (count > 0) bio->bytesRead += static_cast<std::uint64_t>(count);
+                method = readField(&bio->method);
+                read = method ? readField(&method->read) : nullptr;
+                if (!read) GuestFault_nid_no_patch(function);
+                count = read(bio, header, HeaderSize);
+                if (count > 0) {
+                    const std::uint64_t nextBytesRead = readField(&bio->bytesRead) + static_cast<std::uint64_t>(count);
+                    if (!GuestCopyOut_nid_no_patch(&bio->bytesRead, &nextBytesRead, sizeof(nextBytesRead))) GuestFault_nid_no_patch(function);
+                }
                 if (callback) count = static_cast<int>(callback(bio, 0x82, header, HeaderSize, 0, count));
             }
         }

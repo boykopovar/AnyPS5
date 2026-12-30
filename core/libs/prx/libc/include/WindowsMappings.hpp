@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -47,12 +48,21 @@ public:
         return queries.load(std::memory_order_relaxed);
     }
 
+    static std::uint64_t KnownZeroLocks() {
+        return knownZeroLocks.load(std::memory_order_relaxed);
+    }
+
     bool ResidentRunHasNoAccess(std::uintptr_t address) {
         std::lock_guard lock(mutex);
         const auto next = residentRuns.upper_bound(address);
         if (next == residentRuns.begin()) return false;
         const auto run = std::prev(next);
         return address < run->second.end && run->second.hasNoAccess;
+    }
+
+    void UseLargeZeroViews(bool use) {
+        std::lock_guard lock(mutex);
+        largeZeroViews = use;
     }
 #endif
 
@@ -132,14 +142,17 @@ public:
 
     void MapZero(void* address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
+        if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(zeroViewBytes), nullptr)) == nullptr) fail("create the read-only zero guest pages");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         const auto end = start + bytes;
         reset(start, bytes);
-        for (auto cursor = start; cursor < end; cursor += pageBytes) {
-            if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
-            if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
-            remember(zeroViews, cursor, cursor + pageBytes);
+        const auto largest = largeZeroViews ? zeroViewBytes : pageBytes;
+        for (auto cursor = start; cursor < end;) {
+            const auto size = std::min(end - cursor, largest - cursor % largest);
+            if (size != end - cursor && !VirtualFree(reinterpret_cast<void*>(cursor), size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest view");
+            mapZeroView(cursor, size);
+            remember(zeroViews, cursor, cursor + size);
+            cursor += size;
         }
     }
 
@@ -363,6 +376,7 @@ public:
     }
 
     bool HandleWrite(std::uintptr_t address) {
+        if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
         const auto base = address & ~(pageBytes - 1);
         const auto found = views.find(base);
@@ -396,10 +410,22 @@ public:
     }
 
     bool HandleRead(std::uintptr_t address) {
+        if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
-        if (!views.contains(address & ~(pageBytes - 1))) return false;
-        const auto memory = query(address);
-        return memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+        if (!views.contains(address & ~(pageBytes - 1)) && rangeEnd(zeroViews, address) == 0) return false;
+        return readable(query(address));
+    }
+
+    MEMORY_BASIC_INFORMATION QuerySettled(std::uintptr_t address) {
+        std::lock_guard lock(mutex);
+        return query(address);
+    }
+
+    bool ReadSettled(std::uintptr_t source, void* destination, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (!readable(query(source))) return false;
+        SIZE_T copied = 0;
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(source), destination, bytes, &copied) != 0 && copied == bytes;
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
@@ -732,6 +758,9 @@ public:
             const auto chunk = cursor & ~(chunkBytes - 1);
             const auto chunkEnd = std::min(end, chunk + chunkBytes);
             std::unique_lock lock(mutex);
+#ifdef APS5_COUNT_MAPPING_QUERIES
+            knownZeroLocks.fetch_add(1, std::memory_order_relaxed);
+#endif
             if (zeroPages.empty()) break;
             if (zeroPages.find(chunk) == zeroPages.end()) {
                 cursor = chunkEnd;
@@ -1211,25 +1240,31 @@ private:
         void lock() {
             if (pthread) fallback.lock();
             else AcquireSRWLockExclusive(&native);
+            owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
         }
         bool try_lock() {
-            return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
+            if (!(pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0)) return false;
+            owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            return true;
         }
         void unlock() {
             if (replaced) {
                 replaced = false;
                 replacements.fetch_add(1, std::memory_order_release);
             }
+            owner.store(0, std::memory_order_relaxed);
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
         void Replace() noexcept { replaced = true; }
         std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
+        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
         std::atomic<std::uint64_t> replacements{0};
+        std::atomic<DWORD> owner{0};
         bool replaced = false;
         bool pthread;
     };
@@ -1379,12 +1414,13 @@ private:
         while (start < end) {
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
+            auto* const shared = sharedZeroBits(chunk);
             auto& bits = zeroPages[chunk];
             for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
                 const auto mask = std::uint64_t{1} << (bit & 63);
                 if ((bits[bit >> 6] & mask) != 0) continue;
                 bits[bit >> 6] |= mask;
-                zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_add(1, std::memory_order_release);
+                if (shared != nullptr) (*shared)[bit >> 6].fetch_or(mask, std::memory_order_release);
             }
             start = stop;
         }
@@ -1392,22 +1428,27 @@ private:
     }
 
     void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
+        auto* const shared = knownZeroBits(chunk);
         for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) {
             const auto mask = std::uint64_t{1} << (bit & 63);
             if ((bits[bit >> 6] & mask) == 0) continue;
             bits[bit >> 6] &= ~mask;
-            zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_sub(1, std::memory_order_release);
+            if (shared != nullptr) (*shared)[bit >> 6].fetch_and(~mask, std::memory_order_release);
         }
     }
 
-    static std::size_t zeroFilterSlot(std::uintptr_t page) {
-        return (page >> 12) & (zeroFilterSlots - 1);
-    }
-
     bool maybeZero(std::uintptr_t start, std::uintptr_t end) const {
-        for (auto page = start & ~std::uintptr_t{4095}; page < end; page += 4096) {
-            if (zeroFilter[zeroFilterSlot(page)].load(std::memory_order_acquire) != 0) return true;
-            if (page > UINTPTR_MAX - 4096) break;
+        for (auto cursor = start & ~std::uintptr_t{4095}; cursor < end;) {
+            const auto chunk = cursor & ~(chunkBytes - 1);
+            if (chunk / zeroRegionBytes >= zeroRegions.size()) return true;
+            const auto stop = std::min(end, chunk + chunkBytes);
+            if (const auto* const bits = knownZeroBits(chunk)) {
+                for (auto page = cursor; page < stop; page += 4096) {
+                    const auto bit = (page - chunk) >> 12;
+                    if (((*bits)[bit >> 6].load(std::memory_order_acquire) >> (bit & 63) & 1) != 0) return true;
+                }
+            }
+            cursor = stop;
         }
         return false;
     }
@@ -1714,6 +1755,36 @@ private:
     static constexpr std::size_t subpages = pageBytes / subpageBytes;
     static constexpr std::uint8_t allSubpages = (1u << subpages) - 1;
     static constexpr std::size_t chunkBytes = 0x200000;
+    static constexpr std::size_t zeroRegionBytes = std::size_t{1} << 34;
+    static constexpr std::size_t addressBytes = std::size_t{1} << 47;
+    using ZeroBits = std::array<std::atomic<std::uint64_t>, chunkBytes / 4096 / 64>;
+    using ZeroRegion = std::array<std::atomic<ZeroBits*>, zeroRegionBytes / chunkBytes>;
+
+    ZeroBits* knownZeroBits(std::uintptr_t chunk) const {
+        const auto region = chunk / zeroRegionBytes;
+        if (region >= zeroRegions.size()) return nullptr;
+        const auto* const chunks = zeroRegions[region].load(std::memory_order_acquire);
+        return chunks != nullptr ? (*chunks)[chunk % zeroRegionBytes / chunkBytes].load(std::memory_order_acquire) : nullptr;
+    }
+
+    ZeroBits* sharedZeroBits(std::uintptr_t chunk) {
+        const auto region = chunk / zeroRegionBytes;
+        if (region >= zeroRegions.size()) return nullptr;
+        auto* chunks = zeroRegions[region].load(std::memory_order_relaxed);
+        if (chunks == nullptr) {
+            chunks = &zeroRegionStorage.emplace_back();
+            zeroRegions[region].store(chunks, std::memory_order_release);
+        }
+        auto& slot = (*chunks)[chunk % zeroRegionBytes / chunkBytes];
+        auto* bits = slot.load(std::memory_order_relaxed);
+        if (bits == nullptr) {
+            bits = &zeroBitsStorage.emplace_back();
+            slot.store(bits, std::memory_order_release);
+        }
+        return bits;
+    }
+
+    static constexpr std::size_t zeroViewBytes = 0x200000;
     struct SharedPage {
         std::array<std::uint64_t, subpages> generation = [] {
             std::array<std::uint64_t, subpages> initial{};
@@ -1927,6 +1998,50 @@ private:
         if (!map(section, GetCurrentProcess(), reinterpret_cast<void*>(base), offset, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0)) fail("map a run of shared guest pages");
     }
 
+    void mapZeroView(std::uintptr_t base, std::size_t bytes) {
+        if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(base), 0, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map a read-only zero guest view");
+    }
+
+    struct ViewPart {
+        std::uintptr_t base;
+        std::uintptr_t end;
+        DWORD protection;
+        bool committed;
+    };
+
+    static std::vector<ViewPart> viewParts(std::uintptr_t start) {
+        std::vector<ViewPart> parts;
+        for (auto cursor = start;;) {
+            const auto part = query(cursor);
+            if (reinterpret_cast<std::uintptr_t>(part.AllocationBase) != start) return parts;
+            const auto end = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
+            parts.push_back({cursor, end, part.Protect, part.State == MEM_COMMIT});
+            cursor = end;
+        }
+    }
+
+    static void protectSplitView(const std::vector<ViewPart>& parts, std::uintptr_t at) {
+        for (const auto& part : parts) {
+            if (!part.committed) continue;
+            for (const auto [from, to] : {std::pair{part.base, std::min(part.end, at)}, std::pair{std::max(part.base, at), part.end}}) {
+                DWORD previous;
+                if (from < to && !VirtualProtect(reinterpret_cast<void*>(from), to - from, part.protection, &previous)) fail("protect a split run of shared guest pages");
+            }
+        }
+    }
+
+    void breakZeroView(std::uintptr_t at) {
+        if (rangeEnd(zeroViews, at) == 0) return;
+        const auto start = reinterpret_cast<std::uintptr_t>(query(at).AllocationBase);
+        if (start == at) return;
+        const auto parts = viewParts(start);
+        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(start), MEM_PRESERVE_PLACEHOLDER)) fail("unmap a read-only zero guest view to split it");
+        if (!VirtualFree(reinterpret_cast<void*>(start), at - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder of a read-only zero guest view");
+        mapZeroView(start, at - start);
+        mapZeroView(at, parts.back().end - at);
+        protectSplitView(parts, at);
+    }
+
     void breakView(std::uintptr_t at) {
         const auto memory = query(at);
         if (memory.State == MEM_FREE || memory.Type != MEM_MAPPED) return;
@@ -1934,21 +2049,8 @@ private:
         if (start == at) return;
         const auto first = views.find(start);
         if (first == views.end()) return;
-        struct Part {
-            std::uintptr_t base;
-            std::uintptr_t end;
-            DWORD protection;
-            bool committed;
-        };
-        std::vector<Part> parts;
-        auto stop = start;
-        for (;;) {
-            const auto part = query(stop);
-            if (part.AllocationBase != memory.AllocationBase) break;
-            const auto partEnd = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
-            parts.push_back({stop, partEnd, part.Protect, part.State == MEM_COMMIT});
-            stop = partEnd;
-        }
+        const auto parts = viewParts(start);
+        const auto stop = parts.back().end;
         const auto section = first->second.section;
         const auto offset = first->second.offset;
         std::vector<unsigned char> saved;
@@ -1962,13 +2064,7 @@ private:
         split(start, at - start);
         mapRun(start, at - start, section->handle, offset);
         mapRun(at, stop - at, section->handle, offset + (at - start));
-        for (const auto& part : parts) {
-            if (!part.committed) continue;
-            for (const auto [from, to] : {std::pair{part.base, std::min(part.end, at)}, std::pair{std::max(part.base, at), part.end}}) {
-                DWORD previous;
-                if (from < to && !VirtualProtect(reinterpret_cast<void*>(from), to - from, part.protection, &previous)) fail("protect a split run of shared guest pages");
-            }
-        }
+        protectSplitView(parts, at);
         const auto* before = saved.data();
         for (auto it = views.lower_bound(start); it != views.end() && it->first < stop; ++it) {
             std::uint8_t written = 0;
@@ -2223,6 +2319,11 @@ private:
     static bool writable(DWORD protection) {
         return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE;
     }
+    static bool readable(const MEMORY_BASIC_INFORMATION& memory) {
+        const auto protection = memory.Protect & 0xffu;
+        return memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 &&
+            (protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
+    }
     using AllocateFunction = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     using MapFunction = PVOID (WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     using UnmapFunction = BOOL (WINAPI*)(HANDLE, PVOID, ULONG);
@@ -2276,6 +2377,8 @@ private:
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        breakZeroView(address);
+        breakZeroView(end);
         forget(zeroViews, address, end);
         forgetClean(address, end);
         forgetArmed(address, end);
@@ -2394,8 +2497,9 @@ private:
 #endif
     Ranges freshRanges;
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
-    static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
-    std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
+    std::array<std::atomic<ZeroRegion*>, addressBytes / zeroRegionBytes> zeroRegions{};
+    std::deque<ZeroRegion> zeroRegionStorage;
+    std::deque<ZeroBits> zeroBitsStorage;
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
 
@@ -2416,9 +2520,11 @@ private:
     std::map<std::uintptr_t, std::size_t> splitAliases;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
+    bool largeZeroViews = std::getenv("APS5_NO_LARGE_ZERO_VIEWS") == nullptr;
     std::atomic<std::uint64_t> aliasSerial{1};
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
+    static inline std::atomic<std::uint64_t> knownZeroLocks{0};
 #endif
     Lock mutex;
     HANDLE zeroSection = nullptr;

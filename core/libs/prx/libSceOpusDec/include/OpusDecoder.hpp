@@ -84,10 +84,8 @@ public:
         if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
         if (channels != 1 && channels != 2) return error(3);
         std::uint32_t contextId = 0;
-        if (!celtOnly) {
-            if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof(contextId))) fail("unreadable context");
-            context = &contextId;
-        }
+        if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof(contextId))) fail("unreadable context");
+        context = &contextId;
         std::lock_guard lock(mutex);
         if (!contexts.contains(*context)) fail("unknown context");
         if (decoders.contains(state)) fail("state already owns a decoder");

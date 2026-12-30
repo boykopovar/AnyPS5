@@ -23,6 +23,7 @@ struct FakeDevice {
     bool stores = true;
     bool anisotropy = true;
     bool bc = true;
+    bool independentBlend = true;
     bool placed = true;
     bool resizableBar = false;
     VkDeviceSize importAlignment = 4096;
@@ -64,6 +65,7 @@ void VKAPI_CALL Features2(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features)
     features->features.fragmentStoresAndAtomics = device.stores ? VK_TRUE : VK_FALSE;
     features->features.samplerAnisotropy = device.anisotropy ? VK_TRUE : VK_FALSE;
     features->features.textureCompressionBC = device.bc ? VK_TRUE : VK_FALSE;
+    features->features.independentBlend = device.independentBlend ? VK_TRUE : VK_FALSE;
     if (auto* bytes = Find<VkPhysicalDevice8BitStorageFeatures>(features->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES))
         bytes->storageBuffer8BitAccess = device.bytes ? VK_TRUE : VK_FALSE;
     if (auto* address = Find<VkPhysicalDeviceBufferDeviceAddressFeatures>(features->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES))
@@ -226,10 +228,12 @@ void MissingExtensionsAreFound() {
     const auto missing = AgcDriver::MissingRequirements(gpu);
     std::vector<std::string> names;
     for (const auto& item : missing) names.push_back(item.name);
-    const std::vector<std::string> expected{VK_KHR_8BIT_STORAGE_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, "bufferDeviceAddress", "storageBuffer8BitAccess"};
+    const std::vector<std::string> expected{VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, "bufferDeviceAddress"};
     Check(names == expected, "the missing extensions and the features that depend on them were not found");
     const auto message = AgcDriver::DescribeMissingRequirements(gpu);
-    Check(message.find("Fake GPU 9000") != std::string::npos && message.find("VK_KHR_8bit_storage (extension)") != std::string::npos, "the message does not name the GPU and the missing extension");
+    Check(message.find("Fake GPU 9000") != std::string::npos && message.find("VK_KHR_buffer_device_address (extension)") != std::string::npos, "the message does not name the GPU and the missing extension");
+    const auto* bytes = Find(gpu, VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+    Check(bytes != nullptr && !bytes->required && !bytes->present, "the absent 8-bit storage extension is not listed as optional and missing");
 }
 
 void MissingFeaturesAreFound() {
@@ -246,11 +250,12 @@ void MissingFeaturesAreFound() {
     device = {};
     device.stores = false;
     device.bc = false;
+    device.independentBlend = false;
     device.bytes = false;
     device.address = false;
     names.clear();
     for (const auto& item : AgcDriver::MissingRequirements(AgcDriver::CollectHostGpuFacts(Query(extensions)))) names.push_back(item.name);
-    const std::vector<std::string> second{"bufferDeviceAddress", "fragmentStoresAndAtomics", "storageBuffer8BitAccess", "textureCompressionBC", "vertexPipelineStoresAndAtomics"};
+    const std::vector<std::string> second{"bufferDeviceAddress", "fragmentStoresAndAtomics", "independentBlend", "textureCompressionBC", "vertexPipelineStoresAndAtomics"};
     Check(names == second, "the second set of unsupported features was not found");
 }
 

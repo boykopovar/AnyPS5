@@ -161,9 +161,13 @@ void RunColorTargetLayoutTests() {
     const std::span guest(reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(storage.data()) + 0xffffu) & ~std::uintptr_t{0xffffu}), 65536);
     std::fill(guest.begin(), guest.end(), std::byte{0x6b});
     ColorTarget target{reinterpret_cast<std::uintptr_t>(guest.data()), {2, 2}, VK_FORMAT_R8G8B8A8_UNORM, guest.size(), 0xe4, ColorTileMode::RenderTarget};
+    const auto store = [&target](std::span<const std::byte> texels) {
+        std::vector<std::byte> before(texels.size());
+        WriteColorTarget(target, texels, ReadColorTarget(target, before));
+    };
     std::array<std::byte, 16> pixels{};
     pixels.fill(std::byte{0x32});
-    WriteColorTarget(target, pixels);
+    store(pixels);
     Require(guest[0] == std::byte{0x32} && guest[16] == std::byte{0x32} && guest[8] == std::byte{0x6b}, "guest transfer layout or padding preservation failed");
     std::array<std::byte, 16> readback{};
     ReadColorTarget(target, readback);
@@ -172,10 +176,20 @@ void RunColorTargetLayoutTests() {
     std::array<std::byte, 512> linearPixels{};
     for (std::size_t i = 0; i < linearPixels.size(); ++i) linearPixels[i] = static_cast<std::byte>(i & 255u);
     target = {reinterpret_cast<std::uintptr_t>(guest.data()), {64, 2}, VK_FORMAT_R8G8B8A8_UNORM, linearLayout.Bytes(), 0xe4, ColorTileMode::Linear};
-    WriteColorTarget(target, linearPixels);
+    store(linearPixels);
     std::array<std::byte, 512> linearReadback{};
     ReadColorTarget(target, linearReadback);
     Require(linearReadback == linearPixels && guest[512] == std::byte{0x6b}, "linear guest color transfer changed");
+    const auto keepsLaterStore = [&](std::span<std::byte> texels) {
+        const auto before = ReadColorTarget(target, texels);
+        const auto last = ColorTargetLayout(target.extent.width, target.extent.height, target.tileMode, target.elementBytes, target.pipeBankXor).Offset(target.extent.width - 1u, target.extent.height - 1u);
+        guest[last] = std::byte{0x77};
+        texels[0] = std::byte{0x78};
+        WriteColorTarget(target, texels, before);
+        ReadColorTarget(target, texels);
+        return guest[last] == std::byte{0x77} && texels[0] == std::byte{0x78};
+    };
+    Require(keepsLaterStore(linearReadback), "a linear color target's store overwrote a texel the CPU stored after the read");
 
     const ColorTargetLayout plainLayout(256, 70, ColorTileMode::RenderTarget, 4);
     const ColorTargetLayout xorLayout(256, 70, ColorTileMode::RenderTarget, 4, 0x5600);
@@ -198,11 +212,12 @@ void RunColorTargetLayoutTests() {
     std::fill(guest.begin(), guest.end(), std::byte{0x6b});
     target = {reinterpret_cast<std::uintptr_t>(guest.data()), {2, 2}, VK_FORMAT_R8G8B8A8_UNORM, guest.size(), 0xe4, ColorTileMode::RenderTarget};
     target.pipeBankXor = 0x3200;
-    WriteColorTarget(target, pixels);
+    store(pixels);
     Require(guest[0x3200] == std::byte{0x32} && guest[0x3210] == std::byte{0x32} && guest[0] == std::byte{0x6b} && guest[16] == std::byte{0x6b}, "a color target with a pipe/bank XOR was written at the unswizzled offsets");
     readback.fill(std::byte{0});
     ReadColorTarget(target, readback);
     Require(readback == pixels, "guest color transfer round trip with a pipe/bank XOR failed");
+    Require(keepsLaterStore(readback), "a tiled color target's store overwrote a texel the CPU stored after the read");
 
     for (const auto mode : {ColorTileMode::S4KBX, ColorTileMode::D4KBX}) {
         const auto* equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(mode), 4u);
@@ -212,10 +227,10 @@ void RunColorTargetLayoutTests() {
             for (std::uint32_t bit = 0; bit < 16u; ++bit) offset |= static_cast<std::size_t>(std::popcount((x & equation->bits[bit] & 0xfffu) ^ ((y << 12u) & equation->bits[bit] & 0xfff000u)) & 1) << bit;
             return offset;
         };
-        const ColorTargetLayout xor4Kb(40, 20, mode, 4, 0xa00);
-        Require(xor4Kb.Alignment() == 4096u && xor4Kb.Bytes() == 64u * 32u * 4u && xor4Kb.BlocksPerRow() == 2u, "the 4 KiB XOR color layout has the wrong block geometry");
-        for (const auto& [x, y] : {std::pair{0u, 0u}, std::pair{1u, 0u}, std::pair{0u, 1u}, std::pair{31u, 19u}, std::pair{32u, 0u}, std::pair{39u, 19u}}) {
-            Require(xor4Kb.Offset(x, y) == (x / 32u) * 4096u + (expected(x % 32u, y) ^ 0xa00u), "a 4 KiB XOR color offset does not follow its swizzle equation and pipe/bank XOR");
+        const ColorTargetLayout xor4Kb(40, 40, mode, 4, 0xa00);
+        Require(xor4Kb.Alignment() == 4096u && xor4Kb.Bytes() == 64u * 64u * 4u && xor4Kb.BlocksPerRow() == 2u, "the 4 KiB XOR color layout has the wrong block geometry");
+        for (const auto& [x, y] : {std::pair{0u, 0u}, std::pair{1u, 0u}, std::pair{0u, 1u}, std::pair{31u, 19u}, std::pair{32u, 0u}, std::pair{39u, 19u}, std::pair{0u, 32u}, std::pair{39u, 39u}}) {
+            Require(xor4Kb.Offset(x, y) == (y / 32u * 2u + x / 32u) * 4096u + (expected(x, y) ^ 0xa00u), "a 4 KiB XOR color offset does not follow its swizzle equation and pipe/bank XOR");
         }
         std::vector<std::byte> source(xor4Kb.LinearBytes());
         for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::byte>((i * 13u) & 255u);
@@ -224,7 +239,7 @@ void RunColorTargetLayoutTests() {
         xor4Kb.Tile(source, tiled4Kb);
         xor4Kb.Detile(tiled4Kb, back);
         Require(back == source, "4 KiB XOR color tiling round trip lost pixels");
-        reject([mode] { static_cast<void>(ColorTargetLayout(40, 20, mode, 4, 0x1000)); });
+        reject([mode] { static_cast<void>(ColorTargetLayout(40, 40, mode, 4, 0x1000)); });
     }
 
     Require(DecodeColorTileMode(0x0dc68000u) == ColorTileMode::D64KBX, "the observed SW_64KB_D_X color descriptor was rejected");
@@ -277,7 +292,7 @@ void RunColorTargetLayoutTests() {
     std::fill(guest.begin(), guest.end(), std::byte{0x6b});
     target = {reinterpret_cast<std::uintptr_t>(guest.data()), {2, 2}, VK_FORMAT_R8G8B8A8_UNORM, guest.size(), 0xe4, ColorTileMode::D64KBX};
     target.pipeBankXor = 0x0200;
-    WriteColorTarget(target, pixels);
+    store(pixels);
     readback.fill(std::byte{0});
     ReadColorTarget(target, readback);
     Require(readback == pixels && guest[0] == std::byte{0x6b}, "display XOR guest color transfer lost pixels or wrote the untagged block origin");

@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HEADER = ROOT / "core/shader/recompiler/tests/DecoderLlvmReference.hpp"
 OPCODES = ROOT / "core/shader/recompiler/RdnaDecoder/include/RdnaDecoder/RdnaOpcode.hpp"
 TARGET = ("-triple=amdgcn", "-mcpu=gfx1013", "-mattr=+wavefrontsize32,-wavefrontsize64")
-ENTRY = re.compile(r'^    \{Op::(\w+), \d+u, \{([^}]*)\}, "((?:\\.|[^"\\])*)"(?:, "([^"]*)")?\},$', re.M)
+ENTRY = re.compile(r'\{Op::(\w+), \d+u, \{([^}]*)\}, "((?:\\.|[^"\\])*)"(?:, "([^"]*)")?\},')
 SOURCE = re.compile(r'Source = "([^"]*)"')
 RENAMED = {
     "image_sample_lz": "ImageSample",
@@ -51,7 +51,24 @@ def opcode_name(mnemonic, names):
 
 
 def parse(text):
-    return [(op, tuple(int(word.strip(" u"), 16) for word in words.split(",")), line.replace('\\"', '"'), ignored) for op, words, line, ignored in ENTRY.findall(text)]
+    head, start, rest = text.partition("LlvmReadings[] = {\n")
+    body, end, _ = rest.partition("};\n")
+    if not start or not end:
+        raise TableError("cannot locate LlvmReadings initializer")
+    entries = []
+    for number, row in enumerate(body.splitlines(), head.count("\n") + 2):
+        if not row.strip():
+            continue
+        match = ENTRY.fullmatch(row.strip())
+        if not match:
+            raise TableError(f"invalid LlvmReadings entry on line {number}")
+        op, words, line, ignored = match.groups("")
+        try:
+            encoded = tuple(int(word.strip(" u"), 16) for word in words.split(","))
+        except ValueError as error:
+            raise TableError(f"invalid LlvmReadings word on line {number}") from error
+        entries.append((op, encoded, line.replace('\\"', '"'), ignored))
+    return entries
 
 
 def render(text, source, entries):
@@ -96,6 +113,15 @@ def encode(texts, run):
 
 
 def regenerate(text, names, source, run, added=()):
+    annotations = {}
+    for match in ENTRY.finditer(text):
+        instruction = match.group(3).replace('\\"', '"')
+        annotation = match.group(4) or ""
+        line_number = text.count("\n", 0, match.start()) + 1
+        previous = annotations.get(instruction)
+        if previous is not None and previous[0] != annotation:
+            raise TableError(f"conflicting ignored fields for '{instruction}' on lines {previous[1]} and {line_number}")
+        annotations[instruction] = (annotation, line_number)
     ignored = {line: words for _, _, line, words in parse(text)}
     texts = sorted({*ignored, *added}, key=lambda line: (line.split(" ")[0], line))
     return render(text, source, [(opcode_name(line.split(" ")[0], names), words, line, ignored.get(line, "")) for line, words in zip(texts, encode(texts, run))])
