@@ -194,8 +194,12 @@ void CheckMixedDialog() {
     nowUs = origin + 550000;
     PadData samples[8]{};
     const int count = Pad::Read(samples, 8);
+    if (count != 4 || samples[count - 1].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "expected three command edges followed by a fresh scripted Cross\n");
+    }
     bool circle = false;
-    for (int index = 0; index < count; ++index) {
+    for (int index = 0; index + 1 < count; ++index) {
         circle |= (samples[index].buttons & Circle) != 0;
         if (samples[index].buttons & Cross) {
             ++failures;

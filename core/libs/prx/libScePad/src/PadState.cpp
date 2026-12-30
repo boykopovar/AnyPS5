@@ -33,6 +33,7 @@ namespace {
     std::uint64_t scriptTimestamp = 0;
     std::uint32_t injectedHeldThroughCapture = 0;
     std::uint64_t injectedHeldAt = 0;
+    std::uint32_t pendingCapture = 0;
     std::mutex hapticMutex;
     std::condition_variable hapticReady;
     PadHapticBuffer haptics;
@@ -389,8 +390,8 @@ Pad::InputScript* Script() {
 Pad::InputScript::Frame scriptFrame;
 std::uint64_t scriptSampleAt = 0;
 
-void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
-    injected.buttons |= scriptFrame.buttons;
+void MergeScriptFrame(Pad::InputCommandFile::Input& injected, std::uint32_t buttons = ~0u) {
+    injected.buttons |= scriptFrame.buttons & buttons;
     if (scriptFrame.hasSticks && !injected.hasSticks) {
         injected.hasSticks = true;
         injected.sticks = scriptFrame.sticks;
@@ -404,7 +405,7 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
     std::uint32_t held = 0;
     if (script && injectedHeldThroughCapture) {
         held = script->HeldUntil(scriptSampleAt, now, injectedHeldThroughCapture,
-            [](std::uint64_t at, std::uint64_t span, std::uint32_t button) { return InjectedCommands().ExtendCapture(at, span, button); });
+            [](std::uint64_t at, std::uint64_t span, std::uint32_t button) { return InjectedCommands().ExtendHold(at, span, button, true); });
     }
     auto injected = InjectedCommands().Poll(now);
     if (!titleRead || slots[0].state.intercepted) InjectedCommands().Capture(now);
@@ -433,6 +434,7 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
         slots[0].timestamp = now;
     }
     if (!titleRead) return injected;
+    pendingCapture |= injectedHeldThroughCapture;
     if (slots[0].state.intercepted) injectedHeldThroughCapture = injected.buttons;
     else {
         injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now) | (held & injected.buttons);
@@ -526,11 +528,25 @@ std::uint64_t LatchExpiry(const PadSlot& slot) {
     return std::clamp(slot.readInterval + slot.readInterval / 2, kLatchExpiry, kLatchExpiryLimit);
 }
 
-void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state, std::uint64_t at, const Pad::InputCommandFile::Input& change, int port) {
+void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state, std::uint64_t at, const Pad::InputCommandFile::Input& change, int port, std::uint32_t captured, bool current) {
     auto input = change;
-    MergeScriptFrame(input);
+    const auto check = scriptFrame.buttons & captured & ~injectedHeldThroughCapture & ~input.buttons;
+    auto mask = ~0u;
+    static std::uint64_t forwardedAt = 0;
+    auto sampleAt = std::max(at, forwardedAt);
+    if (check && at < scriptSampleAt) {
+        const auto held = Script()->HeldUntil(at, scriptSampleAt, check,
+            [](std::uint64_t time, std::uint64_t span, std::uint32_t button) { return InjectedCommands().ExtendHold(time, span, button, false); });
+        if (!current) mask &= ~(check & ~held);
+        else if (held != check) {
+            forwardedAt = scriptSampleAt;
+            sampleAt = scriptSampleAt;
+        }
+    }
+    MergeScriptFrame(input, mask);
     input.buttons &= ~injectedHeldThroughCapture;
-    FillData(data, slot, state, std::max(at, scriptTimestamp), at, input, port);
+    FillData(data, slot, state, std::max(sampleAt, scriptTimestamp), at, input, port);
+    ApplyRecording(data, PadReplay().first.Active() ? at : sampleAt);
 }
 }
 
@@ -591,8 +607,7 @@ void Pad::ReadState(int port, PadData& data) {
         if (!InjectedCommands().Empty()) {
             for (const auto& change : InjectedCommands().PendingTransitions(now)) {
                 PadData pending;
-                FillBufferedSample(pending, slot, slot.state, change.first, change.second, port);
-                ApplyRecording(pending, change.first);
+                FillBufferedSample(pending, slot, slot.state, change.first, change.second, port, pendingCapture, false);
             }
         }
         ApplyRecording(data, now);
@@ -617,6 +632,7 @@ int Pad::Read(PadData* data, int num, int port) {
     const std::uint64_t now = sceKernelGetProcessTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     const bool hasCommands = port == 0 && !InjectedCommands().Empty();
+    const auto captured = port == 0 ? std::exchange(pendingCapture, 0u) : 0u;
     if (WithdrawnPort(port, slot)) {
         if (hasCommands) InjectedCommands().TakeTransitions(now);
         slot.queue.clear();
@@ -631,8 +647,8 @@ int Pad::Read(PadData* data, int num, int port) {
             const std::size_t first = changes.size() > limit ? changes.size() - limit : 0;
             int count = 0;
             for (std::size_t index = first; index < changes.size(); ++index) {
-                FillBufferedSample(data[count], slot, slot.state, changes[index].first, changes[index].second, port);
-                ApplyRecording(data[count++], changes[index].first);
+                FillBufferedSample(data[count], slot, slot.state, changes[index].first, changes[index].second, port, captured, count + 1 == num);
+                ++count;
             }
             if (count == num) {
                 FuseMotion(slot, slot.state, now);
@@ -669,8 +685,7 @@ int Pad::Read(PadData* data, int num, int port) {
             }
         }
         if (port == 0) {
-            FillBufferedSample(data[count], slot, slot.queueBase, at, current, port);
-            ApplyRecording(data[count], at);
+            FillBufferedSample(data[count], slot, slot.queueBase, at, current, port, captured, count + 1 == num || (slot.queue.empty() && taken == changes.size()));
         } else {
             FillData(data[count], slot, slot.queueBase, at, at, current, port);
         }

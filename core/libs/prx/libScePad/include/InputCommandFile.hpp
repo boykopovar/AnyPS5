@@ -147,7 +147,7 @@ public:
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
     bool Empty() const { return path.empty(); }
 
-    std::uint64_t ExtendCapture(std::uint64_t at, std::uint64_t span, std::uint32_t button) {
+    std::uint64_t ExtendHold(std::uint64_t at, std::uint64_t span, std::uint32_t button, bool capture) {
         if (events.empty() || at < started) return span;
         const auto elapsed = at - started;
         auto covered = elapsed + span;
@@ -155,7 +155,9 @@ public:
             [](std::uint64_t time, const Event& candidate) { return time < candidate.end; });
         for (; event != events.end() && event->start <= covered; ++event) {
             if (!(event->input.buttons & button)) continue;
-            if (!(event->captured & button)) Capture(started + event->start, button);
+            if (event->captured & button) {
+                if (!capture) continue;
+            } else if (capture) Capture(started + event->start, button);
             covered = std::max(covered, event->end);
         }
         return covered - elapsed;
