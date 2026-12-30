@@ -870,6 +870,22 @@ class ProgressHistoryTests(unittest.TestCase):
         for label in ("Aug 3", "Aug 10", "Aug 17", "Aug 24", "Aug 31"):
             self.assertIn(f">{label}<", svg)
 
+    def axis_text(self, svg):
+        return [(float(x), label) for x, label in
+                re.findall(r'<text (?:class="x" )?x="([^"]+)" y="[^"]+" text-anchor="middle" font-size="11"[^>]*>([^<]*)<', svg)]
+
+    def calendar_points(self, days, skipped=lambda day: False):
+        start = date(2026, 1, 1).toordinal()
+        return [{"date": day.isoformat(), "libraries": {"done": i, "total": 1000, "percent": i / 10}, "shaders": None,
+                 "shader_metric": None}
+                for i, day in enumerate(date.fromordinal(start + i) for i in range(days)) if not skipped(day)]
+
+    def test_month_labels_name_the_year_only_when_it_changes(self):
+        months = ["Jan 2026", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan 2027", "Feb"]
+        for draw in (progress_history.chart, progress_history.daily):
+            with self.subTest(chart=draw.__name__):
+                self.assertEqual([label for _, label in self.axis_text(draw(self.calendar_points(400)))], months)
+
     def test_history_table_shows_net_implemented_functions(self):
         def point(day, done, total):
             return {"date": day, "libraries": {"done": done, "total": total, "percent": round(100 * done / total, 2)},
