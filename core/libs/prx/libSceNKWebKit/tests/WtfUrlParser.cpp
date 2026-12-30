@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/TextEncodingAbi.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -803,13 +804,17 @@ std::string Describe(const URL& url) {
     return fields + Encode(string);
 }
 
-struct EncodedBytes {
-    unsigned char* buffer;
-    unsigned capacity;
-    unsigned size;
-};
+using WebCore::EncodedBytes;
 
-void APS5_VABI Latin1OrQuestionMark(EncodedBytes* result, const void*, NKWebKit::WtfAbi::StringView view) {
+void APS5_VABI Latin1OrQuestionMark(EncodedBytes* result, const void* self, NKWebKit::WtfAbi::StringView view);
+
+const void* const EncodingVtable[] = {reinterpret_cast<const void*>(&Latin1OrQuestionMark), nullptr, nullptr};
+const struct {
+    const void* const* vtable;
+} Encoding {EncodingVtable};
+
+void APS5_VABI Latin1OrQuestionMark(EncodedBytes* result, const void* self, NKWebKit::WtfAbi::StringView view) {
+    Require(self == &Encoding);
     result->buffer = static_cast<unsigned char*>(_ZN3WTF10fastMallocEm(view.length ? view.length : 1));
     result->capacity = view.length;
     result->size = view.length;
@@ -818,11 +823,6 @@ void APS5_VABI Latin1OrQuestionMark(EncodedBytes* result, const void*, NKWebKit:
         result->buffer[i] = unit <= 0xFF ? static_cast<unsigned char>(unit) : '?';
     }
 }
-
-const void* const EncodingVtable[] = {reinterpret_cast<const void*>(&Latin1OrQuestionMark), nullptr, nullptr};
-const struct {
-    const void* const* vtable;
-} Encoding {EncodingVtable};
 
 URL Parse(const URL& base, const String& input, const void* encoding = nullptr) {
     URL url;

@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Older callable exports
+
+- [WebCore::UTF8Encoding and WebCore::WindowsLatin1Encoding](../../../core/libs/prx/libSceNKWebKit/src/TextEncoding.cpp) (libSceNKWebKit) - the 24-byte layout, URL encoder slot and SDK mapping are unverified on console. The [two getters](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/text/TextEncoding.cpp#L177-L188) request UTF-8 and WinLatin-1. The [registry](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/text/TextEncodingRegistry.cpp#L254-L273) lacks WinLatin-1 so the second object has a null name and returns no bytes. A console alias could change this. Nonzero SDKs below 6 apply NFC before [UTF-8 URL encoding](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecUTF8.cpp#L460-L474). Invalid buffers, excessive lengths, foreign name atoms and deletion of a static object throw.

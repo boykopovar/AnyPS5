@@ -80,6 +80,7 @@
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
+#include "prx/libSceNKWebKit/include/TextEncodingExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlHelpers.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -696,23 +697,23 @@ inline std::string String::utf8() const
     return output;
 }
 
-class URLTextEncoding {
-public:
+struct URLTextEncoding {
+    const void* object;
     const void* const* vtable;
 };
 
-struct EncodedBytes {
-    std::uint8_t* buffer;
-    unsigned capacity;
-    unsigned size;
-};
-static_assert(sizeof(EncodedBytes) == 16);
-
 inline Vector<std::uint8_t, 256> encodeForURLParsing(const URLTextEncoding& encoding, StringView view)
 {
-    using Function = void (APS5_VABI*)(EncodedBytes*, const URLTextEncoding*, WtfAbi::StringView);
-    EncodedBytes bytes { nullptr, 0, 0 };
-    reinterpret_cast<Function>(const_cast<void*>(encoding.vtable[0]))(&bytes, &encoding, { view.is8Bit() ? static_cast<const void*>(view.characters8()) : static_cast<const void*>(view.characters16()), view.length(), view.is8Bit() });
+    using LegacyEncoder = void (APS5_VABI*)(WebCore::EncodedBytes*, const void*, WtfAbi::StringView);
+    const void* slot = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&slot, encoding.vtable, sizeof(slot)) || !slot)
+        throw std::invalid_argument("URL::URL requires a text encoding callback");
+    const WtfAbi::StringView input{view.is8Bit() ? static_cast<const void*>(view.characters8()) : static_cast<const void*>(view.characters16()), view.length(), view.is8Bit()};
+    WebCore::EncodedBytes bytes{};
+    if (slot == _ZN7WebCore12UTF8EncodingEv()->vtable[0])
+        reinterpret_cast<WebCore::EncodeForURLParsing>(const_cast<void*>(slot))(&bytes, static_cast<const WebCore::TextEncoding*>(encoding.object), input);
+    else
+        reinterpret_cast<LegacyEncoder>(const_cast<void*>(slot))(&bytes, encoding.object, input);
     Vector<std::uint8_t, 256> result;
     result.append(bytes.buffer, bytes.size);
     if (bytes.buffer)
@@ -4201,14 +4202,14 @@ void APS5_VABI _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(NKWebKit:
 {
     if (!self || !base || !relative)
         throw std::invalid_argument("URL::URL requires an object, a base URL and a relative string");
-    const auto* textEncoding = static_cast<const URLTextEncoding*>(encoding);
-    if (textEncoding && !textEncoding->vtable)
+    URLTextEncoding textEncoding{encoding, nullptr};
+    if (encoding && (!GuestCopyIn_nid_no_patch(&textEncoding.vtable, encoding, sizeof(textEncoding.vtable)) || !textEncoding.vtable))
         throw std::invalid_argument("URL::URL requires a text encoding with a vtable");
     NKWebKit::WtfAbi::StringImpl* relativeImpl = nullptr;
     if (!GuestCopyIn_nid_no_patch(&relativeImpl, &relative->impl, sizeof(relativeImpl)))
         throw std::invalid_argument("URL::URL: unreadable relative string");
     Port::String input(NKWebKit::WtfAbi::String(relativeImpl ? (relativeImpl->refCount += 2, relativeImpl) : nullptr));
-    StoreUrl(self, URLParser(input, FromAbi(LoadUrl(base, "URL")), textEncoding).result(), "URL");
+    StoreUrl(self, URLParser(input, FromAbi(LoadUrl(base, "URL")), encoding ? &textEncoding : nullptr).result(), "URL");
 }
 
 }
