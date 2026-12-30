@@ -998,7 +998,7 @@ HEADING_LITERAL = re.compile(r"\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+
                              r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
                              r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
                              r"(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
-                             r"|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
+                             r"|(?P<marker>[\ue000\ue001])|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
 
 
 def drop_underscore_emphasis(text):
@@ -1036,8 +1036,10 @@ def heading_text(title):
         code = match["code"]
         if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
             code = code[1:-1]
-        literals.append(match["escaped"] or code or match["destination"] or match["autolink"]
-                        or html.unescape(match["entity"] or ""))
+        entity = match["entity"]
+        if entity:
+            entity = html.unescape(entity) if entity.startswith("&#") else html.entities.html5.get(entity[1:], entity)
+        literals.append(match["escaped"] or code or match["destination"] or match["autolink"] or match["marker"] or entity or "")
         return f"\ue000{len(literals) - 1}\ue001"
 
     title = drop_underscore_emphasis(MARKDOWN_LINK.sub(r"[\1]", HEADING_LITERAL.sub(literal, title)))

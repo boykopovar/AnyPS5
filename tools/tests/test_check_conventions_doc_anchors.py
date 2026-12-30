@@ -100,6 +100,12 @@ class HeadingAnchorTests(unittest.TestCase):
         self.assertEqual(feature("heading_anchors")(text),
                          {"see-usage-notes", "see-usage-notes-1", "a-and-b", "example-afilesoneamd"})
 
+    def test_escaped_markup(self):
+        text = ("## Use &copycat; or &copy; here\n\n## Shortcut \ue0001\ue001 menu\n\n"
+                "## More \ue0000\ue001 and `code`\n\n## A &#95; B\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"use-copycat-or--here", "shortcut-1-menu", "more-0-and-code", "a-_-b"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})
