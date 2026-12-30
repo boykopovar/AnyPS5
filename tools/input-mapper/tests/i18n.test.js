@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {diagnostic, initialLocale, locales, messages, translate} from '../i18n.js';
 import {captureKey} from '../capture.js';
-import {parseIni, serialize} from '../validation.js';
+import {parseIni, serialize, validate, validateSettings} from '../validation.js';
 
 test('every selectable language supplies the primary interface and English fallbacks are complete', () => {
     assert.equal(locales[0].code, 'ar-EG');
@@ -59,6 +59,47 @@ test('translated controller diagnostics preserve button names and None', () => {
 });
 
 const controllerLocales = ['ar-EG', 'de', 'es', 'fr', 'pt-BR', 'sv', 'tr', 'zh-Hans'];
+
+test('setting diagnostics keep the rejected name and action verbatim', () => {
+    const name = 'LeftStickDeadzone and RightStickDeadzone';
+    const [setting] = validateSettings([{name, value: '10'}]).errors;
+    const [action] = parseIni('ToggleActions = Cross and Circle').errors;
+    for (const {code} of locales) {
+        assert.ok(diagnostic(code, action.message).includes('Cross and Circle'), code);
+        assert.ok(diagnostic(code, setting.message).includes(name), code);
+    }
+});
+
+test('rejected inputs keep words that also occur in translated messages', () => {
+    const [button, toggle, action] = parseIni([
+        'SDLButton:left controls right (built-in) = None',
+        'ToggleActions = INI content must be text.',
+        'Unknown or empty action. = KEY:A'
+    ].join('\n')).errors;
+    for (const code of controllerLocales) {
+        assert.ok(diagnostic(code, button.message).includes('left controls right (built-in)'), code);
+        assert.ok(diagnostic(code, toggle.message).includes('INI content must be text.'), code);
+        assert.ok(diagnostic(code, action.message).startsWith('Unknown or empty action.'), code);
+    }
+});
+
+test('setting errors translate the complete range or keep the English fallback', () => {
+    const [sensitivity] = parseIni('MouseSensitivity = 0').errors;
+    assert.equal(diagnostic('sv', sensitivity.message), 'MouseSensitivity måste vara ett tal större än 0 och högst 10.');
+    const [settings] = validateSettings(null).errors;
+    for (const code of ['ar-EG', 'pt-BR', 'sv']) assert.equal(diagnostic(code, settings.message), settings.message);
+});
+
+test('shared input warnings translate all owners and mark built-in bindings', () => {
+    const {entries} = parseIni('Cross = KEY:F\nSquare = KEY:F');
+    const [warning] = validate(entries).warnings;
+    assert.equal(diagnostic('sv', warning.message), 'KEY:F styr Cross och Square och RightStickLeft (inbyggd).');
+    for (const code of controllerLocales) {
+        const text = diagnostic(code, warning.message);
+        assert.match(text, /^KEY:F .*Cross .*Square .*RightStickLeft/u, code);
+        assert.doesNotMatch(text, / controls | and |\(built-in\)/u, code);
+    }
+});
 
 test('invalid controller slots list all four players in each translated diagnostic', () => {
     const {errors} = parseIni('SDLButton:P5:a = Cross\nSDLAxis:P0:leftx = None');
