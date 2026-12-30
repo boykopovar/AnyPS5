@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+from fractions import Fraction
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -526,6 +527,30 @@ def comparison_host_context(host):
         ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))}
 
 
+def _comparison_median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return float((Fraction(str(ordered[middle - 1])) + Fraction(str(ordered[middle]))) / 2)
+
+
+def _comparison_delta(before, after):
+    if before is None or after is None:
+        return None, None
+    baseline = Fraction(str(before))
+    difference = Fraction(str(after)) - baseline
+    change = int(difference) if isinstance(before, int) and isinstance(after, int) else float(difference)
+    if not before or not after:
+        return change, None
+    try:
+        return change, float(100 * difference / baseline)
+    except OverflowError:
+        return change, None
+
+
 def replay_comparison_report(report, markdown=False):
     if not isinstance(report, dict) or report.get("format") != "aps5-frame-replay-comparison/1" or not isinstance(report.get("runs"), list):
         raise ValueError("expected aps5-frame-replay-comparison/1 with runs")
@@ -566,7 +591,7 @@ def replay_comparison_report(report, markdown=False):
                 value = comparison_metric(row["assessment"]["native"], key)
                 if value is not None:
                     values.append(value)
-            metrics[key] = {"n": len(values), "median": statistics.median(values) if values else None,
+            metrics[key] = {"n": len(values), "median": _comparison_median(values),
                             "min": min(values) if values else None, "max": max(values) if values else None}
         observations[arm] = {"attempted_trials": len(runs), "healthy_trials": len(eligible), "metrics": metrics}
     recipe = result.get("recipe", {})
@@ -606,24 +631,17 @@ def replay_comparison_report(report, markdown=False):
             if len(contexts) == 2 and contexts[0] != contexts[1]:
                 pair["issues"].append("observed invocation host contexts differ")
             for key in METRICS:
-                values = [comparison_metric(members[arm]["assessment"]["native"], key)
-                          for arm in ("baseline", "candidate")]
-                before, after = values
-                percentage = (after / before - 1) * 100 if not pair["issues"] and None not in values and before > 0 and after > 0 else None
-                if percentage is not None and not math.isfinite(percentage):
-                    percentage = None
+                before, after = (comparison_metric(members[arm]["assessment"]["native"], key)
+                                 for arm in ("baseline", "candidate"))
+                change, percentage = (None, None) if pair["issues"] else _comparison_delta(before, after)
                 pair["metrics"][key] = {"baseline": before, "candidate": after,
-                                         "change": after - before if not pair["issues"] and None not in values else None,
-                                         "change_pct": percentage}
+                                         "change": change, "change_pct": percentage}
         pairs.append(pair)
     result["pairs"] = pairs
     paired = {}
     for key in METRICS:
         values = [pair["metrics"][key]["change_pct"] for pair in pairs if key in pair["metrics"] and pair["metrics"][key]["change_pct"] is not None]
-        median = statistics.median(values) if values else None
-        if median is not None and not math.isfinite(median):
-            median = statistics.median([value / 2 for value in values]) * 2
-        paired[key] = {"n": len(values), "median_change_pct": median,
+        paired[key] = {"n": len(values), "median_change_pct": _comparison_median(values),
                        "min_change_pct": min(values) if values else None, "max_change_pct": max(values) if values else None}
     result["paired_observations"] = paired
     result["notes"] = list(dict.fromkeys([*result.get("notes", []), *LIMITATIONS,

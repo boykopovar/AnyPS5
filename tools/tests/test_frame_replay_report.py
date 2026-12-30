@@ -191,6 +191,36 @@ class WarmPassSummaryTests(unittest.TestCase):
             self.assertIn("native replay result has no passes", errors.getvalue())
 
 
+def comparison_trial(arm, iteration, **metrics):
+    host = {"system": {"os": "Test OS", "cpu": "Test CPU"}, "gpu": {"device": "Test GPU", "driver": "Test Driver"}}
+    return {"arm": arm, "iteration": iteration, "phase": "trial", "returncode": 0, "timed_out": False, "log_limit": False,
+            "assessment": {"native": metrics, "host": host, "issues": [], "unknowns": []}}
+
+
+def comparison_report(*runs, markdown=False):
+    return report.replay_comparison_report(
+        {"format": "aps5-frame-replay-comparison/1", "complete": True, "runs": list(runs)}, markdown=markdown)
+
+
+class ReplayComparisonReportTests(unittest.TestCase):
+    def test_balanced_changes_have_zero_median(self):
+        result = comparison_report(comparison_trial("baseline", 1, fps=30), comparison_trial("candidate", 1, fps=33),
+                                   comparison_trial("baseline", 2, fps=30), comparison_trial("candidate", 2, fps=27))
+        self.assertEqual(result["paired_observations"]["fps"],
+                         {"n": 2, "median_change_pct": 0, "min_change_pct": -10, "max_change_pct": 10})
+
+    def test_median_uses_the_recorded_decimal_values(self):
+        result = comparison_report(comparison_trial("baseline", 1, replay_s=0.1), comparison_trial("baseline", 2, replay_s=0.2))
+        self.assertEqual(result["observations"]["baseline"]["metrics"]["replay_s"]["median"], 0.15)
+
+    def test_percentage_near_equal_measurements(self):
+        result = comparison_report(comparison_trial("baseline", 1, replay_s=1000.001),
+                                   comparison_trial("candidate", 1, replay_s=1000.002))
+        timing = result["pairs"][0]["metrics"]["replay_s"]
+        self.assertEqual(timing["change"], 0.001)
+        self.assertEqual(timing["change_pct"], 100 / 1000001)
+
+
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):
         assessment = report.parse_replay_result(json.dumps(NATIVE), HOST)
