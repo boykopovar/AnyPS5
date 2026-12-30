@@ -37,8 +37,5 @@ std::uint32_t APS5_VABI res_getTableItemByIndex_nid_postfix(const Icu::ResourceD
 std::uint32_t APS5_VABI res_getTableItemByKey_nid_postfix(const Icu::ResourceData* pResData, std::uint32_t table, std::int32_t* indexS, const char** key);
 void APS5_VABI res_read_nid_postfix(Icu::ResourceData* pResData, const Icu::DataInfo* pInfo, const void* inBytes, std::int32_t length, std::int32_t* errorCode);
 int APS5_VABI u_charDigitValue_nid_postfix(std::int32_t character);
-int APS5_VABI u_charFromName_nid_postfix();
-int APS5_VABI u_charName_nid_postfix();
 int APS5_VABI u_digit_nid_postfix(std::int32_t character, std::int8_t radix);
-int APS5_VABI u_enumCharNames_nid_postfix();
 }
