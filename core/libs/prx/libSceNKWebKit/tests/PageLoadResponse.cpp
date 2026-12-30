@@ -272,13 +272,16 @@ void TestSecurityPolicies() {
     RequireText(loads(sheet + "cap" + number + ":x>", stars, "Cap" + number), Program() < ProgramSdk::Sdk900 ? link : "Shown");
 
     const std::string ofAnother = sheet + "another" + number + ":x>", late = sheet + "late" + number + ":x>";
-    NetworkScene running, registering, waiting;
-    RequireText(loadsIn(running, ofAnother, stars), "Shown");
-    bypass(registering, "another" + number);
-    RequireText(loadsIn(running, ofAnother, stars), "Shown");
-    RequireText(loadsIn(waiting, ofAnother, stars), link);
-    WKPageTerminate(running.page);
-    RequireText(loadsIn(running, ofAnother, stars), link);
+    NetworkScene registering;
+    {
+        NetworkScene running;
+        RequireText(loadsIn(running, ofAnother, stars), "Shown");
+        bypass(registering, "another" + number);
+        RequireText(loadsIn(running, ofAnother, stars), "Shown");
+        RequireText(loads(ofAnother, stars), link);
+        WKPageTerminate(running.page);
+        RequireText(loadsIn(running, ofAnother, stars), link);
+    }
     RequireText(loadsIn(registering, late, stars), "Shown");
     bypass(registering, "late" + number);
     RequireText(loadsIn(registering, late, stars), link);
