@@ -27,7 +27,7 @@ FAMILIES = {
     "rtc": "fd525ed88202eb4634d5608b031e72592a7f1fde0da1b0ceba2df65090ebf67d",
     "userservice": "c9f1b88cd1d113bc129dfdd62f3301f5a59ac820a8601ea64a74dfc89b39f21e",
 }
-LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd")}
+LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd", "libcnum")}
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
@@ -123,7 +123,7 @@ def load_known(path):
 
 
 def different_values(detail):
-    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|a\d+) console=\S+ anyps5=(\S+)", detail))
+    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|errno|a\d+) console=\S+ anyps5=(\S+)", detail))
 
 
 def is_known(entry, kind, detail):

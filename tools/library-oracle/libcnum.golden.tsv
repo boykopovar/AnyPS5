@@ -1,0 +1,227 @@
+# console-oracle golden v1
+# source: libSceLibcInternal.sprx of a PS5 (firmware 11.60, homebrew payload process), 2026-11-07 to 2026-12-27; two equal runs each, one run for the _WStoul and _Iswctype cases named wide
+# published with their probes in boykopovar/AnyPS5 #20020, #32867 and with this file
+# columns: id	lib	func	args	expect	status	ret	retn	buffers...
+libcnum_strtol_1_1	libSceLibcInternal.sprx	strtol	s:123,outptr:0,i:10	r64	ok	0x000000000000007b	-	a1=ptr+3	errno=0
+libcnum_strtol_1_2	libSceLibcInternal.sprx	strtol	s:-123,outptr:0,i:10	r64	ok	0xffffffffffffff85	-	a1=ptr+4	errno=0
+libcnum_strtol_1_3	libSceLibcInternal.sprx	strtol	s:+123,outptr:0,i:10	r64	ok	0x000000000000007b	-	a1=ptr+4	errno=0
+libcnum_strtol_1_4	libSceLibcInternal.sprx	strtol	s:  42abc,outptr:0,i:10	r64	ok	0x000000000000002a	-	a1=ptr+4	errno=0
+libcnum_strtol_1_5	libSceLibcInternal.sprx	strtol	s:\x09\x0a 7,outptr:0,i:10	r64	ok	0x0000000000000007	-	a1=ptr+4	errno=0
+libcnum_strtol_1_6	libSceLibcInternal.sprx	strtol	s:,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_7	libSceLibcInternal.sprx	strtol	s:abc,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_8	libSceLibcInternal.sprx	strtol	s:-,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_9	libSceLibcInternal.sprx	strtol	s:+,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_10	libSceLibcInternal.sprx	strtol	s:0x1f,outptr:0,i:16	r64	ok	0x000000000000001f	-	a1=ptr+4	errno=0
+libcnum_strtol_1_11	libSceLibcInternal.sprx	strtol	s:0X1F,outptr:0,i:16	r64	ok	0x000000000000001f	-	a1=ptr+4	errno=0
+libcnum_strtol_1_12	libSceLibcInternal.sprx	strtol	s:0x1f,outptr:0,i:0	r64	ok	0x000000000000001f	-	a1=ptr+4	errno=0
+libcnum_strtol_1_13	libSceLibcInternal.sprx	strtol	s:0x,outptr:0,i:16	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_14	libSceLibcInternal.sprx	strtol	s:0x,outptr:0,i:0	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_15	libSceLibcInternal.sprx	strtol	s:0xg,outptr:0,i:16	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_16	libSceLibcInternal.sprx	strtol	s:010,outptr:0,i:0	r64	ok	0x0000000000000008	-	a1=ptr+3	errno=0
+libcnum_strtol_1_17	libSceLibcInternal.sprx	strtol	s:010,outptr:0,i:8	r64	ok	0x0000000000000008	-	a1=ptr+3	errno=0
+libcnum_strtol_1_18	libSceLibcInternal.sprx	strtol	s:010,outptr:0,i:10	r64	ok	0x000000000000000a	-	a1=ptr+3	errno=0
+libcnum_strtol_1_19	libSceLibcInternal.sprx	strtol	s:08,outptr:0,i:0	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtol_1_20	libSceLibcInternal.sprx	strtol	s:08,outptr:0,i:8	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtol_1_21	libSceLibcInternal.sprx	strtol	s:101,outptr:0,i:2	r64	ok	0x0000000000000005	-	a1=ptr+3	errno=0
+libcnum_strtol_1_22	libSceLibcInternal.sprx	strtol	s:102,outptr:0,i:2	r64	ok	0x0000000000000002	-	a1=ptr+2	errno=0
+libcnum_strtol_1_23	libSceLibcInternal.sprx	strtol	s:0b101,outptr:0,i:2	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtol_1_24	libSceLibcInternal.sprx	strtol	s:0b101,outptr:0,i:0	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtol_1_25	libSceLibcInternal.sprx	strtol	s:zz,outptr:0,i:36	r64	ok	0x000000000000050f	-	a1=ptr+2	errno=0
+libcnum_strtol_1_26	libSceLibcInternal.sprx	strtol	s:ZZ,outptr:0,i:36	r64	ok	0x000000000000050f	-	a1=ptr+2	errno=0
+libcnum_strtol_1_27	libSceLibcInternal.sprx	strtol	s:zz,outptr:0,i:35	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_28	libSceLibcInternal.sprx	strtol	s:1,outptr:0,i:1	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=22
+libcnum_strtol_1_29	libSceLibcInternal.sprx	strtol	s:1,outptr:0,i:37	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=22
+libcnum_strtol_1_30	libSceLibcInternal.sprx	strtol	s:1,outptr:0,i:-1	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=22
+libcnum_strtol_1_31	libSceLibcInternal.sprx	strtol	s:1,outptr:0,i:0	r64	ok	0x0000000000000001	-	a1=ptr+1	errno=0
+libcnum_strtol_1_32	libSceLibcInternal.sprx	strtol	s:9223372036854775807,outptr:0,i:10	r64	ok	0x7fffffffffffffff	-	a1=ptr+19	errno=0
+libcnum_strtol_1_33	libSceLibcInternal.sprx	strtol	s:9223372036854775808,outptr:0,i:10	r64	ok	0x7fffffffffffffff	-	a1=ptr+19	errno=34
+libcnum_strtol_1_34	libSceLibcInternal.sprx	strtol	s:-9223372036854775808,outptr:0,i:10	r64	ok	0x8000000000000000	-	a1=ptr+20	errno=0
+libcnum_strtol_1_35	libSceLibcInternal.sprx	strtol	s:-9223372036854775809,outptr:0,i:10	r64	ok	0x8000000000000000	-	a1=ptr+20	errno=34
+libcnum_strtol_1_36	libSceLibcInternal.sprx	strtol	s:2147483647,outptr:0,i:10	r64	ok	0x000000007fffffff	-	a1=ptr+10	errno=0
+libcnum_strtol_1_37	libSceLibcInternal.sprx	strtol	s:2147483648,outptr:0,i:10	r64	ok	0x0000000080000000	-	a1=ptr+10	errno=0
+libcnum_strtol_1_38	libSceLibcInternal.sprx	strtol	s:-2147483649,outptr:0,i:10	r64	ok	0xffffffff7fffffff	-	a1=ptr+11	errno=0
+libcnum_strtol_1_39	libSceLibcInternal.sprx	strtol	s:0xffffffffffffffff,outptr:0,i:16	r64	ok	0x7fffffffffffffff	-	a1=ptr+18	errno=34
+libcnum_strtol_1_40	libSceLibcInternal.sprx	strtol	s:0x8000000000000000,outptr:0,i:16	r64	ok	0x7fffffffffffffff	-	a1=ptr+18	errno=34
+libcnum_strtol_1_41	libSceLibcInternal.sprx	strtol	s:99999999999999999999,outptr:0,i:10	r64	ok	0x7fffffffffffffff	-	a1=ptr+20	errno=34
+libcnum_strtol_1_42	libSceLibcInternal.sprx	strtol	s:12 34,outptr:0,i:10	r64	ok	0x000000000000000c	-	a1=ptr+2	errno=0
+libcnum_strtol_1_43	libSceLibcInternal.sprx	strtol	s:1_000,outptr:0,i:10	r64	ok	0x0000000000000001	-	a1=ptr+1	errno=0
+libcnum_strtol_1_44	libSceLibcInternal.sprx	strtol	s:1\x2c000,outptr:0,i:10	r64	ok	0x0000000000000001	-	a1=ptr+1	errno=0
+libcnum_strtol_1_45	libSceLibcInternal.sprx	strtol	s:- 5,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_46	libSceLibcInternal.sprx	strtol	s:--5,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_1_47	libSceLibcInternal.sprx	strtol	s:+-5,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtol_2_1	libSceLibcInternal.sprx	strtol	s:12345,null,i:10	r64	ok	0x0000000000003039	-	errno=0
+libcnum_strtoull_1_1	libSceLibcInternal.sprx	strtoull	s:123,outptr:0,i:10	r64	ok	0x000000000000007b	-	a1=ptr+3	errno=0
+libcnum_strtoull_1_2	libSceLibcInternal.sprx	strtoull	s:-123,outptr:0,i:10	r64	ok	0xffffffffffffff85	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_3	libSceLibcInternal.sprx	strtoull	s:+123,outptr:0,i:10	r64	ok	0x000000000000007b	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_4	libSceLibcInternal.sprx	strtoull	s:  42abc,outptr:0,i:10	r64	ok	0x000000000000002a	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_5	libSceLibcInternal.sprx	strtoull	s:\x09\x0a 7,outptr:0,i:10	r64	ok	0x0000000000000007	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_6	libSceLibcInternal.sprx	strtoull	s:,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_7	libSceLibcInternal.sprx	strtoull	s:abc,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_8	libSceLibcInternal.sprx	strtoull	s:-,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_9	libSceLibcInternal.sprx	strtoull	s:+,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_10	libSceLibcInternal.sprx	strtoull	s:0x1f,outptr:0,i:16	r64	ok	0x000000000000001f	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_11	libSceLibcInternal.sprx	strtoull	s:0X1F,outptr:0,i:16	r64	ok	0x000000000000001f	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_12	libSceLibcInternal.sprx	strtoull	s:0x1f,outptr:0,i:0	r64	ok	0x000000000000001f	-	a1=ptr+4	errno=0
+libcnum_strtoull_1_13	libSceLibcInternal.sprx	strtoull	s:0x,outptr:0,i:16	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_14	libSceLibcInternal.sprx	strtoull	s:0x,outptr:0,i:0	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_15	libSceLibcInternal.sprx	strtoull	s:0xg,outptr:0,i:16	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_16	libSceLibcInternal.sprx	strtoull	s:010,outptr:0,i:0	r64	ok	0x0000000000000008	-	a1=ptr+3	errno=0
+libcnum_strtoull_1_17	libSceLibcInternal.sprx	strtoull	s:010,outptr:0,i:8	r64	ok	0x0000000000000008	-	a1=ptr+3	errno=0
+libcnum_strtoull_1_18	libSceLibcInternal.sprx	strtoull	s:010,outptr:0,i:10	r64	ok	0x000000000000000a	-	a1=ptr+3	errno=0
+libcnum_strtoull_1_19	libSceLibcInternal.sprx	strtoull	s:08,outptr:0,i:0	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_20	libSceLibcInternal.sprx	strtoull	s:08,outptr:0,i:8	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_21	libSceLibcInternal.sprx	strtoull	s:101,outptr:0,i:2	r64	ok	0x0000000000000005	-	a1=ptr+3	errno=0
+libcnum_strtoull_1_22	libSceLibcInternal.sprx	strtoull	s:102,outptr:0,i:2	r64	ok	0x0000000000000002	-	a1=ptr+2	errno=0
+libcnum_strtoull_1_23	libSceLibcInternal.sprx	strtoull	s:0b101,outptr:0,i:2	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_24	libSceLibcInternal.sprx	strtoull	s:0b101,outptr:0,i:0	r64	ok	0x0000000000000000	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_25	libSceLibcInternal.sprx	strtoull	s:zz,outptr:0,i:36	r64	ok	0x000000000000050f	-	a1=ptr+2	errno=0
+libcnum_strtoull_1_26	libSceLibcInternal.sprx	strtoull	s:ZZ,outptr:0,i:36	r64	ok	0x000000000000050f	-	a1=ptr+2	errno=0
+libcnum_strtoull_1_27	libSceLibcInternal.sprx	strtoull	s:zz,outptr:0,i:35	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_28	libSceLibcInternal.sprx	strtoull	s:1,outptr:0,i:1	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=22
+libcnum_strtoull_1_29	libSceLibcInternal.sprx	strtoull	s:1,outptr:0,i:37	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=22
+libcnum_strtoull_1_30	libSceLibcInternal.sprx	strtoull	s:1,outptr:0,i:-1	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=22
+libcnum_strtoull_1_31	libSceLibcInternal.sprx	strtoull	s:1,outptr:0,i:0	r64	ok	0x0000000000000001	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_32	libSceLibcInternal.sprx	strtoull	s:9223372036854775807,outptr:0,i:10	r64	ok	0x7fffffffffffffff	-	a1=ptr+19	errno=0
+libcnum_strtoull_1_33	libSceLibcInternal.sprx	strtoull	s:9223372036854775808,outptr:0,i:10	r64	ok	0x8000000000000000	-	a1=ptr+19	errno=0
+libcnum_strtoull_1_34	libSceLibcInternal.sprx	strtoull	s:-9223372036854775808,outptr:0,i:10	r64	ok	0x8000000000000000	-	a1=ptr+20	errno=0
+libcnum_strtoull_1_35	libSceLibcInternal.sprx	strtoull	s:-9223372036854775809,outptr:0,i:10	r64	ok	0x7fffffffffffffff	-	a1=ptr+20	errno=0
+libcnum_strtoull_1_36	libSceLibcInternal.sprx	strtoull	s:2147483647,outptr:0,i:10	r64	ok	0x000000007fffffff	-	a1=ptr+10	errno=0
+libcnum_strtoull_1_37	libSceLibcInternal.sprx	strtoull	s:2147483648,outptr:0,i:10	r64	ok	0x0000000080000000	-	a1=ptr+10	errno=0
+libcnum_strtoull_1_38	libSceLibcInternal.sprx	strtoull	s:-2147483649,outptr:0,i:10	r64	ok	0xffffffff7fffffff	-	a1=ptr+11	errno=0
+libcnum_strtoull_1_39	libSceLibcInternal.sprx	strtoull	s:0xffffffffffffffff,outptr:0,i:16	r64	ok	0xffffffffffffffff	-	a1=ptr+18	errno=0
+libcnum_strtoull_1_40	libSceLibcInternal.sprx	strtoull	s:0x8000000000000000,outptr:0,i:16	r64	ok	0x8000000000000000	-	a1=ptr+18	errno=0
+libcnum_strtoull_1_41	libSceLibcInternal.sprx	strtoull	s:99999999999999999999,outptr:0,i:10	r64	ok	0xffffffffffffffff	-	a1=ptr+20	errno=34
+libcnum_strtoull_1_42	libSceLibcInternal.sprx	strtoull	s:12 34,outptr:0,i:10	r64	ok	0x000000000000000c	-	a1=ptr+2	errno=0
+libcnum_strtoull_1_43	libSceLibcInternal.sprx	strtoull	s:18446744073709551615,outptr:0,i:10	r64	ok	0xffffffffffffffff	-	a1=ptr+20	errno=0
+libcnum_strtoull_1_44	libSceLibcInternal.sprx	strtoull	s:18446744073709551616,outptr:0,i:10	r64	ok	0xffffffffffffffff	-	a1=ptr+20	errno=34
+libcnum_strtoull_1_45	libSceLibcInternal.sprx	strtoull	s:-1,outptr:0,i:10	r64	ok	0xffffffffffffffff	-	a1=ptr+2	errno=0
+libcnum_strtoull_1_46	libSceLibcInternal.sprx	strtoull	s:-18446744073709551615,outptr:0,i:10	r64	ok	0x0000000000000001	-	a1=ptr+21	errno=0
+libcnum_strtoull_1_47	libSceLibcInternal.sprx	strtoull	s:-18446744073709551616,outptr:0,i:10	r64	ok	0xffffffffffffffff	-	a1=ptr+21	errno=34
+libcnum_strtoull_1_48	libSceLibcInternal.sprx	strtoull	s:0xffffffffffffffff,outptr:0,i:0	r64	ok	0xffffffffffffffff	-	a1=ptr+18	errno=0
+libcnum_strtoull_1_49	libSceLibcInternal.sprx	strtoull	s:0x10000000000000000,outptr:0,i:16	r64	ok	0xffffffffffffffff	-	a1=ptr+19	errno=34
+libcnum_strtoull_1_50	libSceLibcInternal.sprx	strtoull	s:-0,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+2	errno=0
+libcnum_strtoull_1_51	libSceLibcInternal.sprx	strtoull	s:+0x10,outptr:0,i:16	r64	ok	0x0000000000000010	-	a1=ptr+5	errno=0
+libcnum_strtoull_1_52	libSceLibcInternal.sprx	strtoull	s:1_000,outptr:0,i:10	r64	ok	0x0000000000000001	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_53	libSceLibcInternal.sprx	strtoull	s:1\x2c000,outptr:0,i:10	r64	ok	0x0000000000000001	-	a1=ptr+1	errno=0
+libcnum_strtoull_1_54	libSceLibcInternal.sprx	strtoull	s:- 5,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_55	libSceLibcInternal.sprx	strtoull	s:--5,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_1_56	libSceLibcInternal.sprx	strtoull	s:+-5,outptr:0,i:10	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_strtoull_2_1	libSceLibcInternal.sprx	strtoull	s:12345,null,i:10	r64	ok	0x0000000000003039	-	errno=0
+libcnum_wide_a_1	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:10	r64	ok	0x000000000000007b	-	a1=ptr+6	errno=0
+libcnum_wide_a_2	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:16	r64	ok	0x0000000000123abc	-	a1=ptr+12	errno=0
+libcnum_wide_a_3	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:36	r64	ok	0x0000000003d03cf8	-	a1=ptr+12	errno=0
+libcnum_wide_a_4	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:0	r64	ok	0x000000000000007b	-	a1=ptr+6	errno=0
+libcnum_wide_a_5	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:1	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_wide_a_6	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:37	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_wide_a_7	libSceLibcInternal.sprx	_WStoul	in:3100320033006100620063000000,outptr:0,i:-1	r64	ok	0x0000000000000000	-	a1=ptr+0	errno=0
+libcnum_wide_b_1	libSceLibcInternal.sprx	_WStoul	in:390039003900390039003900390039003900390039003900390039003900390039003900390039000000,outptr:0,i:10	r64	ok	0xffffffffffffffff	-	a1=ptr+40	errno=34
+libcnum_wide_c_1_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:1	ret	ok	0x0000000000000001	-
+libcnum_wide_c_1_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:1	ret	ok	0x0000000000000001	-
+libcnum_wide_c_1_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:1	ret	ok	0x0000000000000000	-
+libcnum_wide_c_1_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:1	ret	ok	0x0000000000000001	-
+libcnum_wide_c_2_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:2	ret	ok	0x0000000000000001	-
+libcnum_wide_c_2_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:2	ret	ok	0x0000000000000000	-
+libcnum_wide_c_2_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:2	ret	ok	0x0000000000000000	-
+libcnum_wide_c_2_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:2	ret	ok	0x0000000000000001	-
+libcnum_wide_c_3_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:3	ret	ok	0x0000000000000000	-
+libcnum_wide_c_3_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:3	ret	ok	0x0000000000000000	-
+libcnum_wide_c_3_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:3	ret	ok	0x0000000000000000	-
+libcnum_wide_c_3_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:3	ret	ok	0x0000000000000000	-
+libcnum_wide_c_4_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:4	ret	ok	0x0000000000000000	-
+libcnum_wide_c_4_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:4	ret	ok	0x0000000000000001	-
+libcnum_wide_c_4_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:4	ret	ok	0x0000000000000000	-
+libcnum_wide_c_4_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:4	ret	ok	0x0000000000000000	-
+libcnum_wide_c_5_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:5	ret	ok	0x0000000000000001	-
+libcnum_wide_c_5_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:5	ret	ok	0x0000000000000001	-
+libcnum_wide_c_5_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:5	ret	ok	0x0000000000000000	-
+libcnum_wide_c_5_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:5	ret	ok	0x0000000000000001	-
+libcnum_wide_c_6_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:6	ret	ok	0x0000000000000001	-
+libcnum_wide_c_6_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:6	ret	ok	0x0000000000000000	-
+libcnum_wide_c_6_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:6	ret	ok	0x0000000000000000	-
+libcnum_wide_c_6_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:6	ret	ok	0x0000000000000000	-
+libcnum_wide_c_7_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:7	ret	ok	0x0000000000000001	-
+libcnum_wide_c_7_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:7	ret	ok	0x0000000000000001	-
+libcnum_wide_c_7_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:7	ret	ok	0x0000000000000001	-
+libcnum_wide_c_7_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:7	ret	ok	0x0000000000000001	-
+libcnum_wide_c_8_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:8	ret	ok	0x0000000000000000	-
+libcnum_wide_c_8_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:8	ret	ok	0x0000000000000000	-
+libcnum_wide_c_8_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:8	ret	ok	0x0000000000000000	-
+libcnum_wide_c_8_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:8	ret	ok	0x0000000000000000	-
+libcnum_wide_c_9_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:9	ret	ok	0x0000000000000000	-
+libcnum_wide_c_9_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:9	ret	ok	0x0000000000000000	-
+libcnum_wide_c_9_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:9	ret	ok	0x0000000000000001	-
+libcnum_wide_c_9_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:9	ret	ok	0x0000000000000000	-
+libcnum_wide_c_10_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:10	ret	ok	0x0000000000000000	-
+libcnum_wide_c_10_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:10	ret	ok	0x0000000000000000	-
+libcnum_wide_c_10_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:10	ret	ok	0x0000000000000000	-
+libcnum_wide_c_10_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:10	ret	ok	0x0000000000000001	-
+libcnum_wide_c_11_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:11	ret	ok	0x0000000000000001	-
+libcnum_wide_c_11_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:11	ret	ok	0x0000000000000001	-
+libcnum_wide_c_11_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:11	ret	ok	0x0000000000000000	-
+libcnum_wide_c_11_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:11	ret	ok	0x0000000000000001	-
+libcnum_wide_c_12_a	libSceLibcInternal.sprx	_Iswctype	i:97,i:12	ret	ok	0x0000000000000000	-
+libcnum_wide_c_12_5	libSceLibcInternal.sprx	_Iswctype	i:53,i:12	ret	ok	0x0000000000000000	-
+libcnum_wide_c_12_space	libSceLibcInternal.sprx	_Iswctype	i:32,i:12	ret	ok	0x0000000000000001	-
+libcnum_wide_c_12_upper_a	libSceLibcInternal.sprx	_Iswctype	i:65,i:12	ret	ok	0x0000000000000000	-
+libcnum_wide_e_0	libSceLibcInternal.sprx	_Iswctype	i:97,i:0	ret	ok	0x0000000000000000	-
+libcnum_wide_e_1	libSceLibcInternal.sprx	_Iswctype	i:97,i:13	ret	ok	0x0000000000000000	-
+libcnum_mbconv_2_1	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0x41,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0100000000000000	errno=0
+libcnum_mbconv_2_2	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0xe4,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0200000000000000	errno=0
+libcnum_mbconv_2_3	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0x100,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0200000000000000	errno=0
+libcnum_mbconv_2_4	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0x20ac,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0300000000000000	errno=0
+libcnum_mbconv_2_5	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0xd800,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0300000000000000	errno=0
+libcnum_mbconv_2_6	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0xffff,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0300000000000000	errno=0
+libcnum_mbconv_2_7	libSceLibcInternal.sprx	wcrtomb_s	out:8,out:16,i:8,i:0x0,in:0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000		ok	0x0000000000000000	-	a0=0100000000000000	errno=0
+libcnum_mbconv_3_1	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0x41		ok	0x0000000000000000	-	a0=01000000	errno=0
+libcnum_mbconv_3_2	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0xe4		ok	0x0000000000000000	-	a0=02000000	errno=0
+libcnum_mbconv_3_3	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0x100		ok	0x0000000000000000	-	a0=02000000	errno=0
+libcnum_mbconv_3_4	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0x20ac		ok	0x0000000000000000	-	a0=03000000	errno=0
+libcnum_mbconv_3_5	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0xd800		ok	0x0000000000000000	-	a0=03000000	errno=0
+libcnum_mbconv_3_6	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0xffff		ok	0x0000000000000000	-	a0=03000000	errno=0
+libcnum_mbconv_3_7	libSceLibcInternal.sprx	wctomb_s	out:4,out:16,i:8,i:0x0		ok	0x0000000000000000	-	a0=01000000	errno=0
+libcnum_mbconv_3_9	libSceLibcInternal.sprx	wctomb_s	out:4,null,i:0,i:0		ok	0x0000000000000000	-	a0=00000000	errno=0
+libcnum_mbconv_4_1	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:8,s:A,i:16		ok	0x0000000000000000	-	a0=0100000000000000	errno=0
+libcnum_mbconv_4_2	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:8,s:\xc3\xa4,i:16		ok	0x0000000000000000	-	a0=0100000000000000	errno=0
+libcnum_mbconv_4_3	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:8,s:\xe2\x82\xac,i:16		ok	0x0000000000000000	-	a0=0100000000000000	errno=0
+libcnum_mbconv_4_4	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:8,s:\xf0\x9f\x98\x80,i:16		ok	0x0000000000000056	-	a0=ffffffffffffffff	errno=86
+libcnum_mbconv_4_5	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:8,s:\xff,i:16		ok	0x0000000000000056	-	a0=ffffffffffffffff	errno=86
+libcnum_mbconv_4_6	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:3,s:AB,i:16		ok	0x0000000000000000	-	a0=0200000000000000	errno=0
+libcnum_mbconv_4_7	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:3,s:ABCD,i:2		ok	0x0000000000000000	-	a0=0200000000000000	errno=0
+libcnum_mbconv_4_8	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:2,s:,i:16		ok	0x0000000000000000	-	a0=0000000000000000	errno=0
+libcnum_mbconv_4_9	libSceLibcInternal.sprx	mbstowcs_s	out:8,out:24,i:8,s:\xc3,i:16		ok	0x0000000000000056	-	a0=ffffffffffffffff	errno=86
+libcnum_mbsinit_n_1	libSceLibcInternal.sprx	mbsinit	null	ret	ok	0x0000000000000001	-	errno=0
+libcnum_mbsinit_n_2	libSceLibcInternal.sprx	mbsinit	in:00000000000000000000000000000000	ret	ok	0x0000000000000001	-	errno=0
+libcnum_mbsinit_n_3	libSceLibcInternal.sprx	mbsinit	in:00000000000000000000010000000000	ret	ok	0x0000000000000000	-	errno=0
+libcnum_mbsinit_n_4	libSceLibcInternal.sprx	mbsinit	in:ffffffffffffffffffff0000ffffffff	ret	ok	0x0000000000000001	-	errno=0
+libcnum_mbsinit_n_5	libSceLibcInternal.sprx	mbsinit	in:41414141414141410000000000000000	ret	ok	0x0000000000000001	-	errno=0
+libcnum_classes_0x0_61	libSceLibcInternal.sprx	_Iswctype	i:0x61,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_41	libSceLibcInternal.sprx	_Iswctype	i:0x41,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_30	libSceLibcInternal.sprx	_Iswctype	i:0x30,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_20	libSceLibcInternal.sprx	_Iswctype	i:0x20,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_5f	libSceLibcInternal.sprx	_Iswctype	i:0x5f,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_1	libSceLibcInternal.sprx	_Iswctype	i:0x1,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_e9	libSceLibcInternal.sprx	_Iswctype	i:0xe9,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x0_3042	libSceLibcInternal.sprx	_Iswctype	i:0x3042,i:0	ret	ok	0x0000000000000000	-
+libcnum_classes_0x1_20	libSceLibcInternal.sprx	_Iswctype	i:0x20,i:1	ret	ok	0x0000000000000000	-
+libcnum_classes_0x1_5f	libSceLibcInternal.sprx	_Iswctype	i:0x5f,i:1	ret	ok	0x0000000000000000	-
+libcnum_classes_0x1_1	libSceLibcInternal.sprx	_Iswctype	i:0x1,i:1	ret	ok	0x0000000000000000	-
+libcnum_classes_0x1_e9	libSceLibcInternal.sprx	_Iswctype	i:0xe9,i:1	ret	ok	0x0000000000000000	-
+libcnum_classes_0x1_3042	libSceLibcInternal.sprx	_Iswctype	i:0x3042,i:1	ret	ok	0x0000000000000000	-
+libcnum_classes_0x2_30	libSceLibcInternal.sprx	_Iswctype	i:0x30,i:2	ret	ok	0x0000000000000000	-
+libcnum_classes_0x2_20	libSceLibcInternal.sprx	_Iswctype	i:0x20,i:2	ret	ok	0x0000000000000000	-
+libcnum_classes_0x2_5f	libSceLibcInternal.sprx	_Iswctype	i:0x5f,i:2	ret	ok	0x0000000000000000	-
+libcnum_classes_0x2_1	libSceLibcInternal.sprx	_Iswctype	i:0x1,i:2	ret	ok	0x0000000000000000	-
+libcnum_classes_0x2_e9	libSceLibcInternal.sprx	_Iswctype	i:0xe9,i:2	ret	ok	0x0000000000000000	-
+libcnum_classes_0x2_3042	libSceLibcInternal.sprx	_Iswctype	i:0x3042,i:2	ret	ok	0x0000000000000000	-
+libcnum_classes_0xb_20	libSceLibcInternal.sprx	_Iswctype	i:0x20,i:11	ret	ok	0x0000000000000000	-
+libcnum_classes_0xb_5f	libSceLibcInternal.sprx	_Iswctype	i:0x5f,i:11	ret	ok	0x0000000000000000	-
+libcnum_classes_0xb_1	libSceLibcInternal.sprx	_Iswctype	i:0x1,i:11	ret	ok	0x0000000000000000	-
+libcnum_classes_0xb_e9	libSceLibcInternal.sprx	_Iswctype	i:0xe9,i:11	ret	ok	0x0000000000000000	-
+libcnum_classes_0xb_3042	libSceLibcInternal.sprx	_Iswctype	i:0x3042,i:11	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_61	libSceLibcInternal.sprx	_Iswctype	i:0x61,i:12	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_41	libSceLibcInternal.sprx	_Iswctype	i:0x41,i:12	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_30	libSceLibcInternal.sprx	_Iswctype	i:0x30,i:12	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_5f	libSceLibcInternal.sprx	_Iswctype	i:0x5f,i:12	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_1	libSceLibcInternal.sprx	_Iswctype	i:0x1,i:12	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_e9	libSceLibcInternal.sprx	_Iswctype	i:0xe9,i:12	ret	ok	0x0000000000000000	-
+libcnum_classes_0xc_3042	libSceLibcInternal.sprx	_Iswctype	i:0x3042,i:12	ret	ok	0x0000000000000000	-
