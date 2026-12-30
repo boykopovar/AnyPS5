@@ -794,7 +794,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto bias = static_cast<float>(static_cast<std::int32_t>(((words[2] & 0x3fffu) ^ 0x2000u) - 0x2000u)) / 256.0f;
             plan.specialization.push_back({PipelineSpecialization::GatherLodBase + index, state});
             plan.specialization.push_back({PipelineSpecialization::GatherLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
-            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, words[3] >> 30u});
+            const bool compared = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return pair.sampler == index && info.images.at(pair.image).depthCompare; });
+            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, (words[3] >> 30u) | (compared ? ((words[0] >> 12u) & 7u) << PipelineSpecialization::GatherCompareFunctionShift : 0u)});
         }
     }
     for (const auto& pair : info.sampledPairs) {

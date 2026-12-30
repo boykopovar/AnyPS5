@@ -1236,7 +1236,7 @@ static void ApplySamplerParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& para
             break;
         case SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP:
         case SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_EXIT_LOOP: {
-            const auto looping = std::find_if(voice.blocks.begin(), voice.blocks.end(), [](const Ngs2Block& block) { return block.info.num_repeats != 0; });
+            const auto looping = std::find_if(voice.blocks.begin(), voice.blocks.end(), [](const Ngs2Block& block) { return block.info.num_repeats > 1; });
             if (looping != voice.blocks.end()) looping->info.num_repeats = 0;
             break;
         }
