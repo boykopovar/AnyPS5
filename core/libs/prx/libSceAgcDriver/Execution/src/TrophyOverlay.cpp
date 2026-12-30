@@ -205,17 +205,21 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, 
         }
         const auto remaining = expires - now;
         if (remaining > 0s) {
+            const bool resized = preparedExtent.width != extent.width || preparedExtent.height != extent.height;
             if (preparing.valid() && preparing.wait_for(0s) == std::future_status::ready) {
                 try {
-                    shown = preparing.get();
-                    shownExtent = preparedExtent;
+                    auto layout = preparing.get();
+                    if (!resized) {
+                        shown = std::move(layout);
+                        shownExtent = preparedExtent;
+                    }
                 } catch (const std::exception&) {
                     shown = {};
                     return nullptr;
                 }
                 if (shown.rects.empty()) return nullptr;
             }
-            if (!preparing.valid() && (preparedExtent.width != extent.width || preparedExtent.height != extent.height)) Prepare(extent);
+            if (!preparing.valid() && resized) Prepare(extent);
             const auto elapsed = 4600ms - remaining;
             const float fade = std::min(1.0f, std::chrono::duration<float>(std::min(elapsed, remaining)).count() / 0.3f);
             shown.opacity = fade * fade * (3 - 2 * fade);

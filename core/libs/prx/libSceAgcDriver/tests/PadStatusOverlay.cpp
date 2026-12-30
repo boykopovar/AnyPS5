@@ -382,6 +382,8 @@ void trophyTimingTests() {
         }
         throw std::runtime_error("a resized window did not redraw the trophy notice");
     };
+    require(overlay.Current({3840, 2160}, false, false, now) != nullptr, "a trophy notice disappeared while preparing a larger layout");
+    resize({960, 540}, 250, 18);
     resize({1500, 844}, 391, 28);
     resize(resized, 500, 36);
     for (int attempt = 0; attempt < 5000; ++attempt) {
