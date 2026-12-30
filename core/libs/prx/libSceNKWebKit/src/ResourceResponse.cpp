@@ -29,8 +29,10 @@
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/ResponseTimes.hpp"
 #include "prx/libSceNKWebKit/src/ReturnedSeconds.hpp"
+#include "prx/libSceIcu/Properties.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace {
 
@@ -98,14 +101,21 @@ auto VisitString(const StringImpl* impl, Operation operation) {
     return operation(std::u16string_view(static_cast<const char16_t*>(impl->data), impl->length));
 }
 
+bool HasWebKit616() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
 bool IsSpace(char16_t value) {
+    constexpr signed char whiteSpaceNeutral = 9;
+    if (value > 0xff && !HasWebKit616()) return u_charDirection_nid_postfix(value) == whiteSpaceNeutral;
     return value == ' ' || (value >= '\t' && value <= '\r');
 }
 
 template<class Char>
 std::basic_string_view<Char> Trim(std::basic_string_view<Char> value) {
-    while (!value.empty() && IsSpace(value.front())) value.remove_prefix(1);
-    while (!value.empty() && IsSpace(value.back())) value.remove_suffix(1);
+    const auto isSpace = [](Char character) { return IsSpace(static_cast<std::make_unsigned_t<Char>>(character)); };
+    while (!value.empty() && isSpace(value.front())) value.remove_prefix(1);
+    while (!value.empty() && isSpace(value.back())) value.remove_suffix(1);
     return value;
 }
 
@@ -130,10 +140,13 @@ template<class Char>
 String DecodeFilename(std::basic_string_view<Char> value) {
     if (value.size() > 0x7fffffff) throw std::length_error("response string too long");
     if (value.empty()) return String(NKWebKit::WtfAbi::EmptyStringImpl());
-    if constexpr (sizeof(Char) == 1)
-        return _ZN3WTF6String26fromUTF8WithLatin1FallbackEPKhm(reinterpret_cast<const unsigned char*>(value.data()), value.size());
-    else
+    if constexpr (sizeof(Char) == 1) {
+        const auto* const characters = reinterpret_cast<const unsigned char*>(value.data());
+        if (HasWebKit616()) return _ZN3WTF6String26fromUTF8WithLatin1FallbackEPKhm(characters, value.size());
+        return _ZN3WTF10StringImpl6createEPKhj(characters, static_cast<unsigned>(value.size()));
+    } else {
         return _ZN3WTF10StringImpl6createEPKDsj(value.data(), static_cast<unsigned>(value.size()));
+    }
 }
 
 template<class Char>
@@ -144,7 +157,8 @@ std::optional<std::basic_string_view<Char>> FilenameParameter(std::basic_string_
         const auto equal = field.find('=');
         if (equal != field.npos && MatchesAscii(Trim(field.substr(0, equal)), "filename")) {
             auto value = Trim(field.substr(equal + 1));
-            if (value.size() > 1 && value.front() == '"') value = value.substr(1, value.size() - 2);
+            const std::size_t shortestQuotedSize = HasWebKit616() ? 2 : 1;
+            if (value.size() >= shortestQuotedSize && value.front() == '"') value = value.substr(1, value.size() - 2);
             return value;
         }
         if (semicolon == remaining.npos) break;
