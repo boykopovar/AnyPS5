@@ -160,6 +160,14 @@ bool ReadRecordI32(const std::uint8_t *record, std::size_t offset, int32_t &valu
     return CopyIn(&value, address, sizeof(value));
 }
 
+bool WriteRecordI32(std::uint8_t *record, std::size_t offset, int32_t previous, int32_t value) {
+    const void *address = nullptr;
+    if (!OffsetPointer(record, offset, address)) return false;
+    if (CopyOut(const_cast<void *>(address), &value, sizeof(value))) return true;
+    CopyOut(const_cast<void *>(address), &previous, sizeof(previous));
+    return false;
+}
+
 int userDbRegister(void *context, int userId, const void *feature, int featureSize) {
     if (userId <= 0 || feature == nullptr || featureSize > kMaxFeatureSize ||
         featureSize <= 0) {
@@ -222,7 +230,7 @@ bool wipeFeature(std::uint8_t *block) {
     return true;
 }
 
-int userDbUnregister(void *context, int userId) {
+int FindUserEntry(const void *context, int userId, int32_t &index, std::array<std::uint8_t, kUserEntryStride> &entry) {
     if (userId <= 0) {
         return kErrInvalid;
     }
@@ -234,27 +242,17 @@ int userDbUnregister(void *context, int userId) {
         return kErrNotFound;
     }
     for (int32_t i = 0; i < count; ++i) {
-        std::array<std::uint8_t, kUserEntryStride> entry{};
-        if (!ReadUserEntry(context, i, entry)) {
+        std::array<std::uint8_t, kUserEntryStride> candidate{};
+        if (!ReadUserEntry(context, i, candidate)) {
             return kErrInvalid;
         }
         int32_t existing = 0;
-        std::memcpy(&existing, entry.data() + 8, sizeof(existing));
-        if (entry[0] == 0 || existing != userId) {
-            continue;
+        std::memcpy(&existing, candidate.data() + 8, sizeof(existing));
+        if (candidate[0] != 0 && existing == userId) {
+            index = i;
+            entry = candidate;
+            return 0;
         }
-        const int32_t neg = -1;
-        std::memcpy(entry.data() + 4, &neg, sizeof(neg));
-        std::memcpy(entry.data() + 8, &neg, sizeof(neg));
-        entry[0] = 0;
-        if (!WriteUserEntry(context, i, entry)) {
-            return kErrInvalid;
-        }
-        std::uint8_t *features = nullptr;
-        if (!UserFeatureBlock(context, i, features) || !wipeFeature(features)) {
-            return kErrInvalid;
-        }
-        return 0;
     }
     return kErrNotFound;
 }
@@ -308,9 +306,14 @@ int APS5_VABI sceFaceTrackerUnregisterUser(int userId, void *context) {
     if (int error = 0; !CheckContext(context, error)) {
         return error;
     }
-    const int ret = userDbUnregister(context, userId);
-    if (ret != 0) {
-        return ret;
+    int32_t index = -1;
+    std::array<std::uint8_t, kUserEntryStride> entry{};
+    if (const int result = FindUserEntry(context, userId, index, entry); result != 0) {
+        return result;
+    }
+    std::uint8_t *features = nullptr;
+    if (!UserFeatureBlock(context, index, features) || !wipeFeature(features)) {
+        return kErrInvalid;
     }
     int32_t count = 0;
     if (!ReadTrackCount(context, count)) {
@@ -325,14 +328,18 @@ int APS5_VABI sceFaceTrackerUnregisterUser(int userId, void *context) {
         if (!ReadRecordI32(record, kRecordUserId, current)) {
             return kErrInvalid;
         }
-        if (current == userId) {
-            const int32_t neg = -1;
-            if (!CopyFieldOut(record, kRecordUserId, &neg, sizeof(neg))) {
-                return kErrInvalid;
-            }
+        if (current != userId) {
+            continue;
+        }
+        if (!WriteRecordI32(record, kRecordUserId, current, -1)) {
+            return kErrInvalid;
         }
     }
-    return 0;
+    const int32_t neg = -1;
+    std::memcpy(entry.data() + 4, &neg, sizeof(neg));
+    std::memcpy(entry.data() + 8, &neg, sizeof(neg));
+    entry[0] = 0;
+    return WriteUserEntry(context, index, entry) ? 0 : kErrInvalid;
 }
 
 int APS5_VABI sceFaceTrackerAddUserFeature() {
