@@ -147,8 +147,17 @@ test('shared input warnings translate all owners and mark built-in bindings', ()
     assert.equal(diagnostic('sv', warning.message), 'KEY:F styr Cross och Square och RightStickLeft (inbyggd).');
     for (const code of controllerLocales) {
         const text = diagnostic(code, warning.message);
-        assert.match(text, /^KEY:F .*Cross .*Square .*RightStickLeft/u, code);
+        assert.match(text, /^\u2066?KEY:F\u2069? .*Cross .*Square .*RightStickLeft/u, code);
         assert.doesNotMatch(text, / controls | and |\(built-in\)/u, code);
+    }
+});
+
+test('shared key warnings keep the bracket with its KEY prefix in right-to-left text', () => {
+    const {entries} = parseIni('Cross = KEY:[\nCircle = KEY:[');
+    const [warning] = validate(entries).warnings;
+    for (const {code, direction} of locales) {
+        const prefix = direction === 'rtl' ? '\u2066KEY:[\u2069 ' : 'KEY:[ ';
+        assert.ok(diagnostic(code, warning.message).startsWith(prefix), code);
     }
 });
 

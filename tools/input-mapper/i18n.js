@@ -1788,9 +1788,10 @@ export function translate(locale, key, values = {}) {
 const controllerSlotError = /^Controller slot must be P1, P2, P3 or P4\.$/u;
 const turboModeError = /Mode must be TURBO\.$/u;
 const turboRateError = /^(TurboRateHz) must be a whole number from (\d+) to (\d+)\.$/u;
+const sharedInput = /^((?:KEY|MOUSE|WHEEL|PAD):.+) controls (.+)\.$/u;
 
 function diagnosticOwners(verb, conjunction, builtin, period = '.') {
-    return [/^((?:KEY|MOUSE|WHEEL|PAD):.+) controls (.+)\.$/u, (_, source, owners) => {
+    return [sharedInput, (_, source, owners) => {
         const list = owners.replaceAll(' (built-in)', builtin).replaceAll(' and ', ` ${conjunction} `);
         return `${source} ${verb} ${list}${period}`;
     }];
@@ -2094,6 +2095,8 @@ export function diagnostic(locale, message) {
         const [, name, reason] = named;
         return format(`__name__: ${reason}.`).replace('__name__', () => literal(name));
     }
+    const shared = rtl && sharedInput.exec(message);
+    if (shared) return format(message).replace(shared[1], () => literal(shared[1]));
     return format(message);
 }
 
