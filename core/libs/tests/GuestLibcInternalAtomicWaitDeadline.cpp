@@ -157,11 +157,11 @@ void CheckPosixSpawnSignalAttributes() {
         posix_spawn_nid_postfix(&rejectedProcess, program, nullptr, &attributes, childArguments, nullptr);
     }), "non-empty POSIX_SPAWN_SETSIGMASK must throw on Windows");
 #else
-    Require(posix_spawnattr_setflags_nid_postfix(&attributes, 0x40) == 0, "setflags 0x40 must succeed");
+    Require(posix_spawnattr_setflags_nid_postfix(&attributes, 0x04) == 0, "setflags 0x04 must succeed");
     std::int32_t rejectedProcess = -1;
     Require(ThrowsRuntimeError([&] {
         posix_spawn_nid_postfix(&rejectedProcess, program, nullptr, &attributes, childArguments, nullptr);
-    }), "unsupported flag 0x40 must throw on POSIX");
+    }), "unsupported flag 0x04 must throw on POSIX");
 #endif
 
     Require(posix_spawnattr_destroy_nid_postfix(&attributes) == 0, "posix_spawnattr_destroy must succeed");

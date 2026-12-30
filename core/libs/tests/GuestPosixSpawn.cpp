@@ -246,9 +246,9 @@ static void CheckSpawn() {
     Check(posix_spawnp_nid_postfix(&processId, "tool.elf", nullptr, nullptr, arguments, nullptr) == NoSuchFile);
     Check(chdir_nid_postfix(guest.c_str()) == 0);
     Check(ReportsNotImplemented([&] { posix_spawnp_nid_postfix(&processId, "tool.elf", nullptr, nullptr, arguments, nullptr); },
-        "posix_spawnp: executables outside /app0 (./tool.elf) not implemented"));
+        "posix_spawnp: executables outside /app0 (" + guest + "/./tool.elf) not implemented"));
     Check(ReportsNotImplemented([&] { posix_spawn_nid_postfix(&processId, "tool.elf", nullptr, nullptr, arguments, nullptr); },
-        "posix_spawn: executables outside /app0 (tool.elf) not implemented"));
+        "posix_spawn: executables outside /app0 (" + existing + ") not implemented"));
     Check(chdir_nid_postfix("/") == 0);
 
     Check(unsetenv_nid_postfix("PATH") == 0);
@@ -612,6 +612,15 @@ static void CheckRelativeProgramPaths() {
     spawn("child.bin", "child-exit-42", false);
     spawn("./child.bin", "child-exit-42", false);
     spawn("eboot.bin", "child-exit-42", false);
+    for (const char* rejected : {"/app0/child.bin/", "/app0/child.bin/.", "child.bin/", "child.bin/."}) {
+        char* arguments[] = {const_cast<char*>(rejected), nullptr};
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t processId = Sentinel;
+        const int result = posix_spawn_nid_postfix(&processId, rejected, nullptr, nullptr, arguments, nullptr);
+        if (result != 20) std::fprintf(stderr, "Spawn path=%s: expected 20, observed %d\n", rejected, result);
+        Check(result == 20);
+        Check(processId == Sentinel);
+    }
     Check(setenv_nid_postfix("PATH", "", 1) == 0);
     spawn("child.bin", "child-exit-42", true);
     spawn("./child.bin", "child-exit-42", true);
@@ -863,8 +872,10 @@ int main() {
             std::_Exit(isolatedIn && isolatedOut && isolatedErr ? 0 : 12);
         }
 #ifndef _WIN32
-        if (std::strcmp(role, "child-fd-flags") == 0)
-            std::_Exit((fcntl_nid_postfix(1, 3) & 0x4) != 0 ? 0 : 12);
+        if (std::strcmp(role, "child-fd-flags") == 0) {
+            const int flags = fcntl_nid_postfix(1, 3);
+            std::_Exit(flags >= 0 && (flags & 0x4) != 0 ? 0 : 12);
+        }
 #endif
         std::_Exit(99);
     }

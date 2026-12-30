@@ -28,7 +28,6 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #endif
@@ -60,16 +59,10 @@ constexpr std::string_view MainExecutable = "/app0/eboot.bin";
 constexpr wchar_t LoadExecParentVariable[] = L"ANYPS5_LOADEXEC_PARENT";
 constexpr wchar_t LoadExecSkipVariable[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
 #else
-#if defined(__linux__)
-constexpr std::uint32_t SpawnFlagsImplemented = 0x3f;
-#else
 constexpr std::uint32_t SpawnFlagsImplemented = 0x33;
-#endif
 #endif
 constexpr std::uint32_t SpawnFlagResetIds = 0x01;
 constexpr std::uint32_t SpawnFlagSetGroup = 0x02;
-constexpr std::uint32_t SpawnFlagSetSchedParam = 0x04;
-constexpr std::uint32_t SpawnFlagSetScheduler = 0x08;
 constexpr std::uint32_t SpawnFlagSetSigDef = 0x10;
 constexpr std::uint32_t SpawnFlagSetSigMask = 0x20;
 
@@ -123,18 +116,19 @@ int Append(PosixSpawnFileActions& actions, PosixSpawnFileAction action) {
     return 0;
 }
 
-std::string GuestAbsolutePath(std::string path) {
-    for (char& character : path) if (character == '\\') character = '/';
-    std::string base;
-    if (path.empty() || path.front() != '/') {
-        std::vector<char> buffer(256);
-        while (getcwd_nid_postfix(buffer.data(), buffer.size()) == nullptr) {
-            if (*__error_nid_postfix() != ERANGE || buffer.size() >= 65536) return {};
-            buffer.resize(buffer.size() * 2);
-        }
-        base = buffer.data();
-        for (char& character : base) if (character == '\\') character = '/';
+std::string GuestCurrentDirectory() {
+    std::vector<char> buffer(256);
+    while (getcwd_nid_postfix(buffer.data(), buffer.size()) == nullptr) {
+        if (*__error_nid_postfix() != ERANGE || buffer.size() >= 65536) return {};
+        buffer.resize(buffer.size() * 2);
     }
+    std::string current = buffer.data();
+    for (char& character : current) if (character == '\\') character = '/';
+    return current;
+}
+
+std::string GuestNormalizedPath(std::string path) {
+    for (char& character : path) if (character == '\\') character = '/';
     std::vector<std::string> components;
     const auto append = [&components](const std::string& text) {
         std::size_t start = 0;
@@ -149,7 +143,6 @@ std::string GuestAbsolutePath(std::string path) {
             start = separator + 1;
         }
     };
-    append(base);
     append(path);
     std::string absolute = "/";
     for (std::size_t index = 0; index < components.size(); ++index) {
@@ -161,7 +154,15 @@ std::string GuestAbsolutePath(std::string path) {
 
 int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
     if (name.empty()) return NoSuchFile;
+    const std::string cwd = GuestCurrentDirectory();
+    const auto absolutePath = [&cwd](std::string candidate) -> std::string {
+        for (char& character : candidate) if (character == '\\') character = '/';
+        if (!candidate.empty() && candidate.front() == '/') return candidate;
+        if (cwd.empty()) return {};
+        return cwd + '/' + candidate;
+    };
     const auto inspect = [&found](const std::string& candidate, bool& inaccessible) -> int {
+        if (candidate.empty()) return NoSuchFile;
         std::filesystem::path native;
         const int resolved = ResolvePathError_nid_no_patch(candidate.c_str(), native);
         if (resolved != 0) return resolved;
@@ -180,9 +181,9 @@ int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
         found = candidate;
         return 0;
     };
-    if (!searchesPath || name.find('/') != std::string_view::npos) {
+    if (!searchesPath || name.find_first_of("/\\") != std::string_view::npos) {
         bool inaccessible = false;
-        return inspect(std::string(name), inaccessible);
+        return inspect(absolutePath(std::string(name)), inaccessible);
     }
     const char* variable = getenv_nid_postfix("PATH");
     std::string_view directories = variable != nullptr ? std::string_view(variable) : DefaultSearchPath;
@@ -190,7 +191,7 @@ int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
     while (true) {
         const auto separator = directories.find(':');
         const auto directory = directories.substr(0, separator);
-        const std::string candidate = (directory.empty() ? std::string(".") : std::string(directory)) + '/' + std::string(name);
+        const std::string candidate = absolutePath((directory.empty() ? std::string(".") : std::string(directory)) + '/' + std::string(name));
         if (inspect(candidate, inaccessible) == 0) return 0;
         if (separator == std::string_view::npos) return inaccessible ? PermissionDenied : NoSuchFile;
         directories.remove_prefix(separator + 1);
@@ -199,8 +200,7 @@ int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
 
 std::filesystem::path ConvertedExecutableTarget(const char* function, const std::string& guest) {
     const auto own = HostExecutable::Own("posix_spawn");
-    const std::string absolute = GuestAbsolutePath(guest);
-    std::string resolved = absolute.empty() ? guest : absolute;
+    std::string resolved = GuestNormalizedPath(guest);
     if (resolved == "/app0") resolved = "/app0/";
     if (!resolved.starts_with(ApplicationRoot))
         NotImplemented_nid_no_patch((std::string(function) + ": executables outside /app0 (" + guest + ")").c_str());
@@ -529,22 +529,6 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             hostFlags |= POSIX_SPAWN_SETPGROUP;
             posix_spawnattr_setpgroup(usedAttributes, (*attributes)->processGroup);
         }
-#if defined(__linux__)
-        if ((flags & (SpawnFlagSetSchedParam | SpawnFlagSetScheduler)) != 0) {
-            struct sched_param hostParameter{};
-            hostParameter.sched_priority = (*attributes)->schedulingPriority;
-            posix_spawnattr_setschedparam(usedAttributes, &hostParameter);
-            if ((flags & SpawnFlagSetSchedParam) != 0) hostFlags |= POSIX_SPAWN_SETSCHEDPARAM;
-            if ((flags & SpawnFlagSetScheduler) != 0) {
-                const int policyError = HostSpawnError(posix_spawnattr_setschedpolicy(usedAttributes, (*attributes)->schedulingPolicy));
-                if (policyError != 0) {
-                    posix_spawnattr_destroy(usedAttributes);
-                    return policyError;
-                }
-                hostFlags |= POSIX_SPAWN_SETSCHEDULER;
-            }
-        }
-#endif
         if ((flags & SpawnFlagSetSigDef) != 0) {
             hostFlags |= POSIX_SPAWN_SETSIGDEF;
             const sigset_t hostDefault = GuestSetToHost((*attributes)->signalDefault);
