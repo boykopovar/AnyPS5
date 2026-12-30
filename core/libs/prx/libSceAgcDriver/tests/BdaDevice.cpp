@@ -187,12 +187,16 @@ public:
             queue.pQueuePriorities = &priority;
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
-            address.pNext = &bytes;
+            std::vector<const char*> extensionsEnabled{VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME};
+            bytePointers = bytes.storageBuffer8BitAccess == VK_TRUE;
+            if (bytePointers) {
+                address.pNext = &bytes;
+                extensionsEnabled.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+            }
             if (storage16) {
                 storage16Features.pNext = address.pNext;
                 address.pNext = &storage16Features;
             }
-            std::vector<const char*> extensionsEnabled{VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_8BIT_STORAGE_EXTENSION_NAME};
             const bool externalHost = importHostMemory && std::any_of(available.begin(), available.end(), [](const auto& item) { return std::strcmp(item.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0; });
             if (externalHost) extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &address};
@@ -231,6 +235,7 @@ public:
     const Context& GetContext() const { return context; }
     bool RunsOnCpu() const { return cpu; }
     bool Storage16() const { return storage16; }
+    bool HasBytePointers() const { return bytePointers; }
 
 private:
     template<typename TFunction>
@@ -253,6 +258,7 @@ private:
     VkInstance instance = VK_NULL_HANDLE;
     Context context{};
     bool cpu = false;
+    bool bytePointers = false;
     bool storage16 = false;
 };
 
@@ -293,13 +299,24 @@ int main(int argc, char** argv) {
         Require(buffer.Bytes()[255] == std::byte{0x5a}, "real BDA buffer mapping failed");
         RunWrittenRangeDecodeTests();
         std::cout << "BDA written-page block tests passed\n";
-        if (device->RunsOnCpu()) {
-            std::cout << "CPU Vulkan device: BDA read and multi-dword write execution not tested\n";
-        } else {
-            RunBdaExecutionTests(device->GetContext(), device->Storage16());
+        if (device->RunsOnCpu()) std::cout << "CPU Vulkan device: BDA read and multi-dword write execution not tested\n";
+        for (const bool bytePointers : {true, false}) {
+            if (bytePointers && !device->HasBytePointers()) {
+                std::cout << "no storageBuffer8BitAccess: BDA accesses through 8-bit pointers not tested\n";
+            } else {
+                SetBdaTestBytePointers(bytePointers);
+                for (const bool storage16 : {false, true}) {
+                    if (storage16 && !device->Storage16()) {
+                        std::cout << "no storageBuffer16BitAccess: BDA accesses through 16-bit pointers not tested\n";
+                        continue;
+                    }
+                    if (!device->RunsOnCpu()) RunBdaExecutionTests(device->GetContext(), storage16);
+                    RunBdaStoreExecutionTests(device->GetContext(), storage16);
+                    std::cout << (bytePointers ? "BDA store boundary tests passed with 8-bit pointers" : "BDA store boundary tests passed with 32-bit word byte access") << (storage16 ? " and 16-bit storage\n" : "\n");
+                }
+            }
         }
-        RunBdaStoreExecutionTests(device->GetContext(), device->Storage16());
-        std::cout << "BDA store boundary tests passed\n";
+        SetBdaTestBytePointers(device->HasBytePointers());
         RunBdaFaultSlotExecutionTests(device->GetContext());
         std::cout << "BDA report-only fault slot tests passed\n";
         RunColorTransferTests(device->GetContext());

@@ -12,6 +12,27 @@
 
 namespace {
 
+constexpr std::array<std::uint32_t, 1> BytePointerCapabilities{spv::CapabilityStorageBuffer8BitAccess};
+bool bytePointers = true;
+
+void UseTestTarget(ShaderRecompiler::SpirvEmitterState& state, bool storage16 = false) {
+    if (storage16) {
+        if (bytePointers) {
+            static constexpr std::array<std::uint32_t, 2> capabilities{spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityStorageBuffer16BitAccess};
+            static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_16bit_storage"};
+            state.supportedCapabilities = capabilities;
+            state.supportedExtensions = extensions;
+        } else {
+            static constexpr std::array<std::uint32_t, 1> capabilities{spv::CapabilityStorageBuffer16BitAccess};
+            static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_16bit_storage"};
+            state.supportedCapabilities = capabilities;
+            state.supportedExtensions = extensions;
+        }
+    } else if (bytePointers) {
+        state.supportedCapabilities = BytePointerCapabilities;
+    }
+}
+
 template<typename TEmit>
 std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool stops, const TEmit& emit, std::uint32_t extracted = 0, bool writes = false, bool storage16 = false, bool bindless = false) {
     using namespace ShaderRecompiler;
@@ -25,12 +46,7 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
         program.Resources().memoryInfo = {memory};
     }
     SpirvEmitterState state(program, {});
-    if (storage16) {
-        static constexpr std::array<std::uint32_t, 1> capabilities{spv::CapabilityStorageBuffer16BitAccess};
-        static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_16bit_storage"};
-        state.supportedCapabilities = capabilities;
-        state.supportedExtensions = extensions;
-    }
+    UseTestTarget(state, storage16);
     EmitBaseHeader(state.module, program);
     const auto define = [&](std::uint32_t binding) {
         const auto variable = state.module.DefineGlobalVariable(TypeStorageBufferPointer(state), spv::StorageClassStorageBuffer);
@@ -79,6 +95,10 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
     return state.module.Finalize();
 }
 
+}
+
+void SetBdaTestBytePointers(bool enabled) {
+    bytePointers = enabled;
 }
 
 std::vector<std::uint32_t> MakeBdaTestShader(std::uint64_t address, std::uint32_t bits, std::int64_t offset, bool storage16, bool bindless) {
@@ -175,12 +195,7 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
         program.Resources().memoryInfo = {memory};
     }
     SpirvEmitterState state(program, {});
-    if (reads.storage16) {
-        static constexpr std::array<std::uint32_t, 1> capabilities{spv::CapabilityStorageBuffer16BitAccess};
-        static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_16bit_storage"};
-        state.supportedCapabilities = capabilities;
-        state.supportedExtensions = extensions;
-    }
+    UseTestTarget(state, reads.storage16);
     EmitBaseHeader(state.module, program);
     if (reads.elect) {
         state.module.EmitCapability(spv::CapabilityGroupNonUniform);

@@ -3,8 +3,10 @@
 
 #include "RuntimeAbi.hpp"
 #include "BindlessImageAbi.hpp"
+#include "TexelOffsetLimits.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
+#include "SharedList.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include <algorithm>
 #include <array>
@@ -153,13 +155,14 @@ enum class ColorExportPacking : std::uint8_t {
     UnormTruncated16,
     UnormTruncated10_10_10_2,
     UnormTruncated5_6_5,
-    UnormTruncated5_5_5_1
+    UnormTruncated5_5_5_1,
+    Unorm10_10_10_2
 };
 
-inline constexpr auto LastColorExportPacking = ColorExportPacking::UnormTruncated5_5_5_1;
+inline constexpr auto LastColorExportPacking = ColorExportPacking::Unorm10_10_10_2;
 
 constexpr bool TruncatesUnorm(ColorExportPacking packing) {
-    return packing >= ColorExportPacking::UnormTruncated8 && packing <= LastColorExportPacking;
+    return packing >= ColorExportPacking::UnormTruncated8 && packing <= ColorExportPacking::UnormTruncated5_5_5_1;
 }
 
 enum class RasterPrimitive : std::uint8_t {
@@ -337,6 +340,7 @@ struct ShaderVertexStageInfo {
     float pointSize = 1.0f;
     float pointSizeMin = 0.0f;
     float pointSizeMax = 0.0f;
+    std::uint32_t instanceStepRate = 1;
 };
 
 struct ShaderFloatMode {
@@ -472,6 +476,8 @@ struct SpirvTarget {
     bool waveLdsMemoryBarriers = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool largePixelFunctionLdsBuffer = false;
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
@@ -500,6 +506,7 @@ struct SpirvTarget {
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
     bool sharedInt64Atomics = false;
+    TexelOffsetLimits texelOffsetLimits{};
 };
 
 struct BindingLayout {
@@ -619,6 +626,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     bool specializedImageSelectors = false;
 };
 
@@ -1170,6 +1178,7 @@ struct CompiledShaderArtifact {
     std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
+    bool orderedAppend = false;
     bool dispatchThreadLimit = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
@@ -1178,8 +1187,10 @@ struct CompiledShaderArtifact {
     std::vector<FragmentParameter> fragmentParameters;
     BarycentricEmulation barycentricEmulation;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     std::vector<std::uint32_t> stencilReferences;
     bool stencilReplaySafe = false;
+    bool stencilAttachmentExport = false;
     bool bdaWrites = false;
     bool layerReplaySafe = false;
     std::uint32_t stencilReferenceDword = 0xffffffffu;
@@ -1211,7 +1222,7 @@ struct ImageTableRecordLayout {
 struct ShaderInvocation {
     std::vector<PipelineSpecializationConstant> specialization;
     std::uint64_t specializationId = 0;
-    std::vector<DescriptorBinding> bindings;
+    SharedList<DescriptorBinding> bindings;
     std::vector<std::byte> pushConstants;
     bool readsDepthRemapPush = false;
     std::vector<VertexAttribute> vertexAttributes;
@@ -1224,6 +1235,30 @@ struct ShaderInvocation {
     std::uint64_t imageTableShader = 0;
     std::uint32_t imageTableFaults = 0;
     std::vector<BindlessImageAbi::TableRegistration> bindlessTables;
+};
+
+struct SpecializationTraceImage {
+    std::uint32_t image = 0;
+    std::uint32_t modes = 0;
+    std::string modeName;
+    std::uint32_t sites = 0;
+    std::uint32_t bodies = 0;
+    std::size_t switchWords = 0;
+};
+
+struct SpecializationTraceDescriptor {
+    bool image = false;
+    std::uint32_t slot = 0;
+    bool null = false;
+    std::uint32_t dwordCount = 0;
+    std::array<std::uint32_t, 8> dwords{};
+};
+
+struct SpecializationTrace {
+    std::vector<PipelineSpecializationConstant> constants;
+    std::size_t unfoldedWords = 0;
+    std::vector<SpecializationTraceImage> images;
+    std::vector<SpecializationTraceDescriptor> descriptors;
 };
 
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the
@@ -1257,7 +1292,7 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     bool cacheHit = false;
     std::uint32_t workgroupMemoryDwords = 0;
     std::vector<std::uint32_t> shaderDataUserWords;
-    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
+    std::shared_ptr<const SpecializationTrace> specializationTrace;
     [[nodiscard]] std::uint64_t PipelineVariantId() const { return specializationId != 0 ? specializationId : variantId; }
     [[nodiscard]] PipelineIdentity Identity() const {
         const auto hash = spirv.ContentHash();
@@ -1290,6 +1325,9 @@ struct MeshOutputUse {
     std::uint32_t clipDistances = 0;
     std::uint32_t cullDistances = 0;
     bool layer = false;
+    bool layerLocation = false;
+    bool pointSize = false;
+    bool viewportIndex = false;
 };
 
 struct MeshOutputBudget {
@@ -1418,6 +1456,11 @@ struct GeometryStageLimits {
 };
 
 [[nodiscard]] RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] std::optional<RecompileResult> TryBuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] bool StereoGeometryRoute(const RecompileResult& vertex, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] RecompileResult BuildStereoGeometryShader(const RecompileResult& vertex, std::uint32_t viewportOffset, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] std::shared_ptr<const RecompileResult> SharedStereoGeometryShader(const RecompileResult& vertex, std::uint32_t viewportOffset, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
+[[nodiscard]] std::size_t SharedStereoGeometryShaderCount();
 [[nodiscard]] RecompileResult BuildTessellationCaptureGeometryShader(const MeshConfiguration& geometry, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits);
 
 struct BarycentricTessellationShaders {

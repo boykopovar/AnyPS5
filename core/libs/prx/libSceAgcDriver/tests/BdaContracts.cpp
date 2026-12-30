@@ -666,6 +666,36 @@ void RunBdaContractTests() {
     program.Resources().stage = IrShaderStage::Compute;
     program.Info().usesDma = true;
     ValidateBdaTarget(program, target);
+    const std::array<std::uint32_t, 2> wordCapabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses};
+    const std::array<std::string_view, 1> wordExtensions{"SPV_KHR_physical_storage_buffer"};
+    ValidateBdaTarget(program, SpirvTargetOptions{0x00401000u, 0x00010300u, 32, BdaAbi::Version, wordCapabilities, wordExtensions});
+    const auto declaresBytes = [](const std::vector<std::uint32_t>& words) {
+        for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
+            const auto opcode = words[offset] & 0xffffu;
+            if (opcode == spv::OpCapability && words[offset + 1] == spv::CapabilityStorageBuffer8BitAccess) return true;
+            if (opcode == spv::OpTypeInt && words[offset + 2] == 8u) return true;
+        }
+        return false;
+    };
+    for (const bool bytePointers : {true, false}) {
+        SetBdaTestBytePointers(bytePointers);
+        const std::array<std::pair<std::vector<std::uint32_t>, bool>, 4> shaders{{{MakeBdaTestShader(0x1001, 8), false}, {MakeBdaTestShader(0x1001, 16), false}, {MakeBdaStoreTestShader(0x1001, 7, 8, false), true}, {MakeBdaWriteTestShader(0x1001, 7, 32, true), true}}};
+        for (const auto& [shader, stores] : shaders) {
+            AgcDriver::Graphics::Require(declaresBytes(shader) == bytePointers, bytePointers ? "a BDA byte access did not use 8-bit pointers on a target with StorageBuffer8BitAccess" : "a BDA byte access declared 8-bit storage on a target without StorageBuffer8BitAccess");
+            AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(shader) == stores, "a BDA byte access was misread by the address store scan");
+        }
+    }
+    const auto loadsAtomically = [](const std::vector<std::uint32_t>& words) {
+        for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
+            if ((words[offset] & 0xffffu) == spv::OpAtomicLoad) return true;
+        }
+        return false;
+    };
+    for (const bool bytePointers : {true, false}) {
+        SetBdaTestBytePointers(bytePointers);
+        AgcDriver::Graphics::Require(loadsAtomically(MakeBdaTestShader(0x1001, 8)) == !bytePointers, bytePointers ? "a BDA read through an 8-bit pointer became atomic" : "a BDA byte read of a shared 32-bit word is not atomic");
+    }
+    SetBdaTestBytePointers(true);
     target.bdaAbiVersion = 0;
     reject([&] { ValidateBdaTarget(program, target); }, "ABI version");
     target.bdaAbiVersion = BdaAbi::Version;
@@ -715,7 +745,7 @@ void RunBdaContractTests() {
     auto invalid = encoded;
     invalid[0] = invalid[0] == 'A' ? 'B' : 'A';
     reject([&] { static_cast<void>(serializer.Deserialize(invalid)); }, "request signature");
-    reject([&] { static_cast<void>(serializer.Deserialize("NVNQQWMAAAA=")); }, "serialization version");
+    reject([&] { static_cast<void>(serializer.Deserialize("NVNQQf////8=")); }, "serialization version");
     const auto ordered = [](std::initializer_list<BdaAbi::Range> ranges) { return BdaAbi::RangesOrdered(ranges.begin(), ranges.size()); };
     AgcDriver::Graphics::Require(ordered({}) && ordered({{0x1000, 0x2000, 1, 1, 0}, {0x2000, 0x2000, 1, 1, 0}, {0x2000, 0x3000, 1, 1, 0}, {0x4000, 0x5000, 1, 1, 0}}), "ascending BDA ranges were refused");
     AgcDriver::Graphics::Require(ordered({{0x1000, 0x3000, 1, 1, 0}, {0x2f00, 0x3100, 1, 1, 0}}), "BDA ranges ascending by begin and overlapping were refused");
@@ -761,6 +791,8 @@ void RunBdaContractTests() {
     struct NarrowUsage {
         bool capability = false;
         bool extension = false;
+        bool byteCapability = false;
+        bool byteExtension = false;
         std::uint32_t types = 0;
         std::uint32_t loads = 0;
         std::uint32_t stores = 0;
@@ -780,11 +812,16 @@ void RunBdaContractTests() {
             const auto words = std::span(module).subspan(at, count);
             const auto op = static_cast<spv::Op>(words[0] & 0xffffu);
             if (op == spv::OpCapability && count == 2u && words[1] == spv::CapabilityStorageBuffer16BitAccess) usage.capability = true;
+            if (op == spv::OpCapability && count == 2u && words[1] == spv::CapabilityStorageBuffer8BitAccess) usage.byteCapability = true;
             if (op == spv::OpExtension) {
                 const auto bytes = std::as_bytes(words.subspan(1));
                 const auto* text = reinterpret_cast<const char*>(bytes.data());
                 const auto end = std::find(text, text + bytes.size(), '\0');
-                if (end != text + bytes.size() && std::string_view(text, static_cast<std::size_t>(end - text)) == "SPV_KHR_16bit_storage") usage.extension = true;
+                if (end != text + bytes.size()) {
+                    const std::string_view name(text, static_cast<std::size_t>(end - text));
+                    if (name == "SPV_KHR_16bit_storage") usage.extension = true;
+                    if (name == "SPV_KHR_8bit_storage") usage.byteExtension = true;
+                }
             }
             if (op == spv::OpTypeInt && count == 4u && words[2] == 16u) {
                 ++usage.types;
@@ -807,7 +844,7 @@ void RunBdaContractTests() {
     const auto halfStore = MakeBdaStoreTestShader(0x7fff12340000ULL, 0xa1b2c3d4u, 16, false, true);
     const auto halfStoreUsage = narrowUsage(halfStore);
     const auto storeUsageText = [](const NarrowUsage& usage, const std::vector<std::uint32_t>& shader) {
-        return std::string("cap=") + std::to_string(usage.capability) + " ext=" + std::to_string(usage.extension) + " types=" + std::to_string(usage.types) + " loads=" + std::to_string(usage.loads) + " stores=" + std::to_string(usage.stores) + " byteStores=" + std::to_string(usage.byteStores) + " probes=" + std::to_string(CallSites(shader, "probe_bda_write_pointer"));
+        return std::string("cap=") + std::to_string(usage.capability) + " ext=" + std::to_string(usage.extension) + " byteCap=" + std::to_string(usage.byteCapability) + " byteExt=" + std::to_string(usage.byteExtension) + " types=" + std::to_string(usage.types) + " loads=" + std::to_string(usage.loads) + " stores=" + std::to_string(usage.stores) + " byteStores=" + std::to_string(usage.byteStores) + " probes=" + std::to_string(CallSites(shader, "probe_bda_write_pointer"));
     };
     AgcDriver::Graphics::Require(halfStoreUsage.capability && halfStoreUsage.extension && halfStoreUsage.types != 0u && halfStoreUsage.stores != 0u && CallSites(halfStore, "probe_bda_write_pointer") != 0u, "a 16-bit BDA store on a 16-bit storage target did not use a probed halfword store: " + storeUsageText(halfStoreUsage, halfStore));
     const auto twoAlignedStore = MakeBdaWriteTestShader(0x7fff12340002ULL, 0xa1b2c3d4u, 32, false, true);
@@ -815,10 +852,10 @@ void RunBdaContractTests() {
     AgcDriver::Graphics::Require(twoAlignedUsage.capability && twoAlignedUsage.extension && twoAlignedUsage.types != 0u && twoAlignedUsage.stores >= 2u && CallSites(twoAlignedStore, "probe_bda_write_pointer") != 0u, "a 2-byte-aligned 32-bit BDA store on a 16-bit storage target did not use probed halfword stores: " + storeUsageText(twoAlignedUsage, twoAlignedStore));
     const auto oddStore = MakeBdaWriteTestShader(0x7fff12340001ULL, 0xa1b2c3d4u, 32, false, true);
     const auto oddUsage = narrowUsage(oddStore);
-    AgcDriver::Graphics::Require(oddUsage.capability && oddUsage.extension && oddUsage.types != 0u && oddUsage.stores >= 3u && oddUsage.byteStores >= 3u && CallSites(oddStore, "probe_bda_write_pointer") == 1u, "an odd 32-bit BDA store on a 16-bit storage target did not use one probed byte-halfword-byte sequence: " + storeUsageText(oddUsage, oddStore));
+    AgcDriver::Graphics::Require(oddUsage.capability && oddUsage.extension && oddUsage.types != 0u && oddUsage.stores >= 3u && oddUsage.byteStores >= 2u && oddUsage.byteCapability && oddUsage.byteExtension && CallSites(oddStore, "probe_bda_write_pointer") == 1u, "an odd 32-bit BDA store on a 16-bit storage target did not use one probed byte-halfword-byte sequence: " + storeUsageText(oddUsage, oddStore));
     const auto oddHalfStore = MakeBdaWriteTestShader(0x7fff12340001ULL, 0xa1b2c3d4u, 16, false, true);
     const auto oddHalfUsage = narrowUsage(oddHalfStore);
-    AgcDriver::Graphics::Require(oddHalfUsage.capability && oddHalfUsage.extension && oddHalfUsage.types != 0u && oddHalfUsage.stores >= 1u && oddHalfUsage.byteStores >= 3u && CallSites(oddHalfStore, "probe_bda_write_pointer") == 1u, "an odd 16-bit BDA store on a 16-bit storage target did not use two probed byte stores: " + storeUsageText(oddHalfUsage, oddHalfStore));
+    AgcDriver::Graphics::Require(oddHalfUsage.capability && oddHalfUsage.extension && oddHalfUsage.types != 0u && oddHalfUsage.stores >= 1u && oddHalfUsage.byteStores >= 2u && oddHalfUsage.byteCapability && oddHalfUsage.byteExtension && CallSites(oddHalfStore, "probe_bda_write_pointer") == 1u, "an odd 16-bit BDA store on a 16-bit storage target did not use two probed byte stores: " + storeUsageText(oddHalfUsage, oddHalfStore));
     const auto halfRead = MakeBdaTestShader(0x7fff12340000ULL, 16, 0, true);
     const auto halfReadUsage = narrowUsage(halfRead);
     AgcDriver::Graphics::Require(halfReadUsage.capability && halfReadUsage.extension && halfReadUsage.types != 0u && halfReadUsage.loads != 0u && CallSites(halfRead, "probe_bda_pointer") != 0u, "a 16-bit BDA read on a 16-bit storage target did not use a probed halfword load");
@@ -855,4 +892,27 @@ void RunBdaContractTests() {
         at += count;
     }
     AgcDriver::Graphics::Require(headerLoads >= 2u && selectedHalfAddresses != 0u, "a bindless 16-bit BDA read did not load through the header fallback address");
+    SetBdaTestBytePointers(false);
+    const auto noByteHalfStore = MakeBdaStoreTestShader(0x7fff12340000ULL, 0xa1b2c3d4u, 16, false, true);
+    const auto noByteHalfUsage = narrowUsage(noByteHalfStore);
+    AgcDriver::Graphics::Require(noByteHalfUsage.capability && noByteHalfUsage.extension && noByteHalfUsage.types != 0u && noByteHalfUsage.stores != 0u && !noByteHalfUsage.byteStores && !noByteHalfUsage.byteCapability && !noByteHalfUsage.byteExtension, "a 16-bit BDA store on a target with 16-bit storage and without 8-bit storage declared 8-bit storage: " + storeUsageText(noByteHalfUsage, noByteHalfStore));
+    const auto noByteTwoAlignedStore = MakeBdaWriteTestShader(0x7fff12340002ULL, 0xa1b2c3d4u, 32, false, true);
+    const auto noByteTwoAlignedUsage = narrowUsage(noByteTwoAlignedStore);
+    AgcDriver::Graphics::Require(noByteTwoAlignedUsage.capability && noByteTwoAlignedUsage.types != 0u && noByteTwoAlignedUsage.stores >= 2u && !noByteTwoAlignedUsage.byteStores && !noByteTwoAlignedUsage.byteCapability && !noByteTwoAlignedUsage.byteExtension && CallSites(noByteTwoAlignedStore, "probe_bda_write_pointer") != 0u, "a 2-byte-aligned 32-bit BDA store on a target with 16-bit storage and without 8-bit storage did not stay on the halfword path: " + storeUsageText(noByteTwoAlignedUsage, noByteTwoAlignedStore));
+    const auto noByteOddStore = MakeBdaWriteTestShader(0x7fff12340001ULL, 0xa1b2c3d4u, 32, false, true);
+    const auto noByteOddUsage = narrowUsage(noByteOddStore);
+    AgcDriver::Graphics::Require(!noByteOddUsage.byteStores && !noByteOddUsage.byteCapability && !noByteOddUsage.byteExtension && CallSites(noByteOddStore, "write_bda_bytes") != 0u, "an odd 32-bit BDA store on a target with 16-bit storage and without 8-bit storage left the word byte path: " + storeUsageText(noByteOddUsage, noByteOddStore));
+    const auto noByteOddHalfStore = MakeBdaWriteTestShader(0x7fff12340001ULL, 0xa1b2c3d4u, 16, false, true);
+    const auto noByteOddHalfUsage = narrowUsage(noByteOddHalfStore);
+    AgcDriver::Graphics::Require(!noByteOddHalfUsage.byteStores && !noByteOddHalfUsage.byteCapability && !noByteOddHalfUsage.byteExtension && CallSites(noByteOddHalfStore, "write_bda_bytes") != 0u, "an odd 16-bit BDA store on a target with 16-bit storage and without 8-bit storage left the word byte path: " + storeUsageText(noByteOddHalfUsage, noByteOddHalfStore));
+    const auto noByteHalfRead = MakeBdaTestShader(0x7fff12340000ULL, 16, 0, true);
+    const auto noByteHalfReadUsage = narrowUsage(noByteHalfRead);
+    AgcDriver::Graphics::Require(noByteHalfReadUsage.capability && noByteHalfReadUsage.extension && noByteHalfReadUsage.types != 0u && noByteHalfReadUsage.loads != 0u && !noByteHalfReadUsage.byteCapability && !noByteHalfReadUsage.byteExtension && CallSites(noByteHalfRead, "probe_bda_pointer") != 0u, "a 16-bit BDA read on a target with 16-bit storage and without 8-bit storage did not stay on the halfword path: " + storeUsageText(noByteHalfReadUsage, noByteHalfRead));
+    const auto noByteOddRead = MakeBdaTestShader(0x7fff12340001ULL, 16, 0, true);
+    const auto noByteOddReadUsage = narrowUsage(noByteOddRead);
+    AgcDriver::Graphics::Require(!noByteOddReadUsage.byteCapability && !noByteOddReadUsage.byteExtension, "an odd 16-bit BDA read on a target with 16-bit storage and without 8-bit storage declared 8-bit storage: " + storeUsageText(noByteOddReadUsage, noByteOddRead));
+    const auto noByteAnchored = MakeBdaAnchoredReadTestShader(anchoredHalf, true);
+    const auto noByteAnchoredUsage = narrowUsage(noByteAnchored);
+    AgcDriver::Graphics::Require(noByteAnchoredUsage.loads != 0u && !noByteAnchoredUsage.byteCapability && !noByteAnchoredUsage.byteExtension, "an anchored 16-bit BDA read on a target with 16-bit storage and without 8-bit storage declared 8-bit storage: " + storeUsageText(noByteAnchoredUsage, noByteAnchored));
+    SetBdaTestBytePointers(true);
 }

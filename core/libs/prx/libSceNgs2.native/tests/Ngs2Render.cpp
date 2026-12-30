@@ -847,6 +847,29 @@ static void TestPeakMeterHistory() {
     }
 
     {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 1);
+        std::vector<std::int16_t> levels(256 + 64 + 128 + 128, 8192);
+        std::fill_n(levels.begin(), 256 + 64 - 3, 16384);
+        const auto sampler = samplerFor(system, 2, levels);
+        Patch(sampler, master);
+        Control(sampler, SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER, Ngs2VoicePeakMeterParam{{}, 2, 0});
+        Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+        const auto renderRms = [&](std::uint32_t frames) {
+            Require(sceNgs2SystemSetGrainSamples(system, frames) == SCE_NGS2_OK);
+            RenderI16(system, frames);
+            Ngs2SamplerVoiceState state{};
+            Require(sceNgs2VoiceGetState(sampler, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+            return state.peak_height;
+        };
+        Require(Near(renderRms(256), std::sqrt(253 * 0.25f / 256)));
+        Require(Near(renderRms(64), std::sqrt(317 * 0.25f / 320)));
+        Require(Near(renderRms(128), std::sqrt((64 * 0.25f + 128 * 0.0625f) / 192)));
+        Require(Near(renderRms(128), 0.25f));
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
         std::vector<std::int16_t> half(Grain, 0);
         for (std::uint32_t i = 0; i < Grain / 2; i++) half[i] = static_cast<std::int16_t>(16384);
         const auto system = CreateSystem();
@@ -1084,6 +1107,54 @@ static void TestPortMatrixLevelRampLikePs5() {
     ExpectFlatFrames(product.Render(), 1, 0.03125f, 0, 256);
 }
 
+static void APS5_VABI ResumePausedSampler(const Ngs2VoiceCallbackInfo* info) {
+    Event(info->callback_data, SCE_NGS2_VOICE_EVENT_RESUME);
+    Event(info->callback_data, SCE_NGS2_VOICE_EVENT_PAUSE);
+    Event(info->callback_data, SCE_NGS2_VOICE_EVENT_RESUME);
+}
+
+static void TestSamplerResumeAfterPause() {
+    for (const bool restart : {false, true}) {
+        GainRig rig(256, 1, 8192, 256 * 6);
+        rig.Render();
+        Event(rig.sampler, SCE_NGS2_VOICE_EVENT_PAUSE);
+        rig.Render();
+        if (restart) {
+            Event(rig.sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+            Event(rig.sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+        } else {
+            Event(rig.sampler, SCE_NGS2_VOICE_EVENT_RESUME);
+        }
+        Event(rig.sampler, SCE_NGS2_VOICE_EVENT_PAUSE);
+        Event(rig.sampler, SCE_NGS2_VOICE_EVENT_RESUME);
+        const auto out = rig.Render();
+        for (std::uint32_t frame = restart ? 3 : 0; frame < 64; frame++) Require(out[frame] == 0.25f * frame / 64.0f);
+        ExpectFlatFrames(out, 1, 0.25f, 64, 256);
+    }
+}
+
+static void TestResumeFromEarlierRackCallback() {
+    const auto system = CreateSystem();
+    Require(sceNgs2SystemSetGrainSamples(system, 256) == SCE_NGS2_OK);
+    const auto master = Mastering(system, 1);
+    const std::vector<std::int16_t> silence{0};
+    const std::vector<std::int16_t> pcm(256 * 6, 8192);
+    const auto trigger = Sampler(system, silence, 0);
+    const auto target = Sampler(system, pcm, 0);
+    Patch(trigger, master);
+    Patch(target, master);
+    Control(trigger, SCE_NGS2_VOICE_PARAM_CALLBACK,
+            Ngs2VoiceCallbackParam{{}, ResumePausedSampler, target, SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END, 0});
+    Event(target, SCE_NGS2_VOICE_EVENT_PLAY);
+    Require(RenderI16(system, 256).back() == Ps5I16(0.25f));
+    Event(target, SCE_NGS2_VOICE_EVENT_PAUSE);
+    Event(trigger, SCE_NGS2_VOICE_EVENT_PLAY);
+    Require(RenderI16(system, 256).back() == Ps5I16(0.25f / 64.0f));
+    const auto out = RenderI16(system, 256);
+    for (std::uint32_t i = 0; i < 256; ++i) Require(out[i] == Ps5I16(i < 64 ? 0.25f * i / 64.0f : 0.25f));
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestPortGainRampResetsLikePs5() {
     {
         GainRig rig(256, 1, 8192, 256 * 4);
@@ -1110,9 +1181,7 @@ static void TestPortGainRampResetsLikePs5() {
         rig.Volume(0.25f);
         Event(rig.sampler, SCE_NGS2_VOICE_EVENT_PAUSE);
         Event(rig.sampler, SCE_NGS2_VOICE_EVENT_RESUME);
-        const auto out = rig.Render();
-        const auto ramp = EightLaneRamp(0.5f, 0.25f, 256);
-        for (std::uint32_t frame = 64; frame < 256; frame++) Require(out[frame] == 0.25f * ramp[frame]);
+        ExpectRampFrames(rig.Render(), 1, 0.25f, 0.5f, 0.25f, 256, Ps4Library ? 64 : 0);
     }
     {
         GainRig rig(256, 1, 8192, 256 * 4);
@@ -3054,6 +3123,16 @@ static void TestDefaultMapLikePs5() {
     Require(masterFrame(8, 7, 2, 1.0f) == (std::vector<float>{0, half}));
     Require(masterFrame(8, 6, 6, 1.0f) == (std::vector<float>{0, 0, 0, 0, 0.5f, 0}));
     Require(masterFrame(8, 3, 6, 1.0f) == (std::vector<float>{0, 0, 0, 0.5f, 0, 0}));
+
+    for (const auto channels : {1u, 2u, 6u, 8u}) {
+        for (const auto outputs : {1u, 2u, 6u, 8u}) {
+            for (std::uint32_t channel = 0; channel < channels; channel++) {
+                const auto custom = MasterFrame(channels, channel, outputs, 1.0f, nullptr, true);
+                Require(custom.size() == outputs);
+                for (std::uint32_t dest = 0; dest < outputs; dest++) Require(custom[dest] == (dest == channel ? 0.5f : 0.0f));
+            }
+        }
+    }
 }
 
 struct Ps4MasteringMap {
@@ -4275,6 +4354,10 @@ int main() {
     TestPortVolumeRampLikePs5();
     TestPortMatrixLevelRampLikePs5();
     TestPortGainRampResetsLikePs5();
+    if (!Ps4Library) {
+        TestSamplerResumeAfterPause();
+        TestResumeFromEarlierRackCallback();
+    }
     TestPortGainRampFromZeroLikePs5();
     TestPortGainFusedSumLikePs5();
     TestMutedPatchCycleRenders();
