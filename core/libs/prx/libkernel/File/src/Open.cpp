@@ -10,6 +10,7 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/DescriptorControl.hpp"
@@ -38,11 +39,13 @@
 #include <sys/stat.h>
 #include <windows.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #include "prx/libc/include/CreationMask.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
+#include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 #include <utility>
 static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, DWORD desired, SECURITY_ATTRIBUTES& security,
     DWORD attributes, bool& created) {
@@ -82,7 +85,10 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
     const DWORD attributes = (requested & _S_IWRITE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, (nativeFlags & _O_NOINHERIT) == 0};
     bool created = false;
-    const auto handle = OpenNativeHandle(p, nativeFlags, desired, security, attributes, created);
+    const bool truncatesForReading = access == _O_RDONLY && (nativeFlags & _O_TRUNC) != 0;
+    if (truncatesForReading) nativeFlags &= ~_O_TRUNC;
+    const auto handle = File::RetryWhileHeld([&] { return OpenNativeHandle(p, nativeFlags, desired, security, attributes, created); },
+        [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
@@ -96,7 +102,15 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
         }
     }
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags & (_O_APPEND | _O_RDONLY | _O_BINARY | _O_NOINHERIT));
-    if (descriptor < 0) CloseHandle(handle);
+    if (descriptor < 0) {
+        CloseHandle(handle);
+    } else if (truncatesForReading && !created) {
+        if (const int error = File::TruncateOpenedFile(descriptor); error != 0) {
+            ::_close(descriptor);
+            errno = error;
+            return -1;
+        }
+    }
     return descriptor;
 }
 static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
@@ -114,6 +128,45 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
     }
     return ::_lseeki64(fd, offset, whence);
 }
+static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
+    const auto positioned = File::LockPositionedTransfer(fd);
+    const auto shared = File::SeekSharedMemory_nid_no_patch(fd, offset, whence);
+    if (shared != -2) return shared;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
+    LARGE_INTEGER size{};
+    if (GetFileType(handle) != FILE_TYPE_DISK || File::DirectoryDescriptorPath(fd) || !GetFileSizeEx(handle, &size)) {
+        errno = ENOTTY;
+        return -1;
+    }
+    if (offset < 0 || offset >= size.QuadPart) {
+        errno = ENXIO;
+        return -1;
+    }
+    const bool hole = whence == File::SeekHole;
+    while (offset < size.QuadPart) {
+        FILE_ALLOCATED_RANGE_BUFFER asked{};
+        FILE_ALLOCATED_RANGE_BUFFER found{};
+        asked.FileOffset.QuadPart = offset;
+        asked.Length.QuadPart = size.QuadPart - offset;
+        DWORD returned = 0;
+        if (!DeviceIoControl(handle, FSCTL_QUERY_ALLOCATED_RANGES, &asked, sizeof(asked), &found, sizeof(found), &returned, nullptr) && GetLastError() != ERROR_MORE_DATA) {
+            if (hole) offset = size.QuadPart;
+            break;
+        }
+        const bool allocated = returned != 0 && found.FileOffset.QuadPart <= offset;
+        if (allocated != hole) break;
+        if (hole) offset = found.FileOffset.QuadPart + found.Length.QuadPart;
+        else offset = returned != 0 ? found.FileOffset.QuadPart : size.QuadPart;
+    }
+    if (offset >= size.QuadPart) {
+        if (!hole) {
+            errno = ENXIO;
+            return -1;
+        }
+        offset = size.QuadPart;
+    }
+    return ::_lseeki64(fd, offset, SEEK_SET);
+}
 static bool NativeTransfersInParts(HANDLE handle, std::size_t n, const char* function) {
     if (File::TransferPartBytes(n, 0) == n) return false;
     if (::GetFileType(handle) == FILE_TYPE_DISK) return true;
@@ -127,7 +180,8 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         errno = EISDIR;
         return -1;
     }
-    const auto positioned = File::LockPositionedTransfer(fd);
+    auto positioned = File::LockPositionedTransfer(fd);
+    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Read(buf, n);
     const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
@@ -137,7 +191,9 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
+        EdgeWatch::PipeRead read(handle);
         const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
+        read.Took(result);
         if (result < 0) {
             if (done != 0) break;
             if (_doserrno == ERROR_NO_DATA) errno = EAGAIN;
@@ -156,7 +212,9 @@ void File::RaiseBrokenPipeAfterWrite(bool failed) {
     if (std::exchange(brokenPipeWrite, false) && failed) RaiseBrokenPipeSignal_nid_no_patch();
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
-    const auto positioned = File::LockPositionedTransfer(fd);
+    auto positioned = File::LockPositionedTransfer(fd);
+    const File::WriteSync sync(fd);
+    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Write(buf, n);
     if (File::HasFixedSizeWrites(fd)) {
         const auto position = ::_lseeki64(fd, 0, SEEK_CUR);
         if (position < 0 || !File::LimitSharedMemoryWrite_nid_no_patch(fd, n, position)) return -1;
@@ -207,7 +265,9 @@ static int NativeUnlink(const std::filesystem::path& p) {
     struct _stat64 status{};
     const bool unlocked = ::_wstat64(path.c_str(), &status) == 0 && (status.st_mode & _S_IFMT) == _S_IFREG &&
         !(status.st_mode & _S_IWRITE) && ::_wchmod(path.c_str(), _S_IREAD | _S_IWRITE) == 0;
-    if (::_wunlink(path.c_str()) == 0) return 0;
+    const int removed = File::RetryWhileHeld([&] { return ::_wunlink(path.c_str()); },
+        [](int result) { return result != 0 && GetLastError() == ERROR_SHARING_VIOLATION; });
+    if (removed == 0) return 0;
     const int error = errno;
     if (unlocked) ::_wchmod(path.c_str(), _S_IREAD);
     errno = error;
@@ -251,6 +311,24 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
 #endif
     return ::lseek(fd, static_cast<off_t>(offset), whence);
 }
+static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
+    const auto shared = File::SeekSharedMemory_nid_no_patch(fd, offset, whence);
+    if (shared != -2) return shared;
+    struct stat status{};
+    if (::fstat(fd, &status) != 0) return -1;
+    if (!S_ISREG(status.st_mode)) {
+        errno = ENOTTY;
+        return -1;
+    }
+    if (offset < 0 || offset >= status.st_size) {
+        errno = ENXIO;
+        return -1;
+    }
+    const bool hole = whence == File::SeekHole;
+    const auto result = NativeLseek(fd, offset, hole ? SEEK_HOLE : SEEK_DATA);
+    if (result >= 0 || (errno != EINVAL && errno != ENOTTY)) return result;
+    return NativeLseek(fd, hole ? static_cast<std::int64_t>(status.st_size) : offset, SEEK_SET);
+}
 static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
 #ifdef __APPLE__
     const auto appending = File::LockAppendingTransfer(fd);
@@ -260,6 +338,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     return parts == -2 ? ::read(fd, buf, n) : parts;
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
+    const File::WriteSync sync(fd);
     const auto result = File::WriteSharedMemory_nid_no_patch(fd, buf, n);
     if (result != -2) return result;
 #ifdef __APPLE__
@@ -483,7 +562,7 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = *__error_nid_postfix();
             else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
                 RecordWrittenPath_nid_no_patch(native);
-        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && File::TruncateLockedOpen(fd) != 0)) {
             error = *__error_nid_postfix();
         }
     } catch (...) {
@@ -507,20 +586,30 @@ void File::ForgetClosedDescriptor(int descriptor) {
 
 namespace {
 
+#ifdef _WIN32
+struct ClosingStream {
+    explicit ClosingStream(int descriptor) : positioned(File::LockPositionedTransfer(descriptor)), notice(descriptor) {}
+    File::PositionedTransferLock positioned;
+    File::ClosedPipeNotice notice;
+};
+#endif
+
 void* BeginClosingStreamDescriptor(int descriptor) {
     EqueueDescriptorClosed(descriptor);
 #ifdef _WIN32
-    auto positioned = std::make_unique<File::PositionedTransferLock>(File::LockPositionedTransfer(descriptor));
+    auto closing = std::make_unique<ClosingStream>(descriptor);
     File::ForgetClosedDescriptor(descriptor);
-    return positioned.release();
+    return closing.release();
 #else
     File::ForgetClosedDescriptor(descriptor);
     return nullptr;
 #endif
 }
 
-void EndClosingStreamDescriptor(void* closing) {
-    delete static_cast<File::PositionedTransferLock*>(closing);
+void EndClosingStreamDescriptor([[maybe_unused]] void* closing) {
+#ifdef _WIN32
+    delete static_cast<ClosingStream*>(closing);
+#endif
 }
 
 struct ClosedDescriptorRegistration {
@@ -544,15 +633,12 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     path = copy.c_str();
     if (copy.empty()) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
     APS5_LOG_OUT("path=%s flags=0x%X nativeFlags=0x%X mode=0%o", path, flags, MapFlags(flags), mode);
-    if (std::string_view(path) == "/dev/null") {
-        const int fd = File::OpenNullDevice(flags);
-        if (fd < 0) return SceErrorFromErrno(errno);
-        File::RememberDescriptor(fd, flags);
-        return fd;
-    }
-    if (path != nullptr && File::IsRandomDevicePath(path)) {
-        if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
-        const int fd = File::OpenRandomDevice();
+    if (File::IsDevicePath(copy)) {
+        const bool random = File::IsRandomDevicePath(copy);
+        if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(ENOTDIR));
+        if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) return File::KernelFileResult(savedErrno, SceErrorFromErrno(EEXIST));
+        if (random && (flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
+        const int fd = random ? File::OpenRandomDevice(flags) : File::OpenNullDevice(flags);
         if (fd < 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(errno));
         File::RememberDescriptor(fd, flags);
         if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0 && flock_nid_postfix(fd, LockOperation(flags)) != 0) {
@@ -596,6 +682,7 @@ int APS5_VABI sceKernelClose(int d) {
         EqueueDescriptorClosed(d);
 #ifdef _WIN32
         const auto positioned = File::LockPositionedTransfer(d);
+        const File::ClosedPipeNotice notice(d);
 #endif
         File::ForgetClosedDescriptor(d);
         if (NativeClose(d) != 0) {
@@ -628,6 +715,7 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
 }
 
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(d));
     return File::RunKernelFileCall([&] { return KernelRead(d, buf, nbytes); });
 }
 
@@ -643,7 +731,6 @@ static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
         const char empty = 0;
         return KernelWrite(d, &empty, 0);
     }
-    const File::WriteSync sync(d);
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buf, nbytes);
     auto n = NativeWrite(d, buf, nbytes);
     if (n < 0) return SceIoErrorFromErrno(errno);
@@ -666,7 +753,7 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
     return base > std::numeric_limits<std::int64_t>::max() - offset;
 }
 
-std::int64_t LseekDescriptorError_nid_no_patch(int d) {
+static std::int64_t LseekDescriptorError(int d) {
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
     if (File::IsArchivedFile(d)) return 0;
 #ifdef _WIN32
@@ -685,12 +772,14 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
     return File::RunKernelFileCall([&]() -> std::int64_t {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
-            if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
-            if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return SCE_KERNEL_ERROR_ENOTTY;
-            if (whence == 3 || whence == 4) NotImplemented_nid_no_patch("sceKernelLseek: SEEK_DATA or SEEK_HOLE");
-            return SCE_KERNEL_ERROR_EINVAL;
+            if (const std::int64_t error = LseekDescriptorError(d)) return error;
+            if (whence != File::SeekData && whence != File::SeekHole) return SCE_KERNEL_ERROR_EINVAL;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
+        if (whence == File::SeekData || whence == File::SeekHole) {
+            const std::int64_t region = NativeSeekRegion(d, offset, whence);
+            return region < 0 ? SceIoErrorFromErrno(errno) : region;
+        }
         if (const auto directory = File::SeekDirectoryDescriptor(d, offset, whence)) {
             if (*directory < 0) return SceIoErrorFromErrno(errno);
             return *directory;
@@ -746,6 +835,11 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
         path = copy.c_str();
         if (copy.empty()) return SceErrorFromErrno(2);
+        if (File::IsDevicePath(copy)) {
+            FileStat device{};
+            if (!File::FillDeviceStat(&device)) return SceErrorFromErrno(errno);
+            return sb != nullptr && GuestCopyOut_nid_no_patch(sb, &device, sizeof(device)) ? 0 : SceErrorFromErrno(GuestEfault);
+        }
         std::filesystem::path native;
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);
@@ -781,7 +875,8 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, 
     if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return SceKernelError(resolveError);
     if (follow) return StatNative(native, std::string_view(path).back() == '/', sb);
     FileStat result{};
-    if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
+    if (!File::FillArchivedStat(native, &result) && !File::FillLinkStat(native, &result))
+        return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return SceErrorFromErrno(GuestEfault);
     return 0;
 }

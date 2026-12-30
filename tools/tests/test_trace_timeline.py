@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,6 +53,30 @@ class TimelineTests(unittest.TestCase):
         slices = trace_timeline.window_slices(trace_of(self.items), 2000, 6000)
         durations = sorted(slice_["dur"] for slice_ in slices)
         self.assertEqual(durations, [1000, 2000, 3000])
+
+    def test_cli_fractional_window_preserves_exact_boundaries(self):
+        path = Path(self.tmp.name) / "capture.json"
+        events = [complete(1, "before", 951, 50), complete(1, "after", 2007, 50)]
+        times = (1000.999, 1001, 1001.001, 2006.999, 2007, 2007.001)
+        events.extend({"name": "present", "ph": "i", "ts": ts, "tid": 2, "args": {"present": number}}
+                      for number, ts in enumerate(times))
+        path.write_text(json.dumps(document(events)), encoding="utf-8")
+
+        for start, end, bars, markers in (
+            ("1.001", "2.007", 0, (1, 2, 3, 4)),
+            ("1.00100000000000005684341886080701", "2.007", 0, (1, 2, 3, 4)),
+            ("1.001", "2.00700000000000011368683772161503", 0, (1, 2, 3, 4)),
+            ("1.0009999999999", "1.001", 1, (1,)),
+            ("1.000999", "1.001", 1, (0, 1)),
+            ("2.007", "2.007001", 1, (4, 5)),
+        ):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(trace_timeline.main([str(path), "--from-ms", start, "--to-ms", end]), 0)
+                page = path.with_suffix(".html").read_text(encoding="utf-8")
+                self.assertIn(f", {bars} bars", page)
+                self.assertEqual(page.count("<line "), len(markers))
+                for number in markers:
+                    self.assertIn(f"<title>Present {number} at ", page)
 
     def test_cli_ranks_clipped_durations_before_applying_the_slice_cap(self):
         path = Path(self.tmp.name) / "capture.json"
@@ -217,6 +242,22 @@ class TimelineTests(unittest.TestCase):
         self.assertAlmostEqual(first["x"], trace_timeline.LABEL_WIDTH)
         self.assertAlmostEqual(first["w"], 500.0)
         self.assertEqual(tiny["w"], 1.0)
+
+    def test_clipped_bars_keep_full_duration_and_name_the_clipped_edges(self):
+        items = [complete(1, "Long", 0, 10000), complete(1, "Inner", 4000, 1000), complete(1, "Head", 0, 4000)]
+        slices = trace_timeline.window_slices(trace_of(items), 3000, 6000)
+        laid = trace_timeline.layout(slices, 3000, 6000, 1000)
+        long_bar = next(bar for bar in laid["bars"] if bar["name"] == "Long")
+        inner = next(bar for bar in laid["bars"] if bar["name"] == "Inner")
+        head = next(bar for bar in laid["bars"] if bar["name"] == "Head")
+        self.assertEqual((long_bar["ms"], long_bar["full_ms"], long_bar["clipped"]), (3.0, 10.0, "both"))
+        self.assertEqual((head["ms"], head["full_ms"], head["clipped"]), (1.0, 4.0, "left"))
+        self.assertEqual((inner["ms"], inner["full_ms"], inner["clipped"]), (1.0, 1.0, None))
+        self.assertAlmostEqual(long_bar["w"], 1000.0)
+        rendered = trace_timeline.svg(laid)
+        self.assertIn("Long (3.000 ms visible of 10.000 ms, clipped at both edges), tid 1", rendered)
+        self.assertIn("Head (1.000 ms visible of 4.000 ms, clipped at its left edge), tid 1", rendered)
+        self.assertIn("Inner (1.000 ms), tid 1", rendered)
 
     def test_layout_orders_rows_by_thread_name(self):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000)
@@ -493,6 +534,71 @@ class PageTests(unittest.TestCase):
         self.assertIn('<title>&lt;b&gt;T&lt;/b&gt;</title>', text)
         self.assertIn('<li>a &lt; b</li>', text)
         self.assertIn('<svg id="s"></svg></body>', text)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "capture.json"
+            path.write_text(json.dumps(document([complete(1, "Driver.Packet", 0, 4000), complete(2, "Driver.Present", 3000, 6000)])), encoding="utf-8")
+            output = folder / "timeline.html"
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, trace_timeline.__file__, str(path), "-o", str(output)],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertTrue(output.is_file())
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = trace_timeline.sys.stdout
+        try:
+            trace_timeline.sys.stdout = None
+            trace_timeline.write_stdout("output")
+        finally:
+            trace_timeline.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = trace_timeline.sys.stdout
+        try:
+            broken = BrokenPipe()
+            trace_timeline.sys.stdout = broken
+            with patch.object(trace_timeline.os, "open", side_effect=OSError(24, "too many open files")):
+                trace_timeline.write_stdout("output")
+            self.assertIsNot(trace_timeline.sys.stdout, broken)
+            trace_timeline.sys.stdout.flush()
+        finally:
+            trace_timeline.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = trace_timeline.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            trace_timeline.sys.stdout = broken
+            with patch.object(trace_timeline.os, "open", return_value=devnull), \
+                    patch.object(trace_timeline.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                trace_timeline.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(trace_timeline.sys.stdout, broken)
+            trace_timeline.sys.stdout.flush()
+        finally:
+            trace_timeline.sys.stdout = original
 
 
 if __name__ == "__main__":

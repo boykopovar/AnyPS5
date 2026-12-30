@@ -192,6 +192,14 @@ function progressPhase({ phaseKey, phase, stage, appCount, appIndex }) {
   return appCount > 1 ? translate(locale, "appProgress", { index: appIndex + 1, count: appCount, phase: text }) : text;
 }
 
+function clearProgress() {
+  progressState = null;
+  $("phase").textContent = "";
+  $("current-file").textContent = "";
+  $("percent").textContent = "";
+  $("progress").removeAttribute("value");
+}
+
 function renderProgress() {
   if (!progressState) return;
   const { fileKey, fileValues } = progressState;
@@ -220,7 +228,7 @@ function localizedError(render) {
 function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
-  const message = [messageText(errorState.message), ...errorState.appended].join("\n");
+  const message = [messageText(errorState.message), ...errorState.appended.map(messageText)].join("\n");
   const { context, progress } = errorState;
   const phase = progress ? progressPhase(progress) : context.phase;
   const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
@@ -247,23 +255,24 @@ function renderError() {
   errorState.renderedLocale = locale;
 }
 
-async function fail(value, { keepInspection = false, patchError = false } = {}) {
+async function fail(value, { keepInspection = false, patchError = false, input } = {}) {
   if (failing) return;
   failing = true;
   errorState = {
+    worker,
     message: value,
     patchError,
     appended: [],
     progress: progressState,
     context: {
       phase: $("phase").textContent,
-      input: $("current-file").textContent,
+      input: input ?? $("current-file").textContent,
       target: document.querySelector('input[name="target"]:checked').value,
       release,
-      log: logs
+      log: logs.slice()
     }
   };
-  progressState = null;
+  clearProgress();
   if (keepInspection) {
     $("status").hidden = true;
     $("error").hidden = false;
@@ -281,7 +290,10 @@ async function fail(value, { keepInspection = false, patchError = false } = {}) 
   working = true;
   selectedInputs = [];
   summaries = [];
+  inspectionWarnings = [];
   inspectionComplete = false;
+  logs = [];
+  $("log").textContent = "";
   $("patch").value = "";
   patchRead = undefined;
   const transaction = outputTransaction;
@@ -298,9 +310,10 @@ async function fail(value, { keepInspection = false, patchError = false } = {}) 
   const activeSink = sink;
   sink = null;
   errorState.appended = await abortAndDiscardOutput(transaction, activeSink, locale);
-  progressState = null;
+  clearProgress();
   $("error").hidden = false;
   $("status").hidden = true;
+  delete $("status").dataset.inspectionComplete;
   const restoreFocus = document.activeElement === $("cancel");
   $("cancel").hidden = true;
   $("drop").hidden = false;
@@ -325,9 +338,13 @@ async function onMessage({ data }, currentWorker) {
         $("log").textContent = logs.join("\n");
         return;
       }
-      progressState = data;
+      const file = [data.appName, data.input].filter(Boolean).join(" · ");
+      const count = selectedInputs.length;
+      progressState = !file && count > 1
+        ? { ...data, fileKey: "batchArchiveName", fileValues: { count } }
+        : data;
       renderProgress();
-      $("current-file").textContent = [data.appName, data.input].filter(Boolean).join(" · ");
+      if (!progressState.fileKey) $("current-file").textContent = file || selectedInputs[0]?.name || "";
       if (Number.isFinite(data.total) && data.total > 0) {
         const percent = Math.min(100, Math.floor(data.completed / data.total * 100));
         $("progress").value = percent;
@@ -340,7 +357,7 @@ async function onMessage({ data }, currentWorker) {
       summaries[data.index] = data.summary;
     } else if (data.type === "inspection-complete") {
       const restoreFocus = document.activeElement === $("cancel");
-      progressState = null;
+      clearProgress();
       inspectionComplete = true;
       working = false;
       $("selection").hidden = false;
@@ -422,6 +439,9 @@ async function onMessage({ data }, currentWorker) {
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
+      clearProgress();
+      logs = [];
+      $("log").textContent = "";
       $("patch").value = "";
       patchRead = undefined;
       worker.terminate();
@@ -456,10 +476,38 @@ function renderResult() {
   $("result-note").hidden = mode === "disk";
 }
 
+function droppedInput(item) {
+  const entry = item.webkitGetAsEntry?.();
+  if (entry?.isDirectory) return { name: entry.name, folder: entry };
+  const file = item.getAsFile();
+  return { name: file.name, file };
+}
+
+async function readFolder(folder, active) {
+  const files = [];
+  const folders = [folder];
+  while (folders.length) {
+    const reader = folders.pop().createReader();
+    let entries;
+    do {
+      entries = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!active()) return null;
+      folders.push(...entries.filter(entry => entry.isDirectory));
+      files.push(...await Promise.all(entries.filter(entry => entry.isFile).map(async entry => ({
+        path: entry.fullPath.slice(1),
+        file: await new Promise((resolve, reject) => entry.file(resolve, reject))
+      }))));
+      if (!active()) return null;
+    } while (entries.length);
+  }
+  return files;
+}
+
 async function selectInputs(inputs) {
   if (working || !supported || !inputs.length) return;
-  if (inputs.some(input => !input.files && !input.name.toLowerCase().endsWith(".zip")) || (inputs.length > 1 && inputs.some(input => input.files))) {
-    await fail(() => translate(locale, "batchZipOnly"));
+  const isFolder = input => Boolean(input.files || input.folder);
+  if (inputs.some(input => !isFolder(input) && !input.name.toLowerCase().endsWith(".zip")) || (inputs.length > 1 && inputs.some(isFolder))) {
+    await fail(() => translate(locale, "batchZipOnly"), { input: inputs.map(item => item.name).filter(Boolean).join(", ") });
     return;
   }
   worker?.terminate();
@@ -485,16 +533,27 @@ async function selectInputs(inputs) {
   $("progress").removeAttribute("value");
   lock(true);
   update();
+  let currentWorker;
   try {
-    const currentWorker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+    currentWorker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
     worker = currentWorker;
     currentWorker.onmessage = event => onMessage(event, currentWorker);
     currentWorker.onerror = event => {
-      if (currentWorker === worker) return fail(event.message || (() => translate(locale, "workerStopped")));
+      if (currentWorker === worker) return fail(event?.message || (() => translate(locale, "workerStopped")));
     };
+    currentWorker.onmessageerror = () => {
+      if (currentWorker === worker) return fail(() => translate(locale, "workerStopped"));
+    };
+    if (inputs[0].folder) {
+      const { name, folder } = inputs[0];
+      const files = await readFolder(folder, () => currentWorker === worker);
+      if (!files) return;
+      inputs = [{ name, files }];
+    }
     currentWorker.postMessage({ type: "inspect", inputs, locale });
     loadReleaseInfo();
   } catch (error) {
+    if (currentWorker && currentWorker !== worker) return;
     await fail(error.message);
   }
 }
@@ -510,8 +569,16 @@ $("change").onclick = () => {
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = [];
   summaries = [];
+  inspectionWarnings = [];
   inspectionComplete = false;
+  completedResult = undefined;
+  errorState = null;
+  releaseFailure = undefined;
+  clearProgress();
+  logs = [];
+  $("log").textContent = "";
   $("status").hidden = true;
+  delete $("status").dataset.inspectionComplete;
   $("file").value = "";
   $("folder").value = "";
   $("patch").value = "";
@@ -541,7 +608,7 @@ $("drop").ondrop = event => {
   event.preventDefault();
   $("drop").classList.remove("dragging");
   if (working) return;
-  selectInputs([...event.dataTransfer.files].map(file => ({ name: file.name, file })));
+  selectInputs([...event.dataTransfer.items].filter(item => item.kind === "file").map(droppedInput));
 };
 for (const id of ["save", "acknowledge"]) $(id).addEventListener("change", update);
 $("target").addEventListener("change", () => {
@@ -629,12 +696,12 @@ $("convert").onclick = async () => {
   if ($("convert").disabled) return;
   const selectedPatch = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
   if (selectedPatch && selectedPatch.size > PATCH_LIMIT) {
-    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true });
+    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true, input: selectedPatch.name });
     return;
   }
   const patchFile = patchRead?.source === selectedPatch ? patchRead?.file : undefined;
   if (selectedPatch && !patchFile) {
-    await fail(() => translate(locale, "patchReadError"), { keepInspection: true, patchError: true });
+    await fail(() => translate(locale, "patchReadError"), { keepInspection: true, patchError: true, input: selectedPatch.name });
     return;
   }
   const currentWorker = worker;
@@ -669,10 +736,20 @@ $("convert").onclick = async () => {
       const parent = await window.showDirectoryPicker({ mode: "readwrite" });
       if (currentWorker !== worker) return;
       const name = await outputFolderName(stem, target);
-      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker);
+      const discard = async transaction => {
+        try { await transaction.discard(); }
+        catch (error) {
+          if (errorState?.worker !== currentWorker || $("error").hidden) return;
+          const message = error instanceof Error ? error.message : String(error);
+          errorState.appended.push(() => translate(locale, "discardFolderFailed", { name, message }));
+          errorState.renderedLocale = null;
+          renderError();
+        }
+      };
+      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker, discard);
       if (!transaction) return;
       if (currentWorker !== worker) {
-        await transaction.discard();
+        await discard(transaction);
         return;
       }
       outputTransaction = transaction;
@@ -687,7 +764,7 @@ $("convert").onclick = async () => {
     if (preparingOutput && error.name !== "AbortError") {
       await fail(error, { keepInspection: true });
     } else if (error.name === "AbortError") {
-      progressState = null;
+      clearProgress();
       $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
@@ -757,5 +834,9 @@ function loadReleaseInfo() {
     update();
   }).finally(() => { if (version === releaseVersion) releaseRequest = null; });
 }
+
+window.addEventListener?.("beforeunload", event => {
+  if (working) event.preventDefault();
+});
 
 if (supported) loadReleaseInfo();

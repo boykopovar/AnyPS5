@@ -98,6 +98,46 @@ class CheckCompileDatabaseNulTests(unittest.TestCase):
 
 
 class CheckCompileHeaderTests(CheckCompileFixture):
+    def test_removed_headers_check_recorded_consumers(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source(".gitignore", "build/\n")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(RemovedHeader C)
+add_library(example STATIC consumer.c other.c removed.c)
+""")
+        header = self.source("old.h", "#define VALUE 1\n")
+        consumer = self.source("consumer.c", '#include "old.h"\nint x = VALUE;\n')
+        other = self.source("other.c", "int y;\n")
+        removed = self.source("removed.c", '#include "old.h"\nint gone = VALUE;\n')
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], cwd=self.root, check=True)
+        subprocess.run([cmake, "-S", str(self.root), "-B", str(self.build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}"], check=True, capture_output=True)
+        subprocess.run([cmake, "--build", str(self.build)], check=True, capture_output=True)
+
+        header.unlink()
+        removed.unlink()
+        ordinary = self.tool("--base", "HEAD", "--dry-run")
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        self.assertEqual(json.loads(ordinary.stdout)["translation_units"], [])
+        for rename in (False, True):
+            with self.subTest(rename=rename):
+                if rename:
+                    subprocess.run(["git", "restore", "old.h"], cwd=self.root, check=True)
+                    subprocess.run(["git", "mv", "old.h", "new.h"], cwd=self.root, check=True)
+                    other.write_text("int z;\n", encoding="utf-8")
+                planned = self.tool("--headers", "--base", "HEAD", "--dry-run")
+                self.assertEqual(planned.returncode, 0, planned.stderr)
+                units = json.loads(planned.stdout)["translation_units"]
+                self.assertCountEqual([Path(unit["source"]) for unit in units], [consumer, other] if rename else [consumer])
+                checked = self.tool("--headers", "--base", "HEAD")
+                self.assertEqual(checked.returncode, 1, checked.stderr)
+                self.assertIn("old.h", checked.stderr)
+
     def test_checks_only_configurations_that_include_the_header(self):
         cmake = shutil.which("cmake")
         ninja = shutil.which("ninja")
@@ -304,6 +344,22 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
                 for label, status in zip(("first", "second"), statuses):
                     self.assertEqual(f"{label}: configuration failed" in result.stderr, bool(status))
 
+    def test_silent_configuration_failure_names_source_output_and_exit_code(self):
+        source = self.source("unit.cpp")
+        script = self.compiler("import sys\nsys.exit(int(sys.argv[1]))\n")
+        second = self.build / "second"
+        second.mkdir()
+        self.manifest([
+            self.entry("unit.cpp", f'"{sys.executable}" "{script}" 0 -c -o first.o "{source}"'),
+            {"directory": str(second), "file": str(source),
+             "arguments": [sys.executable, str(script), "7", "-c", "-o", "second.o", str(source)]},
+        ])
+        result = self.tool("unit.cpp")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unit.cpp: configuration 2 (output second.o) failed with exit code 7", result.stderr)
+        self.assertIn("1 of 1 translation units did not compile", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_a_later_configuration_with_a_real_compiler_error_fails(self):
         compiler = shutil.which("clang")
         if compiler is None:
@@ -430,6 +486,29 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
 
 
 class CheckCompilePathSelectionTests(CheckCompileFixture):
+    def test_explicit_alias_paths_schedule_one_task_with_all_configurations(self):
+        first = self.source("a.cpp")
+        second = self.source("b.cpp")
+        log = self.root / "invocations.log"
+        script = self.compiler(
+            "import sys\nfrom pathlib import Path\n"
+            "with Path(sys.argv[1]).open('a', encoding='utf-8') as output:\n"
+            "    output.write('run\\n')\n")
+        def configuration(source, output):
+            return {"directory": str(self.build), "file": str(source),
+                    "arguments": [sys.executable, str(script), str(log), "-c", "-o", output, str(source)]}
+        self.manifest([configuration(first, "a-debug.o"), configuration(first, "a-release.o"),
+                       configuration(second, "b.o")])
+        planned = self.tool("--dry-run", "a.cpp", "./a.cpp", "b.cpp")
+        self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+        units = json.loads(planned.stdout)["translation_units"]
+        self.assertEqual([unit["source"] for unit in units], [str(first), str(second)])
+        self.assertEqual([len(unit["commands"]) for unit in units], [2, 1])
+        result = self.tool("a.cpp", "./a.cpp", "b.cpp")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "2 translation units compile\n")
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["run", "run", "run"])
+
     def test_a_changed_file_with_a_non_ascii_name_is_checked(self):
         self.failing("caf\u00e9.cpp")
         subprocess.run(["git", "-C", str(self.root), "add", "caf\u00e9.cpp"], check=True)
@@ -1894,6 +1973,7 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
                 (["gcc", "-c", "unit.c", "-object-file-name=debug.obj"], "bject-file-name=debug.obj"),
                 (["C:\\clang-tools\\bin\\gcc.exe", "-c", "unit.c", "-object"], "bject"),
                 (["gcc", "-c", "unit.c", "--output", "long.o"], "long.o"),
+                (["gcc", "-c", "unit.c", "-aux-info", "aux.out", "-o", "unit.o"], "unit.o"),
                 (["gcc", "-c", "unit.c", "--output=eq.o"], "eq.o"),
                 (["cmake", "-E", "env", "FOO=1", "ccache", "gcc", "-c", "unit.c", "-onested.o"], "nested.o"),
                 (["gcc", "@flags.rsp"], "from_rsp.o"),
@@ -1922,6 +2002,11 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
     def test_syntax_arguments_drops_joined_long_output_and_preserves_include_values(self):
         source = Path("unit.c").resolve()
         cases = (
+            (["gcc", "-c", "-aux-info", "aux.out", "-aux-info=joined.out", "-fstack-usage",
+              "-fcallgraph-info", "-fcallgraph-info=su,da", str(source)],
+             ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-I", "-fstack-usage", "-aux-info", "aux.out", "-c", str(source)],
+             ["gcc", "-fsyntax-only", "-I", "-fstack-usage", str(source)]),
             (["gcc", "-c", "-ounit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "-object", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "-object-file-name", str(source)], ["gcc", "-fsyntax-only", str(source)]),
@@ -1951,6 +2036,56 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, "missing operand"):
                     check_compile.syntax_arguments(bad, Path.cwd(), source)
+
+    def test_clang_compilation_database_fragments_are_not_syntax_check_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory).resolve()
+            source = build / "unit.c"
+            flags = ["-c", "unit.c", "-o", "unit.o", "-gen-cdb-fragment-path"]
+            (build / "flags.rsp").write_text(" ".join([*flags, "-other"]), encoding="utf-8")
+            for arguments in (["clang", *flags, "fragments"], ["clang", "@flags.rsp"]):
+                with self.subTest(arguments=arguments):
+                    entry = {"directory": str(build), "file": "unit.c", "arguments": arguments}
+                    self.assertEqual(check_compile.compilation_output(entry), "unit.o")
+                    self.assertEqual(check_compile.syntax_arguments(arguments, build, source),
+                                     ["clang", "-fsyntax-only", str(source)])
+            with self.assertRaisesRegex(ValueError, "missing operand"):
+                check_compile.syntax_arguments(["clang", "-gen-cdb-fragment-path"], build, source)
+
+    def test_syntax_arguments_skip_gcc_auxiliary_report_options(self):
+        compiler = shutil.which("gcc")
+        if not compiler:
+            self.skipTest("requires GCC")
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            source = build / "unit.c"
+            source.write_text("int unit(void) { return 1; }\n", encoding="utf-8")
+            aux = build / "aux.out"
+            joined_aux = build / "joined.out"
+            aux.write_bytes(b"existing report")
+            reports = ("-aux-info", str(aux), f"-aux-info={joined_aux}", "-fstack-usage",
+                       "-fcallgraph-info", "-fcallgraph-info=su,da")
+            for contents, expected_status in (("int unit(void) { return 1; }\n", 0),
+                                               ("int unit( { return 1; }\n", 1)):
+                with self.subTest(valid=expected_status == 0):
+                    source.write_text(contents, encoding="utf-8")
+                    arguments = check_compile.syntax_arguments([compiler, *reports, str(source)], build, source)
+                    result = subprocess.run(arguments, cwd=build, capture_output=True, text=True,
+                                            encoding="utf-8", errors="replace")
+                    self.assertEqual(result.returncode == 0, expected_status == 0, result.stderr)
+                    self.assertEqual(aux.read_bytes(), b"existing report")
+                    self.assertFalse(joined_aux.exists())
+                    self.assertFalse((build / "unit.su").exists())
+                    self.assertFalse((build / "unit.ci").exists())
+                    if expected_status:
+                        self.assertTrue(result.stderr)
+            include_name = "-fstack-usage"
+            (build / include_name).mkdir()
+            arguments = check_compile.syntax_arguments(
+                [compiler, "-I", include_name, "-fstack-usage", str(source)], build, source)
+            self.assertIn("-I", arguments)
+            self.assertIn(include_name, arguments)
+            self.assertEqual(arguments.count("-fstack-usage"), 1)
 
 
 if __name__ == "__main__":

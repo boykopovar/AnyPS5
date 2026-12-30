@@ -60,7 +60,9 @@
 #include "prx/libSceNKWebKit/include/SecurityPolicyExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 
@@ -68,30 +70,23 @@ namespace {
 
 using NKWebKit::WebCoreAbi::OptionalPort;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
+using NKWebKit::WebCoreAbi::SecurityOriginView;
+using NKWebKit::WebCoreAbi::StorageBlockingPolicy;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
 
 constexpr unsigned MaximumURLSize = 0x04000000;
+constexpr std::uint32_t AlwaysAllowFromThirdParty = 0;
 
-const SecurityOrigin& Checked(const SecurityOrigin* origin) {
+SecurityOriginView Checked(const SecurityOrigin* origin) {
     if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return *origin;
+    return NKWebKit::WebCoreAbi::ViewSecurityOrigin(*origin);
 }
 
 const URL& Checked(const URL* url) {
     if (!url) throw std::invalid_argument("null WTF::URL");
     return *url;
-}
-
-bool IsOpaque(const SecurityOrigin& origin) {
-    if (origin.data.index > NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex) throw std::logic_error("invalid WebCore::SecurityOriginData index");
-    return origin.data.index == NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex;
-}
-
-const String& Protocol(const SecurityOrigin& origin) {
-    static const String empty(NKWebKit::WtfAbi::EmptyStringImpl());
-    return IsOpaque(origin) ? empty : origin.data.storage.tuple.protocol;
 }
 
 bool Equal(const String& a, const String& b) {
@@ -138,13 +133,13 @@ bool IsLocalFile(const URL& url) {
     return ProtocolIs(url, "file");
 }
 
-bool PassesFileCheck(const SecurityOrigin& origin, const SecurityOrigin& other) {
+bool PassesFileCheck(const SecurityOriginView& origin, const SecurityOriginView& other) {
     return !origin.enforcesFilePathSeparation && !other.enforcesFilePathSeparation;
 }
 
-bool IsSameSchemeHostPort(const SecurityOrigin& origin, const SecurityOrigin& other) {
-    const auto& first = origin.data.storage.tuple;
-    const auto& second = other.data.storage.tuple;
+bool IsSameSchemeHostPort(const SecurityOriginView& origin, const SecurityOriginView& other) {
+    const auto& first = origin.data;
+    const auto& second = other.data;
     if (!Equal(first.protocol, second.protocol) || !Equal(first.host, second.host) || !EqualPorts(first.port, second.port)) return false;
     if (origin.isLocal && !PassesFileCheck(origin, other)) return false;
     return true;
@@ -155,14 +150,16 @@ bool IsAccessAllowed(const SecurityOrigin& activeOrigin, const URL& url) {
     return NKWebKit::WebCoreAbi::SecurityPolicyIsAccessAllowed(activeOrigin, *targetOrigin);
 }
 
-bool CanRequest(const SecurityOrigin& origin, const URL& url, const char* caller) {
+bool CanRequest(const SecurityOrigin* self, const URL& url, const char* caller) {
+    const auto origin = Checked(self);
     if (origin.universalAccess) return true;
     if (ProtocolIs(url, "blob")) NotImplemented_nid_no_patch(caller);
-    if (IsOpaque(origin)) return false;
+    if (origin.isUnique) return false;
     const auto targetOrigin = _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(&url);
-    if (IsOpaque(*targetOrigin)) return false;
-    if (IsSameSchemeHostPort(origin, *targetOrigin)) return true;
-    if (NKWebKit::WebCoreAbi::SecurityPolicyIsAccessAllowed(origin, *targetOrigin)) return true;
+    const auto target = Checked(targetOrigin.get());
+    if (target.isUnique) return false;
+    if (IsSameSchemeHostPort(origin, target)) return true;
+    if (NKWebKit::WebCoreAbi::SecurityPolicyIsAccessAllowed(*self, *targetOrigin)) return true;
     return false;
 }
 
@@ -183,13 +180,13 @@ bool IsFeedWithNestedProtocolInHTTPFamily(const URL& url) {
 extern "C" {
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin9canAccessERKS0_(const SecurityOrigin* self, const SecurityOrigin* other) {
-    const auto& origin = Checked(self);
-    const auto& target = Checked(other);
+    const auto origin = Checked(self);
+    const auto target = Checked(other);
     if (origin.universalAccess) return true;
-    if (&origin == &target) return true;
-    if (IsOpaque(origin) || IsOpaque(target)) return false;
-    const auto& originData = origin.data.storage.tuple;
-    const auto& targetData = target.data.storage.tuple;
+    if (self == other) return true;
+    if (origin.isUnique || target.isUnique) return false;
+    const auto& originData = origin.data;
+    const auto& targetData = target.data;
     bool canAccess = false;
     if (Equal(originData.protocol, targetData.protocol)) {
         if (!origin.domainWasSetInDOM && !target.domainWasSetInDOM) {
@@ -203,28 +200,43 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin9canAccessERKS0_(const SecurityOrigin
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(const SecurityOrigin* self, const URL* url) {
-    return CanRequest(Checked(self), Checked(url), __func__);
+    return CanRequest(self, Checked(url), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canDisplayERKN3WTF3URLE(const SecurityOrigin* self, const URL* target) {
-    const auto& origin = Checked(self);
+    const auto origin = Checked(self);
     const auto& url = Checked(target);
     if (origin.universalAccess) return true;
     if (url.pathEnd > MaximumURLSize) return false;
-    if (EqualsLiteral(Protocol(origin), "file") && IsLocalFile(url)) NotImplemented_nid_no_patch(__func__);
+    if (EqualsLiteral(origin.data.protocol, "file") && IsLocalFile(url)) NotImplemented_nid_no_patch(__func__);
     if (IsFeedWithNestedProtocolInHTTPFamily(url)) return true;
     const auto protocol = ToString(_ZNK3WTF3URL8protocolEv(&url));
-    if (NKWebKit::WebCoreAbi::CanDisplayOnlyIfCanRequest(protocol.impl)) return CanRequest(origin, url, __func__);
+    if (NKWebKit::WebCoreAbi::CanDisplayOnlyIfCanRequest(protocol.impl)) return CanRequest(self, url, __func__);
     if (NKWebKit::WebCoreAbi::ShouldTreatURLSchemeAsDisplayIsolated(protocol.impl))
-        return _ZN3WTF22equalIgnoringASCIICaseEPKNS_10StringImplES2_(Protocol(origin).impl, protocol.impl) || IsAccessAllowed(origin, url);
+        return _ZN3WTF22equalIgnoringASCIICaseEPKNS_10StringImplES2_(origin.data.protocol.impl, protocol.impl) || IsAccessAllowed(*self, url);
     if (!NKWebKit::WebCoreAbi::SecurityPolicyRestrictAccessToLocal()) return true;
     if (IsLocalFile(url)) {
         const auto path = _ZNK3WTF3URL14fileSystemPathEv(&url);
         if (Equal(path, origin.filePath)) return true;
     }
     if (_ZN7WebCore20LegacySchemeRegistry27shouldTreatURLSchemeAsLocalERKN3WTF6StringE(protocol))
-        return origin.canLoadLocalResources || IsAccessAllowed(origin, url);
+        return origin.canLoadLocalResources || IsAccessAllowed(*self, url);
     return true;
+}
+
+bool APS5_VABI _ZNK7WebCore14SecurityOrigin16canAccessStorageEPKS0_NS0_25ShouldAllowFromThirdPartyE(const SecurityOrigin* self, const SecurityOrigin* topOrigin, std::uint32_t shouldAllowFromThirdParty) {
+    const auto origin = Checked(self);
+    if (!origin.storageBlockingPolicy) NotImplemented_nid_no_patch(__func__);
+    if (origin.isUnique) return false;
+    if (origin.isLocal && !origin.needsStorageAccessFromFileURLsQuirk && !origin.universalAccess && shouldAllowFromThirdParty != AlwaysAllowFromThirdParty) return false;
+    if (origin.storageBlockingPolicy == StorageBlockingPolicy::BlockAll) return false;
+    if (!topOrigin) return true;
+    const auto top = Checked(topOrigin);
+    if (top.storageBlockingPolicy == StorageBlockingPolicy::BlockAll) return false;
+    if (shouldAllowFromThirdParty == AlwaysAllowFromThirdParty) return true;
+    if (origin.universalAccess) return true;
+    const bool blocksThirdParty = origin.storageBlockingPolicy == StorageBlockingPolicy::BlockThirdParty || top.storageBlockingPolicy == StorageBlockingPolicy::BlockThirdParty;
+    return !blocksThirdParty || _ZNK7WebCore14SecurityOrigin14isSameOriginAsERKS0_(topOrigin, self);
 }
 
 }

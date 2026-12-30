@@ -25,6 +25,14 @@ static void Require(bool condition, std::source_location location = std::source_
     }
 }
 
+template <typename Fn>
+static void RequireGuestFault(Fn&& operation, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try { operation(); }
+    catch (const GuestFaultError&) { faulted = true; }
+    Require(faulted, location);
+}
+
 static void CheckPosixRelease(std::size_t before) {
     constexpr std::size_t page = PS5_PAGE_SIZE;
     const auto checkBudget = [&](const char* stage, std::size_t expected) {
@@ -67,18 +75,20 @@ static void CheckPosixRelease(std::size_t before) {
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
-    Require(sceKernelConfiguredFlexibleMemorySize(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelAvailableFlexibleMemorySize(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    RequireGuestFault([] { sceKernelConfiguredFlexibleMemorySize(nullptr); });
+    RequireGuestFault([] { sceKernelAvailableFlexibleMemorySize(nullptr); });
     std::size_t configured = 0;
     if (mode == "invalid") {
         bool rejected = false;
         try { sceKernelConfiguredFlexibleMemorySize(&configured); }
+        catch (const GuestFaultError&) { Require(false); }
         catch (const std::runtime_error&) { rejected = true; }
         Require(rejected && configured == 0);
         return 0;
     }
     const std::size_t expected = (mode == "declared" ? 800u : mode == "limited" ? 16u : 448u) * 1024u * 1024u;
     Require(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured == expected);
+    RequireGuestFault([] { sceKernelConfiguredFlexibleMemorySize(reinterpret_cast<std::size_t*>(std::uintptr_t{0x1})); });
     const std::size_t direct = sceKernelGetDirectMemorySize();
     Require(direct == (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") != nullptr ? GAME_MEMORY_SIZE - configured : DIRECT_MEMORY_SIZE));
     std::int64_t physical = -7;
@@ -186,6 +196,52 @@ int main(int argc, char** argv) {
         checkBudget(before - length);
         Require(sceKernelReleaseFlexibleMemory(full, length) == 0);
         Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
+        {
+            constexpr std::size_t bigAlign = 2 * 1024 * 1024;
+            std::int64_t phys = -1;
+            Require(sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), page, page, 0, &phys) == 0);
+            void* region = nullptr;
+            Require(sceKernelMapFlexibleMemory(&region, page * 4, 3, 0) == 0);
+            auto* base = static_cast<unsigned char*>(region);
+            void* target = base + page;
+            if ((reinterpret_cast<std::uintptr_t>(target) & (bigAlign - 1)) == 0) target = base + page * 2;
+            Require((reinterpret_cast<std::uintptr_t>(target) & (page - 1)) == 0);
+            Require((reinterpret_cast<std::uintptr_t>(target) & (bigAlign - 1)) != 0);
+            void* fixed = target;
+            Require(sceKernelMapDirectMemory(&target, page, 3, 0x10, phys, bigAlign) == 0 && target == fixed);
+            static_cast<volatile unsigned char*>(target)[0] = 51;
+            static_cast<volatile unsigned char*>(target)[page - 1] = 53;
+            Require(static_cast<volatile unsigned char*>(target)[0] == 51 && static_cast<volatile unsigned char*>(target)[page - 1] == 53);
+            VirtualQueryInfo info{};
+            Require(sceKernelVirtualQuery(target, 0, &info, sizeof(info)) == 0 && info.is_direct && !info.is_flexible);
+            void* probe = nullptr;
+            Require(sceKernelMapFlexibleMemory(&probe, page * 3, 3, 0) == 0);
+            auto* probeBase = static_cast<unsigned char*>(probe);
+            void* misaligned = probeBase + page;
+            if ((reinterpret_cast<std::uintptr_t>(misaligned) & (bigAlign - 1)) == 0) misaligned = probeBase + page * 2;
+            Require((reinterpret_cast<std::uintptr_t>(misaligned) & (bigAlign - 1)) != 0);
+            Require(sceKernelReleaseFlexibleMemory(probe, page * 3) == 0);
+            void* refused = misaligned;
+            bool rejected = false;
+            try { rejected = sceKernelMapDirectMemory(&refused, page, 3, 0x90, phys, bigAlign) != 0; }
+            catch (const std::invalid_argument&) { rejected = true; }
+            Require(rejected && refused == misaligned);
+            Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+            Require(sceKernelReleaseFlexibleMemory(region, page * 4) == 0);
+            Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
+        }
+        constexpr std::size_t poolBytes = std::size_t{2} << 20;
+        void* pool = nullptr;
+        Require(sceKernelMemoryPoolReserve(nullptr, poolBytes, poolBytes, 0, &pool) == 0);
+        void* inside = pool;
+        Require(sceKernelMapFlexibleMemory(&inside, page * 4, 3, 0x10) == 0 && inside == pool);
+        checkBudget(before - page * 4);
+        Require(sceKernelMemoryPoolReserve(pool, poolBytes, poolBytes, 0x90, &inside) == SCE_KERNEL_ERROR_ENOMEM);
+        checkBudget(before - page * 4);
+        Require(sceKernelMemoryPoolReserve(pool, poolBytes, poolBytes, 0x10, &inside) == 0 && inside == pool);
+        checkBudget(before);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(pool), poolBytes) == 0);
+        checkBudget(before);
         for (int api = 0; api < 4; ++api) {
             constexpr auto directPage = PS5_PAGE_SIZE;
             const auto checkDirectBudget = [&](std::size_t expected) {

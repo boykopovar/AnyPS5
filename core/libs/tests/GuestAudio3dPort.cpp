@@ -2,12 +2,14 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -109,7 +111,7 @@ void CheckBeforeInitialize() {
     float value = 0.0f;
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, sizeof(value)) == INVALID_PORT, "set attribute needs an open port");
     Require(sceAudio3dInitialize(0) == 0, "initialize");
-    RequireThrows([] { sceAudio3dInitialize(0); }, "repeated initialize must throw");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "a second initialize returns NOT_READY");
 }
 
 void CheckOpenParameters() {
@@ -768,6 +770,12 @@ void CheckReportHandlers() {
 
     int user = 0;
     Require(sceAudio3dReportRegisterHandler(0, RecordReport, &user, &handle) == 0, "register a call handler");
+    Require(sceAudio3dInitialize(1) == INVALID_PARAMETER, "a PS5 repeat checks the reserved argument first");
+    Require(sceAudio3dInitialize(0) == NOT_READY, "repeated initialize after audio output");
+    Require(g_reports.size() == 2, "both failed initialize calls are reported");
+    RequireReport(g_reports[0], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, INVALID_PARAMETER, {}, "invalid reserved report");
+    RequireReport(g_reports[1], "sceAudio3dInitialize", "", 0xFFFFFFFF, OBJECT_INVALID, NOT_READY, {}, "repeated initialize report");
+    g_reports.clear();
     id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open with a call handler");
     Require(g_reports.size() == 1 && g_reports[0].user_data == &user, "the open is reported with the user data");
@@ -1097,6 +1105,70 @@ void CheckFlushRetainsConcurrentObjectPcm() {
 
 }
 
+void CheckObjectRouting() {
+    Require(sceAudio3dInitialize(0) == 0, "initialize for object routing");
+    const Audio3dOpenParameters parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for object routing");
+    std::uint32_t object = 0;
+    Require(sceAudio3dObjectReserve(0, &object) == 0, "reserve object for routing");
+
+    constexpr std::uint32_t passthroughNone = 0;
+    constexpr std::uint32_t passthroughLeft = 1;
+    constexpr std::uint32_t passthroughRight = 2;
+    constexpr std::uint32_t ambisonicsNone = 0xFFFFFFFF;
+    constexpr std::uint32_t ambisonicsSide = 65;
+    struct Case {
+        float x;
+        std::uint32_t passthrough;
+        std::uint32_t ambisonics;
+        float left;
+        float right;
+        const char* message;
+    };
+    const Case cases[] = {
+        {1.0f, passthroughNone, ambisonicsNone, 0.0f, 0.5f, "an object to the right plays on the right only"},
+        {-1.0f, passthroughNone, ambisonicsNone, 0.5f, 0.0f, "an object to the left plays on the left only"},
+        {1.0f, passthroughLeft, ambisonicsNone, 0.5f, 0.0f, "left passthrough ignores the position"},
+        {-1.0f, passthroughRight, ambisonicsNone, 0.0f, 0.5f, "right passthrough ignores the position"},
+        {0.0f, passthroughNone, ambisonicsNone, 0.35355339f, 0.35355339f, "an object ahead plays with equal power"},
+        {1.0f, passthroughNone, ambisonicsSide, 0.34865269f, -0.34865269f, "the ambisonic side channel is inverted on the right"},
+    };
+    const std::vector<float> samples(parameters.granularity, 0.5f);
+    const Audio3dPcm pcm{1, samples.data(), parameters.granularity};
+    const std::uint8_t restricted = 1;
+    for (const auto& entry : cases) {
+        const float position[3] = {entry.x, 0.0f, 0.0f};
+        const Audio3dAttribute attributes[] = {
+            {3, 0, position, sizeof(position)},
+            {6, 0, &entry.passthrough, sizeof(entry.passthrough)},
+            {9, 0, &entry.ambisonics, sizeof(entry.ambisonics)},
+            {10, 0, &restricted, sizeof(restricted)},
+            {1, 0, &pcm, sizeof(pcm)},
+        };
+        Require(sceAudio3dObjectSetAttributes(0, object, std::size(attributes), attributes) == 0, "set routing attributes");
+        Require(sceAudio3dPortAdvance(0) == 0, "advance the routed object");
+        Require(sceAudio3dPortFlush(0) == 0, "submit the routed object");
+    }
+    Require(sceAudio3dObjectUnreserve(0, object) == 0, "unreserve the routed object");
+    Require(sceAudio3dPortClose(0) == 0, "close after object routing");
+    Require(sceAudio3dTerminate() == 0, "terminate after object routing");
+
+    std::ifstream capture("audio3d-routing.raw", std::ios::binary);
+    Require(capture.is_open(), "the SDL disk driver captured the routed output");
+    std::vector<std::array<std::int16_t, 2>> frames;
+    std::array<std::int16_t, 2> frame{};
+    while (capture.read(reinterpret_cast<char*>(frame.data()), sizeof(frame))) {
+        if (frame[0] != 0 || frame[1] != 0) frames.push_back(frame);
+    }
+    Require(frames.size() == std::size(cases) * parameters.granularity, "the capture contains every routed frame");
+    constexpr float scale = 32767.0f;
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto& entry = cases[index / parameters.granularity];
+        Require(std::fabs(frames[index][0] - entry.left * scale) <= 2.0f && std::fabs(frames[index][1] - entry.right * scale) <= 2.0f, entry.message);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "capture-mix") {
 #ifdef _WIN32
@@ -1118,6 +1190,17 @@ int main(int argc, char** argv) {
         setenv("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw", 1);
 #endif
         CheckFlushRetainsConcurrentObjectPcm();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "capture-routing") {
+#ifdef _WIN32
+        _putenv_s("SDL_AUDIODRIVER", "disk");
+        _putenv_s("SDL_DISKAUDIOFILE", "audio3d-routing.raw");
+#else
+        setenv("SDL_AUDIODRIVER", "disk", 1);
+        setenv("SDL_DISKAUDIOFILE", "audio3d-routing.raw", 1);
+#endif
+        CheckObjectRouting();
         return 0;
     }
 #ifdef _WIN32
@@ -1149,4 +1232,5 @@ int main(int argc, char** argv) {
     Require(RunInTestDirectory(argv[0], "ps4-process", true) == 0, "the PS4 process checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-mix", false) == 0, "the object PCM capture checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-flush-race", false) == 0, "the concurrent flush object PCM checks must pass");
+    Require(RunInTestDirectory(argv[0], "capture-routing", false) == 0, "the object routing checks must pass");
 }
