@@ -5962,13 +5962,14 @@ void StorageTexture::refreshGeneration() {
 
 std::uint64_t StorageTexture::GenerationFor(std::uint64_t address, std::uint64_t bytes) const {
     const bool discarding = storesMayDiscard.load(std::memory_order_acquire);
-    if (layerBehind.empty() && !discarding && generation != 0) return generation;
+    if (layerBehind.empty() && !discarding && !layerBeneath.Any() && generation != 0) return generation;
     std::optional<std::uint64_t> oldest;
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         const auto begin = layerBegin(layer);
         if (address >= begin + layerBytes(layer) || begin >= address + bytes) continue;
         if (!layerBehind.empty() && layerBehind[layer]) return 0;
         if (discarding && discardingUnits[layer]) return 0;
+        if (layerPending[layer] && layerBeneath[layer]) return 0;
         oldest = std::min(oldest.value_or(layerGeneration[layer]), layerGeneration[layer]);
     }
     return oldest.value_or(generation);
@@ -8375,7 +8376,7 @@ std::optional<StorageTexture::MirrorFallback> StorageTexture::mirrorPublishRefus
     if (drawnArea().rect) return MirrorFallback::DrawnRect;
     if (!GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) return MirrorFallback::Unwatched;
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (layerPending[layer] && layerGeneration[layer] == 0) return MirrorFallback::NoGeneration;
+        if (layerPending[layer] && (layerGeneration[layer] == 0 || layerBeneath[layer])) return MirrorFallback::NoGeneration;
     }
     return std::nullopt;
 }

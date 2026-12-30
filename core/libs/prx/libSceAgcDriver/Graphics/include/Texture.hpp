@@ -1090,7 +1090,7 @@ private:
     std::vector<std::uint64_t> layerPendingSince;
     std::vector<std::uint64_t> layerRecorded;
     std::vector<std::uint64_t> layerCovers;
-    std::vector<bool> layerBeneath;
+    UnitFlags layerBeneath;
     void noteWholeWrite(std::uint32_t first, std::uint32_t count);
     std::vector<std::uint64_t> gpuWrittenAt;
     std::vector<std::byte> pendingSnapshot;
