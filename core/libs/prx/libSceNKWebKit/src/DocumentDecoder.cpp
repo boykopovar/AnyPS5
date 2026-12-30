@@ -112,6 +112,8 @@
 #include <array>
 #include <cstddef>
 #include <iterator>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -275,6 +277,7 @@ void APS5_VABI EncodeQueryAsWindows1252(EncodedQuery* result, const QueryEncodin
         if (const auto byte = Windows1252ByteOf(character)) bytes.push_back(static_cast<char>(*byte));
         else bytes += "%26%23" + std::to_string(character) + "%3B";
     }
+    if (bytes.size() > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("NKWebKit::EncodeQueryAsWindows1252 vector size overflow");
     const auto size = static_cast<std::uint32_t>(bytes.size());
     *result = {static_cast<char*>(_ZN3WTF10fastMallocEm(size)), size, size};
     std::ranges::copy(bytes, result->buffer);
