@@ -234,6 +234,11 @@ std::uint32_t possibleU32UpperBound(const IrValue* value) {
     return possibleU32UpperBoundDepth(value, 8u).value;
 }
 
+std::uint32_t possibleTableKey(const IrValue* key, std::optional<std::uint32_t> recordMask) {
+    const auto bound = possibleU32UpperBoundDepth(key, 8u);
+    return recordMask.has_value() && bound.sentinel != UpperSentinel::None ? *recordMask : bound.value;
+}
+
 std::uint32_t byteExtent(const MemoryInfo& memory) {
     const auto bytes = std::max((memory.dataBits + 7u) / 8u, 1u);
     const auto count = std::max(memory.dataDwords, 1u);
@@ -700,7 +705,7 @@ private:
         return matched && stride >= 4u && stride % 4u == 0u && key->Type() == IrType::U32;
     }
 
-    static bool MatchMaskedOffset(IrValue* value, IrValue*& key, std::uint32_t& stride) {
+    static bool MatchMaskedOffset(IrValue* value, IrValue*& key, std::uint32_t& stride, std::optional<std::uint32_t>& recordMask) {
         value = value->Resolve();
         if (value->Opcode() != IrOpcode::BitwiseAnd32 || value->ArgumentCount() != 2u) {
             return false;
@@ -714,7 +719,11 @@ private:
         } else {
             return false;
         }
-        return MatchScale(scaled, key, stride) && std::has_single_bit(stride) && stride >= 4u && (mask & ~(stride - 1u)) != 0u && key->Type() == IrType::U32;
+        if (!MatchScale(scaled, key, stride) || !std::has_single_bit(stride) || stride < 4u || (mask & ~(stride - 1u)) == 0u || key->Type() != IrType::U32) {
+            return false;
+        }
+        recordMask = mask >> std::countr_zero(stride);
+        return true;
     }
 
     IrValue* ActiveLaneValue(IrValue* value, const IrValue* mask) const {
@@ -1074,6 +1083,7 @@ private:
             plan.hopMemory.clear();
             return runtimeAddress();
         }
+        std::optional<std::uint32_t> recordMask;
         std::uint32_t fixedOffset = 0;
         const bool fixed = !address && !buffer && immediateU32(offset, fixedOffset);
         if (fixed) {
@@ -1081,7 +1091,7 @@ private:
             stride = width * static_cast<std::uint32_t>(sizeof(std::uint32_t));
             addend = fixedOffset;
         } else if (!MatchAffineOffset(offset, key, stride, addend)) {
-            if (!MatchMaskedOffset(SplitImmediateAddend(offset, addend), key, stride) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
+            if (!MatchMaskedOffset(SplitImmediateAddend(offset, addend), key, stride, recordMask) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
                 return runtimeAddress();
             }
             masked = true;
@@ -1096,11 +1106,12 @@ private:
                 IrValue* armKey = nullptr;
                 std::uint32_t armStride = 0;
                 std::uint32_t armAddend = 0;
-                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
+                std::optional<std::uint32_t> armRecordMask;
+                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride, armRecordMask) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
                 if (!armMatched || armStride != stride || armAddend != addend) {
                     return false;
                 }
-                carriedMaxKey = std::max(carriedMaxKey, possibleU32UpperBound(armKey));
+                carriedMaxKey = std::max(carriedMaxKey, possibleTableKey(armKey, armRecordMask));
             }
         }
         DescriptorSource heapSource;
@@ -1138,7 +1149,7 @@ private:
         column.addend = addend;
         column.offset = first;
         column.dwordCount = words;
-        column.maxKey = carried ? std::max(carriedMaxKey, possibleU32UpperBound(key)) : possibleU32UpperBound(key);
+        column.maxKey = std::max(carriedMaxKey, possibleTableKey(key, recordMask));
         column.sampler = sampler;
         column.address = address;
         column.buffer = buffer;
@@ -3392,13 +3403,14 @@ private:
         const auto access = BufferAccessOf(op);
         const bool atomic = access == BufferAccess::Atomic;
         const bool write = access == BufferAccess::Write || atomic;
-        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 5u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
+        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 6u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
         if (!resource.baseFormattedReads) resource.baseReadZeroMasks.clear();
         resource.firstUsePc = std::min(resource.firstUsePc, pc);
         resource.maxByteExtent = std::max(resource.maxByteExtent, byteExtent(memory));
         resource.read = resource.read || !write || atomic;
         resource.written = resource.written || write;
         resource.atomic = resource.atomic || atomic;
+        resource.lds = resource.lds || memory.lds;
         resource.returnsData = resource.returnsData || !write || (atomic && inst.HasUses());
         resource.formatted = resource.formatted || memory.formatted;
         resource.descriptorFormatted = resource.descriptorFormatted || (memory.formatted && !memory.typed);
@@ -3507,10 +3519,10 @@ private:
         const bool flatLineBiasOrOffset = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) != 0u && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
         const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
         image.flatLineCompatible = image.flatLineCompatible && flatLineAccess && !memory.imagePacked && memory.imageByElements == 0u;
-        const auto volumeLineAddress = memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset | RdnaImageSampleFlagDerivative);
-        const auto volumeLineLod = memory.imageSampleFlags & ~(volumeLineAddress | RdnaImageSampleGradientCountMask);
-        const bool volumeLineAdjusted = op == IrOpcode::ImageSampleRaw && volumeLineAddress != 0u && (volumeLineLod == 0u || volumeLineLod == RdnaImageSampleFlagLevelZero || volumeLineLod == RdnaImageSampleFlagLod);
-        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample || flatLineExplicitLod || volumeLineAdjusted) && !memory.imagePacked && memory.imageByElements == 0u;
+        const auto volumeLineLod = memory.imageSampleFlags & ~(RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset | RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLodClamp | RdnaImageSampleGradientCountMask);
+        const bool volumeLineSample = op == IrOpcode::ImageSampleRaw && (volumeLineLod == 0u || volumeLineLod == RdnaImageSampleFlagLevelZero || volumeLineLod == RdnaImageSampleFlagLod);
+        const bool volumeLineGather = op == IrOpcode::ImageGatherRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
+        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || volumeLineSample || volumeLineGather) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool layerRowsSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags == RdnaImageSampleFlagLevelZero || memory.imageSampleFlags == RdnaImageSampleFlagLod);
         image.layerRowsCompatible = image.layerRowsCompatible && layerRowsSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         image.dimensionQueryOnly = image.dimensionQueryOnly && op == IrOpcode::ImageQueryDimensions;
