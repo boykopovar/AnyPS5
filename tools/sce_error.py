@@ -313,9 +313,10 @@ def render_code_result(result):
     else:
         if result["facility_libraries"]:
             libs = ", ".join(result["facility_libraries"])
+            count = result["facility_code_count"]
             lines.append(
                 f"  No exact definition found; facility {decoded['facility']} is used by "
-                f"{libs} ({result['facility_code_count']} unique codes)."
+                f"{libs} ({count} unique code{'s' if count != 1 else ''})."
             )
         else:
             lines.append("  No matching definition or known facility found.")
@@ -338,10 +339,17 @@ def render_name_result(result):
 def render_facilities(rows):
     if not rows:
         return "No SCE error facilities found."
-    lines = [f"Found {len(rows)} SCE error facilities:"]
+    lines = [f"Found {len(rows)} SCE error {'facility' if len(rows) == 1 else 'facilities'}:"]
+    summaries = []
     for row in rows:
-        libs = ", ".join(row["libraries"])
-        lines.append(f"  {row['prefix']} ({row['facility']})  {row['unique_codes']:3d} codes  {libs}")
+        count = row["unique_codes"]
+        summary = f"{count:3d} code{'s' if count != 1 else ''}"
+        if row["definitions"] > count:
+            summary += f" ({row['definitions']} definitions)"
+        summaries.append(summary)
+    width = max(map(len, summaries))
+    for row, summary in zip(rows, summaries):
+        lines.append(f"  {row['prefix']} ({row['facility']})  {summary:<{width}}  {', '.join(row['libraries'])}")
     return "\n".join(lines)
 
 

@@ -112,6 +112,20 @@ class SceErrorQueryTests(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 sce_error.parse_facility(query)
 
+    def test_single_facility_summary(self):
+        summary = self.run_lookup("--facilities", "--facility", "123")
+        self.assertIn("Found 1 SCE error facility:", summary)
+        self.assertIn("1 code (2 definitions)  ToyNorth, ToySouth", summary)
+        self.assertIn("Found 2 error definitions:", self.run_lookup("--facility", "123"))
+        self.assertIn("ToyNorth, ToySouth (1 unique code).", self.run_lookup("0x81230042"))
+        self.assertIn("Found 2 SCE error facilities:", self.run_lookup("--facilities"))
+        extra = sce_error.ErrorDefinition(0x81230043, "kErrorWait", "ToyNorth", "north.h", 8)
+        rows = sce_error.build_facilities([*self.definitions, extra])
+        listing = sce_error.render_facilities(rows)
+        self.assertIn("2 codes (3 definitions)  ToyNorth, ToySouth", listing)
+        self.assertRegex(listing, r"1 code +ToyWest")
+        self.assertEqual(len({line.index("Toy") for line in listing.splitlines()[1:]}), 1)
+
 
 class SceErrorScanAndCliTests(unittest.TestCase):
     def setUp(self):
