@@ -225,7 +225,11 @@ std::shared_ptr<const RecompileResult> SharedStereoGeometryShader(const Recompil
     std::lock_guard lock(shared.mutex);
     const std::tuple key{vertex.variantId, hash.low, hash.high, viewportOffset};
     if (const auto found = shared.shaders.find(key); found != shared.shaders.end()) return found->second;
-    auto shader = StereoGeometryRoute(vertex, target, limits) ? std::make_shared<const RecompileResult>(BuildStereoGeometryShader(vertex, viewportOffset, target, limits)) : nullptr;
+    std::shared_ptr<RecompileResult> shader;
+    if (StereoGeometryRoute(vertex, target, limits)) {
+        shader = std::make_shared<RecompileResult>(BuildStereoGeometryShader(vertex, viewportOffset, target, limits));
+        shader->variantId = NextVariantId();
+    }
     return shared.shaders.emplace(key, std::move(shader)).first->second;
 }
 

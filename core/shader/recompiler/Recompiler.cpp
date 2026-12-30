@@ -2055,6 +2055,10 @@ std::string SpecializationConstantName(std::uint32_t id) {
     return std::string(range->name) + "[" + std::to_string(offset) + "]";
 }
 
+std::uint64_t NextVariantId() {
+    return nextVariantId();
+}
+
 namespace {
 
 std::map<std::uint32_t, std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>> specializationValues(std::span<const std::uint64_t> key, std::span<const std::uint64_t> neighbourKey) {
