@@ -863,6 +863,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `ANYPS5_AUDIO_IN_DEVICE` | string | `core/libs/prx/libSceAudioIn/Export.cpp` | default | exact SDL capture-device name; unset, empty or `default` selects SDL's default; missing, duplicate or unopenable selected devices make AudioIn open return `0x8026010F`; read each time a port opens |
 | `ANYPS5_TEST_AUDIO_IN_OPEN_STALL_MS` | integer | `core/libs/prx/libSceAudioIn/Export.cpp` | 0 | test only: delays the SDL capture open by 0 to 10000 milliseconds so `guest_audio_in_open_stall` can check the 3 s fallback. Read on each open. Only decimal digits are accepted. Unset, empty, malformed and out-of-range values leave the delay at zero. |
+| `ANYPS5_TEST_AUDIO_IN_OPEN_THROW` | presence | `core/libs/prx/libSceAudioIn/Export.cpp` |  | test only: makes the SDL capture open throw `std::bad_alloc`, so the test can check that the reserved port slot is released. Read on each open. |
 
 ### libSceAudioOut
 
