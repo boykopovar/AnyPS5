@@ -1,5 +1,6 @@
 import argparse
 import bisect
+from decimal import Decimal
 import errno
 import gzip
 import hashlib
@@ -177,7 +178,8 @@ def load_benchmark(path):
 def benchmark_metrics(intervals):
     frames = sorted(frame for interval in intervals for frame in interval["frame_us"])
     count = len(frames)
-    elapsed = math.fsum(interval["end_s"] - interval["start_s"] for interval in intervals)
+    elapsed = float(sum(Decimal(str(interval["end_s"])) - Decimal(str(interval["start_s"]))
+                        for interval in intervals))
     fps = count / elapsed if count and elapsed > 0 else None
     if fps is not None and not math.isfinite(fps):
         raise ValueError("selected wall span yields a non-finite FPS")
