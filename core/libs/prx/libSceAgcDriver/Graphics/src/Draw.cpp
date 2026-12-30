@@ -6939,6 +6939,12 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     InlineList<std::shared_ptr<StorageTexture>, 8> targets;
     const bool attachmentsFromMemo = passAttachments && !multisampled && !VerifyPassAttachments() && matchAttachmentMemo(context, state, targets, recipe.targetViews);
     const bool memoActive = TargetMemoEnabled();
+    const struct ThrowMemoGuard {
+        int uncaught = std::uncaught_exceptions();
+        ~ThrowMemoGuard() {
+            if (std::uncaught_exceptions() > uncaught) ThreadTargetMemo().Invalidate();
+        }
+    } throwMemoGuard{};
     if (!memoActive) dropTargetMemo();
     else if (multisampled) {
         auto& memo = ThreadTargetMemo();
@@ -6978,7 +6984,10 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
                 timer.phase(PhaseReadTarget);
                 continue;
             }
-            ClaimMultisampleTargetMemory(state.colors[index].MemoryAddress(), colorViewBytes(state.colors[index], state.colors[index].bytes));
+            const auto viewBytes = colorViewBytes(state.colors[index], state.colors[index].bytes);
+            static_cast<void>(FlushDepthPlanes(state.colors[index].MemoryAddress(), viewBytes, DepthPlaneScope::Whole));
+            RetireDepthSurfaces(context.device, state.colors[index].MemoryAddress(), viewBytes);
+            ClaimMultisampleTargetMemory(state.colors[index].MemoryAddress(), viewBytes);
             if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
             auto stored = recipe.targets[index].lock();
             if (stored == nullptr || !StorageImageCached(context, stored.get()) || !StorageImageServesMetadata(*stored, SurfaceForTarget(state.colors[index]))) return false;

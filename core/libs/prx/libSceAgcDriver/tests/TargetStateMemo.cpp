@@ -1822,6 +1822,36 @@ void recipeViews(AgcDriver::VulkanDevice& device) {
             }
             Require(outcome == AgcDriver::RecipeOutcome::Recorded, "color+depth recipe after proof break did not record");
             requireMemoEvent(events, TargetMemoEvent::Hit, 0u, "color+depth recipe after proof break");
+            requireMemoEvent(events, TargetMemoEvent::DepthHit, 0u, "color+depth recipe after proof break");
+            requireMemoEvent(events, TargetMemoEvent::DepthFallback, 1u, "color+depth recipe after proof break");
+        }
+        {
+            breakPass();
+            DrawOptions depthAtAOpts{};
+            depthAtAOpts.depth = depthTarget(false);
+            depthAtAOpts.depth->address = colorA.address;
+            depthAtAOpts.depthWrite = true;
+            auto depthAtColorA = drawState(colorB, depthAtAOpts);
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                device.Draw(depthAtColorA, params, shaders, {});
+            }
+            for (int repeat = 0; repeat < 2; ++repeat) {
+                breakPass();
+                AgcDriver::RecipeOutcome outcome;
+                {
+                    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                    outcome = device.DrawFromRecipe(stateA, params, shaders, {}, recipeA);
+                }
+                Require(outcome == AgcDriver::RecipeOutcome::Recorded, "recipe draw over live depth surface did not record");
+            }
+            breakPass();
+            const MemoEvents events;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                device.Draw(stateA, params, shaders, {});
+            }
+            requireMemoEvent(events, TargetMemoEvent::Hit, 1u, "ordinary draw after recipe retired live depth surface");
         }
         auto depthOnly = stateADepth;
         depthOnly.colors.clear();
