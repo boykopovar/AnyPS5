@@ -33,7 +33,7 @@ def parse(text):
             section = heading[2] if len(heading[1]) == 3 else section
             current = block = None
             items.append(["heading", section, [line]])
-        elif line.startswith("- "):
+        elif line.startswith("- ") and not re.fullmatch(r"(?:-[ \t]*){3,}", line):
             current = ["entry", section, [line]]
             width = LIST_ITEM.match(line.expandtabs(4)).end()
             indent = " " * width if width <= 5 and line[1:].strip() else "  "

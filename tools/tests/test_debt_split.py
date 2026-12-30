@@ -725,6 +725,13 @@ class ReadPreambleTests(unittest.TestCase):
 
 
 class SplitMarkdownTests(unittest.TestCase):
+    def test_thematic_break_does_not_turn_the_next_paragraph_into_an_entry(self):
+        note = "- - -\n  " + A_STUB[2:]
+        entry = "- - " + B_STUB
+        index, files, _ = debt_split.split(f"### Build\n\n{note}\n\n{entry}\n")
+        self.assertEqual(debt_split.render_index(index), f"### Build\n\n{note}\n")
+        self.assertEqual(files, {"libSceB": {"Build": [entry.replace("../../", "../../../")]}})
+
     def test_loose_list_continuations_must_reach_the_item_text_column(self):
         for marker, indent, blank in (("- ", "  ", ""), ("-   ", "    ", " \t")):
             with self.subTest(marker=marker):
