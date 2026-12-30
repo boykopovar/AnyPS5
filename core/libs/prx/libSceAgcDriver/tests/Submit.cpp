@@ -816,7 +816,7 @@ void testLabelResetByEarlierSubmission() {
     check(early.empty(), ("a wait passed on a label value that an earlier submission of its queue was still to reset: " + early).c_str());
 }
 
-void testLabelResetByEarlierSubmissionBeforeItLanded() {
+bool testLabelResetByEarlierSubmissionBeforeItLanded() {
     alignas(64) static volatile std::uint32_t passed = 0;
     constexpr std::uint32_t fillBytes = 32u << 20u, blockBytes = fillBytes + (1u << 20u);
     auto* block = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
@@ -829,6 +829,7 @@ void testLabelResetByEarlierSubmissionBeforeItLanded() {
         {"COPY_DATA", commands(immediateCopy(label, 0))},
     }};
     std::string early;
+    bool all = true;
     for (const std::uint32_t queue : {0x20u, 0u}) {
         for (const auto& [name, reset] : resets) {
             bool pending = false;
@@ -852,11 +853,13 @@ void testLabelResetByEarlierSubmissionBeforeItLanded() {
                 AgcDriverWaitIdle_nid_postfix();
                 if (pending && !blocked) early += std::string(early.empty() ? "" : ", ") + name + " on queue " + std::to_string(queue);
             }
-            if (!pending) std::printf("not checked: the %s on queue %u always reached memory before the wait was submitted\n", name, queue);
+            if (!pending) std::printf("skipped, the device does not keep a %s on queue %u from memory until a wait is submitted behind it\n", name, queue);
+            all = all && pending;
         }
     }
     GuestHeap::GuestHeapFree_nid_postfix(block);
     check(early.empty(), ("a wait passed on a label value that a finished submission of its queue had reset, before the reset reached memory: " + early).c_str());
+    return all;
 }
 
 std::array<std::uint32_t, 6> gpuClockCopy(void* destination) {
@@ -1441,6 +1444,14 @@ int main(int argc, char** argv) {
             std::puts("Small copies with APS5_COPY_SYNC passed");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--label-reset-on-gpu") {
+            testHeaderWithoutProgramAddress();
+            const bool all = testLabelResetByEarlierSubmissionBeforeItLanded();
+            LibcRunShutdown_nid_postfix();
+            if (!all) return VulkanTestSkipped;
+            std::puts("Waits behind label resets on the GPU passed");
+            return 0;
+        }
         alignas(256) std::array<std::uint32_t, 64> rawCode{};
         rawCode.fill(0xbf800000);
         rawCode[0] = 0xbe8003ff;
@@ -1552,7 +1563,6 @@ int main(int argc, char** argv) {
         testLabelResetByItsQueueBeforeItLanded();
         testWideLabelPartlyResetByItsQueueBeforeItLanded();
         testLabelResetByEarlierSubmission();
-        testLabelResetByEarlierSubmissionBeforeItLanded();
         testSmallCopyBehindPendingSource();
         testGpuClockCopyBehindGpuWork();
         testRegisterList();
