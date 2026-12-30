@@ -8,14 +8,15 @@
 // https://github.com/llvm/llvm-project/blob/6009708b4367171ccdbf4b5905cb6a803753fe18/libcxx/src/filesystem/operations.cpp
 
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestDirectory.hpp"
 #include "prx/libc/include/LibcxxFilesystem.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,8 @@ constexpr int NotDirectory = 20;
 constexpr int IsDirectory = 21;
 constexpr int NotSupported = 45;
 constexpr int FunctionNotSupported = 78;
+constexpr int Overflow = 84;
+constexpr std::size_t GuestSymlinkMax = 1024;
 constexpr std::uint32_t KernelErrnoMask = 0xffffu;
 constexpr std::size_t CopyBlock = 0x10000;
 
@@ -209,6 +212,38 @@ bool CreateDirectoryLike(const std::string& path, const std::string& model, void
     return false;
 }
 
+const FilesystemLinkForwards_nid_no_patch& LinkCalls() {
+    const auto* forwards = RegisteredFilesystemLinkForwards_nid_no_patch();
+    if (forwards == nullptr) throw std::runtime_error("libc++ filesystem: libkernel_sys link calls are not registered");
+    return *forwards;
+}
+
+bool CreateLink(const FilesystemLinkForwards_nid_no_patch& calls, const std::string& from, const std::string& to,
+                bool symbolic, void* error, const char* caller) {
+    const ErrorReporter reporter(caller, symbolic ? "create_symlink" : "create_hard_link", error, &from, &to);
+    const auto create = symbolic ? calls.symlink : calls.link;
+    if (create(from.c_str(), to.c_str()) == 0) return true;
+    reporter.Report(*__error_nid_postfix());
+    return false;
+}
+
+bool CopySymlink(const std::string& from, const std::string& to, void* error, const char* caller) {
+    const auto& calls = LinkCalls();
+    const ErrorReporter reporter(caller, "read_symlink", error, &from);
+    std::array<char, GuestSymlinkMax + 1> buffer;
+    const auto count = calls.readlink(from.c_str(), buffer.data(), buffer.size());
+    if (count < 0) {
+        reporter.Report(*__error_nid_postfix());
+        return false;
+    }
+    if (static_cast<std::size_t>(count) >= buffer.size()) {
+        reporter.Report(Overflow);
+        return false;
+    }
+    const std::string target(buffer.data(), static_cast<std::size_t>(count));
+    return CreateLink(calls, target, to, true, error, caller);
+}
+
 bool Copy(const std::string& from, const std::string& to, std::uint16_t options, void* error, const char* caller);
 
 bool CopyDirectory(const std::string& from, const std::string& to, bool create, std::uint16_t options, void* error, const char* caller) {
@@ -251,12 +286,12 @@ bool Copy(const std::string& from, const std::string& to, std::uint16_t options,
     if (source.type == FileType::Symlink) {
         if ((options & OptionSkipSymlinks) != 0) return true;
         if (Present(target)) return fail(Exists);
-        NotImplemented_nid_no_patch("std::filesystem::copy: copying a symbolic link");
+        return CopySymlink(from, to, error, caller);
     }
     if (source.type == FileType::Regular) {
         if ((options & OptionDirectoriesOnly) != 0) return true;
-        if ((options & OptionCreateSymlinks) != 0) NotImplemented_nid_no_patch("std::filesystem::copy: copy_options::create_symlinks");
-        if ((options & OptionCreateHardLinks) != 0) NotImplemented_nid_no_patch("std::filesystem::copy: copy_options::create_hard_links");
+        if ((options & OptionCreateSymlinks) != 0) return CreateLink(LinkCalls(), from, to, true, error, caller);
+        if ((options & OptionCreateHardLinks) != 0) return CreateLink(LinkCalls(), from, to, false, error, caller);
         const auto destination = target.type == FileType::Directory ? Join(to, from.substr(from.rfind('/') + 1)) : to;
         return CopyFile(from, destination, options, error, caller).has_value();
     }
