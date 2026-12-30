@@ -637,9 +637,9 @@ Bytes Attribute(unsigned char type, unsigned char tag, const Bytes& value) {
     return Element(0x30, Concat({Element(0x06, {0x55, 0x04, type}), Element(tag, value)}));
 }
 
-std::string CertificatePem(const Bytes& name) {
+std::string CertificatePem(const Bytes& name, unsigned char timeTag = 0x17, const std::string& notBefore = UtcStart) {
     const Bytes algorithm = Element(0x30, Element(0x06, {0x2b, 0x65, 0x70}));
-    const Bytes validity = Element(0x30, Concat({Element(0x17, Bytes(UtcStart, UtcStart + 13)),
+    const Bytes validity = Element(0x30, Concat({Element(timeTag, Bytes(notBefore.begin(), notBefore.end())),
         Element(0x17, Bytes(UtcEnd, UtcEnd + 13))}));
     const Bytes key = Element(0x30, Concat({algorithm, Element(0x03, Concat({{0x00}, Bytes(32, 0x11)}))}));
     const Bytes info = Element(0x30, Concat({Element(0xa0, Element(0x02, {0x02})), Element(0x02, {0x01}), algorithm,
@@ -738,6 +738,37 @@ void TestRejectedNameStrings() {
     }
 }
 
+void TestDecodedTimes() {
+    const struct {
+        unsigned char tag;
+        const char* text;
+        bool accepted;
+    } cases[] = {
+        {0x17, "240229235959Z", true},
+        {0x18, "20500101000000Z", true},
+        {0x17, "250229000000Z", false},
+        {0x17, "261301000000Z", false},
+        {0x17, "260101240000Z", false},
+        {0x17, "260101000060Z", false},
+        {0x17, "2601010000Z", false},
+        {0x17, "260101000000+", false},
+        {0x17, "20260101000000Z", false},
+        {0x18, "260101000000Z", false},
+    };
+    const Bytes name = Element(0x30, Element(0x31, Attribute(0x03, 12, {'t'})));
+    for (const auto& test : cases) {
+        const std::string path = WriteFile("libressl3-load-locations-time.pem", CertificatePem(name, test.tag, test.text));
+        LibreSslX509Store* store = NewStore();
+        ERR_clear_error_nid_postfix();
+        Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == (test.accepted ? 1 : 0));
+        Require(ObjectCount(store) == (test.accepted ? 1 : 0));
+        if (!test.accepted) Require(ERR_get_error_nid_postfix() == 0x0dfff084);
+        ERR_clear_error_nid_postfix();
+        X509_STORE_free_nid_postfix(store);
+        Require(remove_nid_postfix(path.c_str()) == 0);
+    }
+}
+
 void TestLatin1LookupName() {
     const TempDirectory directory("anyps5-libressl3-latin1-ca");
     AddPathAlias_nid_no_patch("/ca-latin1", directory.path.string().c_str());
@@ -796,6 +827,7 @@ int main() {
     TestNegativeControl();
     TestConvertedNameStrings();
     TestRejectedNameStrings();
+    TestDecodedTimes();
     TestLatin1LookupName();
     std::puts("libSceLibreSsl3 X509_STORE_load_locations tests passed");
     return 0;

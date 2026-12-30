@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
+#include "prx/libSceLibreSsl3/include/X509EncodingInternal.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
@@ -35,6 +36,7 @@ constexpr int SequenceNotConstructed = 149;
 constexpr int StringTooShort = 152;
 constexpr int TooLong = 155;
 constexpr int WrongTag = 168;
+constexpr int InvalidTimeFormat = 132;
 constexpr int InvalidDirectory = 113;
 constexpr int InvalidObjectEncoding = 216;
 constexpr int InvalidBitStringBitsLeft = 220;
@@ -540,10 +542,16 @@ LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
 Asn1String* DecodeTime(std::span<const unsigned char>& input) {
     Tlv value;
     if (!ReadTlv(input, value)) return nullptr;
-    if (value.tag == UtcTimeTag) return NewString(UtcTimeType, value.content);
-    if (value.tag == GeneralizedTimeTag) return NewString(GeneralizedTimeType, value.content);
-    PutAsn1Error(WrongTag);
-    return nullptr;
+    if (value.tag != UtcTimeTag && value.tag != GeneralizedTimeTag) {
+        PutAsn1Error(WrongTag);
+        return nullptr;
+    }
+    const bool generalized = value.tag == GeneralizedTimeTag;
+    if (!LibreSsl3Internal::ValidAsn1Time_nid_no_patch(value.content, generalized)) {
+        PutAsn1Error(InvalidTimeFormat);
+        return nullptr;
+    }
+    return NewString(generalized ? GeneralizedTimeType : UtcTimeType, value.content);
 }
 
 LibreSsl3X509Validity* DecodeValidity(std::span<const unsigned char>& input) {
