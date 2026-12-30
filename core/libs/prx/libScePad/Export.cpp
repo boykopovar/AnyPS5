@@ -60,6 +60,8 @@ constexpr int PAD_ERROR_INVALID_REPORT_ID = static_cast<int>(0x80920104);
 std::array<std::atomic_bool, PAD_MAX_CONTROLLERS * PAD_VR_PORT_TYPE_COUNT> g_vrOpened{};
 std::atomic_bool g_remoteOpened{false};
 std::array<std::atomic<int>, PAD_SPECIAL_HANDLE_COUNT> g_specialUsers{};
+std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_extPorts{};
+std::array<std::atomic_bool, PAD_SPECIAL_HANDLE_COUNT> g_extSpecial{};
 std::atomic_bool g_initialized{false};
 std::atomic_bool g_particularMode{false};
 std::mutex g_settingsMutex;
@@ -78,10 +80,31 @@ int SpecialHandleOf(int userId) {
     return PAD_ERROR_DEVICE_NO_HANDLE;
 }
 
+int OpenSpecialSlot(int userId, bool ext) {
+    if (userId < 0) return PAD_ERROR_INVALID_USER_ID;
+    if (userId == 0) return PAD_ERROR_DEVICE_NO_HANDLE;
+    if (SpecialHandleOf(userId) != PAD_ERROR_DEVICE_NO_HANDLE) return PAD_ERROR_ALREADY_OPENED;
+    for (int slot = 0; slot < PAD_SPECIAL_HANDLE_COUNT; ++slot) {
+        int free = 0;
+        if (g_specialUsers[slot].compare_exchange_strong(free, userId)) {
+            g_extSpecial[slot].store(ext, std::memory_order_release);
+            return PAD_SPECIAL_HANDLE + slot;
+        }
+    }
+    return PAD_ERROR_UNKNOWN_USER;
+}
+
 int PortOf(int handle) {
     if (handle < PAD_HANDLE_BASE || handle >= PAD_HANDLE_BASE + PAD_MAX_CONTROLLERS) return -1;
     const int port = handle - PAD_HANDLE_BASE;
     return Pad::IsPortOpen(port) ? port : -1;
+}
+
+bool ExtHandle(int handle) {
+    const int port = PortOf(handle);
+    if (port >= 0) return g_extPorts[port].load(std::memory_order_acquire);
+    if (!SpecialHandle(handle)) return false;
+    return g_extSpecial[handle - PAD_SPECIAL_HANDLE].load(std::memory_order_acquire);
 }
 
 bool VrPortType(int type) {
@@ -116,7 +139,7 @@ bool KnownHandle(int handle) {
 
 int DeviceOf(int handle) {
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
-    if (SpecialHandle(handle)) return PAD_ERROR_DEVICE_NOT_CONNECTED;
+    if (SpecialHandle(handle) || ExtHandle(handle)) return PAD_ERROR_DEVICE_NOT_CONNECTED;
     return Pad::IsConnected(PortOf(handle)) ? PAD_OK : PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
@@ -162,6 +185,7 @@ int ReportStatus(int handle, std::uint8_t reportId, const void* data, std::uint6
     if (data == nullptr) return PAD_ERROR_INVALID_ARG;
     if (size > PAD_REPORT_MAX_SIZE) return PAD_ERROR_INVALID_BUFFER_LENGTH;
     if (reportId < PAD_REPORT_ID_FIRST || reportId > PAD_REPORT_ID_LAST) return PAD_ERROR_INVALID_REPORT_ID;
+    if (ExtHandle(handle)) return PAD_ERROR_DEVICE_NOT_CONNECTED;
     return KnownHandle(handle) || RemoteHandle(handle) ? PAD_ERROR_NOT_PERMITTED : PAD_OK;
 }
 
@@ -228,13 +252,16 @@ int APS5_VABI scePadClose_nid_postfix(int handle) {
   return PAD_OK;
  }
  if (SpecialHandle(handle)) {
-  g_specialUsers[handle - PAD_SPECIAL_HANDLE] = 0;
+  const int slot = handle - PAD_SPECIAL_HANDLE;
+  g_extSpecial[slot].store(false, std::memory_order_release);
+  g_specialUsers[slot] = 0;
   return PAD_OK;
  }
  std::lock_guard lock(g_settingsMutex);
  const int port = PortOf(handle);
  if (port < 0) return PAD_ERROR_INVALID_HANDLE;
  Pad::ClosePort(port);
+ g_extPorts[port].store(false, std::memory_order_release);
  return PAD_OK;
 }
 
@@ -271,7 +298,7 @@ int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDev
  if (data == nullptr || class_data == nullptr) return PAD_ERROR_INVALID_ARG;
  if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  PadDeviceClassData local{};
- if (!SpecialHandle(handle)) {
+ if (!SpecialHandle(handle) && !ExtHandle(handle)) {
   local.deviceClass = PAD_DEVICE_CLASS_STANDARD;
   bool connected = false;
   const int savedErrno = errno;
@@ -305,7 +332,8 @@ int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformatio
  localInfo.stickInfo.deadZoneLeft = 13;
  localInfo.stickInfo.deadZoneRight = 13;
  localInfo.connectionType = PAD_CONNECTION_TYPE_LOCAL;
- const PadConnection connection = Pad::Connection(PortOf(handle));
+ const bool ext = ExtHandle(handle);
+ const PadConnection connection = ext ? PadConnection{} : Pad::Connection(PortOf(handle));
  localInfo.connected = connection.connected;
  localInfo.connectedCount = connection.count;
  localInfo.deviceClass = PAD_DEVICE_CLASS_STANDARD;
@@ -469,13 +497,7 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
   return g_vrOpened[handle - PAD_VR_HANDLE].exchange(true) ? PAD_ERROR_ALREADY_OPENED : handle;
  }
  if (type == PAD_PORT_TYPE_SPECIAL) {
-  if (userId <= 0) return PAD_ERROR_DEVICE_NO_HANDLE;
-  if (SpecialHandleOf(userId) != PAD_ERROR_DEVICE_NO_HANDLE) return PAD_ERROR_ALREADY_OPENED;
-  for (int slot = 0; slot < PAD_SPECIAL_HANDLE_COUNT; ++slot) {
-   int free = 0;
-   if (g_specialUsers[slot].compare_exchange_strong(free, userId)) return PAD_SPECIAL_HANDLE + slot;
-  }
-  return PAD_ERROR_UNKNOWN_USER;
+  return OpenSpecialSlot(userId, false);
  }
  if (SystemRemote(userId, type)) {
   g_remoteOpened = true;
@@ -486,7 +508,9 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
   return PAD_ERROR_INVALID_ARG;
  }
  std::lock_guard lock(g_settingsMutex);
- return Pad::OpenPort(port) ? PAD_HANDLE_BASE + port : PAD_ERROR_ALREADY_OPENED;
+ if (!Pad::OpenPort(port)) return PAD_ERROR_ALREADY_OPENED;
+ g_extPorts[port].store(false, std::memory_order_release);
+ return PAD_HANDLE_BASE + port;
 }
 
 int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) {
@@ -502,12 +526,25 @@ int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) 
  const int lastProduct = prefix[4] | (prefix[5] << 8);
  const auto kind = prefix[6];
  if (firstProduct > lastProduct || kind > 3) return PAD_ERROR_INVALID_ARG;
- if (type != PAD_PORT_TYPE_SPECIAL) NotImplemented_nid_no_patch(__func__);
- return PAD_ERROR_DEVICE_NOT_CONNECTED;
+ if (type == PAD_PORT_TYPE_SPECIAL) return OpenSpecialSlot(userId, true);
+ const int port = PortForUser(userId, type, index);
+ if (port < 0) return PAD_ERROR_INVALID_ARG;
+ std::lock_guard lock(g_settingsMutex);
+ if (!Pad::OpenPort(port)) return PAD_ERROR_ALREADY_OPENED;
+ g_extPorts[port].store(true, std::memory_order_release);
+ return PAD_HANDLE_BASE + port;
 }
 
 int APS5_VABI scePadReadExt(std::int32_t handle, PadDataExtended* data, std::int32_t count) {
  if (data == nullptr || count < 1 || count > 64) return PAD_ERROR_INVALID_ARG;
+ if (ExtHandle(handle)) {
+  PadData rest;
+  WriteDefaultData(&rest);
+  const int savedErrno = errno;
+  const bool copied = GuestCopyOut_nid_no_patch(data, &rest, sizeof(rest));
+  errno = savedErrno;
+  return copied ? 1 : PAD_ERROR_INVALID_ARG;
+ }
  return KnownHandle(handle) || RemoteHandle(handle) ? PAD_ERROR_NOT_PERMITTED : PAD_ERROR_INVALID_HANDLE;
 }
 
@@ -530,11 +567,12 @@ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  const int port = PortOf(handle);
  const bool special = SpecialHandle(handle);
  const bool remote = RemoteHandle(handle);
+ const bool ext = ExtHandle(handle);
  if (port < 0 && !special && !remote) return PAD_ERROR_INVALID_HANDLE;
  std::array<PadData, 64> localData;
  int count = 1;
  if (remote) std::memset(&localData[0], 0, sizeof(PadData));
- else if (special) WriteDefaultData(&localData[0]);
+ else if (special || ext) WriteDefaultData(&localData[0]);
  else count = Pad::Read(localData.data(), num, port);
  lock.unlock();
  FitTouchPad(localData.data(), count);
@@ -561,10 +599,11 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
  const int port = PortOf(handle);
  const bool special = SpecialHandle(handle);
  const bool remote = RemoteHandle(handle);
+ const bool ext = ExtHandle(handle);
  if (port < 0 && !special && !remote) return PAD_ERROR_INVALID_HANDLE;
 
  if (remote) std::memset(&localData, 0, sizeof(localData));
- else if (special) WriteDefaultData(&localData);
+ else if (special || ext) WriteDefaultData(&localData);
  else Pad::ReadState(port, localData);
  lock.unlock();
  FitTouchPad(&localData, 1);
@@ -1037,7 +1076,7 @@ int APS5_VABI scePadGetControllerType(std::int32_t handle, std::int32_t* type) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (type == nullptr) return PAD_ERROR_INVALID_ARG;
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
-    const std::int32_t controllerType = SpecialHandle(handle) ? PAD_CONTROLLER_TYPE_UNKNOWN : PAD_CONTROLLER_TYPE_DUAL_SENSE;
+    const std::int32_t controllerType = SpecialHandle(handle) || ExtHandle(handle) ? PAD_CONTROLLER_TYPE_UNKNOWN : PAD_CONTROLLER_TYPE_DUAL_SENSE;
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(type, &controllerType, sizeof(controllerType));
     errno = savedErrno;
