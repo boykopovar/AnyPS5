@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -444,6 +445,37 @@ void TestControls() {
     Require(Matches(*ById(*document, "y"), ":default") == "yes" && Matches(*ById(*document, "y"), ":indeterminate") == "no");
 }
 
+void TestFormAttributes() {
+    const auto document = Load("<table><form id=f><tr><td><input id=a type=submit form=f><button id=b></button><input id=c type=radio name=g checked><input id=d type=radio name=g form=x checked></table>");
+    for (const std::string_view id : {"a", "b"}) Require(Matches(*ById(*document, id), ":default") == "stop");
+    for (const std::string_view state : {":checked", ":indeterminate"}) Require(Matches(*ById(*document, "d"), state) == "stop");
+}
+
+void TestElementsWithoutTheirTree() {
+    struct Case {
+        std::string_view id;
+        std::string_view state;
+        std::string_view answer;
+    };
+    constexpr Case cases[] = {
+        {"f", ":valid", "yes"}, {"f", ":invalid", "no"}, {"t", ":disabled", "yes"}, {"t", ":enabled", "no"}, {"t", ":read-write", "no"}, {"t", ":read-only", "yes"}, {"t", ":valid", "no"},
+        {"o", ":disabled", "yes"}, {"o", ":checked", "stop"}, {"r", ":checked", "yes"}, {"r", ":indeterminate", "no"}, {"r", ":valid", "yes"}, {"g", ":in-range", "yes"}, {"a", ":default", "yes"}, {"a", ":enabled", "yes"}};
+    constexpr Case always[] = {
+        {"b", ":checked", "yes"}, {"b", ":default", "yes"}, {"r", ":default", "yes"}, {"d", ":disabled", "yes"}, {"d", ":default", "no"}, {"t", ":optional", "yes"}, {"t", ":placeholder-shown", "yes"}, {"p", "p.x", "yes"}};
+    const auto document = Load("<div id=root><form id=f></form><fieldset disabled><input id=t placeholder=p></fieldset><select><optgroup disabled><option id=o></optgroup></select>"
+        "<input id=r type=radio name=g checked><input id=g type=range><button id=a form=f></button><input id=b type=checkbox checked><button id=d form=f disabled></button><p id=p class=x></p><p id=k><input id=n></p></div>");
+    const Dom::Ref<Element> parent(ById(*document, "k")), child(ById(*document, "n"));
+    std::vector<Dom::Ref<Element>> elements, others;
+    for (const Case& test : cases) elements.emplace_back(ById(*document, test.id));
+    for (const Case& test : always) others.emplace_back(ById(*document, test.id));
+    for (std::size_t index = 0; index < std::size(cases); ++index) Require(Matches(*elements[index], cases[index].state) == cases[index].answer);
+    Element& root = *ById(*document, "root");
+    Dom::ParserRemoveChild(*root.parentNode, root);
+    for (std::size_t index = 0; index < std::size(cases); ++index) Require(!elements[index]->parentNode && Matches(*elements[index], cases[index].state) == "stop");
+    for (std::size_t index = 0; index < std::size(always); ++index) Require(Matches(*others[index], always[index].state) == always[index].answer);
+    Require(child->parentNode == &*parent && !parent->parentNode && Matches(*child, ":disabled") == "stop" && Matches(*child, "p > input") == "yes");
+}
+
 void TestFocusAndTarget() {
     constexpr std::string_view Text = "<input id=i><a id=t></a>";
     const auto page = PageWithEncoding(u"UTF-8");
@@ -525,6 +557,8 @@ void TestQueries() {
     TestDocumentStates();
     TestLinks();
     TestControls();
+    TestFormAttributes();
+    TestElementsWithoutTheirTree();
     TestFocusAndTarget();
     TestDepth();
     TestRefusals();

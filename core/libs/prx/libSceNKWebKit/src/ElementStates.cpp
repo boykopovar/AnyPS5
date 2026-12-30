@@ -235,13 +235,19 @@ const Element* FindElement(const Node& root, TPredicate matches) {
     return nullptr;
 }
 
+void RequireWholeTree(const Element& element) {
+    if (As<Element>(&RootOf(element))) NotImplemented_nid_no_patch("WebCore::FormAssociatedElement::removedFromAncestor");
+}
+
 bool IsTicked(const Element& input) { return HasAttribute(input, NodeName::checkedAttr); }
 
 std::vector<const Element*> RadioGroupOf(const Element& button) {
     std::vector<const Element*> group;
     const StringImpl* name = AttributeValue(button, NodeName::nameAttr);
+    if (!name || !name->length) return group;
+    RequireWholeTree(button);
     const Element* form = FormOwnerOf(button);
-    if (!name || !name->length || !(form || IsInTreeScope(button))) return group;
+    if (!form && !IsInTreeScope(button)) return group;
     FindElement(RootOf(button), [&](const Element& other) {
         if (!IsInputOf(other, InputType::Radio) || !WtfAbi::EqualStrings(AttributeValue(other, NodeName::nameAttr), name)) return false;
         if (HasAttribute(other, NodeName::formAttr)) NotImplemented_nid_no_patch("WebCore::FormAssociatedElement::formAttributeTargetChanged");
@@ -339,13 +345,14 @@ bool IsDisabled(const Element& element) {
     if (!CanBeDisabled(element)) return false;
     if (HasAttribute(element, NodeName::disabledAttr)) return true;
     if (HasElementName(element, ElementName::HTML_optgroup)) return false;
+    RequireWholeTree(element);
     if (!HasElementName(element, ElementName::HTML_option)) return IsDisabledByFieldset(element);
     const Element* parent = ParentElement(element);
     return parent && HasElementName(*parent, ElementName::HTML_optgroup) && IsDisabled(*parent);
 }
 
 bool IsReadWrite(const Element& element) {
-    if (IsTextArea(element) || IsInput(element)) return (IsTextArea(element) || TakesText(InputTypeOf(element))) && !IsDisabledOrReadOnly(element);
+    if (IsTextArea(element) || IsInput(element)) return (IsTextArea(element) || TakesText(InputTypeOf(element))) && !HasAttribute(element, NodeName::readonlyAttr) && !IsDisabled(element);
     return HasFlag(element, NodeFlagIsHTMLElement) && IsEditable(element);
 }
 
@@ -362,6 +369,7 @@ bool IsOptional(const Element& element) {
 
 bool IsChecked(const Element& element) {
     if (HasElementName(element, ElementName::HTML_option)) {
+        RequireWholeTree(element);
         const Element* ancestor = ParentElement(element);
         while (ancestor && !HasElementName(*ancestor, ElementName::HTML_select)) ancestor = ParentElement(*ancestor);
         if (ancestor) NotImplemented_nid_no_patch("WebCore::HTMLSelectElement::updateListItemSelectedStates");
@@ -376,20 +384,29 @@ bool IsChecked(const Element& element) {
 bool IsIndeterminate(const Element& element) {
     if (HasElementName(element, ElementName::HTML_progress)) return !HasAttribute(element, NodeName::valueAttr);
     if (!IsInputOf(element, InputType::Radio)) return false;
-    return !IsTicked(element) && std::ranges::none_of(RadioGroupOf(element), [](const Element* member) { return IsTicked(*member); });
+    const auto group = RadioGroupOf(element);
+    return !IsTicked(element) && std::ranges::none_of(group, [](const Element* member) { return IsTicked(*member); });
 }
 
 bool IsDefault(const Element& element) {
     if (HasElementName(element, ElementName::HTML_option)) return HasAttribute(element, NodeName::selectedAttr);
     if (IsInputOf(element, InputType::Checkbox) || IsInputOf(element, InputType::Radio)) return IsTicked(element);
     const Element* form = IsSubmitButton(element) && !IsDisabled(element) ? FormOwnerOf(element) : nullptr;
-    return form && &element == FindElement(RootOf(element), [&](const Element& other) {
-        return IsSubmitButton(other) && !IsDisabled(other) && FormOwnerOf(other) == form;
+    if (!form) return false;
+    std::vector<const Element*> buttons;
+    FindElement(RootOf(element), [&](const Element& other) {
+        if (IsSubmitButton(other) && !IsDisabled(other) && FormOwnerOf(other) == form) buttons.push_back(&other);
+        return false;
     });
+    const bool isOrderKnown = buttons.size() == 1 || std::ranges::none_of(buttons, [](const Element* button) { return HasAttribute(*button, NodeName::formAttr); });
+    if (!isOrderKnown) NotImplemented_nid_no_patch("WebCore::HTMLFormElement::formElementIndexWithFormAttribute");
+    return buttons.front() == &element;
 }
 
 bool IsInRange(const Element& element) {
-    if (!IsInput(element) || !WillValidate(element)) return false;
+    if (!IsInput(element)) return false;
+    RequireWholeTree(element);
+    if (!WillValidate(element)) return false;
     const InputType type = InputTypeOf(element);
     const bool hasLimits = HasAttribute(element, NodeName::minAttr) || HasAttribute(element, NodeName::maxAttr);
     if (type == InputType::Number && hasLimits) NotImplemented_nid_no_patch("WebCore::InputType::isInRange");
@@ -402,6 +419,7 @@ bool ShowsPlaceholder(const Element& element) {
 }
 
 Validity ValidityOf(const Element& element) {
+    if (CanBeDisabled(element) || HasElementName(element, ElementName::HTML_form)) RequireWholeTree(element);
     if (HasElementName(element, ElementName::HTML_form)) {
         const bool hasInvalid = FindElement(RootOf(element), [&](const Element& other) { return IsFormAssociated(other) && FormOwnerOf(other) == &element && IsInvalid(other); });
         return hasInvalid ? Validity::Invalid : Validity::Valid;
