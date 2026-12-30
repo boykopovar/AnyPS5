@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::ImageTableAbi {
 
-inline constexpr std::uint32_t Version = 4;
+inline constexpr std::uint32_t Version = 6;
 
 inline constexpr std::uint32_t HeaderVersion = 0;
 inline constexpr std::uint32_t HeaderElementBase = 1;
@@ -38,9 +38,19 @@ inline constexpr std::uint32_t SamplerRecordFlags = 0;
 inline constexpr std::uint32_t SamplerRecordElement = 1;
 inline constexpr std::uint32_t SamplerRecordWords = 2;
 inline constexpr std::uint32_t SamplerEntryElements = 4;
+inline constexpr std::uint32_t SamplerBorderEntryElements = 5;
+inline constexpr std::uint32_t SamplerHasIntegerBorderFlag = 1u;
+
+constexpr bool SamplerClampsToBorder(std::uint32_t dword0) {
+    const auto clamp = [](std::uint32_t raw) { return raw == 4u || raw == 6u; };
+    return clamp(dword0 & 0x7u) || clamp((dword0 >> 3u) & 0x7u) || clamp((dword0 >> 6u) & 0x7u);
+}
 
 inline constexpr std::uint32_t NullCode = 0;
 inline constexpr std::uint32_t PoisonFlag = 0x80000000u;
+inline constexpr std::uint32_t OwnExtentFlag = 0x40000000u;
+inline constexpr std::uint32_t OwnExtentBits = 14;
+inline constexpr std::uint32_t OwnExtentMask = (1u << OwnExtentBits) - 1u;
 inline constexpr std::uint32_t ModeShift = 1;
 inline constexpr std::uint32_t ModeMask = 0xffu;
 
@@ -117,14 +127,22 @@ constexpr std::uint32_t PoisonCode(std::uint32_t poison) {
     return PoisonFlag | poison;
 }
 
+constexpr std::uint32_t OwnExtentCode(std::uint32_t width, std::uint32_t height) {
+    return OwnExtentFlag | ((width - 1u) & OwnExtentMask) | (((height - 1u) & OwnExtentMask) << OwnExtentBits);
+}
+
 constexpr std::uint32_t TableHeader(std::uint32_t table) {
     return HeaderWords + TableWords * table;
 }
 
+constexpr std::uint64_t ScalarBufferBase(std::uint64_t base) {
+    return base & ~std::uint64_t{3u};
+}
+
 constexpr std::optional<std::uint32_t> ScalarBufferDword(std::uint32_t offset, std::uint32_t immediate, std::uint64_t size) {
-    const std::uint64_t address = static_cast<std::uint64_t>(offset) + immediate;
+    const std::uint64_t address = static_cast<std::uint64_t>(offset & ~3u) + (immediate & ~3u);
     if (address > 0xffffffffull) return std::nullopt;
-    const std::uint32_t dword = static_cast<std::uint32_t>(address) & ~3u;
+    const std::uint32_t dword = static_cast<std::uint32_t>(address);
     if (static_cast<std::uint64_t>(dword) + 4u > size) return std::nullopt;
     return dword;
 }
@@ -147,7 +165,7 @@ constexpr std::uint32_t KeyRecords(std::uint32_t maxKey, std::uint32_t stride) {
 }
 
 constexpr std::uint32_t ScalarBufferRecords(std::uint32_t addend, std::uint32_t stride, std::uint32_t immediate, std::uint64_t size) {
-    const std::uint64_t start = static_cast<std::uint64_t>(addend) + immediate;
+    const std::uint64_t start = static_cast<std::uint64_t>(addend & ~3u) + (immediate & ~3u);
     const std::uint64_t rounded = size & ~std::uint64_t{3u};
     const std::uint64_t limit = rounded < 0x100000000ull ? rounded : 0x100000000ull;
     if (stride == 0u || start >= limit) return 0u;

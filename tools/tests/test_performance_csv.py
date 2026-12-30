@@ -40,6 +40,19 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         return list(csv.DictReader(io.StringIO(result.stdout.decode("utf-8"), newline="")))
 
+    def test_cli_handles_a_closed_csv_reader(self):
+        self.baseline.write_text(json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            done = subprocess.run([sys.executable, performance_csv.__file__, str(self.baseline), str(self.candidate)],
+                                  stdout=writer, stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, b"")
+
     def test_numeric_results_preserve_the_existing_comparison(self):
         result = self.run_csv()
         rows = self.rows(result)
@@ -178,6 +191,57 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_lone_surrogate_cannot_collide_with_a_literal_escape_spelling(self):
+        self.before["top_phases_ms_per_frame"] = {"worker\ud800": 12, "worker\\ud800": 9}
+        self.after["top_phases_ms_per_frame"] = {"worker\ud800": 6, "worker\\ud800": 4}
+        result = self.run_csv()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"not valid UTF-8", result.stderr)
+        self.assertIn(b"lone surrogate", result.stderr)
+
+    def test_distinct_worker_names_remain_distinct_rows(self):
+        self.before["top_phases_ms_per_frame"] = {"worker\\ud800": 9}
+        self.after["top_phases_ms_per_frame"] = {"worker\\ud800": 4}
+        rows = self.rows(self.run_csv())
+        phase = next(row for row in rows if row["kind"] == "phase")
+        self.assertEqual(phase["name"], "worker\\ud800")
+    def run_intervals(self, *arguments):
+        self.baseline.write_text(json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        return subprocess.run([sys.executable, str(Path(performance_csv.__file__)), str(self.baseline),
+                               str(self.candidate), *arguments], capture_output=True, timeout=5,
+                              env={**os.environ, "PYTHONIOENCODING": "ascii:strict"})
+
+    def test_paired_interval_files_export_tail_and_hitch_rows(self):
+        base = self.root / "base.json"
+        cand = self.root / "cand.json"
+        base.write_text(json.dumps([16, 100]), encoding="utf-8")
+        cand.write_text(json.dumps([16, 40]), encoding="utf-8")
+        rows = self.rows(self.run_intervals("--frame-intervals-base", str(base), "--frame-intervals-candidate", str(cand)))
+        interval = {row["name"]: row for row in rows if row["kind"] == "interval"}
+        self.assertEqual(float(interval["hitches_100ms"]["baseline"]), 1)
+        self.assertEqual(float(interval["hitches_100ms"]["candidate"]), 0)
+        self.assertEqual(interval["hitches_100ms"]["unit"], "count")
+        self.assertEqual(float(interval["p99_ms"]["baseline"]), 100)
+        self.assertEqual(float(interval["p99_ms"]["candidate"]), 40)
+        self.assertEqual(interval["p99_ms"]["unit"], "ms")
+        self.assertEqual(interval["one_pct_low_fps"]["unit"], "fps")
+        self.assertEqual(interval["hitches_100ms_per_min"]["unit"], "events/min")
+
+    def test_one_interval_file_is_refused_without_csv(self):
+        base = self.root / "base.json"
+        base.write_text(json.dumps([16, 100]), encoding="utf-8")
+        result = self.run_intervals("--frame-intervals-base", str(base))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_omitted_interval_options_keep_the_export_unchanged(self):
+        rows = self.rows(self.run_intervals())
+        self.assertFalse(any(row["kind"] == "interval" for row in rows))
+
     def test_duplicate_json_field_does_not_emit_an_ambiguous_csv(self):
         baseline = json.dumps(self.before).replace(
             '"commit": "abc123"', '"commit": "wrong", "commit": "abc123"', 1)
@@ -197,6 +261,18 @@ class PerformanceCsvTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
                                  "--baseline-trace", self.before["trace"], "--candidate-trace", self.after["trace"]],
                                 capture_output=True, timeout=5)
+        rows = self.rows(result)
+        commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
+        self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))
+
+    def test_line_selector_can_be_combined_with_trace_selector_for_the_other_input(self):
+        self.before["trace"] = ""
+        other = dict(self.after, trace="")
+        self.baseline.write_text(json.dumps(other) + "\n\n" + json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
+             "--baseline-line", "3", "--candidate-trace", self.after["trace"]], capture_output=True, timeout=5)
         rows = self.rows(result)
         commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
         self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))

@@ -36,6 +36,11 @@ struct Audio3dSpeakerArrayParameters {
     std::size_t memorySize;
 };
 
+namespace GuestAudio3dTest {
+using SubmissionHook = void (*)(int handle, void* data);
+void SetSubmissionHook_nid_no_patch(SubmissionHook hook, void* data);
+}
+
 extern "C" {
 
 void APS5_VABI sceAudio3dGetDefaultOpenParameters(Audio3dOpenParameters* p);

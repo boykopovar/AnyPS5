@@ -5,9 +5,12 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -22,9 +25,19 @@ static void Require(bool condition) {
     }
 }
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 static constexpr unsigned THREAD_COUNT = 16;
-static constexpr int POSIX_EFAULT = 14;
 static constexpr int POSIX_EINVAL = 22;
+static constexpr int POSIX_EFAULT = 14;
 
 class OnceFaultPages {
 public:
@@ -290,20 +303,59 @@ static void APS5_VABI FaultInit() {
     ++gFaultInitCalls;
 }
 
+static OnceFaultPages* gFreezeDuringInitPages = nullptr;
+static int gFreezeDuringInitCalls = 0;
+static std::atomic<bool> gFreezeEntered{false};
+static std::atomic<bool> gFreezeRelease{false};
+static void APS5_VABI FreezeDuringInit() {
+    ++gFreezeDuringInitCalls;
+    gFreezeEntered.store(true, std::memory_order_release);
+    while (!gFreezeRelease.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    gFreezeDuringInitPages->ProtectReadOnly();
+}
+
+template<typename TCall>
+static void TestCompletionFailure(OnceFaultPages& pages, TCall call, int expected) {
+    gFreezeDuringInitPages = &pages;
+    gFreezeDuringInitCalls = 0;
+    gFreezeEntered.store(false, std::memory_order_relaxed);
+    gFreezeRelease.store(false, std::memory_order_relaxed);
+    int waiterResult = 0;
+    std::thread waiter([&] {
+        while (!gFreezeEntered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::thread releaser([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            gFreezeRelease.store(true, std::memory_order_release);
+        });
+        waiterResult = call(FaultInit);
+        releaser.join();
+    });
+    errno = 71;
+    Require(call(FreezeDuringInit) == expected);
+    Require(errno == 71);
+    waiter.join();
+    Require(waiterResult == expected);
+    Require(gFreezeDuringInitCalls == 1);
+    Require(gFaultInitCalls == 1);
+    errno = 71;
+    Require(call(FaultInit) == expected);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 1);
+    gFreezeDuringInitPages = nullptr;
+    pages.ProtectReadWrite();
+}
+
 static void TestFaultArguments() {
     OnceFaultPages pages;
-    errno = 71;
-    Require(pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(0x10), FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(pthread_once_nid_postfix(static_cast<GuestOnce*>(pages.Unreadable()), FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
+    Require(Faults([] { pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(0x10), FaultInit); }));
+    Require(Faults([&] { pthread_once_nid_postfix(static_cast<GuestOnce*>(pages.Unreadable()), FaultInit); }));
 
     auto* const control = static_cast<GuestOnce*>(pages.ReadOnly());
-    errno = 71;
-    Require(pthread_once_nid_postfix(control, FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
+    Require(Faults([&] { pthread_once_nid_postfix(control, FaultInit); }));
     Require(gFaultInitCalls == 0);
 
     pages.ProtectReadWrite();
@@ -317,6 +369,44 @@ static void TestFaultArguments() {
     Require(errno == 71);
     Require(gFaultInitCalls == 1);
     pages.ProtectReadWrite();
+
+    control->state = 0;
+    TestCompletionFailure(pages, [&](auto init) { return pthread_once_nid_postfix(control, init); }, POSIX_EFAULT);
+    Require(control->state == 2);
+
+    OnceFaultPages scePages;
+    gFaultInitCalls = 0;
+    errno = 71;
+    Require(scePthreadOnce(reinterpret_cast<int32_t*>(0x10), FaultInit) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(scePthreadOnce(static_cast<int32_t*>(scePages.Unreadable()), FaultInit) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 71);
+
+    auto* const sceControl = static_cast<int32_t*>(scePages.ReadOnly());
+    errno = 71;
+    Require(scePthreadOnce(sceControl, FaultInit) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 0);
+
+    scePages.ProtectReadWrite();
+    errno = 71;
+    Require(scePthreadOnce(sceControl, FaultInit) == 0);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 1);
+    Require(*sceControl == 1);
+
+    scePages.ProtectReadOnly();
+    errno = 71;
+    Require(scePthreadOnce(sceControl, FaultInit) == 0);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 1);
+
+    scePages.ProtectReadWrite();
+    *sceControl = 0;
+    TestCompletionFailure(scePages, [&](auto init) { return scePthreadOnce(sceControl, init); }, SCE_KERNEL_ERROR_EFAULT);
+    Require(*sceControl == 2);
 }
 
 int main() {

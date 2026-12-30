@@ -6,6 +6,7 @@
 #include "prx/libc/include/RunReportComponent.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -96,7 +97,13 @@ APS5_RUN_REPORT_COMPONENT("libkernel")
 
 [[maybe_unused]] const bool g_runReportGameProvider = (LibcRunReportSetGameProvider_nid_no_patch(&ProvideRunReportGame), true);
 
+struct StartupErrnoGuard {
+    int saved = errno;
+    ~StartupErrnoGuard() { errno = saved; }
+};
+
 const bool g_sandboxApp0Mounted = [] {
+    const StartupErrnoGuard restoreErrno{};
     try {
         const auto run = std::filesystem::current_path();
         const auto metadata = run / "app0" / "sce_sys";
@@ -104,13 +111,14 @@ const bool g_sandboxApp0Mounted = [] {
         const auto parsed = parseParams(metadata / "param.json", metadata / "param.sfo");
         if (parsed.titleId.empty()) return false;
         AddPathAlias_nid_no_patch((std::string("/mnt/sandbox/") + parsed.titleId + "_000/app0").c_str(), (run / "app0").string().c_str());
-        return true;
+        return parsed.titleId.find_first_of("/\\:") == std::string::npos && mountDirectory(run / "mnt" / "sandbox" / (parsed.titleId + "_000"));
     } catch (const std::exception&) {
         return false;
     }
 }();
 
 const bool g_downloadDataMounted = [] {
+    const StartupErrnoGuard restoreErrno{};
     try {
         std::error_code error;
         const auto run = std::filesystem::current_path(error);
@@ -125,13 +133,15 @@ const bool g_downloadDataMounted = [] {
 }();
 
 const bool g_dataMounted = [] {
+    const StartupErrnoGuard restoreErrno{};
     try {
         std::error_code error;
         const auto run = std::filesystem::current_path(error);
         if (error) return false;
         const auto metadata = run / "app0" / "sce_sys";
         if (!fileExists(metadata / "param.json") && !fileExists(metadata / "param.sfo")) return false;
-        return mountDirectory(run / "data");
+        mountDirectory(run / "devlog" / "app");
+        return mountDirectory(run / "data" / "homebrew");
     } catch (const std::exception&) {
         return false;
     }

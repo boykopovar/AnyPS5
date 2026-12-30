@@ -16,6 +16,12 @@ struct GuestImport {
     std::string Library;
     bool Function = false;
     bool Weak = false;
+    bool LegacyQualified = false;
+};
+
+struct GuestRelroRange {
+    std::uint32_t Rva = 0;
+    std::uint32_t Size = 0;
 };
 
 struct GuestRuntime {
@@ -32,6 +38,8 @@ struct GuestRuntime {
     bool DeferInitialization = false;
     std::vector<std::string> DeferredDependencies;
     std::vector<std::string> DeferredSweep;
+    std::vector<std::string> ImportScope;
+    std::vector<GuestRelroRange> RelroRanges;
 };
 
 }

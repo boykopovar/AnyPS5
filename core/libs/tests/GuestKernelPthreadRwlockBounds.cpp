@@ -1,13 +1,23 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
+#include "prx/libkernel/Pthread/Posix/Common.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -27,7 +37,7 @@ constexpr int SceKernelErrorEinval = static_cast<int>(0x80020016u);
 constexpr int SceKernelErrorEtimedout = static_cast<int>(0x8002003Cu);
 
 constexpr int ProcessPrivate = 0;
-constexpr int RwlockTypeDefault = 0;
+constexpr int RwlockTypeDefault = 1;
 constexpr int RwlockTypeShared = 1;
 constexpr int RwlockTypeExclusive = 2;
 
@@ -49,6 +59,96 @@ bool ThrowsRuntimeError(TFunc func) {
     }
     return false;
 }
+
+template <typename TFunc>
+bool Faults(TFunc func) {
+    try {
+        func();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
+
+template <typename TFunc>
+bool Faults(const char* function, TFunc func) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        func();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
+}
+
+class GuardPage {
+public:
+    GuardPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        page = static_cast<std::size_t>(size);
+        memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(memory != MAP_FAILED);
+        Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardPage() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, 2 * page);
+#endif
+    }
+
+    GuardPage(const GuardPage&) = delete;
+    GuardPage& operator=(const GuardPage&) = delete;
+
+    void* Unreadable() const { return memory + page; }
+
+    PthreadRwlock* ReadOnlyNullSlot() {
+        auto* slot = reinterpret_cast<PthreadRwlock*>(memory);
+        *slot = nullptr;
+        ProtectReadOnly();
+        return slot;
+    }
+
+    PthreadRwlock* WritableSlot() const { return reinterpret_cast<PthreadRwlock*>(memory); }
+
+    void ProtectReadOnly() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory, page, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(memory, page, PROT_READ) == 0);
+#endif
+    }
+
+    void ProtectReadWrite() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory, page, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(memory, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+private:
+    char* memory = nullptr;
+    std::size_t page = 0;
+};
 
 struct ThreadSyncContext {
     PthreadRwlock rwlock = nullptr;
@@ -226,14 +326,31 @@ void TestRwlockInitAndDestroyLifecycle() {
     Require(scePthreadRwlockUnlock(&rwlock) == SceKernelErrorEinval);
 
     Require(ThrowsRuntimeError([] { return pthread_rwlock_init_nid_postfix(nullptr, nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_destroy_nid_postfix(nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_rdlock_nid_postfix(nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_wrlock_nid_postfix(nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_tryrdlock_nid_postfix(nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_trywrlock_nid_postfix(nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_unlock_nid_postfix(nullptr); }));
+    Require(Faults([] { return pthread_rwlock_destroy_nid_postfix(nullptr); }));
+    Require(Faults("pthread_rwlock_rdlock_nid_postfix", [] { return pthread_rwlock_rdlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_rwlock_wrlock_nid_postfix", [] { return pthread_rwlock_wrlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_rwlock_tryrdlock_nid_postfix", [] { return pthread_rwlock_tryrdlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_rwlock_trywrlock_nid_postfix", [] { return pthread_rwlock_trywrlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_rwlock_unlock_nid_postfix", [] { return pthread_rwlock_unlock_nid_postfix(nullptr); }));
+    Require(Faults("pthread_rwlock_timedrdlock_nid_postfix", [] { return pthread_rwlock_timedrdlock_nid_postfix(nullptr, nullptr); }));
+    Require(Faults("pthread_rwlock_timedwrlock_nid_postfix", [] { return pthread_rwlock_timedwrlock_nid_postfix(nullptr, nullptr); }));
+    Require(Faults("pthread_rwlock_reltimedrdlock_np_nid_postfix", [] { return pthread_rwlock_reltimedrdlock_np_nid_postfix(nullptr, 1000); }));
+    Require(Faults("pthread_rwlock_reltimedwrlock_np_nid_postfix", [] { return pthread_rwlock_reltimedwrlock_np_nid_postfix(nullptr, 1000); }));
     Require(ThrowsRuntimeError([] { return scePthreadRwlockInit(nullptr, nullptr, nullptr); }));
     Require(ThrowsRuntimeError([] { return scePthreadRwlockDestroy(nullptr); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockRdlock(nullptr); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockWrlock(nullptr); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockTryrdlock(nullptr); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockTrywrlock(nullptr); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockTimedrdlock(nullptr, 1000); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockTimedwrlock(nullptr, 1000); }));
+    Require(ThrowsRuntimeError([] { return scePthreadRwlockUnlock(nullptr); }));
+
+    auto* const unreadable = reinterpret_cast<PthreadRwlock*>(std::uintptr_t{0x10});
+    Require(pthread_rwlock_destroy_nid_postfix(unreadable) == PosixEfault);
+    Require(scePthreadRwlockDestroy(unreadable) == SceKernelErrorEfault);
+    PthreadRwlock unset = nullptr;
+    Require(pthread_rwlock_destroy_nid_postfix(&unset) == 0 && unset == nullptr);
 }
 
 void TestRwlockSetNameBounds() {
@@ -319,6 +436,91 @@ void TestRwlockTimedWaitTimespecBounds() {
     Require(pthread_rwlock_destroy_nid_postfix(&rwlock) == 0);
 }
 
+void TestPosixThreadDeadlineHelpers() {
+    const auto unreadableLow = reinterpret_cast<const KernelTimespec*>(std::uintptr_t{0x10});
+    const auto unreadablePage = reinterpret_cast<const KernelTimespec*>(std::uintptr_t{0x1000});
+
+    std::uint64_t deadline = 0xA5A5A5A5A5A5A5A5ULL;
+    Require(!PosixThread::AbsoluteDeadlineNanos(0, nullptr, &deadline));
+    Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
+    Require(!PosixThread::AbsoluteDeadlineNanos(0, unreadableLow, &deadline));
+    Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
+    Require(!PosixThread::AbsoluteDeadlineNanos(0, unreadablePage, &deadline));
+    Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
+
+    const KernelTimespec negativeNsec{10, -1};
+    const KernelTimespec overflowNsec{10, 1000000000};
+    Require(!PosixThread::AbsoluteDeadlineNanos(0, &negativeNsec, &deadline));
+    Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
+    Require(!PosixThread::AbsoluteDeadlineNanos(0, &overflowNsec, &deadline));
+    Require(deadline == 0xA5A5A5A5A5A5A5A5ULL);
+
+    KernelTimespec validTime{};
+    Require(clock_gettime_nid_postfix(0, &validTime) == 0);
+    validTime.tv_sec += 1;
+
+    deadline = 0x5A5A5A5A5A5A5A5AULL;
+    Require(!PosixThread::AbsoluteDeadlineNanos(-1, &validTime, &deadline));
+    Require(deadline == 0x5A5A5A5A5A5A5A5AULL);
+
+    constexpr auto relativeMax = std::numeric_limits<KernelUseconds>::max();
+    constexpr std::int64_t relativeMaxSeconds = static_cast<std::int64_t>(relativeMax / 1000000) + 1;
+    constexpr std::uint64_t relativeMaxMicros = static_cast<std::uint64_t>(relativeMax);
+
+    constexpr std::int64_t horizonSeconds = 365LL * 24 * 3600;
+    constexpr std::uint64_t horizonMaxMicros = static_cast<std::uint64_t>(horizonSeconds) * 1000000ULL;
+
+    const KernelTimespec baseNow{10, 0};
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10, 1}, relativeMaxSeconds, relativeMaxMicros) == 1);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10, 999}, relativeMaxSeconds, relativeMaxMicros) == 1);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10, 1000}, relativeMaxSeconds, relativeMaxMicros) == 1);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10, 1001}, relativeMaxSeconds, relativeMaxMicros) == 2);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10, 0}, relativeMaxSeconds, relativeMaxMicros) == 0);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{10, 500}, KernelTimespec{10, 499}, relativeMaxSeconds, relativeMaxMicros) == 0);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{8, 999999999}, relativeMaxSeconds, relativeMaxMicros) == 0);
+
+    const KernelTimespec wrapNow{10, 999999999};
+    Require(PosixThread::WaitMicrosecondsBetween(wrapNow, KernelTimespec{11, 0}, relativeMaxSeconds, relativeMaxMicros) == 1);
+    Require(PosixThread::WaitMicrosecondsBetween(wrapNow, KernelTimespec{11, 0}, horizonSeconds, horizonMaxMicros) == 1);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{10, 999999500}, KernelTimespec{11, 400}, horizonSeconds, horizonMaxMicros) == 1);
+
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10 + relativeMaxSeconds + 1, 0}, relativeMaxSeconds, relativeMaxMicros) == relativeMaxMicros);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10 + relativeMaxSeconds, 0}, relativeMaxSeconds, relativeMaxMicros) == relativeMaxMicros);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10 + horizonSeconds + 1, 0}, horizonSeconds, horizonMaxMicros) == horizonMaxMicros);
+    Require(PosixThread::WaitMicrosecondsBetween(baseNow, KernelTimespec{10 + horizonSeconds, 500}, horizonSeconds, horizonMaxMicros) == horizonMaxMicros);
+
+    constexpr std::int64_t minSec = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int64_t maxSec = std::numeric_limits<std::int64_t>::max();
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{minSec, 0}, KernelTimespec{minSec, 0}, horizonSeconds, horizonMaxMicros) == 0);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{minSec, 0}, KernelTimespec{minSec, 1}, horizonSeconds, horizonMaxMicros) == 1);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{minSec, 999999999}, KernelTimespec{minSec, 0}, horizonSeconds, horizonMaxMicros) == 0);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{minSec, 0}, KernelTimespec{maxSec, 0}, horizonSeconds, horizonMaxMicros) == horizonMaxMicros);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{maxSec, 0}, KernelTimespec{minSec, 999999999}, horizonSeconds, horizonMaxMicros) == 0);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{0, 0}, KernelTimespec{minSec, 999999999}, horizonSeconds, horizonMaxMicros) == 0);
+    Require(PosixThread::WaitMicrosecondsBetween(KernelTimespec{-10, 0}, KernelTimespec{maxSec, 0}, relativeMaxSeconds, relativeMaxMicros) == relativeMaxMicros);
+
+    const KernelTimespec pastDeadline{1, 0};
+    const std::uint64_t pastBaseBefore = TimedWait::DeadlineNanos(0);
+    std::uint64_t pastDeadlineNanos = 0;
+    Require(PosixThread::AbsoluteDeadlineNanos(0, &pastDeadline, &pastDeadlineNanos));
+    const std::uint64_t pastBaseAfter = TimedWait::DeadlineNanos(0);
+    Require(pastDeadlineNanos >= pastBaseBefore && pastDeadlineNanos <= pastBaseAfter);
+
+    KernelTimespec now{};
+    Require(clock_gettime_nid_postfix(0, &now) == 0);
+    const KernelTimespec futureDeadline{now.tv_sec + 5, now.tv_nsec};
+    const std::uint64_t futureBaseBefore = TimedWait::DeadlineNanos(0);
+    std::uint64_t futureDeadlineNanos = 0;
+    Require(PosixThread::AbsoluteDeadlineNanos(0, &futureDeadline, &futureDeadlineNanos));
+    Require(futureDeadlineNanos > futureBaseBefore);
+
+    const KernelTimespec farFuture{now.tv_sec + horizonSeconds + 100, now.tv_nsec};
+    const std::uint64_t farBaseBefore = TimedWait::DeadlineNanos(0);
+    std::uint64_t clampedDeadlineNanos = 0;
+    Require(PosixThread::AbsoluteDeadlineNanos(0, &farFuture, &clampedDeadlineNanos));
+    Require(clampedDeadlineNanos >= farBaseBefore + horizonMaxMicros * 1000ULL);
+}
+
 void TestRwlockThreadExclusionAndContention() {
     ThreadSyncContext sync;
     Require(pthread_rwlock_init_nid_postfix(&sync.rwlock, nullptr) == 0);
@@ -370,6 +572,81 @@ void TestRwlockThreadExclusionAndContention() {
     Require(pthread_rwlock_destroy_nid_postfix(&sync.rwlock) == 0);
 }
 
+void TestRwlockLockPointerFaults() {
+    GuardPage guard;
+    const KernelTimespec future{4102444800LL, 0};
+    const auto checkFaults = [&](PthreadRwlock* rwlock) {
+        const auto check = [&](const char* function, auto call) {
+            errno = 71;
+            Require(Faults(function, call) && errno == 71);
+        };
+        check("pthread_rwlock_rdlock_nid_postfix", [&] { return pthread_rwlock_rdlock_nid_postfix(rwlock); });
+        check("pthread_rwlock_wrlock_nid_postfix", [&] { return pthread_rwlock_wrlock_nid_postfix(rwlock); });
+        check("pthread_rwlock_tryrdlock_nid_postfix", [&] { return pthread_rwlock_tryrdlock_nid_postfix(rwlock); });
+        check("pthread_rwlock_trywrlock_nid_postfix", [&] { return pthread_rwlock_trywrlock_nid_postfix(rwlock); });
+        check("pthread_rwlock_timedrdlock_nid_postfix", [&] { return pthread_rwlock_timedrdlock_nid_postfix(rwlock, &future); });
+        check("pthread_rwlock_timedwrlock_nid_postfix", [&] { return pthread_rwlock_timedwrlock_nid_postfix(rwlock, &future); });
+        check("pthread_rwlock_timedrdlock_nid_postfix", [&] { return pthread_rwlock_timedrdlock_nid_postfix(rwlock, nullptr); });
+        check("pthread_rwlock_timedwrlock_nid_postfix", [&] { return pthread_rwlock_timedwrlock_nid_postfix(rwlock, nullptr); });
+        check("pthread_rwlock_reltimedrdlock_np_nid_postfix", [&] { return pthread_rwlock_reltimedrdlock_np_nid_postfix(rwlock, 1000); });
+        check("pthread_rwlock_reltimedwrlock_np_nid_postfix", [&] { return pthread_rwlock_reltimedwrlock_np_nid_postfix(rwlock, 1000); });
+        check("pthread_rwlock_unlock_nid_postfix", [&] { return pthread_rwlock_unlock_nid_postfix(rwlock); });
+        check("scePthreadRwlockRdlock", [&] { return scePthreadRwlockRdlock(rwlock); });
+        check("scePthreadRwlockWrlock", [&] { return scePthreadRwlockWrlock(rwlock); });
+        check("scePthreadRwlockTryrdlock", [&] { return scePthreadRwlockTryrdlock(rwlock); });
+        check("scePthreadRwlockTrywrlock", [&] { return scePthreadRwlockTrywrlock(rwlock); });
+        check("scePthreadRwlockTimedrdlock", [&] { return scePthreadRwlockTimedrdlock(rwlock, 1000); });
+        check("scePthreadRwlockTimedwrlock", [&] { return scePthreadRwlockTimedwrlock(rwlock, 1000); });
+        check("scePthreadRwlockUnlock", [&] { return scePthreadRwlockUnlock(rwlock); });
+    };
+
+    checkFaults(reinterpret_cast<PthreadRwlock*>(std::uintptr_t{0x10}));
+    checkFaults(static_cast<PthreadRwlock*>(guard.Unreadable()));
+    checkFaults(reinterpret_cast<PthreadRwlock*>(static_cast<char*>(guard.Unreadable()) - sizeof(PthreadRwlock) / 2));
+
+    PthreadRwlock* const readOnly = guard.ReadOnlyNullSlot();
+    const auto checkEfault = [&](auto call) {
+        errno = 71;
+        Require(call() && *readOnly == nullptr && errno == 71);
+    };
+    checkEfault([&] { return pthread_rwlock_rdlock_nid_postfix(readOnly) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_wrlock_nid_postfix(readOnly) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_tryrdlock_nid_postfix(readOnly) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_trywrlock_nid_postfix(readOnly) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_timedrdlock_nid_postfix(readOnly, &future) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_timedwrlock_nid_postfix(readOnly, &future) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_timedrdlock_nid_postfix(readOnly, nullptr) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_timedwrlock_nid_postfix(readOnly, nullptr) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_reltimedrdlock_np_nid_postfix(readOnly, 1000) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_reltimedwrlock_np_nid_postfix(readOnly, 1000) == PosixEfault; });
+    checkEfault([&] { return pthread_rwlock_unlock_nid_postfix(readOnly) == PosixEfault; });
+    checkEfault([&] { return scePthreadRwlockRdlock(readOnly) == SceKernelErrorEfault; });
+    checkEfault([&] { return scePthreadRwlockWrlock(readOnly) == SceKernelErrorEfault; });
+    checkEfault([&] { return scePthreadRwlockTryrdlock(readOnly) == SceKernelErrorEfault; });
+    checkEfault([&] { return scePthreadRwlockTrywrlock(readOnly) == SceKernelErrorEfault; });
+    checkEfault([&] { return scePthreadRwlockTimedrdlock(readOnly, 1000) == SceKernelErrorEfault; });
+    checkEfault([&] { return scePthreadRwlockTimedwrlock(readOnly, 1000) == SceKernelErrorEfault; });
+    checkEfault([&] { return scePthreadRwlockUnlock(readOnly) == SceKernelErrorEfault; });
+
+    guard.ProtectReadWrite();
+    PthreadRwlock* const initialized = guard.WritableSlot();
+    Require(pthread_rwlock_init_nid_postfix(initialized, nullptr) == 0);
+    Require(*initialized != nullptr);
+    guard.ProtectReadOnly();
+    Require(pthread_rwlock_rdlock_nid_postfix(initialized) == 0);
+    Require(pthread_rwlock_unlock_nid_postfix(initialized) == 0);
+    Require(scePthreadRwlockWrlock(initialized) == 0);
+    Require(scePthreadRwlockUnlock(initialized) == 0);
+    guard.ProtectReadWrite();
+    Require(pthread_rwlock_destroy_nid_postfix(initialized) == 0);
+
+#ifdef _WIN32
+    for (std::uintptr_t address : {std::uintptr_t{0x00007FFFFFFFFFFFULL}, std::uintptr_t{0x8000000000000000ULL}, std::uintptr_t{0xFFFFFFFFFFFFFF00ULL}}) {
+        checkFaults(reinterpret_cast<PthreadRwlock*>(address));
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -378,9 +655,11 @@ int main() {
     TestRwlockattrPsharedValidationAndBounds();
     TestRwlockattrNullAndDestroyedPrecedence();
     TestRwlockInitAndDestroyLifecycle();
+    TestRwlockLockPointerFaults();
     TestRwlockSetNameBounds();
     TestRwlockLockingRecursionAndUnlockErrors();
     TestRwlockTimedWaitTimespecBounds();
+    TestPosixThreadDeadlineHelpers();
     TestRwlockThreadExclusionAndContention();
     return 0;
 }

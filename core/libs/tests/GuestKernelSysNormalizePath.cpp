@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,6 +34,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "normalize path check failed at line %u (guest errno %d)\n", location.line(), *__error_nid_postfix());
         std::abort();
     }
+}
+
+template <typename Callable>
+bool Faults(Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        return message.starts_with("sceKernelNormalizePath") && message.find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 std::size_t HostPageSize() {
@@ -236,9 +248,13 @@ void TestLengthLimits() {
     ExpectError(intermediateBarelyOver.c_str(), intermediateBarelyOver.size() + 1, SCE_KERNEL_ERROR_ENAMETOOLONG, 2048);
 
     std::string longCollapsible;
-    for (int i = 0; i < 600; ++i) longCollapsible += "/ab/..";
+    for (int i = 0; i < 8192; ++i) longCollapsible += "/abc/..";
     longCollapsible += "/end";
     ExpectSuccess(longCollapsible, "/end");
+
+    const std::string longComponent = "/" + std::string(16384, 'x');
+    ExpectError(longComponent.c_str(), longComponent.size(), SCE_KERNEL_ERROR_EINVAL);
+    ExpectError(longComponent.c_str(), longComponent.size() + 1, SCE_KERNEL_ERROR_ENAMETOOLONG);
 }
 
 void TestArgumentValidationAndOverlap() {
@@ -302,20 +318,20 @@ void TestGuestMemorySafety() {
     std::array<char, 32> output{};
     output.fill(OutputSentinel);
 
-    *__error_nid_postfix() = GuestErrnoSentinel;
-    Require(sceKernelNormalizePath(reinterpret_cast<const char*>(0x10), 16, output.data(), output.size()) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == GuestErrnoSentinel);
+    Require(Faults([&] { sceKernelNormalizePath(reinterpret_cast<const char*>(0x10), 16, output.data(), output.size()); }));
     for (const char byte : output) Require(byte == OutputSentinel);
 
-    *__error_nid_postfix() = GuestErrnoSentinel;
-    Require(sceKernelNormalizePath(reinterpret_cast<const char*>(0x10), 16, nullptr, 0) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == GuestErrnoSentinel);
+    Require(Faults([&] { sceKernelNormalizePath(reinterpret_cast<const char*>(0x10), 16, nullptr, 0); }));
 
-    *__error_nid_postfix() = GuestErrnoSentinel;
-    Require(sceKernelNormalizePath("/a", 3, reinterpret_cast<char*>(0x10), 16) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == GuestErrnoSentinel);
+    Require(Faults([&] { sceKernelNormalizePath("/a", 3, reinterpret_cast<char*>(0x10), 16); }));
 
     GuardedPages guarded;
+    auto* oversized = reinterpret_cast<char*>(guarded.base);
+    std::memset(oversized, 'x', guarded.pageSize);
+    oversized[0] = '/';
+    Require(Faults([&] { sceKernelNormalizePath(oversized, guarded.pageSize + 1, output.data(), output.size()); }));
+    for (const char byte : output) Require(byte == OutputSentinel);
+
     char* nearEnd = reinterpret_cast<char*>(guarded.base + guarded.pageSize - 4);
     std::memcpy(nearEnd, "/a/", 4);
     output.fill(OutputSentinel);
@@ -332,24 +348,18 @@ void TestGuestMemorySafety() {
     Require(*__error_nid_postfix() == GuestErrnoSentinel);
     for (const char byte : output) Require(byte == OutputSentinel);
 
-    *__error_nid_postfix() = GuestErrnoSentinel;
-    Require(sceKernelNormalizePath(unterminatedNearEnd, 4, output.data(), output.size()) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == GuestErrnoSentinel);
+    Require(Faults([&] { sceKernelNormalizePath(unterminatedNearEnd, 4, output.data(), output.size()); }));
     for (const char byte : output) Require(byte == OutputSentinel);
 
     ReadOnlyPage readOnly;
-    *__error_nid_postfix() = GuestErrnoSentinel;
-    Require(sceKernelNormalizePath("/a", 3, reinterpret_cast<char*>(readOnly.base), 16) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == GuestErrnoSentinel);
+    Require(Faults([&] { sceKernelNormalizePath("/a", 3, reinterpret_cast<char*>(readOnly.base), 16); }));
 
     *__error_nid_postfix() = GuestErrnoSentinel;
     Require(sceKernelNormalizePath("relative", 9, reinterpret_cast<char*>(readOnly.base), 16) == SCE_KERNEL_ERROR_EINVAL);
     Require(*__error_nid_postfix() == GuestErrnoSentinel);
 
     char* outputAcrossGuard = reinterpret_cast<char*>(guarded.base + guarded.pageSize - 2);
-    *__error_nid_postfix() = GuestErrnoSentinel;
-    Require(sceKernelNormalizePath("/abc", 5, outputAcrossGuard, 16) == SCE_KERNEL_ERROR_EFAULT);
-    Require(*__error_nid_postfix() == GuestErrnoSentinel);
+    Require(Faults([&] { sceKernelNormalizePath("/abc", 5, outputAcrossGuard, 16); }));
 }
 
 }

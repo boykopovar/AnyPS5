@@ -5,6 +5,7 @@
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include "SplitStateAbi.hpp"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -54,6 +55,8 @@ struct TableCall {
     std::uint32_t entryOffset = 0;
     std::uint32_t entryStride = 0;
     std::optional<std::uint64_t> constantPointer;
+    std::uint32_t constantPointerLowProgramCounter = 0;
+    std::uint32_t constantPointerHighProgramCounter = 0;
     bool descriptorInUserData = false;
     std::optional<std::uint32_t> nestedDescriptorOffset;
 };
@@ -61,6 +64,7 @@ struct TableCall {
 struct TableCallee {
     std::uint64_t target = 0;
     std::vector<std::uint32_t> code;
+    std::optional<std::uint64_t> codeHash;
 };
 
 [[nodiscard]] std::optional<std::uint32_t> UnresolvableSwappcTarget(const RdnaProgram& program, const SwappcInfo* swappc);
@@ -73,6 +77,7 @@ struct TableCallSplit {
     std::uint32_t callProgramCounter = 0;
     std::uint32_t exitProgramCounter = 0;
     std::vector<std::uint32_t> vectors;
+    std::uint32_t waveSize = 64;
 };
 
 [[nodiscard]] std::optional<TableCallSplit> SplitTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t waveSize, std::string& refusal);
@@ -80,11 +85,13 @@ struct TableCallSplit {
 struct SplitTableCallProgram {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> plan;
+    bool shared = false;
 };
 
 struct SplitTableCallPrograms {
     SplitTableCallProgram entry;
-    std::vector<SplitTableCallProgram> callees;
+    std::vector<std::shared_ptr<const SplitTableCallProgram>> callees;
+    SplitTableCallProgram repeat;
     SplitTableCallProgram resume;
     std::uint32_t stateVectors = 0;
     bool continuation = false;
@@ -103,6 +110,37 @@ struct TableCallContinuation {
 [[nodiscard]] std::optional<TableCallContinuation> ContinueTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t vectorCount, std::string& refusal);
 [[nodiscard]] SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation);
 
+struct TableCallContinuationFrame {
+    TableCallContinuationFrame() = default;
+    TableCallContinuationFrame(const TableCallContinuationFrame&) = delete;
+    TableCallContinuationFrame& operator=(const TableCallContinuationFrame&) = delete;
+    TableCallContinuationFrame(TableCallContinuationFrame&&) = default;
+    TableCallContinuationFrame& operator=(TableCallContinuationFrame&&) = default;
+    std::vector<std::uint32_t> programWords;
+    std::vector<std::uint32_t> servedWords;
+    RdnaProgram program;
+    RdnaProgram served;
+    TableCall call;
+    TableCallContinuation continuation;
+    SplitTableCallProgram entry;
+    SplitTableCallProgram resume;
+    std::uint32_t go = 0;
+    std::uint32_t startStub = 0;
+    std::uint32_t returnProgramCounter = 0;
+    std::uint32_t slots = 0;
+};
+
+[[nodiscard]] TableCallContinuationFrame PrepareTableCallContinuation(const RdnaProgram& program, const TableCall& call, const TableCallContinuation& continuation);
+[[nodiscard]] SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuationFrame& frame, const TableCallee& callee);
+
+struct MergedTableCalls {
+    std::vector<std::uint32_t> code;
+    TableCall call;
+    std::uint32_t selector = 0;
+};
+[[nodiscard]] bool TableCallSitesMergeable(const RdnaProgram& program, std::span<const TableCall> calls, std::string& refusal);
+[[nodiscard]] std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal);
+[[nodiscard]] std::optional<std::vector<std::uint32_t>> RetargetTableCallPointer(std::span<const std::uint32_t> code, const RdnaProgram& program, const TableCall& call, std::uint64_t address);
 struct LinkedCalls {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> fallbacks;

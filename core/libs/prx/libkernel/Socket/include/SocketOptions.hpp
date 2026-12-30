@@ -27,6 +27,7 @@ struct SocketOptionState {
     LingerValue udpLinger;
 #endif
     int reportedError = 0;
+    int keptError = 0;
     bool nonblocking = false;
     bool noSignal = false;
     std::int64_t sendTimeout = 0;
@@ -46,7 +47,7 @@ struct SocketOptionState {
     int keptFlags = 0;
     int tcpFlags = 0;
     int ipReceiveOptions = 0;
-    std::uint32_t multicastInterface = 0;
+    std::uint32_t multicastInterfaceIndex = 0;
     std::vector<std::uint64_t> memberships;
 };
 
@@ -60,12 +61,18 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
 int GetIpLevelOption(SocketOptionState& state, bool ipv4, bool datagram, int option, void* value, std::uint32_t* length);
 int SetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, const void* value, std::uint32_t length);
 int GetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, void* value, std::uint32_t* length);
-int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, int option, void* value, std::uint32_t* length);
+int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, bool connectWait, int option, void* value, std::uint32_t* length);
 
 }
 
 extern "C" int GuestSocketSetIpv6LevelOption_nid_no_patch(std::uintptr_t native, bool ipv6, int option, const void* value, std::uint32_t length);
 extern "C" int GuestSocketGetIpv6LevelOption_nid_no_patch(std::uintptr_t native, bool ipv6, int option, void* value, std::uint32_t* length);
+extern "C" int GuestSocketSetTcpLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, bool tcp, int option, const void* value, std::uint32_t length);
+extern "C" int GuestSocketGetTcpLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, bool tcp, int option, void* value, std::uint32_t* length);
+extern "C" int GuestSocketSetIpLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, bool ipv4, bool datagram, int option, const void* value, std::uint32_t length);
+extern "C" int GuestSocketGetIpLevelOption_nid_no_patch(GuestSockets::SocketOptionState* state, bool ipv4, bool datagram, int option, void* value, std::uint32_t* length);
+extern "C" int GuestSocketSetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, const void* value, std::uint32_t length);
+extern "C" int GuestSocketGetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, void* value, std::uint32_t* length);
 extern "C" int GuestSocketSetLinger_nid_no_patch(std::uintptr_t native, const void* value, std::uint32_t length);
 extern "C" int GuestSocketGetLinger_nid_no_patch(std::uintptr_t native, void* value, std::uint32_t* length);
 

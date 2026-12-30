@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Label read traps on Windows](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver, Windows): a trap is set over a host pointer import only on NVIDIA's and AMD's proprietary drivers (`ReadTrapsOverHostPointerImportsUsable`); others are not measured and store every image at the label. Submissions kept working with a `PAGE_NOACCESS` page in an import (`agc_read_trap_import_submit`) on an RTX 5060 Ti (621.24), an RX 5700 XT and a Ryzen 7 7700X's integrated GPU (both 26.11.2), the only GPUs measured. Windows stores large storage images through the CPU, and a 64 KiB block shared by a trapped image and another stored in the same batch was left to neither, so a trap is set only on an image sharing no 64 KiB block with another pending image. A small image inside a large image already stored through the CPU keeps the large image's bytes after its own store, with or without a trap; `agc_small_tiled_shadow_label` only checks there that a read resolves the trap.

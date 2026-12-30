@@ -1,11 +1,15 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <cerrno>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 
@@ -88,6 +92,38 @@ static constexpr unsigned char Secp224k1Signature[] = {
     0x97, 0xbb, 0x30, 0xd8, 0x83, 0xe3, 0x4a, 0x77, 0xc0, 0x6c, 0xf4, 0x85, 0x90, 0x73, 0x32,
 };
 
+struct CompressedCurve {
+    int nid;
+    const char* prime;
+    const char* compressed[3];
+    const char* uncompressed[3];
+    const char* flippedCompressed;
+    const char* flippedUncompressed;
+};
+
+static constexpr CompressedCurve CompressedCurves[] = {
+    {712,
+        "fffffffffffffffffffffffffffffffffffffffffffffffeffffe56d",
+        {"03a1455b334df099df30fc28a169a467e9e47075a90f7e650eb6b7a45c",
+         "0286c0deb56aeb9712390999a0232b9bf596b9639fa1ce8cf426749e60",
+         "03fa182dc268cc40ad9fc1976af6f1b667d9701679b3d03ec4f7a0dd28"},
+        {"04a1455b334df099df30fc28a169a467e9e47075a90f7e650eb6b7a45c7e089fed7fba344282cafbd6f7e319f7c0b0bd59e2ca4bdb556d61a5",
+         "0486c0deb56aeb9712390999a0232b9bf596b9639fa1ce8cf426749e608f598c954e1085555b474a79906b855c539ed633dbf4a9fa9f06b69a",
+         "04fa182dc268cc40ad9fc1976af6f1b667d9701679b3d03ec4f7a0dd28dde2c5f5ae938e863c6f383d2340638959a80a613ba39dd0c121661f"},
+        "02a1455b334df099df30fc28a169a467e9e47075a90f7e650eb6b7a45c",
+        "04a1455b334df099df30fc28a169a467e9e47075a90f7e650eb6b7a45c81f760128045cbbd7d350429081ce6083f4f42a61d35b423aa9283c8"},
+    {713,
+        "ffffffffffffffffffffffffffffffff000000000000000000000001",
+        {"02b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21",
+         "03706a46dc76dcb76798e60e6d89474788d16dc18032d268fd1a704fa6",
+         "03df1b1d66a551d0d31eff822558b9d2cc75c2180279fe0d08fd896d04"},
+        {"04b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21bd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34",
+         "04706a46dc76dcb76798e60e6d89474788d16dc18032d268fd1a704fa61c2b76a7bc25e7702a704fa986892849fca629487acf3709d2e4e8bb",
+         "04df1b1d66a551d0d31eff822558b9d2cc75c2180279fe0d08fd896d04a3f7f03cadd0be444c0aa56830130ddf77d317344e1af3591981a925"},
+        "03b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21",
+        "04b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d2142c89c774a08dc04b3dd201932bc8a5ea5f8b89bbb2a7e667aff81cd"},
+};
+
 static void Require(bool value, const char* what) {
     if (value) return;
     std::fprintf(stderr, "failed: %s\n", what);
@@ -107,6 +143,13 @@ static Bytes Concat(std::initializer_list<Bytes> parts) {
     Bytes out;
     for (const Bytes& part : parts) out.insert(out.end(), part.begin(), part.end());
     return out;
+}
+
+static Bytes Hex(const char* text) {
+    const auto nibble = [](char digit) { return static_cast<unsigned char>(digit <= '9' ? digit - '0' : digit - 'a' + 10); };
+    Bytes bytes;
+    for (; text[0] && text[1]; text += 2) bytes.push_back(static_cast<unsigned char>(nibble(text[0]) << 4 | nibble(text[1])));
+    return bytes;
 }
 
 static Bytes DerElement(unsigned char tag, const Bytes& content) {
@@ -456,11 +499,231 @@ static void CheckKeyChanges() {
     EC_GROUP_free_nid_postfix(group);
 }
 
+static void RequireRejected(const EcGroup* group, EcPoint* point, const Bytes& encoded, const Bytes& unchanged) {
+    Require(EC_POINT_oct2point_nid_postfix(group, point, encoded.data(), encoded.size(), nullptr) == 0, "an invalid compressed encoding");
+    Require(Encode(group, point, Uncompressed) == unchanged, "an invalid compressed encoding leaves the point");
+}
+
+static void CheckCompressedPoints() {
+    for (const CompressedCurve& curve : CompressedCurves) {
+        EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(curve.nid);
+        Require(group != nullptr, "EC_GROUP_new_by_curve_name for a compressed curve");
+        EcPoint* point = EC_POINT_new_nid_postfix(group);
+        Require(point != nullptr, "EC_POINT_new for a compressed curve");
+        const Bytes prime = Hex(curve.prime);
+        for (int index = 0; index < 3; ++index) {
+            const Bytes compressed = Hex(curve.compressed[index]);
+            const Bytes uncompressed = Hex(curve.uncompressed[index]);
+            Require(compressed.size() == prime.size() + 1, "compressed vector size");
+            Require(uncompressed.size() == 2 * prime.size() + 1, "uncompressed vector size");
+            Require(EC_POINT_oct2point_nid_postfix(group, point, compressed.data(), compressed.size(), nullptr) == 1, "decompressing a compressed point");
+            Require(Encode(group, point, Uncompressed) == uncompressed, "decompressed point coordinates");
+            Require(Encode(group, point, Compressed) == compressed, "compressed point round trip");
+            Require(EC_POINT_oct2point_nid_postfix(group, point, uncompressed.data(), uncompressed.size(), nullptr) == 1, "decoding an uncompressed point");
+            Require(Encode(group, point, Compressed) == compressed, "uncompressed point round trip");
+        }
+        const Bytes flippedCompressed = Hex(curve.flippedCompressed);
+        const Bytes flippedUncompressed = Hex(curve.flippedUncompressed);
+        Require(flippedCompressed.size() == prime.size() + 1, "flipped compressed vector size");
+        Require(flippedUncompressed.size() == 2 * prime.size() + 1, "flipped uncompressed vector size");
+        Require(EC_POINT_oct2point_nid_postfix(group, point, flippedCompressed.data(), flippedCompressed.size(), nullptr) == 1, "decompressing with the flipped parity bit");
+        Require(Encode(group, point, Uncompressed) == flippedUncompressed, "the flipped square root");
+        Require(Encode(group, point, Compressed) == flippedCompressed, "flipped parity round trip");
+
+        const Bytes compressed = Hex(curve.compressed[0]);
+        const Bytes unchanged = Encode(group, point, Uncompressed);
+        RequireRejected(group, point, Concat({{0x02}, prime}), unchanged);
+        RequireRejected(group, point, Concat({{0x02}, Bytes(prime.size(), 0)}), unchanged);
+        for (const unsigned char prefix : {0x00, 0x04, 0x05, 0x06, 0x07}) {
+            Bytes wrong = compressed;
+            wrong[0] = prefix;
+            RequireRejected(group, point, wrong, unchanged);
+        }
+        RequireRejected(group, point, Bytes(compressed.begin(), compressed.end() - 1), unchanged);
+        RequireRejected(group, point, Concat({compressed, {0x00}}), unchanged);
+        EC_POINT_free_nid_postfix(point);
+        EC_GROUP_free_nid_postfix(group);
+    }
+}
+
+template<typename TAction> static void RequireSignRejected(TAction action, const char* reason, const char* what) {
+    errno = 71;
+    try {
+        action();
+    } catch (const std::invalid_argument& error) {
+        Require(std::string(error.what()) == std::string("ECDSA_sign_nid_postfix: ") + reason, what);
+        Require(errno == 71, what);
+        return;
+    }
+    Require(false, what);
+}
+
+static void CheckSignGuestPointers() {
+    auto* const unmapped = reinterpret_cast<unsigned char*>(static_cast<std::uintptr_t>(0x10));
+    EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(EC_KEY_generate_key_nid_postfix(key) == 1, "EC_KEY_generate_key for guest pointer checks");
+    unsigned char digest[32];
+    for (std::size_t i = 0; i < sizeof(digest); ++i) digest[i] = static_cast<unsigned char>(i * 29 + 5);
+    unsigned char signature[160];
+    unsigned int signatureLength = 0;
+
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, unmapped, sizeof(digest), signature, &signatureLength, key); }, "unreadable digest", "ECDSA_sign of an unmapped digest");
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, unmapped, INT_MAX, signature, &signatureLength, key); }, "unreadable digest", "ECDSA_sign of an unmapped digest with the largest length");
+    GuardedBuffer digestTail;
+    unsigned char* const shortDigest = digestTail.At(16);
+    std::memcpy(shortDigest, digest, 16);
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, shortDigest, sizeof(digest), signature, &signatureLength, key); }, "unreadable digest", "ECDSA_sign of a digest that runs into a guard page");
+    Require(signatureLength == 0, "a faulting digest leaves the signature length");
+
+    unsigned char* const edgeDigest = digestTail.At(sizeof(digest));
+    std::memcpy(edgeDigest, digest, sizeof(digest));
+    GuardedBuffer output;
+    const auto size = static_cast<std::size_t>(ECDSA_size_nid_postfix(key));
+    unsigned char* const edgeSignature = output.At(size);
+    unsigned int* const edgeLength = output.At<unsigned int>(1);
+    Require(ECDSA_sign_nid_postfix(0, edgeDigest, sizeof(digest), signature, edgeLength, key) == 1, "ECDSA_sign of a digest that ends at a guard page");
+    Require(*edgeLength > 0 && *edgeLength <= size, "ECDSA_sign length before a guard page");
+    Require(Verify(digest, sizeof(digest), Bytes(signature, signature + *edgeLength), key) == 1, "ECDSA_verify of a signature from a guarded digest");
+    signatureLength = 0;
+    Require(ECDSA_sign_nid_postfix(0, digest, sizeof(digest), edgeSignature, &signatureLength, key) == 1, "ECDSA_sign into a signature that ends at a guard page");
+    Require(Verify(digest, sizeof(digest), Bytes(edgeSignature, edgeSignature + signatureLength), key) == 1, "ECDSA_verify of a signature before a guard page");
+
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature, reinterpret_cast<unsigned int*>(unmapped), key); }, "unwritable signature length", "ECDSA_sign with an unmapped length");
+    output.ReadOnly();
+    signatureLength = 0;
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, digest, sizeof(digest), edgeSignature, &signatureLength, key); }, "unwritable signature", "ECDSA_sign into a read-only signature");
+    Require(signatureLength == 0, "a read-only signature leaves the signature length");
+    EC_KEY_free_nid_postfix(key);
+
+    EcKey* empty = EC_KEY_new_by_curve_name_nid_postfix(415);
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature, reinterpret_cast<unsigned int*>(unmapped), empty); }, "unwritable signature length", "ECDSA_sign without a private key and an unmapped length");
+    EC_KEY_free_nid_postfix(empty);
+}
+
+template<typename TAction> static void RequireInvalid(TAction action, const char* reason) {
+    errno = 71;
+    try {
+        action();
+    } catch (const std::invalid_argument& error) {
+        Require(std::string(error.what()) == reason && errno == 71, reason);
+        return;
+    }
+    Require(false, reason);
+}
+
+static void CheckPointGuestPointers() {
+    auto* const unmapped = reinterpret_cast<unsigned char*>(static_cast<std::uintptr_t>(0x10));
+    EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(415);
+    const Bytes generator = ToBytes(P256Generator);
+    EcPoint* point = Decode(group, generator);
+    EcPoint* infinity = EC_POINT_new_nid_postfix(group);
+
+    GuardedBuffer input;
+    unsigned char* const encoded = input.At(generator.size());
+    std::memcpy(encoded, generator.data(), generator.size());
+    Require(EC_POINT_oct2point_nid_postfix(group, point, encoded, generator.size(), nullptr) == 1, "an encoding that ends at a guard page");
+    RequireInvalid([&] { EC_POINT_oct2point_nid_postfix(group, point, unmapped, generator.size(), nullptr); }, "EC_POINT_oct2point: unreadable buffer");
+    unsigned char* const shortEncoding = input.At(20);
+    shortEncoding[0] = 0x04;
+    RequireInvalid([&] { EC_POINT_oct2point_nid_postfix(group, point, shortEncoding, generator.size(), nullptr); }, "EC_POINT_oct2point: unreadable buffer");
+    Require(Encode(group, point, Uncompressed) == generator, "an unreadable encoding leaves the point");
+    shortEncoding[0] = 0x05;
+    Require(EC_POINT_oct2point_nid_postfix(group, point, shortEncoding, generator.size(), nullptr) == 0, "a bad form is rejected from the first byte");
+
+    GuardedBuffer output;
+    unsigned char* const edge = output.At(generator.size());
+    Require(EC_POINT_point2oct_nid_postfix(group, point, Uncompressed, edge, generator.size(), nullptr) == generator.size(), "encoding up to a guard page");
+    Require(Bytes(edge, edge + generator.size()) == generator, "the encoding before a guard page");
+    RequireInvalid([&] { EC_POINT_point2oct_nid_postfix(group, point, Uncompressed, unmapped, generator.size(), nullptr); }, "EC_POINT_point2oct: unwritable buffer");
+    RequireInvalid([&] { EC_POINT_point2oct_nid_postfix(group, infinity, Uncompressed, unmapped, 1, nullptr); }, "EC_POINT_point2oct: unwritable buffer");
+
+    std::uint64_t word = 3;
+    Bignum scalar{&word, 1, 1, 0, 0};
+    Bignum broken{reinterpret_cast<std::uint64_t*>(unmapped), 1, 1, 0, 0};
+    EcPoint* product = EC_POINT_new_nid_postfix(group);
+    Require(EC_POINT_mul_nid_postfix(group, product, &scalar, nullptr, nullptr, nullptr) == 1, "a readable scalar");
+    const Bytes triple = Encode(group, product, Uncompressed);
+    for (const Bignum* bad : {reinterpret_cast<const Bignum*>(unmapped), static_cast<const Bignum*>(&broken)}) {
+        RequireInvalid([&] { EC_POINT_mul_nid_postfix(group, product, bad, nullptr, nullptr, nullptr); }, "EC_POINT_mul: unreadable scalar");
+        RequireInvalid([&] { EC_POINT_mul_nid_postfix(group, product, nullptr, point, bad, nullptr); }, "EC_POINT_mul: unreadable scalar");
+    }
+    const Bignum oversized{reinterpret_cast<std::uint64_t*>(unmapped), 0x400000, 0x400000, 0, 0};
+    bool limited = false;
+    try {
+        EC_POINT_mul_nid_postfix(group, product, &oversized, nullptr, nullptr, nullptr);
+    } catch (const std::exception& error) {
+        limited = std::string(error.what()) != "EC_POINT_mul: unreadable scalar";
+    }
+    Require(limited, "a scalar over the integer size limit is rejected before its limbs are read");
+    Require(Encode(group, product, Uncompressed) == triple, "a rejected scalar leaves the result");
+
+    EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(EC_KEY_set_private_key_nid_postfix(key, &scalar) == 1, "a readable private key");
+    for (const Bignum* bad : {reinterpret_cast<const Bignum*>(unmapped), static_cast<const Bignum*>(&broken)}) {
+        RequireInvalid([&] { EC_KEY_set_private_key_nid_postfix(key, bad); }, "EC_KEY_set_private_key: unreadable private key");
+    }
+
+    GuardedBuffer secret;
+    unsigned char* const shared = secret.At(48);
+    Require(ECDH_compute_key_nid_postfix(shared, 48, point, key, nullptr) == 32, "a secret that ends at a guard page");
+    Require(Bytes(shared, shared + 32) == Bytes(triple.begin() + 1, triple.begin() + 33) && Bytes(shared + 32, shared + 48) == Bytes(16, 0), "the padded secret, from the private key set before the unreadable ones");
+    RequireInvalid([&] { ECDH_compute_key_nid_postfix(unmapped, 32, point, key, nullptr); }, "ECDH_compute_key: unwritable output buffer");
+    RequireInvalid([&] { ECDH_compute_key_nid_postfix(shared, 64, point, key, nullptr); }, "ECDH_compute_key: unwritable output buffer");
+    Bytes large(20000, 0xaa);
+    Require(ECDH_compute_key_nid_postfix(large.data(), large.size(), point, key, nullptr) == 32, "a large output buffer");
+    Require(Bytes(large.begin(), large.begin() + 32) == Bytes(triple.begin() + 1, triple.begin() + 33) &&
+                Bytes(large.begin() + 32, large.end()) == Bytes(large.size() - 32, 0), "a large output buffer is zero-filled");
+
+    EC_KEY_free_nid_postfix(key);
+    EC_POINT_free_nid_postfix(product);
+    EC_POINT_free_nid_postfix(infinity);
+    EC_POINT_free_nid_postfix(point);
+    EC_GROUP_free_nid_postfix(group);
+}
+
+static void CheckVerifyGuestPointers() {
+    auto* const unmapped = reinterpret_cast<unsigned char*>(static_cast<std::uintptr_t>(0x10));
+    EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(EC_KEY_generate_key_nid_postfix(key) == 1, "EC_KEY_generate_key for ECDSA_verify");
+    const unsigned char digest[32] = {9, 8, 7};
+    unsigned char signature[80];
+    unsigned int length = 0;
+    Require(ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature, &length, key) == 1, "ECDSA_sign for ECDSA_verify");
+    const int signatureLength = static_cast<int>(length);
+
+    GuardedBuffer signatures;
+    unsigned char* const edge = signatures.At(length);
+    std::memcpy(edge, signature, length);
+    GuardedBuffer digests;
+    unsigned char* const edgeDigest = digests.At(sizeof(digest));
+    std::memcpy(edgeDigest, digest, sizeof(digest));
+    Require(ECDSA_verify_nid_postfix(0, edgeDigest, sizeof(digest), edge, signatureLength, key) == 1, "ECDSA_verify up to guard pages");
+    Require(ECDSA_verify_nid_postfix(0, edgeDigest, 4096, edge, signatureLength, key) == 1, "only the digest bytes of the order's size are read");
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), edge, INT_MAX, key) == -1, "a length that differs from the DER length");
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), unmapped, -1, key) == -1, "a negative length reads no signature");
+    RequireInvalid([&] { ECDSA_verify_nid_postfix(0, digest, sizeof(digest), unmapped, signatureLength, key); }, "ECDSA_verify: unreadable signature");
+    RequireInvalid([&] { ECDSA_verify_nid_postfix(0, unmapped, sizeof(digest), signature, signatureLength, key); }, "ECDSA_verify: unreadable digest");
+    Bytes wide{0x30, 0x82, 0x20, 0x07, 0x02, 0x82, 0x20, 0x00, 1};
+    wide.resize(8 + 0x2000, 1);
+    wide.insert(wide.end(), {0x02, 0x01, 0x01});
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), wide.data(), static_cast<int>(wide.size()), key) == 0, "an integer wider than the order is out of range");
+    wide.back() = 0x81;
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), wide.data(), static_cast<int>(wide.size()), key) == -1, "a negative integer is malformed");
+    unsigned char* const shortSignature = signatures.At(10);
+    std::memcpy(shortSignature, signature, 10);
+    RequireInvalid([&] { ECDSA_verify_nid_postfix(0, digest, sizeof(digest), shortSignature, signatureLength, key); }, "ECDSA_verify: unreadable signature");
+    EC_KEY_free_nid_postfix(key);
+}
+
 int main() {
+    CheckCompressedPoints();
     CheckPointEncoding();
     CheckGeneratedKeys();
     CheckKnownSignatures();
     CheckSharedSecrets();
     CheckKeyChanges();
+    CheckSignGuestPointers();
+    CheckPointGuestPointers();
+    CheckVerifyGuestPointers();
     return 0;
 }

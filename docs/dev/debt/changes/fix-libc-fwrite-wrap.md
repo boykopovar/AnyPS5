@@ -1,0 +1,5 @@
+# libc
+
+## change [fwrite]
+
+- [fwrite](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) - a `size` and `count` whose product overflows `size_t` no longer throws. A wrapped product of 0 returns 0 before the stream is read; a wrapped nonzero product returns 0 as an unsignaled short write instead of passing the wrapped byte count to `std::fwrite`. Firmware 4.03 `libc.prx` (`fwrite` at `0x6190`) multiplies without an overflow check and writes the wrapped byte count, so the nonzero rejection is a deliberate divergence (disassembly, not console measurement). A buffer at `0x10` faulted on a PS5 payload (firmware 11.60) in `fwrite` and `fread`. Windows prepares and resolves `fwrite` read traps, retrying `GuestReadable_nid_no_patch` across replacements; `fread` uses `GuestWritable_nid_no_patch`, falling back to a host buffer and `GuestCopyOut_nid_no_patch` for delivered bytes when it rejects the range. Both fault through `GuestFault_nid_no_patch`; other platforms leave invalid-buffer faults to the host transfer.

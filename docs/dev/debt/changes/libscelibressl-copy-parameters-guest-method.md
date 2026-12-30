@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [EVP_PKEY_copy_parameters, EVP_PKEY_get1_RSA, EVP_PKEY_set1_RSA]
+
+- [EVP_PKEY_copy_parameters, EVP_PKEY_get1_RSA, EVP_PKEY_set1_RSA](../../../core/libs/prx/libSceLibreSsl/src/PkeyLifecycle.cpp) - PS5 behavior has not been independently measured. An RSA key's `ameth` points at an emulator marker, not at a LibreSSL `EVP_PKEY_ASN1_METHOD`; `EVP_PKEY_copy_parameters` reads any other `ameth` as a 2.5.4 `EVP_PKEY_ASN1_METHOD` and calls its `param_missing` and `param_copy`, and throws when it is unreadable. A null `EVP_PKEY`, `EVP_PKEY_get1_RSA` of an RSA key without an RSA object, `EVP_PKEY_set1_RSA` of the RSA object whose only reference the key holds, an engine and, outside `EVP_PKEY_copy_parameters`, an unknown method throw where LibreSSL faults, uses freed memory or would call code no export provides. Results, references and errors follow LibreSSL 2.5.4 [p_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/p_lib.c); `EVP_PKEY_copy_parameters` returns 0 for RSA keys, which have no parameters.

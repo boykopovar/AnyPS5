@@ -73,6 +73,7 @@ void* APS5_VABI _ZN7WebCore16BlobRegistryImplnwEm10NotNullTagPv(void*, void*, vo
 void* APS5_VABI _ZN7WebCore16TrackPrivateBasenwEm10NotNullTagPv(void*, void*, void*);
 void* APS5_VABI _ZN7WebCore17PageConsoleClientnwEm10NotNullTagPv(void*, void*, void*);
 void* APS5_VABI _ZN7WebCore18TextureMapperLayernwEm10NotNullTagPv(void*, void*, void*);
+void* APS5_VABI _ZN7WebCore6ISOBoxnwEm10NotNullTagPv(void*, void*, void*);
 void* APS5_VABI _ZN7WebCore6Path2DnwEm10NotNullTagPv(void*, void*, void*);
 void* APS5_VABI _ZN9Inspector14InspectorAgentnwEm10NotNullTagPv(void*, void*, void*);
 void* APS5_VABI _ZN9Inspector18InspectorHeapAgentnwEm10NotNullTagPv(void*, void*, void*);

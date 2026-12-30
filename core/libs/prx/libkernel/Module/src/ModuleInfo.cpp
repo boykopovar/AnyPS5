@@ -8,10 +8,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <type_traits>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Module/EhFrame.hpp"
@@ -38,6 +40,8 @@
 #endif
 
 extern "C" std::int32_t ModuleIdForImage_nid_no_patch(const void* native);
+
+extern "C" bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native);
 
 namespace {
 
@@ -73,6 +77,9 @@ void SetName(TInfo& info, const std::string& name) {
 struct GuestImage {
     const void* native;
     std::uintptr_t address;
+#ifdef _WIN32
+    std::wstring path;
+#endif
 };
 
 std::uint64_t PageSpan(std::uint64_t address, std::uint64_t size) {
@@ -286,7 +293,7 @@ void Fill(const dl_phdr_info& image, TInfo& info) {
     for (std::uint16_t i = 0; i < image.dlpi_phnum; ++i) {
         const auto& header = image.dlpi_phdr[i];
         const std::uintptr_t address = image.dlpi_addr + header.p_vaddr;
-        if (header.p_type == PT_LOAD && info.segment_count < std::size(info.segments)) {
+        if (header.p_type == PT_LOAD && !IsPageZeroAlias(image, header) && info.segment_count < std::size(info.segments)) {
             auto& segment = info.segments[info.segment_count++];
             segment.address = address;
             segment.size = ToU32(header.p_memsz, "segment size");
@@ -328,7 +335,7 @@ int CollectGuestImage(dl_phdr_info* image, std::size_t, void* data) {
     if (!name.empty() && !name.ends_with(".prx")) return 0;
     for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
         const auto& header = image->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD) continue;
+        if (header.p_type != PT_LOAD || IsPageZeroAlias(*image, header)) continue;
         static_cast<std::vector<std::uintptr_t>*>(data)->push_back(image->dlpi_addr + header.p_vaddr);
         return 0;
     }
@@ -355,7 +362,7 @@ int AddGuestSegmentBytes(dl_phdr_info* image, std::size_t, void* data) {
     constexpr auto allAccess = PF_R | PF_W | PF_X;
     for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
         const auto& header = image->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD || header.p_offset == 0 || (header.p_flags & allAccess) == allAccess) continue;
+        if (header.p_type != PT_LOAD || header.p_offset == 0 || IsPageZeroAlias(*image, header) || (header.p_flags & allAccess) == allAccess) continue;
         *static_cast<std::uint64_t*>(data) += PageSpan(header.p_vaddr, header.p_memsz);
     }
     return 0;
@@ -386,13 +393,22 @@ std::wstring ModulePath(HMODULE module) {
     std::wstring path(MAX_PATH, L'\0');
     for (;;) {
         const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
-        if (length == 0) throw std::runtime_error("module info: GetModuleFileNameW failed with error " + std::to_string(GetLastError()));
+        if (length == 0) {
+            const auto error = GetLastError();
+            if (error == ERROR_MOD_NOT_FOUND) return {};
+            throw std::runtime_error("module info: GetModuleFileNameW failed with error " + std::to_string(error));
+        }
         if (length < path.size()) {
             path.resize(length);
             return path;
         }
         path.resize(path.size() * 2);
     }
+}
+
+bool PathEndsWith(const std::wstring& path, std::wstring_view suffix) {
+    return path.size() >= suffix.size() &&
+        CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) == CSTR_EQUAL;
 }
 
 std::string ImageName(HMODULE module) {
@@ -456,24 +472,24 @@ bool Fill(std::uintptr_t address, TInfo& info) {
 std::vector<GuestImage> GuestImages() {
     const HANDLE process = GetCurrentProcess();
     std::vector<HMODULE> modules(64);
-    for (;;) {
+    constexpr int maxFailures = 100;
+    for (int failures = 0;;) {
         DWORD needed = 0;
         const auto size = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
-        if (!EnumProcessModules(process, modules.data(), size, &needed))
-            throw std::runtime_error("sceKernelGetModuleList: EnumProcessModules failed with error " + std::to_string(GetLastError()));
+        if (!EnumProcessModules(process, modules.data(), size, &needed)) {
+            const auto error = GetLastError();
+            if (++failures == maxFailures) throw std::runtime_error("sceKernelGetModuleList: EnumProcessModules failed with error " + std::to_string(error));
+            Sleep(0);
+            continue;
+        }
         modules.resize(needed / sizeof(HMODULE));
         if (needed <= size) break;
     }
     const HMODULE executable = GetModuleHandleW(nullptr);
-    constexpr std::wstring_view suffix = L".prx";
     std::vector<GuestImage> images;
     for (const auto module : modules) {
-        if (module != executable) {
-            const auto path = ModulePath(module);
-            if (path.size() < suffix.size() || CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL)
-                continue;
-        }
-        images.push_back({module, reinterpret_cast<std::uintptr_t>(module)});
+        auto path = ModulePath(module);
+        if (module == executable || PathEndsWith(path, L".prx")) images.push_back({module, reinterpret_cast<std::uintptr_t>(module), std::move(path)});
     }
     return images;
 }
@@ -496,14 +512,11 @@ std::uint64_t ImageSegmentBytes(std::uintptr_t base) {
 
 std::uint64_t GuestSegmentBytes() {
     const auto executable = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    constexpr std::wstring_view suffix = L".guest.prx";
     std::uint64_t bytes = 0;
     for (const auto& image : GuestImages()) {
-        if (image.address != executable) {
-            const auto path = ModulePath(reinterpret_cast<HMODULE>(image.address));
-            if (path.size() < suffix.size() || CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL)
-                continue;
-        }
+        if (image.address != executable &&
+            (!PathEndsWith(image.path, L".guest.prx") || !PathEndsWith(ModulePath(reinterpret_cast<HMODULE>(image.address)), L".guest.prx")))
+            continue;
         bytes += ImageSegmentBytes(image.address);
     }
     return bytes;
@@ -511,9 +524,7 @@ std::uint64_t GuestSegmentBytes() {
 
 bool SystemImage(const GuestImage& image) {
     if (image.address == reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))) return false;
-    constexpr std::wstring_view suffix = L".guest.prx";
-    const auto path = ModulePath(reinterpret_cast<HMODULE>(image.address));
-    return path.size() < suffix.size() || CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL;
+    return !PathEndsWith(image.path, L".guest.prx");
 }
 #endif
 
@@ -524,12 +535,13 @@ int FillModuleInfo(KernelModule handle, TInfo* info, bool titleOnly) {
     if (!GuestCopyIn_nid_no_patch(&size, &info->st_size, sizeof(size))) return SCE_KERNEL_ERROR_EFAULT;
     if (size != sizeof(TInfo)) return SCE_KERNEL_ERROR_EINVAL;
     for (const auto& image : GuestImages()) {
-        if (ModuleIdForImage_nid_no_patch(image.native) != handle) continue;
+        if (!ModuleHandleNamesImage_nid_no_patch(handle, image.native)) continue;
         if (titleOnly && SystemImage(image)) return SCE_KERNEL_ERROR_EPERM;
         TInfo result{};
         result.st_size = sizeof(TInfo);
 #if defined(_WIN32) || defined(__APPLE__)
         if (!Fill(image.address, result)) return SCE_KERNEL_ERROR_ESRCH;
+        if constexpr (std::is_same_v<TInfo, ModuleInfoEx>) result.id = handle;
 #else
         ImageSearch<TInfo> search{image.address, &result, false};
         dl_iterate_phdr(FindImage<TInfo>, &search);
@@ -562,9 +574,9 @@ int FillModuleList(KernelModule* handles, std::size_t count, std::size_t* actual
 
 extern "C" {
 
-int APS5_VABI sceKernelGetModuleInfoFromAddr(std::uint64_t address, int flags, ModuleInfoEx* info) {
+int APS5_VABI sceKernelGetModuleInfoFromAddr_nid_no_patch(std::uint64_t address, int flags, ModuleInfoEx* info) {
     if (flags != 1 && flags != 2) {
-        if (!info) throw std::invalid_argument("sceKernelGetModuleInfoFromAddr: null info with flags " + std::to_string(flags));
+        if (!info) GuestFault_nid_no_patch(Caller);
         ModuleInfoEx empty{};
         if (!GuestCopyOut_nid_no_patch(info, &empty, sizeof(empty))) return SCE_KERNEL_ERROR_EFAULT;
         return SCE_KERNEL_ERROR_EINVAL;
@@ -575,7 +587,7 @@ int APS5_VABI sceKernelGetModuleInfoFromAddr(std::uint64_t address, int flags, M
     MEMORY_BASIC_INFORMATION memory{};
     const bool found = Fill(static_cast<std::uintptr_t>(address), result) &&
         VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) == sizeof(memory);
-    const GuestImage image{nullptr, found ? reinterpret_cast<std::uintptr_t>(memory.AllocationBase) : 0};
+    const GuestImage image{nullptr, found ? reinterpret_cast<std::uintptr_t>(memory.AllocationBase) : 0, found ? ModulePath(reinterpret_cast<HMODULE>(memory.AllocationBase)) : std::wstring{}};
 #elif defined(__APPLE__)
     Dl_info symbol{};
     const bool found = Fill(static_cast<std::uintptr_t>(address), result) &&
@@ -598,6 +610,10 @@ int APS5_VABI sceKernelGetModuleInfoFromAddr(std::uint64_t address, int flags, M
     }
     if (!GuestCopyOut_nid_no_patch(info, &result, sizeof(result))) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
+}
+
+int APS5_VABI sceKernelGetModuleInfoFromAddr(std::uint64_t address, int flags, ModuleInfoEx* info) {
+    return sceKernelGetModuleInfoFromAddr_nid_no_patch(address, flags, info);
 }
 
 int APS5_VABI sceKernelGetModuleList(KernelModule* handles, std::size_t count, std::size_t* actual) {
@@ -627,7 +643,7 @@ int GetModuleInfoExByHandle_nid_no_patch(KernelModule handle, ModuleInfoEx* info
 }
 
 std::int32_t APS5_VABI sceKernelGetLibkernelTextLocation_nid_postfix(void** address, std::size_t* size) {
-    if (!address || !size) throw std::invalid_argument("sceKernelGetLibkernelTextLocation: null argument");
+    if (!address || !size) GuestFault_nid_no_patch(__func__);
     const auto images = GuestImages();
     if (images.empty()) throw std::runtime_error("sceKernelGetLibkernelTextLocation: the main program is not loaded");
     ModuleInfo info{};
@@ -653,7 +669,7 @@ std::int32_t APS5_VABI sceKernelGetLibkernelTextLocation_nid_postfix(void** addr
 }
 
 std::int32_t APS5_VABI sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(InternalSegmentInfo* result) {
-    if (!result) throw std::invalid_argument("sceKernelInternalMemoryGetModuleSegmentInfo: result is null");
+    if (!result) GuestFault_nid_no_patch(__func__);
     void* address = nullptr;
     std::size_t size = 0;
     const auto status = sceKernelGetLibkernelTextLocation_nid_postfix(&address, &size);

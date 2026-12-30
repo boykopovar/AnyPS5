@@ -28,6 +28,7 @@ constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format8888SNorm = 57;
 constexpr std::uint32_t FormatBc4UNorm = 175;
 constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t Format8UInt = 5;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t FilterPoint = 0;
 constexpr std::uint32_t FilterBilinear = 1;
@@ -155,11 +156,29 @@ void Reject(AgcDriver::VulkanDevice& device, std::uint32_t format, std::string_v
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillTexels();
+        if (argc == 2 && (std::string_view(argv[1]) == "--skip-point" || std::string_view(argv[1]) == "--skip-linear")) {
+            constexpr std::uint32_t SkipDegamma = 1u << 31u;
+            const bool linear = std::string_view(argv[1]) == "--skip-linear";
+            const auto filter = linear ? FilterBilinear : FilterPoint;
+            FillInput(!linear);
+            const auto srgb = Sample(*device, Format8888Srgb, filter, 0u);
+            if (!linear) RequireDecoded(srgb, "ordinary sRGB control");
+            RequireSame(Sample(*device, Format8888Srgb, filter, 0u), srgb, "ordinary sRGB cache admission control");
+            const auto unorm = Sample(*device, Format8888UNorm, filter, 0u);
+            Require(srgb != unorm, "sRGB control must differ from encoded UNORM values");
+            RequireSame(Sample(*device, Format8888Srgb, filter, SkipDegamma), unorm, "SKIP_DEGAMMA", "through the sRGB descriptor with SKIP_DEGAMMA", "through the UNORM descriptor");
+            RequireSame(Sample(*device, Format8888Srgb, filter, SkipDegamma), unorm, "SKIP_DEGAMMA cache admission control");
+            RequireSame(Sample(*device, Format8888Srgb, filter, 0u), srgb, "sRGB after SKIP_DEGAMMA", "after changing sampler mode", "before changing sampler mode");
+            RequireSame(Sample(*device, Format8888UNorm, filter, SkipDegamma), unorm, "SKIP_DEGAMMA on UNORM", "with SKIP_DEGAMMA", "without SKIP_DEGAMMA");
+            RequireSame(Sample(*device, Format8888Srgb, filter, SkipDegamma | ForceDegamma), srgb, "FORCE_DEGAMMA precedence", "with both sampler bits", "with neither sampler bit");
+            std::puts("image sample skip degamma tests passed");
+            return 0;
+        }
         FillInput(true);
         const auto forcedPoint = Sample(*device, Format8888Srgb, FilterPoint, ForceDegamma);
         RequireDecoded(forcedPoint, "8_8_8_8_SRGB");
@@ -182,7 +201,8 @@ int main() {
         RequireSame(Sample(*device, Format8888SNorm, FilterPoint, ForceDegamma), forcedPoint, "8_8_8_8_SNORM, point", "through FORCE_DEGAMMA", "as 8_8_8_8_SRGB");
         FillInput(false);
         RequireSame(Sample(*device, Format8888SNorm, FilterBilinear, ForceDegamma), forcedBilinear, "8_8_8_8_SNORM, bilinear", "through FORCE_DEGAMMA", "as 8_8_8_8_SRGB");
-        Reject(*device, Format32UInt, "guest format 20, which is not sRGB and has no sRGB view, is sampled through a sampler that forces sRGB decoding");
+        RequireSame(Sample(*device, Format32UInt, FilterPoint, ForceDegamma), Sample(*device, Format32UInt, FilterPoint, 0u), "32_UINT, point");
+        Reject(*device, Format8UInt, "guest format 5, which is not sRGB and has no sRGB view, is sampled through a sampler that forces sRGB decoding");
         std::puts("image sample force degamma tests passed");
         return 0;
     } catch (const std::exception& error) {

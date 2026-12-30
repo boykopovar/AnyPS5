@@ -63,13 +63,27 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif defined(__linux__)
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#endif
 
 namespace {
 
@@ -79,10 +93,94 @@ constexpr std::size_t DataYSlot = 17;
 constexpr std::size_t DataUSlot = 18;
 constexpr std::size_t DataVSlot = 19;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    if (!ValidSpan(source, sizeof(T))) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    return GuestReadable_nid_no_patch(source, sizeof(T)) &&
+        GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
+
+bool Writable(void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    if (!ValidSpan(destination, sizeof(T))) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, sizeof(T));
+    return write.Open() && GuestWritable_nid_no_patch(destination, sizeof(T)) &&
+        GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
+
+bool CopyInVtableSlot(const void* vtable, std::size_t slot, const void*& out) {
+    if (!vtable) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(vtable);
+    if (slot > std::numeric_limits<std::uintptr_t>::max() / sizeof(void*)) return false;
+    const std::size_t offset = slot * sizeof(void*);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+    return CopyIn(reinterpret_cast<const void*>(base + offset), out);
+}
+
+bool IsExecutableAddress(const void* address) {
+    if (!address) return false;
+    const ErrnoGuard savedErrno;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
+    if (info.State != MEM_COMMIT) return false;
+    if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD protect = info.Protect & 0xffU;
+    return protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+#elif defined(__APPLE__)
+    const mach_vm_address_t target = reinterpret_cast<mach_vm_address_t>(address);
+    mach_vm_address_t region = target;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+            reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+        return false;
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
+#elif defined(__linux__)
+    const auto mapping = HostMapping::Find(
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)),
+        "I420Buffer::IsExecutableAddress");
+    return mapping && mapping->executable;
+#else
+    return false;
+#endif
+}
+
 std::uint8_t* Plane(WebRtcI420Buffer* buffer, std::size_t slot, const char* function) {
-    if (!buffer || !buffer->vtable)
+    const void* vtable = nullptr;
+    if (!buffer || !CopyIn(buffer, vtable) || !vtable)
         throw std::invalid_argument(function);
-    const auto getter = reinterpret_cast<PlaneGetter>(const_cast<void*>(static_cast<const void* const*>(buffer->vtable)[slot]));
+    const void* entry = nullptr;
+    if (!CopyInVtableSlot(vtable, slot, entry) || !IsExecutableAddress(entry))
+        throw std::invalid_argument(function);
+    const auto getter = reinterpret_cast<PlaneGetter>(const_cast<void*>(entry));
     return const_cast<std::uint8_t*>(getter(buffer));
 }
 
@@ -156,10 +254,15 @@ std::int32_t APS5_VABI Height_nid_no_patch(const WebRtcRefCountedI420Buffer* buf
 }
 
 WebRtcGuestString* APS5_VABI StorageRepresentation_nid_no_patch(WebRtcGuestString* result, const WebRtcRefCountedI420Buffer*) {
-    result->reserved = 0;
-    std::memcpy(result->buffer, "?", 2);
-    result->size = 1;
-    result->capacity = WebRtcGuestStringInlineCapacity;
+    if (!result)
+        throw std::invalid_argument("I420Buffer::StorageRepresentation requires a result");
+    WebRtcGuestString value{};
+    value.reserved = 0;
+    std::memcpy(value.buffer, "?", 2);
+    value.size = 1;
+    value.capacity = WebRtcGuestStringInlineCapacity;
+    if (!CopyOut(result, value))
+        throw std::invalid_argument("I420Buffer::StorageRepresentation requires a writable result");
     return result;
 }
 
@@ -219,7 +322,7 @@ extern "C" {
 WebRtcRefCountedI420Buffer** APS5_VABI _ZN6webrtc10I420Buffer6CreateEiiiii_nid_postfix(WebRtcRefCountedI420Buffer** result, int width, int height, int strideY, int strideU, int strideV) {
     if (!result)
         throw std::invalid_argument("I420Buffer::Create requires a result");
-    if (!GuestWritable_nid_no_patch(result, sizeof(*result)))
+    if (!Writable(result, sizeof(*result)))
         throw std::invalid_argument("I420Buffer::Create requires a writable result");
     auto* storage = _Znwm_nid_postfix(sizeof(WebRtcRefCountedI420Buffer));
     std::uint8_t* data;
@@ -230,7 +333,17 @@ WebRtcRefCountedI420Buffer** APS5_VABI _ZN6webrtc10I420Buffer6CreateEiiiii_nid_p
         throw;
     }
     auto* buffer = new (storage) WebRtcRefCountedI420Buffer{{RefCountedI420BufferVtable + 2, width, height, strideY, strideU, strideV, data}, 1};
-    *result = buffer;
+    bool published = false;
+    try {
+        published = CopyOut(result, buffer);
+    } catch (...) {
+        Delete_nid_no_patch(buffer);
+        throw;
+    }
+    if (!published) {
+        Delete_nid_no_patch(buffer);
+        throw std::invalid_argument("I420Buffer::Create requires a writable result");
+    }
     return result;
 }
 

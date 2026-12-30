@@ -672,7 +672,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         const auto shader = Compile(*device, guest);
-        const auto privateArrays = PrivateArrays(shader.spirv);
+        const auto privateArrays = PrivateArrays(shader.spirv.Words());
         if (std::getenv("APS5_PRIVATE_BUFFER_FORMAT_TABLE") == nullptr) Require(privateArrays == 0u, "gpu buffer format: a run-time buffer format is looked up through a Private array, which drivers keep in per-invocation local memory");
         else Require(privateArrays == 1u, "gpu buffer format: APS5_PRIVATE_BUFFER_FORMAT_TABLE did not bring the Private format table back");
         for (const auto& test : Cases) {
@@ -685,6 +685,9 @@ int main() {
                 }
             }
         }
+        guest.Data()[0] = 0xc0c0c0c0u;
+        Run(*device, shader, guest, 32u, 0x31039facu);
+        Require(guest.Output()[0] == 0xbf010204u, "gpu buffer format: 8_8_8_8_SNORM -64 selected at run time is " + Hex(guest.Output()[0]) + ", expected -64/127 (0xbf010204)");
         for (const auto word3 : InvalidFormats) {
             Run(*device, shader, guest, 32u, word3);
             const auto output = guest.Output();

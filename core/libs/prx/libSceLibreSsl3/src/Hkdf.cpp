@@ -15,6 +15,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -75,6 +76,7 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
     const std::size_t digestLength = RequireDigestSize(digest);
     unsigned char block[MaxDigestSize];
     int result = 0;
+    bool unwritable = false;
     HmacContext hmac;
     HMAC_CTX_init_nid_postfix(&hmac);
     if (HMAC_Init_ex_nid_postfix(&hmac, prk, static_cast<int>(prkLength), digest, nullptr)) {
@@ -92,7 +94,11 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
                 break;
             }
             const std::size_t count = remaining > digestLength ? digestLength : remaining;
-            std::memcpy(out + (outLength - remaining), block, count);
+            if (!GuestCopyOut_nid_no_patch(out + (outLength - remaining), block, count)) {
+                unwritable = true;
+                result = 0;
+                break;
+            }
             remaining -= count;
             if (remaining > 0 && (!HMAC_Init_ex_nid_postfix(&hmac, nullptr, 0, nullptr, nullptr) || !HMAC_Update_nid_postfix(&hmac, block, digestLength))) {
                 result = 0;
@@ -102,9 +108,18 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
     }
     HMAC_CTX_cleanup_nid_postfix(&hmac);
     Cleanse(block, sizeof(block));
+    if (unwritable) GuestFault_nid_no_patch("HKDF");
     return result;
 }
 
+}
+
+int HkdfExtract_nid_no_patch(std::uint8_t* prk, std::size_t* prkLength, const EvpMd* digest, const std::uint8_t* secret, std::size_t secretLength, const std::uint8_t* salt, std::size_t saltLength) {
+    return Extract(prk, prkLength, digest, secret, secretLength, salt, saltLength);
+}
+
+int HkdfExpand_nid_no_patch(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const std::uint8_t* prk, std::size_t prkLength, const std::uint8_t* info, std::size_t infoLength) {
+    return Expand(out, outLength, digest, prk, prkLength, info, infoLength);
 }
 
 extern "C" {

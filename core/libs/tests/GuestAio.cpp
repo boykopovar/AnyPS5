@@ -1,9 +1,11 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -57,6 +59,20 @@ static void UnmapReadOnlyPage(void* page) {
 #endif
 }
 
+template <typename TAction>
+static bool Faults(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
+}
+
 #ifdef _WIN32
 static int g_parameterReports = 0;
 static void CountParameterReport(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {
@@ -94,7 +110,132 @@ static void CheckBadPositionedDescriptors() {
     Check(std::filesystem::remove(file));
 }
 #endif
+static std::array<KernelAioResult, 2> g_completionResults;
+static std::array<unsigned, 2> g_completionWrites;
+
+static void NoticeCompletionWrite(std::uintptr_t address, std::size_t bytes) {
+    for (std::size_t index = 0; index < g_completionResults.size(); ++index) {
+        if (address == reinterpret_cast<std::uintptr_t>(&g_completionResults[index]) && bytes == sizeof(KernelAioResult)) ++g_completionWrites[index];
+    }
+}
+
+static void CheckCompletionWrites() {
+    const auto file = std::filesystem::path("anyps5-aio-completion-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    { std::ofstream stream(file, std::ios::binary); stream << "abcd"; Check(static_cast<bool>(stream)); }
+    const int fd = sceKernelOpen(file.string().c_str(), SCE_KERNEL_O_RDWR, 0);
+    Check(fd >= 0);
+    for (const auto submit : {sceKernelAioSubmitReadCommands, sceKernelAioSubmitWriteCommands,
+            sceKernelAioSubmitReadCommandsMultiple, sceKernelAioSubmitWriteCommandsMultiple}) {
+        std::array<char, 2> bytes{'a', 'b'};
+        KernelAioRwRequest requests[2]{{0, 1, &bytes[0], &g_completionResults[0], fd},
+            {1, 1, &bytes[1], &g_completionResults[1], fd}};
+        g_completionResults = {{{-7, 7}, {-7, 7}}};
+        g_completionWrites = {};
+        std::int32_t ids[2]{-7, -7};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(NoticeCompletionWrite);
+        const int submitted = submit(requests, 2, 1, ids);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Check(submitted == 0);
+        for (std::size_t index = 0; index < 2; ++index) {
+            Check(g_completionResults[index].return_value == 1 && g_completionResults[index].state == 3);
+            Check(g_completionWrites[index] == 1);
+            if (ids[index] > 0) DeleteAio(ids[index]);
+        }
+        Check(bytes[0] == 'a' && bytes[1] == 'b');
+        for (auto& request : requests) request.fd = -1;
+        g_completionResults = {{{-7, 7}, {-7, 7}}};
+        g_completionWrites = {};
+        ids[0] = ids[1] = -7;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(NoticeCompletionWrite);
+        const int failedTransfers = submit(requests, 2, 1, ids);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Check(failedTransfers == 0);
+        for (std::size_t index = 0; index < 2; ++index) {
+            Check(g_completionResults[index].return_value == SCE_KERNEL_ERROR_EBADF && g_completionResults[index].state == 3);
+            Check(g_completionWrites[index] == 1);
+            if (ids[index] > 0) DeleteAio(ids[index]);
+        }
+    }
+    void* readOnly = MapReadOnlyPage();
+    for (auto* bad : {static_cast<KernelAioResult*>(readOnly), reinterpret_cast<KernelAioResult*>(std::uintptr_t{1})}) {
+        for (const auto submit : {sceKernelAioSubmitReadCommands, sceKernelAioSubmitWriteCommands,
+                sceKernelAioSubmitReadCommandsMultiple, sceKernelAioSubmitWriteCommandsMultiple}) {
+            for (int iteration = 0; iteration < 520; ++iteration) {
+                char byte = 'z';
+                KernelAioResult untouched{-7, 7};
+                KernelAioRwRequest requests[2]{{0, 1, &byte, bad, fd}, {1, 1, &byte, &untouched, fd}};
+                std::int32_t ids[2]{-7, -7};
+                Check(submit(requests, 2, 1, ids) == SCE_KERNEL_ERROR_EFAULT);
+                Check(ids[0] == -7 && ids[1] == -7 && byte == 'z');
+                Check(untouched.return_value == -7 && untouched.state == 7);
+            }
+        }
+    }
+    for (const auto submit : {sceKernelAioSubmitReadCommands, sceKernelAioSubmitWriteCommands,
+            sceKernelAioSubmitReadCommandsMultiple, sceKernelAioSubmitWriteCommandsMultiple}) {
+        char first = 'a';
+        char second = 'z';
+        KernelAioResult completed{-7, 7};
+        KernelAioRwRequest requests[2]{{0, 1, &first, &completed, fd},
+            {1, 1, &second, static_cast<KernelAioResult*>(readOnly), fd}};
+        std::int32_t ids[2]{-7, -7};
+        Check(submit(requests, 2, 1, ids) == SCE_KERNEL_ERROR_EFAULT);
+        Check(completed.return_value == 1 && completed.state == 3 && second == 'z');
+        Check(ids[0] == -7 && ids[1] == -7);
+    }
+    UnmapReadOnlyPage(readOnly);
+    std::array<char, 4> contents{};
+    Check(sceKernelPread(fd, contents.data(), contents.size(), 0) == 4);
+    Check(std::memcmp(contents.data(), "abcd", 4) == 0);
+    KernelAioResult result{-7, 7};
+    KernelAioRwRequest request{0, 0, nullptr, &result, fd};
+    std::int32_t id = -7;
+    Check(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0 && id > 0);
+    DeleteAio(id);
+    Check(sceKernelClose(fd) == 0 && std::filesystem::remove(file));
+}
+
+static void CheckErrno() {
+    constexpr int preset = 77;
+    const auto expect = [](int line, int result, int code, int error) {
+        const int seen = *__error_nid_postfix();
+        if (result != code || seen != error) std::fprintf(stderr, "returned 0x%x with errno %d, expected 0x%x with errno %d\n", static_cast<unsigned>(result), seen, static_cast<unsigned>(code), error);
+        Require(result == code && seen == error, line);
+        *__error_nid_postfix() = preset;
+    };
+    auto* unmapped = reinterpret_cast<std::int32_t*>(0x1);
+    std::int32_t ids[2]{0x7ffffff0, 0x7ffffff1};
+    std::int32_t out[2]{};
+    *__error_nid_postfix() = preset;
+    for (const auto call : {sceKernelAioPollRequest, sceKernelAioCancelRequest, sceKernelAioDeleteRequest}) {
+        expect(__LINE__, call(ids[0], nullptr), SCE_KERNEL_ERROR_EFAULT, 14);
+        expect(__LINE__, call(ids[0], unmapped), SCE_KERNEL_ERROR_EFAULT, 14);
+        expect(__LINE__, call(ids[0], out), 0, preset);
+        Check(out[0] == SCE_KERNEL_ERROR_ESRCH);
+    }
+    for (const auto call : {sceKernelAioPollRequests, sceKernelAioCancelRequests, sceKernelAioDeleteRequests}) {
+        for (const int count : {0, -1}) expect(__LINE__, call(ids, count, out), SCE_KERNEL_ERROR_EINVAL, 22);
+        for (auto* bad : {static_cast<std::int32_t*>(nullptr), unmapped}) {
+            expect(__LINE__, call(bad, 2, out), SCE_KERNEL_ERROR_EFAULT, 14);
+            expect(__LINE__, call(ids, 2, bad), SCE_KERNEL_ERROR_EFAULT, 14);
+        }
+        expect(__LINE__, call(ids, 2, out), 0, preset);
+        Check(out[0] == SCE_KERNEL_ERROR_ESRCH && out[1] == SCE_KERNEL_ERROR_ESRCH);
+    }
+    char byte = 0;
+    KernelAioResult result{};
+    KernelAioRwRequest request{0, 1, &byte, &result, -1};
+    std::int32_t id = 0;
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 0, 1, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 1000, 1, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 1, -1, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 1, 0, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "completion-writes") == 0) { CheckCompletionWrites(); return 0; }
+    if (argc > 1 && std::strcmp(argv[1], "errno") == 0) { CheckErrno(); return 0; }
 #ifdef _WIN32
     if (argc > 1 && std::strcmp(argv[1], "bad-descriptors") == 0) {
         CheckBadPositionedDescriptors();
@@ -157,15 +298,14 @@ int main(int argc, char** argv) {
     Check(sceKernelAioSetParam(&accepted, 1, 1, 0, 0xffffffffu, 0x1000001) == 0 && accepted.splitSize == 0xffffffffu && accepted.splitChunkSize == 0x1000001);
     Check(sceKernelAioSetParam(&accepted, 1, 1, 1, 1, 0x20000) == 0 && accepted.splitSize == 1 && accepted.splitChunkSize == 0x20000);
     Check(sceKernelAioSetParam(&accepted, 1, 1, 1, 0x10001, 0x1000000) == 0 && accepted.splitSize == 0x10001);
-    bool nullThrew = false;
-    try { sceKernelAioSetParam(nullptr, 32, 32, 1, 0x100000, 0x100000); } catch (const std::invalid_argument&) { nullThrew = true; }
-    Check(nullThrew);
+    Check(Faults("sceKernelAioSetParam", [] { sceKernelAioSetParam(nullptr, 32, 32, 1, 0x100000, 0x100000); }));
     auto* const badParam = reinterpret_cast<KernelAioSchedulingParam*>(1);
     Check(sceKernelAioSetParam(badParam, 32, 32, 1, 0x100000, 0x100000) == SCE_KERNEL_ERROR_EFAULT);
     Check(sceKernelAioSetParam(badParam, -1, 32, 1, 0x100000, 0x100000) == SCE_KERNEL_ERROR_EINVAL);
     bool initializeThrew = false;
     try { sceKernelAioInitializeParam(badParam); } catch (const std::invalid_argument&) { initializeThrew = true; }
     Check(initializeThrew);
+    Check(Faults("sceKernelAioInitializeParam", [] { sceKernelAioInitializeParam(nullptr); }));
     Check(sceKernelAioInitializeImpl(schedulingParams.data(), static_cast<std::int32_t>(sizeof(schedulingParams))) == 0);
     std::array<KernelAioSchedulingParam, 4> initParam{};
     initParam.fill({7, 7, 7, 7, 7});

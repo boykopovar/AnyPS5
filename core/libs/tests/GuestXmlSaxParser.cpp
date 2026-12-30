@@ -73,6 +73,8 @@ struct Handler {
     int failOn = 0;
     int calls = 0;
     bool lookupNames = false;
+    const char* lastCharacters = nullptr;
+    std::size_t lastCharactersSize = 0;
 };
 
 std::string Text(const XmlString* string) {
@@ -110,6 +112,8 @@ int APS5_VABI OnStartElement(Handler* h, void* u, const XmlString* name, const X
 }
 
 int APS5_VABI OnCharacters(Handler* h, void* u, const XmlString* text) {
+    h->lastCharacters = text->buffer;
+    h->lastCharactersSize = text->size;
     return Record(h, u, "CH:" + Text(text));
 }
 
@@ -180,15 +184,6 @@ struct Fixture {
     }
 };
 
-bool Throws(Fixture& f, const char* text, bool last) {
-    try {
-        f.Parse(text, last);
-    } catch (const std::logic_error&) {
-        return true;
-    }
-    return false;
-}
-
 void TestLifecycle() {
     Fixture f;
     f.Mark();
@@ -205,6 +200,9 @@ void TestLifecycle() {
     _ZN3sce3Xml3Sax6Parser11setUserDataEPv(&parser, nullptr);
     _ZN3sce3Xml3Sax6Parser16setResolveEntityEb(&parser, true);
     _ZN3sce3Xml3Sax6Parser26setSkipIgnorableWhiteSpaceEb(&parser, false);
+    Handler earlyHandler{&g_handlerVtable};
+    Require(_ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&parser, &earlyHandler) == 0,
+            "setDocumentHandler before initialize returns without setting a result");
     _ZN3sce3Xml3Sax6ParserD2Ev(&parser);
     Require(f.allocator.log.empty(), "nothing is allocated before initialize");
 
@@ -305,26 +303,61 @@ void TestErrors() {
     Require(f.Parse("<a/>", true) == 0, "a parse after an abort starts a new document");
 }
 
-void TestUnmeasured() {
+void TestDoctypeEntitiesAndBoundaries() {
     Fixture f;
     f.Start();
-    Require(Throws(f, "<!DOCTYPE a><a/>", true), "a document type declaration");
+    Require(f.Parse("<!DOCTYPE a><a/>", true) == 0, "a document type declaration");
+    Require(f.Take() == "SD|N5: a>|SE:a|EE:a|ED|", "doctype node text");
+    Require(f.Parse("<!DOCTYPE a [<!ENTITY e \"v\">]><a/>", true) == 0, "doctype internal subset");
+    Require(f.Take() == "SD|N5: a [<!ENTITY e \"v\">]>|SE:a|EE:a|ED|", "doctype internal subset text");
+    Require(f.Parse("<a><!DOCTYPE b></a>", true) == static_cast<int>(0x8085000b), "doctype inside root fails");
     f.Take();
+
     Require(f.Parse("<a x=\"&amp;\">&amp; &lt;</a>", true) == 0, "references stay raw without the resolve-entity option");
     Require(f.Take() == "SD|SE:a,0=&amp;|CH:&amp; &lt;|EE:a|ED|", "raw references");
     Require(f.Parse("<a x=\"a<b\tc\"/>", true) == 0, "an attribute value is taken raw");
     Require(f.Take() == "SD|SE:a,0=a<b\tc|EE:a|ED|", "raw attribute value");
+
     _ZN3sce3Xml3Sax6Parser16setResolveEntityEb(&f.parser, true);
-    Require(Throws(f, "<a>&amp;</a>", true), "a reference with the resolve-entity option on");
-    Require(Throws(f, "<a x=\"&amp;\"/>", true), "a reference in an attribute with the resolve-entity option on");
+    Require(f.Parse("<a>&amp;&lt;&gt;&quot;&apos;</a>", true) == 0, "predefined entities resolve in text");
+    Require(f.Take() == "SD|SE:a|CH:&|CH:<|CH:>|CH:\"|CH:'|EE:a|ED|", "predefined entity text events");
+    Require(f.Parse("<a>&#65;&#x42;&#x20AC;</a>", true) == 0, "numeric entities resolve to UTF-8");
+    Require(f.Take() == "SD|SE:a|CH:A|CH:B|CH:\xE2\x82\xAC|EE:a|ED|", "numeric entity UTF-8 events");
+    Require(f.Parse("<a>&foo;</a>", true) == 0, "unknown named entity calls reference");
+    Require(f.Take() == "SD|SE:a|R5:foo|EE:a|ED|", "unknown named reference event");
+    Require(f.Parse("<a>&#x110000;</a>", true) == static_cast<int>(0x8085000b), "out-of-range numeric entity fails");
+    f.Take();
+    Require(f.Parse("<a x=\"&amp;&lt;&#65;&#x32;\"/>", true) == 0, "entities resolve in attribute values");
+    Require(f.Take() == "SD|SE:a,0=&<A2|EE:a|ED|", "decoded attribute value");
+    Require(f.Parse("<a>&a", false) == 0x00850001, "entity split across chunks waits for semicolon");
+    Require(f.Parse("mp;</a>", true) == 0, "entity split second chunk completes");
+    Require(f.Take() == "SD|SE:a|CH:&|EE:a|ED|", "split entity events");
+
     _ZN3sce3Xml3Sax6Parser16setResolveEntityEb(&f.parser, false);
-    Require(Throws(f, "<a>text", false), "character data cut by the chunk end");
-    Require(Throws(f, "<a", false), "a start tag cut by the chunk end");
-    Require(Throws(f, "<!-- x", false), "a comment cut by the chunk end");
-    Require(Throws(f, "text<a/>", true), "character data before the document element");
-    Require(Throws(f, "<a/><b/>", true), "an element after the document element");
-    Require(Throws(f, "</a>", true), "an end tag outside the document element");
-    Require(Throws(f, "<a x=\"1\"y=\"2\"/>", true), "attributes not separated by white space");
+    Require(f.Parse("<a>te", false) == 0x00850001, "character data cut by chunk end");
+    Require(f.Parse("xt</a>", true) == 0, "character data resumes");
+    Require(f.Take() == "SD|SE:a|CH:te|CH:xt|EE:a|ED|", "chunked character data events");
+    Require(f.Parse("<a x=\"1", false) == 0x00850001, "start tag cut across chunks");
+    Require(f.Parse("\"/>", true) == 0, "start tag resumes");
+    Require(f.Take() == "SD|SE:a,0=1|EE:a|ED|", "chunked start tag events");
+    Require(f.Parse("<a><!-- x", false) == 0x00850001, "comment cut across chunks");
+    Require(f.Parse(" --></a>", true) == 0, "comment resumes");
+    Require(f.Take() == "SD|SE:a|N11: x -->|EE:a|ED|", "chunked comment events");
+    Require(f.Parse("<ab></a", false) == 0x00850001, "end tag cut across chunks");
+    Require(f.Parse("b>", true) == 0, "end tag resumes");
+    Require(f.Take() == "SD|SE:ab|EE:ab|ED|", "chunked end tag events");
+
+    Require(f.Parse("text<a/>", true) == static_cast<int>(0x8085000b), "character data before root");
+    Require(f.Take() == "SD|ERR:8085000b|", "character data before root reported");
+    Require(f.Parse("<a/><b/>", true) == static_cast<int>(0x8085000b), "element after root");
+    f.Take();
+    Require(f.Parse("</a>", true) == static_cast<int>(0x8085000b), "end tag outside root");
+    f.Take();
+    Require(f.Parse("<![CDATA[x]]><a/>", true) == static_cast<int>(0x8085000b), "CDATA outside root");
+    f.Take();
+    Require(f.Parse("<a x=\"1\"y=\"2\"/>", true) == static_cast<int>(0x8085000e), "unseparated attributes");
+    f.Take();
+    Require(f.Parse("<>", true) == static_cast<int>(0x8085000e), "empty element name");
     f.Take();
 }
 
@@ -344,6 +377,22 @@ void TestTagErrors() {
     f.Take();
 }
 
+void TestBufferOwnershipAndUnsetHandler() {
+    Fixture f;
+    Require(_ZN3sce3Xml3Sax6Parser10initializeEPKNS0_11InitializerE(&f.parser, &f.initializer) == 0, "initialize parser without handler");
+    const XmlString unreadable{reinterpret_cast<const char*>(std::uintptr_t{0x10}), 4};
+    Require(_ZN3sce3Xml3Sax6Parser5parseEPKNS0_6StringEb(&f.parser, &unreadable, true) == static_cast<int>(0x80850016),
+            "parse without a handler returns ErrorHandlerNotSet before reading the buffer");
+    Require(_ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&f.parser, &f.handler) == 0, "set handler for characters pointer check");
+    const char xml[] = "<a>hello</a>";
+    const std::size_t xmlSize = sizeof(xml) - 1;
+    const XmlString input{xml, xmlSize};
+    Require(_ZN3sce3Xml3Sax6Parser5parseEPKNS0_6StringEb(&f.parser, &input, true) == 0, "parse for characters pointer check");
+    Require(f.handler.lastCharacters != nullptr && f.handler.lastCharactersSize == 5 &&
+            f.handler.lastCharacters >= xml && f.handler.lastCharacters + f.handler.lastCharactersSize <= xml + xmlSize,
+            "characters callback receives a slice inside the caller buffer");
+}
+
 }
 
 int main() {
@@ -353,8 +402,9 @@ int main() {
     TestAttributeLookup();
     TestStreaming();
     TestErrors();
-    TestUnmeasured();
+    TestDoctypeEntitiesAndBoundaries();
     TestTagErrors();
+    TestBufferOwnershipAndUnsetHandler();
     std::puts("ok");
     return 0;
 }

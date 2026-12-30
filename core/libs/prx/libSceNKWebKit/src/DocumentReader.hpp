@@ -1,0 +1,31 @@
+#pragma once
+
+#include "prx/libSceNKWebKit/src/DocumentAbi.hpp"
+#include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
+#include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
+#include "prx/libSceNKWebKit/src/DomTree.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace NKWebKit {
+
+struct DocumentSource {
+    std::vector<std::uint8_t> bytes;
+    std::u16string encoding;
+    WebCoreAbi::OwnedUrl url;
+    bool isMarkup = false;
+};
+
+struct LoadedDocument {
+    DecodedDocument decoded;
+    Dom::Ref<Dom::Document> document;
+    std::optional<std::u16string> title;
+};
+
+LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, const std::string& caller);
+void RequireEncoding(const DecodedDocument& decoded, const DocumentSettings& settings, const std::string& caller);
+
+}  // namespace NKWebKit

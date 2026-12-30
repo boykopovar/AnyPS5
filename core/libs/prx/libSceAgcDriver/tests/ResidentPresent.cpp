@@ -80,6 +80,11 @@ void sliceTests() {
     Require(!ResidentPresentSlice(image, 2 * slice, 2, image, 2 * slice), "a display buffer the size of two slices has a slice");
     Require(!ResidentPresentSlice(image, 2 * slice, 2, image, slice / 2), "a display buffer of half a slice has a slice");
     Require(!ResidentPresentSlice(image, 2 * slice + 1, 2, image, slice), "an image whose bytes do not divide into its slices has a slice");
+    constexpr std::uint64_t tall = 0x870000ull;
+    constexpr std::uint64_t display = 0x7f8000ull;
+    Require(ResidentPresentSlice(image, tall, 1, image, display) == 0u, "a 1080-row display buffer at the start of a 1152-row image is not its slice 0");
+    Require(!ResidentPresentSlice(image, tall, 1, image + 0x10000, display), "a display buffer inside a taller image but past its start has a slice");
+    Require(!ResidentPresentSlice(image, display, 1, image, tall), "a display buffer larger than a one-slice image has a slice");
     Require(!ResidentPresentSlice(image, 0, 0, image, slice) && !ResidentPresentSlice(image, slice, 1, image, 0), "an empty image or display buffer has a slice");
 }
 
@@ -191,10 +196,8 @@ void conversionTest(const Context& context, std::uint64_t pixelFormat, VkFormat 
         barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
         transfer.Detile(commands, redLow, tenBit, halfFloat, pqWhiteNits);
         readback(commands, fromGuest);
-        if (!pq) {
-            transfer.DetileImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, width, height, ColorTileMode::RenderTarget, redLow, tenBit, halfFloat, layer);
-            readback(commands, fromImage);
-        }
+        transfer.DetileImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, width, height, ColorTileMode::RenderTarget, redLow, tenBit, halfFloat, layer, pqWhiteNits);
+        readback(commands, fromImage);
         batch.SubmitAndWait();
     }
     const auto name = std::string(halfFloat ? "16-bit float " : pq ? "PQ " : tenBit ? "10-bit " : "8-bit ") + (redLow ? "red-low" : "blue-low") + " display from layer " + std::to_string(layer) + " of VkFormat " + std::to_string(static_cast<int>(format));
@@ -202,7 +205,7 @@ void conversionTest(const Context& context, std::uint64_t pixelFormat, VkFormat 
         return std::equal(expected.begin(), expected.end(), actual.begin(), [&](std::byte want, std::byte got) { return std::abs(std::to_integer<int>(want) - std::to_integer<int>(got)) <= (pq ? 1 : 0); });
     };
     Require(matches(fromGuest.Bytes()), "the GPU detile differs from the CPU decode: " + name);
-    Require(pq || matches(fromImage.Bytes()), "the resident image presents other pixels than guest memory: " + name);
+    Require(matches(fromImage.Bytes()), "the resident image presents other pixels than guest memory: " + name);
 }
 
 }

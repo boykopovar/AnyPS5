@@ -36,6 +36,11 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void Idle(std::chrono::microseconds length) {
+    const auto until = std::chrono::steady_clock::now() + length;
+    while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
+}
+
 alignas(256) std::array<std::uint32_t, 15> SpinCode{0xf4080200u, 0xfa000000u, 0xbe840381u, 0x9304ff04u, 0x0019660du, 0x8004ff04u, 0x3c6ef35fu, 0x80828102u, 0xbf078002u, 0xbf85fff9u, 0xbf8cc07fu, 0x7e000204u, 0xe0700000u, 0x80020000u, 0xbf810000u};
 
 constexpr std::uint32_t SpinIterations = 1u << 20u;
@@ -43,6 +48,9 @@ constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t FlagBytes = 2 * BlockBytes;
 constexpr std::uint32_t Waits = 16;
 constexpr std::uint32_t MaxAttempts = 12;
+constexpr std::uint32_t MaxWakeAttempts = 60;
+constexpr std::uint32_t WantedWakes = 10;
+constexpr std::chrono::milliseconds WakeAttemptGap{100};
 
 struct Slot {
     alignas(256) std::array<std::uint32_t, 4> spinOutput{};
@@ -240,14 +248,17 @@ void CpuLabelWake(Slot& slot) {
     };
     Require(submit(1) == 0, "CPU label wake warmup submit failed");
     AgcDriverWaitIdle_nid_postfix();
-    bool woke = false;
-    for (std::uint32_t attempt = 0; attempt < 20 && !woke; ++attempt) {
+    bool woke = true;
+    std::uint32_t landedInTime = 0;
+    std::uint32_t wakes = 0;
+    for (std::uint32_t attempt = 0; attempt < MaxWakeAttempts && wakes < WantedWakes; ++attempt) {
+        if (!woke) std::this_thread::sleep_for(WakeAttemptGap);
         const auto value = 1000 + attempt;
         std::atomic<bool> ready{false};
         int result = -1;
         std::jthread worker([&] {
             while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            Idle(std::chrono::microseconds(100));
             result = submit(value);
         });
         KernelNoteGpuSubmit_nid_no_patch();
@@ -259,10 +270,13 @@ void CpuLabelWake(Slot& slot) {
         worker.join();
         AgcDriverWaitIdle_nid_postfix();
         Require(result == 0 && slot.done == value, "the CPU label did not reach guest memory");
+        landedInTime += landed ? 1u : 0u;
         woke = landed && elapsed < std::chrono::microseconds(900);
+        wakes += woke ? 1u : 0u;
     }
-    Require(woke, "a completed CPU label did not wake the guest short sleep");
-    std::cout << "CPU label wakes the guest only after its bytes landed\n";
+    const auto counts = std::to_string(wakes) + " early wakes, the label was in memory at the end of " + std::to_string(landedInTime) + " sleeps";
+    Require(wakes != 0 && landedInTime - wakes <= wakes, "completed CPU labels did not wake the guest short sleep: " + counts);
+    std::cout << "CPU label wakes the guest only after its bytes landed: " << counts << '\n';
 }
 
 }

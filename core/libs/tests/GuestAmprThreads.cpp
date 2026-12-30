@@ -1,6 +1,8 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
@@ -133,6 +135,25 @@ static void TestThreadJoin() {
     Require(_Thrd_join_nid_postfix(Start(ReturnArgument, reinterpret_cast<void*>(std::intptr_t{0x100000003})), &code) == ThrdSuccess);
     Require(code == 3);
     Require(_Thrd_join_nid_postfix(Start(ReturnArgument, nullptr), nullptr) == ThrdSuccess);
+    auto* const unwritableCode = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    static int joinHostWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        ++joinHostWrites;
+        errno = 99;
+    });
+    const auto pending = Start(ReturnArgument, reinterpret_cast<void*>(std::intptr_t{11}));
+    joinHostWrites = 0;
+    errno = 71;
+    Require(_Thrd_join_nid_postfix(pending, unwritableCode) == ThrdError && joinHostWrites > 0 && errno == 71);
+    code = 0;
+    Require(_Thrd_join_nid_postfix(pending, &code) == ThrdSuccess && code == 11);
+    const auto pendingV2 = Start(ReturnArgument, reinterpret_cast<void*>(std::intptr_t{12}));
+    joinHostWrites = 0;
+    errno = 71;
+    Require(_ZNSt8__sce_v210_Thrd_joinEP7pthreadPi_nid_postfix(pendingV2, unwritableCode) == ThrdError && joinHostWrites > 0 && errno == 71);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    code = 0;
+    Require(_ZNSt8__sce_v210_Thrd_joinEP7pthreadPi_nid_postfix(pendingV2, &code) == ThrdSuccess && code == 12);
 
     static std::atomic<bool> release{false};
     const auto detached = Start(WaitForRelease, &release);
@@ -338,13 +359,14 @@ static void TestConditionSignal() {
 
     RequireThrows<std::invalid_argument>([] { _Cnd_signal_nid_postfix(nullptr); });
     void* empty = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&empty); });
+    Require(_Cnd_signal_nid_postfix(&empty) == ThrdSuccess);
+    _Cnd_destroy_nid_postfix(&empty);
     RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&context.mutex); });
-    RequireThrows<std::invalid_argument>([] { _Cnd_init_with_name_nid_postfix(nullptr, "AmprSignal"); });
+    RequireThrows<GuestFaultError>([] { _Cnd_init_with_name_nid_postfix(nullptr, "AmprSignal"); });
     _Cnd_destroy_nid_postfix(&context.condition);
 
-    Require(context.condition == nullptr);
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&context.condition); });
+    Require(context.condition == reinterpret_cast<void*>(std::uintptr_t{1}));
+    Require(_Cnd_signal_nid_postfix(&context.condition) == ThrdSuccess);
 
     void* unnamed = nullptr;
     Require(_Cnd_init_with_name_nid_postfix(&unnamed, nullptr) == ThrdSuccess && unnamed != nullptr);
@@ -355,6 +377,7 @@ static void TestConditionSignal() {
     void* limited = nullptr;
     Require(_Cnd_init_with_name_nid_postfix(&limited, longestName.c_str()) == ThrdSuccess && limited != nullptr);
     _Cnd_destroy_nid_postfix(&limited);
+    limited = nullptr;
     errno = 0;
     Require(_Cnd_init_with_name_nid_postfix(&limited, tooLongName.c_str()) == ThrdError && errno == 63 && limited == nullptr);
     Require(_Cnd_init_with_name_nid_postfix(&limited, "") == ThrdSuccess && limited != nullptr);
@@ -415,7 +438,7 @@ static void TestPadLaunch() {
     Require(order.load() == 1);
     _ZNSt4_PadD2Ev_nid_postfix(&pad);
 
-    Require(!pad.condition && !pad.mutex);
+    Require(pad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && !pad.mutex);
     Require(order.load() == 1);
     destroyed = true;
     int code = -1;
@@ -565,7 +588,7 @@ static void TestPadErrors() {
     Require(pad.condition && pad.mutex);
     _ZNSt4_PadD2Ev_nid_postfix(&pad);
 
-    Require(!pad.condition && !pad.mutex);
+    Require(pad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && !pad.mutex);
     Require(Throws<std::invalid_argument>([&] { _ZNSt4_PadD2Ev_nid_postfix(&pad); }));
 }
 

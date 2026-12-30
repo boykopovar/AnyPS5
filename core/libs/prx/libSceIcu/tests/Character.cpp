@@ -1,4 +1,13 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -122,11 +131,71 @@ void IsoComment() {
 #endif
 }
 
+std::uintptr_t g_expectedStatusAddress = 0;
+std::size_t g_expectedStatusBytes = 0;
+std::size_t g_statusHostWriteHits = 0;
+
+void IsoCommentHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedStatusAddress && bytes == g_expectedStatusBytes) ++g_statusHostWriteHits;
+    errno = EIO;
+}
+
+void IsoCommentHostWriteGuard() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(mapping != nullptr);
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+#endif
+    auto* base = static_cast<char*>(mapping);
+    auto* status = reinterpret_cast<std::int32_t*>(base);
+    auto* destination = base + 64;
+    *status = -124;
+    g_expectedStatusAddress = reinterpret_cast<std::uintptr_t>(status);
+    g_expectedStatusBytes = sizeof(*status);
+    g_statusHostWriteHits = 0;
+    auto* invalidDestination = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x10));
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&IsoCommentHostWriteHook);
+    errno = EDOM;
+    bool threw = false;
+    try {
+        u_getISOComment_nid_postfix(0x41, invalidDestination, 2, status);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    const int savedErrno = errno;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(threw && savedErrno == EDOM);
+    Require(g_statusHostWriteHits == 1);
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            *status = 0;
+            destination[0] = 'x';
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            Require(u_getISOComment_nid_postfix(0x41, destination, 0, status) == 0 && *status == -124 && destination[0] == 'x');
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+    }
+    Require(munmap(mapping, pageSize) == 0);
+#else
+    VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+}
+
 }
 
 int main() {
     IsoControl();
     ForDigit();
     IsoComment();
+    IsoCommentHostWriteGuard();
     std::puts("ICU character tests passed");
 }

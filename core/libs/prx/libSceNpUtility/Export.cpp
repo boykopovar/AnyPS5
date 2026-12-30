@@ -8,8 +8,8 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -60,14 +60,124 @@ static constexpr std::size_t MAX_APP_LAUNCH_LINK_REQUESTS = 0x1000;
 static constexpr std::uint32_t MAX_APP_LAUNCH_LINK_REQUEST_ID = 0x7FFFFFFF;
 static constexpr std::size_t MAX_SERVICE_CHECKER_REQUESTS = 0x1000;
 static constexpr std::uint32_t MAX_SERVICE_CHECKER_REQUEST_ID = 0x7FFFFFFF;
-static constexpr int WORD_FILTER_TITLE_CTX_ID_OFFSET = 0x01000000;
+static constexpr int LOOKUP_TITLE_CTX_ID_BASE = 0x40000000;
+static constexpr int LOOKUP_REQUEST_ID_BASE = 0x20000000;
+static constexpr int WORD_FILTER_TITLE_CTX_ID_OFFSET = 0x04000000;
 static constexpr int WORD_FILTER_REQUEST_ID_OFFSET = 0x02000000;
+static constexpr std::uint32_t LOOKUP_ID_MASK = 0xF0000000u;
+static constexpr std::uint32_t WORD_FILTER_ID_MASK = 0xFF000000u;
 static constexpr std::size_t WORD_FILTER_COMMENT_MAX_LENGTH = 0x400;
 static constexpr std::uint64_t ASYNC_REQUEST_PARAMETER_SIZE = 0x18;
 static constexpr std::uint32_t RESOLVE_TIMEOUT_MIN = 1000000;
 static constexpr std::uint32_t TRANSFER_TIMEOUT_MIN = 10000000;
 
 namespace {
+class FlatIntSet {
+public:
+    std::size_t size() const noexcept { return count; }
+    bool empty() const noexcept { return count == 0; }
+
+    bool contains(std::int32_t key) const noexcept {
+        if (slots.empty() || key == 0) return false;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const std::int32_t cur = slots[index];
+            if (cur == key) return true;
+            if (cur == 0) return false;
+            index = (index + 1) & mask;
+        }
+    }
+
+    bool insert(std::int32_t key) {
+        if (key == 0) return false;
+        if ((count + 1) * 10 >= slots.size() * 7) Reserve(slots.empty() ? 64 : slots.size() * 2);
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const std::int32_t cur = slots[index];
+            if (cur == key) return false;
+            if (cur == 0) {
+                slots[index] = key;
+                ++count;
+                return true;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    bool erase(std::int32_t key) noexcept {
+        if (slots.empty() || key == 0) return false;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const std::int32_t cur = slots[index];
+            if (cur == 0) return false;
+            if (cur == key) break;
+            index = (index + 1) & mask;
+        }
+        --count;
+        std::size_t hole = index;
+        for (;;) {
+            index = (index + 1) & mask;
+            const std::int32_t nextKey = slots[index];
+            if (nextKey == 0) {
+                slots[hole] = 0;
+                return true;
+            }
+            const std::size_t ideal = Hash(nextKey) & mask;
+            if (((hole - ideal) & mask) < ((index - ideal) & mask)) {
+                slots[hole] = nextKey;
+                hole = index;
+            }
+        }
+    }
+
+    void clear() noexcept {
+        std::fill(slots.begin(), slots.end(), 0);
+        count = 0;
+    }
+
+private:
+    static std::size_t Hash(std::int32_t key) noexcept {
+        std::uint32_t x = static_cast<std::uint32_t>(key);
+        x ^= x >> 16;
+        x *= 0x85ebca6bu;
+        x ^= x >> 13;
+        x *= 0xc2b2ae35u;
+        x ^= x >> 16;
+        return static_cast<std::size_t>(x);
+    }
+
+    void Reserve(std::size_t capacity) {
+        std::vector<std::int32_t> grown(capacity, 0);
+        const std::size_t mask = capacity - 1;
+        for (const std::int32_t key : slots) {
+            if (key == 0) continue;
+            std::size_t index = Hash(key) & mask;
+            while (grown[index] != 0) index = (index + 1) & mask;
+            grown[index] = key;
+        }
+        slots = std::move(grown);
+    }
+
+    std::vector<std::int32_t> slots;
+    std::size_t count = 0;
+};
+
+struct Timeout {
+    int resolveRetry = 0;
+    std::uint32_t resolveTimeout = 0;
+    std::uint32_t connTimeout = 0;
+    std::uint32_t sendTimeout = 0;
+    std::uint32_t recvTimeout = 0;
+};
+
+struct TitleContext {
+    int id = 0;
+    Timeout timeout;
+};
+
 struct Request {
     int titleCtxId = 0;
     bool async = false;
@@ -75,21 +185,83 @@ struct Request {
     bool aborted = false;
     bool finished = false;
     int result = 0;
+    Timeout timeout;
 };
 
 struct Service {
     Service(int firstTitleContext, int firstRequest) : nextTitleContext(firstTitleContext), nextRequest(firstRequest) {}
     std::mutex mutex;
     std::condition_variable finished;
-    std::unordered_set<int> titleContexts;
-    std::unordered_map<int, Request> requests;
+    std::vector<TitleContext> titleContexts;
+    std::vector<std::pair<int, Request>> requests;
     int nextTitleContext;
     int nextRequest;
 };
 
-Service lookup(1, 1);
+Request* FindRequest(std::vector<std::pair<int, Request>>& requests, int reqId) {
+    for (auto& entry : requests) {
+        if (entry.first == reqId) return &entry.second;
+    }
+    return nullptr;
+}
+
+TitleContext* FindTitleContext(std::vector<TitleContext>& titleContexts, int titleCtxId) {
+    for (auto& titleContext : titleContexts) {
+        if (titleContext.id == titleCtxId) return &titleContext;
+    }
+    return nullptr;
+}
+
+bool ContainsTitleContext(const std::vector<TitleContext>& titleContexts, int titleCtxId) {
+    for (const auto& titleContext : titleContexts) {
+        if (titleContext.id == titleCtxId) return true;
+    }
+    return false;
+}
+
+bool EraseTitleContext(std::vector<TitleContext>& titleContexts, int titleCtxId) {
+    for (std::size_t i = 0; i < titleContexts.size(); ++i) {
+        if (titleContexts[i].id == titleCtxId) {
+            titleContexts[i] = titleContexts.back();
+            titleContexts.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EraseRequest(std::vector<std::pair<int, Request>>& requests, int reqId) {
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (requests[i].first == reqId) {
+            requests[i] = requests.back();
+            requests.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+
+Service lookup(LOOKUP_TITLE_CTX_ID_BASE + 1, LOOKUP_REQUEST_ID_BASE + 1);
 Service lookupNet(1, 1);
 Service wordFilter(WORD_FILTER_TITLE_CTX_ID_OFFSET + 1, WORD_FILTER_REQUEST_ID_OFFSET + 1);
+
+Service* ObjectServiceById(int id) {
+    const auto bits = static_cast<std::uint32_t>(id);
+    if ((bits & LOOKUP_ID_MASK) == static_cast<std::uint32_t>(LOOKUP_REQUEST_ID_BASE) ||
+        (bits & LOOKUP_ID_MASK) == static_cast<std::uint32_t>(LOOKUP_TITLE_CTX_ID_BASE))
+        return &lookup;
+    if ((bits & WORD_FILTER_ID_MASK) == static_cast<std::uint32_t>(WORD_FILTER_REQUEST_ID_OFFSET) ||
+        (bits & WORD_FILTER_ID_MASK) == static_cast<std::uint32_t>(WORD_FILTER_TITLE_CTX_ID_OFFSET))
+        return &wordFilter;
+    return nullptr;
+}
+
+Service* RequestServiceById(int id) {
+    const auto bits = static_cast<std::uint32_t>(id);
+    if ((bits & LOOKUP_ID_MASK) == static_cast<std::uint32_t>(LOOKUP_REQUEST_ID_BASE)) return &lookup;
+    if ((bits & WORD_FILTER_ID_MASK) == static_cast<std::uint32_t>(WORD_FILTER_REQUEST_ID_OFFSET)) return &wordFilter;
+    return nullptr;
+}
 
 std::mutex lookupNetStateMutex;
 bool lookupNetInitialized = false;
@@ -109,7 +281,7 @@ void LookupNetReset() {
 struct ServiceChecker2 {
     std::mutex mutex;
     bool initialized = false;
-    std::unordered_set<int> requests;
+    FlatIntSet requests;
     std::uint32_t nextRequest = 1;
 };
 ServiceChecker2 serviceChecker2;
@@ -117,7 +289,7 @@ ServiceChecker2 serviceChecker2;
 struct FamilyState {
     std::mutex mutex;
     bool initialized = false;
-    std::unordered_set<int> requests;
+    FlatIntSet requests;
     std::uint32_t nextRequest = 1;
     std::int32_t currentRequest = 0;
 };
@@ -136,7 +308,7 @@ bool CopyOutPreservingErrno(void* dst, const void* src, std::size_t size) {
     return copied;
 }
 
-int AllocateRequestId(std::unordered_set<int>& requests, std::uint32_t& nextRequest, std::size_t maxRequests, std::uint32_t maxRequestId, std::int32_t* requestId, int invalidArgument) {
+int AllocateRequestId(FlatIntSet& requests, std::uint32_t& nextRequest, std::size_t maxRequests, std::uint32_t maxRequestId, std::int32_t* requestId, int invalidArgument) {
     if (requests.size() >= maxRequests) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_OBJECTS;
     std::uint32_t id = nextRequest;
     while (requests.contains(static_cast<int>(id))) id = id >= maxRequestId ? 1 : id + 1;
@@ -196,14 +368,14 @@ FamilyState appLaunchLink2;
 struct ServiceChecker1 {
     std::mutex mutex;
     bool initialized = false;
-    std::unordered_set<int> requests;
+    FlatIntSet requests;
     std::uint32_t nextRequest = 1;
 };
 ServiceChecker1 serviceChecker1;
 
 struct TitleMetadataState {
     std::mutex mutex;
-    std::unordered_set<std::int32_t> requests;
+    FlatIntSet requests;
     std::uint32_t nextRequest = 1;
 };
 TitleMetadataState titleMetadata;
@@ -212,7 +384,7 @@ int AddTitleContext(Service& service) {
     std::lock_guard lock(service.mutex);
     if (service.titleContexts.size() >= MAX_TITLE_CONTEXTS) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_OBJECTS;
     const int titleCtxId = service.nextTitleContext++;
-    service.titleContexts.insert(titleCtxId);
+    service.titleContexts.push_back(TitleContext{titleCtxId});
     return titleCtxId;
 }
 
@@ -223,7 +395,7 @@ int CreateTitleContext(Service& service, const void* selfNpId) {
 
 int DeleteTitleContext(Service& service, int titleCtxId) {
     std::lock_guard lock(service.mutex);
-    if (!service.titleContexts.erase(titleCtxId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (!EraseTitleContext(service.titleContexts, titleCtxId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
     std::erase_if(service.requests, [titleCtxId](const auto& entry) { return entry.second.titleCtxId == titleCtxId; });
     service.finished.notify_all();
     return 0;
@@ -231,41 +403,51 @@ int DeleteTitleContext(Service& service, int titleCtxId) {
 
 int CreateRequest(Service& service, int titleCtxId, bool async) {
     std::lock_guard lock(service.mutex);
-    if (!service.titleContexts.contains(titleCtxId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (!ContainsTitleContext(service.titleContexts, titleCtxId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
     if (service.requests.size() >= MAX_REQUESTS) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_OBJECTS;
     const int reqId = service.nextRequest++;
-    service.requests.emplace(reqId, Request{titleCtxId, async});
+    service.requests.emplace_back(reqId, Request{titleCtxId, async});
     return reqId;
+}
+
+int CreateAsyncRequest(Service& service, int titleCtxId, const std::uint64_t* param) {
+    if (!param) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    std::uint64_t buffer[ASYNC_REQUEST_PARAMETER_SIZE / sizeof(std::uint64_t)] = {};
+    static_assert(sizeof(buffer) == ASYNC_REQUEST_PARAMETER_SIZE);
+    if (!CopyInPreservingErrno(buffer, param, sizeof(buffer)) || buffer[0] != ASYNC_REQUEST_PARAMETER_SIZE) {
+        return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    }
+    return CreateRequest(service, titleCtxId, true);
 }
 
 int DeleteRequest(Service& service, int reqId) {
     std::lock_guard lock(service.mutex);
-    if (!service.requests.erase(reqId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (!EraseRequest(service.requests, reqId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
     service.finished.notify_all();
     return 0;
 }
 
 int StartOffline(Service& service, int reqId) {
     std::lock_guard lock(service.mutex);
-    const auto request = service.requests.find(reqId);
-    if (request == service.requests.end()) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-    if (request->second.aborted) return SCE_NP_COMMUNITY_ERROR_ABORTED;
-    if (request->second.used) return SCE_NP_COMMUNITY_ERROR_INVALID_TYPE;
-    request->second.used = true;
-    request->second.finished = true;
-    request->second.result = SCE_NP_ERROR_SIGNED_OUT;
+    auto* request = FindRequest(service.requests, reqId);
+    if (request == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (request->aborted) return SCE_NP_COMMUNITY_ERROR_ABORTED;
+    if (request->used) return SCE_NP_COMMUNITY_ERROR_INVALID_TYPE;
+    request->used = true;
+    request->finished = true;
+    request->result = SCE_NP_ERROR_SIGNED_OUT;
     service.finished.notify_all();
-    return request->second.async ? 0 : SCE_NP_ERROR_SIGNED_OUT;
+    return request->async ? 0 : SCE_NP_ERROR_SIGNED_OUT;
 }
 
 int AbortRequest(Service& service, int reqId) {
     std::lock_guard lock(service.mutex);
-    const auto request = service.requests.find(reqId);
-    if (request == service.requests.end()) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-    request->second.aborted = true;
-    if (!request->second.finished) {
-        request->second.finished = true;
-        request->second.result = SCE_NP_COMMUNITY_ERROR_ABORTED;
+    auto* request = FindRequest(service.requests, reqId);
+    if (request == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    request->aborted = true;
+    if (!request->finished) {
+        request->finished = true;
+        request->result = SCE_NP_COMMUNITY_ERROR_ABORTED;
         service.finished.notify_all();
     }
     return 0;
@@ -281,26 +463,26 @@ bool CopyOutInt(int* dst, int value) {
 int PollAsync(Service& service, int reqId, int* result, int synchronousError) {
     if (!result) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     std::lock_guard lock(service.mutex);
-    const auto request = service.requests.find(reqId);
-    if (request == service.requests.end()) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-    if (!request->second.async) return synchronousError;
-    if (!request->second.finished) return POLL_RUNNING;
-    if (!CopyOutInt(result, request->second.result)) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    const auto* request = FindRequest(service.requests, reqId);
+    if (request == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (!request->async) return synchronousError;
+    if (!request->finished) return POLL_RUNNING;
+    if (!CopyOutInt(result, request->result)) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     return POLL_FINISHED;
 }
 
 int WaitAsync(Service& service, int reqId, int* result, int synchronousError) {
     if (!result) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     std::unique_lock lock(service.mutex);
-    auto request = service.requests.find(reqId);
-    if (request == service.requests.end()) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-    if (!request->second.async) return synchronousError;
+    auto* request = FindRequest(service.requests, reqId);
+    if (request == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (!request->async) return synchronousError;
     service.finished.wait(lock, [&] {
-        request = service.requests.find(reqId);
-        return request == service.requests.end() || request->second.finished;
+        request = FindRequest(service.requests, reqId);
+        return request == nullptr || request->finished;
     });
-    if (request == service.requests.end()) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-    if (!CopyOutInt(result, request->second.result)) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    if (request == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    if (!CopyOutInt(result, request->result)) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -308,13 +490,58 @@ bool ValidTimeout(std::uint32_t timeout, std::uint32_t minimum) {
     return timeout == 0 || timeout >= minimum;
 }
 
-int SetTimeout(Service& service, int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
+int CheckTimeoutArguments(int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
     if (resolveRetry < 0 || !ValidTimeout(resolveTimeout, RESOLVE_TIMEOUT_MIN) || !ValidTimeout(connTimeout, TRANSFER_TIMEOUT_MIN) ||
         !ValidTimeout(sendTimeout, TRANSFER_TIMEOUT_MIN) || !ValidTimeout(recvTimeout, TRANSFER_TIMEOUT_MIN))
         return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
     if (resolveRetry == 0 && resolveTimeout == 0 && connTimeout == 0 && sendTimeout == 0 && recvTimeout == 0) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    return 0;
+}
+
+int StoreTimeout(Service& service, int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
     std::lock_guard lock(service.mutex);
-    return service.titleContexts.contains(id) || service.requests.contains(id) ? 0 : SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    const Timeout timeout{resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout};
+    if (auto* titleContext = FindTitleContext(service.titleContexts, id)) {
+        titleContext->timeout = timeout;
+        return 0;
+    }
+    if (auto* request = FindRequest(service.requests, id)) {
+        request->timeout = timeout;
+        return 0;
+    }
+    return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+}
+
+int SetTimeout(Service& service, int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
+    if (const int error = CheckTimeoutArguments(resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout)) return error;
+    return StoreTimeout(service, id, resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout);
+}
+
+int SetTimeoutById(int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
+    if (const int error = CheckTimeoutArguments(resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout)) return error;
+    Service* service = ObjectServiceById(id);
+    if (service == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    return StoreTimeout(*service, id, resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout);
+}
+
+int AbortRequestById(int reqId) {
+    Service* service = RequestServiceById(reqId);
+    if (service == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    return AbortRequest(*service, reqId);
+}
+
+int PollAsyncById(int reqId, int* result, int synchronousError) {
+    if (!result) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    Service* service = RequestServiceById(reqId);
+    if (service == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    return PollAsync(*service, reqId, result, synchronousError);
+}
+
+int WaitAsyncById(int reqId, int* result, int synchronousError) {
+    if (!result) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    Service* service = RequestServiceById(reqId);
+    if (service == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    return WaitAsync(*service, reqId, result, synchronousError);
 }
 
 int CheckComment(const char* comment) {
@@ -622,8 +849,7 @@ int APS5_VABI sceNpLookupNetTerm(void) {
 int APS5_VABI sceNpServiceChecker2IntAbortRequest(int requestId) {
     std::lock_guard lock(serviceChecker2.mutex);
     if (!serviceChecker2.initialized) return SCE_NP_SERVICE_CHECKER2_ERROR_NOT_INITIALIZED;
-    if (!serviceChecker2.requests.contains(requestId)) return SCE_NP_SERVICE_CHECKER2_ERROR_REQUEST_NOT_FOUND;
-    serviceChecker2.requests.erase(requestId);
+    if (!serviceChecker2.requests.erase(requestId)) return SCE_NP_SERVICE_CHECKER2_ERROR_REQUEST_NOT_FOUND;
     return 0;
 }
 int APS5_VABI sceNpServiceChecker2IntCreateRequest(int* requestId) {
@@ -799,17 +1025,11 @@ int APS5_VABI sceNpBandwidthTestInitStart() {
 }
 
 int APS5_VABI sceNpLookupAbortRequest(int reqId) {
-    return AbortRequest(lookup, reqId);
+    return AbortRequestById(reqId);
 }
 
 int APS5_VABI sceNpLookupCreateAsyncRequest(int titleCtxId, const std::uint64_t* param) {
-    if (!param) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-    std::uint64_t value = 0;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&value, param, sizeof(value));
-    errno = savedErrno;
-    if (!copied || value != ASYNC_REQUEST_PARAMETER_SIZE) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-    return CreateRequest(lookup, titleCtxId, true);
+    return CreateAsyncRequest(lookup, titleCtxId, param);
 }
 
 int APS5_VABI sceNpLookupCreateRequest(int titleCtxId) {
@@ -835,19 +1055,19 @@ int APS5_VABI sceNpLookupNpId(int reqId, const NpOnlineId* onlineId, void* npId,
 }
 
 int APS5_VABI sceNpLookupPollAsync(int reqId, int* result) {
-    return PollAsync(lookup, reqId, result, SCE_NP_LOOKUP_ERROR_SYNCHRONOUS_REQUEST);
+    return PollAsyncById(reqId, result, SCE_NP_LOOKUP_ERROR_SYNCHRONOUS_REQUEST);
 }
 
 int APS5_VABI sceNpLookupSetTimeout(int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
-    return SetTimeout(lookup, id, resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout);
+    return SetTimeoutById(id, resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout);
 }
 
 int APS5_VABI sceNpLookupWaitAsync(int reqId, int* result) {
-    return WaitAsync(lookup, reqId, result, SCE_NP_LOOKUP_ERROR_SYNCHRONOUS_REQUEST);
+    return WaitAsyncById(reqId, result, SCE_NP_LOOKUP_ERROR_SYNCHRONOUS_REQUEST);
 }
 
 int APS5_VABI sceNpWordFilterAbortRequest(int reqId) {
-    return AbortRequest(wordFilter, reqId);
+    return AbortRequestById(reqId);
 }
 
 int APS5_VABI sceNpWordFilterCensorComment(int reqId, const char* comment, void* option) {
@@ -858,13 +1078,7 @@ int APS5_VABI sceNpWordFilterCensorComment(int reqId, const char* comment, void*
 }
 
 int APS5_VABI sceNpWordFilterCreateAsyncRequest(int titleCtxId, const std::uint64_t* param) {
-    if (!param) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-    std::uint64_t value = 0;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&value, param, sizeof(value));
-    errno = savedErrno;
-    if (!copied || value != ASYNC_REQUEST_PARAMETER_SIZE) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-    return CreateRequest(wordFilter, titleCtxId, true);
+    return CreateAsyncRequest(wordFilter, titleCtxId, param);
 }
 
 int APS5_VABI sceNpWordFilterCreateRequest(int titleCtxId) {
@@ -884,7 +1098,7 @@ int APS5_VABI sceNpWordFilterDeleteTitleCtx(int titleCtxId) {
 }
 
 int APS5_VABI sceNpWordFilterPollAsync(int reqId, int* result) {
-    return PollAsync(wordFilter, reqId, result, SCE_NP_COMMUNITY_ERROR_INVALID_ID);
+    return PollAsyncById(reqId, result, SCE_NP_COMMUNITY_ERROR_INVALID_ID);
 }
 
 int APS5_VABI sceNpWordFilterSanitizeComment(int reqId, const char* comment, char* sanitizedComment, void* option) {
@@ -895,11 +1109,28 @@ int APS5_VABI sceNpWordFilterSanitizeComment(int reqId, const char* comment, cha
 }
 
 int APS5_VABI sceNpWordFilterSetTimeout(int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout) {
-    return SetTimeout(wordFilter, id, resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout);
+    return SetTimeoutById(id, resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout);
 }
 
 int APS5_VABI sceNpWordFilterWaitAsync(int reqId, int* result) {
-    return WaitAsync(wordFilter, reqId, result, SCE_NP_COMMUNITY_ERROR_INVALID_ID);
+    return WaitAsyncById(reqId, result, SCE_NP_COMMUNITY_ERROR_INVALID_ID);
+}
+
+int NpUtilityCopyStoredTimeout_nid_no_patch(int id, int* resolveRetry, std::uint32_t* resolveTimeout, std::uint32_t* connTimeout, std::uint32_t* sendTimeout, std::uint32_t* recvTimeout) {
+    if (!resolveRetry || !resolveTimeout || !connTimeout || !sendTimeout || !recvTimeout) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+    Service* service = ObjectServiceById(id);
+    if (service == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    std::lock_guard lock(service->mutex);
+    const Timeout* timeout = nullptr;
+    if (auto* titleContext = FindTitleContext(service->titleContexts, id)) timeout = &titleContext->timeout;
+    else if (auto* request = FindRequest(service->requests, id)) timeout = &request->timeout;
+    if (timeout == nullptr) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+    *resolveRetry = timeout->resolveRetry;
+    *resolveTimeout = timeout->resolveTimeout;
+    *connTimeout = timeout->connTimeout;
+    *sendTimeout = timeout->sendTimeout;
+    *recvTimeout = timeout->recvTimeout;
+    return 0;
 }
 
 }

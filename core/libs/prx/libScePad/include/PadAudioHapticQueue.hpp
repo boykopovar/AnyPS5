@@ -27,8 +27,8 @@ public:
             throw std::invalid_argument("Pad: overlapping legacy haptic intervals");
         }
         auto& blocks = entry != sources.end() ? entry->second : sources[source];
-        if (blocks.size() >= MaxBlocksPerSource) blocks.pop_front();
         blocks.push_back({begin, end, {large, small}});
+        if (blocks.size() > MaxBlocksPerSource) blocks.pop_front();
     }
 
     void Clear(int source) { sources.erase(source); }

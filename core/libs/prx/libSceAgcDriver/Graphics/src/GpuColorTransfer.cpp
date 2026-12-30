@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/ColorTransfer_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/HalfFloatScanout.hpp"
 #include <array>
@@ -122,6 +123,7 @@ void GpuColorTransfer::Upload(std::uint64_t address, std::uint32_t newWidth, std
     prepare(newWidth, newHeight, newMode, newElementBytes);
     const ColorTargetLayout layout(width, height, mode, elementBytes);
     GuestMemory::Read(address, tiled->Bytes(), layout.Alignment());
+    PerformanceTrace::Transferred(TransferReason::PresentUpload, tiled->Bytes().size());
 }
 
 void GpuColorTransfer::convert(VkCommandBuffer commands, bool toTiled, bool swapRedBlue, bool tenBit, bool halfFloat, std::optional<float> pqWhiteNits) {
@@ -156,7 +158,7 @@ void GpuColorTransfer::dispatch(VkCommandBuffer commands, bool toTiled, bool swa
     barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
 }
 
-void GpuColorTransfer::DetileImage(VkCommandBuffer commands, VkImage image, VkImageLayout layout, std::uint32_t newWidth, std::uint32_t newHeight, ColorTileMode newMode, bool swapRedBlue, bool tenBit, bool halfFloat, std::uint32_t layer) {
+void GpuColorTransfer::DetileImage(VkCommandBuffer commands, VkImage image, VkImageLayout layout, std::uint32_t newWidth, std::uint32_t newHeight, ColorTileMode newMode, bool swapRedBlue, bool tenBit, bool halfFloat, std::uint32_t layer, std::optional<float> pqWhiteNits) {
     Require(commands != VK_NULL_HANDLE && image != VK_NULL_HANDLE, "color transfer image source is unavailable");
     prepare(newWidth, newHeight, newMode, halfFloat ? 8u : 4u);
     Require(tiledDevice->Size() >= static_cast<VkDeviceSize>(width) * height * elementBytes, "color transfer buffer is smaller than the image");
@@ -165,7 +167,7 @@ void GpuColorTransfer::DetileImage(VkCommandBuffer commands, VkImage image, VkIm
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
     copy.imageExtent = {width, height, 1};
     context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, layout, tiledDevice->Handle(), 1, &copy);
-    dispatch(commands, false, swapRedBlue, tenBit, false, halfFloat, std::nullopt);
+    dispatch(commands, false, swapRedBlue, tenBit, false, halfFloat, pqWhiteNits);
 }
 
 void GpuColorTransfer::Detile(VkCommandBuffer commands, bool swapRedBlue, bool tenBit, bool halfFloat, std::optional<float> pqWhiteNits) {

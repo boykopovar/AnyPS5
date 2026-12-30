@@ -10,10 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <future>
 #include <new>
 #include <stdexcept>
-#include <system_error>
+#include <string>
 #include <typeinfo>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
@@ -25,6 +24,8 @@ extern const void* const _ZTVSt9bad_alloc_nid_postfix[5];
 extern const void* const _ZTVSt9exception_nid_postfix[5];
 extern const void* const _ZTVSt10bad_typeid_nid_postfix[5];
 extern const void* const _ZTVSt12system_error_nid_postfix[5];
+extern const TypeRecord _ZTISt12future_error_nid_postfix;
+extern const TypeRecord _ZTISt12system_error_nid_postfix;
 }
 
 namespace {
@@ -53,6 +54,10 @@ const void* VtableOf(const void* object) { return *static_cast<const void* const
 
 const char* TypeName(const void* object) {
     return static_cast<const TypeRecord*>(static_cast<const void* const*>(VtableOf(object))[-1])->name;
+}
+
+const void* ThrownType(const void* object) {
+    return LibcException::FromObject(const_cast<void*>(object))->type;
 }
 
 const char* What(const void* object) {
@@ -160,10 +165,11 @@ void CheckFutureErrorDoraise() {
     std::memcpy(source.message.pointer, "promise already satisfied", 26);
     bool caught = false;
     try { sceLibcInternalFutureErrorDoraise_nid_no_patch(&source); }
-    catch (const std::future_error& error) {
+    catch (const std::logic_error& error) {
         caught = true;
         const auto* object = reinterpret_cast<const LibcException::FutureErrorObject*>(&error);
         REQUIRE(object != &source);
+        REQUIRE(ThrownType(object) == &_ZTISt12future_error_nid_postfix);
         REQUIRE(object->vtable == &_ZTVSt12future_error_nid_postfix[2]);
         REQUIRE(std::strcmp(TypeName(object), "St12future_error") == 0);
         REQUIRE(object->code.reserved == source.code.reserved && object->code.value == 3 && object->code.category == source.code.category);
@@ -181,9 +187,10 @@ void CheckFutureErrorDoraise() {
     std::memcpy(inline_.message.buffer, "ns", 3);
     caught = false;
     try { sceLibcInternalFutureErrorDoraise_nid_no_patch(&inline_); }
-    catch (const std::future_error& error) {
+    catch (const std::logic_error& error) {
         caught = true;
         const auto* object = reinterpret_cast<const LibcException::FutureErrorObject*>(&error);
+        REQUIRE(ThrownType(object) == &_ZTISt12future_error_nid_postfix);
         REQUIRE(object->code.value == 4 && object->message.size == 2 && object->message.capacity == 15);
         REQUIRE(std::strcmp(object->message.buffer, "ns") == 0);
         REQUIRE(std::strcmp(What(object), "no state") == 0);
@@ -219,25 +226,77 @@ void CheckFutureCategoryMessage() {
     }
 }
 
+std::string ReadMessage(GuestLocale::String& result) {
+    const bool heap = result.capacity > 15;
+    const std::string text(heap ? result.pointer : result.buffer, result.size);
+    REQUIRE((heap ? result.pointer : result.buffer)[result.size] == 0);
+    if (heap) _ZdlPv_nid_postfix(result.pointer);
+    return text;
+}
+
+void CheckSystemCategoryMembers() {
+    const auto* system = _ZSt15system_categoryv_nid_postfix();
+    const auto* generic = _ZSt16generic_categoryv_nid_postfix();
+    for (int value : {0, 2, 12, 44, 99999}) {
+        GuestLocale::String result;
+        std::memset(&result, 0xcd, sizeof(result));
+        REQUIRE(_ZNKSt22_System_error_category7messageEi_nid_postfix(&result, system, value) == &result);
+        const char* expected = _ZSt13_Syserror_mapi_nid_postfix(value);
+        REQUIRE(ReadMessage(result) == (expected ? expected : "unknown error"));
+    }
+    const auto known = _ZNKSt22_System_error_category23default_error_conditionEi_nid_postfix(system, 2);
+    REQUIRE(known.reserved == 0 && known.value == 2 && known.category == generic);
+    const auto unknown = _ZNKSt22_System_error_category23default_error_conditionEi_nid_postfix(system, 44);
+    REQUIRE(unknown.reserved == 0 && unknown.value == 44 && unknown.category == system);
+}
+
+void CheckIostreamCategoryMessage() {
+    const auto* system = _ZSt15system_categoryv_nid_postfix();
+    GuestLocale::String result;
+    std::memset(&result, 0xcd, sizeof(result));
+    REQUIRE(_ZNKSt24_Iostream_error_category7messageEi_nid_postfix(&result, system, 1) == &result);
+    REQUIRE(result.reserved == 0);
+    REQUIRE(ReadMessage(result) == "iostream stream error");
+    for (int value : {0, 2, 99999}) {
+        std::memset(&result, 0xcd, sizeof(result));
+        REQUIRE(_ZNKSt24_Iostream_error_category7messageEi_nid_postfix(&result, system, value) == &result);
+        const char* expected = _ZSt13_Syserror_mapi_nid_postfix(value);
+        REQUIRE(ReadMessage(result) == (expected ? expected : "unknown error"));
+    }
+}
+
+void CheckIostreamCategoryDestructor() {
+    const auto* system = _ZSt15system_categoryv_nid_postfix();
+    LibcException::CategoryObject object{system->vtable};
+    _ZNSt24_Iostream_error_categoryD1Ev_nid_postfix(&object);
+    REQUIRE(object.vtable == system->vtable);
+}
+
 void CheckSystemErrorDoraise() {
-    bool caught = false;
+    LibcException::SystemErrorObject* source = nullptr;
     try { _ZSt16_Throw_Cpp_errori_nid_postfix(4); }
-    catch (const std::system_error& first) {
-        const auto* source = reinterpret_cast<const LibcException::SystemErrorObject*>(&first);
-        try { sceLibcInternalSystemErrorDoraise_nid_no_patch(source); }
-        catch (const std::system_error& second) {
-            caught = true;
-            const auto* object = reinterpret_cast<const LibcException::SystemErrorObject*>(&second);
-            REQUIRE(object != source);
-            REQUIRE(object->base.vtable == &_ZTVSt12system_error_nid_postfix[2]);
-            REQUIRE(std::strcmp(TypeName(object), "St12system_error") == 0);
-            REQUIRE(object->base.message == source->base.message);
-            REQUIRE(std::strcmp(What(object), What(source)) == 0);
-            REQUIRE(object->code.value == source->code.value && object->code.category == source->code.category);
-        }
-        REQUIRE(What(source)[0] != 0);
+    catch (const std::runtime_error& error) {
+        source = reinterpret_cast<LibcException::SystemErrorObject*>(const_cast<std::runtime_error*>(&error));
+        __cxa_increment_exception_refcount_nid_postfix(source);
+    }
+    REQUIRE(source != nullptr);
+    REQUIRE(ThrownType(source) == &_ZTISt12system_error_nid_postfix);
+    bool caught = false;
+    try { sceLibcInternalSystemErrorDoraise_nid_no_patch(source); }
+    catch (const std::runtime_error& error) {
+        caught = true;
+        const auto* object = reinterpret_cast<const LibcException::SystemErrorObject*>(&error);
+        REQUIRE(object != source);
+        REQUIRE(ThrownType(object) == &_ZTISt12system_error_nid_postfix);
+        REQUIRE(object->base.vtable == &_ZTVSt12system_error_nid_postfix[2]);
+        REQUIRE(std::strcmp(TypeName(object), "St12system_error") == 0);
+        REQUIRE(object->base.message == source->base.message);
+        REQUIRE(std::strcmp(What(object), What(source)) == 0);
+        REQUIRE(object->code.value == source->code.value && object->code.category == source->code.category);
     }
     REQUIRE(caught);
+    REQUIRE(What(source)[0] != 0);
+    __cxa_decrement_exception_refcount_nid_postfix(source);
 
     LibcException::SystemErrorObject custom {};
     _ZNSt13runtime_errorC1EPKc_nid_postfix(&custom.base, "custom failure");
@@ -262,6 +321,31 @@ void CheckSystemErrorDoraise() {
     REQUIRE(rejected);
 }
 
+const LibcException::ExceptionObject* RaisedObject = nullptr;
+int RaiseCalls = 0;
+void APS5_VABI RecordRaise(const LibcException::ExceptionObject& object) {
+    RaisedObject = &object;
+    ++RaiseCalls;
+}
+void APS5_VABI OtherRaise(const LibcException::ExceptionObject&) {}
+
+void CheckSetRaiseHandler() {
+    if (_ZNSt9exception18_Set_raise_handlerEPFvRKS_E_nid_postfix(RecordRaise) != nullptr) std::abort();
+    LibcException::ExceptionObject object {};
+    _ZNSt9exceptionC1Ev_nid_postfix(&object);
+    bool caught = false;
+    try { _ZNKSt9exception6_RaiseEv_nid_postfix(&object); }
+    catch (const std::exception&) { caught = true; }
+    if (!caught || RaiseCalls != 1 || RaisedObject != &object) std::abort();
+    if (_ZNSt9exception18_Set_raise_handlerEPFvRKS_E_nid_postfix(OtherRaise) != RecordRaise) std::abort();
+    if (_ZNSt9exception18_Set_raise_handlerEPFvRKS_E_nid_postfix(nullptr) != OtherRaise) std::abort();
+    caught = false;
+    try { _ZNKSt9exception6_RaiseEv_nid_postfix(&object); }
+    catch (const std::exception&) { caught = true; }
+    if (!caught || RaiseCalls != 1) std::abort();
+    _ZNSt9exceptionD1Ev_nid_postfix(&object);
+}
+
 }
 
 int main() {
@@ -279,7 +363,11 @@ int main() {
     CheckFutureErrorWhat();
     CheckFutureErrorDoraise();
     CheckFutureCategoryMessage();
+    CheckSystemCategoryMembers();
+    CheckIostreamCategoryMessage();
+    CheckIostreamCategoryDestructor();
     CheckSystemErrorDoraise();
+    CheckSetRaiseHandler();
 
     std::puts("libc internal exception virtual member checks passed");
     return 0;

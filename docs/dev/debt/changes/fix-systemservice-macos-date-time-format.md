@@ -1,0 +1,5 @@
+# libSceSystemService
+
+## change on Windows `auto` reads `LOCALE_SSHORTDATE`
+
+- [sceSystemServiceParamGetInt](../../../core/libs/prx/libSceSystemService/Export.cpp) (libSceSystemService) - on Windows `auto` reads `LOCALE_SSHORTDATE` and `LOCALE_STIMEFORMAT` of the user locale with `GetLocaleInfoEx` (the user's own Region overrides included); that branch was only syntax-checked with MinGW, never built or run. On macOS it reads the `yMd` and `jms` templates of `CFLocaleCopyCurrent` through `CFDateFormatterCreateDateFormatFromTemplate`. On an M4 Pro with macOS 26.7.3 (25G342), `j` followed `AppleICUForce24HourTime` and `AppleICUForce12HourTime` set in the process's own preferences domain; the System Settings switch was not toggled. There, of the 1,062 locales CoreFoundation lists, bare and with each calendar and `hours` keyword, every time pattern was 12-hour or 24-hour and only year, day, month dates (`ky`, `kk_Arab`, `nqo`, `ug`) had no console format; they give 1 with a notice. Older macOS was not run.

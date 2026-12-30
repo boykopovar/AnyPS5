@@ -43,6 +43,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -70,10 +71,17 @@ void CopyOutChecked(void* destination, const void* source, std::size_t bytes, co
         throw std::invalid_argument(message);
 }
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
 void RequireWritable(void* address, std::size_t bytes, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
-    if (!GuestWritable_nid_no_patch(address, bytes))
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(address, bytes);
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(address, bytes))
         throw std::invalid_argument(message);
 }
 
