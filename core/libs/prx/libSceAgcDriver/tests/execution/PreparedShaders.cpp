@@ -1713,18 +1713,28 @@ void AbiDeferredStages() {
     std::string log;
     {
         AgcDriver::ShaderPreparationScope scope({&nested.shader});
-        log = Logged([&] { AgcDriverResolveShaderAbi_nid_postfix(&nested.shader, {}, primitive); });
+        log = Logged([&] {
+            AgcDriverResolveShaderAbi_nid_postfix(&nested.shader, {}, primitive);
+            SettleResolvedAbis();
+        });
         scope.Commit();
     }
     const auto nestedAttempt = ShaderRecompiler::FrontEndBuilds();
     Require(nestedAttempt > before && Deferrals(log) == 1, "a vertex shader the static ABI resolves through its graphics stages was not deferred to its draw");
-    log = Logged([&] { AgcDriverResolveShaderAbi_nid_postfix(&nested.shader, {}, primitive); });
+    log = Logged([&] {
+        AgcDriverResolveShaderAbi_nid_postfix(&nested.shader, {}, primitive);
+        SettleResolvedAbis();
+    });
     Require(ShaderRecompiler::FrontEndBuilds() == nestedAttempt && Deferrals(log) == 0, "a deferred vertex static ABI was prepared or logged again for the same state");
     const std::array<const Shader*, 1> stages{&direct.shader};
-    log = Logged([&] { AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, primitive); });
+    const auto resolveDirect = [&] {
+        AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, primitive);
+        SettleResolvedAbis();
+    };
+    log = Logged(resolveDirect);
     const auto directAttempt = ShaderRecompiler::FrontEndBuilds();
     Require(directAttempt > nestedAttempt && Deferrals(log) == 1, "a graphics stage its ABI cannot prepare was not deferred to its draw");
-    log = Logged([&] { AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, primitive); });
+    log = Logged(resolveDirect);
     Require(ShaderRecompiler::FrontEndBuilds() == directAttempt && Deferrals(log) == 0, "a deferred graphics stage ABI was prepared or logged again for the same state");
     AgcDriverShutdown_nid_postfix();
 }
@@ -1783,6 +1793,7 @@ void AbiDeferredVertexInputs() {
     const auto resolve = [&] {
         AgcDriver::ShaderPreparationScope scope({&fetching.abi.shader});
         AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, primitive);
+        SettleResolvedAbis();
         scope.Commit();
     };
     const auto before = ShaderRecompiler::FrontEndBuilds();
@@ -2047,6 +2058,62 @@ void AbiBackgroundDraw() {
     AgcDriverShutdown_nid_postfix();
 }
 
+void AbiBackgroundStages() {
+    RequireAsyncResolution();
+    static AbiHeader front;
+    DescribeFront(front);
+    AgcDriverRegisterShader_nid_postfix(&front.shader);
+    SettleResolvedAbis();
+    const auto snapshot = RegisteredSnapshot(&front.shader);
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto registered = driver.PreparedEntries(&front.shader);
+    const std::array<const Shader*, 1> stages{&front.shader};
+    const std::array<ShaderRegister, 1> narrow{{{0x2d5, 0x00402000}}};
+    const std::array<ShaderRegister, 1> triangles{{{0x242, 4}}};
+    std::vector<std::uint32_t> commands;
+    for (std::size_t index = 0; index < front.shader.num_sh_registers; ++index) commands.insert(commands.end(), {0xc0017600u, front.registers[index].offset, front.registers[index].value});
+    commands.insert(commands.end(), {0xc0016900u, 0x2d5, 0x00402000u, 0xc0017600u, 0x8, 0, 0xc0017600u, 0x9, 0, 0xc0016900u, 0xd, 0x00100010u, 0xc0016900u, 0x204, 0x80000u, 0xc0016900u, 0x1c3, 4, 0xc0017900u, 0x242, 4, 0xc0012d00u, 3, 2});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    PoolGate gate;
+    const auto before = ShaderRecompiler::FrontEndBuilds();
+    const auto resolve = [&] {
+        AgcDriver::ShaderPreparationScope scope({&front.shader});
+        AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, narrow, triangles);
+        scope.Commit();
+    };
+    resolve();
+    Require(ResolvingAbis(*snapshot) == 1 && ShaderRecompiler::FrontEndBuilds() == before && driver.PreparedEntries(&front.shader) == registered, "a graphics stage was prepared on the thread that resolved its pipeline");
+    resolve();
+    Require(ResolvingAbis(*snapshot) == 1, "a graphics stage already queued for a pipeline was queued for it again");
+    bool finished = false;
+    const auto log = Logged([&] {
+        auto drawn = std::async(std::launch::async, [&] {
+            Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw of a queued graphics stage was not submitted");
+            AgcDriverWaitIdle_nid_postfix();
+        });
+        finished = drawn.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
+        if (!finished) gate.Release();
+        drawn.get();
+    });
+    const auto drawnBuilds = ShaderRecompiler::FrontEndBuilds();
+    const auto drawnEntries = driver.PreparedEntries(&front.shader);
+    Require(finished, "a draw waited for its graphics stage queued behind other registration work");
+    Require(ResolvingAbis(*snapshot) == 1 && drawnBuilds > before && drawnEntries > registered, "a draw did not prepare its queued graphics stage itself");
+    Require(log.find("has no artifact prepared at registration") == std::string::npos, "a graphics stage still queued was reported as never prepared");
+    const std::array<ShaderRegister, 1> rectangles{{{0x242, 17}}};
+    AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, rectangles);
+    const std::array<ShaderRegister, 2> layered{{{0x2d5, 0x00402000}, {0x207, 1u << 18u}}};
+    AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, layered, triangles);
+    Require(ResolvingAbis(*snapshot) == 1, "a stage that rectangles are built from was queued instead of prepared with its pipeline");
+    const auto rectangleBuilds = ShaderRecompiler::FrontEndBuilds();
+    const auto rectangleEntries = driver.PreparedEntries(&front.shader);
+    gate.Release();
+    SettleResolvedAbis();
+    Require(ResolvingAbis(*snapshot) == 0, "a graphics stage stayed pending after the pool ran its job");
+    Require(ShaderRecompiler::FrontEndBuilds() == rectangleBuilds && driver.PreparedEntries(&front.shader) == rectangleEntries, "a graphics stage its draw had already prepared was prepared again");
+    AgcDriverShutdown_nid_postfix();
+}
+
 void AbiBackgroundProgress() {
     RequireAsyncResolution();
     static NarrowStoreHeader header;
@@ -2081,15 +2148,25 @@ void AbiBackgroundClose() {
     RequireAsyncResolution();
     static NarrowStoreHeader header;
     RegisterNarrowStore(header);
+    static AbiHeader front;
+    DescribeFront(front);
+    AgcDriverRegisterShader_nid_postfix(&front.shader);
     SettleResolvedAbis();
     const auto snapshot = RegisteredSnapshot(&header.shader);
+    const auto frontSnapshot = RegisteredSnapshot(&front.shader);
+    const std::array<const Shader*, 1> stages{&front.shader};
+    const std::array<ShaderRegister, 1> narrow{{{0x2d5, 0x00402000}}};
+    const std::array<ShaderRegister, 1> triangles{{{0x242, 4}}};
+    const std::array<ShaderRegister, 1> strips{{{0x242, 6}}};
     std::future<void> closing;
     std::uint64_t queued = 0;
     {
         PoolGate gate;
         const std::array<ShaderRegister, 1> queuedContext{{{0x191, 0x20}}};
         AgcDriverResolveShaderAbi_nid_postfix(&header.shader, queuedContext, {});
+        AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, narrow, triangles);
         Require(ResolvingAbis(*snapshot) == 1, "a resolved static ABI was not queued while every pool worker was busy");
+        Require(ResolvingAbis(*frontSnapshot) == 1, "a graphics stage was not queued while every pool worker was busy");
         queued = ShaderRecompiler::FrontEndBuilds();
         const auto pending = PendingPreparations();
         closing = std::async(std::launch::async, [] { AgcDriver::DriverDetail::CloseRegistrationPreparation(); });
@@ -2098,11 +2175,14 @@ void AbiBackgroundClose() {
         Require(PendingPreparations() != pending, "closing the pool did not drop the queued ABI");
     }
     closing.get();
-    Require(ResolvingAbis(*snapshot) == 0, "a resolved ABI the pool dropped stayed pending");
+    Require(ResolvingAbis(*snapshot) == 0 && ResolvingAbis(*frontSnapshot) == 0, "a resolved ABI the pool dropped stayed pending");
     Require(ShaderRecompiler::FrontEndBuilds() == queued, "closing the pool ran the ABI it dropped");
     const std::array<ShaderRegister, 1> context{{{0x191, 0x40}}};
     AgcDriverResolveShaderAbi_nid_postfix(&header.shader, context, {});
     Require(ResolvingAbis(*snapshot) == 0, "a static ABI resolved after the pool closed stayed pending");
+    const auto closed = ShaderRecompiler::FrontEndBuilds();
+    AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, narrow, strips);
+    Require(ResolvingAbis(*frontSnapshot) == 0 && ShaderRecompiler::FrontEndBuilds() > closed, "a graphics stage resolved after the pool closed was not prepared, or stayed pending");
     AgcDriverShutdown_nid_postfix();
 }
 
@@ -2353,7 +2433,7 @@ int main(int argc, char** argv) {
         Require(SetStdHandle(STD_ERROR_HANDLE, diagnosticError) != 0, "cannot retain native diagnostics during stderr capture");
 #endif
         const std::string_view abiMode = argc == 2 ? argv[1] : "";
-        const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
+        const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-stages" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
         if (abiMode == "--background-program-checks") {
             if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
             BackgroundProgramChecks();
@@ -2385,6 +2465,7 @@ int main(int argc, char** argv) {
             else if (abiMode == "--abi-deferred-vertex-inputs") AbiDeferredVertexInputs();
             else if (abiMode == "--abi-deferred-rectangle-pairs") AbiDeferredRectanglePairs();
             else if (abiMode == "--abi-deferred-background-draw") AbiBackgroundDraw();
+            else if (abiMode == "--abi-deferred-background-stages") AbiBackgroundStages();
             else if (abiMode == "--abi-deferred-background-progress") AbiBackgroundProgress();
             else if (abiMode == "--abi-deferred-background-close") AbiBackgroundClose();
             else AbiDeferredRectangle();

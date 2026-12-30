@@ -181,6 +181,14 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         nidNames.push_back(named ? std::optional(addString(Nid::ComputeNid(import.Name, ""))) : std::nullopt);
     }
 
+    std::vector<std::string> libraryNames;
+    libraryNames.reserve(libraries.size());
+    for (const auto& path : libraries) {
+        auto name = std::filesystem::path(path).filename().string();
+        if (name.ends_with(".guest.prx")) name.resize(name.size() - 10);
+        libraryNames.push_back(std::move(name));
+    }
+    std::map<std::vector<std::uint32_t>, std::uint32_t> tableRvas;
     std::vector<std::uint32_t> searchTables;
     std::vector<std::uint32_t> searchCounts;
     std::vector<bool> platformTlsResolvers;
@@ -197,8 +205,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         for (std::size_t index = 0; index < libraries.size(); ++index) {
             if (scope != nullptr && !scope->empty() && index < guestModules.size() &&
                 std::find(scope->begin(), scope->end(), guestModules[index].Path) == scope->end()) continue;
-            auto name = std::filesystem::path(libraries[index]).filename().string();
-            if (name.ends_with(".guest.prx")) name.resize(name.size() - 10);
+            const auto& name = libraryNames[index];
             const bool guestName = index < guestModules.size() &&
                 std::find(guestModules[index].Names.begin(), guestModules[index].Names.end(), import.Library) != guestModules[index].Names.end();
             if ((import.Library.empty() && !onExecutable(index)) || name == library || guestName) order.push_back(CheckedRva(index));
@@ -228,15 +235,19 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
                 }
             }
         }
-        Io::AlignBuffer(data, 4);
         platformTlsResolvers.push_back(std::none_of(order.begin(), order.end(), [&](auto index) {
             return index < guestModules.size() && !guestModules[index].UsePlatformTlsResolver;
         }));
-        searchTables.push_back(CheckedRva(dataRva + data.size()));
+        const auto [table, inserted] = tableRvas.try_emplace(order);
+        if (inserted) {
+            Io::AlignBuffer(data, 4);
+            table->second = CheckedRva(dataRva + data.size());
+            for (const auto index : order) Io::AppendU32(data, index);
+        }
+        searchTables.push_back(table->second);
         searchCounts.push_back(CheckedRva(order.size()));
         for (std::size_t position = 0; position < order.size(); ++position) {
             const auto index = order[position];
-            Io::AppendU32(data, index);
             const bool fallback = position >= familyBegin && position < familyEnd && libraries[index] != "libkernel.prx";
             if (fallback) familyFallbacks[index] = true;
             else if (!import.Library.empty()) imported[index] = true;
