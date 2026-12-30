@@ -139,8 +139,11 @@ void CancelAndFallbacks() {
     UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};
     UserParam focusParam(MsgDialog::ModeUserMsg, &focusNo);
     Require(sceMsgDialogOpen(&focusParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished && Session() != ModalDialogState::Showing);
-    result = MsgDialogResult{};
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdNo);
+    UserMessage focusCancel{MsgDialog::ButtonTypeOkCancelFocusCancel, 0, "Replace?"};
+    UserParam cancelParam(MsgDialog::ModeUserMsg, &focusCancel);
+    Require(sceMsgDialogOpen(&cancelParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0);
     Require(sceMsgDialogTerminate() == 0);
 }
 
@@ -232,7 +235,7 @@ void WithoutFlips() {
     Require(sceMsgDialogGetStatus() == kStatusRunning);
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     Require(sceMsgDialogGetStatus() == kStatusFinished);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
     Require(!ModalDialogCapturesInput_nid_postfix() && Session() == ModalDialogState::Unshown);
 
     Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
@@ -240,9 +243,10 @@ void WithoutFlips() {
     Require(ModalDialogReadView_nid_postfix(view));
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     Require(sceMsgDialogUpdateStatus() == kStatusRunning);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Previous);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogUpdateStatus() == kStatusFinished);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
     Require(sceMsgDialogTerminate() == 0);
     ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
     ModalDialogSetPresenter_nid_postfix(false);
