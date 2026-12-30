@@ -60,6 +60,11 @@ struct DriverTestAccess {
         }
         driver.changed.notify_all();
     }
+    static bool TitleHeld() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return driver.idleWaiters != 0;
+    }
 };
 
 }
@@ -352,15 +357,21 @@ void testClockHeldWhileRecorderWaits() {
 
     recorder->PresentBuffer(AgcDriver::DisplayBuffer{reinterpret_cast<std::uintptr_t>(display), 0x8000000000000000ull, 64, 64, 1, 64});
     const auto drawing = DriverTestAccess::Accept(1) + 1;
+    bool settledAgain = false;
+    recorder->SetSettlementWaitObserverForTest([&] { settledAgain = true; });
     std::int64_t referenceRan = -1;
+    std::atomic<bool> finished = false;
     std::thread completer([&] {
-        std::this_thread::sleep_for(Wait * 4);
-        referenceRan = clockRunWhile(pause);
+        while (!DriverTestAccess::TitleHeld() && !finished.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!finished.load()) referenceRan = clockRunWhile(pause);
         DriverTestAccess::Complete(drawing);
     });
     recorder->FrameBoundary();
+    finished.store(true);
     completer.join();
+    check(!settledAgain, "the recorder waited for submitted GPU work before its last memory delta, so the clock was not measured in the wait before the reference frames");
     check(std::filesystem::exists(directory / FrameCaptureWriter::HeaderName), "the capture did not finish at the second frame boundary");
+    check(referenceRan >= 0, "the recorder did not wait for the driver to go idle before storing the reference frames");
     check(referenceRan == 0, "the title's clock ran " + std::to_string(referenceRan) + " us while the recorder waited for the driver to go idle before storing the reference frames");
 }
 

@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -664,6 +665,19 @@ static void TestExpiry() {
     Require(!CanSkip());
 }
 
+static void TestAtomItems() {
+    Clear();
+    const auto* method = reinterpret_cast<const unsigned char*>("ATOM");
+    std::vector<String> watched;
+    String atom = _ZN3WTF14AtomStringImpl3addEPKhj(method, 4);
+    StringImpl** methods = MakeTable(watched, {});
+    methods[2] = std::exchange(atom.impl, nullptr);
+    reinterpret_cast<unsigned*>(methods)[-3] = 1;
+    AppendGuest(Now() + 100, doNotUse, methods, nullptr);
+    Require(CanSkip("ATOM"));
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(method, 4).impl);
+}
+
 static void TestGuestItems() {
     Clear();
     {
@@ -998,7 +1012,7 @@ static void TestGuestPointers() {
     fakeMeta[2] = 1;
     fakeMeta[3] = 2;
     auto** fakeTable = reinterpret_cast<StringImpl**>(fakeMeta + 4);
-    StringImpl terminatingEntry{2, 0, nullptr, 16};
+    StringImpl terminatingEntry{2, 0, nullptr, 32};
     fakeTable[0] = &terminatingEntry;
     CrossOriginPreflightResultCacheItem terminatingTableItem{Now() + 60, doNotUse, fakeTable, nullptr};
     auto* terminatingTablePtr = &terminatingTableItem;
@@ -1042,6 +1056,19 @@ static void TestGuestPointers() {
             Cache(), &origin, &url, &forgedTablePtr);
     }, kAppendSymbol));
     Require(forgedTablePtr == &externalTableItem && externalEntry->refCount == 2);
+    auto* const substringEntry = static_cast<StringImpl*>(_ZN8Gigacage6mallocENS_4KindEm(0, sizeof(StringImpl) + sizeof(StringImpl*)));
+    *substringEntry = StringImpl{2, 1, "a", 4 | 2};
+    std::memcpy(substringEntry + 1, &externalEntry, sizeof(externalEntry));
+    fakeTable[0] = substringEntry;
+    for (const StringImpl& stoppingOwner : {StringImpl{2, 3, pages.Guard(), 4 | 16}, StringImpl{2, 1, "a", 4 | 32}}) {
+        *externalEntry = stoppingOwner;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
+                Cache(), &origin, &url, &externalTablePtr);
+        }, kAppendSymbol));
+        Require(externalTablePtr == &externalTableItem && substringEntry->refCount == 2 && externalEntry->refCount == 2);
+    }
+    _ZN8Gigacage4freeENS_4KindEPv(0, substringEntry);
     _ZN8Gigacage4freeENS_4KindEPv(0, externalEntry);
 
     Require(ThrowsNotImplemented([&] {
@@ -1116,7 +1143,41 @@ static void TestGuestPointers() {
     Clear();
 }
 
+static void TestHeaderNumbersOfProgram(std::uint32_t sdkVersion, int contentType) {
+    ProgramSdkVersion::Set(sdkVersion);
+    Clear();
+    Headers headers;
+    headers.Set("Accept", "text/html").Set("Content-Type", "text/xml");
+    Require(headers.map.common.size == 2 && std::bit_cast<int>(headers.map.common.buffer[1].key) == contentType);
+    std::vector<String> watched;
+    AppendGuest(Now() + 100, doNotUse, nullptr, MakeTable(watched, {"content-type"}));
+    Require(CanSkip("GET", doNotUse, headers.map));
+    AppendGuest(Now() + 100, doNotUse, nullptr, MakeTable(watched, {"accept", "accept-charset", "content-security-policy-report-only", "cookie"}));
+    Require(!CanSkip("GET", doNotUse, headers.map));
+    Headers form;
+    form.Set("Content-Type", "text/plain");
+    AppendGuest(Now() + 100, doNotUse);
+    Require(CanSkip("GET", doNotUse, form.map));
+    Clear();
+}
+
+static void TestRangeOfProgram(std::uint32_t sdkVersion, bool isSafe) {
+    ProgramSdkVersion::Set(sdkVersion);
+    for (const char* value : {"bytes=0-499", "BYTES=500-"}) Require(IsSafe("Range", value) == isSafe);
+    Require(IsSafe("Range", "bytes=" + std::string(121, '0') + "-") == isSafe);
+    Require(!IsSafe("Range", "bytes=" + std::string(122, '0') + "-"));
+    for (const char* value : {"", "bytes=-500", "bytes=0-1,3-4", "bytes=2-1", "bytes=0-1 ", "items=0-1"}) Require(!IsSafe("Range", value));
+
+    Clear();
+    Headers headers;
+    headers.Set("Range", "bytes=0-1");
+    AppendGuest(Now() + 100, doNotUse);
+    Require(CanSkip("GET", doNotUse, headers.map) == isSafe);
+    Clear();
+}
+
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestSingleton();
     TestLifetime();
     TestStatusAndAccessCheck();
@@ -1126,10 +1187,16 @@ int main() {
     TestSafeRequestHeaders();
     TestCacheKeys();
     TestExpiry();
+    TestAtomItems();
     TestGuestItems();
     TestStaticStringEntries();
     TestNullArguments();
     TestGuestPointers();
+    TestHeaderNumbersOfProgram(0x03200000, 25);
+    TestHeaderNumbersOfProgram(0x08000000, 25);
+    TestHeaderNumbersOfProgram(0x09000000, 26);
+    for (const std::uint32_t sdkVersion : {0x03200000u, 0x05500000u, 0x08600000u, 0u}) TestRangeOfProgram(sdkVersion, false);
+    TestRangeOfProgram(0x09000000u, true);
     std::puts("libSceNKWebKit CORS preflight tests passed");
     return 0;
 }

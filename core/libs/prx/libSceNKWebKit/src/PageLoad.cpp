@@ -51,19 +51,19 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
+#include "prx/libSceNKWebKit/src/ClientReader.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
-#include <limits>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,30 +79,6 @@ View::~View() {
 }  // namespace NKWebKit
 
 namespace {
-
-struct ErrnoGuard {
-    int savedErrno = errno;
-    ~ErrnoGuard() noexcept { errno = savedErrno; }
-};
-
-void CopyInClient(void* destination, const void* source, std::size_t size, const char* function) {
-    const ErrnoGuard guard;
-    if (size - 1 > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(source)) GuestFault_nid_no_patch(function);
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
-    if (!GuestReadable_nid_no_patch(source, size) || !GuestCopyIn_nid_no_patch(destination, source, size)) GuestFault_nid_no_patch(function);
-}
-
-template <typename TLatest, typename... TOlder>
-TLatest ReadClient(const WKPageClientBase* source, const char* function) {
-    constexpr std::size_t sizes[] = {sizeof(TOlder)..., sizeof(TLatest)};
-    TLatest client{};
-    if (!source) return client;
-    WKPageClientBase base{};
-    CopyInClient(&base, source, sizeof(base), function);
-    if (base.version < 0) GuestFault_nid_no_patch(function);
-    if (static_cast<std::size_t>(base.version) < std::size(sizes)) CopyInClient(&client, source, sizes[base.version], function);
-    return client;
-}
 
 bool HasRemovedCallback(const WKPageLoaderClientV6& client) {
     return client.didFinishDocumentLoadForFrame || client.didSameDocumentNavigationForFrame || client.didReceiveTitleForFrame
@@ -127,8 +103,7 @@ std::string AddressOf(const void* urlRef, const char* function) {
     return url ? url->text : std::string();
 }
 
-void LoadString(const void* pageRef, const void* stringRef, const char* mimeType, std::string baseURL, const char* function) {
-    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+std::vector<std::uint8_t> CodeUnitsOf(const void* stringRef, const char* function) {
     const auto text = StringOf(stringRef, function).value_or(std::u16string());
     std::vector<std::uint8_t> data;
     data.reserve(text.size() * 2);
@@ -136,7 +111,18 @@ void LoadString(const void* pageRef, const void* stringRef, const char* mimeType
         data.push_back(static_cast<std::uint8_t>(unit));
         data.push_back(static_cast<std::uint8_t>(unit >> 8));
     }
-    loader.LoadData(data, mimeType, u"utf-16", std::move(baseURL), function);
+    return data;
+}
+
+void LoadString(const void* pageRef, const void* stringRef, const char* mimeType, std::string baseURL, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    loader.LoadData(CodeUnitsOf(stringRef, function), mimeType, u"utf-16", std::move(baseURL), function);
+}
+
+void LoadAlternateString(const void* pageRef, const void* stringRef, const void* baseURLRef, const void* unreachableURLRef, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    const auto unreachableURL = unreachableURLRef ? std::optional(AddressOf(unreachableURLRef, function)) : std::nullopt;
+    loader.LoadAlternateHTML(CodeUnitsOf(stringRef, function), u"utf-16", AddressOf(baseURLRef, function), unreachableURL, function);
 }
 
 void LoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const char* function) {
@@ -164,6 +150,15 @@ NKWebKit::ProcessPool& FillConfiguration(NKWebKit::PageConfiguration& configurat
     return pool;
 }
 
+bool ViewsStartInUse() {
+    constexpr std::size_t prosperoSdkVersionOffset = 0x14;
+    constexpr std::uint32_t firstSdkVersionWithViewsInUse = 0x05000000;
+    static const auto* const parameters = NKWebKit::ProgramParameters();
+    std::uint32_t sdkVersion;
+    std::memcpy(&sdkVersion, parameters + prosperoSdkVersionOffset, sizeof(sdkVersion));
+    return !sdkVersion || sdkVersion >= firstSdkVersionWithViewsInUse;
+}
+
 }  // namespace
 
 extern "C" {
@@ -177,11 +172,13 @@ const void* APS5_VABI WKViewCreate(const void* configurationRef) {
     auto page = Make<Page>();
     page->configuration = configuration;
     page->backForwardList = Make<BackForwardList>();
+    page->allowsRemoteInspection = ProgramWebKitVersion() != WebKitVersion::V616 || JSRemoteInspectorGetInspectionEnabledByDefault();
     page->isControlledByAutomation = related && related->isControlledByAutomation;
     auto view = Make<View>(Retained<Object>::Share(page.Get()));
-    view->isActive = true;
-    view->isFocused = true;
-    view->isVisible = true;
+    const bool startsInUse = ViewsStartInUse();
+    view->isActive = startsInUse;
+    view->isFocused = startsInUse;
+    view->isVisible = startsInUse;
     page->view = view.Get();
 
     std::shared_ptr<WebProcess> process;
@@ -202,13 +199,16 @@ const void* APS5_VABI WKViewGetPage(const void* viewRef) {
     return NKWebKit::Cast<NKWebKit::View>(viewRef, __func__)->page.Get();
 }
 
+void APS5_VABI WKPageCallAfterNextPresentationUpdate(const void* pageRef, void* context, WKPagePostPresentationUpdateFunction callback) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__).CallAfterNextPresentationUpdate(callback, context);
+}
+
 const void* APS5_VABI WKPageGetBackForwardList(const void* pageRef) {
     return NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->backForwardList.Get();
 }
 
 const void* APS5_VABI WKPageGetContext(const void* pageRef) {
-    NKWebKit::PageLoader::Of(pageRef, __func__);
-    return NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->configuration->context.Get();
+    return &NKWebKit::PageLoader::Of(pageRef, __func__).Context();
 }
 
 const void* APS5_VABI WKPageGetFocusedFrame(const void* pageRef) {
@@ -236,6 +236,14 @@ std::uint64_t APS5_VABI WKPageGetRenderTreeSize(const void* pageRef) {
     return 0;
 }
 
+void APS5_VABI WKPageLoadAlternateHTMLString(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* unreachableURLRef) {
+    LoadAlternateString(pageRef, htmlStringRef, baseURLRef, unreachableURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadAlternateHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* unreachableURLRef, const void*) {
+    LoadAlternateString(pageRef, htmlStringRef, baseURLRef, unreachableURLRef, __func__);
+}
+
 void APS5_VABI WKPageLoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef) {
     LoadData(pageRef, dataRef, mimeTypeRef, encodingRef, baseURLRef, __func__);
 }
@@ -260,21 +268,40 @@ void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const 
     LoadString(pageRef, plainTextStringRef, "text/plain", "about:blank", __func__);
 }
 
+void APS5_VABI WKPageSetPageDiagnosticLoggingClient(const void* pageRef, const WKPageClientBase* client) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    loader.SetDiagnosticLoggingClient(NKWebKit::ReadClient<WKPageDiagnosticLoggingClientV1, WKPageDiagnosticLoggingClientV0>(client, __func__));
+}
+
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    const auto loaderClient = ReadClient<WKPageLoaderClientV6, WKPageLoaderClientV0, WKPageLoaderClientV1, WKPageLoaderClientV2, WKPageLoaderClientV3, WKPageLoaderClientV4, WKPageLoaderClientV5>(client, __func__);
+    const auto loaderClient = NKWebKit::ReadClient<WKPageLoaderClientV6, WKPageLoaderClientV0, WKPageLoaderClientV1, WKPageLoaderClientV2, WKPageLoaderClientV3, WKPageLoaderClientV4, WKPageLoaderClientV5>(client, __func__);
     if (HasRemovedCallback(loaderClient)) GuestFault_nid_no_patch(__func__);
     loader.SetLoaderClient(loaderClient);
 }
 
 void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    loader.SetNavigationClient(ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__));
+    constexpr std::size_t latestSizeOfWebKit610 = sizeof(WKPageNavigationClientV2) + sizeof(WKPageUnusedCallback);
+    const auto latestSize = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? latestSizeOfWebKit610 : sizeof(WKPageNavigationClientV3);
+    loader.SetNavigationClient(NKWebKit::ReadClient<WKPageNavigationClientV3, WKPageNavigationClientV0, WKPageNavigationClientV1, WKPageNavigationClientV2>(client, __func__, latestSize));
+}
+
+void APS5_VABI WKPageSetPagePolicyClient(const void* pageRef, const WKPageClientBase* client) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    const auto policyClient = NKWebKit::ReadClient<WKPagePolicyClientV2, WKPagePolicyClientV0, WKPagePolicyClientV1>(client, __func__);
+    if (policyClient.unableToImplementPolicy && NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) GuestFault_nid_no_patch(__func__);
+    loader.SetPolicyClient(policyClient);
 }
 
 void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientBase* client) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    loader.SetStateClient(ReadClient<WKPageStateClientV0>(client, __func__));
+    loader.SetStateClient(NKWebKit::ReadClient<WKPageStateClientV0>(client, __func__));
+}
+
+bool APS5_VABI WKPageTryClose(const void* pageRef) {
+    NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    return true;
 }
 
 void APS5_VABI WKPageStopLoading(const void* pageRef) {

@@ -1,5 +1,6 @@
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
+#include "prx/libScePad/include/PadGyroBias.hpp"
 #include "prx/libScePad/include/PadHapticBuffer.hpp"
 #include "prx/libScePad/include/PadRumbleIntensity.hpp"
 #include "prx/libScePad/include/Pad.hpp"
@@ -62,6 +63,9 @@ namespace {
         bool tiltCorrection = true;
         bool angularVelocityDeadband = false;
         std::uint8_t nextTouchId = 0;
+        PadGyroBias gyroBias;
+        std::array<float, 3> appliedGyroBias{};
+        bool gyroBiasCorrection = true;
         std::chrono::steady_clock::time_point audioHapticEnd{};
         std::array<std::uint8_t, 2> audioHapticRumble{};
         PadAudioHapticQueue legacyHaptics;
@@ -76,6 +80,8 @@ namespace {
         std::uint64_t lastReadAt = 0;
         std::uint64_t readInterval = 0;
         bool connected = false;
+        bool newConnection = true;
+        std::uint8_t connectedCount = 0;
     };
 
     std::mutex stateMutex;
@@ -165,6 +171,7 @@ namespace {
     std::int32_t triggerState(std::uint8_t effect, std::uint8_t status) {
         switch (effect) {
             case 1:
+            case 4:
                 return status == 0 ? 1 : status == 1 ? 2 : 0;
             case 2:
                 return status == 0 ? 3 : status == 1 ? 4 : status == 2 ? 5 : 0;
@@ -213,6 +220,14 @@ void InjectSticks(std::array<std::uint8_t, 4>& sticks, const Pad::InputCommandFi
         sticks[stick * 2] = injected.sticks[stick * 2];
         sticks[stick * 2 + 1] = injected.sticks[stick * 2 + 1];
     }
+}
+
+std::uint8_t CountConnection(PadSlot& slot) {
+    if (slot.connected && slot.newConnection) {
+        slot.newConnection = false;
+        ++slot.connectedCount;
+    }
+    return slot.connectedCount;
 }
 
 struct FusedMotion {
@@ -287,7 +302,7 @@ void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uin
     data.angular_velocity_z = gyro[2];
 
     data.connected = slot.connected;
-    data.connected_count = slot.connected ? 1 : 0;
+    data.connected_count = CountConnection(slot);
     data.timestamp = changeTime;
 
     const bool injectedContact = !intercepted && injected.hasTouch;
@@ -313,10 +328,11 @@ bool WithdrawnPort(int port, const PadSlot& slot) {
     return port == 0 && !slot.connected;
 }
 
-void FillWithdrawnData(PadData& data, std::uint64_t changeTime) {
+void FillWithdrawnData(PadData& data, PadSlot& slot) {
     std::memset(&data, 0, sizeof(data));
     data.orientation_w = 1.0f;
-    data.timestamp = changeTime;
+    data.timestamp = slot.timestamp;
+    data.connected_count = CountConnection(slot);
 }
 
 Pad::InputCommandFile& InjectedCommands() {
@@ -388,6 +404,7 @@ void MergeScriptFrame(Pad::InputCommandFile::Input& injected) {
 Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = false) {
     static Pad::InputCommandFile::Input lastInjected;
     auto injected = InjectedCommands().Poll(now);
+    if (!titleRead || slots[0].state.intercepted) InjectedCommands().Capture(now);
     if (auto* script = Script()) {
         if (titleRead) script->Start(now);
         Pad::InputScript::Report report;
@@ -435,15 +452,19 @@ std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
     return path ? std::filesystem::path(path) : std::filesystem::path{};
 }
 
-void ApplyRecording(PadData& data, std::uint64_t now) {
-    static std::optional<std::uint64_t> recordedAt;
+auto& PadReplay() {
     static std::optional<std::pair<Pad::RecordingPlayer, std::filesystem::path>> replay;
     if (!replay) {
         auto path = EnvironmentPath(L"APS5_PAD_REPLAY", "APS5_PAD_REPLAY");
         if (!path.empty()) path = std::filesystem::absolute(path);
         replay.emplace(Pad::RecordingPlayer(path), std::move(path));
     }
-    auto& [player, replayPath] = *replay;
+    return *replay;
+}
+
+void ApplyRecording(PadData& data, std::uint64_t now) {
+    static std::optional<std::uint64_t> recordedAt;
+    auto& [player, replayPath] = PadReplay();
     static std::optional<Pad::RecordingWriter> writer;
     if (!writer) {
         auto path = EnvironmentPath(L"APS5_PAD_RECORD", "APS5_PAD_RECORD");
@@ -534,7 +555,7 @@ void Pad::ReadState(int port, PadData& data) {
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
     const bool withdrawn = WithdrawnPort(port, slot);
-    if (withdrawn) FillWithdrawnData(data, slot.timestamp);
+    if (withdrawn) FillWithdrawnData(data, slot);
     else {
         FillData(data, slot, slot.state, now, now, injected, port);
         for (auto it = slot.queue.rbegin(); it != slot.queue.rend() && it->timestamp == now && !it->motionRead; ++it) {
@@ -591,18 +612,23 @@ int Pad::Read(PadData* data, int num, int port) {
     if (WithdrawnPort(port, slot)) {
         if (hasCommands) InjectedCommands().TakeTransitions(now);
         slot.queue.clear();
-        FillWithdrawnData(data[0], slot.timestamp);
+        FillWithdrawnData(data[0], slot);
         return 1;
     }
     if (slot.queue.empty()) {
         if (hasCommands) {
             const auto changes = InjectedCommands().TakeTransitions(now);
-            const std::size_t limit = static_cast<std::size_t>(num) - 1;
+            const bool currentIsLastChange = num > 1 && !changes.empty() && changes.back().second == InjectedCommands().Reported() && !PadReplay().first.Active();
+            const std::size_t limit = static_cast<std::size_t>(num) - (currentIsLastChange ? 0 : 1);
             const std::size_t first = changes.size() > limit ? changes.size() - limit : 0;
             int count = 0;
             for (std::size_t index = first; index < changes.size(); ++index) {
                 FillBufferedSample(data[count], slot, slot.state, changes[index].first, changes[index].second, port);
                 ApplyRecording(data[count++], changes[index].first);
+            }
+            if (count == num) {
+                FuseMotion(slot, slot.state, now);
+                return count;
             }
             FillData(data[count], slot, slot.state, now, now, injected, port);
             ApplyRecording(data[count], now);
@@ -748,13 +774,13 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command) 
             req.fallback = scaleStrength(maxOf(p, 10));
             break;
         case 5: {
-            std::uint8_t strengths[10] = {};
             if (p[0] <= 8 && p[1] > p[0] && p[1] <= 9 && p[2] >= 1 && p[2] <= 8 && p[3] >= 1 && p[3] <= 8) {
-                const int dist = p[1] - p[0];
-                for (int i = p[0]; i < 10; ++i)
-                    strengths[i] = i <= p[1] ? static_cast<std::uint8_t>(std::lround(p[2] + (p[3] - p[2]) * (i - p[0]) / static_cast<double>(dist))) : p[3];
+                const std::uint16_t zones = static_cast<std::uint16_t>((1u << p[0]) | (1u << p[1]));
+                req.effect[0] = 0x22;
+                req.effect[1] = static_cast<std::uint8_t>(zones & 0xFF);
+                req.effect[2] = static_cast<std::uint8_t>(zones >> 8);
+                req.effect[3] = static_cast<std::uint8_t>((p[2] - 1) | ((p[3] - 1) << 3));
             }
-            encodeZones(req.effect, 0x21, strengths, 10, 0);
             req.fallback = scaleStrength(std::max(p[2], p[3]));
             break;
         }
@@ -819,6 +845,12 @@ void Pad::SetAngularVelocityDeadband(bool enabled) {
     SetAngularVelocityDeadband(0, enabled);
 }
 
+void Pad::SetAngularVelocityBiasCorrection(int port, bool enabled) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    std::lock_guard lock(stateMutex);
+    slots[port].gyroBiasCorrection = enabled;
+}
+
 void Pad::SetMotionEnabled(int port, bool enabled) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
@@ -832,15 +864,36 @@ void Pad::SetMotionEnabled(bool enabled) {
     SetMotionEnabled(0, enabled);
 }
 
+namespace {
+void ForgetGyroBias(PadSlot& slot) {
+    slot.gyroBias = PadGyroBias{};
+    slot.appliedGyroBias = {};
+}
+
+void LearnGyroBias(PadSlot& slot, const PadInputState& input) {
+    if (input.deviceKind != slot.state.deviceKind) ForgetGyroBias(slot);
+    if (!input.hasMotion || input.gyroSource != PadGyroSource::Controller || !slot.output.motionEnabled) {
+        slot.gyroBias.Skip();
+        return;
+    }
+    if (slot.gyroBias.Add(input.gyro, sceKernelGetProcessTime()) && slot.gyroBiasCorrection) slot.appliedGyroBias = slot.gyroBias.Value();
+}
+}
+
 void Pad::SetConnected(int port, bool connected) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
     auto& slot = slots[port];
     if (slot.connected == connected) return;
-    slot.connected = connected;
-    if (connected) return;
-    slot.state = PadInputState{};
+    const bool intercepted = port != 0 && slot.state.intercepted;
     slot.queue.clear();
+    slot.connected = connected;
+    if (connected) {
+        slot.newConnection = true;
+        return;
+    }
+    slot.state = PadInputState{};
+    slot.state.intercepted = intercepted;
     slot.timestamp = sceKernelGetProcessTime();
     slot.pressedSinceRead = 0;
     slot.pressedAnalogL2 = 0;
@@ -848,6 +901,28 @@ void Pad::SetConnected(int port, bool connected) {
     slot.orientation = Quat{};
     slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     slot.lastFuseTime = 0;
+    ForgetGyroBias(slot);
+}
+
+PadConnection Pad::Connection(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return {};
+    std::lock_guard lock(stateMutex);
+    return {slots[port].connected, CountConnection(slots[port])};
+}
+
+void Pad::ResetSettings(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    const PadSlot defaults;
+    SetTiltCorrection(port, defaults.tiltCorrection);
+    SetAngularVelocityDeadband(port, defaults.angularVelocityDeadband);
+    SetAngularVelocityBiasCorrection(port, defaults.gyroBiasCorrection);
+    SetMotionEnabled(port, defaults.output.motionEnabled);
+    SetVibrationMode(port, defaults.output.vibrationMode);
+    ResetOrientation(port);
+    std::lock_guard lock(stateMutex);
+    ForgetGyroBias(slots[port]);
+    slots[port].connectedCount = 0;
+    slots[port].newConnection = true;
 }
 
 bool Pad::IsConnected(int port) {
@@ -862,6 +937,10 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
     if (failure) std::rethrow_exception(failure);
     auto& slot = slots[port];
     auto input = published;
+    LearnGyroBias(slot, input);
+    if (input.gyroSource != PadGyroSource::Simulated) {
+        for (std::size_t axis = 0; axis < input.gyro.size(); ++axis) input.gyro[axis] -= slot.appliedGyroBias[axis];
+    }
     for (std::size_t i = 0; i < input.touch.size(); ++i) {
         auto& contact = input.touch[i];
         if (!contact.active) continue;

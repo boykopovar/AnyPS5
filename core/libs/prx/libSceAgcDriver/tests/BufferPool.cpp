@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <map>
 #include <limits>
+#include <list>
 #include <memory>
 #include <new>
 #include <set>
@@ -1234,6 +1235,26 @@ void ExactSizeReuse() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "exact-size reuse leaked Vulkan objects");
 }
 
+void AddressedBuffersEndOnWords() {
+    mock = MockDevice{};
+    {
+        auto context = mockContext();
+        constexpr auto addressed = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        const auto check = [&](std::size_t bytes, VkBufferUsageFlags usage, VkDeviceSize created, const std::string& what) {
+            Buffer buffer(context, bytes, usage, HostVisible);
+            Expect(mock.sizes.at(buffer.Handle()) == created, what + " of " + std::to_string(bytes) + " bytes was created with " + std::to_string(mock.sizes.at(buffer.Handle())) + " bytes instead of " + std::to_string(created));
+            Expect(buffer.Bytes().size() == bytes, what + " of " + std::to_string(bytes) + " bytes does not report the requested size");
+        };
+        check(5, addressed, 8, "a new addressable buffer");
+        const auto allocations = mock.allocations;
+        for (const std::size_t bytes : {6, 7, 8, 5}) check(bytes, addressed, 8, "a pooled addressable buffer");
+        check(9, addressed, 12, "a pooled addressable buffer");
+        Expect(mock.allocations == allocations, "the addressable buffers did not reuse the pooled memory");
+        check(5, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 5, "a buffer without a device address");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the addressable buffers leaked Vulkan objects");
+}
+
 void KeptUntilFence() {
     mock = MockDevice{};
     auto context = mockContext();
@@ -1761,6 +1782,32 @@ void HostRefusalAfterPooledCacheRelease() {
     }
     Expect(!mock.memoryBytes.contains(host), "a host fallback refused after the cache release kept the host memory the release pooled");
     cachedHostBuffer.reset();
+}
+
+void AllocationLimitReleasesOldestIdle() {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    constexpr std::uint32_t limit = 32;
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    {
+        auto context = mockContext();
+        MemoryAccounting::ForgetDevice(context.device);
+        context.limits.maxMemoryAllocationCount = limit;
+        context.cacheReclaim = mockCacheReclaim;
+        std::list<DeviceBuffer> held;
+        for (std::uint32_t index = 0; index + 3u < limit; ++index) held.emplace_back(context, 2 * MiB, usage);
+        {
+            DeviceBuffer newest(context, 8 * MiB, usage);
+            DeviceBuffer middle(context, 12 * MiB, usage);
+            DeviceBuffer oldest(context, 16 * MiB, usage);
+        }
+        Expect(mock.allocations == limit && mock.frees == 0, "the pool did not reach the allocation limit with three idle buffers");
+        const auto before = mock.liveBytes;
+        DeviceBuffer made(context, 24 * MiB, usage);
+        Expect(mock.frees == 1 && mock.liveBytes == before - 16 * MiB + 24 * MiB, "an allocation at the limit did not release only the oldest idle buffer");
+        Expect(reclaimMock.requests == 0, "the texture caches were asked for a slot although the pool had idle buffers");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "releasing at the allocation limit leaked a resource");
 }
 
 void RecoveryPauseAfterRefusal() {
@@ -2888,6 +2935,7 @@ int main(int argc, char** argv) {
         SizeClassesAndDirections();
         LargerClass();
         ExactSizeReuse();
+        AddressedBuffersEndOnWords();
         HostImageReuse();
         TableFill();
         TableLookups();
@@ -2920,6 +2968,7 @@ int main(int argc, char** argv) {
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();
+        AllocationLimitReleasesOldestIdle();
         RecoveryPauseAfterRefusal();
         HostRefusalDuringRecoveryPause();
         HostSideFailureDuringRecoveryPause();

@@ -75,6 +75,28 @@ void CheckAllocation() {
     Check("release", sceKernelReleaseDirectMemory(physical, 0x200000), 0, Preset);
 }
 
+void CheckFlexibleNames() {
+    const struct { const char* call; const char* name; int result; int error; } cases[] = {
+        {"map flexible, 32 characters", LongName, SCE_KERNEL_ERROR_ENAMETOOLONG, 63},
+        {"map flexible, null name", nullptr, SCE_KERNEL_ERROR_EFAULT, 14},
+        {"map flexible, empty name", "", 0, Preset},
+        {"map flexible, 31 characters", LongName + 1, 0, Preset},
+    };
+    for (const auto& item : cases) {
+        for (const auto map : {sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory}) {
+            void* mapped = nullptr;
+            *__error_nid_postfix() = Preset;
+            Check(item.call, map(&mapped, Page, 3, 0, item.name), item.result, item.error);
+            Require(mapped != nullptr);
+            Check("unmap", sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), Page), 0, Preset);
+        }
+    }
+    const auto* const unreadable = reinterpret_cast<const char*>(0x10);
+    void* mapped = nullptr;
+    Check("map flexible, unreadable name", sceKernelMapNamedFlexibleMemory(&mapped, Page, 3, 0, unreadable), SCE_KERNEL_ERROR_EFAULT, 14);
+    Check("unmap", sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), Page), 0, Preset);
+}
+
 void CheckQueries() {
     void* mapped = nullptr;
     Require(sceKernelMapNamedFlexibleMemory(&mapped, 4 * Page, 3, 0, "errno") == 0);
@@ -118,6 +140,7 @@ void CheckQueries() {
 
 int main() {
     CheckAllocation();
+    CheckFlexibleNames();
     CheckQueries();
     return mismatches == 0 ? 0 : 1;
 }
