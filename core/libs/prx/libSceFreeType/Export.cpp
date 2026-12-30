@@ -2,6 +2,7 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include FT_OUTLINE_H
 #include FT_SYNTHESIS_H
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
@@ -110,7 +111,15 @@ FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_
 
 bool ReadFontFile(const char* path, std::vector<unsigned char>& bytes) {
     std::filesystem::path hostPath;
-    if (ResolvePathError_nid_no_patch(path, hostPath) != 0) return false;
+    if (ResolvePathError_nid_no_patch(path, hostPath, false, true) != 0) return false;
+    if (AppArchiveOnly_nid_no_patch(hostPath)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(hostPath, &node) || node.Directory) return false;
+        if (node.Size > static_cast<std::uint64_t>(std::numeric_limits<FT_Long>::max()))
+            throw std::runtime_error("FreeType: a file larger than the host FT_Long range is not implemented");
+        bytes.resize(static_cast<std::size_t>(node.Size));
+        return bytes.empty() || AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.data(), node.Size) == node.Size;
+    }
     std::error_code error;
     const auto nativePath = NativeVerbatimPath_nid_no_patch(hostPath, error);
     if (error) return false;
