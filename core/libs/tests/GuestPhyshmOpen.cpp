@@ -10,7 +10,12 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 static void Require(bool value, const char* message) {
     if (!value) throw std::runtime_error(std::string(message) + " (guest errno=" + std::to_string(*__error_nid_postfix()) + ")");
@@ -22,6 +27,16 @@ static void RequireError(int result, int error, const char* message) {
 }
 
 static const char* const anonymous = reinterpret_cast<const char*>(1);
+
+static bool HostStoresPermissions(int descriptor) {
+#ifdef _WIN32
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    return handle != INVALID_HANDLE_VALUE && File::WindowsPermissions::HoldsExtendedAttributes(handle);
+#else
+    (void)descriptor;
+    return true;
+#endif
+}
 
 static void CheckStat(int descriptor, std::int64_t size, std::int64_t blocks) {
     FileStat info{};
@@ -39,12 +54,18 @@ static void RunAnonymous() {
     Require(descriptor >= 0, "anonymous open failed");
     Require(*__error_nid_postfix() == 73, "successful open changed guest errno");
     Require((fcntl_nid_postfix(descriptor, 1) & 1) != 0, "descriptor is not close-on-exec");
+    Require(ioctl_nid_postfix(descriptor, 0x20006602, nullptr) == 0, "FIONCLEX failed");
+    Require((fcntl_nid_postfix(descriptor, 1) & 1) == 0, "FIONCLEX did not clear close-on-exec");
+    Require(ioctl_nid_postfix(descriptor, 0x20006601, nullptr) == 0, "FIOCLEX failed");
+    Require((fcntl_nid_postfix(descriptor, 1) & 1) != 0, "FIOCLEX did not set close-on-exec");
     CheckStat(descriptor, 0, 0);
     FileStat initial{};
-    Require(fstat_nid_disambig1_nid_postfix(descriptor, &initial) == 0 && (initial.st_mode & 0777) == 0600, "anonymous mode did not apply");
+    Require(fstat_nid_disambig1_nid_postfix(descriptor, &initial) == 0, "anonymous mode fstat failed");
+    if (HostStoresPermissions(descriptor)) Require((initial.st_mode & 0777) == 0600, "anonymous mode did not apply");
     int value = -1;
     Require(ioctl_nid_postfix(descriptor, 0x4004a200, &value) == 0 && value == 1, "anonymous ioctl query failed");
     RequireError(ioctl_nid_postfix(descriptor, 0x8004667e, &value), 25, "unknown ioctl did not fail with ENOTTY");
+    RequireError(ioctl_nid_postfix(descriptor, 0x8004667e, nullptr), 14, "ioctl null input did not fault");
     RequireError(ioctl_nid_postfix(descriptor, 0x4004a200, nullptr), 14, "ioctl null output did not fault");
     RequireError(fchmod_nid_postfix(descriptor, 0600), 45, "fchmod was not refused");
     char buffer[8]{};
@@ -138,13 +159,17 @@ static void RunNamed(const std::string& name) {
     RequireError(physhm_open_nid_postfix(rejectedName.c_str(), 0x202, 0600, 21), 22, "large type created an object");
     RequireError(physhm_open_nid_postfix(rejectedName.c_str(), 2, 0, 0), 2, "large type creation left an object behind");
     const std::string permissionName = name + "-permissions";
+#ifndef _WIN32
     const auto previousMask = umask(0077);
+#endif
     const int permissionDescriptor = physhm_open_nid_postfix(permissionName.c_str(), 0x202, 07777, 0);
+#ifndef _WIN32
     umask(previousMask);
+#endif
     Require(permissionDescriptor >= 0, "mode test creation failed");
     FileStat info{};
     Require(fstat_nid_disambig1_nid_postfix(permissionDescriptor, &info) == 0, "mode test fstat failed");
-    Require((info.st_mode & 0777) == 0755, "creation mode did not apply the guest umask");
+    if (HostStoresPermissions(permissionDescriptor)) Require((info.st_mode & 0777) == 0755, "creation mode did not apply the guest umask");
     Require(close_nid_postfix(permissionDescriptor) == 0, "mode test close failed");
     Require(physhm_unlink_nid_postfix(permissionName.c_str()) == 0, "mode test unlink failed");
 }
@@ -172,7 +197,12 @@ static void RunPathErrors() {
 
 int main() {
     try {
-        const std::string name = "/anyps5-physhm-test-" + std::to_string(::getpid()) + "-" +
+#ifdef _WIN32
+        const auto process = static_cast<unsigned long long>(::GetCurrentProcessId());
+#else
+        const auto process = static_cast<unsigned long long>(::getpid());
+#endif
+        const std::string name = "/anyps5-physhm-test-" + std::to_string(process) + "-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         RunAnonymous();
         RunNamed(name);

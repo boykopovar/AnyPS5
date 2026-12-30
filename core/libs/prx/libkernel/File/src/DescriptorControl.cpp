@@ -652,13 +652,6 @@ bool CopyIoctlInput(std::uint64_t request, const void* argument, std::vector<uns
 }
 
 int Ioctl(int fd, std::uint64_t request, void* argument) {
-    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(fd)) {
-        const auto command = static_cast<std::uint32_t>(request);
-        if (command != 0x4004a200) return Fail(GuestEnotty);
-        const int value = File::IsAnonymousPhysicalSharedMemoryDescriptor_nid_no_patch(fd) ? 1 : 0;
-        if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
-        return 0;
-    }
     if (IoctlRequestMalformed(request)) return Fail(GuestEnotty);
     std::vector<unsigned char> input;
     if (!CopyIoctlInput(request, argument, input)) return Fail(GuestEfault);
@@ -668,6 +661,12 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
     if (!kind) return Fail(GuestEbadf);
     if (command == CloseOnExecRequest || command == KeepOnExecRequest) {
         SetCloseOnExec(fd, command == CloseOnExecRequest);
+        return 0;
+    }
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(fd)) {
+        if (command != 0x4004a200) return Fail(GuestEnotty);
+        const int value = File::IsAnonymousPhysicalSharedMemoryDescriptor_nid_no_patch(fd) ? 1 : 0;
+        if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
         return 0;
     }
     if (IsKsemDescriptor(fd)) return Fail(GuestEnotty);
