@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_SYNCHRONIZATION_LABELTAKES_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_SYNCHRONIZATION_LABELTAKES_HPP
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -39,7 +40,23 @@ public:
         return found == entries.end() ? 0 : found->second.taken;
     }
 
+    void Issue(std::uint32_t queue, std::uint64_t serial) {
+        late[queue].stores.push_back({serial, 0});
+    }
+
+    void Note(std::uint32_t queue, std::uint64_t issued, std::uint64_t stamp) {
+        const auto found = late.find(queue);
+        if (found == late.end()) return;
+        auto& [stores, noted] = found->second;
+        while (noted < stores.size() && stores[noted].issued <= issued) stores[noted++].stamp = stamp;
+    }
+
     void Retire(std::uint32_t queue, std::uint64_t received) {
+        if (const auto found = late.find(queue); found != late.end()) {
+            auto& [stores, noted] = found->second;
+            for (; noted != 0 && stores.front().stamp <= received; --noted) stores.pop_front();
+            if (!stores.empty()) received = std::min(received, stores.front().issued - 1u);
+        }
         const auto queued = passes.find(queue);
         if (queued == passes.end()) return;
         auto& order = queued->second;
@@ -68,6 +85,16 @@ private:
         std::uint64_t taken = 0;
     };
 
+    struct LateStore {
+        std::uint64_t issued = 0;
+        std::uint64_t stamp = 0;
+    };
+
+    struct LateStores {
+        std::deque<LateStore> stores;
+        std::size_t noted = 0;
+    };
+
     static constexpr std::size_t PassSlotBits = 12;
 
     static std::uint64_t queueDword(std::uint32_t queue, std::uint64_t dword) {
@@ -79,6 +106,7 @@ private:
     }
 
     std::unordered_map<std::uint64_t, Entry> entries;
+    std::unordered_map<std::uint32_t, LateStores> late;
     std::unordered_map<std::uint32_t, std::deque<std::pair<std::uint64_t, std::uint64_t>>> passes;
     std::array<std::atomic<std::uint32_t>, std::size_t{1} << PassSlotBits> passCounts{};
 };
