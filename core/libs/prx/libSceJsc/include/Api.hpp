@@ -78,6 +78,7 @@ int APS5_VABI _ZN3JSC12CachePayloadD2Ev();
 int APS5_VABI _ZN3JSC2VM29scopedArgumentsTableSpaceSlowEv();
 int APS5_VABI _ZN9Inspector14ConsoleMessageC2EN3JSC13MessageSourceENS1_11MessageTypeENS1_12MessageLevelERKN3WTF6StringEONS5_3RefINS_15ScriptArgumentsENS5_13DumbPtrTraitsISA_EEEEPNS1_14JSGlobalObjectEm();
 void APS5_VABI _ZN9Inspector13AgentRegistryC1Ev(void* self);
+void APS5_VABI _ZN9Inspector13AgentRegistry6appendESt10unique_ptrINS_18InspectorAgentBaseESt14default_deleteIS2_EE(void* self, void* agent);
 int APS5_VABI _ZN3JSC2VM16weakSetSpaceSlowEv();
 int APS5_VABI _ZN3JSC17checkModuleSyntaxEPNS_14JSGlobalObjectERKNS_10SourceCodeERNS_11ParserErrorE();
 int APS5_VABI _ZN9Inspector14InspectorAgentD1Ev();

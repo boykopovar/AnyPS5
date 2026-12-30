@@ -1,4 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceJsc/include/Api.hpp"
+#include "prx/libSceJsc/include/WtfSha1Exports.hpp"
+#include "prx/libSceNKWebKit/tests/GuestPages.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -23,16 +26,18 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
-template<class Function>
+template<class Exception = std::exception, class Function>
 void RequireThrows(Function function) {
     bool threw = false;
     try {
         function();
-    } catch (const std::exception&) {
+    } catch (const Exception&) {
         threw = true;
     }
     Require(threw);
 }
+
+constexpr void (APS5_VABI* Append)(void*, void*) = _ZN9Inspector13AgentRegistry6appendESt10unique_ptrINS_18InspectorAgentBaseESt14default_deleteIS2_EE;
 
 using Constructor = void (APS5_VABI*)(AgentRegistry*);
 using Destructor = void (APS5_VABI*)(AgentRegistry*);
@@ -139,6 +144,104 @@ void TestConstructor() {
     Require(registry->capacity == 0);
     Require(registry->size == 0);
     std::printf("Inspector::AgentRegistry constructor: null buffer, zero capacity and size passed\n");
+}
+
+void TestAppend() {
+    AgentRegistry registry{};
+    _ZN9Inspector13AgentRegistryC1Ev(&registry);
+    InspectorAgentBase* agents[17]{};
+    callCount = 0;
+    for (unsigned i = 0; i < 17; ++i) {
+        agents[i] = &MakeAgent(static_cast<int>(i))->base;
+        auto* owner = agents[i];
+        auto** previous = registry.buffer;
+        if (i == 1 || i == 16) {
+            RequireThrows<std::invalid_argument>([&] { Append(&registry, &registry.buffer[0]); });
+            Require(registry.buffer == previous && registry.size == i && registry.capacity == 16);
+            for (unsigned j = 0; j < i; ++j) Require(registry.buffer[j] == agents[j]);
+        }
+        if (i == 16) {
+            const auto* allocator = RegisteredPersistenceAllocator_nid_no_patch();
+            Require(allocator);
+            RegisterPersistenceAllocator_nid_no_patch(nullptr);
+            RequireThrows<std::runtime_error>([&] { Append(&registry, &owner); });
+            RegisterPersistenceAllocator_nid_no_patch(allocator);
+            Require(owner == agents[i] && registry.buffer == previous && registry.size == 16 && registry.capacity == 16);
+            for (unsigned j = 0; j < i; ++j) Require(registry.buffer[j] == agents[j]);
+        }
+        if (i == 1) {
+            const auto* allocator = RegisteredPersistenceAllocator_nid_no_patch();
+            RegisterPersistenceAllocator_nid_no_patch(nullptr);
+            Append(&registry, &owner);
+            RegisterPersistenceAllocator_nid_no_patch(allocator);
+            Require(registry.buffer == previous);
+        } else {
+            Append(&registry, &owner);
+        }
+        Require(!owner && registry.size == i + 1 && registry.capacity == (i < 16 ? 16u : 21u));
+        Require(registry.buffer && (i == 0 || i == 16 || registry.buffer == previous));
+        for (unsigned j = 0; j <= i; ++j) Require(registry.buffer[j] == agents[j]);
+        Require(callCount == 0);
+    }
+    _ZN9Inspector13AgentRegistry13discardValuesEv(&registry);
+    Require(callCount == 17);
+    for (int i = 0; i < 17; ++i) Require(calls[i].slot == CallSlot::DiscardValues && calls[i].agent == i);
+    callCount = 0;
+    _ZN9Inspector13AgentRegistryD1Ev(&registry);
+    Require(callCount == 34 && !registry.buffer && registry.capacity == 0);
+    for (int i = 0; i < 17; ++i) {
+        Require(calls[i].slot == CallSlot::DiscardAgent && calls[i].agent == i);
+        Require(calls[i + 17].slot == CallSlot::Delete && calls[i + 17].agent == i);
+    }
+}
+
+void TestAppendFailures() {
+    AgentRegistry registry{};
+    _ZN9Inspector13AgentRegistryC2Ev(&registry);
+    auto* agent = &MakeAgent(8)->base;
+    auto* owner = agent;
+    callCount = 0;
+    RequireThrows<std::invalid_argument>([&] { Append(nullptr, &owner); });
+    RequireThrows<std::invalid_argument>([&] { Append(&registry, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { Append(&registry, &registry.buffer); });
+    RequireThrows<std::invalid_argument>([&] { Append(&registry, &registry.capacity); });
+    alignas(AgentRegistry) unsigned char bytes[sizeof(AgentRegistry) + 1]{};
+    RequireThrows<std::invalid_argument>([&] { Append(bytes + 1, &owner); });
+    RequireThrows<std::invalid_argument>([&] { Append(&registry, bytes + 1); });
+    AgentRegistry unaligned{reinterpret_cast<InspectorAgentBase**>(bytes + 1), 1, 0};
+    RequireThrows<std::invalid_argument>([&] { Append(&unaligned, &owner); });
+    AgentRegistry overlapping{nullptr, 1, 0};
+    overlapping.buffer = reinterpret_cast<InspectorAgentBase**>(&overlapping);
+    RequireThrows<std::invalid_argument>([&] { Append(&overlapping, &owner); });
+    Require(overlapping.buffer == reinterpret_cast<InspectorAgentBase**>(&overlapping) && !overlapping.size);
+    AgentRegistry spare{&owner, 1, 0};
+    RequireThrows<std::invalid_argument>([&] { Append(&spare, &owner); });
+    Require(!spare.size && owner == agent);
+    GuestPages pages;
+    auto* slot = pages.LastBytes(sizeof(owner));
+    std::memcpy(slot, &owner, sizeof(owner));
+    pages.MakeReadOnly();
+    RequireThrows<std::invalid_argument>([&] { Append(&registry, pages.LastBytes(0)); });
+    RequireThrows<std::invalid_argument>([&] { Append(&registry, slot); });
+    Require(!std::memcmp(slot, &agent, sizeof(agent)));
+    AgentRegistry readOnly{reinterpret_cast<InspectorAgentBase**>(slot), 1, 0};
+    RequireThrows<std::invalid_argument>([&] { Append(&readOnly, &owner); });
+    Require(!readOnly.size && !std::memcmp(slot, &agent, sizeof(agent)));
+    AgentRegistry oversized{reinterpret_cast<InspectorAgentBase**>(slot), 0x20000000u, 0};
+    RequireThrows<std::length_error>([&] { Append(&oversized, &owner); });
+    AgentRegistry invalid{nullptr, 0, 1};
+    RequireThrows<std::invalid_argument>([&] { Append(&invalid, &owner); });
+    Require(owner == agent && !registry.buffer && registry.capacity == 0 && registry.size == 0 && callCount == 0);
+
+    Append(&registry, &owner);
+    Require(!owner && registry.size == 1 && registry.buffer[0] == agent);
+    Append(&registry, &owner);
+    Require(registry.size == 2 && registry.buffer[0] == agent && !registry.buffer[1]);
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector13AgentRegistry13discardValuesEv(&registry); });
+    Require(callCount == 0);
+    registry.size = 1;
+    _ZN9Inspector13AgentRegistryD2Ev(&registry);
+    Require(callCount == 2 && calls[0].slot == CallSlot::DiscardAgent && calls[1].slot == CallSlot::Delete);
 }
 
 void TestDispatch() {
@@ -254,6 +357,8 @@ void TestNull() {
 
 int main() {
     TestConstructor();
+    TestAppend();
+    TestAppendFailures();
     TestDispatch();
     TestDestruction();
     TestNull();
