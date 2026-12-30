@@ -102,4 +102,6 @@ static_assert(offsetof(HistoryItem, policyContainer) == 192);
 using HistoryItemChangedHook = void (*)(HistoryItem*);
 extern HistoryItemChangedHook historyItemChangedHook;
 
+std::int64_t GenerateSequenceNumber();
+
 }

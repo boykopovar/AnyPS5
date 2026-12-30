@@ -101,9 +101,8 @@ public:
     }
 
     void SendRest() {
-        sendsRest = true;
+        ++releases;
         std::this_thread::sleep_for(200ms);
-        sendsRest = false;
     }
 
     std::vector<std::string> TakeRequests() {
@@ -124,6 +123,7 @@ private:
     }
 
     void Answer(Socket client) {
+        const auto release = releases.load();
         std::string request;
         char buffer[4096];
         while (request.find("\r\n\r\n") == std::string::npos) {
@@ -139,7 +139,7 @@ private:
 #endif
         if (!reply.text.empty()) send(client, reply.text.data(), static_cast<int>(reply.text.size()), flags);
         if (!reply.rest.empty()) {
-            while (!sendsRest && !isClosing) std::this_thread::sleep_for(1ms);
+            while (releases == release && !isClosing) std::this_thread::sleep_for(1ms);
             send(client, reply.rest.data(), static_cast<int>(reply.rest.size()), flags);
         }
         if (reply.staysOpen) {
@@ -163,7 +163,7 @@ private:
 
     Listener listener;
     std::atomic<bool> isClosing{false};
-    std::atomic<bool> sendsRest{false};
+    std::atomic<std::size_t> releases{0};
     std::mutex mutex;
     std::map<std::string, std::deque<Reply>> replies;
     std::vector<std::string> requests;

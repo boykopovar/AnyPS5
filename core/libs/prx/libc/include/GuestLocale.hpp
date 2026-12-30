@@ -590,6 +590,7 @@ extern "C" const char* APS5_VABI CtypeDoToupperRange_nid_no_patch(const GuestLoc
 extern "C" void APS5_VABI CtypeDestroy_nid_no_patch(GuestLocale::CtypeFacet* self);
 extern "C" void APS5_VABI CtypeDelete_nid_no_patch(GuestLocale::CtypeFacet* self);
 extern "C" const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch();
+extern "C" bool LibcOwnsLocaleVtable_nid_no_patch(const GuestLocale::FacetVtable* table);
 extern "C" GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Implementation* next);
 extern "C" GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch();
 extern "C" void LibcReleaseLocale_nid_no_patch(GuestLocale::Implementation* locale);
