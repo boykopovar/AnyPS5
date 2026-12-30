@@ -522,6 +522,10 @@ void MetadataUnderTargetOfOneDraw(AgcDriver::VulkanDevice& device) {
     }
 }
 
+struct NotTested {
+    const char* reason;
+};
+
 void RepeatedFrames(AgcDriver::VulkanDevice& device) {
     Scene scene(device);
     const auto first = scene.Compressed(0, 18u * Tile);
@@ -531,10 +535,7 @@ void RepeatedFrames(AgcDriver::VulkanDevice& device) {
     for (unsigned frame = 0; frame < 4; ++frame) {
         const auto name = " of frame " + std::to_string(frame);
         scene.FillKeys(first, 0x00u);
-        if (!scene.Watched()) {
-            std::puts("host imports are compared, not watched: targets that reuse each other every frame are not tested");
-            return;
-        }
+        if (!scene.Watched()) throw NotTested{"host imports are compared, not watched"};
         scene.FillKeys(early, 0x40u);
         scene.Draw({{early, Red}, {first, Green}});
         scene.ExpectCleared(first, Green, 0u, "the first target" + name);
@@ -581,15 +582,19 @@ int main() {
             return VulkanTestSkipped;
         }
         unsigned failed = 0;
+        unsigned notTested = 0;
         for (const auto& [name, run] : Cases) {
             try {
                 run(*device);
+            } catch (const NotTested& skip) {
+                std::printf("%s: not tested, %s\n", name, skip.reason);
+                ++notTested;
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "%s failed: %s\n", name, error.what());
                 ++failed;
             }
         }
-        std::printf("multisampled color targets over memory of other targets: %zu of %zu cases passed\n", Cases.size() - failed, Cases.size());
+        std::printf("multisampled color targets over memory of other targets: %zu of %zu cases passed, %u not tested\n", Cases.size() - failed - notTested, Cases.size(), notTested);
         return failed == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
