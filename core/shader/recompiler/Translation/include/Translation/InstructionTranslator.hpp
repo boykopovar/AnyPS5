@@ -40,6 +40,7 @@ struct TranslateOptions {
     bool fragmentShaderBarycentricEnabled = false;
     std::uint32_t hostInterpolatedInputs = 0;
     bool interpolationFunctions = false;
+    bool hostInterpolationOffsets = false;
     bool nativeFloat16 = false;
     bool float32FlushToZero = false;
     bool float32FlushDeclared = false;
@@ -49,6 +50,7 @@ struct TranslateOptions {
     bool nativeFloat16Fma = false;
     bool float16HostNans = false;
     bool nativeInteger16 = false;
+    bool bufferLoadsIgnorePrevious = false;
     std::optional<ShaderFloatMode> floatMode;
     ShaderStageInputInfo inputInfo;
     const EmbeddedFetchPlan* embeddedFetch = nullptr;

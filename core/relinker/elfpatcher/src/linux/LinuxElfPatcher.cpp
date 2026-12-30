@@ -896,9 +896,10 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     std::uint64_t tableOff = phOff;
     std::uint16_t tableSlots = phNum;
-    const bool pageZeroLoadRequested = _pageZeroAlias && _fixedBase && *_fixedBase != 0 &&
-        std::any_of(originalHeaders.begin(), originalHeaders.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_LOAD && ph.MappedAddress == 0; });
     auto headers = WithProcessParameterRecord(originalHeaders);
+    std::erase_if(headers, [](const Domain::ProgramHeader& ph) { return ph.Type == PT_LOAD && ph.MemorySize == 0; });
+    const bool pageZeroLoadRequested = _pageZeroAlias && _fixedBase && *_fixedBase != 0 &&
+        std::any_of(headers.begin(), headers.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_LOAD && ph.MappedAddress == 0; });
     if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(headers) + (pageZeroLoadRequested ? std::size_t{1} : std::size_t{0}); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
         alignBuf(buf, kPhdrHeaderAlignment);
         tableOff = static_cast<std::uint64_t>(buf.size());

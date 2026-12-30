@@ -1,0 +1,5 @@
+# libkernel
+
+## change [Thread cancellation]
+
+- [Thread cancellation](../../../core/libs/prx/libkernel/Pthread/src/Thread.cpp) (libkernel) - a cancellation point in a signal or exception handler acts on a request, where libthr disables deferred cancellation. A handler that itself waits leaves the wait it interrupted unregistered, so a later request does not wake it. PS5 mid-sleep cancellation is unmeasured; [firmware 13.42 checks](https://github.com/boykopovar/AnyPS5/pull/8916#issuecomment-6416760904) support the SCE checks before and after sleep, and six deferred tests pin that long SCE waits do not wake. POSIX `usleep`/`nanosleep`/`_nanosleep` wake only above 1 ms; `sleep` wakes. Requests act only in `scePthreadTestcancel`, condition-variable, semaphore, join, sleep and signal waits, their POSIX names, and infinite `poll` with nothing to wait for. States/types 0/1 and 0/2, canceled value 1 and cleanup layout follow FreeBSD libthr, not console measurements. Asynchronous cancellation acts like deferred except at the two set calls.

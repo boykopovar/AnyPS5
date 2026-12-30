@@ -75,7 +75,7 @@ std::u16string toUtf16(const std::string& text) {
 
 }
 
-WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules, const WindowsTlsLayout& tlsLayout) const {
+WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules, const WindowsTlsLayout& tlsLayout, const std::vector<PeRelroRange>& relroRanges) const {
     if (!imports.empty() && libraries.empty())
         throw Domain::RelinkerException("ELF imports have no DT_NEEDED libraries");
     const auto path = normalizeRunPath(runPath);
@@ -181,6 +181,14 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         nidNames.push_back(named ? std::optional(addString(Nid::ComputeNid(import.Name, ""))) : std::nullopt);
     }
 
+    std::vector<std::string> libraryNames;
+    libraryNames.reserve(libraries.size());
+    for (const auto& path : libraries) {
+        auto name = std::filesystem::path(path).filename().string();
+        if (name.ends_with(".guest.prx")) name.resize(name.size() - 10);
+        libraryNames.push_back(std::move(name));
+    }
+    std::map<std::vector<std::uint32_t>, std::uint32_t> tableRvas;
     std::vector<std::uint32_t> searchTables;
     std::vector<std::uint32_t> searchCounts;
     std::vector<bool> platformTlsResolvers;
@@ -197,8 +205,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         for (std::size_t index = 0; index < libraries.size(); ++index) {
             if (scope != nullptr && !scope->empty() && index < guestModules.size() &&
                 std::find(scope->begin(), scope->end(), guestModules[index].Path) == scope->end()) continue;
-            auto name = std::filesystem::path(libraries[index]).filename().string();
-            if (name.ends_with(".guest.prx")) name.resize(name.size() - 10);
+            const auto& name = libraryNames[index];
             const bool guestName = index < guestModules.size() &&
                 std::find(guestModules[index].Names.begin(), guestModules[index].Names.end(), import.Library) != guestModules[index].Names.end();
             if ((import.Library.empty() && !onExecutable(index)) || name == library || guestName) order.push_back(CheckedRva(index));
@@ -228,15 +235,19 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
                 }
             }
         }
-        Io::AlignBuffer(data, 4);
         platformTlsResolvers.push_back(std::none_of(order.begin(), order.end(), [&](auto index) {
             return index < guestModules.size() && !guestModules[index].UsePlatformTlsResolver;
         }));
-        searchTables.push_back(CheckedRva(dataRva + data.size()));
+        const auto [table, inserted] = tableRvas.try_emplace(order);
+        if (inserted) {
+            Io::AlignBuffer(data, 4);
+            table->second = CheckedRva(dataRva + data.size());
+            for (const auto index : order) Io::AppendU32(data, index);
+        }
+        searchTables.push_back(table->second);
         searchCounts.push_back(CheckedRva(order.size()));
         for (std::size_t position = 0; position < order.size(); ++position) {
             const auto index = order[position];
-            Io::AppendU32(data, index);
             const bool fallback = position >= familyBegin && position < familyEnd && libraries[index] != "libkernel.prx";
             if (fallback) familyFallbacks[index] = true;
             else if (!import.Library.empty()) imported[index] = true;
@@ -320,6 +331,8 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     std::vector<std::uint32_t> errorRvas;
     for (const auto& error : errors)
         errorRvas.push_back(addString(error));
+    const auto relroError = errorRvas.size();
+    errorRvas.push_back(addString("FAIL: cannot protect RELRO pages\n"));
     if (data.size() <= diagnosticsOffset)
         throw Domain::RelinkerException("Empty startup diagnostics");
 
@@ -847,6 +860,30 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         code.Rip({0x8b, 0x05}, unresolvedCount);
         code.Emit({0x85, 0xc0});
         unresolvedBranches.push_back(code.Branch({0x0f, 0x85}));
+    }
+    const auto protectRelro = [&](const std::optional<std::uint32_t> moduleHandleRva, const std::vector<PeRelroRange>& ranges) {
+        for (const auto& relro : ranges) {
+            if (relro.Size == 0) continue;
+            if (moduleHandleRva) {
+                code.Rip({0x48, 0x8b, 0x0d}, *moduleHandleRva);
+                code.Emit({0x48, 0x8d, 0x89});
+                code.U32(relro.Rva);
+            } else {
+                code.Rip({0x48, 0x8d, 0x0d}, relro.Rva);
+            }
+            code.Emit({0xba});
+            code.U32(relro.Size);
+            code.Emit({0x41, 0xb8, 2, 0, 0, 0});
+            code.Emit({0x4c, 0x8d, 0x4c, 0x24, 0x38});
+            call("VirtualProtect");
+            code.Emit({0x89, 0xc0});
+            requireNonzero(relroError, 0xc0000005u);
+        }
+    };
+    if (!lazyBinding) {
+        protectRelro(std::nullopt, relroRanges);
+        for (std::size_t index = 0; index < guestModules.size(); ++index)
+            protectRelro(CheckedRva(handles + index * 8), guestModules[index].RelroRanges);
     }
     code.Rip({0x48, 0x8d, 0x0d}, reportLibrary);
     call("GetModuleHandleW");

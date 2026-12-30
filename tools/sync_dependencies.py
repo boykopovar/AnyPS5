@@ -163,13 +163,15 @@ def linked_operations(rows):
                 external.append(dict(waiter=index, token=token))
                 continue
             source = producers[token]
-            gap = row["start_us"] - rows[source]["end_us"]
+            producer_end = rows[source]["end_us"]
+            if row["start_us"] < producer_end:
+                raise ValueError("wait precedes producer completion")
+            gap = row["start_us"] - producer_end
             if not math.isfinite(gap):
                 raise ValueError(f"operation {index} has a nonfinite synchronization gap")
-            if gap < 0:
-                raise ValueError("wait precedes producer completion")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
-            if index not in previous or costs[source] > costs[previous[index]]:
+            if (index not in previous or costs[source] > costs[previous[index]] or
+                    (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]

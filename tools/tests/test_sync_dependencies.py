@@ -59,6 +59,28 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.linked_operations([a, dict(c, start_us=2)])
 
+    def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
+        time = 2 ** 53
+        producer = dict(name="producer", lane="cpu", start_us=time - 2,
+                        end_us=time + 1, signals=["fence"])
+        consumer = dict(name="consumer", lane="gpu", start_us=float(time),
+                        end_us=time + 4, waits=["fence"])
+        for rows in ([producer, consumer], [consumer, producer]):
+            with self.subTest(order=[row["name"] for row in rows]):
+                with self.assertRaisesRegex(ValueError, "wait precedes producer completion"):
+                    subject.linked_operations(rows)
+
+        touching = subject.linked_operations([
+            dict(producer, end_us=time),
+            dict(consumer, end_us=time + 4),
+        ])
+        self.assertEqual(touching["links"][0]["gap_us"], 0)
+        fractional = subject.linked_operations([
+            dict(producer, start_us=7, end_us=10),
+            dict(consumer, start_us=10.25, end_us=14.25),
+        ])
+        self.assertEqual(fractional["links"][0]["gap_us"], 0.25)
+
     def test_nonfinite_derived_costs_fail_before_writing_reports(self):
         import gzip
         import subprocess
@@ -302,6 +324,18 @@ class ClosedPipeTests(unittest.TestCase):
             subject.sys.stdout.flush()
         finally:
             subject.sys.stdout = original
+
+    def test_equal_cost_predecessors_use_lowest_operation_index_independent_of_wait_order(self):
+        first = dict(name="first", lane="cpu", start_us=0, end_us=3, signals=["first"])
+        second = dict(name="second", lane="cpu", start_us=0, end_us=3, signals=["second"])
+        consumer = dict(name="consumer", lane="gpu", start_us=4, end_us=6)
+        graphs = [subject.linked_operations([first, second, dict(consumer, waits=tokens)])
+                  for tokens in (["first", "second"], ["second", "first"])]
+        for graph, tokens in zip(graphs, (["first", "second"], ["second", "first"])):
+            self.assertEqual(graph["critical_path"], [0, 2])
+            self.assertEqual(graph["path_work_us"], 5)
+            self.assertEqual([link["token"] for link in graph["links"]], tokens)
+        self.assertEqual(graphs[0]["critical_path"], graphs[1]["critical_path"])
 
 
 if __name__ == "__main__":
