@@ -1665,12 +1665,12 @@ bool specializedCacheEnabled() {
     return enabled;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SharedSpirv cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     if (!specializedCacheEnabled()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
-    std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
-    words = specializeWords(artifact, classes, constants, target);
+    SharedSpirv loaded;
+    if (ShaderDiskCache::LoadSpecialized(key, loaded)) return loaded;
+    auto words = specializeWords(artifact, classes, constants, target);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
 }
@@ -1791,7 +1791,8 @@ std::shared_ptr<const SpecializationTrace> tracedDescriptors(const Specializatio
 }
 
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
-    auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
+    auto specialized = cachedSpecializeWords(artifact, classes, constants, target);
+    const auto materialized = specialized.Words();
     auto module = std::make_shared<SpecializedModule>();
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
@@ -1815,11 +1816,13 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         cursor += count;
     }
     if (compute && traceSpecializationVariants()) module->trace = specializationTrace(artifact, info, constants);
-    auto spirv = InternSpirv(std::move(materialized));
+    auto spirv = InternSpirv(std::move(specialized));
     module->hash = spirv.ContentHash();
     module->words = spirv.size();
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
+    ShaderDiskCache::ReleaseRead(spirv);
+    ShaderDiskCache::ReleaseRead(artifact.spirv);
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
 }
@@ -1843,7 +1846,7 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
         bool pending = false;
         try {
             key = specializedCacheKey(artifact, classes, constants, target);
-            std::vector<std::uint32_t> words;
+            SharedSpirv words;
             if (ShaderDiskCache::LoadSpecialized(key, words, &pending, module.words)) loaded = InternSpirv(std::move(words));
         } catch (const std::bad_alloc&) {
             loaded = SharedSpirv{};
@@ -1856,6 +1859,8 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
             (pending ? counts.reloadedPending : counts.reloadedFile).fetch_add(1, std::memory_order_relaxed);
             counts.reloadedBytes.fetch_add(loaded.size() * sizeof(std::uint32_t), std::memory_order_relaxed);
             module.spirv = loaded.Weaken();
+            ShaderDiskCache::ReleaseRead(loaded);
+            ShaderDiskCache::ReleaseRead(artifact.spirv);
             keepSpecializedWords(loaded);
             return loaded;
         }
@@ -2020,7 +2025,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
         {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SampleCounterBase, "sample-counter", false}, {HeapCountBase, "heap-count", false},
-        {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
+        {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {StoreChannelsBase, "store-channels", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
         {PointRoundCoordBase, "point-round-coord", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {VolumeFilterBase, "volume-filter", false}, {GatherBorderBase, "gather-border", false},
@@ -2479,8 +2484,7 @@ std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& ar
     return key;
 }
 
-SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
-    SharedSpirv spirv(std::move(words));
+SharedSpirv InternSpirv(SharedSpirv spirv) {
     const auto hash = spirv.ContentHash();
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, std::vector<SharedSpirv::Weak>> interned;
