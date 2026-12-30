@@ -245,6 +245,7 @@ struct SpirvEmitterState {
     std::vector<std::uint32_t> memoryByteOffsets;
     std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedBufferFunctions;
     std::map<std::array<std::uint32_t, 7>, std::uint32_t> formattedGpuBufferFunctions;
+    std::unordered_map<const IrValue*, std::uint32_t> formattedLoopLoads;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
         std::uint32_t guard = 0;
@@ -313,6 +314,7 @@ struct SpirvEmitterState {
     std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
     std::array<std::array<std::uint32_t, 2>, 2> bdaSpanReadFunctions {};
     std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaGroupedLoads;
+    std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaLoopGroupedLoads;
     struct BdaAnchor {
         std::uint32_t lowRegister = 0;
         std::uint32_t highRegister = 0;
@@ -374,6 +376,7 @@ struct SpirvEmitterState {
     std::array<std::vector<std::uint32_t>, 2> vectorWindowSlots {};
     bool meshWindowBuffer = false;
     bool splitState = false;
+    bool sharesReadSites = false;
     std::uint32_t splitStateVariable = 0;
     std::uint32_t meshWindowBufferVariable = 0;
     std::uint32_t meshWindowSlotVariable = 0;
