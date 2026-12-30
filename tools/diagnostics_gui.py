@@ -128,7 +128,8 @@ class Window:
     def sort(self, tree, column):
         reverse = getattr(tree, "order", None) == column
         tree.order = None if reverse else column
-        for n, key in enumerate(sorted(tree.get_children(), key=lambda k: tree.set(k, column), reverse=reverse)):
+        keys = sorted(tree.get_children(), key=lambda k: str(tree.data[k].get(column, "")), reverse=reverse)
+        for n, key in enumerate(keys):
             tree.move(key, "", n)
 
     def populate(self):

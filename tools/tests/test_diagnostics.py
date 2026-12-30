@@ -1065,5 +1065,30 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
             start.assert_called_once_with("summary", str(self.trace))
 
 
+@unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
+class DiagnosticsTableTests(unittest.TestCase):
+    def setUp(self):
+        import diagnostics_gui as gui
+        root = gui.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with mock.patch.object(gui.Window, "start"):
+            self.window = gui.Window(root)
+        root.update_idletasks()
+
+    def test_gui_sort_full_values(self):
+        window = self.window
+        window.report = {"findings": [dict(subject=name, evidence={"detail": "x" * 500 + name})
+                                      for name in ("Bravo", "Alpha")]}
+        window.populate()
+        tree = window.table
+        first, second = tree.get_children()
+        self.assertEqual(tree.set(first, "evidence"), tree.set(second, "evidence"))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (second, first))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (first, second))
+
+
 if __name__ == "__main__":
     unittest.main()
