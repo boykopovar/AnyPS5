@@ -1653,8 +1653,7 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
         const std::string stored = entry.path().filename().string();
         if (!stored.starts_with(prefix)) return;
         const std::string name = stored.substr(prefix.size());
-        if (prefix.empty() && stored.size() >= sizeof(SceSaveDataDirName::data) && stored.starts_with(PlayerMarker)) return;
-        if (!dir_name_match(name.c_str(), pattern)) {
+        if (name.size() >= sizeof(SceSaveDataDirName::data) || !valid_dir_name(name) || !dir_name_match(name.c_str(), pattern)) {
             return;
         }
         Match match{name, entry.path().string(), {}, search_info(entry.path().string())};
