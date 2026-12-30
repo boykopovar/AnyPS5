@@ -7,21 +7,24 @@ const element = () => Object.assign(new EventTarget(), {
     attributes: new Map(),
     style: {setProperty() {}, removeProperty() {}},
     value: '',
-    focused: false,
     isConnected: true,
     append(...children) { this.children.push(...children); },
     replaceChildren() { this.children = []; },
     setAttribute(name, value) { this.attributes.set(name, value); },
-    focus() { this.focused = true; },
+    focus() { document.activeElement = this; },
     scrollIntoView() {}
 });
 const dialog = Object.assign(element(), {
     open: false,
     showModal() { this.open = true; },
-    close() { this.open = false; }
+    close() {
+        this.open = false;
+        document.activeElement = document.body;
+    }
 });
 const nodes = new Map([['picker-dialog', dialog]]);
 globalThis.document = {
+    body: element(),
     getElementById(id) {
         if (!nodes.has(id)) nodes.set(id, element());
         return nodes.get(id);
@@ -117,7 +120,7 @@ test('a delayed close event leaves the reopened picker active', () => {
 
     assert.equal(first.trigger.attributes.get('aria-expanded'), 'false');
     assert.equal(second.trigger.attributes.get('aria-expanded'), 'true');
-    assert.equal(second.trigger.focused, false);
+    assert.equal(document.activeElement, document.getElementById('picker-search'));
     const pickerOptions = document.getElementById('picker-options');
     pickerOptions.children[1].dispatchEvent(new Event('click'));
     dialog.dispatchEvent(new Event('close'));
@@ -125,5 +128,28 @@ test('a delayed close event leaves the reopened picker active', () => {
     assert.equal(first.select.value, 'J');
     assert.equal(second.select.value, 'J');
     assert.equal(second.trigger.attributes.get('aria-expanded'), 'false');
-    assert.equal(second.trigger.focused, true);
+    assert.equal(document.activeElement, second.trigger);
+});
+
+test('a delayed close preserves keyboard focus moved to another control', () => {
+    const binding = createDropdown({label: 'Cross key', choices: ['J', 'K'], value: 'J', text: {}});
+    const type = createDropdown({label: 'Cross type', choices: ['KEY', 'MOUSE'], value: 'KEY', text: {}});
+    const pressArrowDown = () => {
+        const event = Object.assign(new Event('keydown', {cancelable: true}), {key: 'ArrowDown'});
+        document.activeElement.dispatchEvent(event);
+    };
+
+    binding.focus();
+    pressArrowDown();
+    choose(binding, 'K');
+    type.focus();
+    dialog.dispatchEvent(new Event('close'));
+
+    assert.equal(binding.trigger.attributes.get('aria-expanded'), 'false');
+    assert.equal(document.activeElement, type.trigger);
+    pressArrowDown();
+    assert.equal(type.trigger.attributes.get('aria-expanded'), 'true');
+    dialog.close();
+    dialog.dispatchEvent(new Event('close'));
+    assert.equal(document.activeElement, type.trigger);
 });

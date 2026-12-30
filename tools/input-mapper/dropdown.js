@@ -113,7 +113,7 @@ dialog.addEventListener('close', () => {
     const current = active;
     active = undefined;
     current?.trigger.setAttribute('aria-expanded', 'false');
-    if (current?.trigger.isConnected) current.trigger.focus({preventScroll: true});
+    if (current?.trigger.isConnected && document.activeElement === document.body) current.trigger.focus({preventScroll: true});
 });
 window.addEventListener('resize', positionPicker);
 
