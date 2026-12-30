@@ -774,10 +774,7 @@ int APS5_VABI scePadIsRemoteController(int handle, bool* remote) {
 }
 
 int APS5_VABI scePadSetAngularVelocityBiasCorrectionState(int handle, bool enabled) {
- if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (enabled) NotImplemented_nid_no_patch(__func__);
- return PAD_OK;
+ return ChangeSetting(handle, [enabled](int port) { Pad::SetAngularVelocityBiasCorrection(port, enabled); });
 }
 
 APS5_EXPORT("n3kSX62fgNo", scePadUnknown_n3kSX62fgNo);

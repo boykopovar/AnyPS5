@@ -19,6 +19,8 @@ struct PadTouchPoint {
     bool operator==(const PadTouchPoint&) const = default;
 };
 
+enum class PadGyroSource : std::uint8_t { Controller, ControllerAndSimulated, Simulated };
+
 struct PadInputState {
     std::uint32_t buttons = 0;
     std::array<std::uint8_t, 4> sticks{128, 128, 128, 128};
@@ -29,6 +31,7 @@ struct PadInputState {
     bool hasMotion = false;
     std::array<float, 3> accel{0.0f, 9.80665f, 0.0f};
     std::array<float, 3> gyro{0.0f, 0.0f, 0.0f};
+    PadGyroSource gyroSource = PadGyroSource::Controller;
     std::array<PadTouchPoint, 2> touch{};
     std::uint8_t deviceKind = 0;
     bool intercepted = false;
@@ -91,6 +94,7 @@ void SetTiltCorrection(int port, bool enabled);
 void SetTiltCorrection(bool enabled);
 void SetAngularVelocityDeadband(int port, bool enabled);
 void SetAngularVelocityDeadband(bool enabled);
+void SetAngularVelocityBiasCorrection(int port, bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
 PadConnection Connection(int port);
