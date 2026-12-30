@@ -109,7 +109,7 @@ void Expect(std::uint32_t x, std::uint32_t y, std::byte expected, std::string_vi
     }
 }
 
-void DrawWidths() {
+void DrawWidths(bool lineList) {
     for (std::size_t index = 0; index < Corners.size(); ++index) {
         Vertices[index] = {Corners[index][0] * 2.0f / Width - 1.0f, 1.0f - Corners[index][1] * 2.0f / Height, 0.5f, 1.0f};
     }
@@ -120,8 +120,10 @@ void DrawWidths() {
         Pixels.fill(Kept);
         auto commands = index == 0 ? Setup() : std::vector<std::uint32_t>{};
         Append(commands, 0x69, {0x282, widths[index]});
-        Append(commands, 0x2d, {static_cast<std::uint32_t>(Vertices.size()), 2});
-        const auto label = "submission " + std::to_string(index + 1) + " PA_SU_LINE_CNTL=" + std::to_string(widths[index]);
+        Append(commands, 0x79, {0x242, lineList ? 2u : 4u});
+        Append(commands, 0x69, {0x205, lineList ? 0u : 0x128u});
+        Append(commands, 0x2d, {lineList ? 2u : static_cast<std::uint32_t>(Vertices.size()), 2});
+        const auto label = std::string(lineList ? "line list" : "line polygon mode") + " submission " + std::to_string(index + 1) + " PA_SU_LINE_CNTL=" + std::to_string(widths[index]);
         std::printf("BEGIN %s\n", label.c_str());
         std::fflush(stdout);
         Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
@@ -131,7 +133,7 @@ void DrawWidths() {
         const bool wide = widths[index] == 64u;
         for (std::uint32_t x = 10; x <= 15; ++x) Expect(x, 4, wide ? Written : Kept, label);
         for (std::uint32_t x = 10; x <= 15; ++x) Expect(x, 2, Written, label);
-        for (std::uint32_t y = 5; y <= 8; ++y) Expect(4, y, Written, label);
+        if (!lineList) for (std::uint32_t y = 5; y <= 8; ++y) Expect(4, y, Written, label);
         Expect(60, 2, Kept, label);
         Expect(60, 10, Kept, label);
         std::printf("READBACK_PASS %s interior=%s edge=255 exterior=64\n", label.c_str(), wide ? "255" : "64");
@@ -162,9 +164,10 @@ int main() {
                 return VulkanTestSkipped;
             }
         }
-        DrawWidths();
+        DrawWidths(false);
+        DrawWidths(true);
         AgcDriverShutdown_nid_postfix();
-        std::puts("PA_SU_LINE_CNTL values 8, 64, 8, 64 produced four exact readbacks");
+        std::puts("PA_SU_LINE_CNTL values 8, 64, 8, 64 produced four exact readbacks in line polygon mode and as a line list");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

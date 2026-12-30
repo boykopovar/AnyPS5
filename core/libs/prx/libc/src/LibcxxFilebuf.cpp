@@ -2,8 +2,10 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -178,15 +180,26 @@ char* RetainBuffer(const Filebuf& previous, char* storage, std::size_t size) {
     return retained;
 }
 
-BufferArea ReadArea(Filebuf* buffer, const Filebuf& state) {
-    if (state.currentMode & In) return state.get;
+int SyncOutput(Filebuf* buffer, Filebuf state);
+int SyncInput(Filebuf* buffer, const Filebuf& state);
+
+bool ReadArea(Filebuf* buffer, Filebuf& state, BufferArea& area) {
+    if ((state.currentMode & In) && state.get.begin != nullptr) {
+        area = state.get;
+        return true;
+    }
+    if (state.currentMode & Out) {
+        if (SyncOutput(buffer, state) != 0) return false;
+        RequireSameFile(buffer, state.file);
+        state = Read(buffer);
+    }
     auto* const begin = state.alwaysNoconv ? state.external : state.internal;
     auto* const end = Advance(begin, state.alwaysNoconv ? state.externalSize : state.internalSize);
-    const BufferArea empty{begin, end, end};
+    area = {begin, end, end};
     Write(&buffer->put, BufferArea{});
-    Write(&buffer->get, empty);
+    Write(&buffer->get, area);
     Write(&buffer->currentMode, In);
-    return empty;
+    return true;
 }
 
 int RefillConvertedInput(Filebuf* buffer, const Filebuf& state, BufferArea area,
@@ -264,8 +277,13 @@ BufferArea EmptyPutArea(const Filebuf& state) {
     return {storage, storage, Advance(storage, capacity - 1)};
 }
 
-void EnterWriteMode(Filebuf* buffer, Filebuf& state) {
-    if (state.currentMode & Out) return;
+bool EnterWriteMode(Filebuf* buffer, Filebuf& state) {
+    if (state.currentMode & Out) return true;
+    if (state.currentMode & In) {
+        if (SyncInput(buffer, state) != 0) return false;
+        RequireSameFile(buffer, state.file);
+        state = Read(buffer);
+    }
     const auto put = EmptyPutArea(state);
     Write(&buffer->get, BufferArea{});
     Write(&buffer->put, put);
@@ -273,6 +291,7 @@ void EnterWriteMode(Filebuf* buffer, Filebuf& state) {
     Write(&buffer->currentMode, Out);
     state.put = put;
     state.externalWindow = {};
+    return true;
 }
 
 bool DrainConvertedOutput(Filebuf* buffer, const Filebuf& state, BufferWindow pending) {
@@ -341,31 +360,37 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
         (!state.alwaysNoconv && state.externalWindow.current != state.externalWindow.end)) {
         const auto overflow = Callable(Read(state.vtable).overflow);
         if (overflow(buffer, EOF) == EOF) return -1;
-    }
-    int result;
-    do {
         state = Read(buffer);
         if (state.file != file)
             throw std::invalid_argument("libc++ filebuf: file changed during synchronization");
-        if (state.codecvt == nullptr) __cxa_bad_cast_nid_postfix();
-        auto* const limit = ConversionEnd(buffer, state);
-        const auto* const vtable = Read(&state.codecvt->vtable);
-        const auto unshift = Callable(Read(vtable).unshift);
-        const auto before = Read(&buffer->conversion);
-        char* end = state.external;
-        result = unshift(state.codecvt, &buffer->conversion, state.external, limit, &end);
-        RequireSameFile(buffer, state.file);
-        const auto bytes = static_cast<std::size_t>(ByteCount(state.external, end));
-        if (bytes > state.externalSize)
-            throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
-        if (result == ConversionPartial && bytes == 0 && Read(&buffer->conversion) == before) return -1;
-        auto* const written = WriteBytes(state.file, state.external, end);
-        if (written != end) {
-            Write(&buffer->externalWindow, BufferWindow{written, end});
-            return -1;
-        }
-    } while (result == ConversionPartial);
-    return result == ConversionError || fflush_nid_postfix(state.file) != 0 ? -1 : 0;
+    }
+    if (!state.alwaysNoconv) {
+        int result;
+        do {
+            state = Read(buffer);
+            if (state.file != file)
+                throw std::invalid_argument("libc++ filebuf: file changed during synchronization");
+            if (state.codecvt == nullptr) __cxa_bad_cast_nid_postfix();
+            auto* const limit = ConversionEnd(buffer, state);
+            const auto* const vtable = Read(&state.codecvt->vtable);
+            const auto unshift = Callable(Read(vtable).unshift);
+            const auto before = Read(&buffer->conversion);
+            char* end = state.external;
+            result = unshift(state.codecvt, &buffer->conversion, state.external, limit, &end);
+            RequireSameFile(buffer, state.file);
+            const auto bytes = static_cast<std::size_t>(ByteCount(state.external, end));
+            if (bytes > state.externalSize)
+                throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
+            if (result == ConversionPartial && bytes == 0 && Read(&buffer->conversion) == before) return -1;
+            auto* const written = WriteBytes(state.file, state.external, end);
+            if (written != end) {
+                Write(&buffer->externalWindow, BufferWindow{written, end});
+                return -1;
+            }
+        } while (result == ConversionPartial);
+        if (result == ConversionError) return -1;
+    }
+    return fflush_nid_postfix(state.file) != 0 ? -1 : 0;
 }
 
 int SyncInput(Filebuf* buffer, const Filebuf& state) {
@@ -374,6 +399,7 @@ int SyncInput(Filebuf* buffer, const Filebuf& state) {
     bool updateConversion = false;
     std::int64_t rewind = unread;
     if (!state.alwaysNoconv) {
+        if (state.codecvt == nullptr) __cxa_bad_cast_nid_postfix();
         const auto* const vtable = Read(&state.codecvt->vtable);
         const auto methods = Read(vtable);
         const int width = Callable(methods.encoding)(state.codecvt);
@@ -403,7 +429,11 @@ int SyncInput(Filebuf* buffer, const Filebuf& state) {
         !GuestWritable_nid_no_patch(&buffer->currentMode, sizeof(buffer->currentMode)) ||
         (updateConversion && !GuestWritable_nid_no_patch(&buffer->conversion, sizeof(ConversionState))))
         throw std::invalid_argument("libc++ filebuf: unwritable input state");
-    if (fseeko_nid_postfix(state.file, -rewind, SEEK_CUR) != 0) return -1;
+    const int savedErrno = errno;
+    if (fseeko_nid_postfix(state.file, -rewind, SEEK_CUR) != 0) {
+        if (rewind != 0 || errno != 29) return -1;
+        errno = savedErrno;
+    }
     if (updateConversion) Write(&buffer->conversion, conversion);
     Write(&buffer->externalWindow, BufferWindow{state.external, state.external});
     Write(&buffer->get, BufferArea{});
@@ -443,10 +473,11 @@ extern "C" GuestLibcxxFilePosition APS5_VABI _ZNSt3__113basic_filebufIcNS_11char
 
 extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* self) {
     auto* const buffer = static_cast<Filebuf*>(self);
-    const auto state = Read(buffer);
+    auto state = Read(buffer);
     if (!state.file) return EOF;
 
-    auto area = ReadArea(buffer, state);
+    BufferArea area{};
+    if (!ReadArea(buffer, state, area)) return EOF;
     if (ByteCount(area.current, area.end) != 0)
         return Read(reinterpret_cast<const unsigned char*>(area.current));
     char temporary{};
@@ -477,10 +508,14 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfa
     auto* const previous = reinterpret_cast<unsigned char*>(current - 1);
     if (character != EOF) {
         const auto byte = static_cast<unsigned char>(character);
-        if (!(state.openMode & Out) && Read(previous) != byte) return EOF;
-        if (!GuestWritable_nid_no_patch(&buffer->get.current, sizeof(buffer->get.current)))
-            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
-        Write(previous, byte);
+        const bool same = Read(previous) == byte;
+        if (!(state.openMode & Out) && !same) return EOF;
+        if (!same) {
+            const GuestArena::HostWrite cursorWrite(&buffer->get.current, sizeof(buffer->get.current));
+            if (!cursorWrite.Open() || !GuestWritable_nid_no_patch(&buffer->get.current, sizeof(buffer->get.current)))
+                throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+            Write(previous, byte);
+        }
     }
     Write(&buffer->get.current, reinterpret_cast<char*>(previous));
     return character == EOF ? 0 : character;
@@ -490,7 +525,7 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
     auto* const buffer = static_cast<Filebuf*>(self);
     auto state = Read(buffer);
     if (state.file == nullptr) return EOF;
-    EnterWriteMode(buffer, state);
+    if (!EnterWriteMode(buffer, state)) return EOF;
 
     const auto result = character == EOF ? 0 : character;
     auto put = state.put;
@@ -646,4 +681,170 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_
     if (state.currentMode & Out) return SyncOutput(buffer, state);
     if (state.currentMode & In) return SyncInput(buffer, state);
     return 0;
+}
+
+extern "C" {
+extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
+}
+
+namespace {
+
+constexpr std::int64_t DefaultFilebufBufferSize = 4096;
+
+void APS5_VABI DeleteFilebuf(void* self) {
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+const LibcException::TypeRecord FilebufType{
+    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    "NSt3__113basic_filebufIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
+struct FilebufCompleteVtable {
+    std::ptrdiff_t offsetToTop;
+    const LibcException::TypeRecord* type;
+    struct {
+        void (APS5_VABI* destroy)(void*);
+        void (APS5_VABI* deleteObject)(void*);
+        void (APS5_VABI* imbue)(void*, const GuestLocale::LibcxxLocale*);
+        void* (APS5_VABI* setbuf)(void*, char*, std::int64_t);
+        GuestLibcxxFilePosition (APS5_VABI* seekoff)(void*, std::int64_t, std::uint32_t, std::uint32_t);
+        GuestLibcxxFilePosition (APS5_VABI* seekpos)(void*, GuestLibcxxFilePosition, std::uint32_t);
+        int (APS5_VABI* sync)(void*);
+        std::int64_t (APS5_VABI* showmanyc)(void*);
+        std::int64_t (APS5_VABI* xsgetn)(LibcxxStreambuf*, char*, std::int64_t);
+        int (APS5_VABI* underflow)(void*);
+        int (APS5_VABI* uflow)(LibcxxStreambuf*);
+        int (APS5_VABI* pbackfail)(void*, int);
+        std::int64_t (APS5_VABI* xsputn)(LibcxxStreambuf*, const char*, std::int64_t);
+        int (APS5_VABI* overflow)(void*, int);
+    } methods;
+};
+
+static_assert(offsetof(FilebufCompleteVtable, methods) == 0x10);
+static_assert(offsetof(FilebufCompleteVtable, methods.setbuf) == 0x28);
+static_assert(offsetof(FilebufCompleteVtable, methods.sync) == 0x40);
+static_assert(offsetof(FilebufCompleteVtable, methods.underflow) == 0x58);
+static_assert(offsetof(FilebufCompleteVtable, methods.overflow) == 0x78);
+static_assert(sizeof(FilebufCompleteVtable) == 0x80);
+
+constinit const FilebufCompleteVtable FilebufVtableObject{
+    0,
+    &FilebufType,
+    {
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+        DeleteFilebuf,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix,
+    },
+};
+
+struct StreambufRollback {
+    LibcxxStreambuf* base;
+    ~StreambufRollback() {
+        if (base != nullptr) _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(base);
+    }
+};
+
+}
+
+extern "C" void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    if (buffer == nullptr)
+        throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+    auto* const base = reinterpret_cast<LibcxxStreambuf*>(buffer);
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix(base);
+    }
+    StreambufRollback rollback{base};
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        buffer->vtable = reinterpret_cast<const FilebufVtable*>(&FilebufVtableObject.methods);
+        buffer->external = nullptr;
+        buffer->externalWindow = {};
+        std::fill(std::begin(buffer->smallBuffer), std::end(buffer->smallBuffer), std::byte{0});
+        buffer->externalSize = 0;
+        buffer->internal = nullptr;
+        buffer->internalSize = 0;
+        buffer->file = nullptr;
+        buffer->codecvt = nullptr;
+        buffer->conversion.fill(std::byte{0});
+        buffer->previousConversion.fill(std::byte{0});
+        buffer->openMode = 0;
+        buffer->currentMode = 0;
+        buffer->ownsExternal = 0;
+        buffer->ownsInternal = 0;
+        buffer->alwaysNoconv = 0;
+    }
+    const auto locale = Read(&buffer->locale);
+    if (_ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix)) {
+        const auto* const facet = reinterpret_cast<const Codecvt*>(
+            _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
+        const bool noConversion = Callable(Read(Read(&facet->vtable)).alwaysNoconv)(facet);
+        Write(&buffer->codecvt, facet);
+        Write(&buffer->alwaysNoconv, static_cast<std::uint8_t>(noConversion ? 1 : 0));
+    }
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(buffer, nullptr, DefaultFilebufBufferSize);
+    rollback.base = nullptr;
+}
+
+extern "C" void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto state = Read(buffer);
+    Write(&buffer->vtable, reinterpret_cast<const FilebufVtable*>(&FilebufVtableObject.methods));
+    if (state.file != nullptr) {
+        try {
+            static_cast<void>(_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(buffer));
+        } catch (...) {
+        }
+        try {
+            FileStream* const currentFile = Read(&buffer->file);
+            if (currentFile != nullptr) {
+                Write(&buffer->file, static_cast<FileStream*>(nullptr));
+                static_cast<void>(fclose_nid_postfix(currentFile));
+            }
+        } catch (...) {
+        }
+    }
+    const auto afterClose = Read(buffer);
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        buffer->external = nullptr;
+        buffer->externalWindow = {};
+        buffer->externalSize = 0;
+        buffer->internal = nullptr;
+        buffer->internalSize = 0;
+        buffer->ownsExternal = 0;
+        buffer->ownsInternal = 0;
+    }
+    if (afterClose.ownsExternal && afterClose.external != nullptr)
+        _ZdaPv_nid_postfix(afterClose.external);
+    if (afterClose.ownsInternal && afterClose.internal != nullptr &&
+        (!afterClose.ownsExternal || afterClose.internal != afterClose.external))
+        _ZdaPv_nid_postfix(afterClose.internal);
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(LibcxxStreambuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(LibcxxStreambuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(reinterpret_cast<LibcxxStreambuf*>(buffer));
+    }
 }

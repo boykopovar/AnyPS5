@@ -1424,6 +1424,33 @@ class SymbolizeSamplesTests(unittest.TestCase):
                     {"name": "libSceAgcDriver.prx", "candidate_accepted": timestamp == TIMESTAMP,
                      "identity_recorded": True, "identity_matches": timestamp == TIMESTAMP}])
 
+    def test_tied_inclusive_rankings_are_stable_across_hash_seeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            samples = Path(directory) / "samples.txt"
+            samples.write_text("B;leaf 1\nA;leaf 1\n", encoding="utf-8")
+            command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", directory,
+                       "--top", "2"]
+            outputs = []
+            reports = []
+            for seed in ("1", "2", "3", "42", "123"):
+                environment = os.environ.copy()
+                environment["PYTHONHASHSEED"] = seed
+                result = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(result.stdout)
+                result = subprocess.run(command + ["--json"], capture_output=True, text=True,
+                                        env=environment, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reports.append(json.loads(result.stdout))
+
+        self.assertTrue(all(output == outputs[0] for output in outputs))
+        self.assertIn("leaf", outputs[0])
+        self.assertTrue(all(report == reports[0] for report in reports))
+        self.assertEqual(reports[0]["self"], [{"symbol": "leaf", "count": 2}])
+        self.assertEqual(reports[0]["inclusive"], [{"symbol": "leaf", "count": 2},
+                                                   {"symbol": "A", "count": 1}])
+
+
     def test_hex_and_ascii_digit_predicates(self):
         for value in ("0", "ff", "0x1F", "0XaB", "DEADbeef"):
             self.assertTrue(symbolize_samples.is_hex(value), value)
@@ -1454,6 +1481,15 @@ class CandidateModuleTests(unittest.TestCase):
             with self.subTest(directories=directories):
                 symbolizer = symbolize_samples.Symbolizer(directories, self.headers, warn=lambda message: None)
                 self.assertEqual(symbolizer.frame(self.frame), "example.prx!short")
+
+    def test_candidate_selection_reuses_each_parsed_module(self):
+        parser = symbolize_samples.PeModule
+        with patch.object(symbolize_samples, "PeModule", wraps=parser) as parse:
+            symbolizer = symbolize_samples.Symbolizer([self.old, self.current], self.headers,
+                                                      warn=lambda message: None)
+            self.assertEqual(symbolizer.frame(self.frame), "example.prx!short")
+        self.assertCountEqual([call.args[0] for call in parse.call_args_list],
+                              [self.old / "example.prx", self.current / "example.prx"])
 
     def test_multiple_matching_candidates_stay_unsymbolized(self):
         build_pe(self.old / "example.prx")
@@ -1528,6 +1564,54 @@ class CandidateModuleTests(unittest.TestCase):
             with self.subTest(unverified=unverified):
                 symbolizer = symbolize_samples.Symbolizer([self.old, self.current], {}, unverified=unverified, warn=lambda message: None)
                 self.assertEqual(symbolizer.frame(self.frame), self.frame)
+
+
+class FrameOffsetDelimiterTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.libs = self.root / "libs"
+        self.libs.mkdir()
+        self.name = "game+0x2.dll"
+        build_pe(self.libs / self.name)
+        self.header = f"# module {self.name} {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+
+    def test_collapsed_frames_keep_module_names_with_offset_delimiters(self):
+        path = self.root / "collapsed.txt"
+        path.write_text(self.header + f"{self.name}+0x1010 1\n", encoding="utf-8")
+        samples = symbolize_samples.load(path)
+        symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers)
+        total, self_counts, _ = symbolize_samples.sample_counts(symbolizer, samples)
+        self.assertEqual(total, 1)
+        self.assertEqual(self_counts, {"game+0x2.dll!short": 1})
+
+    def test_address_rows_keep_module_names_with_offset_delimiters(self):
+        path = self.root / "addresses.txt"
+        path.write_text(self.header + f"{self.name} 0x1010 1 1\n", encoding="utf-8")
+        samples = symbolize_samples.load(path)
+        symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers)
+        _, self_counts, inclusive = symbolize_samples.sample_counts(symbolizer, samples)
+        self.assertEqual(self_counts, {"game+0x2.dll!short": 1})
+        self.assertEqual(inclusive, {"game+0x2.dll!short": 1})
+
+    def test_matching_window_collects_the_complete_module_name(self):
+        earlier_path = self.root / "earlier.txt"
+        later_path = self.root / "later.txt"
+        frame = f"{self.name}+0x1010"
+        earlier_path.write_text(self.header + f"{frame} 1\n", encoding="utf-8")
+        later_path.write_text(self.header + f"{frame} 2\n", encoding="utf-8")
+        earlier = symbolize_samples.load(earlier_path)
+        later = symbolize_samples.load(later_path)
+        result = symbolize_samples.window(later, earlier, require_matching=True)
+        symbolizer = symbolize_samples.Symbolizer([self.libs], result.headers)
+        total, self_counts, _ = symbolize_samples.sample_counts(symbolizer, result)
+        self.assertEqual(total, 1)
+        self.assertEqual(self_counts, {"game+0x2.dll!short": 1})
+        later_path.write_text(self.header.replace(f"{TIMESTAMP:#x}", f"{TIMESTAMP + 1:#x}") + f"{frame} 2\n",
+                              encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "module identity differs between captures"):
+            symbolize_samples.window(symbolize_samples.load(later_path), earlier, require_matching=True)
 
 
 class ThreadFilterInputTests(unittest.TestCase):
@@ -1917,6 +2001,22 @@ class WindowHelperTests(unittest.TestCase):
         self.assertEqual(report["samples"], 4)
         self.assertEqual(report["self"], [{"symbol": "WORK", "count": 3}])
         self.assertEqual(report["modules"], [])
+
+    def test_top_sample_report_exposes_omitted_self_symbol_coverage(self):
+        samples = symbolize_samples.Samples()
+        samples.total["samples"] = 100
+        samples.self_counts = collections.Counter({("a.dll", "0x10"): 50,
+                                                   ("b.dll", "0x20"): 25,
+                                                   ("c.dll", "0x30"): 5})
+        samples.inclusive = samples.self_counts.copy()
+
+        lines = symbolize_samples.summarize(FakeSymbolizer(), samples, top=1)
+        report = symbolize_samples.json_report(FakeSymbolizer(), samples, top=1)
+
+        self.assertIn("self ranking omitted: 2 symbols (30 samples)", lines)
+        self.assertEqual(report["samples"], 100)
+        self.assertEqual(report["self_omitted"], {"symbols": 2, "samples": 30})
+        self.assertEqual(sum(row["count"] for row in report["self"]) + report["self_omitted"]["samples"], 80)
 class HeaderWindowTests(unittest.TestCase):
     def test_read_headers_marks_a_repeated_module_name_as_ambiguous(self):
         for repeated in (

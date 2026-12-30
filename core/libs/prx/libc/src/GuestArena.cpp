@@ -990,8 +990,8 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
-    if (resolveGuardedReadTraps && code == EXCEPTION_ACCESS_VIOLATION &&
-        (GuestArenaHandleRead_nid_postfix(address) || GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address))) {
+    if (code == EXCEPTION_ACCESS_VIOLATION &&
+        (GuestArenaHandleRead_nid_postfix(address) || (resolveGuardedReadTraps && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false)))) {
         return true;
     }
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
@@ -1024,6 +1024,16 @@ bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address) {
 
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address) {
     return WindowsMappings::Get().HandleRead(address);
+}
+
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, MEMORY_BASIC_INFORMATION* memory) {
+    if (!Arena::Get().Contains(reinterpret_cast<const void*>(address), 1)) return false;
+    *memory = WindowsMappings::Get().QuerySettled(address);
+    return true;
+}
+
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    return Arena::Get().Contains(reinterpret_cast<const void*>(source), bytes) && WindowsMappings::Get().ReadSettled(source, destination, bytes);
 }
 
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {
@@ -1229,6 +1239,18 @@ void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes) 
 void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool* boundsRefused) {
     ForgetTrapsOverResidentRuns(address, bytes);
     return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
+}
+
+bool GuestArenaAliasable_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().Aliasable(address, bytes);
+}
+
+void GuestArenaKeepTracking_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().KeepTracking(address, bytes);
+}
+
+bool GuestArenaMappedOnce_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().MappedOnce(address, bytes);
 }
 
 void GuestArenaUnmapAlias_nid_postfix(void* alias) {
@@ -1628,8 +1650,8 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 }
 
 #ifdef _WIN32
-bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes, bool fence) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes, fence);
 }
 
 void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
@@ -1638,6 +1660,10 @@ void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t by
 
 bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes) {
     return WindowsMappings::Get().HostStoresOverlap(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+std::uint64_t GuestArenaHostStoresEnded_nid_no_patch() {
+    return WindowsMappings::Get().HostStoresEnded();
 }
 #endif
 

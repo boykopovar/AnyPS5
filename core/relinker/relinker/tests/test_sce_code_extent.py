@@ -38,6 +38,7 @@ ROOT_TAGS = {
     "preinit-array": lambda root: [(32, ROOT_ARRAY), (33, 8)],
 }
 CLWB_TRAILING = bytes.fromhex("66 0f ae 37 c3")
+FLOAT_CONSTANT = bytes.fromhex("00 0f ae 38")
 EXTRQ_ENTRY = bytes.fromhex("66 0f 78 c0 07 03 c3")
 RIP_REL_JMP_ENTRY = bytes.fromhex("ff 25 1a 00 00 00")
 TRAILING_DATA = b"\x5c" * 32 + b"\x36" * 32 + bytes.fromhex("66 0f 78 c0 07 03")
@@ -239,6 +240,14 @@ def trailing_flush_fixture():
     return image, plt
 
 
+def trailing_float_fixture():
+    image, plt = fixture()
+    data = plt + 0x20
+    image[data:data + 0x30] = b"\x90" * 0x30
+    image[data:data + len(FLOAT_CONSTANT)] = FLOAT_CONSTANT
+    return image, plt
+
+
 def root_rip_relative_jmp_after_code_fixture(root_tags):
     image, plt = fixture(plt_at=PLT_BEFORE_CODE)
     root = FUNCTION + FUNCTION_SIZE
@@ -297,6 +306,20 @@ def red_zone_framed(functions):
             "1 rsp operands moved, 2 in 1 operand stubs; 1 exits)" % functions)
 
 
+def red_zone_record(path):
+    data = path.read_bytes()
+    header = struct.unpack_from("<I", data, 0x3C)[0]
+    sections, optional = struct.unpack_from("<H", data, header + 6)[0], struct.unpack_from("<H", data, header + 20)[0]
+    table = header + 24 + optional
+    for index in range(sections):
+        entry = table + 40 * index
+        if data[entry:entry + 8].rstrip(b"\0") == b".rzframe":
+            size, raw = struct.unpack_from("<I", data, entry + 16)[0], struct.unpack_from("<I", data, entry + 20)[0]
+            assert size >= 12, size
+            return struct.unpack_from("<III", data, raw)
+    return None
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-sce-code-extent-") as directory:
@@ -325,7 +348,9 @@ def main():
             "Cannot decode instruction")
         for system, flags in (("linux", []), ("windows", ["--windows"])):
             run(relinker, work, "sce-trailing-flush-" + system, trailing_flush_fixture(), flags=flags)
-            assert CLWB_TRAILING not in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
+            assert CLWB_TRAILING in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
+            run(relinker, work, "sce-trailing-float-" + system, trailing_float_fixture(), flags=flags)
+            assert FLOAT_CONSTANT in (work / ("sce-trailing-float-" + system + ".out")).read_bytes(), system
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
             run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
@@ -417,6 +442,9 @@ def main():
         for name, switch, gap_data in (("data-after-plt", False, False), ("gap-data", False, True), ("jump-table", True, False)):
             run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
                 expected_output=red_zone_framed(2 if switch or gap_data else 1))
+            assert red_zone_record(work / ("sce-red-zone-" + name + ".out")) == (1, 0, 0), name
+        run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows"])
+        assert red_zone_record(work / "sce-red-zone-without-framing.out") is None
         run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
             flags=["--windows", "--to-intel", "--frame-red-zone"],
             expected_output=red_zone_framed(2))

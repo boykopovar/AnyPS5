@@ -1,10 +1,19 @@
 #include "prx/libSceJsc/include/ApiBridgeExports.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace Jsc::WtfAbi;
 
@@ -219,6 +228,59 @@ void TestUrlForwarding() {
     Require(constructCalls == calls.construct + 2);
 }
 
+template<typename Function>
+bool GuestFaults(Function function) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        return message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestNumberGuestPointerGuards() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<unsigned char*>(mapped);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    StreamStorage stream{};
+    const Calls calls{};
+    const auto* const unmapped = reinterpret_cast<const FormatNumberRespectingIntegers*>(static_cast<std::uintptr_t>(0x10));
+    errno = 73;
+    Require(GuestFaults([&] { _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(Handle(stream), unmapped); }) && errno == 73);
+    Require(calls.Unchanged());
+
+    const auto* const straddling = reinterpret_cast<const FormatNumberRespectingIntegers*>(pages + pageSize - 4);
+    errno = 73;
+    Require(GuestFaults([&] { _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(Handle(stream), straddling); }) && errno == 73);
+    Require(calls.Unchanged());
+
+    const FormatNumberRespectingIntegers boundary{6.5};
+    std::memcpy(pages + pageSize - sizeof(boundary), &boundary, sizeof(boundary));
+    const auto* const exact = reinterpret_cast<const FormatNumberRespectingIntegers*>(pages + pageSize - sizeof(boundary));
+    errno = 73;
+    Require(_ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(Handle(stream), exact) == Handle(stream));
+    Require(errno == 73 && numberCalls == calls.number + 1 && lastStream == Handle(stream) && lastValue == 6.5);
+
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(mapped, pageSize * 2) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -236,6 +298,7 @@ int main() {
     RequireNullArgumentsThrow();
     TestForwarding();
     TestUrlForwarding();
+    TestNumberGuestPointerGuards();
 
     RegisterApiBridge_nid_no_patch(nullptr);
     RequireUnbridged();

@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -364,15 +365,18 @@ void DrawFinisher::Enqueue(Job job) {
 
 void DrawFinisher::Enqueue(Job job, Pending held) {
     SetDrawThreadFlag(FinisherProducerBit, true);
-    constexpr std::size_t depth = 16;
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Job>, ReclaimStorage>();
     const ClearOnExit<Job> clearReclaim{reclaim};
     std::unique_lock lock(mutex);
     if (!ran.empty()) std::swap(ran, reclaim);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
-    if (jobs.size() >= depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
-    idle.wait(lock, [&] { return jobs.size() < depth; });
+    if (jobs.size() >= Depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
+    while (jobs.size() >= Depth) {
+        ++producersWaiting;
+        producerWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
+    }
     jobs.push_back(std::move(job));
     countPendingWrites(held);
     pending.push_back(std::move(held));
@@ -391,11 +395,11 @@ void DrawFinisher::run() {
     NameDriverThread("draw-finish");
     PerformanceTrace::BindThread("draw finisher");
     ReserveFinisherCore();
+    Job* job = nullptr;
+    bool failed = false;
     for (;;) {
-        Job* job = nullptr;
-        bool failed = false;
-        SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
-        {
+        if (job == nullptr) {
+            SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
             std::unique_lock lock(mutex);
             sleeping = true;
             wake.wait(lock, [&] { return !jobs.empty(); });
@@ -413,6 +417,7 @@ void DrawFinisher::run() {
         } catch (...) {
             error = std::current_exception();
         }
+        const bool everyJob = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherBatchWake);
         std::lock_guard lock(mutex);
         if (error != nullptr && failure == nullptr) failure = error;
         ran.push_back(std::move(jobs.front()));
@@ -420,7 +425,21 @@ void DrawFinisher::run() {
         uncountPendingWrites(pending.front());
         pending.pop_front();
         outstanding.fetch_sub(1, std::memory_order_release);
-        idle.notify_all();
+        if (everyJob || (producersWaiting != 0 && jobs.size() <= ResumeDepth) || (drainersWaiting != 0 && jobs.empty())) {
+            producersWaiting = 0;
+            drainersWaiting = 0;
+            idle.notify_all();
+        }
+        job = everyJob || jobs.empty() ? nullptr : &jobs.front();
+        failed = failure != nullptr;
+    }
+}
+
+void DrawFinisher::waitUntilEmpty(std::unique_lock<std::mutex>& lock) {
+    while (!jobs.empty()) {
+        ++drainersWaiting;
+        drainWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
     }
 }
 
@@ -428,7 +447,7 @@ void DrawFinisher::Settle() {
     if (!Busy() || OnFinisherThread()) return;
     if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher settle under the GPU lock");
     std::unique_lock lock(mutex);
-    idle.wait(lock, [&] { return jobs.empty(); });
+    waitUntilEmpty(lock);
 }
 
 void DrawFinisher::Drain() {
@@ -437,7 +456,7 @@ void DrawFinisher::Drain() {
     if (holdJobsUntilDrain.load(std::memory_order_relaxed)) drainRequested.store(true, std::memory_order_release);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
-    if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
+    waitUntilEmpty(lock);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
 }
 
@@ -480,6 +499,10 @@ std::size_t DrawPipeline::QueuedItems() {
     auto& pipeline = Queue0();
     std::lock_guard lock(pipeline.mutex);
     return pipeline.items.size();
+}
+
+bool DrawPipeline::ReadsBehindQueue() {
+    return Active() || DrawFinisher::OnFinisherThread();
 }
 
 DrawPipeline::ActiveFlag::operator bool() const {
@@ -634,8 +657,15 @@ void DrawPipeline::enqueue(Item item) {
         wake.notify_one();
     }
     static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
-    reportIfDue(std::chrono::steady_clock::now());
+    if (!profile && !stats && !Graphics::EpochProofCountsProfiled()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto previous = lastReport;
+    if (profile || stats) {
+        reportIfDue(now);
+    } else if (now - previous >= std::chrono::seconds(10)) {
+        lastReport = now;
+    }
+    if (lastReport != previous) Graphics::ReportEpochProofCounts();
 }
 
 void DrawPipeline::reportIfDue(std::chrono::steady_clock::time_point now) {
@@ -858,7 +888,14 @@ std::uint64_t DrawPipeline::DrainRequestsByOpcode(std::uint32_t opcode) {
     return Queue0().drainRequests[std::min<std::uint32_t>(opcode, 0x100)].load(std::memory_order_relaxed);
 }
 
-bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
+std::uint64_t DrawPipeline::StreamPosition() {
+    auto& pipeline = Queue0();
+    std::lock_guard lock(pipeline.mutex);
+    const auto committed = pipeline.retiredItems.load(std::memory_order_relaxed);
+    return committerPipeline == &pipeline ? committed + 1 : committed + pipeline.items.size();
+}
+
+bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition, std::uint64_t after) {
     static const bool unordered = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") != nullptr;
     if (bytes == 0 || unordered) return false;
     const auto end = address + bytes;
@@ -866,9 +903,11 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(pipeline.mutex);
     heldReadQueries.Add(1);
     const bool runningOnCommitter = committerPipeline == &pipeline;
+    auto position = pipeline.retiredItems.load(std::memory_order_relaxed);
     for (const auto& item : pipeline.items) {
+        if (++position > writePosition) break;
         for (const auto& [begin, limit] : item.reads) {
-            if (address >= limit || begin >= end) continue;
+            if (position <= after || address >= limit || begin >= end) continue;
             heldReadHits.Add(1);
             return true;
         }
@@ -879,11 +918,6 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
 
 std::uint64_t DrawPipeline::HeldReadQueries() {
     return heldReadQueries.Sum();
-}
-
-void DrawPipeline::ReleaseRunningReads() {
-    std::lock_guard lock(mutex);
-    if (!items.empty()) items.front().reads.clear();
 }
 
 std::uint64_t DrawPipeline::DrainRequestsByReason(DrainReason reason) {

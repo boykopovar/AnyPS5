@@ -234,6 +234,11 @@ std::uint32_t possibleU32UpperBound(const IrValue* value) {
     return possibleU32UpperBoundDepth(value, 8u).value;
 }
 
+std::uint32_t possibleTableKey(const IrValue* key, std::optional<std::uint32_t> recordMask) {
+    const auto bound = possibleU32UpperBoundDepth(key, 8u);
+    return recordMask.has_value() && bound.sentinel != UpperSentinel::None ? *recordMask : bound.value;
+}
+
 std::uint32_t byteExtent(const MemoryInfo& memory) {
     const auto bytes = std::max((memory.dataBits + 7u) / 8u, 1u);
     const auto count = std::max(memory.dataDwords, 1u);
@@ -700,7 +705,7 @@ private:
         return matched && stride >= 4u && stride % 4u == 0u && key->Type() == IrType::U32;
     }
 
-    static bool MatchMaskedOffset(IrValue* value, IrValue*& key, std::uint32_t& stride) {
+    static bool MatchMaskedOffset(IrValue* value, IrValue*& key, std::uint32_t& stride, std::optional<std::uint32_t>& recordMask) {
         value = value->Resolve();
         if (value->Opcode() != IrOpcode::BitwiseAnd32 || value->ArgumentCount() != 2u) {
             return false;
@@ -714,7 +719,11 @@ private:
         } else {
             return false;
         }
-        return MatchScale(scaled, key, stride) && std::has_single_bit(stride) && stride >= 4u && (mask & ~(stride - 1u)) != 0u && key->Type() == IrType::U32;
+        if (!MatchScale(scaled, key, stride) || !std::has_single_bit(stride) || stride < 4u || (mask & ~(stride - 1u)) == 0u || key->Type() != IrType::U32) {
+            return false;
+        }
+        recordMask = mask >> std::countr_zero(stride);
+        return true;
     }
 
     IrValue* ActiveLaneValue(IrValue* value, const IrValue* mask) const {
@@ -863,8 +872,8 @@ private:
         IrValue* selector = nullptr;
         std::uint32_t stride = 0;
         std::uint32_t addend = 0;
-        if (MatchAffineOffset(key->Argument(1), selector, stride, addend)) {
-            return KeyDomain{sourceIndex, memory->offset + addend, stride};
+        if (MatchAffineOffset(key->Argument(1), selector, stride, addend) && addend < 0x80000000u) {
+            return KeyDomain{sourceIndex, (memory->offset & ~3u) + (addend & ~3u), stride};
         }
         const auto bits = possibleU32Bits(key->Argument(1));
         const auto zeros = bits == 0u ? 31u : std::min<std::uint32_t>(static_cast<std::uint32_t>(std::countr_zero(bits)), 31u);
@@ -976,7 +985,7 @@ private:
             } else if (addressRead != address || memory->offset + readAddend != first + baseAddend + dword * static_cast<std::uint32_t>(sizeof(std::uint32_t))) {
                 return false;
             } else if (readAddend != baseAddend) {
-                if (readAddend < baseAddend || static_cast<std::uint64_t>(memory->offset) + (readAddend - baseAddend) > 0x7fffffffu) {
+                if (readAddend < baseAddend || (readAddend - baseAddend) % 4u != 0u || static_cast<std::uint64_t>(memory->offset) + (readAddend - baseAddend) > 0x7fffffffu) {
                     return false;
                 }
                 folded = true;
@@ -1032,7 +1041,7 @@ private:
                 if (!laneBase || !ParseFirstLaneOffset(leaf.Argument(1)->Resolve(), nullptr, lane, phiSearchDepth) || !SameFirstLaneOffset(baseLane, lane, RuntimeReadComparison::SameInstruction)) return false;
                 leafAddend = lane.addend;
             }
-            return leafMemory != nullptr && static_cast<std::uint64_t>(leafMemory->offset) + leafAddend == static_cast<std::uint64_t>(first) + baseAddend + dword * sizeof(std::uint32_t);
+            return leafMemory != nullptr && (leafAddend - baseAddend) % 4u == 0u && static_cast<std::uint64_t>(leafMemory->offset) + leafAddend == static_cast<std::uint64_t>(first) + baseAddend + dword * sizeof(std::uint32_t);
         };
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
@@ -1074,6 +1083,7 @@ private:
             plan.hopMemory.clear();
             return runtimeAddress();
         }
+        std::optional<std::uint32_t> recordMask;
         std::uint32_t fixedOffset = 0;
         const bool fixed = !address && !buffer && immediateU32(offset, fixedOffset);
         if (fixed) {
@@ -1081,7 +1091,7 @@ private:
             stride = width * static_cast<std::uint32_t>(sizeof(std::uint32_t));
             addend = fixedOffset;
         } else if (!MatchAffineOffset(offset, key, stride, addend)) {
-            if (!MatchMaskedOffset(SplitImmediateAddend(offset, addend), key, stride) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
+            if (!MatchMaskedOffset(SplitImmediateAddend(offset, addend), key, stride, recordMask) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
                 return runtimeAddress();
             }
             masked = true;
@@ -1096,11 +1106,12 @@ private:
                 IrValue* armKey = nullptr;
                 std::uint32_t armStride = 0;
                 std::uint32_t armAddend = 0;
-                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
+                std::optional<std::uint32_t> armRecordMask;
+                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride, armRecordMask) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
                 if (!armMatched || armStride != stride || armAddend != addend) {
                     return false;
                 }
-                carriedMaxKey = std::max(carriedMaxKey, possibleU32UpperBound(armKey));
+                carriedMaxKey = std::max(carriedMaxKey, possibleTableKey(armKey, armRecordMask));
             }
         }
         DescriptorSource heapSource;
@@ -1138,7 +1149,7 @@ private:
         column.addend = addend;
         column.offset = first;
         column.dwordCount = words;
-        column.maxKey = carried ? std::max(carriedMaxKey, possibleU32UpperBound(key)) : possibleU32UpperBound(key);
+        column.maxKey = std::max(carriedMaxKey, possibleTableKey(key, recordMask));
         column.sampler = sampler;
         column.address = address;
         column.buffer = buffer;
@@ -2937,12 +2948,13 @@ private:
                 }
             }
         }
+        const auto runtime = RuntimeHeapDependencies();
         for (bool marked = true; marked;) {
             marked = false;
             for (const auto& plan : m_tableColumns) {
                 for (std::size_t index = 0; index < plan.hopReads.size(); index++) {
                     const IrValue* read = plan.hopReads[index];
-                    if (std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
+                    if (runtime.contains(read) || std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
                         continue;
                     }
                     const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* pointer) {
@@ -3017,6 +3029,30 @@ private:
             if (!only) known.emplace(user, false);
             return only;
         });
+    }
+
+    std::unordered_set<const IrValue*> RuntimeHeapDependencies() const {
+        std::unordered_set<const IrValue*> needed;
+        if (!m_bindlessHandles) {
+            return needed;
+        }
+        std::vector<const IrValue*> pending;
+        for (const auto& plan : m_tableColumns) {
+            pending.insert(pending.end(), plan.heap.begin(), plan.heap.end());
+        }
+        while (!pending.empty()) {
+            const IrValue* value = pending.back()->Resolve();
+            pending.pop_back();
+            if (!needed.insert(value).second) {
+                continue;
+            }
+            for (std::size_t argument = 0; argument < value->ArgumentCount(); argument++) {
+                if (const IrValue* operand = value->Argument(argument); operand != nullptr) {
+                    pending.push_back(operand);
+                }
+            }
+        }
+        return needed;
     }
 
     void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words) {
@@ -3367,13 +3403,15 @@ private:
         const auto access = BufferAccessOf(op);
         const bool atomic = access == BufferAccess::Atomic;
         const bool write = access == BufferAccess::Write || atomic;
-        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 5u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
+        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 6u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
         if (!resource.baseFormattedReads) resource.baseReadZeroMasks.clear();
         resource.firstUsePc = std::min(resource.firstUsePc, pc);
         resource.maxByteExtent = std::max(resource.maxByteExtent, byteExtent(memory));
         resource.read = resource.read || !write || atomic;
         resource.written = resource.written || write;
         resource.atomic = resource.atomic || atomic;
+        resource.lds = resource.lds || memory.lds;
+        resource.returnsData = resource.returnsData || !write || (atomic && inst.HasUses());
         resource.formatted = resource.formatted || memory.formatted;
         resource.descriptorFormatted = resource.descriptorFormatted || (memory.formatted && !memory.typed);
         if (memory.formatted && memory.typed) {
@@ -3468,10 +3506,11 @@ private:
         image.shortCubeCompatible = image.shortCubeCompatible && memory.imageByElements == 0u && (gcnShortCubeAccess || !GcnGuestShaders());
         image.volumeArraySampleCompatible = image.volumeArraySampleCompatible && cubeFaceSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         const bool flatVolumeLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
-        const bool flatVolumeSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
+        const bool flatVolumeSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset | RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLodClamp | RdnaImageSampleGradientCountMask)) == 0u;
+        const bool flatVolumeGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & ~RdnaImageSampleFlagOffset) == RdnaImageSampleFlagLevelZero;
         const bool flatVolumeQuery = op == IrOpcode::ImageQueryDimensions;
-        image.volumeGather = image.volumeGather || (op == IrOpcode::ImageGatherRaw && image.dimension == RdnaImageDimension::Dim3D);
-        image.flatVolumeCompatible = image.flatVolumeCompatible && (flatVolumeLoad || flatVolumeSample || flatVolumeQuery) && !memory.imagePacked && memory.imageByElements == 0u;
+        image.volumeGather = image.volumeGather || (op == IrOpcode::ImageGatherRaw && !memory.imagePacked && image.dimension == RdnaImageDimension::Dim3D);
+        image.flatVolumeCompatible = image.flatVolumeCompatible && (flatVolumeLoad || flatVolumeSample || flatVolumeGather || flatVolumeQuery) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool flatLineLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const auto lineSampleFlags = memory.imageSampleFlags & ~RdnaImageSampleFlagCompare;
         const bool flatLineSample = op == IrOpcode::ImageSampleRaw && (lineSampleFlags == RdnaImageSampleFlagLevelZero || lineSampleFlags == 0u);
@@ -3481,7 +3520,10 @@ private:
         const bool flatLineBiasOrOffset = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) != 0u && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
         const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
         image.flatLineCompatible = image.flatLineCompatible && flatLineAccess && !memory.imagePacked && memory.imageByElements == 0u;
-        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample || flatLineExplicitLod) && !memory.imagePacked && memory.imageByElements == 0u;
+        const auto volumeLineLod = memory.imageSampleFlags & ~(RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset | RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLodClamp | RdnaImageSampleGradientCountMask);
+        const bool volumeLineSample = op == IrOpcode::ImageSampleRaw && (volumeLineLod == 0u || volumeLineLod == RdnaImageSampleFlagLevelZero || volumeLineLod == RdnaImageSampleFlagLod);
+        const bool volumeLineGather = op == IrOpcode::ImageGatherRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
+        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || volumeLineSample || volumeLineGather) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool layerRowsSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags == RdnaImageSampleFlagLevelZero || memory.imageSampleFlags == RdnaImageSampleFlagLod);
         image.layerRowsCompatible = image.layerRowsCompatible && layerRowsSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         image.dimensionQueryOnly = image.dimensionQueryOnly && op == IrOpcode::ImageQueryDimensions;
@@ -3491,7 +3533,8 @@ private:
             if ((memory.imageSampleFlags & unsupported) != 0u || (op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & RdnaImageSampleFlagGatherHorizontal) != 0u)) image.emulatedCompare |= EmulatedCompare::Unsupported;
             if ((memory.imageSampleFlags & RdnaImageSampleFlagLevelZero) == 0u) image.emulatedCompare |= EmulatedCompare::RequiresSingleLevel;
         } else if (ImageOpcodeInfoOf(op).needsSampler) {
-            if (op != IrOpcode::ImageSampleRaw) image.emulatedCompare |= EmulatedCompare::ConvertedSampleUnsupported;
+            const bool cornerGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags & RdnaImageSampleFlagGatherHorizontal) == 0u;
+            if (op != IrOpcode::ImageSampleRaw && !cornerGather) image.emulatedCompare |= EmulatedCompare::ConvertedSampleUnsupported;
             if ((memory.imageSampleFlags & RdnaImageSampleFlagLevelZero) == 0u) image.emulatedCompare |= EmulatedCompare::ConvertedSampleRequiresSingleLevel;
         }
     }
@@ -3510,18 +3553,19 @@ private:
         return static_cast<std::uint32_t>(m_info.samplers.size() - 1);
     }
 
-    void AddSampledPair(std::uint32_t image, std::uint32_t sampler, std::uint32_t pc, bool volumeGather) {
+    void AddSampledPair(std::uint32_t image, std::uint32_t sampler, std::uint32_t pc, bool volumeGather, bool packedGather) {
         for (auto& pair : m_info.sampledPairs) {
             if (pair.image == image && pair.sampler == sampler) {
                 pair.firstUsePc = std::min(pair.firstUsePc, pc);
                 pair.volumeGather = pair.volumeGather || volumeGather;
+                pair.packedGather = pair.packedGather || packedGather;
                 return;
             }
         }
         if (m_info.sampledPairs.size() >= ShaderInfo::MaxSampledPairs) {
             fail("sampled image/sampler pair limit exceeded");
         }
-        m_info.sampledPairs.push_back({image, sampler, pc, volumeGather});
+        m_info.sampledPairs.push_back({image, sampler, pc, volumeGather, packedGather});
     }
 
     void AddHandlePatch(IrValue* handle, std::uint32_t resource) {
@@ -3663,7 +3707,7 @@ private:
                 fail("sampler resource limit exceeded");
             }
             AddHandlePatch(samplerHandle, sampler);
-            AddSampledPair(resource, sampler, flags.pc, op == IrOpcode::ImageGatherRaw && m_info.images[resource].dimension == RdnaImageDimension::Dim3D);
+            AddSampledPair(resource, sampler, flags.pc, op == IrOpcode::ImageGatherRaw && !memory.imagePacked && m_info.images[resource].dimension == RdnaImageDimension::Dim3D, memory.imagePacked);
         }
         AddMemoryPatch(flags.index, resource, sampler, imageInfo.needsSampler);
     }

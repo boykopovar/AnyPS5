@@ -59,6 +59,9 @@ void parse() {
     Require(config.arms.size() == 2 && config.arms[0].name == "A" && config.arms[0].switches.empty() && config.arms[1].name == "B" && config.arms[1].switches.size() == 1, "the legacy form is not the two arms A and B");
     const auto bySeconds = AbSchedule::Parse("60:APS5_NO_BARRIER_BATCH", "90s", "");
     Require(bySeconds.startSeconds == 90.0 && bySeconds.settleSeconds == 2 && bySeconds.startPresent == 0, "a start in seconds was not parsed");
+    const auto byPresents = AbSchedule::Parse(" 10p :APS5_NO_BARRIER_BATCH", "20", "40");
+    Require(byPresents.phasePresents == 10 && byPresents.startPresent == 20 && byPresents.settleSeconds == 40 && config.phasePresents == 0, "a phase length in presents was not parsed");
+    Require(!Refusal("0p:APS5_NO_BARRIER_BATCH").empty() && Refusal("1p:APS5_NO_BARRIER_BATCH").find("at least 2 presents") != std::string::npos && !Refusal("p:APS5_NO_BARRIER_BATCH").empty() && !Refusal("1.5p:APS5_NO_BARRIER_BATCH").empty(), "a bad phase length in presents was not refused");
     Require(Refusal("60:APS5_FULL_BARRIERS").find("APS5_FULL_BARRIERS cannot change while the title runs; switches the A/B can change: APS5_NO_BARRIER_BATCH") != std::string::npos, "a startup-only variable was not refused with the list of switches");
     Require(Refusal("60:APS5_NO_BARRIER_BATCH+APS5_NO_BARRIER_BATCH").find("listed twice") != std::string::npos, "a duplicate switch was not refused");
     Require(Refusal("60:+APS5_NO_BARRIER_BATCH").find("empty switch name") != std::string::npos && Refusal("60:APS5_NO_BARRIER_BATCH+").find("empty switch name") != std::string::npos, "an empty switch name was not refused");
@@ -118,6 +121,14 @@ void schedule() {
     Require(timed.AtPresent(501, 1089.0).event == Event::None, "a start in seconds began early");
     const auto begin = timed.AtPresent(502, 1090.0);
     Require(begin.event == Event::Begin && begin.phase == 0 && begin.arm == 0, "a start in seconds did not begin phase A");
+
+    AbSchedule counted(AbSchedule::Parse("10p:APS5_NO_BARRIER_BATCH", "20", ""));
+    for (std::uint64_t present = 1; present < 45; ++present) {
+        const auto step = counted.AtPresent(present, 0.1 * static_cast<double>(present * present));
+        const bool begins = present == 20 || present == 30 || present == 40;
+        const bool settles = present == 21 || present == 31 || present == 41;
+        Require((step.event == Event::Begin) == begins && (step.event == Event::Settled) == settles && (!begins || step.phase == present / 10 - 2), "a phase counted in presents did not begin at its present and settle at the next one, present " + std::to_string(present));
+    }
 
     AbSchedule cycle(AbSchedule::Parse("60:A|X=APS5_NO_BARRIER_BATCH|A|Y=APS5_NO_OWNED_DRAW_INPUTS", "", "2"));
     const auto arm0 = cycle.AtPresent(1, 0.0);
@@ -203,6 +214,29 @@ int rotated() {
     return 0;
 }
 
+int profiled() {
+    try {
+        Require(AgcDriver::Graphics::AbAtPresent(1, 0.0).empty(), "the A/B printed before its start");
+        RuntimeSwitches::AssignFromProfile(RuntimeSwitch::NoTargetMemo);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoTargetMemo, false);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoBarrierBatch, true);
+        auto lines = AgcDriver::Graphics::AbAtPresent(3, 1.0);
+        Require(lines.size() == 2 && lines[0] == "[ab] in-run A/B: phases of 5.0 s from present 3, settle 2.0 s; A: APS5_NO_TARGET_MEMO set, APS5_NO_BARRIER_BATCH unset; B: APS5_NO_TARGET_MEMO unset, APS5_NO_BARRIER_BATCH set; set by a profile in arm A: APS5_NO_TARGET_MEMO set\n", "the start line does not name the profile's setting: " + (lines.empty() ? std::string() : lines.front()));
+        Require(lines[1] == "[ab] phase A 0 begins at present 3 (t 1.000 s): APS5_NO_TARGET_MEMO set, APS5_NO_BARRIER_BATCH unset\n", "phase A is not the resolved configuration: " + lines[1]);
+        Require(RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemo) && !RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase A did not apply the environment and the profile");
+        lines = AgcDriver::Graphics::AbAtPresent(5, 6.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase B 1 begins at present 5 (t 6.000 s): APS5_NO_TARGET_MEMO unset, APS5_NO_BARRIER_BATCH set\n", "phase B did not toggle the resolved configuration: " + (lines.empty() ? std::string() : lines.front()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemo) && RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase B did not toggle the listed switches");
+        lines = AgcDriver::Graphics::AbAtPresent(7, 11.5);
+        Require(lines.size() == 1 && RuntimeSwitches::Set(RuntimeSwitch::NoTargetMemo) && !RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase A did not come back to the resolved configuration");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAILED: %s\n", error.what());
+        return 1;
+    }
+    std::printf("runtime switch baseline test passed\n");
+    return 0;
+}
+
 int refused() {
     SetEnvironment("APS5_AB", "5:APS5_FULL_BARRIERS");
     try {
@@ -230,6 +264,15 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_AB_SETTLE", nullptr);
         SetEnvironment("APS5_AB_ROTATE", "1");
         return rotated();
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "profiled") {
+        SetEnvironment("APS5_NO_TARGET_MEMO", nullptr);
+        SetEnvironment("APS5_NO_BARRIER_BATCH", nullptr);
+        SetEnvironment("APS5_AB", "5:APS5_NO_TARGET_MEMO+APS5_NO_BARRIER_BATCH");
+        SetEnvironment("APS5_AB_START", "3");
+        SetEnvironment("APS5_AB_SETTLE", nullptr);
+        SetEnvironment("APS5_AB_ROTATE", nullptr);
+        return profiled();
     }
     try {
         SetEnvironment("APS5_NO_BARRIER_BATCH", "1");

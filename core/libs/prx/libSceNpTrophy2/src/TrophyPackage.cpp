@@ -473,6 +473,34 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules, const
         }
         stat.initial = *value;
     }
+    if (stat.aggregation == StatAggregation::Collection || stat.aggregation == StatAggregation::EachLatest) {
+        if (const auto* initial = definition.Find("initialValueArray")) {
+            if (initial->kind != Json::Kind::Array) {
+                rules.skipped.push_back(name + " has a non-array initialValueArray");
+                return;
+            }
+            std::uint64_t mask = 0;
+            for (const auto& member : initial->items) {
+                auto value = member.Unsigned();
+                if (member.kind == Json::Kind::String) {
+                    const auto found = stat.enumValues->find(member.text);
+                    if (found != stat.enumValues->end()) value = found->second;
+                }
+                if (!value || *value >= 64) {
+                    rules.skipped.push_back(name + " has an unsupported initialValueArray member " + describe(member));
+                    return;
+                }
+                mask |= std::uint64_t{1} << *value;
+            }
+            if (!initial->items.empty()) {
+                if (mask < stat.minimum || mask > stat.maximum || (definition.Find("initialValue") != nullptr && stat.initial != mask)) {
+                    rules.skipped.push_back(name + " has an initialValueArray inconsistent with its bounds or initialValue");
+                    return;
+                }
+                stat.initial = mask;
+            }
+        }
+    }
     if (!rules.stats.emplace(*statId, std::move(stat)).second) rules.skipped.push_back(name + " is defined twice; the first definition is used");
 }
 
@@ -723,6 +751,27 @@ TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language
         for (const auto& [key, field] : {std::pair{"name", &found->second.name}, std::pair{"detail", &found->second.detail}, std::pair{"reward", &found->second.reward}}) {
             if (const auto* value = text.Find(key); value != nullptr && value->kind == Json::Kind::String) *field = value->text;
         }
+    }
+    const auto localized = [&files, &candidates](const std::string& stem) -> std::optional<std::string> {
+        for (const auto candidate : candidates) {
+            if (candidate.empty()) continue;
+            if (const auto found = files.find(stem + "_" + std::string(candidate) + ".png"); found != files.end()) return std::string(found->second);
+        }
+        return std::nullopt;
+    };
+    const auto numbered = [](const char* prefix, std::int32_t id) {
+        char name[24];
+        std::snprintf(name, sizeof(name), "%s%04d", prefix, static_cast<int>(id));
+        return std::string(name);
+    };
+    package.gameIcon = localized("icon0");
+    for (const auto& [id, title] : package.groups) {
+        if (id == BaseGroup) continue;
+        if (auto icon = localized(numbered("gr", id))) package.groupIcons.emplace(id, std::move(*icon));
+    }
+    for (const auto& [id, trophy] : package.trophies) {
+        if (const auto found = files.find(numbered("trop", id) + ".png"); found != files.end()) package.trophyIcons.emplace(id, found->second);
+        if (const auto found = files.find(numbered("reward", id) + ".png"); found != files.end()) package.rewardIcons.emplace(id, found->second);
     }
     return package;
 }

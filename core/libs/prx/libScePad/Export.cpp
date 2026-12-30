@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include "prx/libc/include/General.hpp"
@@ -5,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <chrono>
 #include <thread>
@@ -13,6 +15,8 @@
 #include "prx//libc/include/General.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel_sys/libkernel_sys.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 
@@ -48,16 +52,17 @@ constexpr int PAD_ERROR_ALREADY_OPENED = static_cast<int>(0x80920004);
 constexpr int PAD_ERROR_UNKNOWN_USER = static_cast<int>(0x809b0081);
 constexpr int PAD_ERROR_INVALID_USER_ID = static_cast<int>(0x809b0001);
 constexpr int PAD_ERROR_INVALID_PORT_INDEX = static_cast<int>(0x809b0003);
+constexpr int PAD_ERROR_INVALID_COLOR = static_cast<int>(0x80920006);
 constexpr int PAD_ERROR_NOT_PERMITTED = static_cast<int>(0x80920101);
 constexpr int PAD_ERROR_INVALID_BUFFER_LENGTH = static_cast<int>(0x80920102);
 constexpr int PAD_ERROR_INVALID_REPORT_ID = static_cast<int>(0x80920104);
 
-std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_opened{};
-std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_everOpened{};
+std::array<std::atomic_bool, PAD_MAX_CONTROLLERS * PAD_VR_PORT_TYPE_COUNT> g_vrOpened{};
 std::atomic_bool g_remoteOpened{false};
 std::array<std::atomic<int>, PAD_SPECIAL_HANDLE_COUNT> g_specialUsers{};
 std::atomic_bool g_initialized{false};
 std::atomic_bool g_particularMode{false};
+std::mutex g_settingsMutex;
 
 bool SpecialHandle(int handle) {
     if (handle < PAD_SPECIAL_HANDLE || handle >= PAD_SPECIAL_HANDLE + PAD_SPECIAL_HANDLE_COUNT) return false;
@@ -76,8 +81,33 @@ int SpecialHandleOf(int userId) {
 int PortOf(int handle) {
     if (handle < PAD_HANDLE_BASE || handle >= PAD_HANDLE_BASE + PAD_MAX_CONTROLLERS) return -1;
     const int port = handle - PAD_HANDLE_BASE;
-    if (!g_everOpened[port]) return -1;
-    return port;
+    return Pad::IsPortOpen(port) ? port : -1;
+}
+
+bool VrPortType(int type) {
+    return type >= PAD_PORT_TYPE_VR_FIRST && type < PAD_PORT_TYPE_VR_FIRST + PAD_VR_PORT_TYPE_COUNT;
+}
+
+bool VrPortsAllowed() {
+    return (GetAppAttribute3_nid_no_patch() & PAD_VR_PORT_ATTRIBUTE3) != 0;
+}
+
+int VrHandleFor(int port, int type) {
+    return PAD_VR_HANDLE + port * PAD_VR_PORT_TYPE_COUNT + (type - PAD_PORT_TYPE_VR_FIRST);
+}
+
+int VrSlotIndex(int handle) {
+    if (handle < PAD_VR_HANDLE || handle >= PAD_VR_HANDLE + PAD_MAX_CONTROLLERS * PAD_VR_PORT_TYPE_COUNT) return -1;
+    return handle - PAD_VR_HANDLE;
+}
+
+int VrSlotOf(int handle) {
+    const int slot = VrSlotIndex(handle);
+    return slot >= 0 && g_vrOpened[slot] ? slot : -1;
+}
+
+bool VrHandle(int handle) {
+    return VrSlotOf(handle) >= 0;
 }
 
 bool KnownHandle(int handle) {
@@ -90,9 +120,13 @@ int DeviceOf(int handle) {
     return Pad::IsConnected(PortOf(handle)) ? PAD_OK : PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
-bool OpenHandle(int handle) {
-    const int port = PortOf(handle);
-    return (port >= 0 && g_opened[port]) || SpecialHandle(handle);
+template <typename Change>
+int ChangeSetting(int handle, Change change) {
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    std::lock_guard lock(g_settingsMutex);
+    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    if (!SpecialHandle(handle)) change(PortOf(handle));
+    return PAD_OK;
 }
 
 constexpr std::size_t PAD_LEONARDO_UNIQUE_DATA_SIZE = 0x18;
@@ -117,8 +151,7 @@ bool RemoteHandle(int handle) {
 int OpenPortType(int handle) {
     if (SpecialHandle(handle)) return PAD_PORT_TYPE_SPECIAL;
     if (RemoteHandle(handle)) return PAD_PORT_TYPE_REMOTE;
-    const int port = PortOf(handle);
-    return port >= 0 && g_opened[port] ? PAD_PORT_TYPE_STANDARD : -1;
+    return PortOf(handle) >= 0 ? PAD_PORT_TYPE_STANDARD : -1;
 }
 
 constexpr std::uint64_t PAD_REPORT_MAX_SIZE = 0x40;
@@ -144,7 +177,35 @@ bool ValidPort(int userId, int type, int index) {
     return PortForUser(userId, type, index) >= 0;
 }
 
-constexpr std::uint32_t PAD_VR_VIBRATION_MODE_SDK_VERSION = 0x08000000;
+constexpr std::uint32_t PAD_THREE_VIBRATION_MODES_SDK_VERSION = 0x03000000;
+constexpr std::uint32_t PAD_FIVE_VIBRATION_MODES_SDK_VERSION = 0x08000000;
+constexpr std::uint16_t PAD_PS4_TOUCH_PAD_HEIGHT = 942;
+constexpr float PAD_PS4_TOUCH_SCALE = 0.87222224f;
+constexpr std::uint8_t PAD_PS4_LIGHT_BAR_MINIMUM = 13;
+
+bool Ps4Process() {
+    static const bool ps4 = [] {
+        const int savedErrno = errno;
+        const bool result = sceKernelIsPs4Process() != 0;
+        errno = savedErrno;
+        return result;
+    }();
+    return ps4;
+}
+
+bool AllowedVibrationMode(int mode) {
+    if (mode < 1 || mode > 5) return false;
+    if (mode < 3 || Ps4Process()) return true;
+    return ApplicationCompiledSdkVersion() >= (mode == 3 ? PAD_THREE_VIBRATION_MODES_SDK_VERSION : PAD_FIVE_VIBRATION_MODES_SDK_VERSION);
+}
+
+void FitTouchPad(PadData* data, int count) {
+    if (!Ps4Process()) return;
+    for (int index = 0; index < count; ++index) {
+        data[index].touch_data_touch0_y = static_cast<std::uint16_t>(data[index].touch_data_touch0_y * PAD_PS4_TOUCH_SCALE);
+        data[index].touch_data_touch1_y = static_cast<std::uint16_t>(data[index].touch_data_touch1_y * PAD_PS4_TOUCH_SCALE);
+    }
+}
 
 int VrControllerHandleStatus() {
     return Pad::IsInitialized() ? PAD_ERROR_INVALID_HANDLE : PAD_ERROR_NOT_INITIALIZED;
@@ -160,6 +221,8 @@ static_assert(sizeof(PadMotionSensorPosition) == 12);
 extern "C" {
 
 int APS5_VABI scePadClose_nid_postfix(int handle) {
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (const int slot = VrSlotIndex(handle); slot >= 0 && g_vrOpened[slot].exchange(false)) return PAD_OK;
  if (RemoteHandle(handle)) {
   g_remoteOpened = false;
   return PAD_OK;
@@ -168,9 +231,10 @@ int APS5_VABI scePadClose_nid_postfix(int handle) {
   g_specialUsers[handle - PAD_SPECIAL_HANDLE] = 0;
   return PAD_OK;
  }
+ std::lock_guard lock(g_settingsMutex);
  const int port = PortOf(handle);
  if (port < 0) return PAD_ERROR_INVALID_HANDLE;
- g_opened[port] = false;
+ Pad::ClosePort(port);
  return PAD_OK;
 }
 
@@ -180,7 +244,7 @@ int APS5_VABI scePadVrControllerSetVibration(std::int32_t handle, std::uint8_t i
 
 int APS5_VABI scePadVrControllerSetVibrationMode(std::int32_t handle, std::uint32_t mode) {
     if (mode < 1 || mode > 5) return PAD_ERROR_INVALID_ARG;
-    if (mode > 3 && ApplicationCompiledSdkVersion() < PAD_VR_VIBRATION_MODE_SDK_VERSION) return PAD_ERROR_INVALID_ARG;
+    if (mode > 3 && ApplicationCompiledSdkVersion() < PAD_FIVE_VIBRATION_MODES_SDK_VERSION) return PAD_ERROR_INVALID_ARG;
     return VrControllerHandleStatus();
 }
 
@@ -190,8 +254,9 @@ int APS5_VABI scePadVrControllerReadCombinedState(std::int32_t leftHandle, std::
 }
 
 int APS5_VABI scePadDeviceClassGetExtendedInformation(int handle, PadDeviceClassExtendedInformation* info) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  PadDeviceClassExtendedInformation localInfo{};
  localInfo.deviceClass = SpecialHandle(handle) ? -1 : PAD_DEVICE_CLASS_STANDARD;
  const int savedErrno = errno;
@@ -202,8 +267,9 @@ int APS5_VABI scePadDeviceClassGetExtendedInformation(int handle, PadDeviceClass
 }
 
 int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDeviceClassData* class_data) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (data == nullptr || class_data == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  PadDeviceClassData local{};
  if (!SpecialHandle(handle)) {
   local.deviceClass = PAD_DEVICE_CLASS_STANDARD;
@@ -211,22 +277,20 @@ int APS5_VABI scePadDeviceClassParseData(int handle, const PadData* data, PadDev
   const int savedErrno = errno;
   const bool copiedIn = GuestCopyIn_nid_no_patch(&connected, &data->connected, sizeof(connected));
   errno = savedErrno;
-  if (!copiedIn) return PAD_ERROR_INVALID_ARG;
+  if (!copiedIn) GuestFault_nid_no_patch(__func__);
   local.dataValid = connected;
  }
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(class_data, &local, sizeof(local));
  errno = savedErrno;
- return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
+ return PAD_OK;
 }
 
 int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformation* info) {
- if (!KnownHandle(handle)) {
-  return PAD_ERROR_INVALID_HANDLE;
- }
- if (info == nullptr) {
-  return PAD_ERROR_INVALID_ARG;
- }
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  PadControllerInformation localInfo{};
  if (SpecialHandle(handle)) {
   const int savedErrno = errno;
@@ -237,13 +301,13 @@ int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformatio
  }
  localInfo.touchPadInfo.pixelDensity = 44.86f;
  localInfo.touchPadInfo.resolution.x = kTouchPadWidth;
- localInfo.touchPadInfo.resolution.y = kTouchPadHeight;
+ localInfo.touchPadInfo.resolution.y = Ps4Process() ? PAD_PS4_TOUCH_PAD_HEIGHT : kTouchPadHeight;
  localInfo.stickInfo.deadZoneLeft = 13;
  localInfo.stickInfo.deadZoneRight = 13;
  localInfo.connectionType = PAD_CONNECTION_TYPE_LOCAL;
- const bool connected = Pad::IsConnected(PortOf(handle));
- localInfo.connectedCount = connected ? 1 : 0;
- localInfo.connected = connected;
+ const PadConnection connection = Pad::Connection(PortOf(handle));
+ localInfo.connected = connection.connected;
+ localInfo.connectedCount = connection.count;
  localInfo.deviceClass = PAD_DEVICE_CLASS_STANDARD;
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
@@ -253,11 +317,18 @@ int APS5_VABI scePadGetControllerInformation(int handle, PadControllerInformatio
 }
 
 int APS5_VABI scePadGetHandle(int user_id, int type, int index) {
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (VrPortType(type)) {
+  const int port = PortForUser(user_id, PAD_PORT_TYPE_STANDARD, index);
+  if (port < 0) return PAD_ERROR_DEVICE_NO_HANDLE;
+  const int handle = VrHandleFor(port, type);
+  return VrHandle(handle) ? handle : PAD_ERROR_DEVICE_NO_HANDLE;
+ }
  if (!ValidPort(user_id, type, index)) return PAD_ERROR_DEVICE_NO_HANDLE;
  if (type == PAD_PORT_TYPE_SPECIAL) return SpecialHandleOf(user_id);
  if (SystemRemote(user_id, type)) return g_remoteOpened ? PAD_REMOTE_HANDLE : PAD_ERROR_DEVICE_NO_HANDLE;
  const int port = PortForUser(user_id, type, index);
- if (port < 0 || !g_opened[port]) return PAD_ERROR_DEVICE_NO_HANDLE;
+ if (port < 0 || !Pad::IsPortOpen(port)) return PAD_ERROR_DEVICE_NO_HANDLE;
  return PAD_HANDLE_BASE + port;
 }
 
@@ -290,8 +361,8 @@ int APS5_VABI scePadGetInfo_nid_postfix(PadInfo* info) {
 
 int APS5_VABI scePadGetTriggerEffectState(int handle, PadTriggerEffectStateInformation* info) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  PadTriggerEffectStateInformation localInfo{};
  if (!SpecialHandle(handle)) {
   PadGetTriggerEffectState_nid_postfix(PortOf(handle), localInfo.state);
@@ -304,8 +375,9 @@ int APS5_VABI scePadGetTriggerEffectState(int handle, PadTriggerEffectStateInfor
 }
 
 int APS5_VABI scePadGetExtControllerInformation(int handle, void* info) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (!SpecialHandle(handle)) return PAD_ERROR_NOT_PERMITTED;
  constexpr std::array<std::uint8_t, 0x2c> zeroed{};
  const int savedErrno = errno;
@@ -383,12 +455,19 @@ int APS5_VABI scePadInit_nid_postfix(void) {
 
 int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void* param) {
  (void)param;
- const bool unknownType = type == 3 || type == 4;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ const bool vrType = VrPortType(type);
  const bool knownType = type == PAD_PORT_TYPE_STANDARD || type == PAD_PORT_TYPE_SPECIAL || SystemRemote(userId, type);
- if (!unknownType && !knownType) return PAD_ERROR_INVALID_ARG;
+ if (!vrType && !knownType) return PAD_ERROR_INVALID_ARG;
+ if (vrType && !VrPortsAllowed()) return PAD_ERROR_INVALID_ARG;
  if (userId < 0) return PAD_ERROR_INVALID_USER_ID;
- if (unknownType) return PAD_ERROR_INVALID_ARG;
  if (index != 0) return PAD_ERROR_INVALID_PORT_INDEX;
+ if (vrType) {
+  const int port = PortForUser(userId, PAD_PORT_TYPE_STANDARD, index);
+  if (port < 0) return PAD_ERROR_UNKNOWN_USER;
+  const int handle = VrHandleFor(port, type);
+  return g_vrOpened[handle - PAD_VR_HANDLE].exchange(true) ? PAD_ERROR_ALREADY_OPENED : handle;
+ }
  if (type == PAD_PORT_TYPE_SPECIAL) {
   if (userId <= 0) return PAD_ERROR_DEVICE_NO_HANDLE;
   if (SpecialHandleOf(userId) != PAD_ERROR_DEVICE_NO_HANDLE) return PAD_ERROR_ALREADY_OPENED;
@@ -406,9 +485,8 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
  if (port < 0) {
   return PAD_ERROR_INVALID_ARG;
  }
- const bool alreadyOpened = g_opened[port].exchange(true);
- g_everOpened[port] = true;
- return alreadyOpened ? PAD_ERROR_ALREADY_OPENED : PAD_HANDLE_BASE + port;
+ std::lock_guard lock(g_settingsMutex);
+ return Pad::OpenPort(port) ? PAD_HANDLE_BASE + port : PAD_ERROR_ALREADY_OPENED;
 }
 
 int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) {
@@ -439,12 +517,18 @@ int APS5_VABI scePadOutputReport(std::int32_t handle, std::uint8_t reportId, con
 int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (data == nullptr || num < 1 || num > 64) return PAD_ERROR_INVALID_ARG;
- if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ std::unique_lock lock(g_settingsMutex);
+ const int port = PortOf(handle);
+ const bool special = SpecialHandle(handle);
+ const bool remote = RemoteHandle(handle);
+ if (port < 0 && !special && !remote) return PAD_ERROR_INVALID_HANDLE;
  std::array<PadData, 64> localData;
  int count = 1;
- if (RemoteHandle(handle)) std::memset(&localData[0], 0, sizeof(PadData));
- else if (SpecialHandle(handle)) WriteDefaultData(&localData[0]);
- else count = Pad::Read(localData.data(), num, PortOf(handle));
+ if (remote) std::memset(&localData[0], 0, sizeof(PadData));
+ else if (special) WriteDefaultData(&localData[0]);
+ else count = Pad::Read(localData.data(), num, port);
+ lock.unlock();
+ FitTouchPad(localData.data(), count);
  if (count <= 0) return count;
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(data, localData.data(), static_cast<std::size_t>(count) * sizeof(PadData));
@@ -464,11 +548,17 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
  }
  errno = savedErrno;
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ std::unique_lock lock(g_settingsMutex);
+ const int port = PortOf(handle);
+ const bool special = SpecialHandle(handle);
+ const bool remote = RemoteHandle(handle);
+ if (port < 0 && !special && !remote) return PAD_ERROR_INVALID_HANDLE;
 
- if (RemoteHandle(handle)) std::memset(&localData, 0, sizeof(localData));
- else if (SpecialHandle(handle)) WriteDefaultData(&localData);
- else Pad::ReadState(PortOf(handle), localData);
+ if (remote) std::memset(&localData, 0, sizeof(localData));
+ else if (special) WriteDefaultData(&localData);
+ else Pad::ReadState(port, localData);
+ lock.unlock();
+ FitTouchPad(&localData, 1);
  const int savedErrno2 = errno;
  if (!GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData))) {
   errno = savedErrno2;
@@ -480,6 +570,7 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
 }
 
 int APS5_VABI scePadResetLightBar(int handle) {
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (SpecialHandle(handle)) return PAD_OK;
  Pad::SetLightBar(PortOf(handle), false, 0, 0, 0);
@@ -487,17 +578,11 @@ int APS5_VABI scePadResetLightBar(int handle) {
 }
 
 int APS5_VABI scePadResetOrientation(int handle) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (SpecialHandle(handle)) return PAD_OK;
- Pad::ResetOrientation(PortOf(handle));
- return PAD_OK;
+ return ChangeSetting(handle, [](int port) { Pad::ResetOrientation(port); });
 }
 
 int APS5_VABI scePadSetAngularVelocityDeadbandState(int handle, bool enable) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (SpecialHandle(handle)) return PAD_OK;
- Pad::SetAngularVelocityDeadband(PortOf(handle), enable);
- return PAD_OK;
+ return ChangeSetting(handle, [enable](int port) { Pad::SetAngularVelocityDeadband(port, enable); });
 }
 
 int APS5_VABI scePadSetConnection(std::int32_t handle, bool connected) {
@@ -507,35 +592,49 @@ int APS5_VABI scePadSetConnection(std::int32_t handle, bool connected) {
 }
 
 int APS5_VABI scePadSetLightBar(int handle, const PadLightBarParam* param) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (param == nullptr) return PAD_ERROR_INVALID_ARG;
- if (SpecialHandle(handle)) return PAD_OK;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  PadLightBarParam local{};
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
+ if (Ps4Process() && std::max({local.r, local.g, local.b}) < PAD_PS4_LIGHT_BAR_MINIMUM) return PAD_ERROR_INVALID_COLOR;
+ if (SpecialHandle(handle)) return PAD_OK;
  Pad::SetLightBar(PortOf(handle), true, local.r, local.g, local.b);
  return PAD_OK;
 }
 
 int APS5_VABI scePadSetMotionSensorState(int handle, bool enable) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (SpecialHandle(handle)) return PAD_OK;
- Pad::SetMotionEnabled(PortOf(handle), enable);
- return PAD_OK;
+ return ChangeSetting(handle, [enable](int port) { Pad::SetMotionEnabled(port, enable); });
 }
 
 int APS5_VABI scePadSetTiltCorrectionState(int handle, bool enabled) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (SpecialHandle(handle)) return PAD_OK;
- Pad::SetTiltCorrection(PortOf(handle), enabled);
- return PAD_OK;
+ return ChangeSetting(handle, [enabled](int port) { Pad::SetTiltCorrection(port, enabled); });
+}
+
+static bool ValidTriggerCommand(const std::uint8_t* command) {
+ std::uint32_t mode = 0;
+ std::memcpy(&mode, command, sizeof(mode));
+ const std::uint8_t* p = command + 8;
+ const auto level = [](std::uint8_t value) { return value <= 8; };
+ switch (mode) {
+  case 0: return true;
+  case 1:
+  case 3: return p[0] <= 9 && level(p[1]);
+  case 2: return p[0] >= 2 && p[1] > p[0] && p[1] <= 8 && level(p[2]);
+  case 4: return std::all_of(p, p + 10, level);
+  case 5: return p[1] > p[0] && p[1] <= 9 && p[2] >= 1 && level(p[2]) && p[3] >= 1 && level(p[3]);
+  case 6: return std::all_of(p + 1, p + 11, level);
+  default: return false;
+ }
 }
 
 int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (param == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (SpecialHandle(handle)) return PAD_OK;
  std::array<std::uint8_t, 120> local{};
  const int savedErrno = errno;
@@ -544,13 +643,11 @@ int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
  if (!copied) return PAD_ERROR_INVALID_ARG;
  const std::uint8_t* bytes = local.data();
  const std::uint8_t mask = bytes[0];
- if ((mask & ~0x3u) != 0) {
+ if (mask == 0 || (mask & ~0x3u) != 0) {
   return PAD_ERROR_INVALID_ARG;
  }
- std::uint32_t mode[2] = {};
- for (int trigger = 0; trigger < 2; ++trigger) std::memcpy(&mode[trigger], bytes + 8 + 56 * trigger, 4);
  for (int trigger = 0; trigger < 2; ++trigger) {
-  if ((mask & (1u << trigger)) != 0 && mode[trigger] > 6) return PAD_ERROR_INVALID_ARG;
+  if ((mask & (1u << trigger)) != 0 && !ValidTriggerCommand(bytes + 8 + 56 * trigger)) return PAD_ERROR_INVALID_ARG;
  }
  const int port = PortOf(handle);
  for (int trigger = 0; trigger < 2; ++trigger) {
@@ -560,26 +657,23 @@ int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
 }
 
 int APS5_VABI scePadSetVibration(int handle, const PadVibrationParam* param) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (param == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (SpecialHandle(handle)) return PAD_OK;
  PadVibrationParam local{};
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVibration(PortOf(handle), local.large_motor, local.small_motor);
  return PAD_OK;
 }
 
 int APS5_VABI scePadSetVibrationMode(int handle, int mode) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (mode <= 0) return PAD_ERROR_INVALID_ARG;
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (mode > 5) return PAD_ERROR_INVALID_ARG;
- if (SpecialHandle(handle)) return PAD_OK;
- Pad::SetVibrationMode(PortOf(handle), mode);
- return PAD_OK;
+ if (!AllowedVibrationMode(mode)) return PAD_ERROR_INVALID_ARG;
+ return ChangeSetting(handle, [mode](int port) { Pad::SetVibrationMode(port, mode); });
 }
 
 int APS5_VABI scePadIsSupportedAudioFunction(int handle) {
@@ -607,7 +701,7 @@ int APS5_VABI scePadSetVolumeGain(int handle, const PadVolumeGain* gain) {
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(&local, gain, sizeof(local));
  errno = savedErrno;
- if (!copied) return PAD_ERROR_INVALID_ARG;
+ if (!copied) GuestFault_nid_no_patch(__func__);
  Pad::SetVolumeGain(PortOf(handle), local.speakerVolume, local.headsetVolume, local.micGain);
  return PAD_OK;
 }
@@ -620,9 +714,10 @@ int APS5_VABI scePadSetVibrationTriggerEffectWeakWhileEmbeddedMicInUse(bool enab
 int APS5_VABI scePadVrControllerGetDeviceInformation(std::int32_t handle, PadVrControllerDeviceInformation* info) {
  if (info == nullptr) return PAD_ERROR_INVALID_ARG;
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (DeviceOf(handle) == PAD_OK) NotImplemented_nid_no_patch("scePadVrControllerGetDeviceInformation: a handle whose controller is connected");
- const PadVrControllerDeviceInformation disconnected{};
+ if (!KnownHandle(handle) && !RemoteHandle(handle) && !VrHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!VrHandle(handle) && DeviceOf(handle) == PAD_OK) NotImplemented_nid_no_patch("scePadVrControllerGetDeviceInformation: a handle whose controller is connected");
+ PadVrControllerDeviceInformation disconnected{};
+ disconnected.connectedCount = Pad::Connection(PortOf(handle)).count;
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(info, &disconnected, sizeof(disconnected));
  errno = savedErrno;
@@ -648,7 +743,7 @@ int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state
  const bool copied = GuestCopyOut_nid_no_patch(state, &rest, sizeof(rest));
  errno = savedErrno;
  if (!copied) return PAD_ERROR_INVALID_ARG;
- return VrControllerHandleStatus();
+ return Pad::IsInitialized() && VrHandle(handle) ? PAD_OK : VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffect(std::int32_t handle, const PadVrTriggerEffect* effect) {
@@ -667,8 +762,9 @@ int APS5_VABI scePadVrControllerSetTriggerEffects(std::int32_t leftHandle, std::
 }
 
 int APS5_VABI scePadIsRemoteController(int handle, bool* remote) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (remote == nullptr) return PAD_ERROR_INVALID_ARG;
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  const bool isRemote = false;
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(remote, &isRemote, sizeof(isRemote));
@@ -678,9 +774,7 @@ int APS5_VABI scePadIsRemoteController(int handle, bool* remote) {
 }
 
 int APS5_VABI scePadSetAngularVelocityBiasCorrectionState(int handle, bool enabled) {
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (enabled) NotImplemented_nid_no_patch(__func__);
- return PAD_OK;
+ return ChangeSetting(handle, [enabled](int port) { Pad::SetAngularVelocityBiasCorrection(port, enabled); });
 }
 
 APS5_EXPORT("n3kSX62fgNo", scePadUnknown_n3kSX62fgNo);
@@ -811,6 +905,7 @@ int APS5_VABI scePadSetUserColor(std::int32_t handle, std::uint32_t color) {
 }
 
 int APS5_VABI scePadDisableVibration(std::int32_t handle, bool disabled) {
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     if (SpecialHandle(handle)) return PAD_OK;
     if (disabled) {
@@ -826,13 +921,15 @@ int APS5_VABI scePadSetVibrationStrength(std::int32_t handle, std::uint32_t stre
 
 int APS5_VABI scePadSetLightBarBaseBrightness(std::int32_t handle, std::uint32_t brightness) {
     (void)brightness;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     return PAD_OK;
 }
 
 int APS5_VABI scePadSetLightBarBlinking(std::int32_t handle, const PadLightBarBlinkingParameter* parameter) {
-    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (parameter == nullptr) return PAD_ERROR_INVALID_ARG;
+    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -908,15 +1005,14 @@ int APS5_VABI scePadShareOutputDataWithFunctionType(std::int32_t source, std::in
 int APS5_VABI scePadSetVibrationForce(std::int32_t handle, const PadVibrationParam* param) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (param == nullptr) return PAD_ERROR_INVALID_ARG;
-    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     if (SpecialHandle(handle)) return PAD_OK;
     const int port = PortOf(handle);
-    if (port < 0) NotImplemented_nid_no_patch("scePadSetVibrationForce: a handle with no pad port");
+    if (port < 0) return PAD_ERROR_INVALID_HANDLE;
     PadVibrationParam local{};
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
     errno = savedErrno;
-    if (!copied) return PAD_ERROR_INVALID_ARG;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     Pad::SetVibration(port, local.large_motor, local.small_motor);
     return PAD_OK;
 }
@@ -963,6 +1059,7 @@ int APS5_VABI scePadSetForceIntercepted(bool enabled) {
 }
 
 int APS5_VABI scePadIsLightBarBaseBrightnessControllable(std::int32_t handle) {
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     if (SpecialHandle(handle)) return 0;
     return 1;
@@ -1306,7 +1403,7 @@ int APS5_VABI scePadGetMotionTimerUnit(std::int32_t handle, float* unit) {
         return PAD_ERROR_INVALID_ARG;
     }
     errno = savedErrno;
-    if (!OpenHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
@@ -1320,7 +1417,7 @@ int APS5_VABI scePadGetMotionSensorPosition(std::int32_t handle, PadMotionSensor
     if (position == nullptr) return PAD_ERROR_INVALID_ARG;
     const GuestArena::HostWrite write(position, sizeof(*position));
     if (!write.Open() || !GuestWritable_nid_no_patch(position, sizeof(*position))) return PAD_ERROR_INVALID_ARG;
-    if (!OpenHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
@@ -1358,7 +1455,7 @@ int APS5_VABI scePadGetBluetoothAddress(std::int32_t handle, std::uint64_t* addr
     if (address == nullptr) return PAD_ERROR_INVALID_ARG;
     const GuestArena::HostWrite write(address, sizeof(*address));
     if (!write.Open() || !GuestWritable_nid_no_patch(address, sizeof(*address))) return PAD_ERROR_INVALID_ARG;
-    if (!OpenHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 

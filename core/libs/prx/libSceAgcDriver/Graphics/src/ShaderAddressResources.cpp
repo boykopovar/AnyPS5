@@ -3,6 +3,7 @@
 #include "BindlessImageAbi.hpp"
 #include "PipelineSpecialization.hpp"
 #include "RuntimeAbi.hpp"
+#include "ShaderDiskCache.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <optional>
@@ -254,6 +255,7 @@ AddressStores addressStoresCached(const ShaderRecompiler::SharedSpirv& spirv) {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
+    const ShaderRecompiler::ShaderDiskCache::ReadScope read(spirv);
     const auto stores = SpirvAddressStores(spirv.Words());
     std::lock_guard lock(mutex);
     known.emplace(key, stores);
@@ -269,6 +271,7 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
+    const ShaderRecompiler::ShaderDiskCache::ReadScope read(spirv);
     const bool reportOnly = SpirvFaultReportOnly(spirv.Words(), set, binding);
     std::lock_guard lock(mutex);
     known.emplace(key, reportOnly);
@@ -357,7 +360,7 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
         reportPointers.insert(instruction[2]);
     });
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
-        if (!reportOnly || referencesNoValue(opcode) || chainsBuffer(opcode, instruction) || (opcode == spv::OpVariable && instruction.size() > 2 && buffers.contains(instruction[2]))) return;
+        if (!reportOnly || referencesNoValue(opcode) || chainsBuffer(opcode, instruction) || opcode == spv::OpVariable) return;
         const auto accessed = opcode == spv::OpLoad || opcode == spv::OpAtomicLoad ? (instruction.size() > 3 ? instruction[3] : 0u) : pointerOperandStored(opcode, instruction);
         const auto references = std::count_if(instruction.begin() + 1, instruction.end(), [&](std::uint32_t word) { return buffers.contains(word) || reportPointers.contains(word); });
         reportOnly = references == (reportPointers.contains(accessed) ? 1 : 0);
@@ -417,7 +420,7 @@ bool ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
-    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment), allocation.written);
+    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment, allocation.atomic ? GuestBufferMemory::WidestAtomicBytes : GuestBufferMemory::DwordBytes), allocation.written);
     if (allocation.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
         if (allocation.oversized && context.nullDescriptors) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         const auto placeholder = allocation.oversized ? context.oversizedBuffer : context.emptyBuffer;

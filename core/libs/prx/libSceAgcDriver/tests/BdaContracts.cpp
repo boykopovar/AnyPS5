@@ -20,6 +20,8 @@
 #include <utility>
 #include <array>
 #include <initializer_list>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -526,6 +528,74 @@ std::optional<std::size_t> CallNesting(const std::vector<std::uint32_t>& spirv, 
     return deepest;
 }
 
+bool ReturnsBeforeCall(const std::vector<std::uint32_t>& spirv, const char* caller, const char* callee) {
+    std::uint32_t callerId = 0;
+    std::uint32_t calleeId = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_set<std::uint32_t> structs;
+    std::unordered_map<std::uint32_t, std::uint32_t> lastConstituents;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        const auto words = spirv[at] >> 16u;
+        if (opcode == spv::OpName) {
+            const auto* name = reinterpret_cast<const char*>(&spirv[at + 2u]);
+            if (std::strcmp(name, caller) == 0) callerId = spirv[at + 1u];
+            if (std::strcmp(name, callee) == 0) calleeId = spirv[at + 1u];
+        }
+        if (opcode == spv::OpConstant && words == 4u) constants[spirv[at + 2u]] = spirv[at + 3u];
+        if (opcode == spv::OpTypeStruct) structs.insert(spirv[at + 1u]);
+        if (opcode == spv::OpConstantComposite && words > 3u && structs.contains(spirv[at + 1u])) lastConstituents[spirv[at + 2u]] = spirv[at + words - 1u];
+    }
+    const auto stopsInvocation = [&](std::uint32_t value) {
+        const auto last = lastConstituents.find(value);
+        if (last == lastConstituents.end()) return false;
+        const auto flag = constants.find(last->second);
+        return flag != constants.end() && flag->second != 0u;
+    };
+    struct Block {
+        std::vector<std::uint32_t> successors;
+        bool calls = false;
+        bool returns = false;
+    };
+    std::unordered_map<std::uint32_t, Block> blocks;
+    std::uint32_t entry = 0;
+    std::uint32_t label = 0;
+    bool inside = false;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        const auto words = spirv[at] >> 16u;
+        if (opcode == spv::OpFunction) inside = spirv[at + 2u] == callerId;
+        if (!inside) continue;
+        if (opcode == spv::OpLabel) {
+            label = spirv[at + 1u];
+            if (entry == 0u) entry = label;
+        }
+        auto& block = blocks[label];
+        if (opcode == spv::OpFunctionCall && spirv[at + 3u] == calleeId) block.calls = true;
+        if (opcode == spv::OpBranch) block.successors.push_back(spirv[at + 1u]);
+        if (opcode == spv::OpBranchConditional) block.successors.insert(block.successors.end(), {spirv[at + 2u], spirv[at + 3u]});
+        if (opcode == spv::OpSwitch) {
+            block.successors.push_back(spirv[at + 2u]);
+            for (std::size_t target = 4; target < words; target += 2u) block.successors.push_back(spirv[at + target]);
+        }
+        if (opcode == spv::OpReturn || opcode == spv::OpKill || opcode == spv::OpTerminateInvocation || opcode == spv::OpUnreachable) block.returns = true;
+        if (opcode == spv::OpReturnValue) block.returns = !stopsInvocation(spirv[at + 1u]);
+    }
+    if (entry == 0u || calleeId == 0u) return true;
+    std::vector<std::uint32_t> pending{entry};
+    std::unordered_set<std::uint32_t> seen{entry};
+    while (!pending.empty()) {
+        const auto& block = blocks[pending.back()];
+        pending.pop_back();
+        if (block.calls) continue;
+        if (block.returns) return true;
+        for (const auto next : block.successors) {
+            if (seen.insert(next).second) pending.push_back(next);
+        }
+    }
+    return false;
+}
+
 }
 
 void RunBdaContractTests() {
@@ -550,6 +620,17 @@ void RunBdaContractTests() {
     AgcDriver::Graphics::Require(SpirvFaultReportOnly(MakeBdaTestShader(0x1000, 32), 0, 1) && SpirvFaultReportOnly(MakeBdaDwordReadTestShader(0x1000, 4, false, false), 0, 1) && SpirvFaultReportOnly(MakeBdaFaultSequenceTestShader({BdaAbi::FaultReason::Unmapped, BdaAbi::FaultReason::Unaligned}), 0, 1), "a BDA read program, which writes only the fault report, was given a full fault buffer");
     AgcDriver::Graphics::Require(!SpirvFaultReportOnly(MakeBdaStoreTestShader(0x1000, 7, 32, false), 0, 1) && !SpirvFaultReportOnly(MakeBdaWriteTestShader(0x1000, 7, 32, false), 0, 1), "a BDA store program, which records written pages, was given a report-only fault buffer");
     AgcDriver::Graphics::Require(!SpirvFaultReportOnly(MakeBdaTestShader(0x1000, 32), 0, 3) && !SpirvFaultReportOnly(headerOnly, 0, 1) && !SpirvFaultReportOnly(truncated, 0, 1) && !SpirvFaultReportOnly(unparsed, 0, 1), "a module without the fault buffer, or one that cannot be read, was taken for a report-only one");
+    const auto countOpArrayLength = [](std::span<const std::uint32_t> module) {
+        std::uint32_t count = 0u;
+        for (std::size_t at = 5u; at < module.size();) {
+            const auto words = module[at] >> 16u;
+            AgcDriver::Graphics::Require(words != 0u && at + words <= module.size(), "malformed shader while counting page-table length queries");
+            if ((module[at] & 0xffffu) == spv::OpArrayLength) ++count;
+            at += words;
+        }
+        return count;
+    };
+    AgcDriver::Graphics::Require(countOpArrayLength(MakeBdaTestShader(0x1000, 32)) == 1u, "every BDA lookup function validated the page-table header again");
     const std::array<std::uint32_t, 3> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     SpirvTargetOptions target{0x00401000u, 0x00010300u, 32, BdaAbi::Version, capabilities, extensions};
@@ -557,6 +638,36 @@ void RunBdaContractTests() {
     program.Resources().stage = IrShaderStage::Compute;
     program.Info().usesDma = true;
     ValidateBdaTarget(program, target);
+    const std::array<std::uint32_t, 2> wordCapabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses};
+    const std::array<std::string_view, 1> wordExtensions{"SPV_KHR_physical_storage_buffer"};
+    ValidateBdaTarget(program, SpirvTargetOptions{0x00401000u, 0x00010300u, 32, BdaAbi::Version, wordCapabilities, wordExtensions});
+    const auto declaresBytes = [](const std::vector<std::uint32_t>& words) {
+        for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
+            const auto opcode = words[offset] & 0xffffu;
+            if (opcode == spv::OpCapability && words[offset + 1] == spv::CapabilityStorageBuffer8BitAccess) return true;
+            if (opcode == spv::OpTypeInt && words[offset + 2] == 8u) return true;
+        }
+        return false;
+    };
+    for (const bool bytePointers : {true, false}) {
+        SetBdaTestBytePointers(bytePointers);
+        const std::array<std::pair<std::vector<std::uint32_t>, bool>, 4> shaders{{{MakeBdaTestShader(0x1001, 8), false}, {MakeBdaTestShader(0x1001, 16), false}, {MakeBdaStoreTestShader(0x1001, 7, 8, false), true}, {MakeBdaWriteTestShader(0x1001, 7, 32, true), true}}};
+        for (const auto& [shader, stores] : shaders) {
+            AgcDriver::Graphics::Require(declaresBytes(shader) == bytePointers, bytePointers ? "a BDA byte access did not use 8-bit pointers on a target with StorageBuffer8BitAccess" : "a BDA byte access declared 8-bit storage on a target without StorageBuffer8BitAccess");
+            AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(shader) == stores, "a BDA byte access was misread by the address store scan");
+        }
+    }
+    const auto loadsAtomically = [](const std::vector<std::uint32_t>& words) {
+        for (std::size_t offset = 5; offset < words.size() && (words[offset] >> 16u) != 0u; offset += words[offset] >> 16u) {
+            if ((words[offset] & 0xffffu) == spv::OpAtomicLoad) return true;
+        }
+        return false;
+    };
+    for (const bool bytePointers : {true, false}) {
+        SetBdaTestBytePointers(bytePointers);
+        AgcDriver::Graphics::Require(loadsAtomically(MakeBdaTestShader(0x1001, 8)) == !bytePointers, bytePointers ? "a BDA read through an 8-bit pointer became atomic" : "a BDA byte read of a shared 32-bit word is not atomic");
+    }
+    SetBdaTestBytePointers(true);
     target.bdaAbiVersion = 0;
     reject([&] { ValidateBdaTarget(program, target); }, "ABI version");
     target.bdaAbiVersion = BdaAbi::Version;
@@ -606,7 +717,7 @@ void RunBdaContractTests() {
     auto invalid = encoded;
     invalid[0] = invalid[0] == 'A' ? 'B' : 'A';
     reject([&] { static_cast<void>(serializer.Deserialize(invalid)); }, "request signature");
-    reject([&] { static_cast<void>(serializer.Deserialize("NVNQQWMAAAA=")); }, "serialization version");
+    reject([&] { static_cast<void>(serializer.Deserialize("NVNQQf////8=")); }, "serialization version");
     const auto ordered = [](std::initializer_list<BdaAbi::Range> ranges) { return BdaAbi::RangesOrdered(ranges.begin(), ranges.size()); };
     AgcDriver::Graphics::Require(ordered({}) && ordered({{0x1000, 0x2000, 1, 1, 0}, {0x2000, 0x2000, 1, 1, 0}, {0x2000, 0x3000, 1, 1, 0}, {0x4000, 0x5000, 1, 1, 0}}), "ascending BDA ranges were refused");
     AgcDriver::Graphics::Require(ordered({{0x1000, 0x3000, 1, 1, 0}, {0x2f00, 0x3100, 1, 1, 0}}), "BDA ranges ascending by begin and overlapping were refused");
@@ -627,6 +738,7 @@ void RunBdaContractTests() {
             const auto nesting = CallNesting(shader, span.c_str(), loader.c_str());
             AgcDriver::Graphics::Require(nesting.has_value(), "a four-dword BDA read has no call from " + span + " to " + loader);
             AgcDriver::Graphics::Require(*nesting == 0u, span + " calls " + loader + " inside a selection or loop; NVIDIA's Blackwell driver then gives the lanes that take the dword path the results of other lanes");
+            AgcDriver::Graphics::Require(!ReturnsBeforeCall(shader, span.c_str(), loader.c_str()), span + " can return before it calls " + loader + " without stopping the invocation; every lane that enters it must reach that call, the only shape verified on NVIDIA's Blackwell driver");
         }
     }
     {
