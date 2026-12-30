@@ -1,33 +1,30 @@
-#include <cstdio>
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
-#include "prx/libkernel/KernelErrors.hpp"
-#include "prx/libkernel/File/include/File.hpp"
-#include "prx/libkernel/include/Api.hpp"
-#include "prx/libSceSystemService/include/SystemService.hpp"
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PrimedSharedMutex.hpp"
-#include <cerrno>
-#include <atomic>
-#include <array>
-#include <cerrno>
-#include <cstring>
-#include <deque>
-#include <mutex>
-#include <vector>
-#include <shared_mutex>
-#include <memory>
-#include <condition_variable>
-#include <algorithm>
-#include <thread>
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
-#include <string_view>
+#include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceSystemService/include/SystemService.hpp"
 #include "prx/libSceSystemService/LanguageLocale.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 
@@ -59,10 +56,10 @@ std::deque<UserEvent> eventQueue;
 std::array<bool, USER_SERVICE_MAX_USERS> userConnected{true, false, false, false};
 
 int UserIndex(int userId) {
-    if (userId >= USER_SERVICE_INITIAL_USER_ID && userId < USER_SERVICE_INITIAL_USER_ID + USER_SERVICE_MAX_USERS) {
-        return userId - USER_SERVICE_INITIAL_USER_ID;
-    }
-    return -1;
+ if (userId >= USER_SERVICE_INITIAL_USER_ID && userId < USER_SERVICE_INITIAL_USER_ID + USER_SERVICE_MAX_USERS) {
+  return userId - USER_SERVICE_INITIAL_USER_ID;
+ }
+ return -1;
 }
 
 bool IsUserLoggedIn(int userId) {
