@@ -88,14 +88,16 @@ The same example shows `Rendering: 12580 frames, 41.50 average FPS` without a `F
 | `first-draw` | The app submitted a draw or dispatch to the GPU. |
 | `presents` | The GPU accepted a frame from the app for display. This does not prove the frame was visible or not black. |
 | `milestones` | Seconds since start for each observed milestone. |
-| `exit` | `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the app is not automatically a crash. |
+| `exit` | The schema accepts `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the app is not automatically a crash. |
 | `exitCode` | The process exit code when known, otherwise null. |
 | `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window in seconds. Both are null with fewer than two presented frames. |
 | `frameMs` | Frame-time percentiles in milliseconds: `p50`, `p90` and `p99` of the intervals between presented frames, over the most recent 2,048 intervals. Null with fewer than two presented frames, or when milestones are not covered. For `n` sorted intervals, percentile `p` is the value at zero-based position `floor(p * n)`, or the last value when that position is past the end. This is the same math the optional performance trace uses. It is not nearest-rank: with 10 intervals, `p50` is the 6th value and `p90` the 10th, where nearest-rank gives the 5th and the 9th. `tools/presentmon_compare.py` reports nearest-rank, so its `p99` can be one rank lower than this one for the same frames. |
 | `longestFrameMs` | The longest interval between two presented frames over the whole run, in milliseconds. A frame that stays on screen for most of the run, because the app froze or sat on a screen that does not redraw, shows here even when `averageFps` and `frameMs` look ordinary. Null with fewer than two presented frames, or when milestones are not covered. Reports from builds before this field have no `longestFrameMs`. |
 | `redZone` | Red-zone framing counts read from the executable's `.rzframe` section on Windows: `leaves` (red-zone leaves found), `unframed` (leaves left unframed), and `imagesWithoutBounds` (images without `.eh_frame` bounds). Omitted on other platforms or when the executable has no `.rzframe` section. |
-| `recovered` | True when the run ended without writing its normal report and the data came from recovery. In a recovered version 1 report such as `killed-recovered.json`, `exit` is `killed`, `exitCode` is `null`, `stop.reason` is `unclean-unknown` and `incomplete` is true. |
-| `incomplete` | True for every recovered report and whenever the runtime had to drop an observation during a run. |
+| `recovered` | True for a report reconstructed after the run ended without writing one. In that case the version 1 schema requires `exit` to be `killed`, `exitCode` to be `null` and `stop.reason` to be `unclean-unknown`. |
+| `incomplete` | The runtime sets this flag when it drops an observation. The schema also requires it to be true for every recovered report. |
+
+The current runtime writes no report when a run is killed or crashes. The synthetic example `killed-recovered.json` illustrates a recovered report that the version 1 schema accepts. The summary tool reads this example and prints `Result: killed` and a recovery warning.
 
 ## Run recipe
 

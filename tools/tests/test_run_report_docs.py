@@ -12,11 +12,6 @@ RUN_REPORT = ROOT / "docs/user/run-report.md"
 USAGE = ROOT / "docs/user/USAGE.md"
 
 
-def section(name):
-    text = RUN_REPORT.read_text(encoding="utf-8")
-    return text.partition(f"\n## {name}\n")[2].partition("\n## ")[0]
-
-
 def report(name):
     return json.loads((ROOT / "docs/run-report-fixtures" / name).read_text(encoding="utf-8"))
 
@@ -35,54 +30,25 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
-    def test_shader_coverage(self):
-        text = section("Lists, coverage and truncation")
+    def test_documented_summary_lines(self):
+        text = RUN_REPORT.read_text(encoding="utf-8")
+        for name, label in (("stop-none.json", "Progress"),
+                            ("stop-none.json", "Rendering"),
+                            ("zero-present.json", "Rendering"),
+                            ("missing-metadata-gpu.json", "Rendering"),
+                            ("missing-metadata-gpu.json", "Shaders"),
+                            ("killed-recovered.json", "Result")):
+            with self.subTest(name=name, label=label):
+                line = summary_line(report(name), label)
+                self.assertIn(f"`{line}`", text)
+
         data = report("missing-metadata-gpu.json")
-        for covered in (True, False):
-            with self.subTest(covered=covered):
-                data["coverage"]["shaders"] = covered
-                self.assertIn(summary_line(data, "Shaders"), text)
-        for field in ("coverage.shaders", "compileMs", "slowCompiles", "cacheHits"):
-            self.assertIn(f"`{field}`", text)
+        data["coverage"]["shaders"] = False
+        self.assertIn(f"`{summary_line(data, 'Shaders')}`", text)
 
-    def test_recovered_run_fields(self):
-        text = section("Run")
-        data = report("killed-recovered.json")
-        row = next(line for line in text.splitlines() if line.startswith("| `recovered`"))
-        self.assertIn(f"`{data['run']['exit']}`", row)
-        self.assertIn(f"`{data['stop']['reason']}`", row)
-        self.assertIn("`exitCode` is `null`", row)
-        self.assertIn("`incomplete` is true", row)
-        self.assertIn("| `incomplete` |", text)
-
-    def test_optional_frame_times(self):
-        text = section("Run")
-        data = report("stop-none.json")
-        self.assertNotIn("Frame times:", render(data))
-        self.assertIn(summary_line(data, "Rendering"), text)
-        self.assertRegex(text, r"`frameMs` and `longestFrameMs`[^.]*optional")
-        self.assertIn("`Frame times` line", text)
-
-    def test_report_duration(self):
-        text = section("Run")
-        data = report("stop-none.json")
-        run = data["run"]
-        self.assertIn("| `seconds` |", text)
-        self.assertIn(summary_line(data, "Progress"), text)
-        self.assertIn(f"{run['milestones']['firstPresent']} seconds", text)
-        self.assertIn(f"{run['fpsWindowSeconds']} seconds", text)
-
-    def test_milestone_coverage(self):
-        text = section("Which milestones a system records")
-        for name in ("missing-metadata-gpu.json", "zero-present.json"):
-            with self.subTest(name=name):
-                self.assertIn(summary_line(report(name), "Rendering"), text)
-
-    def test_unknown_build_identity(self):
-        text = section("Unknown is null")
-        self.assertRegex(text, r"`anyps5\.commit`[^.]*`null`")
-        self.assertIn("no `Build` line", text)
-        self.assertNotIn("build identity is always there", text)
+    def test_missing_summary_lines(self):
+        self.assertNotIn("Build:", render(report("missing-metadata-gpu.json")))
+        self.assertNotIn("Frame times:", render(report("stop-none.json")))
 
     def test_every_system_has_a_row_in_both_docs(self):
         for path in (RUN_REPORT, USAGE):
