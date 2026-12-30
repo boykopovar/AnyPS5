@@ -221,10 +221,9 @@ int APS5_VABI sceImeBackendBackspaceCharacter(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret == 0) return 0;
-    state->text.erase(state->caret - 1, 1);
-    --state->caret;
-    if (state->caret > state->text.size()) state->caret = state->text.size();
+    const std::size_t units = UnitsBefore(state->text, state->caret);
+    state->caret -= units;
+    state->text.erase(state->caret, units);
     return 0;
 }
 
@@ -409,8 +408,7 @@ int APS5_VABI sceImeBackendDeleteCharacter(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret >= state->text.size()) return 0;
-    state->text.erase(state->caret, 1);
+    state->text.erase(state->caret, UnitsAfter(state->text, state->caret));
     return 0;
 }
 
