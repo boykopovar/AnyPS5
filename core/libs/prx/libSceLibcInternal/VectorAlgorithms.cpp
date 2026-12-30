@@ -84,8 +84,8 @@ TValue ValueExtremum(const void* first, const void* last, const char* name) {
 
 template<typename TValue>
 auto LoadScalar(const unsigned char* address) {
-    if constexpr (sizeof(TValue) == 4) return _mm_load_ss(reinterpret_cast<const float*>(address));
-    else return _mm_load_sd(reinterpret_cast<const double*>(address));
+    if constexpr (sizeof(TValue) == 4) return _mm_set_ss(Read<float>(address));
+    else return _mm_set_sd(Read<double>(address));
 }
 
 template<typename TValue>

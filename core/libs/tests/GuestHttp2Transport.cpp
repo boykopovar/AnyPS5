@@ -98,7 +98,8 @@ bool Throws(TCall call) {
     return false;
 }
 
-enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
+enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, ResetUpload, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
+constexpr std::size_t ResetUploadAfter = 1024 * 1024;
 const char* Protocols[] = {"h2", nullptr};
 const char* Http1Protocols[] = {"http/1.1", nullptr};
 const char* UnsupportedProtocols[] = {"spdy/3", nullptr};
@@ -466,6 +467,7 @@ private:
                     if (mode == Mode::CloseHeaders || mode == Mode::ResetBody || mode == Mode::CloseBody || mode == Mode::GoAway ||
                         mode == Mode::GoAwayLast)
                         CloseAfterDrain(client);
+                    if (mode == Mode::ResetUpload) ResetConnection(client);
                 }
             }
         }
@@ -481,6 +483,16 @@ private:
 #endif
         std::array<unsigned char, 4096> drain;
         while (mbedtls_net_poll(&client, MBEDTLS_NET_POLL_READ, 2000) > 0 && mbedtls_net_recv(&client, drain.data(), drain.size()) > 0) {}
+    }
+
+    void ResetConnection(mbedtls_net_context& client) {
+        const linger option{1, 0};
+        Require(setsockopt(client.fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&option), sizeof(option)) == 0, "server reset option");
+#ifdef _WIN32
+        closesocket(static_cast<SOCKET>(std::exchange(client.fd, -1)));
+#else
+        close(std::exchange(client.fd, -1));
+#endif
     }
 
     void RefuseHello(mbedtls_net_context& client) {
@@ -564,16 +576,7 @@ private:
         }
         if (mode == Mode::Http11StallHeaders) { Stage(2); Stall(); return; }
         if (mode == Mode::Http11ResponseClose) return;
-        if (mode == Mode::Http11ResponseReset) {
-            const linger option{1, 0};
-            Require(setsockopt(client.fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&option), sizeof(option)) == 0, "server reset option");
-#ifdef _WIN32
-            closesocket(static_cast<SOCKET>(std::exchange(client.fd, -1)));
-#else
-            close(std::exchange(client.fd, -1));
-#endif
-            return;
-        }
+        if (mode == Mode::Http11ResponseReset) { ResetConnection(client); return; }
         if (mode == Mode::Http11HeadersClose) {
             std::string cut = "HTTP/1.1 200 OK\r\n";
             for (const auto& cookie : responseCookies) cut += "Set-Cookie: " + cookie + "\r\n";
@@ -643,7 +646,10 @@ private:
         Require(nghttp2_session_server_new2(&session, callbacks, this, options) == 0, "server session");
         nghttp2_option_del(options);
         nghttp2_session_callbacks_del(callbacks);
-        Require(nghttp2_submit_settings(session, 0, nullptr, 0) == 0, "server settings");
+        const nghttp2_settings_entry window{NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, NGHTTP2_MAX_WINDOW_SIZE};
+        const bool resetsUpload = mode == Mode::ResetUpload;
+        Require(nghttp2_submit_settings(session, 0, resetsUpload ? &window : nullptr, resetsUpload ? 1 : 0) == 0, "server settings");
+        if (resetsUpload) Require(nghttp2_session_set_local_window_size(session, 0, 0, NGHTTP2_MAX_WINDOW_SIZE) == 0, "server upload window");
         bool resetSent = false;
         for (;;) {
             const std::uint8_t* output = nullptr;
@@ -688,7 +694,7 @@ private:
                 while (mbedtls_ssl_read(&ssl, drain.data(), drain.size()) > 0) {}
                 break;
             }
-            if (!sent || (mode == Mode::StallHeaders && responded)) break;
+            if (!sent || (mode == Mode::StallHeaders && responded) || (resetsUpload && upload.size() > ResetUploadAfter)) break;
             std::array<std::uint8_t, 8192> input;
             const int count = mbedtls_ssl_read(&ssl, input.data(), input.size());
             if (count <= 0 || nghttp2_session_mem_recv2(session, input.data(), static_cast<std::size_t>(count)) < 0) {
@@ -3393,6 +3399,19 @@ void PeerReadFailure(int ssl, Mode mode, int expected, bool plain = false) {
     server.Join();
 }
 
+void UploadReset(int ssl) {
+    std::fprintf(stderr, "HTTP2 upload reset scenario\n");
+    Server server(Mode::ResetUpload);
+    Client client(ssl);
+    const std::string upload(32 * 1024 * 1024, 'u');
+    client.Create(server.Url(), "POST", upload.size());
+    const int expected = static_cast<int>(0x817b1064);
+    Require(sceHttp2SendRequest(client.request, upload.data(), upload.size()) == expected, "TLS reset during an upload send result");
+    AfterFailedSend(client, expected);
+    server.Join();
+    Require(server.Upload().size() > ResetUploadAfter && server.Upload().size() < upload.size(), "reset arrived in the middle of the upload");
+}
+
 void UnboundedPhases(int ssl) {
     std::fprintf(stderr, "HTTP2 phase deadline scenario\n");
     {
@@ -4033,6 +4052,7 @@ int main(int argc, char** argv) {
         PeerFailure(ssl, Mode::ResetCode, 0, 14);
         PeerReadFailure(ssl, Mode::ResetBody, static_cast<int>(0x817b1232));
         PeerReadFailure(ssl, Mode::CloseBody, static_cast<int>(0x80410136));
+        UploadReset(ssl);
         UnboundedPhases(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--deadlines") {
         for (const auto mode : {Mode::StallHandshake, Mode::StallHeaders, Mode::StallBody, Mode::StallUpload}) {

@@ -15,6 +15,8 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "unicode/utf16.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -190,9 +192,291 @@ const Vtable<27>& UCharsTable() {
     return table;
 }
 
+char uCharIteratorClassId;
+
+template <class Result>
+Result FirstAndAdvance(void* self, std::size_t next) {
+    using Move = std::int32_t (APS5_VABI*)(void*, std::int32_t, std::int32_t);
+    using Read = Result (APS5_VABI*)(void*);
+    const auto* table = Load<Forward>(self).vtable;
+    if (!table) APS5_INVALID_ARG_EX;
+    const auto move = Load<Move>(table + 24);
+    if (!move) APS5_INVALID_ARG_EX;
+    move(self, 0, 0);
+    table = Load<Forward>(self).vtable;
+    if (!table) APS5_INVALID_ARG_EX;
+    const auto read = Load<Read>(table + next);
+    if (!read) APS5_INVALID_ARG_EX;
+    return read(self);
+}
+
+constexpr char16_t Done = 0xffff;
+
+struct Cursor {
+    UChars object;
+    std::int32_t pos;
+
+    explicit Cursor(const void* self) : object(Load<UChars>(self)), pos(object.base.pos) {
+        if (object.base.begin < 0 || object.base.begin > pos || pos > object.base.end || object.base.end > object.base.textLength)
+            APS5_INVALID_ARG_EX;
+    }
+
+    void Publish(void* self) const {
+        Store(static_cast<unsigned char*>(self) + offsetof(Base, pos), pos);
+    }
+
+    char16_t Unit(std::int32_t index) const {
+        if (index < object.base.begin || index >= object.base.end) return Done;
+        const auto address = reinterpret_cast<std::uintptr_t>(object.text);
+        const auto offset = sizeof(char16_t) * static_cast<std::size_t>(index);
+        if (!address || address > UINTPTR_MAX - offset) APS5_INVALID_ARG_EX;
+        return Load<char16_t>(reinterpret_cast<const void*>(address + offset));
+    }
+
+    void Align() {
+        if (U16_IS_TRAIL(Unit(pos)) && pos > object.base.begin && U16_IS_LEAD(Unit(pos - 1))) --pos;
+    }
+
+    std::int32_t Read(bool advance) {
+        if (pos == object.base.end) return Done;
+        const auto first = Unit(pos);
+        if (U16_IS_LEAD(first) && pos + 1 < object.base.end) {
+            const auto second = Unit(pos + 1);
+            if (U16_IS_TRAIL(second)) {
+                if (advance) pos += 2;
+                return U16_GET_SUPPLEMENTARY(first, second);
+            }
+        }
+        if (advance) ++pos;
+        return first;
+    }
+
+    std::int32_t Back() {
+        if (pos == object.base.begin) return Done;
+        const auto last = Unit(--pos);
+        if (U16_IS_TRAIL(last) && pos > object.base.begin) {
+            const auto first = Unit(pos - 1);
+            if (U16_IS_LEAD(first)) {
+                --pos;
+                return U16_GET_SUPPLEMENTARY(first, last);
+            }
+        }
+        return last;
+    }
+};
+
 }
 
 extern "C" {
+
+char16_t APS5_VABI _ZN6icu_6817CharacterIterator12firstPostIncEv_nid_postfix(void* self) {
+    return FirstAndAdvance<char16_t>(self, 5);
+}
+
+std::int32_t APS5_VABI _ZN6icu_6817CharacterIterator14first32PostIncEv_nid_postfix(void* self) {
+    return FirstAndAdvance<std::int32_t>(self, 6);
+}
+
+void* APS5_VABI _ZN6icu_6817CharacterIteratoraSERKS0__nid_postfix(void* self, const void* that) {
+    auto source = Load<Base>(that);
+    source.vtable = Load<Forward>(self).vtable;
+    Store(self, source);
+    return self;
+}
+
+void* APS5_VABI _ZN6icu_6822UCharCharacterIteratoraSERKS0__nid_postfix(void* self, const void* that) {
+    auto source = Load<UChars>(that);
+    source.base.vtable = Load<Forward>(self).vtable;
+    Store(self, source);
+    return self;
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6817CharacterIterator10startIndexEv_nid_postfix(const void* self) {
+    return Load<Base>(self).begin;
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6817CharacterIterator8endIndexEv_nid_postfix(const void* self) {
+    return Load<Base>(self).end;
+}
+
+const void* APS5_VABI _ZN6icu_6822UCharCharacterIterator16getStaticClassIDEv_nid_postfix() {
+    return &uCharIteratorClassId;
+}
+
+const void* APS5_VABI _ZNK6icu_6822UCharCharacterIterator17getDynamicClassIDEv_nid_postfix(const void*) {
+    return &uCharIteratorClassId;
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6822UCharCharacterIterator8hashCodeEv_nid_postfix(const void* self) {
+    const auto object = Load<UChars>(self);
+    const auto hash = ustr_hashUCharsN_nid_postfix(reinterpret_cast<const std::uint16_t*>(object.text), object.base.textLength);
+    return hash ^ object.base.pos ^ object.base.begin ^ object.base.end;
+}
+
+void APS5_VABI _ZN6icu_6822UCharCharacterIterator7setTextENS_14ConstChar16PtrEi_nid_postfix(void* self, const Icu::ConstChar16Ptr* text, std::int32_t length) {
+    const auto* units = Text(text);
+    auto base = Sized(units ? length : 0);
+    base.vtable = Load<Forward>(self).vtable;
+    Store(self, UChars{base, units});
+}
+
+std::int8_t APS5_VABI _ZN6icu_6822UCharCharacterIterator7hasNextEv_nid_postfix(void* self) {
+    const auto base = Load<Base>(self);
+    return base.pos < base.end;
+}
+
+std::int8_t APS5_VABI _ZN6icu_6822UCharCharacterIterator11hasPreviousEv_nid_postfix(void* self) {
+    const auto base = Load<Base>(self);
+    return base.pos > base.begin;
+}
+
+char16_t APS5_VABI _ZNK6icu_6822UCharCharacterIterator7currentEv_nid_postfix(const void* self) {
+    const Cursor cursor(self);
+    return cursor.Unit(cursor.pos);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6822UCharCharacterIterator9current32Ev_nid_postfix(const void* self) {
+    Cursor cursor(self);
+    cursor.Align();
+    return cursor.Read(false);
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator5firstEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.pos = cursor.object.base.begin;
+    const auto value = cursor.Unit(cursor.pos);
+    cursor.Publish(self);
+    return value;
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator12firstPostIncEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.pos = cursor.object.base.begin;
+    const auto value = cursor.pos < cursor.object.base.end ? cursor.Unit(cursor.pos++) : Done;
+    cursor.Publish(self);
+    return value;
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator4lastEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.pos = cursor.object.base.end;
+    const auto value = cursor.pos > cursor.object.base.begin ? cursor.Unit(--cursor.pos) : Done;
+    cursor.Publish(self);
+    return value;
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator4nextEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    if (cursor.pos < cursor.object.base.end) ++cursor.pos;
+    const auto value = cursor.Unit(cursor.pos);
+    cursor.Publish(self);
+    return value;
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator11nextPostIncEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    const auto value = cursor.pos < cursor.object.base.end ? cursor.Unit(cursor.pos++) : Done;
+    cursor.Publish(self);
+    return value;
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator8previousEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    const auto value = cursor.pos > cursor.object.base.begin ? cursor.Unit(--cursor.pos) : Done;
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator7first32Ev_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.pos = cursor.object.base.begin;
+    const auto value = cursor.Read(false);
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator14first32PostIncEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.pos = cursor.object.base.begin;
+    const auto value = cursor.Read(true);
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator6last32Ev_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.pos = cursor.object.base.end;
+    const auto value = cursor.Back();
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator6next32Ev_nid_postfix(void* self) {
+    Cursor cursor(self);
+    cursor.Read(true);
+    const auto value = cursor.Read(false);
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator13next32PostIncEv_nid_postfix(void* self) {
+    Cursor cursor(self);
+    const auto value = cursor.Read(true);
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator10previous32Ev_nid_postfix(void* self) {
+    Cursor cursor(self);
+    const auto value = cursor.Back();
+    cursor.Publish(self);
+    return value;
+}
+
+char16_t APS5_VABI _ZN6icu_6822UCharCharacterIterator8setIndexEi_nid_postfix(void* self, std::int32_t position) {
+    Cursor cursor(self);
+    cursor.pos = std::clamp(position, cursor.object.base.begin, cursor.object.base.end);
+    const auto value = cursor.Unit(cursor.pos);
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator10setIndex32Ei_nid_postfix(void* self, std::int32_t position) {
+    Cursor cursor(self);
+    cursor.pos = std::clamp(position, cursor.object.base.begin, cursor.object.base.end);
+    cursor.Align();
+    const auto value = cursor.Read(false);
+    cursor.Publish(self);
+    return value;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator4moveEiNS_17CharacterIterator7EOriginE_nid_postfix(void* self, std::int32_t delta, std::int32_t origin) {
+    Cursor cursor(self);
+    if (origin == 0) cursor.pos = cursor.object.base.begin;
+    else if (origin == 2) cursor.pos = cursor.object.base.end;
+    else if (origin != 1) return cursor.pos;
+    const auto next = static_cast<std::int64_t>(cursor.pos) + delta;
+    cursor.pos = static_cast<std::int32_t>(std::clamp<std::int64_t>(next, cursor.object.base.begin, cursor.object.base.end));
+    cursor.Publish(self);
+    return cursor.pos;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6822UCharCharacterIterator6move32EiNS_17CharacterIterator7EOriginE_nid_postfix(void* self, std::int32_t delta, std::int32_t origin) {
+    Cursor cursor(self);
+    if (origin == 0) cursor.pos = cursor.object.base.begin;
+    else if (origin == 2) cursor.pos = cursor.object.base.end;
+    else if (origin != 1) return cursor.pos;
+    while (delta > 0 && cursor.pos < cursor.object.base.end) {
+        cursor.Read(true);
+        --delta;
+    }
+    while (delta < 0 && cursor.pos > cursor.object.base.begin) {
+        cursor.Back();
+        ++delta;
+    }
+    cursor.Publish(self);
+    return cursor.pos;
+}
 
 void APS5_VABI _ZN6icu_6824ForwardCharacterIteratorC2Ev_nid_postfix(void* self) {
     Store(self, Forward{ForwardTable().slots});

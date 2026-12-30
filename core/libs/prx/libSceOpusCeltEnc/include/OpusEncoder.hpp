@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include <opus.h>
+#include <opus_multistream.h>
 
 namespace {
 
@@ -69,6 +71,8 @@ public:
         if (!contexts.contains(*context)) fail("unknown context");
         for (const auto& [id, encoder] : encoders)
             if (encoder->context == *context) fail("termination with live encoders is not implemented");
+        for (const auto& [state, encoder] : multistreamEncoders)
+            if (encoder->context == *context) fail("termination with live encoders is not implemented");
         contexts.erase(*context);
         return 0;
     }
@@ -83,15 +87,12 @@ public:
         if (!acceptedRate(sampleRate)) return error(codes.rateErrorOffset);
         if (channels != 1 && channels != 2) return error(codes.channelsErrorOffset);
         if (createApplication != requiredApplication) return error(codes.applicationErrorOffset);
-        std::shared_ptr<Encoder> replaced;
+        ReplacedEncoders replaced;
         {
             std::lock_guard lock(mutex);
             replaced = Make(state, 0, sampleRate, channels);
         }
-        if (replaced) {
-            std::lock_guard oldLock(replaced->mutex);
-            replaced->destroyed = true;
-        }
+        Retire(replaced);
         return 0;
     }
 
@@ -100,16 +101,36 @@ public:
         if (!acceptedRate(sampleRate)) return error(codes.rateErrorOffset);
         if (channels != 1 && channels != 2) return error(codes.channelsErrorOffset);
         if (createApplication != requiredApplication) return error(codes.applicationErrorOffset);
-        std::shared_ptr<Encoder> replaced;
+        ReplacedEncoders replaced;
         {
             std::lock_guard lock(mutex);
             if (!contexts.contains(*context)) fail("unknown context");
             replaced = Make(state, *context, sampleRate, channels);
         }
-        if (replaced) {
-            std::lock_guard oldLock(replaced->mutex);
-            replaced->destroyed = true;
+        Retire(replaced);
+        return 0;
+    }
+
+    int CreateMultistream(void* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping) {
+        ReplacedEncoders replaced;
+        {
+            std::lock_guard lock(mutex);
+            replaced = MakeMultistream(state, 0, sampleRate, streams, coupledStreams, mapping);
         }
+        Retire(replaced);
+        return 0;
+    }
+
+    int CreateMultistreamEx(const std::uint32_t* context, void* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping) {
+        std::uint32_t contextId = 0;
+        if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof contextId)) fail("unreadable context");
+        ReplacedEncoders replaced;
+        {
+            std::lock_guard lock(mutex);
+            if (!contexts.contains(contextId)) fail("unknown context");
+            replaced = MakeMultistream(state, contextId, sampleRate, streams, coupledStreams, mapping);
+        }
+        Retire(replaced);
         return 0;
     }
 
@@ -241,24 +262,67 @@ private:
         std::unique_ptr<OpusEncoder, void (*)(OpusEncoder*)> codec{nullptr, opus_encoder_destroy};
     };
 
-    std::shared_ptr<Encoder> Make(void* state, std::uint32_t context, int sampleRate, int channels) {
-        if (!GuestWritable_nid_no_patch(state, codes.stateSize)) GuestFault_nid_no_patch(__func__);
-        std::shared_ptr<Encoder> replaced;
-        std::uint32_t replacedId = 0;
-        bool retire = false;
-        if (hasMarker(state)) {
-            replacedId = stateWord(state, codes.stateInstanceOffset);
-            const auto found = encoders.find(replacedId);
-            if (found != encoders.end()) {
-                replaced = found->second;
-                retire = true;
-            }
+    struct MultistreamEncoder {
+        std::uint32_t context;
+        int streams;
+        int coupledStreams;
+        int sampleRate;
+        bool destroyed = false;
+        std::mutex mutex;
+        std::unique_ptr<OpusMSEncoder, void (*)(OpusMSEncoder*)> codec{nullptr, opus_multistream_encoder_destroy};
+    };
+
+    struct ReplacedEncoders {
+        std::shared_ptr<Encoder> encoder;
+        std::shared_ptr<MultistreamEncoder> multistream;
+        std::uint32_t encoderId = 0;
+    };
+
+    ReplacedEncoders MakeMultistream(void* state, std::uint32_t context, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping) {
+        constexpr std::size_t stateSize = 0x2A0u;
+        constexpr std::size_t markerOffset = 0x98u;
+        if (!GuestWritable_nid_no_patch(state, stateSize)) GuestFault_nid_no_patch(__func__);
+        std::array<std::uint8_t, 12> entries{};
+        const int channels = streams + coupledStreams;
+        if (!GuestCopyIn_nid_no_patch(entries.data(), mapping, static_cast<std::size_t>(channels))) fail("unreadable channel mapping");
+        ReplacedEncoders replaced = FindReplaced(state);
+        std::array<std::uint8_t, stateSize> prepared{};
+        const std::uint32_t marker = codes.stateMagic;
+        std::memcpy(prepared.data() + markerOffset, &marker, sizeof marker);
+        if (!GuestCopyOut_nid_no_patch(state, prepared.data(), stateSize)) GuestFault_nid_no_patch(__func__);
+        EraseReplaced(state, replaced);
+        try {
+            auto encoder = std::make_shared<MultistreamEncoder>();
+            encoder->context = context;
+            encoder->streams = streams;
+            encoder->coupledStreams = coupledStreams;
+            encoder->sampleRate = sampleRate;
+            int opusError = OPUS_OK;
+            encoder->codec.reset(opus_multistream_encoder_create(sampleRate, channels, streams, coupledStreams, entries.data(), application, &opusError));
+            if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
+            if (!encoder->codec || opusError != OPUS_OK) fail("cannot create libopus multistream encoder");
+            multistreamEncoders.emplace(state, std::move(encoder));
+        } catch (...) {
+            Retire(replaced);
+            clearMultistreamState(state);
+            throw;
         }
+        return replaced;
+    }
+
+    void clearMultistreamState(void* state) const {
+        constexpr std::array<std::uint8_t, 0x2A0> zeros{};
+        if (!GuestCopyOut_nid_no_patch(state, zeros.data(), zeros.size())) GuestFault_nid_no_patch(__func__);
+    }
+
+    ReplacedEncoders Make(void* state, std::uint32_t context, int sampleRate, int channels) {
+        if (!GuestWritable_nid_no_patch(state, codes.stateSize)) GuestFault_nid_no_patch(__func__);
+        ReplacedEncoders replaced = FindReplaced(state);
         const auto instanceId = nextInstanceId++;
         std::vector<std::uint8_t> prepared(codes.stateSize);
         codes.setupState(prepared.data(), instanceId, sampleRate, channels);
         if (!GuestCopyOut_nid_no_patch(state, prepared.data(), codes.stateSize)) GuestFault_nid_no_patch(__func__);
-        if (retire) encoders.erase(replacedId);
+        EraseReplaced(state, replaced);
         auto encoder = std::make_shared<Encoder>();
         encoder->context = context;
         encoder->channels = channels;
@@ -275,6 +339,34 @@ private:
         }
         encoders.emplace(instanceId, std::move(encoder));
         return replaced;
+    }
+
+    ReplacedEncoders FindReplaced(void* state) {
+        ReplacedEncoders replaced;
+        if (hasMarker(state)) {
+            replaced.encoderId = stateWord(state, codes.stateInstanceOffset);
+            const auto found = encoders.find(replaced.encoderId);
+            if (found != encoders.end()) replaced.encoder = found->second;
+        }
+        const auto found = multistreamEncoders.find(state);
+        if (found != multistreamEncoders.end()) replaced.multistream = found->second;
+        return replaced;
+    }
+
+    void EraseReplaced(void* state, const ReplacedEncoders& replaced) {
+        if (replaced.encoder) encoders.erase(replaced.encoderId);
+        if (replaced.multistream) multistreamEncoders.erase(state);
+    }
+
+    static void Retire(const ReplacedEncoders& replaced) {
+        if (replaced.encoder) {
+            std::lock_guard oldLock(replaced.encoder->mutex);
+            replaced.encoder->destroyed = true;
+        }
+        if (replaced.multistream) {
+            std::lock_guard oldLock(replaced.multistream->mutex);
+            replaced.multistream->destroyed = true;
+        }
     }
 
     static bool acceptedRate(int rate) {
@@ -323,6 +415,7 @@ private:
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
     std::unordered_map<std::uint32_t, std::shared_ptr<Encoder>> encoders;
+    std::unordered_map<void*, std::shared_ptr<MultistreamEncoder>> multistreamEncoders;
     std::uint32_t nextContext = 1;
     std::uint32_t nextInstanceId = 1;
 

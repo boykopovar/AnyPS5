@@ -69,6 +69,15 @@ static void Compare(FacePair& face, std::uint16_t language4, std::uint32_t langu
     Require(face.guest.rec.charmap == selected && face.oracle->charmap == nativeSelected);
 }
 
+template <typename TCall> static bool GuestFaults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("called with an input the console module faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 template <typename TCall> static bool Unsupported(TCall call) {
     try {
         call();
@@ -113,6 +122,10 @@ int main() {
             Require(FT_Get_CMap_Language_ID_nid_postfix(guest) == FT_Get_CMap_Language_ID(guest ? &nativeEmpty : nullptr));
             Require(FT_Get_CMap_Format_nid_postfix(guest) == FT_Get_CMap_Format(guest ? &nativeEmpty : nullptr));
         }
+        auto* unreadable = reinterpret_cast<GuestCharMapRec*>(static_cast<std::uintptr_t>(0x1000));
+        Require(GuestFaults([&] { FT_Get_Charmap_Index_nid_postfix(unreadable); }));
+        Require(GuestFaults([&] { FT_Get_CMap_Language_ID_nid_postfix(unreadable); }));
+        Require(GuestFaults([&] { FT_Get_CMap_Format_nid_postfix(unreadable); }));
     }
     Require(FT_Done_FreeType(library.host) == 0);
     Require(FT_Done_FreeType(nativeLibrary) == 0);

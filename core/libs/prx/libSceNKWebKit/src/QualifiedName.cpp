@@ -51,6 +51,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/QualifiedNameExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/MarkupNames.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <array>
@@ -165,11 +166,58 @@ void RetainAll(std::array<StringImpl*, 3> impls, const char* function) {
     }
 }
 
+QualifiedNameImpl* CreateImpl(const Components& components) {
+    auto* impl = static_cast<QualifiedNameImpl*>(_ZN3WTF10fastMallocEm(sizeof(QualifiedNameImpl)));
+    *impl = QualifiedNameImpl { 1, 0, components.prefix, components.localName, components.namespaceURI, nullptr };
+    return impl;
+}
+
+void DestroyImpl(const QualifiedNameImpl* self, const QualifiedNameImpl& value) {
+    {
+        Cache& cache = QualifiedNameCache();
+        std::lock_guard lock(cache.mutex);
+        const auto entry = cache.entries.find(Components { value.m_prefix, value.m_localName, value.m_namespace });
+        if (entry != cache.entries.end() && entry->second == self) cache.entries.erase(entry);
+    }
+
+    NKWebKit::WtfAbi::Release(value.m_localNameUpper);
+    NKWebKit::WtfAbi::Release(value.m_namespace);
+    NKWebKit::WtfAbi::Release(value.m_localName);
+    NKWebKit::WtfAbi::Release(value.m_prefix);
+}
+
 StringImpl* NamespaceImpl(const AtomString* namespaceURI, const char* function) {
     StringImpl* impl = ReadAtomStringImpl(namespaceURI, function);
     if (!impl) return nullptr;
     const auto header = ReadGuestValue(impl, function);
     return header.length ? impl : nullptr;
+}
+
+}
+
+namespace NKWebKit::Markup {
+
+Name::Name(const WtfAbi::String& prefix, const WtfAbi::String& localName, const WtfAbi::String& namespaceURI) {
+    const Components key { prefix.impl, localName.impl, namespaceURI.impl && namespaceURI.impl->length ? namespaceURI.impl : nullptr };
+    Cache& cache = QualifiedNameCache();
+    std::lock_guard lock(cache.mutex);
+    const auto existing = cache.entries.find(key);
+    if (existing != cache.entries.end() && existing->second->m_refCount) {
+        impl = existing->second;
+        ++impl->m_refCount;
+        return;
+    }
+    impl = CreateImpl(key);
+    for (StringImpl* component : { key.prefix, key.localName, key.namespaceURI }) {
+        if (component) component->refCount += 2;
+    }
+    cache.entries[key] = impl;
+}
+
+void Name::ReleaseImpl(WebCore::QualifiedNameImpl* impl) {
+    if (!impl || --impl->m_refCount) return;
+    DestroyImpl(impl, *impl);
+    _ZN3WTF8fastFreeEPv(impl);
 }
 
 }
@@ -207,8 +255,7 @@ void APS5_VABI _ZN7WebCore13QualifiedNameC1ERKN3WTF10AtomStringES4_S4_(Qualified
     RequireWritableStringImpl(key.namespaceURI, __func__);
 
     RetainAll({key.prefix, key.localName, key.namespaceURI}, __func__);
-    auto* impl = static_cast<QualifiedNameImpl*>(_ZN3WTF10fastMallocEm(sizeof(QualifiedNameImpl)));
-    *impl = QualifiedNameImpl { 1, 0, key.prefix, key.localName, key.namespaceURI, nullptr };
+    QualifiedNameImpl* impl = CreateImpl(key);
     const QualifiedName published { impl };
     if (!TryPublishGuestValue(self, published, previous)) {
         static_cast<void>(TryAdjustRefCount(key.namespaceURI, -2));
@@ -233,17 +280,7 @@ void APS5_VABI _ZN7WebCore13QualifiedName17QualifiedNameImplD1Ev(QualifiedNameIm
     RequireWritableStringImpl(local.m_localName, __func__);
     RequireWritableStringImpl(local.m_prefix, __func__);
 
-    {
-        Cache& cache = QualifiedNameCache();
-        std::lock_guard lock(cache.mutex);
-        const auto entry = cache.entries.find(Components { local.m_prefix, local.m_localName, local.m_namespace });
-        if (entry != cache.entries.end() && entry->second == self) cache.entries.erase(entry);
-    }
-
-    NKWebKit::WtfAbi::Release(local.m_localNameUpper);
-    NKWebKit::WtfAbi::Release(local.m_namespace);
-    NKWebKit::WtfAbi::Release(local.m_localName);
-    NKWebKit::WtfAbi::Release(local.m_prefix);
+    DestroyImpl(self, local);
 }
 
 void APS5_VABI _ZN7WebCore13QualifiedName17QualifiedNameImplD2Ev(QualifiedNameImpl* self) {

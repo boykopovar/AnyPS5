@@ -1,0 +1,97 @@
+#pragma once
+
+#include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
+
+extern "C" {
+
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore26IdentityTransformOperation6createEv(WebCore::TransformOperation** result);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE(WebCore::TransformOperation** result, const WebCore::TransformationMatrix& matrix);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(WebCore::TransformOperation** result, const WebCore::TransformationMatrix& matrix);
+void APS5_VABI _ZN7WebCore26IdentityTransformOperationC1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore26IdentityTransformOperationC2Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore26IdentityTransformOperationD0Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore26IdentityTransformOperationD1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore26IdentityTransformOperationD2Ev(WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore26IdentityTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore26IdentityTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other);
+bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation10isIdentityEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize);
+void APS5_VABI _ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation6createEdddddd(WebCore::TransformOperation** result, double a, double b, double c, double d, double e, double f);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationC1Edddddd(WebCore::TransformOperation* self, double a, double b, double c, double d, double e, double f);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationC2Edddddd(WebCore::TransformOperation* self, double a, double b, double c, double d, double e, double f);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationC1ERKNS_20TransformationMatrixE(WebCore::TransformOperation* self, const WebCore::TransformationMatrix& matrix);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationC2ERKNS_20TransformationMatrixE(WebCore::TransformOperation* self, const WebCore::TransformationMatrix& matrix);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationD0Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationD1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore24MatrixTransformOperationD2Ev(WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore24MatrixTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other);
+bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize);
+bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self);
+void APS5_VABI _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
+void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(WebCore::TransformOperation* self, const WebCore::TransformationMatrix& matrix);
+void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationC2ERKNS_20TransformationMatrixE(WebCore::TransformOperation* self, const WebCore::TransformationMatrix& matrix);
+void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD0Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore26Matrix3DTransformOperationD2Ev(WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other);
+bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize);
+bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation19isRepresentableIn2DEv(const WebCore::TransformOperation* self);
+void APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
+WebCore::TransformationMatrix* APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(WebCore::TransformationMatrix* result, const WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double angle, std::uint32_t type);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double x, double y, double z, double angle, std::uint32_t type);
+void APS5_VABI _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double x, double y, double z, double angle, std::uint32_t type);
+void APS5_VABI _ZN7WebCore24RotateTransformOperationC2EddddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double x, double y, double z, double angle, std::uint32_t type);
+void APS5_VABI _ZN7WebCore24RotateTransformOperationD0Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore24RotateTransformOperationD1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore24RotateTransformOperationD2Ev(WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore24RotateTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other);
+bool APS5_VABI _ZNK7WebCore24RotateTransformOperation10isIdentityEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore24RotateTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize);
+bool APS5_VABI _ZNK7WebCore24RotateTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore24RotateTransformOperation19isRepresentableIn2DEv(const WebCore::TransformOperation* self);
+void APS5_VABI _ZNK7WebCore24RotateTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
+double APS5_VABI _ZNK7WebCore24RotateTransformOperation1xEv(const WebCore::TransformOperation* self);
+double APS5_VABI _ZNK7WebCore24RotateTransformOperation1yEv(const WebCore::TransformOperation* self);
+double APS5_VABI _ZNK7WebCore24RotateTransformOperation1zEv(const WebCore::TransformOperation* self);
+double APS5_VABI _ZNK7WebCore24RotateTransformOperation5angleEv(const WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double sx, double sy, std::uint32_t type);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double sx, double sy, double sz, std::uint32_t type);
+void APS5_VABI _ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double sx, double sy, double sz, std::uint32_t type);
+void APS5_VABI _ZN7WebCore23ScaleTransformOperationC2EdddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double sx, double sy, double sz, std::uint32_t type);
+void APS5_VABI _ZN7WebCore23ScaleTransformOperationD0Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore23ScaleTransformOperationD1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore23ScaleTransformOperationD2Ev(WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore23ScaleTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other);
+bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation10isIdentityEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize);
+bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation19isRepresentableIn2DEv(const WebCore::TransformOperation* self);
+void APS5_VABI _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
+double APS5_VABI _ZNK7WebCore23ScaleTransformOperation1xEv(const WebCore::TransformOperation* self);
+double APS5_VABI _ZNK7WebCore23ScaleTransformOperation1yEv(const WebCore::TransformOperation* self);
+double APS5_VABI _ZNK7WebCore23ScaleTransformOperation1zEv(const WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double angleX, double angleY, std::uint32_t type);
+void APS5_VABI _ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double angleX, double angleY, std::uint32_t type);
+void APS5_VABI _ZN7WebCore22SkewTransformOperationC2EddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double angleX, double angleY, std::uint32_t type);
+void APS5_VABI _ZN7WebCore22SkewTransformOperationD0Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore22SkewTransformOperationD1Ev(WebCore::TransformOperation* self);
+void APS5_VABI _ZN7WebCore22SkewTransformOperationD2Ev(WebCore::TransformOperation* self);
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore22SkewTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore22SkewTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other);
+bool APS5_VABI _ZNK7WebCore22SkewTransformOperation10isIdentityEv(const WebCore::TransformOperation* self);
+bool APS5_VABI _ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize);
+bool APS5_VABI _ZNK7WebCore22SkewTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self);
+void APS5_VABI _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
+double APS5_VABI _ZNK7WebCore22SkewTransformOperation6angleXEv(const WebCore::TransformOperation* self);
+double APS5_VABI _ZNK7WebCore22SkewTransformOperation6angleYEv(const WebCore::TransformOperation* self);
+
+}
