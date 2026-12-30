@@ -4,6 +4,7 @@
 #include <relinker/patching/GamePatch.hpp>
 #include <relinker/parsing/ElfReader.hpp>
 #include <io/BufferUtils.hpp>
+#include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -606,6 +607,23 @@ void framedLeafPatches() {
         require(message.find("overlaps red-zone frame site at off=0x104a length 9") != std::string::npos, "wrong module error: " + message);
         require(message.find("--no-frame-red-zone") == std::string::npos, "explicit module framing suggested --no-frame-red-zone: " + message);
     }
+    options.Patches.clear();
+    moduleInput.Modules.front().Bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}});
+    options.RequireRedZoneBounds = false;
+    progress.Messages.clear();
+    converter.Convert(moduleInput, options);
+    require(progress.Messages.find("is not framed: ") != std::string::npos && progress.Messages.find("Instruction truncated after prefixes") != std::string::npos, "default framing did not skip undecodable bundled module: " + progress.Messages);
+    options.RequireRedZoneBounds = true;
+    try {
+        converter.Convert(moduleInput, options);
+        throw std::runtime_error("accepted undecodable bundled module with explicit framing");
+    } catch (const Codegen::CodegenException& error) {
+        require(std::string(error.what()).find("Instruction truncated after prefixes") != std::string::npos, std::string("wrong module decode error: ") + error.what());
+    }
+    moduleInput.Modules.front().Bytes = conversionFixture();
+    progress.Messages.clear();
+    converter.Convert(moduleInput, options);
+    require(progress.Messages.find("has no function bounds in .eh_frame and is not framed") != std::string::npos, "explicit framing rejected bundled module without .eh_frame: " + progress.Messages);
 }
 
 void targets() {
