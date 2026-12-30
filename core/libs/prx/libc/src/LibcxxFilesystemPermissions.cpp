@@ -36,18 +36,20 @@ void APS5_VABI _ZNSt3__14__fs10filesystem13__permissionsERKNS1_4pathENS1_5permsE
     const bool add = (options & OptionAdd) != 0;
     const bool remove = (options & OptionRemove) != 0;
     std::uint32_t mode = permissions & PermissionMask;
+    bool link = false;
     if (!follow || add || remove) {
         const auto attributes = follow ? LibcxxFilesystem::Inspect(target) : LibcxxFilesystem::InspectLink(target);
         if (attributes.error != 0) {
             reporter.Report(attributes.error);
             return;
         }
-        if (attributes.type == FileType::Symlink) NotImplemented_nid_no_patch("std::filesystem::permissions: changing a symbolic link");
+        link = attributes.type == FileType::Symlink;
         const std::uint32_t current = attributes.stat.st_mode & PermissionMask;
         if (add) mode |= current;
         else if (remove) mode = current & ~mode;
     }
-    const int result = Kernel().chmod(target.c_str(), static_cast<std::uint16_t>(mode));
+    const auto change = link ? Kernel().lchmod : Kernel().chmod;
+    const int result = change(target.c_str(), static_cast<std::uint16_t>(mode));
     if (result == 0) return;
     const int failure = static_cast<int>(static_cast<std::uint32_t>(result) & KernelErrnoMask);
     *__error_nid_postfix() = failure;

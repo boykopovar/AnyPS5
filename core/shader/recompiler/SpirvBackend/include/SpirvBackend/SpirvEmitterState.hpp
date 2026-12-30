@@ -204,6 +204,8 @@ struct SpirvEmitterState {
     bool float32FlushToZero = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool meshBarycentricPixel = false;
     bool meshBarycentricVertex = false;
     std::uint32_t barycentricSmoothLocation = 0xffffffffu;
@@ -443,6 +445,7 @@ struct SpirvEmitterState {
     std::uint32_t depthVariable = 0;
     std::uint32_t sampleMaskVariable = 0;
     std::uint32_t stencilRefVariable = 0;
+    std::uint32_t stencilAttachmentVariable = 0;
     bool stencilReplay = false;
     bool stencilReplayLateStore = false;
     std::vector<SpirvInputBinding> inputs;

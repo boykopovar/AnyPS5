@@ -548,6 +548,25 @@ void TestPendingDepthClearKeepsOwnStencilView(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestPendingMultisampleClearCoversPlane(Context context) {
+    context.imageFormatProperties = sampledDepthProperties;
+    constexpr VkExtent2D extent{1024, 512};
+    for (const auto format : {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
+        ClearDepthSurfaces(context.device);
+        const auto htileBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+        std::vector<std::uint32_t> words(htileBytes / 4u, 0xffffffffu);
+        DepthTarget target{0xc8000000, 0, extent, format, 1.0f, 0, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()))};
+        target.samples = 2;
+        const std::uint64_t planeBytes = static_cast<std::uint64_t>(extent.width) * extent.height * target.samples * (format == VK_FORMAT_D16_UNORM ? 2u : 4u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        DepthSurfaceView(context, target);
+        NoteHtileDepthClear(target.htileAddress, htileBytes);
+        Require(DepthSurfacePendingResultsOverlap(target.address, 4u), "the pending clear fixture needs a multisampled surface with a pending clear");
+        Require(DepthSurfacePendingResultsOverlap(target.address + planeBytes - 4u, 4u), "a pending HTILE clear did not cover the last samples of a multisampled depth plane of format " + std::to_string(format));
+    }
+    ClearDepthSurfaces(context.device);
+}
+
 void TestFilledHtileAfterCopyClears(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -1740,7 +1759,7 @@ void ForgetFixturePages(std::uintptr_t address, std::size_t bytes) {
     GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, bytes);
 }
 
-void TestReadOnlyStalePlaneFlush(const Context& context) {
+void TestReadOnlyStalePlaneFlush(const Context& context, VkFormat format) {
     ClearDepthSurfaces(context.device);
     constexpr std::size_t bytes = 1024 * 1024;
 #ifdef _WIN32
@@ -1765,7 +1784,7 @@ void TestReadOnlyStalePlaneFlush(const Context& context) {
     };
     TextureDetiler detiler(storageContext);
     storageContext.detiler = &detiler;
-    DepthTarget target{address, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    DepthTarget target{address, 0, extent, format, 1.0f, 0};
     target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
     Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "a read-only depth plane must render");
     Require(DepthPlanesStale(), "the read-only depth plane must have pending results");
@@ -2563,6 +2582,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestCoveringStorageOverRetiredSurfaces(context);
     TestCopiedHtileProvesNoClear(context);
     TestPendingDepthClearKeepsOwnStencilView(context);
+    TestPendingMultisampleClearCoversPlane(context);
     TestFilledHtileAfterCopyClears(context);
     TestReplacedCopyWordsClear(context);
     TestSplitCopyNoteEvictsNoOther(context);
@@ -2591,7 +2611,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
     TestUnmappedStalePlaneFlush(context);
-    TestReadOnlyStalePlaneFlush(context);
+    for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) TestReadOnlyStalePlaneFlush(context, format);
     TestPartiallyResidentPlanes(context);
     TestCaptureReadKeepsPendingClear(context);
     TestCaptureReadLeavesGcnPlane(context);
