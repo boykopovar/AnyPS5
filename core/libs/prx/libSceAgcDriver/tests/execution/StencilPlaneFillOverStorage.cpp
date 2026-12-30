@@ -39,6 +39,13 @@ struct DriverTestAccess {
         const std::shared_ptr<VulkanDevice> borrowed(&device, [](VulkanDevice*) {});
         Driver::Get().storeBufferFill(0, base, bytes, {pattern, pattern, pattern, pattern}, borrowed, false, true);
     }
+
+    static void StoreNotedFill(VulkanDevice& device, std::uint64_t base, std::size_t bytes, std::uint32_t pattern) {
+        const std::shared_ptr<VulkanDevice> borrowed(&device, [](VulkanDevice*) {});
+        Graphics::NoteDepthMetadataFill(base, bytes, pattern);
+        Graphics::NoteColorMetadataFill(base, bytes, pattern);
+        Driver::Get().storeBufferFill(0, base, bytes, {pattern, pattern, pattern, pattern}, borrowed, false, false);
+    }
 };
 
 }
@@ -175,6 +182,8 @@ public:
 
     void Fill(std::size_t offset, std::size_t bytes, std::uint8_t value) { AgcDriver::DriverDetail::DriverTestAccess::StoreBufferFill(device, At(offset), bytes, value * 0x01010101u); }
 
+    void FillNoted(std::size_t offset, std::size_t bytes, std::uint8_t value) { AgcDriver::DriverDetail::DriverTestAccess::StoreNotedFill(device, At(offset), bytes, value * 0x01010101u); }
+
     std::shared_ptr<StorageTexture> ImageAt(std::size_t offset) const { return StorageTexture::ClassifyFill(At(offset), Tile).image; }
 
     void Wait() { device.WaitIdle(); }
@@ -187,20 +196,31 @@ private:
     std::size_t draws = 0;
 };
 
-void FilledStencilPlane(AgcDriver::VulkanDevice& device) {
+bool ImportsUnevenStencil(const Context& context) {
+    if (!context.sampleRateShading || !context.storageImageMultisample || !context.storageImageWriteWithoutFormat || context.detiler == nullptr || context.imageFormatProperties == nullptr) return false;
+    VkImageFormatProperties properties{};
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    return context.imageFormatProperties(context.physical, VK_FORMAT_R8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0u, &properties) == VK_SUCCESS && (properties.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u;
+}
+
+void FillStencilPlane(AgcDriver::VulkanDevice& device, void (Scene::*fill)(std::size_t, std::size_t, std::uint8_t)) {
     Scene scene(device);
     for (const auto value : {Filled, std::uint8_t{0}}) {
         scene.StoreTexels(StencilAt, Stored * 0x01010101u);
         Require(scene.Draw(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, Stored) == Threads * sizeof(std::uint32_t), "the stencil test does not see exactly the bytes the dispatch stored into the plane");
         Require(scene.Draw(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, Drawn) == PlaneSamples, "the draw that writes the stencil plane did not cover it");
         Require(scene.ImageAt(StencilAt) != nullptr, "no storage image covers the stencil plane once a draw uses it, so nothing is tested");
-        scene.Fill(StencilAt, Tile, value);
+        (scene.*fill)(StencilAt, Tile, value);
         Require(scene.Draw(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, value) == PlaneSamples, "the stencil test does not see the value the plane was filled with");
         Require(scene.Draw(VK_COMPARE_OP_NOT_EQUAL, VK_STENCIL_OP_KEEP, value) == 0u, "samples of the filled stencil plane hold another value");
         scene.Wait();
         Require(std::ranges::all_of(scene.Bytes(StencilAt, Tile), [&](std::uint8_t byte) { return byte == value; }), "guest memory of the filled stencil plane holds another value");
     }
 }
+
+void FilledStencilPlane(AgcDriver::VulkanDevice& device) { FillStencilPlane(device, &Scene::Fill); }
+
+void NotedFillOfStencilPlane(AgcDriver::VulkanDevice& device) { FillStencilPlane(device, &Scene::FillNoted); }
 
 void FillBesideStencilPlane(AgcDriver::VulkanDevice& device) {
     Scene scene(device);
@@ -217,8 +237,9 @@ void FillBesideStencilPlane(AgcDriver::VulkanDevice& device) {
     Require(scene.Draw(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, Drawn) == PlaneSamples, "a fill beside the stencil plane changed its samples");
 }
 
-constexpr std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 2> Cases{{
+constexpr std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 3> Cases{{
     {"fill of a stencil plane under a storage image", FilledStencilPlane},
+    {"fill of a stencil plane noted before it is stored", NotedFillOfStencilPlane},
     {"fill of a storage image beside a stencil plane", FillBesideStencilPlane},
 }};
 
@@ -232,6 +253,10 @@ int main() {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         if ((context.limits.framebufferColorSampleCounts & context.limits.framebufferDepthSampleCounts & context.limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
             std::puts("skipped, the device does not render color, depth and stencil at 4 samples");
+            return VulkanTestSkipped;
+        }
+        if (!ImportsUnevenStencil(context)) {
+            std::puts("skipped, the device does not import an uneven multisampled stencil plane");
             return VulkanTestSkipped;
         }
         if (!AgcDriver::GuestMemory::WriteWatched()) {

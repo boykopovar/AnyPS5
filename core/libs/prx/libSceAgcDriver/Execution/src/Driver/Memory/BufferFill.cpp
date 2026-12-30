@@ -466,7 +466,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
             refusal = "disabled";
         } else if (fillClearExactOnly() && (coverage.cover != Graphics::StorageTexture::FillCover::Exact || coverage.others != 0)) {
             refusal = "exact only";
-        } else if (noteMetadata && uniform && Graphics::NativeStencilPlaneOver(base, bytes)) {
+        } else if (uniform && Graphics::NativeStencilPlaneOver(base, bytes)) {
             refusal = "stencil plane";
         } else {
 
