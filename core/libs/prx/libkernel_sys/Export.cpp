@@ -469,13 +469,19 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 #ifndef _WIN32
 struct ForkSignalMask {
     sigset_t saved{};
+    bool active = true;
     ForkSignalMask() {
         sigset_t blocked;
         sigfillset(&blocked);
         for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigdelset(&blocked, fault);
         pthread_sigmask(SIG_BLOCK, &blocked, &saved);
     }
-    ~ForkSignalMask() { pthread_sigmask(SIG_SETMASK, &saved, nullptr); }
+    void Restore() {
+        if (!active) return;
+        active = false;
+        pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+    }
+    ~ForkSignalMask() { Restore(); }
 };
 #endif
 }
@@ -512,7 +518,7 @@ int APS5_VABI fork_nid_postfix(void) {
     if (child == 0) {
         ResetGuestLibcAfterForkChild_nid_no_patch();
         ResetGuestKernelAfterForkChild_nid_no_patch();
-        pthread_sigmask(SIG_SETMASK, &signalMask.saved, nullptr);
+        signalMask.Restore();
         for (const auto& handler : handlers)
             if (handler.child != nullptr) handler.child();
         errno = entryErrno;
@@ -520,7 +526,7 @@ int APS5_VABI fork_nid_postfix(void) {
     }
     UnlockGuestLibcAfterForkParent_nid_no_patch();
     UnlockGuestKernelAfterForkParent_nid_no_patch();
-    pthread_sigmask(SIG_SETMASK, &signalMask.saved, nullptr);
+    signalMask.Restore();
     for (const auto& handler : handlers)
         if (handler.parent != nullptr) handler.parent();
     if (child < 0) {
