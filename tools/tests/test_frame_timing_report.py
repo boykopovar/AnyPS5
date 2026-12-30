@@ -279,6 +279,11 @@ class FrameTimingReportTest(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertIn('0 frames', output.getvalue())
 
+    def test_rejects_trailing_junk_in_metric(self):
+        broken = frame(1016, [('Driver.Packet.dispatch', '(4,1.000,0.500),4096')])
+        with self.assertRaisesRegex(ValueError, 'line 3: malformed frame timing metric'):
+            frame_timing_report.summarize([*LOG[:2], broken])
+
     def test_cli_rejects_malformed_terminated_metric(self):
         broken = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)'),
                                 ('Async.Graphics.Draw.total', '(20,12.')])
