@@ -812,6 +812,25 @@ if(WIN32)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Lifecycle.cpp PROPERTIES COMPILE_DEFINITIONS _WIN32_WINNT=0x0602)
 endif()
 
+if(BUILD_TESTING)
+    add_test_executable(guest_gpu_import_fork_tests tests/ImportFork.cpp)
+    target_include_directories(guest_gpu_import_fork_tests PRIVATE
+            ${LIBS_INCLUDE_DIR}
+            $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+            ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+    target_link_libraries(guest_gpu_import_fork_tests PRIVATE libSceAgcDriver SDL2-static libkernel_sys libkernel libc)
+    target_compile_definitions(guest_gpu_import_fork_tests PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+    set_target_properties(guest_gpu_import_fork_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(guest_gpu_import_fork_tests)
+    add_test(NAME guest_gpu_import_fork COMMAND guest_gpu_import_fork_tests)
+    set_tests_properties(guest_gpu_import_fork PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_gpu_import_fork PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 foreach(runtimeLinkFlag IN ITEMS -static-libgcc -static-libstdc++ -static)
     string(REPLACE "${runtimeLinkFlag}" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 endforeach()

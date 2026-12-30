@@ -659,7 +659,13 @@ HostImports& Imports() {
 #ifndef _WIN32
 void ResetImportsMutexAfterForkChild() {
     auto& state = Imports();
+    using TrapRefusals = decltype(state.trapRefusals);
+    using UseMarks = decltype(state.useMarks);
     new (&state.mutex) ImportsMutex();
+    new (&state.trapRefusals) TrapRefusals();
+    new (&state.useMarks) UseMarks();
+    state.trapRefusalOrder = 0;
+    state.trapRefusalCount.store(0, std::memory_order_relaxed);
     state.mapping = nullptr;
 }
 #endif
@@ -2124,6 +2130,7 @@ std::size_t leasedIndexContaining(const GuestAllocations::Lease& lease, std::uin
 }
 
 std::atomic<std::uint64_t> importWindow{0};
+std::atomic<void (*)()> importPinnedHookForTests{nullptr};
 
 ImportRun leasedRun(const GuestAllocations::Lease& lease, std::size_t first, std::size_t last) {
     ImportRun run{lease[first]->address, lease[last]->address + lease[last]->bytes - lease[first]->address, {}};
@@ -6843,6 +6850,7 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
     const bool withoutGpu = !GuestMemory::GpuMutex().HeldByThisThread();
     const auto pinnedRanges = GuestAllocations::GuestAllocationsPinMapped_nid_no_patch(ranges);
     static_cast<void>(pinnedRanges);
+    if (const auto hook = importPinnedHookForTests.load()) hook();
     auto& state = Imports();
     std::unique_lock lock(state.mutex);
     if (!adoptDevice && (state.device != context.device || state.watchDevice != context.device)) return false;
@@ -8964,6 +8972,18 @@ void SetResidentCopyHookForTests(ResidentCopyHook hook) {
 
 void SetMirrorPublishHookForTests(MirrorPublishHook hook) {
     mirrorPublishHook = hook;
+}
+
+void SetImportPinnedHookForTests(void (*hook)()) {
+    importPinnedHookForTests.store(hook);
+}
+
+void LockHostImportsForTests() {
+    Imports().mutex.lock();
+}
+
+void UnlockHostImportsForTests() {
+    Imports().mutex.unlock();
 }
 
 ResidentStatistics ResidentCounts() {

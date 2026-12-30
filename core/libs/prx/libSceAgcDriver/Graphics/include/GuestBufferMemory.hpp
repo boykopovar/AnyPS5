@@ -202,6 +202,9 @@ std::uint64_t HostImportLiveBytes();
 void NoteHostImportFrame();
 std::uint64_t HostImportFramesEnded();
 std::uint64_t HostImportEpoch();
+void LockHostImportsForTests();
+void UnlockHostImportsForTests();
+void SetImportPinnedHookForTests(void (*hook)());
 std::uint64_t HostImportBudgetRemaining(const Context& context);
 struct HostImportSettleCounts {
     std::uint64_t submitted = 0;
