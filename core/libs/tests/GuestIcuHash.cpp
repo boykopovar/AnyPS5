@@ -594,6 +594,68 @@ void GuestPointers() {
     uhash_close_nid_postfix(hash);
 }
 
+UHashtable* resizingTable = nullptr;
+GuestUObjectDeleter resizingDeleter = nullptr;
+bool resizingComparatorCalled = false;
+bool resizingReleaseCalled = false;
+
+std::int8_t APS5_VABI ResizeComparator_nid_no_patch(UHashTok left, UHashTok right) {
+    resizingComparatorCalled = true;
+    if (resizingTable) uhash_setValueDeleter_nid_postfix(resizingTable, resizingDeleter);
+    return uhash_compareLong_nid_postfix(left, right);
+}
+
+void* APS5_VABI ResizeAllocate_nid_no_patch(const void* context, std::size_t size) {
+    return Allocate_nid_no_patch(context, size);
+}
+
+void* APS5_VABI ResizeReallocate_nid_no_patch(const void*, void*, std::size_t) {
+    std::abort();
+}
+
+void APS5_VABI ResizeRelease_nid_no_patch(const void* context, void* block) {
+    resizingReleaseCalled = true;
+    if (resizingTable) uhash_setValueDeleter_nid_postfix(resizingTable, resizingDeleter);
+    Release_nid_no_patch(context, block);
+}
+
+void ResizePolicyKeepsCallbackChanges() {
+    std::int32_t status = Success;
+    UHashtable* hash = uhash_open_nid_postfix(ConstantHash_nid_no_patch, ResizeComparator_nid_no_patch, nullptr, &status);
+    Require(hash != nullptr && status == Success, "a table opens for the resize callback");
+    for (std::int32_t key = 0; key < 5; ++key) {
+        Require(uhash_iputi_nid_postfix(hash, key, key + 1, &status) == 0 && status == Success, "put before shrink");
+    }
+    resizingTable = hash;
+    resizingDeleter = DeleteValue_nid_no_patch;
+    resizingComparatorCalled = false;
+    uhash_setResizePolicy_nid_postfix(hash, GrowAndShrink);
+    Require(resizingComparatorCalled, "shrink compares keys");
+    Require(hash->valueDeleter == DeleteValue_nid_no_patch, "a comparator that sets the value deleter during shrink is kept");
+    uhash_setValueDeleter_nid_postfix(hash, nullptr);
+    resizingTable = nullptr;
+    uhash_close_nid_postfix(hash);
+
+    u_setMemoryFunctions_nid_postfix(nullptr, ResizeAllocate_nid_no_patch, ResizeReallocate_nid_no_patch, ResizeRelease_nid_no_patch, &status);
+    Require(status == Success, "the resize memory functions are installed");
+    hash = uhash_open_nid_postfix(uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    Require(hash != nullptr && status == Success, "a table opens for the resize free callback");
+    for (std::int32_t key = 0; key < 5; ++key) {
+        Require(uhash_iputi_nid_postfix(hash, key, key + 1, &status) == 0 && status == Success, "put before free shrink");
+    }
+    resizingTable = hash;
+    resizingDeleter = DeleteValue_nid_no_patch;
+    resizingReleaseCalled = false;
+    uhash_setResizePolicy_nid_postfix(hash, GrowAndShrink);
+    Require(resizingReleaseCalled, "shrink releases the old elements");
+    Require(hash->valueDeleter == DeleteValue_nid_no_patch, "a free function that sets the value deleter during shrink is kept");
+    resizingTable = nullptr;
+    uhash_close_nid_postfix(hash);
+    u_setMemoryFunctions_nid_postfix(nullptr, Allocate_nid_no_patch, Reallocate_nid_no_patch, Release_nid_no_patch, &status);
+    Require(status == Success, "the tracking allocator is restored");
+    Require(heap.live.empty() && heap.unknownReleases == 0, "resize callback tables are released");
+}
+
 }
 
 int main() {
@@ -615,6 +677,7 @@ int main() {
     Equality();
     Refusals();
     GuestPointers();
+    ResizePolicyKeepsCallbackChanges();
     u_cleanup_nid_postfix();
     std::puts("ICU hash tests passed");
     return 0;

@@ -381,13 +381,12 @@ void APS5_VABI uhash_setResizePolicy_nid_postfix(UHashtable* hash, std::int32_t 
     std::int32_t status = 0;
     Required(hash);
     if (policy < 0 || policy > 2) APS5_INVALID_ARG_EX;
-    UHashtable local = CopyGuestValue(hash, __func__);
-    RequireGuestWritable(hash, sizeof(local), __func__);
-    SetResizePolicy(&local, policy);
-    local.lowWaterMark = static_cast<std::int32_t>(static_cast<float>(local.length) * local.lowWaterRatio);
-    local.highWaterMark = static_cast<std::int32_t>(static_cast<float>(local.length) * local.highWaterRatio);
-    Rehash(&local, &status);
-    StoreGuestValue(hash, local, __func__);
+    static_cast<void>(CopyGuestValue(hash, __func__));
+    RequireGuestWritable(hash, sizeof(*hash), __func__);
+    SetResizePolicy(hash, policy);
+    hash->lowWaterMark = static_cast<std::int32_t>(static_cast<float>(hash->length) * hash->lowWaterRatio);
+    hash->highWaterMark = static_cast<std::int32_t>(static_cast<float>(hash->length) * hash->highWaterRatio);
+    Rehash(hash, &status);
 }
 
 std::int32_t APS5_VABI uhash_count_nid_postfix(const UHashtable* hash) {

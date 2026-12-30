@@ -41,14 +41,17 @@ void* tracked = nullptr;
 bool released = false;
 
 bool trackCopy = false;
+std::int32_t liveBlocks = 0;
 
 void* APS5_VABI Allocate(const void*, std::size_t size) {
     auto* memory = denyAllocation ? nullptr : std::malloc(size);
+    if (memory) ++liveBlocks;
     if (trackCopy) tracked = memory;
     return memory;
 }
 void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) { return std::realloc(memory, size); }
 void APS5_VABI Release(const void*, void* memory) {
+    if (memory) --liveBlocks;
     if (memory && memory == tracked) {
         released = true;
         tracked = nullptr;
@@ -629,6 +632,35 @@ void GuestStatusPointers() {
     utext_close(text);
 }
 
+void NestedStatusFaults() {
+    const char16_t units[] = {0x0041, 0x0042, 0x0043, 0x0044, 0};
+    alignas(16) std::uint8_t storage[StructSize];
+    std::int32_t status = ZeroError;
+    UText* text = utext_openUChars_nid_postfix(Prepare(storage), units, 4, &status);
+    Require(text != nullptr && status == ZeroError, "open UChars for nested status faults");
+
+    GuardedBuffer readOnlySuccess;
+    auto* success = readOnlySuccess.At<std::int32_t>(1);
+    *success = ZeroError;
+    readOnlySuccess.ReadOnly();
+    char16_t tight[2]{};
+    RequireGuestFault([&] { utext_extract_nid_postfix(text, 0, 4, tight, 2, success); }, "utext_extract_nid_postfix");
+    Require(*success == ZeroError, "a rejected extract termination leaves the status intact");
+
+    alignas(16) std::uint8_t badStorage[StructSize]{};
+    RequireGuestFault([&] { utext_openUChars_nid_postfix(reinterpret_cast<UText*>(badStorage), units, 4, success); },
+                      "utext_openUChars_nid_postfix");
+    Require(*success == ZeroError, "a nested open setup fault leaves the status intact");
+
+    const std::int32_t beforeClone = liveBlocks;
+    RequireGuestFault([&] { utext_clone_nid_postfix(reinterpret_cast<UText*>(badStorage), text, 1, 0, success); },
+                      "utext_clone_nid_postfix");
+    Require(liveBlocks == beforeClone, "a deep clone releases its copy when setup faults");
+    Require(*success == ZeroError, "a nested clone setup fault leaves the status intact");
+
+    utext_close(text);
+}
+
 }
 
 int main() {
@@ -766,5 +798,6 @@ int main() {
     utext_close(boundaryHandle);
     IteratorText();
     GuestStatusPointers();
+    NestedStatusFaults();
     return 0;
 }
