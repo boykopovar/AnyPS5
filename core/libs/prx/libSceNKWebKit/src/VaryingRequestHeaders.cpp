@@ -85,6 +85,7 @@
 #include "prx/libSceNKWebKit/include/VaryingRequestHeadersExports.hpp"
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
+#include "prx/libSceNKWebKit/include/SessionCookieExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/LegacyResourceRequestAbi.hpp"
@@ -209,35 +210,41 @@ String CookieRequestHeaderFieldValue(const LegacyCookieJar* cookieJar, const aut
     }
 }
 
+String CookieRequestHeaderFieldValue(const void* session, const auto& request) {
+    const LegacySameSiteInfo sameSiteInfo = SameSiteInfoOf(request);
+    const LegacyOptionalIdentifier frame{};
+    const LegacyOptionalIdentifier page{};
+    constexpr std::uint8_t askITP = 1;
+    constexpr std::uint8_t relaxThirdPartyCookieBlocking = 0;
+    return _ZNK7WebCore21NetworkStorageSession29cookieRequestHeaderFieldValueERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesENS_12ShouldAskITPENS_35ShouldRelaxThirdPartyCookieBlockingE(
+        session, &request.firstPartyForCookies, &sameSiteInfo, &request.url, &frame, &page, _ZNK3WTF3URL10protocolIsEPKc(&request.url, "https"), askITP, relaxThirdPartyCookieBlocking).value;
+}
+
 String RequestHeaderField(const auto& request, const String& name) {
     if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
     return _ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(reinterpret_cast<const HTTPHeaderMap*>(&request.httpHeaderFields), name);
 }
 
-String HeaderValueForVary(const LegacyCookieJar* cookieJar, const auto& request, const String& headerName) {
-    if (Equals(headerName, "Cookie")) return CookieRequestHeaderFieldValue(cookieJar, request);
+String HeaderValueForVary(const auto* cookies, const auto& request, const String& headerName) {
+    if (Equals(headerName, "Cookie")) return CookieRequestHeaderFieldValue(cookies, request);
     return RequestHeaderField(request, headerName);
 }
 
-}  // namespace
-
-extern "C" Vector<LegacyVaryingRequestHeader> APS5_VABI _ZN7WebCore28collectVaryingRequestHeadersEPKNS_9CookieJarERKNS_15ResourceRequestERKNS_16ResourceResponseE(
-    const LegacyCookieJar* cookieJar, const void* request, const ResourceResponseBase* response) {
+Vector<LegacyVaryingRequestHeader> CollectVaryingRequestHeaders(const auto* cookies, const void* request, const ResourceResponseBase* response) {
     return WithRequest(request, [&](const auto& current) {
         const String varyValue = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(response, HTTPHeaderName::Vary);
         const Vector<String> varyingHeaderNames = _ZNK3WTF6String5splitEDs(&varyValue, u',');
         Vector<LegacyVaryingRequestHeader> varyingRequestHeaders(varyingHeaderNames.size);
         for (unsigned index = 0; index < varyingHeaderNames.size; ++index) {
             const String headerName = StripWhiteSpace(varyingHeaderNames.buffer[index]);
-            const String headerValue = HeaderValueForVary(cookieJar, current, headerName);
+            const String headerValue = HeaderValueForVary(cookies, current, headerName);
             varyingRequestHeaders.append(LegacyVaryingRequestHeader{headerName, headerValue});
         }
         return varyingRequestHeaders;
     });
 }
 
-extern "C" bool APS5_VABI _ZN7WebCore27verifyVaryingRequestHeadersEPKNS_9CookieJarERKN3WTF6VectorISt4pairINS3_6StringES6_ELm0ENS3_15CrashOnOverflowELm16ENS3_10FastMallocEEERKNS_15ResourceRequestE(
-    const LegacyCookieJar* cookieJar, const Vector<LegacyVaryingRequestHeader>* varyingRequestHeaders, const void* request) {
+bool VerifyVaryingRequestHeaders(const auto* cookies, const Vector<LegacyVaryingRequestHeader>* varyingRequestHeaders, const void* request) {
     if (!varyingRequestHeaders) throw std::invalid_argument("null WTF::Vector of varying request headers");
     if (varyingRequestHeaders->size > varyingRequestHeaders->capacity) throw std::invalid_argument("invalid WTF::Vector size of varying request headers");
     if (varyingRequestHeaders->size && !varyingRequestHeaders->buffer) throw std::invalid_argument("null WTF::Vector storage of varying request headers");
@@ -245,11 +252,34 @@ extern "C" bool APS5_VABI _ZN7WebCore27verifyVaryingRequestHeadersEPKNS_9CookieJ
         for (unsigned index = 0; index < varyingRequestHeaders->size; ++index) {
             const LegacyVaryingRequestHeader& header = varyingRequestHeaders->buffer[index];
             if (Equals(header.name, "*")) return false;
-            const String headerValue = HeaderValueForVary(cookieJar, current, header.name);
+            const String headerValue = HeaderValueForVary(cookies, current, header.name);
             if (!_ZN3WTF5equalEPKNS_10StringImplES2_(headerValue.impl, header.value.impl)) return false;
         }
         return true;
     });
+}
+
+}  // namespace
+
+extern "C" Vector<LegacyVaryingRequestHeader> APS5_VABI _ZN7WebCore28collectVaryingRequestHeadersEPKNS_9CookieJarERKNS_15ResourceRequestERKNS_16ResourceResponseE(
+    const LegacyCookieJar* cookieJar, const void* request, const ResourceResponseBase* response) {
+    return CollectVaryingRequestHeaders(cookieJar, request, response);
+}
+
+extern "C" Vector<LegacyVaryingRequestHeader> APS5_VABI _ZN7WebCore28collectVaryingRequestHeadersEPNS_21NetworkStorageSessionERKNS_15ResourceRequestERKNS_16ResourceResponseE(
+    const void* session, const void* request, const ResourceResponseBase* response) {
+    if (!session) return {};
+    return CollectVaryingRequestHeaders(session, request, response);
+}
+
+extern "C" bool APS5_VABI _ZN7WebCore27verifyVaryingRequestHeadersEPKNS_9CookieJarERKN3WTF6VectorISt4pairINS3_6StringES6_ELm0ENS3_15CrashOnOverflowELm16ENS3_10FastMallocEEERKNS_15ResourceRequestE(
+    const LegacyCookieJar* cookieJar, const Vector<LegacyVaryingRequestHeader>* varyingRequestHeaders, const void* request) {
+    return VerifyVaryingRequestHeaders(cookieJar, varyingRequestHeaders, request);
+}
+
+extern "C" bool APS5_VABI _ZN7WebCore27verifyVaryingRequestHeadersEPNS_21NetworkStorageSessionERKN3WTF6VectorISt4pairINS2_6StringES5_ELm0ENS2_15CrashOnOverflowELm16ENS2_10FastMallocEEERKNS_15ResourceRequestE(
+    const void* session, const Vector<LegacyVaryingRequestHeader>* varyingRequestHeaders, const void* request) {
+    return session && VerifyVaryingRequestHeaders(session, varyingRequestHeaders, request);
 }
 
 extern "C" LegacySameSiteInfo APS5_VABI _ZN7WebCore12SameSiteInfo6createERKNS_15ResourceRequestE(const void* request) {

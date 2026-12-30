@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -431,6 +432,8 @@ struct NetworkStorageSession616 : StorageAccessTables<CaseInsensitiveDomainKey, 
     Domains appBoundDomains;
     Domains managedDomains;
 };
+
+std::optional<double> ClientSideCookieCap(const void* session, const WtfAbi::URL& firstParty, std::optional<std::uint64_t> page);
 
 static_assert(sizeof(LegacyOrigin) == 24);
 static_assert(offsetof(LegacyOrigin, port) == 16);
