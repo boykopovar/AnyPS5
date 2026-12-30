@@ -465,20 +465,24 @@ constexpr int IllegalCharacters = 124;
 constexpr int InvalidBmpStringLength = 129;
 constexpr int InvalidUniversalStringLength = 133;
 constexpr int InvalidUtf8String = 134;
+constexpr int MstringWrongTag = 140;
 constexpr int StringTooLong = 151;
 constexpr int StringTooShort = 152;
 constexpr int UnknownFormat = 160;
+constexpr int BmpStringWrongLength = 214;
+constexpr int UniversalStringWrongLength = 215;
 
 constexpr int Asn1Undefined = -1;
 constexpr int Asn1AppChoose = -2;
-constexpr int Asn1Boolean = 1;
-constexpr int Asn1Null = 5;
+constexpr int Asn1BitString = 3;
 constexpr int Asn1ObjectType = 6;
 constexpr int Asn1Utf8String = 12;
+constexpr int Asn1NumericString = 18;
 constexpr int Asn1PrintableString = 19;
 constexpr int Asn1T61String = 20;
 constexpr int Asn1Ia5String = 22;
 constexpr int Asn1UniversalString = 28;
+constexpr int Asn1CharacterString = 29;
 constexpr int Asn1BmpString = 30;
 
 constexpr std::int32_t ObjectDynamic = 0x01;
@@ -874,6 +878,25 @@ bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, i
     return true;
 }
 
+bool AcceptsDataType(int type, int length, int& reason) {
+    if (type == Asn1BitString || (type >= 7 && type <= 15) || type == Asn1NumericString ||
+        type == Asn1PrintableString || type == Asn1T61String || type == Asn1Ia5String ||
+        type == Asn1CharacterString)
+        return true;
+    if (type == Asn1UniversalString) {
+        if ((length & 3) == 0) return true;
+        reason = UniversalStringWrongLength;
+        return false;
+    }
+    if (type == Asn1BmpString) {
+        if ((length & 1) == 0) return true;
+        reason = BmpStringWrongLength;
+        return false;
+    }
+    reason = MstringWrongTag;
+    return false;
+}
+
 DataResult SetData(Asn1String* value, int type, const unsigned char* bytes, int len) {
     int length = len;
     if (length < 0) {
@@ -885,12 +908,13 @@ DataResult SetData(Asn1String* value, int type, const unsigned char* bytes, int 
         length = static_cast<int>(size);
     }
     if (!ASN1_STRING_set_nid_postfix(value, bytes, length)) return DataResult::Failed;
-    if (type == Asn1Undefined) return DataResult::Ok;
-    if (type == Asn1AppChoose) {
-        value->type = PrintableType(bytes, length);
-        return DataResult::Ok;
+    if (type == Asn1ObjectType) return DataResult::Unsupported;
+    if (type == Asn1AppChoose) type = PrintableType(bytes, length);
+    int reason = MstringWrongTag;
+    if (!AcceptsDataType(type, length, reason)) {
+        PutAsn1Error(reason);
+        return DataResult::Failed;
     }
-    if (type == Asn1Boolean || type == Asn1Null || type == Asn1ObjectType) return DataResult::Unsupported;
     value->type = type;
     return DataResult::Ok;
 }

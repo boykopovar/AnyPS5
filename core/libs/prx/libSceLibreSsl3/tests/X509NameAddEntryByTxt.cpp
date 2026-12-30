@@ -21,11 +21,19 @@ namespace {
 
 constexpr int Asn1Undefined = -1;
 constexpr int Asn1AppChoose = -2;
+constexpr int Asn1BitString = 3;
+constexpr int Asn1ObjectType = 6;
 constexpr int Asn1Utf8String = 12;
+constexpr int Asn1NumericString = 18;
 constexpr int Asn1PrintableString = 19;
 constexpr int Asn1T61String = 20;
 constexpr int Asn1Ia5String = 22;
+constexpr int Asn1UniversalString = 28;
+constexpr int Asn1CharacterString = 29;
 constexpr int Asn1BmpString = 30;
+constexpr std::uint64_t MstringWrongTagError = 0x0dfff000u | 140;
+constexpr std::uint64_t BmpStringWrongLengthError = 0x0dfff000u | 214;
+constexpr std::uint64_t UniversalStringWrongLengthError = 0x0dfff000u | 215;
 constexpr int MbstringUtf8 = 0x1000;
 constexpr int MbstringAsc = 0x1000 | 1;
 constexpr int MbstringBmp = 0x1000 | 2;
@@ -255,11 +263,66 @@ void SetIncrementIsFailureAtomic() {
     Require(allocations.empty());
 }
 
-void UndefinedTypeWithEncodingSucceeds() {
+void UndefinedTypeWithEncodingFails() {
     LibreSslX509Name* name = MakeEncodedName();
-    Require(Add(name, "CN", Asn1Undefined, "abc", -1, -1) == 1);
+    ERR_clear_error_nid_postfix();
+    Require(Add(name, "CN", Asn1Undefined, "abc", -1, -1) == 0);
+    Require(ERR_get_error_nid_postfix() == MstringWrongTagError);
+    Require(name->entries->num == 0);
     Require(!name->modified);
-    Require(name->canonEnc != nullptr);
+    Require(name->canonEnc == nullptr);
+    ERR_clear_error_nid_postfix();
+    FreeName(name);
+    Require(allocations.empty());
+}
+
+void RefusedWithoutMbstringFlag() {
+    LibreSslX509Name* name = MakeName();
+    for (int type : {Asn1BitString, 7, 8, 9, 10, 11, Asn1Utf8String, 13, 14, 15,
+             Asn1NumericString, Asn1PrintableString, Asn1T61String, Asn1Ia5String, Asn1CharacterString}) {
+        Require(Add(name, "CN", type, "abc", -1, -1) == 1);
+        const int index = name->entries->num - 1;
+        Require(ValueOf(name, index)->type == type);
+        Require(SameBytes(ValueOf(name, index), "abc", 3));
+    }
+    int expected = name->entries->num;
+    Require(Add(name, "CN", Asn1UniversalString, "abcd", -1, -1) == 1);
+    Require(ValueOf(name, expected)->type == Asn1UniversalString);
+    Require(SameBytes(ValueOf(name, expected), "abcd", 4));
+    ++expected;
+    Require(Add(name, "CN", Asn1BmpString, "abcd", -1, -1) == 1);
+    Require(ValueOf(name, expected)->type == Asn1BmpString);
+    Require(SameBytes(ValueOf(name, expected), "abcd", 4));
+    ++expected;
+    Require(name->entries->num == expected);
+    ERR_clear_error_nid_postfix();
+    Require(Add(name, "CN", Asn1UniversalString, "abc", -1, -1) == 0);
+    Require(ERR_get_error_nid_postfix() == UniversalStringWrongLengthError);
+    ERR_clear_error_nid_postfix();
+    Require(Add(name, "CN", Asn1BmpString, "abc", -1, -1) == 0);
+    Require(ERR_get_error_nid_postfix() == BmpStringWrongLengthError);
+    ERR_clear_error_nid_postfix();
+    Require(Add(name, "CN", 4, "abc", -1, -1) == 0);
+    Require(ERR_get_error_nid_postfix() == MstringWrongTagError);
+    for (int type : {0, 2, 21, 23, 24, 25, 26, 27, 31}) {
+        ERR_clear_error_nid_postfix();
+        Require(Add(name, "CN", type, "abc", -1, -1) == 0);
+        Require(ERR_get_error_nid_postfix() == MstringWrongTagError);
+    }
+    for (int type : {-3, -1, 1, 5, 16, 17}) {
+        ERR_clear_error_nid_postfix();
+        Require(Add(name, "CN", type, "abc", -1, -1) == 0);
+    }
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try {
+        Add(name, "CN", Asn1ObjectType, "abc", -1, -1);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw);
+    ERR_clear_error_nid_postfix();
+    Require(name->entries->num == expected);
     FreeName(name);
     Require(allocations.empty());
 }
@@ -286,7 +349,8 @@ int main() {
     FirstArcTwoAcceptsAnySecondArc();
     RegisteredFieldKeepsOwnedObject();
     RejectsOversizedArc();
-    UndefinedTypeWithEncodingSucceeds();
+    UndefinedTypeWithEncodingFails();
+    RefusedWithoutMbstringFlag();
     CanonicalCopyFailureStillSucceeds();
 
     Require(X509_NAME_add_entry_by_txt_nid_postfix(nullptr, "CN", MbstringUtf8,
@@ -447,26 +511,34 @@ int main() {
     Require(ValueOf(name, 3)->type == Asn1Ia5String);
     Require(Add(name, "CN", Asn1AppChoose, "\xe9", -1, -1) == 1);
     Require(ValueOf(name, 4)->type == Asn1T61String);
-    Require(Add(name, "CN", Asn1Undefined, "abc", -1, -1) == 1);
-    Require(ValueOf(name, 5)->type == Asn1Undefined);
+    ERR_clear_error_nid_postfix();
+    Require(Add(name, "CN", Asn1Undefined, "abc", -1, -1) == 0);
+    Require(ERR_get_error_nid_postfix() == MstringWrongTagError);
+    Require(name->entries->num == 5);
     Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", Asn1Utf8String, nullptr, 0, -1, -1) == 1);
-    Require(ValueOf(name, 6)->type == Asn1Utf8String);
-    Require(ValueOf(name, 6)->length == 0);
-    Require(ValueOf(name, 6)->data != nullptr);
+    Require(ValueOf(name, 5)->type == Asn1Utf8String);
+    Require(ValueOf(name, 5)->length == 0);
+    Require(ValueOf(name, 5)->data != nullptr);
     Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", Asn1Utf8String,
         reinterpret_cast<const unsigned char*>("abc"), 0, -1, -1) == 1);
-    Require(ValueOf(name, 7)->length == 0);
+    Require(ValueOf(name, 6)->length == 0);
     Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", Asn1Utf8String, nullptr, 3, -1, -1) == 0);
-    Require(name->entries->num == 8);
-    for (int type : {1, 5, 6}) {
-        try {
-            X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", type,
-                reinterpret_cast<const unsigned char*>("x"), 1, -1, -1);
-            Require(false);
-        } catch (const std::runtime_error&) {
-        }
-        Require(name->entries->num == 8);
+    Require(name->entries->num == 7);
+    ERR_clear_error_nid_postfix();
+    Require(Add(name, "CN", 4, "abc", -1, -1) == 0);
+    Require(name->entries->num == 7);
+    for (int type : {1, 5}) {
+        Require(Add(name, "CN", type, "x", -1, -1) == 0);
+        Require(name->entries->num == 7);
     }
+    try {
+        X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", Asn1ObjectType,
+            reinterpret_cast<const unsigned char*>("x"), 1, -1, -1);
+        Require(false);
+    } catch (const std::runtime_error&) {
+    }
+    Require(name->entries->num == 7);
+    ERR_clear_error_nid_postfix();
     FreeName(name);
 
     name = MakeName();
