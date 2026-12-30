@@ -54,6 +54,21 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(debt_report.entry_names(text), ["sceA", "sceB", "sceC", "fchmodat"])
         self.assertEqual(debt_report.entry_names(f"- [Nine unnamed exports]({LINK}) - return 0"), [])
 
+    def test_names_come_from_descriptive_link_labels_when_exported(self):
+        exported = {"sceA", "sceB", "FT_Open", "Width", "encode_all"}
+        cases = {
+            "sceA guest output": ["sceA"],
+            "sceA / sceB": ["sceA", "sceB"],
+            "sceA, sceUnlisted, and sceB": ["sceA", "sceUnlisted", "sceB"],
+            "Read-only bitmaps in `FT_Open_nid_postfix`": ["FT_Open_nid_postfix"],
+            "sceUnlisted guest output": [],
+            "Width of drawn lines": [],
+            "Coder::encode_all and encode_all::Tag members": [],
+        }
+        for label, expected in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(debt_report.entry_names(f"- [{label}]({LINK}) - partial", exported), expected)
+
     def test_subjects_without_a_link_are_empty(self):
         self.assertEqual(debt_report.subjects("sceA has no link"), [])
         self.assertEqual(debt_report.entry_names("sceA has no link"), [])
@@ -341,6 +356,16 @@ class ReportTests(unittest.TestCase):
             code, output = self.run_main(["--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)[0]["labels"], ["code"])
+
+    def test_descriptive_link_labels_are_named_and_matched_to_tests(self):
+        files = dict(self.FILES)
+        files[DEBT] = f"### Functional\n\n- [sceQuiet guest output]({LINK}) - partial\n- [sceLoud / sceQuiet]({LINK}) - partial\n"
+        files["core/libs/prx/libSceExample/Export.cpp"] = "int APS5_VABI sceQuiet() { return 0; }\nint APS5_VABI sceLoud() { return 0; }\n"
+        with mock.patch.object(self, "FILES", files):
+            code, output = self.run_main([])
+        self.assertEqual(code, 0)
+        self.assertIn(f"{DEBT}:3: sceQuiet: code, no-test\n", output)
+        self.assertIn(f"{DEBT}:4: sceLoud, sceQuiet: code\n", output)
 
     def test_invalid_utf8_debt_document_gets_a_path_qualified_error(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -19,7 +19,8 @@ _TEST_SOURCES = SOURCES | {".py"}
 LINK = re.compile(r"\[([^\]]+)\]\((?:\.\./)+core/[^)#\s]+")
 TICKED = re.compile(r"`([a-z_][A-Za-z0-9_]*)`")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-SEPARATOR = re.compile(r",\s*|\s+and\s+|\s+or\s+")
+SEPARATOR = re.compile(r",\s*(?:(?:and|or)\s+)?|\s+(?:and|or|/)\s+")
+FUNCTION_NAME = re.compile(r"(?<![\w:])(?=\w*(?:_|[a-z][A-Z]))[A-Za-z_]\w*(?!\w|::)")
 TABLE_DELIMITER = re.compile(r"\|(?:[ \t]*:?-+:?[ \t]*\|)+")
 HELPER_SUFFIX = re.compile(r"_nid_(?:postfix|no_patch(?:_cut)?)$")
 _HELPER_SUFFIXES = ("_nid_postfix", "_nid_no_patch_cut", "_nid_no_patch")
@@ -151,20 +152,24 @@ def entries(root, libraries=None):
     return found
 
 
-def subjects(text):
+def subjects(text, exported=frozenset()):
     if "](" not in text:
         return []
     found = []
     for label in LINK.findall(text):
-        found += [piece for piece in SEPARATOR.split(label.replace("`", "").strip()) if WORD.fullmatch(piece)]
+        for piece in SEPARATOR.split(label.replace("`", "").strip()):
+            if WORD.fullmatch(piece):
+                found.append(piece)
+            else:
+                found += [name for name in FUNCTION_NAME.findall(piece) if _strip_helper(name) in exported]
     return list(dict.fromkeys(found))
 
 
-def entry_names(text):
+def entry_names(text, exported=frozenset()):
     if text.startswith("| "):
         name = text.split("|", 2)[1].strip().strip("`")
         return [name] if name != "Unknown" and WORD.fullmatch(name) else []
-    found = subjects(text)
+    found = subjects(text, exported)
     if "`" in text:
         found += TICKED.findall(text)
     return [name for name in dict.fromkeys(found) if name not in GENERIC and not name.startswith(("lib", "_nid"))]
@@ -274,7 +279,7 @@ def _untested_names(names, words, exported=frozenset()):
 
 
 def untested(text, words, exported=frozenset()):
-    return _untested_names(entry_names(text), words, exported)
+    return _untested_names(entry_names(text, exported), words, exported)
 
 
 def _stale_cached(text, root, exists_cache):
@@ -326,7 +331,7 @@ def report(root, libraries=None):
     exists_cache = {}
     rows = []
     for entry in found_entries:
-        names = entry_names(entry.text)
+        names = entry_names(entry.text, exported)
         found, reason = _entry_labels(entry.text, root, words, exported, names, exists_cache)
         rows.append({"file": entry.file, "line": entry.line, "section": entry.section, "names": names, "labels": found, "reason": reason})
     return rows
