@@ -94,6 +94,7 @@ int main() {
     Require(sceAppContentDownloadDataFormat(nullptr) == notInitialized);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(nullptr, nullptr) == notInitialized);
     Require(sceAppContentDownload0Expand(1024) == notInitialized);
+    Require(sceAppContentDownload0Expand(0) == notInitialized);
     Require(sceAppContentDownload0Shrink(1024) == notInitialized);
     Require(sceAppContentDownload1Expand(1024) == notInitialized);
     Require(sceAppContentDownload1Shrink(1024) == notInitialized);
@@ -285,13 +286,16 @@ int main() {
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 0);
-    Require(reachesService([&] { sceAppContentDownload0Expand(0); }));
+    Require(sceAppContentDownload0Expand(0) == ErrorParameter);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 0);
     Require(sceAppContentDownload0Expand(2) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
     Require(sceAppContentDownload0Expand(1) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
+    Require(availableKb == 2047);
+    Require(sceAppContentDownload0Expand(0) == ErrorParameter);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
     Require(std::filesystem::exists(downloadData / "preserve.bin"));

@@ -107,6 +107,8 @@ int main(int argc, char** argv) {
         } else if (quotaMiB == 2) {
             Require(std::filesystem::space(backing).available > 4 * 1024 * 1024, "test needs 4 MiB of host space");
             Require(available == 2048, "empty two-MiB quota is incorrect");
+            Require(sceAppContentDownload0Expand(0) == static_cast<int>(0x80D90002u), "zero-size expand was accepted");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "zero-size expand changed the metadata quota");
             Require(sceAppContentDownload0Shrink(3) == 0, "no-op metadata shrink failed");
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "no-op shrink changed metadata quota");
             Require(sceAppContentDownload0Shrink(1) == 0, "shrink below metadata quota failed");
