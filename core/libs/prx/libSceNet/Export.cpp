@@ -2521,10 +2521,11 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     return result >= 0 ? result : fail(native_error());
 }
 
+static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen);
+
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
-    if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
-    const int64_t result = ReceiveStream(s, buf, len, flags);
-    if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
+    const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, nullptr, nullptr) : ReceiveStream(s, buf, len, flags);
+    if (result >= 0 && len != 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 
