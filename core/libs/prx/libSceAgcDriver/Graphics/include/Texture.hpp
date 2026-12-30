@@ -98,7 +98,12 @@ struct SparseLevelBinds {
     VkDeviceSize bytes = 0;
 };
 
-std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel);
+std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t imageLayers = 0);
+bool SparseLayersShareTail(std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t mipLevels, VkImageAspectFlags aspect);
+bool SparseImageSupported(const Context& context, const VkImageCreateInfo& info, VkImageAspectFlags aspect);
+std::vector<VkSparseImageMemoryRequirements> SparseRequirements(const Context& context, VkImage image);
+struct OwnedImage;
+VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, SparseLevelBinds& plan, const VkMemoryRequirements& requirements);
 bool ClearKeepsDenormals(const Context& context, VkFormat format);
 bool IntegerFormat(VkFormat format);
 bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<const std::uint32_t, 4> pattern, VkClearColorValue& clear);
@@ -182,6 +187,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    bool ViewsExternalImage() const { return image == VK_NULL_HANDLE && storageSource == nullptr; }
     const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
@@ -202,6 +208,12 @@ public:
     static ReuseLookupCounts TakeReuseLookupCounts();
     bool Released() const { return released.load(std::memory_order_acquire); }
     void MarkReleased() { released.store(true, std::memory_order_release); }
+    struct KeptUse {
+        std::uint64_t present;
+        std::chrono::steady_clock::time_point used;
+    };
+    void NoteKept() const;
+    KeptUse LastKept() const { return {keptPresent.load(std::memory_order_relaxed), std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(keptAt.load(std::memory_order_relaxed)))}; }
 
 private:
     Texture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, VkComponentMapping components, std::span<const std::byte> snapshot, std::shared_ptr<Buffer> staging, bool depthCompare, bool layerRows, const VkClearColorValue* clear, std::optional<std::span<const std::uint32_t>> packedSlabs, std::span<const HostImportCopy> sources, bool unormView);
@@ -216,6 +228,8 @@ private:
 
     // Held by value: cached textures outlive the Context of the draw that created them.
     Context context;
+    mutable std::atomic<std::uint64_t> keptPresent{0};
+    mutable std::atomic<std::chrono::steady_clock::rep> keptAt{0};
     mutable DccKeyProof keyProof;
     // The snapshot constructor's image (null for a view of a storage image); `owned` frees it.
     VkImage image = VK_NULL_HANDLE;
