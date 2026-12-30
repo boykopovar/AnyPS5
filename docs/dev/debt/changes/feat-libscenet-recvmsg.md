@@ -1,0 +1,5 @@
+# libSceNet
+
+## change [sceNetSendmsg and sceNetRecvmsg]
+
+- [sceNetSendmsg and sceNetRecvmsg](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - copy the scatter/gather list through one host buffer and accept only the flags `sceNetSend`/`sceNetRecv` accept; `sceNetRecvmsg` also returns those input flags in `msg_flags`, as FreeBSD 11.4's [`sys_recvmsg`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/uipc_syscalls.c) does. Sending control data throws. A datagram socket with `SO_BINTIME` (`0x2000`) or `SO_TIMESTAMP` (`0x400`) set receives the arrival-time control messages libkernel returns on PS5 firmware 13.60: 32-byte `SCM_BINTIME` on IPv4 only, then 32-byte `SCM_TIMESTAMP`, at `SOL_SOCKET`; a control buffer too small gets as many bytes as fit, its length and `MSG_CTRUNC`, a null control pointer none and no flag, and TCP and raw sockets none. Other control messages are not produced; direct libSceNet behavior is unmeasured, and an unwritable control buffer returns `EFAULT` after the receive.
