@@ -923,6 +923,7 @@ void AsyncCompletionStorage(int ssl, bool offline) {
     phases.rejectCompletionAllocations = true;
     g_http2RejectedAllocations.store(0);
     std::array<std::array<char, 64>, 32> buffers{};
+    int bytes = 0;
     bool allocationFailed = false;
     try {
         unsigned published = 0;
@@ -931,6 +932,13 @@ void AsyncCompletionStorage(int ssl, bool offline) {
                 : sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr);
             Require(result == 0, "accept completion storage probe operation");
             phases.Wait(AsyncPhase::Published, ++published);
+            if (!offline) {
+                Http2AsyncResult completion{};
+                Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved read completion");
+                Require(completion.req_id == client.request && completion.event_type == 1, "reserved read completion identity");
+                Require(completion.result >= 0 && completion.result <= 13, "reserved read completion result");
+                bytes += completion.result;
+            }
         }
     } catch (const std::bad_alloc&) {
         g_http2RejectAllocations = false;
@@ -946,18 +954,16 @@ void AsyncCompletionStorage(int ssl, bool offline) {
     Require(!allocationFailed, "completion publication does not allocate accepted storage");
     phases.Wait(AsyncPhase::Published, 32);
     Require(g_http2RejectedAllocations.load() == 0, "completion publication attempted no allocations");
-    int bytes = 0;
-    for (unsigned index = 0; index != buffers.size(); ++index) {
-        Http2AsyncResult completion{};
-        Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved completion");
-        Require(completion.req_id == client.request && completion.event_type == (offline ? 0 : 1), "reserved completion identity");
-        if (offline) Require(completion.result == static_cast<int>(0x80431063), "reserved offline completion result");
-        else {
-            Require(completion.result >= 0 && completion.result <= 13, "reserved read completion result");
-            bytes += completion.result;
+    if (offline) {
+        for (unsigned index = 0; index != buffers.size(); ++index) {
+            Http2AsyncResult completion{};
+            Require(sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr) == 0, "consume reserved completion");
+            Require(completion.req_id == client.request && completion.event_type == 0, "reserved completion identity");
+            Require(completion.result == static_cast<int>(0x80431063), "reserved offline completion result");
         }
+    } else {
+        Require(bytes == 13, "reserved read completions retain every byte");
     }
-    if (!offline) Require(bytes == 13, "reserved read completions retain every byte");
     Http2AsyncResult empty{};
     std::uint32_t timeout = 0;
     Require(sceHttp2WaitAsync(client.request, &empty, &timeout, nullptr) == static_cast<int>(0x817b1065), "all reserved completions consumed once");
@@ -975,19 +981,15 @@ void AsyncAbortStorage(int ssl) {
     phases.rejectAbortAllocations = true;
     phases.Block(AsyncPhase::WorkerEntered);
     g_http2RejectedAllocations.store(0);
-    std::array<std::array<char, 64>, 32> buffers{};
-    for (auto& buffer : buffers) Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == 0, "accept abort storage probe read");
-    phases.Wait(AsyncPhase::WorkerEntered, 32);
-    std::vector<std::future<std::pair<int, Http2AsyncResult>>> waiters;
-    waiters.reserve(buffers.size());
-    for (unsigned index = 0; index != buffers.size(); ++index) {
-        waiters.push_back(std::async(std::launch::async, [&] {
-            Http2AsyncResult completion{};
-            const int result = sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr);
-            return std::make_pair(result, completion);
-        }));
-    }
-    phases.Wait(AsyncPhase::WaitPending, 32);
+    std::array<char, 64> buffer{};
+    Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == 0, "accept abort storage probe read");
+    phases.Wait(AsyncPhase::WorkerEntered);
+    int waitResult = -1;
+    Http2AsyncResult completion{};
+    auto waiter = std::async(std::launch::async, [&] {
+        waitResult = sceHttp2WaitAsync(client.request, &completion, nullptr, nullptr);
+    });
+    phases.Wait(AsyncPhase::WaitPending);
     bool allocationFailed = false;
     int deleted = -1;
     try {
@@ -1000,14 +1002,12 @@ void AsyncAbortStorage(int ssl) {
     Require(deleted == 0 && g_http2RejectedAllocations.load() == 0, "abort publication attempted no allocations");
     phases.Release(AsyncPhase::WorkerEntered);
     server.Release();
-    for (auto& waiter : waiters) {
-        Require(waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "reserved abort wakes its pending waiter");
-        const auto [result, completion] = waiter.get();
-        Require(result == 0 && completion.req_id == client.request && completion.event_type == 1 && completion.result == static_cast<int>(0x817b1080), "every accepted read receives a reserved abort");
-    }
-    phases.Wait(AsyncPhase::Completed, 32);
+    Require(waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "reserved abort wakes its pending waiter");
+    waiter.get();
+    Require(waitResult == 0 && completion.req_id == client.request && completion.event_type == 1 && completion.result == static_cast<int>(0x817b1080), "accepted read receives a reserved abort");
+    phases.Wait(AsyncPhase::Completed);
     server.Join();
-    Require(buffers == std::array<std::array<char, 64>, 32>{}, "aborted storage probe reads leave output untouched");
+    Require(buffer == std::array<char, 64>{}, "aborted storage probe read leaves output untouched");
 }
 
 void CookieBox(int ssl) {
@@ -2655,6 +2655,65 @@ struct AsyncQueue {
     }
 };
 
+void AsyncReadSubmission(int ssl) {
+    std::fprintf(stderr, "HTTP2 async read submission scenario\n");
+    constexpr int busy = static_cast<int>(0x817b1021);
+    {
+        Server server(Mode::Normal);
+        Client client(ssl);
+        client.Create(server.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "prepare response for async read submission");
+        AsyncQueue queue(client.request);
+        AsyncPhases phases(client.request);
+        phases.Block(AsyncPhase::WorkerEntered);
+        std::array<char, 64> buffer{};
+        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &queue.option, nullptr) == 0, "in-flight async read submission");
+        phases.Wait(AsyncPhase::WorkerEntered);
+        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == busy, "second async read while one is in flight is busy");
+        queue.ExpectNoEvent();
+        phases.Release(AsyncPhase::WorkerEntered);
+        queue.ExpectEvent();
+        std::array<char, 64> later{};
+        Require(sceHttp2ReadDataAsync(client.request, later.data(), later.size(), nullptr, nullptr) == 0, "async read while its completion is unconsumed is accepted");
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "in-flight async read completion");
+        Require(result.req_id == client.request && result.event_type == 1 && result.result == 13, "in-flight async read result");
+        Require(std::string(buffer.data(), 13) == "response body", "in-flight async read body");
+        Http2AsyncResult ended{};
+        Require(sceHttp2WaitAsync(client.request, &ended, nullptr, nullptr) == 0, "ended async read completion");
+        Require(ended.req_id == client.request && ended.event_type == 1 && ended.result == 0, "ended async read result");
+        Require(later == std::array<char, 64>{}, "ended async read leaves its buffer untouched");
+        Http2AsyncResult extra{};
+        std::uint32_t poll = 0;
+        Require(sceHttp2WaitAsync(client.request, &extra, &poll, nullptr) == static_cast<int>(0x817b1065), "accepted submissions queue one completion each");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete async read submission request");
+        server.Join();
+    }
+    {
+        Server server(Mode::StallResponse);
+        Client client(ssl);
+        client.Create(server.Url());
+        AsyncQueue queue(client.request);
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "async send before busy read submission");
+        server.WaitStage(2);
+        std::array<char, 8> buffer{};
+        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == busy, "async read while a send is in flight is busy");
+        Require(buffer == std::array<char, 8>{}, "busy read leaves its buffer untouched");
+        server.Release();
+        queue.ExpectEvent();
+        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == 0, "async read while a send completion is unconsumed is accepted");
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "send completion after accepted read");
+        Require(result.req_id == client.request && result.event_type == 0 && result.result == 0, "send completion after accepted read result");
+        Http2AsyncResult readResult{};
+        Require(sceHttp2WaitAsync(client.request, &readResult, nullptr, nullptr) == 0, "read completion after unconsumed send completion");
+        Require(readResult.req_id == client.request && readResult.event_type == 1 && readResult.result == 8, "read completion after unconsumed send completion result");
+        Require(std::string(buffer.data(), buffer.size()) == "response", "read completion after unconsumed send completion body");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete request after accepted read");
+        server.Join();
+    }
+}
+
 char* GuestTestPages(bool readOnly) {
 #ifdef _WIN32
     SYSTEM_INFO info{};
@@ -3953,6 +4012,8 @@ int main(int argc, char** argv) {
     Require(sceSslLoadCert(ssl, 1, authorities, nullptr, nullptr) == 0, "trust loopback CA");
     if (argc == 2 && std::string_view(argv[1]) == "--async-deletion-publication-race") {
         AsyncDeletionPublicationRace(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--async-read-submission") {
+        AsyncReadSubmission(ssl);
     } else if (argc == 3 && std::string_view(argv[1]) == "--async-completion-storage") {
         Require(std::string_view(argv[2]) == "read" || std::string_view(argv[2]) == "offline", "completion storage probe mode");
         AsyncCompletionStorage(ssl, std::string_view(argv[2]) == "offline");

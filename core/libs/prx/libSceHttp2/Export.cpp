@@ -32,6 +32,7 @@
 #include <vector>
 
 static constexpr int ERROR_INVALID_ID = static_cast<int>(0x817B1100);
+static constexpr int ERROR_BUSY = static_cast<int>(0x817B1021);
 static constexpr int ERROR_NULL_POINTER = static_cast<int>(0x817B1225);
 static constexpr int ERROR_NOT_FOUND = static_cast<int>(0x817B1025);
 static constexpr int ERROR_INVALID_VALUE = static_cast<int>(0x817B11FE);
@@ -116,7 +117,13 @@ static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state,
     std::lock_guard lock(state->mutex);
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::Completed);
     if (state->deleted || state->retired) return;
-    if (staged && result > 0 && !Http2Guest::CopyOut(output, staged->data(), static_cast<std::size_t>(result))) result = ERROR_INVALID_VALUE;
+    if (staged && result > 0) {
+        try {
+            if (!Http2Guest::CopyOut(output, staged->data(), static_cast<std::size_t>(result))) result = ERROR_INVALID_VALUE;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
     operation->completion.result.result = result;
     operation->completion.failure = std::move(failure);
     state->pending.splice(state->pending.end(), state->active, operation->position);
@@ -501,6 +508,7 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
+        if (state->InFlight() != 0) return ERROR_BUSY;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
         Libc::StartDetachedHostThread([request, state, operation, async, data, size, req_id] {
             ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerEntered);
@@ -508,8 +516,7 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
             int result = 0;
             std::exception_ptr failure;
             try {
-                staged.resize(size);
-                result = request->Read(size ? staged.data() : nullptr, size);
+                result = request->ReadStaged(staged, size);
             } catch (...) {
                 failure = std::current_exception();
             }

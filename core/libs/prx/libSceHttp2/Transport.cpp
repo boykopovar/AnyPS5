@@ -1421,11 +1421,19 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
 }
 
 int Request::Read(void* data, std::size_t size) {
+    return ReadInto(data, nullptr, size);
+}
+
+int Request::ReadStaged(std::vector<std::uint8_t>& data, std::size_t size) {
+    return ReadInto(nullptr, &data, size);
+}
+
+int Request::ReadInto(void* data, std::vector<std::uint8_t>* staged, std::size_t size) {
     auto lock = state->Lock();
     if (state->networkResult) return ResponseUnavailable;
     if (state->readResult) return state->readResult;
     Require(state->ready, "sceHttp2ReadData: response unavailable");
-    Require(data || size == 0, "sceHttp2ReadData: null buffer");
+    Require(staged || data || size == 0, "sceHttp2ReadData: null buffer");
     if (!size) return 0;
     if (state->ended && state->body.empty()) return 0;
     try {
@@ -1435,7 +1443,10 @@ int Request::Read(void* data, std::size_t size) {
             const auto limit = std::min(size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
             const auto chunk = std::min<std::size_t>(limit, staging.size());
             const int count = state->ReadHttp1(staging.data(), chunk, deadline);
-            if (count > 0 && !Http2Guest::CopyOut(data, staging.data(), static_cast<std::size_t>(count))) throw RequestFailure{InvalidValue};
+            if (count > 0) {
+                if (staged) staged->assign(staging.data(), staging.data() + count);
+                else if (!Http2Guest::CopyOut(data, staging.data(), static_cast<std::size_t>(count))) throw RequestFailure{InvalidValue};
+            }
             if (state->ended) state->Close();
             return count;
         }
@@ -1453,7 +1464,10 @@ int Request::Read(void* data, std::size_t size) {
         }
         const auto count = std::min({size, state->body.size() - state->bodyOffset, static_cast<std::size_t>(std::numeric_limits<int>::max())});
         state->Check(deadline);
-        if (count && !Http2Guest::CopyOut(data, state->body.data() + state->bodyOffset, count)) throw RequestFailure{InvalidValue};
+        if (count) {
+            if (staged) staged->assign(state->body.data() + state->bodyOffset, state->body.data() + state->bodyOffset + count);
+            else if (!Http2Guest::CopyOut(data, state->body.data() + state->bodyOffset, count)) throw RequestFailure{InvalidValue};
+        }
         state->bodyOffset += count;
         if (state->bodyOffset == state->body.size()) { state->body.clear(); state->bodyOffset = 0; }
         if (state->useHttp2 && count && !state->ended) CheckNg(nghttp2_session_consume(state->session, state->stream, count));
