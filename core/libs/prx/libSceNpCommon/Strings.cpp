@@ -536,26 +536,41 @@ bool ReadGuestNumericText(const char* text, std::string& host, bool& truncated) 
     host.clear();
     truncated = false;
     if (text == nullptr) return false;
-    char chunk[4096];
+    constexpr std::size_t Chunk = 64;
+    char chunk[Chunk];
     const auto base = reinterpret_cast<std::uintptr_t>(text);
+    bool leading = true;
     for (std::size_t offset = 0;;) {
         if (offset > UINTPTR_MAX - base) return false;
         const auto address = base + offset;
-        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        const std::size_t count = std::min(Chunk, std::size_t{4096} - address % 4096);
         if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) {
             if (host.empty()) return false;
             truncated = true;
             return true;
         }
-        const void* end = std::memchr(chunk, 0, count);
-        const std::size_t used = end != nullptr ? static_cast<std::size_t>(static_cast<const char*>(end) - chunk) : count;
+        std::size_t used = 0;
+        for (; used < count; ++used) {
+            const auto c = static_cast<unsigned char>(chunk[used]);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+                if (!leading) break;
+                continue;
+            }
+            if (c == '+' || c == '-') {
+                if (!leading) break;
+                leading = false;
+                continue;
+            }
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) break;
+            leading = false;
+        }
         try {
             host.append(chunk, used);
         } catch (const std::exception&) {
             host.clear();
             return false;
         }
-        if (end != nullptr) return true;
+        if (used != count) return true;
         if (count > SIZE_MAX - offset) return false;
         offset += count;
     }
