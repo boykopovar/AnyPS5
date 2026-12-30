@@ -692,6 +692,10 @@ class SectionsOfTests(unittest.TestCase):
         text = "# Title\n\n### Alpha\n- a\n\n### Beta\n- b\n"
         self.assertEqual(debt_split.sections_of(text), ["Alpha", "Beta"])
 
+    def test_section_order_counts_only_actual_third_level_headings(self):
+        text = "### Alpha\n#### Details\n##### Examples\n## Part two\n### Alpha\n### Beta\n"
+        self.assertEqual(debt_split.sections_of(text), ["Alpha", "Alpha", "Beta"])
+
     def test_text_without_sections_has_none(self):
         self.assertEqual(debt_split.sections_of("# Title\n- a\nbody\n"), [])
         self.assertEqual(debt_split.sections_of(""), [])

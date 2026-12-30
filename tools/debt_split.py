@@ -217,7 +217,7 @@ def write_debt(root, name, sections, order, preamble=()):
 
 
 def sections_of(text):
-    return [section for kind, section, _ in parse(text) if kind == "heading" and section]
+    return [section for kind, section, line in parse(text) if kind == "heading" and line.startswith("### ")]
 
 
 def split(text):
