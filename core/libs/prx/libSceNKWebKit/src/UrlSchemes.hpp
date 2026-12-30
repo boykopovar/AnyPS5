@@ -10,6 +10,6 @@ struct UrlSchemes {
     std::vector<std::string> secure;
 };
 
-UrlSchemes& SchemesOfProgram();
+UrlSchemes SchemesOfProgram();
 
 }

@@ -3,15 +3,21 @@
 #include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
 
 #include <algorithm>
+#include <mutex>
 #include <string>
 #include <vector>
 
-NKWebKit::UrlSchemes& NKWebKit::SchemesOfProgram() {
-    static auto& schemes = *new UrlSchemes;
-    return schemes;
-}
-
 namespace {
+
+struct SharedSchemes {
+    std::mutex mutex;
+    NKWebKit::UrlSchemes schemes;
+};
+
+SharedSchemes& Shared() {
+    static auto& shared = *new SharedSchemes;
+    return shared;
+}
 
 void AddOnce(std::vector<std::string>& schemes, const std::string& scheme) {
     if (std::ranges::find(schemes, scheme) == schemes.end()) schemes.push_back(scheme);
@@ -22,10 +28,19 @@ void RegisterScheme(const void* contextRef, const void* urlSchemeRef, std::vecto
     auto* context = NKWebKit::Cast<NKWebKit::ProcessPool>(contextRef, func);
     const std::string scheme = NKWebKit::Cast<NKWebKit::String>(urlSchemeRef, func)->Utf8();
     AddOnce(context->*member, scheme);
-    if (programMember) AddOnce(NKWebKit::SchemesOfProgram().*programMember, scheme);
+    if (!programMember) return;
+    auto& shared = Shared();
+    const std::lock_guard lock(shared.mutex);
+    AddOnce(shared.schemes.*programMember, scheme);
 }
 
 }  // namespace
+
+NKWebKit::UrlSchemes NKWebKit::SchemesOfProgram() {
+    auto& shared = Shared();
+    const std::lock_guard lock(shared.mutex);
+    return shared.schemes;
+}
 
 extern "C" {
 

@@ -275,6 +275,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -978,7 +979,7 @@ void PageLoader::Terminate() {
 DocumentSettings PageLoader::documentSettings() const {
     const auto& preferences = static_cast<const Preferences&>(*page.preferences);
     const auto joined = [](std::vector<std::string> schemes, const std::vector<std::string>& more) {
-        schemes.insert(schemes.end(), more.begin(), more.end());
+        std::ranges::copy_if(more, std::back_inserter(schemes), [&](const std::string& scheme) { return std::ranges::find(schemes, scheme) == schemes.end(); });
         return schemes;
     };
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
