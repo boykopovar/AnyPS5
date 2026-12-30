@@ -1969,12 +1969,11 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) 
         socket = it->second;
         if (it->second.bound) return fail(NET_EINVAL);
     }
-    if (socket.guestType == NET_SOCK_STREAM_P2P) NotImplemented_nid_no_patch(__func__);
     std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
     if (const int error = ReadGuestAddress(addr, addrlen, address)) return fail(error);
     if (const int error = GuestAddressError(socket, address, addrlen, true)) return fail(error);
     std::uint16_t vport = 0;
-    if (socket.guestType == NET_SOCK_DGRAM_P2P) std::memcpy(&vport, address.data() + 8, sizeof(vport));
+    if (IsPeerSocket(socket) && socket.family == NET_AF_INET) std::memcpy(&vport, address.data() + 8, sizeof(vport));
     sockaddr_storage native{};
     NativeLength native_length = 0;
     if (!guest_to_native_address(address.data(), addrlen, native, native_length)) return fail(NET_EINVAL);
@@ -2000,7 +1999,6 @@ int APS5_VABI sceNetListen(int s, int backlog) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
-    if (IsPeerSocket(socket)) NotImplemented_nid_no_patch(__func__);
     if (socket.type != NET_SOCK_STREAM) return fail(NET_EOPNOTSUPP);
     if (::listen(socket.native->value, backlog) != 0) {
         int error = native_error();
@@ -2045,7 +2043,6 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         listener = it->second;
     }
-    if (IsPeerSocket(listener)) NotImplemented_nid_no_patch(__func__);
     if (!listener.listening) return fail(NET_EINVAL);
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
@@ -2085,6 +2082,7 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     connection.family = listener.family;
     connection.type = NET_SOCK_STREAM;
     connection.guestType = listener.guestType;
+    connection.peerVport = listener.peerVport;
     connection.protocol = listener.protocol;
     connection.connectAttempted = true;
     connection.tcpMaximumSegment = listener.family == NET_AF_INET6 ? NET_TCP_DEFAULT_MAXSEG6 : NET_TCP_DEFAULT_MAXSEG;

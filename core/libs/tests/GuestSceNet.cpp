@@ -4780,6 +4780,78 @@ static void RequireSocketOption(int socket, int option, int expected) {
     Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0 && size == sizeof(value) && value == expected);
 }
 
+static void CheckPeerStreamAccept() {
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1, 0x34, 0x12};
+    const int listener = sceNetSocket("peer-stream-listener", 2, 10, 0);
+    Require(listener >= 0);
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0);
+    Require(sceNetListen(listener, 4) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && size == address.size());
+    Require(address[0] == 16 && address[1] == 2 && (address[2] != 0 || address[3] != 0) && address[4] == 127 && address[7] == 1);
+    Require(address[8] == 0x34 && address[9] == 0x12);
+    RequireGuestType(listener, 10);
+    RequireSocketOption(listener, 2, 2);
+    const int receiveTimeout = 50000;
+    const int sendTimeout = 60000;
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1106, &receiveTimeout, sizeof(receiveTimeout)) == 0);
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1105, &sendTimeout, sizeof(sendTimeout)) == 0);
+    const int client = sceNetSocket("peer-stream-client", 2, 1, 6);
+    Require(client >= 0);
+    auto connecting = std::async(std::launch::async, [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        return sceNetConnect(client, address.data(), address.size());
+    });
+    std::array<std::uint8_t, 28> peer{};
+    peer.fill(0xa5);
+    size = peer.size();
+    const int accepted = sceNetAccept(listener, peer.data(), &size);
+    Require(accepted >= 0);
+    Require(connecting.get() == 0);
+    Require(size == 16 && peer[0] == 16 && peer[1] == 2 && (peer[2] != 0 || peer[3] != 0) && peer[4] == 127 && peer[7] == 1);
+    Require(peer[8] == 0 && peer[9] == 0 && Untouched(peer, 16));
+    Require(std::all_of(peer.begin() + 10, peer.begin() + 16, [](auto byte) { return byte == 0; }));
+    RequireGuestType(accepted, 10);
+    RequireTimeout(accepted, 0x1006, receiveTimeout);
+    RequireTimeout(accepted, 0x1005, sendTimeout);
+    std::array<std::uint8_t, 16> local{};
+    std::uint32_t localSize = local.size();
+    Require(sceNetGetsockname(accepted, local.data(), &localSize) == 0 && localSize == local.size());
+    Require(std::memcmp(local.data(), address.data(), 8) == 0 && local[8] == 0x34 && local[9] == 0x12);
+    std::array<std::uint8_t, 16> clientAddress{};
+    std::uint32_t clientSize = clientAddress.size();
+    Require(sceNetGetsockname(client, clientAddress.data(), &clientSize) == 0 && clientSize == clientAddress.size());
+    std::array<std::uint8_t, 16> peerName{};
+    std::uint32_t peerNameSize = peerName.size();
+    Require(sceNetGetpeername(accepted, peerName.data(), &peerNameSize) == 0 && peerNameSize == peerName.size());
+    Require(std::memcmp(peerName.data(), clientAddress.data(), 8) == 0 && peerName[8] == 0 && peerName[9] == 0);
+    const int second = sceNetSocket("peer-stream-second", 2, 1, 6);
+    Require(second >= 0);
+    Require(sceNetConnect(second, address.data(), address.size()) == 0);
+    std::array<std::uint8_t, 28> partial{};
+    partial.fill(0xa5);
+    std::uint32_t partialSize = 8;
+    const int secondAccepted = sceNetAccept(listener, partial.data(), &partialSize);
+    Require(secondAccepted >= 0 && partialSize == 8);
+    Require(partial[0] == 16 && partial[1] == 2 && partial[4] == 127 && partial[7] == 1 && Untouched(partial, 8));
+    RequireGuestType(secondAccepted, 10);
+    Require(sceNetShutdown(accepted, 1) == 0);
+    for (const int descriptor : {secondAccepted, second, accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
+    const int nonblockingListener = sceNetSocket("peer-stream-nonblocking", 2, 10, 0);
+    Require(nonblockingListener >= 0);
+    std::array<std::uint8_t, 16> nonblockingAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    const int nonblocking = 1;
+    Require(sceNetSetsockopt(nonblockingListener, 0xffff, 0x1200, &nonblocking, sizeof(nonblocking)) == 0);
+    Require(sceNetBind_nid_postfix(nonblockingListener, nonblockingAddress.data(), nonblockingAddress.size()) == 0);
+    Require(sceNetListen(nonblockingListener, 1) == 0);
+    Require(Failed(sceNetAccept(nonblockingListener, nullptr, nullptr), 35));
+    Require(sceNetSocketClose(nonblockingListener) == 0);
+    const int unlistening = sceNetSocket("peer-stream-unlistening", 2, 10, 0);
+    Require(unlistening >= 0);
+    Require(Failed(sceNetAccept(unlistening, nullptr, nullptr), 22));
+    Require(sceNetSocketClose(unlistening) == 0);
+}
+
 static void CheckPeerSocketTypes() {
     Require(Failed(sceNetSocket("peer", 2, 6, 17), 43));
     Require(Failed(sceNetSocket("peer", 2, 6, 6), 43));
@@ -4822,6 +4894,8 @@ static void CheckPeerSocketTypes() {
     RequireSocketOption(datagram, 0x20000, 0);
     RequireSocketOption(datagram, 0x40000, 1);
     Require(Failed(sceNetSetsockopt(datagram, 0xffff, 0x20000, &one, 1), 22));
+    Require(Failed(sceNetListen(datagram, 1), 45));
+    Require(Failed(sceNetAccept(datagram, nullptr, nullptr), 22));
     Require(sceNetSocketClose(datagram) == 0);
 
     Require(Failed(sceNetSocket("peer", 2, 10, 17), 43));
@@ -4829,9 +4903,7 @@ static void CheckPeerSocketTypes() {
     Require(unbound >= 0);
     std::array<std::uint8_t, 16> loopback{16, 2, 0, 0, 127, 0, 0, 1};
     const char payload = 0;
-    Require(Throws([&] { sceNetBind_nid_postfix(unbound, loopback.data(), loopback.size()); }));
-    Require(Throws([&] { sceNetListen(unbound, 1); }));
-    Require(Throws([&] { sceNetAccept(unbound, nullptr, nullptr); }));
+    Require(Failed(sceNetAccept(unbound, nullptr, nullptr), 22));
     Require(Throws([&] { sceNetConnect(unbound, loopback.data(), loopback.size()); }));
     Require(Throws([&] { sceNetSend(unbound, &payload, 1, 0); }));
     Require(sceNetSocketClose(unbound) == 0);
@@ -5689,6 +5761,7 @@ int main(int argc, char** argv) {
         Require(sceNetCtlUnregisterCallbackForNpToolkit(cid) == 0);
     }
     CheckPeerSocketTypes();
+    CheckPeerStreamAccept();
     if (ipv6Unavailable) {
         std::puts("skipped the IPv6 socket checks, the host has no usable IPv6 loopback");
         return 77;
