@@ -65,8 +65,10 @@ int Run(int argc, char** argv) {
     const auto capacity = AgcDriver::TraceThread::ParseCapacity(capacityText);
     Check(SDL_setenv("APS5_TRACE_EVENTS", capacityText, 1) == 0 && SDL_setenv("APS5_TRACE_FRAMES", "0:1", 1) == 0, "could not configure the GPU trace window");
     const auto count = capacity == 1 ? 2 : capacity;
-    const auto directory = std::filesystem::temp_directory_path() / ("aps5-gpu-capacity-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(directory);
+    std::filesystem::path directory;
+    do {
+        directory = std::filesystem::temp_directory_path() / ("aps5-gpu-capacity-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    } while (!std::filesystem::create_directory(directory));
     const auto utf8 = directory.u8string();
     const std::string path(utf8.begin(), utf8.end());
 #ifdef _WIN32

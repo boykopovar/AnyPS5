@@ -1,6 +1,7 @@
 #include "prx/libSceJsc/include/WtfBase64Exports.hpp"
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,13 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace Jsc::WtfAbi;
 
@@ -85,6 +93,141 @@ bool Throws(Function function) {
 void Release(CharVector& vector) {
     if (vector.buffer) TestDeallocate(vector.buffer);
     vector = {};
+}
+
+template<typename Function>
+bool GuestFaults(Function function) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        return message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void CheckGuestPointerGuards() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Check(pages != nullptr, __LINE__);
+    DWORD previous = 0;
+    Check(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, __LINE__);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Check(mapped != MAP_FAILED, __LINE__);
+    auto* const pages = static_cast<std::uint8_t*>(mapped);
+    Check(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0, __LINE__);
+#endif
+    const auto* const unmappedHandle = reinterpret_cast<const StringHandle*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedImpl = reinterpret_cast<StringImpl*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedVector = reinterpret_cast<CharVector*>(static_cast<std::uintptr_t>(0x10));
+
+    CharVector vector{};
+    vector.buffer = static_cast<std::uint8_t*>(TestAllocate(32));
+    vector.capacity = 32;
+    vector.size = 4;
+    void* const originalBuffer = vector.buffer;
+    const unsigned allocBefore = allocateCalls;
+    const unsigned freeBefore = deallocateCalls;
+
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(unmappedHandle, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
+    StringHandle badImpl{unmappedImpl};
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&badImpl, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
+    Text unmappedChars = Make8("Zm9v");
+    unmappedChars.impl.data = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10));
+    unmappedChars.string.impl = &unmappedChars.impl;
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&unmappedChars.string, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
+    Text unmappedHuge{{1, 0x7fffffffu, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), StringImplFlag8Bit}, {}};
+    unmappedHuge.string.impl = &unmappedHuge.impl;
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&unmappedHuge.string, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
+    std::memcpy(pages + pageSize - 2, "Zm", 2);
+    Text straddle8{{1, 4, pages + pageSize - 2, StringImplFlag8Bit}, {}};
+    straddle8.string.impl = &straddle8.impl;
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&straddle8.string, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
+    const char16_t wideInput[4] = {u'Z', u'm', u'9', u'v'};
+    std::memcpy(pages + pageSize - 4, wideInput, 4);
+    Text straddle16{{1, 4, pages + pageSize - 4, 0}, {}};
+    straddle16.string.impl = &straddle16.impl;
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&straddle16.string, {&vector, false});
+    }) && errno == 73, __LINE__);
+    Check(vector.buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+
+    Text valid = Make8("Zm9v");
+    valid.string.impl = &valid.impl;
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&valid.string, {unmappedVector, false});
+    }) && errno == 73, __LINE__);
+
+    auto* const readOnlyVector = reinterpret_cast<CharVector*>(pages + pageSize * 2);
+    *readOnlyVector = vector;
+#ifdef _WIN32
+    Check(VirtualProtect(pages + pageSize * 2, pageSize, PAGE_READONLY, &previous) != 0, __LINE__);
+#else
+    Check(mprotect(pages + pageSize * 2, pageSize, PROT_READ) == 0, __LINE__);
+#endif
+    errno = 73;
+    Check(GuestFaults([&] {
+        _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&valid.string, {readOnlyVector, false});
+    }) && errno == 73, __LINE__);
+    Check(readOnlyVector->buffer == originalBuffer && allocateCalls == allocBefore && deallocateCalls == freeBefore, __LINE__);
+    Check(liveAllocations.count(originalBuffer) == 1, __LINE__);
+
+    std::memcpy(pages + pageSize - 4, "Zm9v", 4);
+    Text exact8{{1, 4, pages + pageSize - 4, StringImplFlag8Bit}, {}};
+    exact8.string.impl = &exact8.impl;
+    CharVector decoded8{};
+    errno = 73;
+    Check(_ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&exact8.string, {&decoded8, false}) && errno == 73, __LINE__);
+    Check(Holds(decoded8, "foo"), __LINE__);
+    Release(decoded8);
+
+    std::memcpy(pages + pageSize - sizeof(wideInput), wideInput, sizeof(wideInput));
+    Text exact16{{1, 4, pages + pageSize - sizeof(wideInput), 0}, {}};
+    exact16.string.impl = &exact16.impl;
+    CharVector decoded16{};
+    errno = 73;
+    Check(_ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&exact16.string, {&decoded16, false}) && errno == 73, __LINE__);
+    Check(Holds(decoded16, "foo"), __LINE__);
+    Release(decoded16);
+
+    Release(vector);
+#ifdef _WIN32
+    Check(VirtualFree(pages, 0, MEM_RELEASE) != 0, __LINE__);
+#else
+    Check(munmap(mapped, pageSize * 3) == 0, __LINE__);
+#endif
 }
 
 }
@@ -203,6 +346,8 @@ int main() {
             _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVectorAdapterE(&text.string, {nullptr, false});
         }), __LINE__);
     }
+
+    CheckGuestPointerGuards();
 
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     {

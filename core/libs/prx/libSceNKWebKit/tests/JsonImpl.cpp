@@ -23,10 +23,7 @@ using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
 using NKWebKit::WtfAbi::String;
 
-static std::string Serialize(const Value* value) {
-    NKWebKit::JsonAbi::StringBuilder output{String()};
-    if (!value || !value->vptr || !value->vptr->writeJSON) throw std::invalid_argument("invalid JSON value");
-    value->vptr->writeJSON(value, output);
+static std::string Take(NKWebKit::JsonAbi::StringBuilder& output) {
     auto* text = output.buffer ? output.buffer : output.string.impl;
     std::string result;
     if (text && output.length) {
@@ -42,7 +39,16 @@ static std::string Serialize(const Value* value) {
     }
     NKWebKit::WtfAbi::Release(output.buffer);
     NKWebKit::WtfAbi::Release(output.string.impl);
+    output.buffer = output.string.impl = nullptr;
+    output.length = 0;
     return result;
+}
+
+static std::string Serialize(const Value* value) {
+    NKWebKit::JsonAbi::StringBuilder output{String()};
+    if (!value || !value->vptr.HasWriteJSON()) throw std::invalid_argument("invalid JSON value");
+    value->vptr->writeJSON(value, output);
+    return Take(output);
 }
 
 static void TestValueNull() {
@@ -345,6 +351,150 @@ static void TestWriteJSONNumbersAndNesting() {
     Require(Serialize(outer.Get()) == "[1,[0,1e+21],[]]");
 }
 
+static std::string Text(String text) {
+    std::string result;
+    if (!text.impl) return "(null)";
+    for (unsigned i = 0; i < text.impl->length; ++i) {
+        const unsigned character = text.impl->hashAndFlags & 4 ? static_cast<const unsigned char*>(text.impl->data)[i] : static_cast<const char16_t*>(text.impl->data)[i];
+        Require(character <= 0x7f);
+        result.push_back(static_cast<char>(character));
+    }
+    return result;
+}
+
+static std::string ToJSONString(const Value* value) {
+    const unsigned references = value->refCount;
+    std::string result = Text(_ZNK3WTF8JSONImpl5Value12toJSONStringEv(value));
+    Require(value->refCount == references);
+    return result;
+}
+
+static void Push(Array& array, Value* value) {
+    _ZN3WTF8JSONImpl9ArrayBase11pushBooleanEb(&array, false);
+    array.elements.buffer[array.elements.size - 1] = NKWebKit::JsonAbi::Ref<Value>::Share(value);
+}
+
+static int fixedWrites = 0;
+
+static void APS5_VABI IgnoreValue(Value*) {}
+
+static void APS5_VABI WriteFixed(const Value* self, NKWebKit::JsonAbi::StringBuilder& output) {
+    ++fixedWrites;
+    auto nested = _ZN3WTF8JSONImpl5Value6createEi(self->valueType == ValueType::Array ? -1 : 77);
+    nested->vptr->writeJSON(nested.Get(), output);
+}
+
+static void APS5_VABI WriteNothing(const Value*, NKWebKit::JsonAbi::StringBuilder&) {}
+
+static void APS5_VABI WriteAndThrow(const Value*, NKWebKit::JsonAbi::StringBuilder& output) {
+    auto text = _ZN3WTF8JSONImpl5Value4nullEv();
+    text->vptr->writeJSON(text.Get(), output);
+    throw std::runtime_error("write");
+}
+
+static NKWebKit::JsonAbi::ValueVtable VtableWriting(void (APS5_VABI *write)(const Value*, NKWebKit::JsonAbi::StringBuilder&)) {
+    return {IgnoreValue, IgnoreValue, nullptr, nullptr, nullptr, write, nullptr};
+}
+
+static void TestToJSONString() {
+    auto array = _ZN3WTF8JSONImpl5Array6createEv();
+    Require(ToJSONString(array.Get()) == "[]");
+    Push(*array, _ZN3WTF8JSONImpl5Value4nullEv().Get());
+    Push(*array, _ZN3WTF8JSONImpl5Value6createEb(true).Get());
+    Push(*array, _ZN3WTF8JSONImpl5Value6createEi(-7).Get());
+    Push(*array, _ZN3WTF8JSONImpl5Value6createEd(0.5).Get());
+    Push(*array, _ZN3WTF8JSONImpl5Array6createEv().Get());
+    Push(*array, _ZN3WTF8JSONImpl6Object6createEv().Get());
+    Require(ToJSONString(array.Get()) == "[null,true,-7,0.5,[],{}]");
+    for (unsigned i = 0; i < 6; ++i) Require(ToJSONString(array->elements.buffer[i].Get()) == Serialize(array->elements.buffer[i].Get()));
+
+    auto wide = _ZN3WTF8JSONImpl5Array6createEv();
+    std::string expected = "[";
+    for (int i = 0; i < 400; ++i) {
+        _ZN3WTF8JSONImpl9ArrayBase11pushIntegerEi(wide.Get(), i);
+        expected += std::to_string(i) + (i == 399 ? "]" : ",");
+    }
+    Require(expected.size() > 512 && ToJSONString(wide.Get()) == expected);
+
+    const auto fixed = VtableWriting(WriteFixed);
+    const auto silent = VtableWriting(WriteNothing);
+    Value own{&fixed, 5, ValueType::Null, {}};
+    Require(ToJSONString(&own) == "77" && fixedWrites == 1);
+    own.vptr = &silent;
+    Require(ToJSONString(&own).empty());
+}
+
+static void TestArrayWriteJSON() {
+    const auto fixed = VtableWriting(WriteFixed);
+    Value own{&fixed, 5, ValueType::Null, {}};
+    auto array = _ZN3WTF8JSONImpl5Array6createEv();
+    Push(*array, &own);
+    Push(*array, &own);
+    Require(own.refCount == 7);
+    fixedWrites = 0;
+    NKWebKit::JsonAbi::StringBuilder output{String()};
+    array->vptr->writeJSON(array.Get(), output);
+    array->vptr->writeJSON(array.Get(), output);
+    Require(fixedWrites == 4);
+    Require(Take(output) == "[77,77][77,77]");
+    Value typedArray{&fixed, 5, ValueType::Array, {}};
+    Require(ToJSONString(&typedArray) == "-1");
+}
+
+template<typename TAction>
+static bool ThrowsInvalidArgument(TAction action) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+static void TestInvalidJSONWriters() {
+    NKWebKit::JsonAbi::StringBuilder output{String()};
+    auto array = _ZN3WTF8JSONImpl5Array6createEv();
+    const auto write = [&] { array->vptr->writeJSON(array.Get(), output); };
+    Require(ThrowsInvalidArgument([] { _ZNK3WTF8JSONImpl5Value12toJSONStringEv(nullptr); }));
+    Require(ThrowsInvalidArgument([&] { array->vptr->writeJSON(nullptr, output); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(nullptr, &output); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(array.Get(), nullptr); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(nullptr, &output); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(array.Get(), nullptr); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(array.Get(), &output); }));
+
+    Value own{nullptr, 5, ValueType::Null, {}};
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl5Value12toJSONStringEv(&own); }));
+    const auto empty = VtableWriting(nullptr);
+    own.vptr = &empty;
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF8JSONImpl5Value12toJSONStringEv(&own); }));
+
+    Push(*array, &own);
+    Require(ThrowsInvalidArgument(write));
+    const auto silent = VtableWriting(WriteNothing);
+    own.vptr = &silent;
+    const auto elements = array->elements;
+    array->elements = {elements.buffer, 0, 1};
+    Require(ThrowsInvalidArgument(write));
+    array->elements = {nullptr, 4, 1};
+    Require(ThrowsInvalidArgument(write));
+    array->elements = {nullptr, 4, 0};
+    Take(output);
+    write();
+    Require(Take(output) == "[]");
+    array->elements = elements;
+
+    const auto throwing = VtableWriting(WriteAndThrow);
+    own.vptr = &throwing;
+    bool threw = false;
+    try {
+        _ZNK3WTF8JSONImpl5Value12toJSONStringEv(&own);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && own.refCount == 6);
+}
+
 static void TestArrayConstructorsAndDestructors() {
     alignas(alignof(ArrayBase)) unsigned char buf[sizeof(ArrayBase)];
     auto* p = reinterpret_cast<ArrayBase*>(buf);
@@ -434,6 +584,9 @@ int main() {
     TestWriteJSON();
     TestWriteJSONEscapesLikeUpstream();
     TestWriteJSONNumbersAndNesting();
+    TestToJSONString();
+    TestArrayWriteJSON();
+    TestInvalidJSONWriters();
     TestArrayConstructorsAndDestructors();
     TestNullPointerExceptions();
     return 0;

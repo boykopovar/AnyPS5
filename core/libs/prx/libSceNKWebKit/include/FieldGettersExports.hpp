@@ -109,7 +109,6 @@ std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation1xEv(const void* 
 std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation1yEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase20previousFailureCountEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore4Page20renderingUpdateCountEv(const void* self);
-std::uint32_t APS5_VABI _ZNK7WebCore8Document16styleRecalcCountEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry4sizeEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry6offsetEv(const void* self);
 std::uint32_t APS5_VABI _ZNK9Inspector14ConsoleMessage4lineEv(const void* self);

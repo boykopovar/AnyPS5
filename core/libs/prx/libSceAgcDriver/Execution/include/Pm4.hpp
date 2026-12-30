@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "RuntimeAbi.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <vector>
@@ -19,6 +20,10 @@
 namespace AgcDriver::Pm4 {
 
 constexpr std::size_t GdsBytes = 0x10000;
+constexpr std::size_t GdsOrderedTurnOffset = GdsBytes;
+constexpr std::size_t GdsOrderedTimeoutsOffset = GdsBytes + sizeof(std::uint32_t);
+constexpr std::size_t GdsBindingBytes = GdsBytes + ShaderRecompiler::RuntimeAbi::GdsMetadataDwords * sizeof(std::uint32_t);
+constexpr std::size_t GdsAllocationBytes = (GdsBindingBytes + 0xffffu) & ~std::size_t{0xffffu};
 std::uint64_t GdsAddress();
 void RequestImportableGds(bool requested);
 bool ImportableGdsRequested();
@@ -139,6 +144,8 @@ inline std::uint64_t LoadLabel(std::uint64_t address, std::size_t bytes) {
 bool WaitComparesValue(std::span<const std::uint32_t> packet, std::uint64_t value);
 bool WaitCompares(std::uint32_t function, std::uint64_t reference, std::uint64_t mask, std::uint64_t value);
 std::size_t WaitAwaitedBytes(std::span<const std::uint32_t> packet);
+inline bool SemaphoreWait(std::span<const std::uint32_t> packet) { return packet.size() > 3 && (packet[0] >> 30u) == 3u && ((packet[0] >> 8u) & 0xffu) == 0x39u && (packet[3] >> 29u) == 7u; }
+bool TakeSemaphore(std::span<const std::uint32_t> packet);
 std::size_t ConditionalWords(std::span<const std::uint32_t> packet);
 std::uint32_t ReadCondition(std::span<const std::uint32_t> packet);
 // A label write (RELEASE_MEM with a data select, WRITE_DATA to memory): the destination and the

@@ -88,22 +88,20 @@ inline bool replace_file_with(const std::filesystem::path& path, const void* dat
     return replaced;
 }
 
-inline bool move_replacing(const std::filesystem::path& source, const std::filesystem::path& destination) {
-    if (source.empty() || destination.empty()) return false;
 #ifdef _WIN32
+inline bool try_move_replacing(const std::filesystem::path& source, const std::filesystem::path& destination) {
     constexpr DWORD move_flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
     if (::MoveFileExW(source.c_str(), destination.c_str(), move_flags) != 0) {
         return true;
     }
-    if (::GetLastError() != ERROR_ACCESS_DENIED) {
+    const DWORD move_error = ::GetLastError();
+    if (move_error != ERROR_ACCESS_DENIED) {
         return false;
     }
     const DWORD attributes = ::GetFileAttributesW(destination.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        return false;
-    }
     constexpr DWORD non_regular_attributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-    if ((attributes & FILE_ATTRIBUTE_READONLY) == 0 || (attributes & non_regular_attributes) != 0) {
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY) == 0 || (attributes & non_regular_attributes) != 0) {
+        ::SetLastError(move_error);
         return false;
     }
     const DWORD cleared_attributes = attributes & ~FILE_ATTRIBUTE_READONLY;
@@ -118,6 +116,19 @@ inline bool move_replacing(const std::filesystem::path& source, const std::files
     ::SetFileAttributesW(destination.c_str(), attributes);
     ::SetLastError(retry_error);
     return false;
+}
+#endif
+
+inline bool move_replacing(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    if (source.empty() || destination.empty()) return false;
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (try_move_replacing(source, destination)) return true;
+        const DWORD error = ::GetLastError();
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) return false;
+        ::Sleep(5);
+    }
+    return try_move_replacing(source, destination);
 #else
     std::error_code error;
     std::filesystem::rename(source, destination, error);
