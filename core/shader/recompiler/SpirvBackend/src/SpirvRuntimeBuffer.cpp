@@ -37,6 +37,7 @@ struct RuntimeDescriptor {
 struct RuntimeAddress {
     std::uint32_t guest;
     std::uint32_t inBounds;
+    std::uint32_t relative = 0u;
 };
 
 struct ScalarWordRange {
@@ -523,7 +524,8 @@ RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instru
     auto& state = context.state;
     const auto prepared = prepareAddressContext(context, instruction, resource);
     const auto checked = tail != 0u ? Binary(state, spv::OpIAdd, TypeU32(state), offset, tail) : offset;
-    return {byteWithContext(state, resource, prepared, offset, tail), elementInBounds(state, resource, prepared, checked, bytes)};
+    const auto byte = byteWithContext(state, resource, prepared, offset, tail);
+    return {byte, elementInBounds(state, resource, prepared, checked, bytes), byte};
 }
 
 std::uint32_t componentByteOffset(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t componentOffset) {
@@ -535,8 +537,8 @@ std::uint32_t componentByteOffset(SpirvValueEmitContext& context, const IrValue&
 
 RuntimeAddress guestAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeAddressContext& prepared, std::uint32_t byte, std::uint32_t inBounds) {
     auto& state = context.state;
-    if (!context.Memory(instruction).gpuDescriptor) return {byte, inBounds};
-    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), prepared.gpuBase, Unary(state, spv::OpUConvert, TypeScalarU64(state), byte)), inBounds};
+    if (!context.Memory(instruction).gpuDescriptor) return {byte, inBounds, byte};
+    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), prepared.gpuBase, Unary(state, spv::OpUConvert, TypeScalarU64(state), byte)), inBounds, byte};
 }
 
 RuntimeAddress addressWithContext(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t componentOffset, std::uint32_t bytes) {
@@ -639,6 +641,24 @@ std::uint32_t baseMisalignment(SpirvValueEmitContext& context, const IrValue& in
     auto& state = context.state;
     if (runtimeBufferAlignment(state, memory.resource)) return descriptorMisalignment(context, instruction);
     return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::BufferBase + memory.resource * PipelineSpecialization::BufferWords + 3u, 0u);
+}
+
+std::uint32_t elementAligned(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t relative, std::uint32_t alignment) {
+    auto& state = context.state;
+    const auto u32 = TypeU32(state);
+    const auto base = context.Memory(instruction).gpuDescriptor ? Unary(state, spv::OpUConvert, u32, resource.base) : baseMisalignment(context, instruction);
+    const auto mask = Binary(state, spv::OpISub, u32, alignment, ConstantU32(state, 1u));
+    return equal(state, Binary(state, spv::OpBitwiseAnd, u32, EmitAddU32(state, relative, base), mask), ConstantU32(state, 0u));
+}
+
+std::uint32_t genericAlignment(SpirvEmitterState& state, std::uint32_t packed, const std::array<std::uint32_t, 4>& bits) {
+    const auto u32 = TypeU32(state);
+    const auto four = ConstantU32(state, 4u);
+    auto total = bits[0];
+    for (std::uint32_t component = 1u; component < bits.size(); ++component) total = EmitAddU32(state, total, bits[component]);
+    const auto element = Select(state, u32, packed, four, Binary(state, spv::OpShiftRightLogical, u32, total, ConstantU32(state, 3u)));
+    const auto capped = Select(state, u32, Binary(state, spv::OpUGreaterThan, TypeBool(state), element, four), four, element);
+    return Select(state, u32, equal(state, capped, ConstantU32(state, 0u)), ConstantU32(state, 1u), capped);
 }
 
 std::uint32_t directWordIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t address) {
@@ -988,6 +1008,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
         addresses[component] = addressWithContext(context, instruction, resource, prepared, GetFormatComponentByteOffset(info, component), info.packedBitfield ? 4u : info.componentBits[component] / 8u);
         inBounds = both(state, inBounds, Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), required[component]), addresses[component].inBounds));
     }
+    if (const auto alignment = std::min(info.byteSize, 4u); alignment > 1u) inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, ConstantU32(state, alignment)));
     if (store) {
         const auto values = storeValues(state, data, components);
         EmitIfCondition(state, inBounds, [&] {
@@ -1131,6 +1152,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         }, [&] { return BdaConstant(state, 0u); });
         inBounds = Select(state, boolean, active, both(state, inBounds, addresses[component].inBounds), inBounds);
     }
+    inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, genericAlignment(state, packed, bits)));
     const auto values = storeValues(state, data, components);
     std::array<std::uint32_t, 4> slots{};
     for (std::uint32_t component = 0; component < 4u; ++component) slots[component] = component < components ? values[component] : constant(0u);
@@ -1253,6 +1275,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
         }
         inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
+    inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, genericAlignment(state, packed, bits)));
     const auto vector = TypeU32Vector(state, 4u);
     const auto addressType = memory.gpuDescriptor ? TypeScalarU64(state) : u32;
     const auto bitsVector = state.module.AllocateId();
