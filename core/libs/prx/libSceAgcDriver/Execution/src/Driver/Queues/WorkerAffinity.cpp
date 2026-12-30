@@ -344,7 +344,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
 #else
                 Switches().logical.has_value();
 #endif
-            workerPlace = committerOneCpu ? "unreserved CPUs and the sibling processor of the draw committer's core" : "unreserved CPUs and the draw committer's core";
+            workerPlace = committerOneCpu ? "unreserved CPUs including the sibling processor of the draw committer's core" : "unreserved CPUs and the draw committer's core";
             pipelineCpus = reservation->others;
             for (const auto& set : sets) {
                 if (set.group == committer.group && set.core == committer.core && (!committerOneCpu || set.id != committer.id)) pipelineCpus.push_back(set.id);
