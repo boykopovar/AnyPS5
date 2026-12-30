@@ -82,7 +82,7 @@ void Release(CStringBuffer* buffer);
 
 struct String {
     StringImpl* impl;
-    String() : impl(nullptr) {}
+    String() noexcept : impl(nullptr) {}
     explicit String(StringImpl* value) : impl(value) {}
     String(const String& other) : impl(other.impl) { if (impl) impl->refCount += 2; }
     String(String&& other) noexcept : impl(std::exchange(other.impl, nullptr)) {}

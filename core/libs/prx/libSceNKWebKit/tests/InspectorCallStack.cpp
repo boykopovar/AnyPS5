@@ -1,4 +1,6 @@
 #include "InspectorTestSupport.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceJsc/libSceJsc.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
@@ -932,6 +934,208 @@ Frame MakeEarlierFrame(TextImpl& functionName, TextImpl& scriptName, unsigned nu
 }
 
 template<typename Frame>
+void TestStackProducers() {
+    using Stack = std::conditional_t<std::is_same_v<Frame, ScriptCallFrame>, ScriptCallStack, ScriptCallStackOf<Frame>>;
+    using Vector = NKWebKit::InspectorAbi::ScriptCallFrameVector<Frame>;
+    TextImpl name(Text8("call"));
+    TextImpl file(Text8("file.js"));
+    TextImpl redirect(Text8("before.js"));
+    const auto createFromVector = &_ZN9Inspector15ScriptCallStack6createERN3WTF6VectorINS_15ScriptCallFrameELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE;
+    const auto append = &_ZN9Inspector15ScriptCallStack6appendERKNS_15ScriptCallFrameE;
+    for (const auto constructor : {
+        &_ZN9Inspector15ScriptCallStackC1ERN3WTF6VectorINS_15ScriptCallFrameELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE,
+        &_ZN9Inspector15ScriptCallStackC2ERN3WTF6VectorINS_15ScriptCallFrameELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE}) {
+        Guarded<Stack> storage;
+        auto* const stack = storage.Get();
+        auto* const frames = static_cast<Frame*>(_ZN3WTF10fastMallocEm(2 * sizeof(Frame)));
+        ::new (frames) Frame{};
+        Vector input{frames, 2, 1};
+        constructor(stack, &input);
+        Require(!input.buffer && !input.capacity && !input.size);
+        Require(stack->refCount == 1 && stack->frames.buffer == frames && stack->frames.capacity == 2 && stack->frames.size == 1);
+        Require(storage.IsUntouchedFrom(sizeof(Stack)));
+        if constexpr (std::is_same_v<Stack, ScriptCallStack>) Require(!stack->truncated && !stack->parentStackTrace);
+        append(stack, frames);
+        Require(stack->frames.buffer == frames && stack->frames.size == 2);
+        _ZN9Inspector15ScriptCallStackD2Ev(reinterpret_cast<ScriptCallStack*>(stack));
+        Require(storage.IsUntouchedFrom(sizeof(Stack)));
+    }
+
+    {
+        auto* const buffer = static_cast<Frame*>(_ZN3WTF10fastMallocEm(sizeof(Frame)));
+        if constexpr (std::is_same_v<Frame, ScriptCallFrame>) {
+            ::new (buffer) Frame(MakeFrame(name, file, redirect, 7, 8, 9));
+        } else {
+            ::new (buffer) Frame(MakeEarlierFrame<Frame>(name, file, 7));
+        }
+        if constexpr (std::is_same_v<Frame, ScriptCallFrame610>) buffer->sourceID = 0x100000007ULL;
+        Vector source{buffer, 1, 1};
+        ScriptCallStackRef result(nullptr);
+        Require(createFromVector(&result, &source) == &result);
+        Require(result.ptr && !source.buffer && !source.capacity && !source.size);
+        auto* const stack = reinterpret_cast<Stack*>(result.ptr);
+        Require(stack->refCount == 1 && stack->frames.buffer == buffer && stack->frames.capacity == 1);
+        Require(name.value.refCount == 4 && file.value.refCount == 4);
+        if constexpr (std::is_same_v<Stack, ScriptCallStack>) {
+            Require(!stack->truncated && !stack->parentStackTrace && redirect.value.refCount == 4);
+            stack->truncated = true;
+        }
+        const auto& first = _ZNK9Inspector15ScriptCallStack2atEm(result.ptr, 0);
+        Require(&first == Exported(buffer));
+        append(result.ptr, &first);
+        Require(_ZNK9Inspector15ScriptCallStack4sizeEv(result.ptr) == 2 && stack->frames.capacity >= 2);
+        Require(&_ZNK9Inspector15ScriptCallStack2atEm(result.ptr, 1) == Exported(stack->frames.buffer + 1));
+        Require(name.value.refCount == 6 && file.value.refCount == 6);
+        if constexpr (std::is_same_v<Stack, ScriptCallStack>) {
+            Require(stack->truncated && !stack->parentStackTrace && redirect.value.refCount == 6);
+            Require(stack->frames.buffer[1].preRedirectURL.impl == &redirect.value);
+        }
+        const auto id = std::is_same_v<Frame, ScriptCallFrame610> ? "4294967303" : "7";
+        const std::string frame = std::string(R"({"functionName":"call","url":"file.js","scriptId":")") + id + R"(","lineNumber":8,"columnNumber":9})";
+        Require(Json(_ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(result.ptr)) == "[" + frame + "," + frame + "]");
+        Frame blank{};
+        append(result.ptr, &blank);
+        Require(_ZNK9Inspector15ScriptCallStack4sizeEv(result.ptr) == 3);
+        RequireThrows<std::out_of_range>([&] { _ZNK9Inspector15ScriptCallStack2atEm(result.ptr, 3); });
+    }
+    Require(name.value.refCount == 2 && file.value.refCount == 2 && redirect.value.refCount == 2);
+}
+
+struct StackWriteFailure {
+    static inline std::uintptr_t address{};
+
+    explicit StackWriteFailure(void* target) {
+        address = reinterpret_cast<std::uintptr_t>(target);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t current, std::size_t) {
+            if (current == address) throw std::runtime_error("stack test write failure");
+        });
+    }
+
+    ~StackWriteFailure() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestRepeatedStackStrings() {
+    using Vector = NKWebKit::InspectorAbi::ScriptCallFrameVector<ScriptCallFrame>;
+    const auto append = &_ZN9Inspector15ScriptCallStack6appendERKNS_15ScriptCallFrameE;
+    const auto create = &_ZN9Inspector15ScriptCallStack6createERN3WTF6VectorINS_15ScriptCallFrameELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE;
+    TextImpl shared(Text8("shared"));
+    {
+        auto* buffer = static_cast<ScriptCallFrame*>(_ZN3WTF10fastMallocEm(16 * sizeof(ScriptCallFrame)));
+        ::new (buffer) ScriptCallFrame(MakeFrame(shared, shared, shared, 17, 23, 42));
+        Vector source{buffer, 16, 1};
+        ScriptCallStackRef result(nullptr);
+        {
+            const StackWriteFailure failure(&result);
+            RequireThrows<std::runtime_error>([&] { create(&result, &source); });
+        }
+        Require(!result.ptr && source.buffer == buffer && source.capacity == 16 && source.size == 1);
+        Require(shared.value.refCount == 8);
+        create(&result, &source);
+        auto& frames = result.ptr->frames;
+        {
+            const StackWriteFailure failure(buffer + 1);
+            RequireThrows<std::runtime_error>([&] { append(result.ptr, buffer); });
+        }
+        Require(frames.buffer == buffer && frames.size == 1 && shared.value.refCount == 8);
+        const auto original = shared.value.refCount;
+        shared.value.refCount = std::numeric_limits<unsigned>::max() - 5;
+        RequireThrows<std::invalid_argument>([&] { append(result.ptr, buffer); });
+        Require(frames.size == 1 && shared.value.refCount == std::numeric_limits<unsigned>::max() - 5);
+        shared.value.refCount = original;
+
+        for (unsigned i = 1; i < 16; ++i) append(result.ptr, buffer);
+        Require(frames.size == 16 && frames.capacity == 16 && shared.value.refCount == 98);
+        buffer[3].lineNumber = 81;
+        {
+            const StackWriteFailure failure(&frames);
+            RequireThrows<std::runtime_error>([&] { append(result.ptr, buffer + 3); });
+        }
+        Require(frames.buffer == buffer && frames.size == 16 && shared.value.refCount == 98);
+        append(result.ptr, buffer + 3);
+        Require(frames.size == 17 && frames.capacity == 21 && shared.value.refCount == 104);
+        for (unsigned i = 0; i < frames.size; ++i) {
+            const auto& item = frames.buffer[i];
+            Require(item.functionName.impl == &shared.value && item.scriptName.impl == &shared.value && item.preRedirectURL.impl == &shared.value);
+            Require(item.sourceID == 17 && item.lineNumber == (i == 3 || i == 16 ? 81u : 23u) && item.column == 42);
+        }
+    }
+    Require(shared.value.refCount == 2);
+}
+
+void TestRejectedStackInputs() {
+    using Vector = NKWebKit::InspectorAbi::ScriptCallFrameVector<ScriptCallFrame>;
+    const auto createFromVector = &_ZN9Inspector15ScriptCallStack6createERN3WTF6VectorINS_15ScriptCallFrameELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE;
+    const auto append = &_ZN9Inspector15ScriptCallStack6appendERKNS_15ScriptCallFrameE;
+    const auto construct = &_ZN9Inspector15ScriptCallStackC1ERN3WTF6VectorINS_15ScriptCallFrameELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE;
+    Guarded<ScriptCallStack> storage;
+    Vector invalid{nullptr, 1, 1};
+    RequireThrows<std::invalid_argument>([&] { construct(storage.Get(), &invalid); });
+    Require(!invalid.buffer && invalid.size == 1 && invalid.capacity == 1 && storage.IsUntouchedFrom(0));
+    ScriptCallStackRef result(nullptr);
+    Vector empty{};
+    RequireThrows<std::invalid_argument>([&] { createFromVector(nullptr, &empty); });
+    RequireThrows<std::invalid_argument>([&] { createFromVector(&result, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { append(nullptr, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { construct(&empty, &empty); });
+    RequireThrows<std::invalid_argument>([&] { createFromVector(&empty, &empty); });
+    Require(!empty.buffer && !empty.capacity && !empty.size);
+    alignas(std::max_align_t) std::byte bytes[sizeof(ScriptCallStack) + sizeof(ScriptCallFrame) + 1]{};
+    auto* const unaligned = bytes + 1;
+    RequireThrows<std::invalid_argument>([&] { construct(unaligned, &empty); });
+    RequireThrows<std::invalid_argument>([&] { construct(storage.Get(), unaligned); });
+    RequireThrows<std::invalid_argument>([&] { createFromVector(unaligned, &empty); });
+    Vector misaligned{reinterpret_cast<ScriptCallFrame*>(unaligned), 1, 0};
+    Vector inaccessible{reinterpret_cast<ScriptCallFrame*>(std::uintptr_t{0x1000}), 1, 0};
+    for (auto* vector : {&misaligned, &inaccessible}) {
+        RequireThrows<std::invalid_argument>([&] { construct(storage.Get(), vector); });
+        Require(vector->buffer && vector->capacity == 1 && !vector->size && storage.IsUntouchedFrom(0));
+    }
+    TextImpl name(Text8("call"));
+    auto stack = _ZN9Inspector15ScriptCallStack6createEv();
+    RequireThrows<std::invalid_argument>([&] { append(stack.ptr, nullptr); });
+    ScriptCallFrame frame = EmptyFrame();
+    frame.functionName = MakeString(name);
+    RequireThrows<std::invalid_argument>([&] { append(stack.ptr, unaligned); });
+    const unsigned count = 2;
+    std::memcpy(unaligned, &count, sizeof(count));
+    frame.scriptName.impl = reinterpret_cast<StringImpl*>(unaligned);
+    RequireThrows<std::invalid_argument>([&] { append(stack.ptr, &frame); });
+    frame.scriptName.impl = nullptr;
+    Require(name.value.refCount == 4 && stack.ptr->frames.size == 0);
+    const auto* allocator = RegisteredPersistenceAllocator_nid_no_patch();
+    Require(allocator != nullptr);
+    RegisterPersistenceAllocator_nid_no_patch(nullptr);
+    RequireThrows<std::runtime_error>([&] { createFromVector(&result, &empty); });
+    RequireThrows<std::runtime_error>([&] { append(stack.ptr, &frame); });
+    const Jsc::WtfAbi::PersistenceAllocator failing{[](std::size_t) -> void* { return nullptr; }, allocator->deallocate};
+    RegisterPersistenceAllocator_nid_no_patch(&failing);
+    RequireThrows<std::bad_alloc>([&] { createFromVector(&result, &empty); });
+    RequireThrows<std::bad_alloc>([&] { append(stack.ptr, &frame); });
+    RegisterPersistenceAllocator_nid_no_patch(allocator);
+    Require(!result.ptr && !stack.ptr->frames.buffer && !stack.ptr->frames.size && name.value.refCount == 4);
+    append(stack.ptr, &frame);
+    Require(name.value.refCount == 6 && stack.ptr->frames.size == 1);
+}
+
+void TestStackProducerLayouts() {
+    for (auto version : {0x01000000U, 0x05000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestStackProducers<ScriptCallFrame610>();
+    }
+    for (auto version : {0U, 0x06000000U, 0x08ffffffU}) {
+        ProgramSdkVersion::Set(version);
+        TestStackProducers<ScriptCallFrame613>();
+    }
+    for (auto version : {0x09000000U, 0x0e000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestStackProducers<ScriptCallFrame>();
+    }
+    ProgramSdkVersion::Set(0x09000000);
+}
+
+template<typename Frame>
 void TestEarlierFrame() {
     TextImpl functionName(Text8("function"));
     TextImpl scriptName(Text8("script.js"));
@@ -1163,6 +1367,9 @@ int main() {
         &TestFrameAccessors,
         &TestIsNative,
         &TestStackCreate,
+        &TestStackProducerLayouts,
+        &TestRepeatedStackStrings,
+        &TestRejectedStackInputs,
         &TestStackConstruct,
         &TestStackAtAndSize,
         &TestFirstNonNative,
