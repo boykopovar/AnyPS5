@@ -40,14 +40,30 @@ GuestMemoryRec* FaceMemory(const GuestGlyphSlotRec& slot, const char* function) 
     return static_cast<GuestMemoryRec*>(guestFace.memory);
 }
 
-bool FreeOwned(GuestMemoryRec* memory, GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& guestSlot, std::uint8_t* replacement, const char* function) {
-    if (guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(function);
+struct BitmapRelease {
+    static inline thread_local const BitmapRelease* active = nullptr;
+    const GuestGlyphSlotRec* slot;
+    const BitmapRelease* previous;
+
+    explicit BitmapRelease(const GuestGlyphSlotRec* target) : slot(target), previous(active) { active = this; }
+    ~BitmapRelease() { active = previous; }
+    BitmapRelease(const BitmapRelease&) = delete;
+    BitmapRelease& operator=(const BitmapRelease&) = delete;
+};
+
+bool FreeOwned(GuestMemoryRec* memory, GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& guestSlot, std::uint8_t* replacement) {
+    for (auto* release = BitmapRelease::active; release; release = release->previous) {
+        if (release->slot == slot) return false;
+    }
     const int savedErrno = errno;
     const GuestArena::HostWrite write(&slot->bitmap.buffer, sizeof(replacement));
     const bool writable = write.Open() && GuestWritable_nid_no_patch(&slot->bitmap.buffer, sizeof(replacement));
     errno = savedErrno;
     if (!writable) return false;
-    OtMemFree(memory, guestSlot.bitmap.buffer);
+    if (guestSlot.bitmap.buffer) {
+        const BitmapRelease release(slot);
+        OtMemFree(memory, guestSlot.bitmap.buffer);
+    }
     std::memcpy(&slot->bitmap.buffer, &replacement, sizeof(replacement));
     return true;
 }
@@ -56,11 +72,12 @@ void ReplaceBitmap(GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& guestSlot, 
     GuestSlotInternalRec* internal = Internal(guestSlot);
     if (internal && (internal->flags & GlyphOwnBitmap)) {
         GuestMemoryRec* memory = FaceMemory(guestSlot, function);
+        if (guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(function);
         const int savedErrno = errno;
         const GuestArena::HostWrite write(&internal->flags, sizeof(internal->flags));
         const bool writable = write.Open() && GuestWritable_nid_no_patch(&internal->flags, sizeof(internal->flags));
         errno = savedErrno;
-        if (writable && FreeOwned(memory, slot, guestSlot, replacement, function)) internal->flags &= ~GlyphOwnBitmap;
+        if (writable && FreeOwned(memory, slot, guestSlot, replacement)) internal->flags &= ~GlyphOwnBitmap;
         return;
     }
     const int savedErrno = errno;
@@ -319,7 +336,8 @@ int APS5_VABI ft_glyphslot_alloc_bitmap_nid_postfix(GuestGlyphSlotRec* slot, std
     GuestSlotInternalRec* internal = Internal(guestSlot);
     const bool owned = (internal->flags & GlyphOwnBitmap) != 0;
     if (owned) {
-        if (!FreeOwned(memory, slot, guestSlot, nullptr, function)) return InvalidArgument;
+        if (guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(function);
+        if (!FreeOwned(memory, slot, guestSlot, nullptr)) return InvalidArgument;
     }
     const auto bytes = static_cast<std::int64_t>(size);
     if (bytes > 0 && !memory) GuestFault_nid_no_patch(function);

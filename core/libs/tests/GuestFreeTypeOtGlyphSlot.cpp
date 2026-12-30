@@ -1,5 +1,6 @@
 #include "prx/libSceFreeTypeOt/include/Bitmap.hpp"
 #include "prx/libSceFreeTypeOt/include/GlyphSlot.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,8 @@ struct Recorder {
     const GuestGlyphSlotRec* observedSlot = nullptr;
     bool sawOwnedBlock = false;
     bool throwBeforeFree = false;
+    GuestGlyphSlotRec* nestedSlot = nullptr;
+    int releaseEntries = 0;
 };
 
 Recorder* Owner(GuestMemoryRec* memory) {
@@ -187,6 +190,72 @@ void Release() {
     noInternal.slot.bitmap.buffer = borrowed;
     ft_glyphslot_free_bitmap_nid_postfix(&noInternal.slot);
     Require(!noInternal.slot.bitmap.buffer && noInternal.recorder.frees == 0, "free_bitmap without internal data drops the buffer");
+}
+
+void APS5_VABI NestedFree(GuestMemoryRec* memory, void* block) {
+    auto* recorder = Owner(memory);
+    Require(++recorder->releaseEntries == 1, "a pending bitmap release never invokes free twice");
+    auto* target = recorder->nestedSlot;
+    auto* original = target->bitmap.buffer;
+    ft_glyphslot_free_bitmap_nid_postfix(target);
+    if (target->bitmap.buffer) {
+        unsigned char external[1]{};
+        ft_glyphslot_set_bitmap_nid_postfix(target, external);
+        Require(ft_glyphslot_alloc_bitmap_nid_postfix(target, 1) == 0x06, "reallocating a pending bitmap fails");
+        Require(target->bitmap.buffer == original, "recursive replacement keeps the original buffer visible");
+    }
+    RecordFree(memory, block);
+}
+
+void NestedRelease() {
+    Fixture first;
+    Fixture second;
+    for (auto* fixture : {&first, &second}) {
+        Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture->slot, 3) == 0, "allocate before nested release");
+        fixture->recorder.memory.free = NestedFree;
+        fixture->recorder.observedSlot = &fixture->slot;
+    }
+    first.recorder.nestedSlot = &second.slot;
+    second.recorder.nestedSlot = &first.slot;
+    unsigned char external[1]{};
+    ft_glyphslot_set_bitmap_nid_postfix(&first.slot, external);
+    Require(first.slot.bitmap.buffer == external && !second.slot.bitmap.buffer, "nested free of a distinct slot succeeds before replacement");
+    for (auto* fixture : {&first, &second}) {
+        Require(fixture->recorder.sawOwnedBlock && fixture->recorder.allocs == 1 && fixture->recorder.frees == 1,
+                "each nested callback sees and releases exactly one allocation");
+        Require(fixture->internal.flags == 0, "both releases relinquish ownership");
+    }
+}
+
+void ReadOnlyOwnership() {
+    static const GuestSlotInternalRec readOnly{.flags = FreeType::GlyphOwnBitmap};
+    Fixture fixture;
+    Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 3) == 0, "allocate before protecting ownership");
+    auto* original = fixture.slot.bitmap.buffer;
+    fixture.slot.internal = const_cast<GuestSlotInternalRec*>(&readOnly);
+    unsigned char external[1]{};
+    for (bool replace : {false, true}) {
+        auto release = [&] {
+            if (replace) ft_glyphslot_set_bitmap_nid_postfix(&fixture.slot, external);
+            else ft_glyphslot_free_bitmap_nid_postfix(&fixture.slot);
+        };
+        errno = 71;
+        release();
+        Require(errno == 71 && fixture.slot.bitmap.buffer == original && fixture.recorder.frees == 0,
+                "read-only flags prevent release without changing errno");
+        fixture.face.memory = nullptr;
+        bool fault = false;
+        try {
+            release();
+        } catch (const GuestFaultError&) {
+            fault = true;
+        }
+        Require(fault && fixture.slot.bitmap.buffer == original, "missing memory faults before checking flag writability");
+        fixture.face.memory = &fixture.recorder.memory;
+    }
+    fixture.slot.internal = &fixture.internal;
+    ft_glyphslot_free_bitmap_nid_postfix(&fixture.slot);
+    Require(fixture.recorder.frees == 1, "restoring writable flags permits a single release");
 }
 
 void Replacement() {
@@ -599,6 +668,8 @@ int main() {
     AllocationErrors();
     AllocationException();
     Release();
+    NestedRelease();
+    ReadOnlyOwnership();
     Replacement();
     Ownership();
     OwnershipSkips();
