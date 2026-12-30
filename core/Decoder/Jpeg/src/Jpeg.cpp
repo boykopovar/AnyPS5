@@ -197,6 +197,19 @@ bool needsAvi1Tables(std::span<const std::uint8_t> jpeg) {
     return false;
 }
 
+bool hasHalfWidthComponent(std::span<const std::uint8_t> jpeg, int sampling) {
+    if (sampling != TJSAMP_UNKNOWN) return sampling == TJSAMP_422;
+    const auto header = ParseHeader(jpeg);
+    if (!header || header->channels != 3) return false;
+    const auto& factors = header->samplingFactors;
+    const int horizontal = std::max({factors[0] >> 4, factors[1] >> 4, factors[2] >> 4});
+    const int vertical = std::max({factors[0] & 15, factors[1] & 15, factors[2] & 15});
+    for (std::uint32_t i = 0; i < header->channels; ++i) {
+        if ((factors[i] >> 4) * 2 == horizontal && (factors[i] & 15) == vertical) return true;
+    }
+    return false;
+}
+
 std::optional<Image> decodeFullSizeTurbo(std::span<const std::uint8_t> jpeg, bool needsTables) {
     try {
         Handle handle(TJINIT_DECOMPRESS);
@@ -204,7 +217,7 @@ std::optional<Image> decodeFullSizeTurbo(std::span<const std::uint8_t> jpeg, boo
         int width = 0;
         int height = 0;
         if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height)) return std::nullopt;
-        if (!needsTables && (colorspace != TJCS_YCbCr || tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422)) return std::nullopt;
+        if (!needsTables && (colorspace != TJCS_YCbCr || !hasHalfWidthComponent(jpeg, tj3Get(handle, TJPARAM_SUBSAMP)))) return std::nullopt;
         if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
         return DecodeScaled(jpeg, 1);
     } catch (const std::bad_alloc&) {

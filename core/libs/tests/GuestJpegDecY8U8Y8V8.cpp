@@ -8,6 +8,7 @@ extern "C" {
 #include "jpeglib.h"
 }
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -373,6 +374,34 @@ std::int32_t DecodePacked(const std::vector<std::uint8_t>& jpeg, std::uint32_t d
     return sceJpegDecDecode(decoder.handle, &param, nullptr);
 }
 
+void CheckMixedChromaEdge() {
+    for (const std::uint32_t width : {19u, 20u}) {
+        DecoderHandle decoder(width);
+        const auto check = [&](const Factors& factors, std::uint32_t component) {
+            const auto jpeg = SampledJpeg(width, 1, factors, false);
+            std::vector<std::uint8_t> rgba(width * 4);
+            JpegDecDecodeParam param{};
+            param.jpeg_mem_addr = jpeg.data();
+            param.jpeg_mem_size = static_cast<std::uint32_t>(jpeg.size());
+            param.image_mem_addr = rgba.data();
+            param.image_mem_size = static_cast<std::uint32_t>(rgba.size());
+            param.down_scale = 1;
+            Require(sceJpegDecDecode(decoder.handle, &param, nullptr) == static_cast<std::int32_t>(width << 16 | 1), "mixed chroma decode");
+
+            const auto last = (width - 1) / 2;
+            const auto x = 2 * last;
+            const auto chroma = (3 * ChromaAt(component, last, 0) + ChromaAt(component, last - 1, 0)) / 4.0;
+            const bool blue = component == 1;
+            const auto expected = LumaAt(x, 0) + (chroma - 128) * (blue ? 1.772 : 1.402);
+            Require(std::abs(rgba[x * 4 + (blue ? 2 : 0)] - expected) <= 3, blue ? "Cb right edge" : "Cr right edge");
+        };
+        check({{2, 1, 2}, {1, 1, 1}}, 1);
+        check({{2, 2, 1}, {1, 1, 1}}, 2);
+        check({{4, 2, 1}, {1, 1, 1}}, 1);
+        check({{2, 1, 1}, {2, 1, 2}}, 2);
+    }
+}
+
 void CheckUnusualSampling() {
     constexpr std::uint32_t Width = 24;
     constexpr std::uint32_t Height = 24;
@@ -418,6 +447,7 @@ void CheckUnusualSampling() {
 
 int main() {
     try {
+        CheckMixedChromaEdge();
         CheckUnusualSampling();
         const Sampling samplings[] = {{TJSAMP_422, 2, 1}, {TJSAMP_444, 1, 1}, {TJSAMP_420, 2, 2}, {TJSAMP_440, 1, 2}, {TJSAMP_411, 4, 1}, {TJSAMP_441, 1, 4}};
         for (const auto& sampling : samplings) {
