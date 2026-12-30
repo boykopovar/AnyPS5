@@ -164,7 +164,7 @@ static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the inf
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
-static_assert(fieldCount<MemoryInfo>() == 35, "MemoryInfo changed: update the plan encoder");
+static_assert(fieldCount<MemoryInfo>() == 36, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
 static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
@@ -1500,6 +1500,7 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.flushDenormalResults);
     out.Value(memory.descriptorWebArm);
     out.Value(memory.orderedConditionalExchange);
+    out.Value(memory.orderedWriteExchange);
     out.Value(memory.liftedOffsetSlot);
 }
 
@@ -1538,6 +1539,7 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.flushDenormalResults);
     in.Value(memory.descriptorWebArm);
     in.Value(memory.orderedConditionalExchange);
+    in.Value(memory.orderedWriteExchange);
     in.Value(memory.liftedOffsetSlot);
 }
 
