@@ -124,6 +124,28 @@ void Results() {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void WithoutStatusPoll() {
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0, "initialize without status polls");
+    UserMessage notice{MsgDialog::ButtonTypeOk, 0, "Download complete"};
+    Param first(MsgDialog::ModeUserMsg, &notice);
+    Require(sceMsgDialogOpen(&first) == 0, "open notice");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+
+    UserMessage question{MsgDialog::ButtonTypeYesNo, 0, "Install now?"};
+    Param next(MsgDialog::ModeUserMsg, &question);
+    Require(sceMsgDialogOpen(&next) == 0, "an acknowledged notice blocked the next question");
+    ModalDialogView view;
+    Require(ModalDialogReadView_nid_postfix(view) && view.message == u"Install now?", "the question was not shown");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    MsgDialogResult result{};
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == MsgDialog::ButtonIdNo, "a confirmed No required a status poll");
+    Require(sceMsgDialogGetStatus() == StatusFinished, "the question was still running");
+    Require(sceMsgDialogTerminate() == 0, "terminate without status polls");
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 void ClosePreservesConcurrentAnswer() {
     ModalDialogSetPresenter_nid_postfix(true);
     Require(sceMsgDialogInitialize() == 0, "initialize for concurrent close");
@@ -301,6 +323,7 @@ void LogTextSanitization() {
 
 int main() {
     Results();
+    WithoutStatusPoll();
     ClosePreservesConcurrentAnswer();
     Headless();
     Shown();

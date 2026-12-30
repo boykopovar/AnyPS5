@@ -71,11 +71,14 @@ ModalDialogState PollPresented() {
     return state;
 }
 
+int RefreshStatus() {
+    if (g_status == kStatusRunning && g_presented) PollPresented();
+    return g_status;
+}
+
 int Poll() {
     std::lock_guard g(g_lock);
-    if (g_status == kStatusRunning && g_presented) {
-        PollPresented();
-    } else if (g_status == kStatusRunning && !g_hostBox) {
+    if (RefreshStatus() == kStatusRunning && !g_presented && !g_hostBox) {
         bool done = false;
         if (g_mode == kModeProgressBar) {
             done = std::chrono::steady_clock::now() - g_openedAt > std::chrono::seconds(30);
@@ -89,8 +92,9 @@ int Poll() {
 
 int MsgDialogResultStatus(int& buttonId) {
     std::lock_guard g(g_lock);
+    const int status = RefreshStatus();
     buttonId = g_buttonId;
-    return g_status;
+    return status;
 }
 }
 
@@ -115,7 +119,7 @@ int APS5_VABI sceMsgDialogTerminate(void) {
 int APS5_VABI sceMsgDialogOpen(const void* param) {
  if (param == nullptr) return kErrArgNull;
  std::unique_lock g(g_lock);
- if (g_status == kStatusRunning) return kErrInvalidState;
+ if (RefreshStatus() == kStatusRunning) return kErrInvalidState;
  const MsgDialog::ParsedParam parsed = MsgDialog::ParseParam(param);
  Inspect(parsed);
  const std::uint64_t session = ++g_generation;
@@ -154,8 +158,7 @@ int APS5_VABI sceMsgDialogUpdateStatus(void) {
 }
 int APS5_VABI sceMsgDialogClose(void) {
  std::lock_guard g(g_lock);
- if (g_status == kStatusRunning && g_presented) PollPresented();
- if (g_status != kStatusRunning) return kErrNotRunning;
+ if (RefreshStatus() != kStatusRunning) return kErrNotRunning;
  if (g_presented) {
   ModalDialogClose_nid_postfix(ModalDialogOwnerMsgDialog);
   if (PollPresented() == ModalDialogState::Answered) return kErrNotRunning;
