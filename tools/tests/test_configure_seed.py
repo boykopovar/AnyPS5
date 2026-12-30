@@ -451,6 +451,13 @@ class ConfigureSeedTests(ConfigureSeedProject):
 
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
+    def test_flag_with_value_round_trips(self):
+        cache = self.root / "flag.txt"
+        cache.write_text("//Test SUPPORTS_Wformat=2\nSUPPORTS_Wformat=2:INTERNAL=1\n", encoding="utf-8")
+        self.configure_cache_only("flag", "-C", str(self.seed(cache, "flag.cmake")))
+        seeded = self.root / "flag" / "CMakeCache.txt"
+        self.assertEqual(configure_seed.checks(seeded), {"SUPPORTS_Wformat=2": ("1", "Test SUPPORTS_Wformat=2")})
+
     def test_check_names_starting_with_hash_round_trip(self):
         cache = self.root / "hash-check.txt"
         cache.write_text("//Result of TRY_COMPILE\n#PROBE:INTERNAL=TRUE\n#PROBE:INTERNAL=ignored\n", encoding="utf-8")

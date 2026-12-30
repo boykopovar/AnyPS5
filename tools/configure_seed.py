@@ -41,6 +41,11 @@ def checks(cache, *, for_seed=True):
             match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)
             if match:
                 name, kind, value = match.groups()
+                if kind is None and doc and doc[0].startswith("//Test "):
+                    tested = doc[0].removeprefix("//Test ")
+                    prefix = f"{tested}:INTERNAL="
+                    if line.startswith(prefix):
+                        name, kind, value = tested, "INTERNAL", line[len(prefix):]
                 if kind == "INTERNAL" and doc and CHECK.match(doc[0]):
                     help_text = "".join("\n" + line[4:] if line.startswith("//\\n") else line[2:] for line in doc)
                     value = value.rstrip(" \t\r") or value

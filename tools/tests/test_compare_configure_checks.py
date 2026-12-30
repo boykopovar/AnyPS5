@@ -55,6 +55,19 @@ class Tests(unittest.TestCase):
             {"name": " PADDED", "value": "1", "help": "Test PADDED continuation"},
         ])
 
+    def test_compare_flag_with_value(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        checks = "//Test FLAG\nFLAG:INTERNAL=1\n//Test FLAG=2\nFLAG=2:INTERNAL="
+        baseline.write_text(checks + "1\n", encoding="utf-8")
+        candidate.write_text(checks + "\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FLAG=2",
+            "before": {"value": "1", "help": "Test FLAG=2"},
+            "after": {"value": "", "help": "Test FLAG=2"},
+        }])
+
     def test_untyped_assignments_replace_checks(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
         checks = '//Test A\nA:INTERNAL=1\n//Test B\n"B=C":INTERNAL=0\n'
