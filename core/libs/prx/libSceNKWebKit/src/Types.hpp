@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+struct CairoSurface;
+
 namespace NKWebKit {
 
 class BundleBackForwardList;
@@ -269,10 +271,19 @@ public:
 
 class Image final : public ObjectOf<ObjectType::Image> {
 public:
-    explicit Image(int width = 0, int height = 0) : width(width), height(height) {}
+    explicit Image(int width = 0, int height = 0, unsigned options = 0);
+    Image(CairoSurface* source, unsigned options);
+    ~Image() override;
+
+    bool HasSurface() const { return surface != nullptr; }
+    CairoSurface* CreateSurface() const;
 
     int width = 0;
     int height = 0;
+
+private:
+    bool reuseSurface;
+    CairoSurface* surface;
 };
 
 class BundleHitTestResult final : public ObjectOf<ObjectType::BundleHitTestResult> {

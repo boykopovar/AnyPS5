@@ -21,6 +21,25 @@ CairoSurface* Guest(cairo_surface_t* surface) {
     return reinterpret_cast<CairoSurface*>(surface);
 }
 
+using OwnedSurface = std::unique_ptr<cairo_surface_t, decltype(&aps5_cairo_surface_destroy)>;
+
+bool IsImage(cairo_surface_t* surface) {
+    return surface && aps5_cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS
+        && aps5_cairo_surface_get_type(surface) == CAIRO_SURFACE_TYPE_IMAGE;
+}
+
+OwnedSurface CreateArgb32(int width, int height) {
+    OwnedSurface image(nullptr, aps5_cairo_surface_destroy);
+    if (width <= 0 || height <= 0 || width > 32767 || height > 32767) return image;
+    image.reset(aps5_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height));
+    if (!IsImage(image.get())) image.reset();
+    return image;
+}
+
+void ReleaseBackingSurface(void* data) {
+    aps5_cairo_surface_destroy(static_cast<cairo_surface_t*>(data));
+}
+
 void DestroyUserData(void* opaque) {
     const std::unique_ptr<UserData> userData(static_cast<UserData*>(opaque));
     userData->destroy(userData->data);
@@ -84,6 +103,52 @@ CairoSurface* APS5_VABI cairo_surface_reference(CairoSurface* surface) {
 
 void APS5_VABI cairo_surface_destroy(CairoSurface* surface) {
     aps5_cairo_surface_destroy(Backend(surface));
+}
+
+CairoSurface* CairoCreateArgb32Surface_nid_no_patch(int width, int height) {
+    return Guest(CreateArgb32(width, height).release());
+}
+
+CairoSurface* CairoCopyImageSurface_nid_no_patch(CairoSurface* source, int* width, int* height) {
+    auto* input = Backend(source);
+    if (!width || !height || !IsImage(input)) return nullptr;
+    const int w = aps5_cairo_image_surface_get_width(input);
+    const int h = aps5_cairo_image_surface_get_height(input);
+    auto image = CreateArgb32(w, h);
+    if (!image) return nullptr;
+    std::unique_ptr<cairo_t, decltype(&aps5_cairo_destroy)> context(aps5_cairo_create(image.get()), aps5_cairo_destroy);
+    if (!context || aps5_cairo_status(context.get()) != CAIRO_STATUS_SUCCESS) return nullptr;
+    aps5_cairo_set_source_surface(context.get(), input, 0, 0);
+    aps5_cairo_set_operator(context.get(), CAIRO_OPERATOR_SOURCE);
+    aps5_cairo_rectangle(context.get(), 0, 0, w, h);
+    aps5_cairo_fill(context.get());
+    if (aps5_cairo_status(context.get()) != CAIRO_STATUS_SUCCESS) return nullptr;
+    context.reset();
+    aps5_cairo_surface_flush(image.get());
+    if (aps5_cairo_surface_status(image.get()) != CAIRO_STATUS_SUCCESS) return nullptr;
+    *width = w;
+    *height = h;
+    return Guest(image.release());
+}
+
+CairoSurface* CairoWrapImageSurface_nid_no_patch(CairoSurface* owner) {
+    auto* backing = Backend(owner);
+    if (!IsImage(backing)) return nullptr;
+    aps5_cairo_surface_flush(backing);
+    if (aps5_cairo_surface_status(backing) != CAIRO_STATUS_SUCCESS) return nullptr;
+    auto* data = aps5_cairo_image_surface_get_data(backing);
+    const int width = aps5_cairo_image_surface_get_width(backing);
+    const int height = aps5_cairo_image_surface_get_height(backing);
+    if (!data || width <= 0 || height <= 0) return nullptr;
+    OwnedSurface wrapper(aps5_cairo_image_surface_create_for_data(data, aps5_cairo_image_surface_get_format(backing),
+        width, height, aps5_cairo_image_surface_get_stride(backing)), aps5_cairo_surface_destroy);
+    if (!IsImage(wrapper.get())) return nullptr;
+    static cairo_user_data_key_t key{};
+    OwnedSurface retained(aps5_cairo_surface_reference(backing), aps5_cairo_surface_destroy);
+    if (aps5_cairo_surface_set_user_data(wrapper.get(), &key, retained.get(), ReleaseBackingSurface) != CAIRO_STATUS_SUCCESS)
+        return nullptr;
+    retained.release();
+    return Guest(wrapper.release());
 }
 
 CairoSurface* CairoSurfaceReference_nid_no_patch(CairoSurface* surface) {
