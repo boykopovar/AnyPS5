@@ -1027,6 +1027,7 @@ struct VulkanDevice::State {
     bool workgroupScopeFences = true;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool descriptorIndexing = false;
     bool storageBufferUpdateAfterBind = false;
     bool sampledImageUpdateAfterBind = false;
@@ -1099,6 +1100,7 @@ struct VulkanDevice::State {
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
     std::uint32_t queueFamily = 0;
+    bool queueTimestamps = false;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     std::uint32_t sparseIndex = 0;
     VkQueue sparseQueue = VK_NULL_HANDLE;
@@ -2185,6 +2187,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->workgroupScopeFences = WorkgroupScopeFenceUsable(driver.driverID);
         state->ldsLockFences = LdsLockFencesRequired(driver.driverID);
         state->deviceAtomicWorkgroupMemoryBarriers = DeviceAtomicWorkgroupMemoryBarriersRequired(driver.driverID, driver.driverInfo);
+        state->coherentLoopLoadBarriers = CoherentLoopLoadBarriersRequired(driver.driverID) && std::getenv("APS5_NO_COHERENT_LOOP_LOAD_BARRIERS") == nullptr;
     }
     {
         const auto driverText = state->driverInfo.empty() ? std::to_string(state->properties.driverVersion) : state->driverInfo;
@@ -3310,7 +3313,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
             return;
         }
-        state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, true, state->warm == CompileOnly::Warm::DryRun);
+        state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, true, state->warm == CompileOnly::Warm::DryRun, state->maintenance8);
         state->descriptorCache = std::make_unique<Graphics::DescriptorCache>(graphicsContext());
         state->CreateWorkgroupMemoryLayout();
         state->context = buildContext();
@@ -3341,6 +3344,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, family, 0, &state->queue);
     state->queueFamily = family;
+    state->queueTimestamps = queues.at(family).timestampValidBits != 0u;
+    if (!state->queueTimestamps) APS5_LOG_OUT("Queue family %u has no timestamps, GPU times are not measured", family);
     if (plan.present && std::getenv("APS5_NO_PRESENT_QUEUE") == nullptr) {
         state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, family, plan.presentIndex, &state->presentQueue);
         APS5_LOG_OUT("Presentation queue family=%u index=%u", family, plan.presentIndex);
@@ -3495,7 +3500,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         std::memset(words.data(), 0, words.size());
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
-    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
+    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache, false, state->maintenance8);
     static std::once_flag bootFeatures;
     std::call_once(bootFeatures, [] {
         try {
@@ -4542,12 +4547,17 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
     return state->recorder && (state->recorder->PendingWriteOverlaps(address, bytes) || state->recorder->PendingLabelIn(address, bytes));
 }
 
-bool VulkanDevice::CpuReadSettled(std::uint64_t address, std::size_t bytes) const {
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
-    if (Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(range) || state->CopiedWriterOverlaps(address, bytes)) return false;
-    if (!state->recorder) return true;
-    const auto& recorder = *state->recorder;
-    return recorder.PendingWriteSettled(address, bytes) && !recorder.PendingLabelIn(address, bytes) && !recorder.QueuedStoreOverlaps(address, bytes);
+bool VulkanDevice::CpuReadSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+    if (std::ranges::any_of(ranges, [](const auto& range) { return Graphics::Recorder::SnapshotWriteOverlaps(range.first, static_cast<std::size_t>(range.second - range.first)); })) return false;
+    if (Graphics::StorageTexture::AnyPendingOverlaps(ranges) || Graphics::AnyShadowedOverlaps(ranges)) return false;
+    return std::ranges::all_of(ranges, [&](const auto& range) {
+        const auto address = range.first;
+        const auto bytes = static_cast<std::size_t>(range.second - range.first);
+        if (state->CopiedWriterOverlaps(address, bytes)) return false;
+        if (!state->recorder) return true;
+        const auto& recorder = *state->recorder;
+        return recorder.PendingWriteSettled(address, bytes) && !recorder.PendingLabelIn(address, bytes) && !recorder.QueuedStoreOverlaps(address, bytes);
+    });
 }
 
 int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst, LabelWriteKind kind) {
@@ -5933,7 +5943,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     check(state->DeviceFunction<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer");
     APS5_LOG_OUT_DEBUG("Presentation command buffer begin commands=%p image=%p", reinterpret_cast<void*>(commands), reinterpret_cast<void*>(state->images[index]));
     using CommandClass = Graphics::Recorder::CommandClass;
-    slot.blitTimed = Graphics::Recorder::ClassTimingSampled();
+    slot.blitTimed = state->queueTimestamps && Graphics::Recorder::ClassTimingSampled();
     Graphics::Recorder::CountPresent();
     if (slot.blitTimed) {
         if (slot.queries == VK_NULL_HANDLE) {
@@ -6498,6 +6508,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.deviceScopeLdsMemoryBarriers = !state->workgroupScopeFences;
     target.ldsLockFences = state->ldsLockFences;
     target.deviceAtomicWorkgroupMemoryBarriers = state->deviceAtomicWorkgroupMemoryBarriers;
+    target.coherentLoopLoadBarriers = state->coherentLoopLoadBarriers;
     target.meshWindowBuffer = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_WINDOW_BUFFER") == nullptr;
     target.meshInlineFunctions = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_INLINE_FUNCTIONS") == nullptr;
     target.spannedShuffleThroughMemory = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_SPANNED_SHUFFLE_EXCHANGE") == nullptr;
@@ -6508,7 +6519,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.laneReadShuffle = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_LANE_READ_SHUFFLE") == nullptr;
 #endif
     target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
-    target.inlineNanRepairs = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
+    target.inlineNanRepairs = (state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY || state->driverId == VK_DRIVER_ID_AMD_PROPRIETARY) && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
     target.sharedInt64Atomics = state->sharedInt64Atomics;
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
@@ -6707,9 +6718,11 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sparseResidencyBuffer = state->sparseResidencyBuffer;
     context.sparseResidencyAliased = state->sparseResidencyAliased;
     context.sparseResidencyImage2D = state->sparseResidencyImage2D;
+    context.residencyNonResidentStrict = state->properties.sparseProperties.residencyNonResidentStrict == VK_TRUE;
     context.sparseImageFormatProperties = state->sparseResidencyImage2D ? state->InstanceFunction<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>("vkGetPhysicalDeviceSparseImageFormatProperties") : nullptr;
     context.depthClipEnable = state->depthClipEnable;
     context.queueFamily = state->queueFamily;
+    context.queueTimestamps = state->queueTimestamps;
     context.sparseFamily = state->sparseFamily;
     context.sparseQueue = state->sparseQueue;
     context.sparseQueueMutex = &state->sparseQueueMutex;
@@ -7881,6 +7894,10 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     };
     if (recorder.HasQueuedKeyStores() && (resources.HoldsLease() || recorder.AnyQueuedKeyStore(touches))) recorder.FlushKeyStores();
     if (recorder.HasQueuedStores() && (resources.HoldsLease() || recorder.AnyQueuedStore(touches))) recorder.FlushStores();
+    if (Graphics::ResidentOwedAny()) {
+        if (argumentImport != nullptr) Graphics::LandResidentOwed(recorder, arguments, 12, Graphics::ResidentOwed::Landing::Dispatch);
+        static_cast<void>(Graphics::LandResidentOwedTouching(recorder, touches, resources.HoldsLease() || resources.UsesAddressTable(), resources.ResidentOwnerKeys(), Graphics::ResidentOwed::Landing::Dispatch));
+    }
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
     resources.RequireGuestBuffers();
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
@@ -7984,7 +8001,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const auto images = resources.StorageImages();
         auto writes = resources.GpuWrites();
         resources.PartialDwordStores(writes);
-        recorder.NoteAccess(CommandClass::DispatchLeading, Graphics::Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.HoldsLease()});
+        const auto own = resources.ResidentOwnerKeys();
+        recorder.NoteAccess(CommandClass::DispatchLeading, Graphics::Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.HoldsLease(), own});
     }
     if (argumentImport != nullptr) {
         const auto timing = recorder.BeginGpuTiming(CommandClass::IndirectArguments);

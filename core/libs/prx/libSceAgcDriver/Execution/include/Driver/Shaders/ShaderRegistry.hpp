@@ -160,6 +160,7 @@ struct PreparedShaderState {
         std::shared_ptr<const ShaderRecompiler::LinkedCalls> linked;
         std::vector<std::uint32_t> tableUserData;
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
+        std::vector<std::weak_ptr<const ShaderRecompiler::SrtGuestWords>> keptDependencies;
 
         void AppendRegions(std::vector<ShaderRecompiler::MemoryRegion>& regions) const;
         void VouchRegions(std::span<const ShaderRecompiler::MemoryRegion> regions, std::vector<VouchedRegions>& vouched) const;

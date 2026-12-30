@@ -22,6 +22,7 @@
 #include <fstream>
 #endif
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
@@ -30,7 +31,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <exception>
 #include <string>
 #include <vector>
 
@@ -359,13 +359,22 @@ static std::vector<HostInterfaceAddress> HostSnapshot() {
     return entries;
 }
 
+static std::string AbsentName(const std::vector<std::string>& names, const std::string& prefix, const std::string& suffix) {
+    for (unsigned number = 0;; ++number) {
+        const std::string name = prefix + std::to_string(number) + suffix;
+        if (std::find(names.begin(), names.end(), name.substr(0, 15)) == names.end()) return name;
+    }
+}
+
 static bool CheckNames() {
     GuestInterfaceAddress* list = nullptr;
     Require(getifaddrs_nid_postfix(&list) == 0);
     std::size_t links = 0;
     std::uint32_t largest = 0;
     bool resolved = true;
+    std::vector<std::string> names;
     for (auto* item = list; item; item = item->next) {
+        names.emplace_back(item->name);
         const auto* address = static_cast<const std::uint8_t*>(item->address);
         if (address[1] != 18) continue;
         ++links;
@@ -397,9 +406,9 @@ static bool CheckNames() {
         Require(if_indextoname_nid_postfix(index, untouched.data()) == nullptr);
         Require(*__error_nid_postfix() == 6 && std::count(untouched.begin(), untouched.end(), '#') == 16);
     }
-    for (const char* name : {"", "no-such-link", "a-name-longer-than-any-interface-name"}) {
+    for (const std::string& name : {std::string(), AbsentName(names, "none-", ""), AbsentName(names, "none-", "-longer-than-any-interface-name")}) {
         *__error_nid_postfix() = 0;
-        Require(if_nametoindex_nid_postfix(name) == 0 && *__error_nid_postfix() == 6);
+        Require(if_nametoindex_nid_postfix(name.c_str()) == 0 && *__error_nid_postfix() == 6);
     }
     return resolved;
 }
@@ -422,7 +431,7 @@ static void RequireFault(TAction action) {
     bool faulted = false;
     try {
         action();
-    } catch (const std::exception&) {
+    } catch (const GuestFaultError&) {
         faulted = true;
     }
     Require(faulted);

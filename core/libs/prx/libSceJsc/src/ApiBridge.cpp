@@ -2,6 +2,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <stdexcept>
 
 namespace {
@@ -60,7 +61,13 @@ void APS5_VABI _ZN3WTF11writeIndentERNS_10TextStreamEi(Jsc::WtfAbi::TextStream* 
 
 Jsc::WtfAbi::TextStream* APS5_VABI _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(Jsc::WtfAbi::TextStream* self, const Jsc::WtfAbi::FormatNumberRespectingIntegers* number) {
     if (!self || !number) throw std::invalid_argument(__func__);
-    Bridged(&Jsc::ApiBridge::appendNumberRespectingIntegers, __func__)(self, number->value);
+    const auto append = Bridged(&Jsc::ApiBridge::appendNumberRespectingIntegers, __func__);
+    Jsc::WtfAbi::FormatNumberRespectingIntegers copied{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&copied, number, sizeof(copied));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(__func__);
+    append(self, copied.value);
     return self;
 }
 
