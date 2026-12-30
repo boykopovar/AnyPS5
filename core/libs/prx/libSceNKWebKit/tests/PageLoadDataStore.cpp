@@ -235,6 +235,26 @@ void TestCookiesOfProgram() {
     Forget(WKWebsiteDataStoreGetDefaultDataStore());
 }
 
+void TestMaximumAge() {
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    StoreScene scene(context, priv.Get());
+    Require(scene.CookiesFor("a.html") == "-");
+    const std::string past = "; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+    struct Row {
+        std::string attributes;
+        bool isSent;
+    };
+    for (const auto& [attributes, isSent] : {Row{"Max-Age=3000abc" + past, true}, Row{"Max-Age= 3000 " + past, true}, Row{"Max-Age=+3000" + past, true}, Row{"Max-Age=3000.9" + past, true}, Row{"Max-Age=-1x", false}, Row{"Max-Age=0x10", false},
+             Row{"Max-Age=", true}, Row{"Max-Age=" + past, false}, Row{"Max-Age=abc" + past, false}, Row{"Max-Age=+-5", true}, Row{"Max-Age=9223372036854775807", false}, Row{"Max-Age=9300000000000000", false}, Row{"Max-Age=9200000000000000", true}, Row{"Max-Age=9223372036854775808", true},
+             Row{"Max-Age=9223372036854775808" + past, false}, Row{"Max-Age=-1x; Max-Age=", !IsOld()}}) {
+        Put(priv, "http://127.0.0.1/", "a=1; " + attributes);
+        RunUntilIdle();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        RequireText(attributes + " " + scene.CookiesFor("a.html"), attributes + (isSent ? " a=1" : " -"));
+        Forget(priv.Get());
+    }
+}
+
 std::string Base64Of(std::string_view text) {
     constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string encoded;
@@ -577,5 +597,5 @@ void TestFreesOnMainThread() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "far.invalid=127.0.0.1,proxy.invalid=127.0.0.1");
-    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
+    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
 }

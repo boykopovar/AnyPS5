@@ -93,10 +93,14 @@ double SecondsNow() {
 std::optional<std::int64_t> SecondsOf(std::string_view text) {
     if (text.starts_with('+') && !text.starts_with("+-")) text.remove_prefix(1);
     std::int64_t seconds = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), seconds);
-    if (error != std::errc()) return std::nullopt;
-    if (ProgramWebKitVersion() == WebKitVersion::V610 && end != text.data() + text.size()) return std::nullopt;
+    if (std::from_chars(text.data(), text.data() + text.size(), seconds).ec != std::errc()) return std::nullopt;
     return seconds;
+}
+
+double ExpiryAfter(std::int64_t seconds) {
+    constexpr double limit = 0x1p63;
+    const double milliseconds = (SecondsNow() + static_cast<double>(seconds)) * 1000;
+    return milliseconds < limit ? milliseconds : -limit;
 }
 
 void SetExpiry(Cookie& cookie, std::optional<double> milliseconds) {
@@ -122,7 +126,7 @@ void ReadAttribute(std::string_view attribute, bool& hasMaximumAge, Cookie& cook
         if (!value.empty()) cookie.domain = StringOf(DomainOf(value));
     } else if (EqualsIgnoringAsciiCase(name, "max-age")) {
         const auto seconds = SecondsOf(value);
-        SetExpiry(cookie, seconds ? std::optional((SecondsNow() + static_cast<double>(*seconds)) * 1000) : std::nullopt);
+        SetExpiry(cookie, seconds ? std::optional(ExpiryAfter(*seconds)) : std::nullopt);
         if (seconds) hasMaximumAge = true;
     } else if (EqualsIgnoringAsciiCase(name, "expires")) {
         if (hasMaximumAge) return;
