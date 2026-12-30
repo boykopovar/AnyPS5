@@ -1687,6 +1687,10 @@ void TestControlAt9(std::uint32_t context) {
     RunControl(context, instance, CONTROL_INITIALIZE, &start, sizeof(start), result);
     Require(result[0] == 4);
 
+    result[0] = -1;
+    RunControl(context, instance, CONTROL_INITIALIZE, start.config, sizeof(start) - sizeof(start.gapless), result);
+    Require(result[0] == 0);
+
     std::int32_t gaplessResult[2] = {-1, -1};
     GaplessSideband update{-1, -1, 0, 0, 0xffff};
     Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
