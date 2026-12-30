@@ -4,9 +4,16 @@
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <compare>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include "prx/libkernel/File/include/WindowsFileTime.hpp"
@@ -167,7 +174,10 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
     return StatAt(p, st, AT_SYMLINK_NOFOLLOW);
 }
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
 using NativeStat = struct stat;
 static int DoStat(const std::filesystem::path& p, NativeStat* st) {
     return ::stat(p.c_str(), st);
@@ -251,6 +261,82 @@ static void CopyNativeStat(const NativeStat& st, FileStat* sb) {
     if ((sb->st_mode & TypeMask) == DirectoryType || (sb->st_mode & TypeMask) == RegularType) sb->st_blksize = File::GuestFilesystemBlockSize;
 }
 
+#ifndef __APPLE__
+namespace {
+
+constexpr std::uint16_t FileTypeMask = 0170000;
+constexpr std::uint16_t SymbolicLinkType = 0120000;
+
+struct LinkIdentity {
+    std::uint64_t device;
+    std::uint64_t file;
+    std::int64_t createdSeconds;
+    std::int64_t createdNanoseconds;
+    auto operator<=>(const LinkIdentity&) const = default;
+};
+
+struct LinkMode {
+    std::uint16_t permissions;
+    KernelTimespec changed;
+};
+
+struct LinkModes {
+    std::shared_mutex mutex;
+    std::map<LinkIdentity, LinkMode> modes;
+    std::atomic<bool> used{false};
+};
+
+LinkModes& ChangedLinks() {
+    static auto& links = *new LinkModes;
+    return links;
+}
+
+bool IdentifyLink(const std::filesystem::path& path, const NativeStat& st, LinkIdentity& identity) {
+#ifdef _WIN32
+    static_cast<void>(path);
+    if (!st.hasIdentity) {
+        errno = EIO;
+        return false;
+    }
+    identity = {st.identity.dwVolumeSerialNumber, (static_cast<std::uint64_t>(st.identity.nFileIndexHigh) << 32) | st.identity.nFileIndexLow, 0, 0};
+#else
+    identity = {st.st_dev, st.st_ino, st.st_mtim.tv_sec, st.st_mtim.tv_nsec};
+#ifdef STATX_BTIME
+    struct statx link{};
+    if (::statx(AT_FDCWD, path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_INO | STATX_BTIME, &link) != 0) return errno == ENOSYS;
+    if (link.stx_ino != st.st_ino || makedev(link.stx_dev_major, link.stx_dev_minor) != st.st_dev) {
+        errno = ENOENT;
+        return false;
+    }
+    if ((link.stx_mask & STATX_BTIME) != 0) {
+        identity.createdSeconds = link.stx_btime.tv_sec;
+        identity.createdNanoseconds = link.stx_btime.tv_nsec;
+    }
+#else
+    static_cast<void>(path);
+#endif
+#endif
+    return true;
+}
+
+void ApplyLinkMode(const std::filesystem::path& path, const NativeStat& st, FileStat* sb) {
+    if ((sb->st_mode & FileTypeMask) != SymbolicLinkType) return;
+    const int savedErrno = errno;
+    LinkIdentity identity{};
+    const bool identified = IdentifyLink(path, st, identity);
+    errno = savedErrno;
+    if (!identified) return;
+    const auto& links = ChangedLinks();
+    const auto found = links.modes.find(identity);
+    if (found == links.modes.end()) return;
+    const auto& changed = found->second.changed;
+    sb->st_mode = static_cast<std::uint16_t>(SymbolicLinkType | found->second.permissions);
+    if (std::pair(sb->st_ctim.tv_sec, sb->st_ctim.tv_nsec) < std::pair(changed.tv_sec, changed.tv_nsec)) sb->st_ctim = changed;
+}
+
+}
+#endif
+
 namespace File {
 
 void FillFileStat(const std::filesystem::path& nativePath, FileStat* sb) {
@@ -291,11 +377,71 @@ bool FillFileStatFromDescriptor(int fd, FileStat* sb) {
 }
 
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
+#ifndef __APPLE__
+    auto& links = ChangedLinks();
+    std::shared_lock lock(links.mutex, std::defer_lock);
+    if (links.used.load(std::memory_order_acquire)) lock.lock();
+#endif
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
     CopyNativeStat(st, sb);
+#ifndef __APPLE__
+    if (lock) ApplyLinkMode(nativePath, st, sb);
+#endif
     return true;
 }
+
+#ifndef __APPLE__
+bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode) {
+    auto& links = ChangedLinks();
+    const std::lock_guard lock(links.mutex);
+    NativeStat st{};
+    if (DoLstat(nativePath, &st) != 0) return false;
+    if ((st.st_mode & FileTypeMask) != SymbolicLinkType) {
+        errno = ENOENT;
+        return false;
+    }
+#ifndef _WIN32
+    if (const auto user = ::geteuid(); user != 0 && user != st.st_uid) {
+        errno = EPERM;
+        return false;
+    }
+#endif
+    LinkIdentity identity{};
+    if (!IdentifyLink(nativePath, st, identity)) return false;
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    links.modes.insert_or_assign(identity, LinkMode{mode, {now / 1000000000, now % 1000000000}});
+    links.used.store(true, std::memory_order_release);
+    return true;
+}
+
+#ifndef _WIN32
+int KeepLinkMode(const std::filesystem::path& nativePath, const std::function<int()>& change) {
+    auto& links = ChangedLinks();
+    const std::lock_guard lock(links.mutex);
+    if (links.modes.empty()) return change();
+    NativeStat before{};
+    LinkIdentity previous{};
+    const bool identified = DoLstat(nativePath, &before) == 0 && (before.st_mode & FileTypeMask) == SymbolicLinkType &&
+        IdentifyLink(nativePath, before, previous);
+    const int result = change();
+    if (result != 0 || !identified) return result;
+    const int savedErrno = errno;
+    NativeStat after{};
+    LinkIdentity current{};
+    if (DoLstat(nativePath, &after) == 0 && after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
+        IdentifyLink(nativePath, after, current) && current != previous) {
+        links.modes.erase(current);
+        if (auto entry = links.modes.extract(previous)) {
+            entry.key() = current;
+            links.modes.insert(std::move(entry));
+        }
+    }
+    errno = savedErrno;
+    return result;
+}
+#endif
+#endif
 
 bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity) {
     NativeStat st{};
