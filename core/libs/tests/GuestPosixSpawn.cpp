@@ -612,6 +612,25 @@ static void CheckRelativeProgramPaths() {
     spawn("child.bin", "child-exit-42", false);
     spawn("./child.bin", "child-exit-42", false);
     spawn("eboot.bin", "child-exit-42", false);
+    const auto dottedProgram = [](std::size_t count) {
+        std::string path;
+        for (std::size_t index = 0; index < count; ++index) path += "./";
+        return path + "eboot.bin";
+    };
+    const std::string withinPathLimit = dottedProgram(505);
+    Check(withinPathLimit.size() == 1019);
+    spawn(withinPathLimit.c_str(), "child-exit-42", false);
+    const std::string beyondPathLimit = dottedProgram(508);
+    Check(beyondPathLimit.size() == 1025);
+    {
+        char* arguments[] = {const_cast<char*>(beyondPathLimit.c_str()), nullptr};
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t processId = Sentinel;
+        const int result = posix_spawn_nid_postfix(&processId, beyondPathLimit.c_str(), nullptr, nullptr, arguments, nullptr);
+        if (result != 63) std::fprintf(stderr, "Spawn path with %d bytes: expected 63, observed %d\n", static_cast<int>(beyondPathLimit.size()), result);
+        Check(result == 63);
+        Check(processId == Sentinel);
+    }
     for (const char* rejected : {"/app0/child.bin/", "/app0/child.bin/.", "child.bin/", "child.bin/."}) {
         char* arguments[] = {const_cast<char*>(rejected), nullptr};
         constexpr std::int32_t Sentinel = -12345;

@@ -155,16 +155,20 @@ std::string GuestNormalizedPath(std::string path) {
 int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
     if (name.empty()) return NoSuchFile;
     const std::string cwd = GuestCurrentDirectory();
-    const auto absolutePath = [&cwd](std::string candidate) -> std::string {
-        for (char& character : candidate) if (character == '\\') character = '/';
-        if (!candidate.empty() && candidate.front() == '/') return candidate;
-        if (cwd.empty()) return {};
-        return cwd + '/' + candidate;
+    struct Candidate {
+        std::string path;
+        std::size_t baseLength = 0;
     };
-    const auto inspect = [&found](const std::string& candidate, bool& inaccessible) -> int {
-        if (candidate.empty()) return NoSuchFile;
+    const auto absolutePath = [&cwd](std::string candidate) -> Candidate {
+        for (char& character : candidate) if (character == '\\') character = '/';
+        if (!candidate.empty() && candidate.front() == '/') return {std::move(candidate), 0};
+        if (cwd.empty()) return {};
+        return {cwd + '/' + candidate, cwd.size() + 1};
+    };
+    const auto inspect = [&found](const Candidate& candidate, bool& inaccessible) -> int {
+        if (candidate.path.empty()) return NoSuchFile;
         std::filesystem::path native;
-        const int resolved = ResolvePathError_nid_no_patch(candidate.c_str(), native);
+        const int resolved = ResolvePathError_nid_no_patch(candidate.path.c_str(), native, false, false, candidate.baseLength);
         if (resolved != 0) return resolved;
         std::error_code error;
         const auto status = std::filesystem::status(native, error);
@@ -178,7 +182,7 @@ int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
             inaccessible = true;
             return PermissionDenied;
         }
-        found = candidate;
+        found = candidate.path;
         return 0;
     };
     if (!searchesPath || name.find_first_of("/\\") != std::string_view::npos) {
@@ -191,7 +195,7 @@ int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
     while (true) {
         const auto separator = directories.find(':');
         const auto directory = directories.substr(0, separator);
-        const std::string candidate = absolutePath((directory.empty() ? std::string(".") : std::string(directory)) + '/' + std::string(name));
+        const auto candidate = absolutePath((directory.empty() ? std::string(".") : std::string(directory)) + '/' + std::string(name));
         if (inspect(candidate, inaccessible) == 0) return 0;
         if (separator == std::string_view::npos) return inaccessible ? PermissionDenied : NoSuchFile;
         directories.remove_prefix(separator + 1);
