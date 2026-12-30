@@ -14,12 +14,13 @@ if(NOT curlMbedDefinitions)
     set(curlMbedDefinitions "")
 endif()
 get_target_property(curlNgBinaryDir nghttp2_static BINARY_DIR)
-set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\n")
+set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/FileBackend.cmake]=])\n")
 if(DEFINED CMAKE_C_COMPILER_LAUNCHER)
     file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake
         CONTENT "set(CMAKE_C_COMPILER_LAUNCHER [=[@CMAKE_C_COMPILER_LAUNCHER@]=])\n" @ONLY)
     string(APPEND curlProjectSetup "include([=[${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake]=])\n")
 endif()
+string(APPEND curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/TlsBackend.cmake]=])\n")
 set(curlEnvironmentDefinitions "")
 if(NOT WIN32)
     set(curlEnvironmentDefinitions "add_compile_definitions(getenv=CurlGuestGetenv_nid_no_patch)\n")
@@ -86,10 +87,13 @@ ExternalProject_Add(anyps5_curl_build
     DEPENDS mbedtls mbedx509 mbedcrypto nghttp2_static
     EXCLUDE_FROM_ALL TRUE
 )
+add_library(anyps5_curl_tls STATIC EXCLUDE_FROM_ALL src/CurlTls.cpp)
+set_target_properties(anyps5_curl_tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(anyps5_curl_tls PUBLIC mbedtls)
 add_library(anyps5_curl_backend STATIC IMPORTED)
 set_target_properties(anyps5_curl_backend PROPERTIES
     IMPORTED_LOCATION ${curlBackendArchive}
-    INTERFACE_LINK_LIBRARIES "mbedtls;mbedx509;mbedcrypto;nghttp2_static;${CMAKE_DL_LIBS}"
+    INTERFACE_LINK_LIBRARIES "anyps5_curl_tls;mbedtls;mbedx509;mbedcrypto;nghttp2_static;${CMAKE_DL_LIBS}"
 )
 add_dependencies(anyps5_curl_backend anyps5_curl_build)
 if(WIN32)
@@ -102,6 +106,7 @@ endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
+    src/CurlFiles.cpp
     src/CurlFormat.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
@@ -140,7 +145,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
     endif()
 
-    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets Format)
+    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets Format FormatStreams Https)
     foreach(test_topic IN LISTS curlTestTopics)
         set(test_name guest_curl_${test_topic}_tests)
         string(TOLOWER "${test_topic}" test_slug)
@@ -150,8 +155,20 @@ if(BUILD_TESTING)
         if(test_topic MATCHES "^(Transfers|MimeCallback)$")
             target_link_libraries(${test_name} PRIVATE anyps5_curl_backend)
         endif()
+        if(test_topic STREQUAL "MimeCallback")
+            target_link_libraries(${test_name} PRIVATE zarchive)
+        endif()
+        if(test_topic STREQUAL "Transfers" AND WIN32)
+            target_sources(${test_name} PRIVATE src/CurlFiles.cpp)
+        endif()
         if(test_topic STREQUAL "Sockets" AND WIN32)
             target_link_libraries(${test_name} PRIVATE ws2_32)
+        endif()
+        if(test_topic STREQUAL "Https")
+            target_link_libraries(${test_name} PRIVATE anyps5_curl_tls mbedtls mbedx509 mbedcrypto)
+            if(WIN32)
+                target_link_libraries(${test_name} PRIVATE bcrypt ws2_32)
+            endif()
         endif()
         configure_windows_unwind(${test_name})
         add_test(NAME guest_curl_${test_slug} COMMAND ${test_name})

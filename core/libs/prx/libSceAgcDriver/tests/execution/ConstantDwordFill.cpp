@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,7 @@ alignas(256) constexpr std::array<std::uint32_t, 6> MinusOneCode{0xd7460000u, 0x
 alignas(256) constexpr std::array<std::uint32_t, 6> MinusSixteenCode{0xd7460000u, 0x04010c04u, 0x7e0202d0u, 0xe0102000u, 0x80000100u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 6> FloatHalfCode{0xd7460000u, 0x04010c04u, 0x7e0202f0u, 0xe0102000u, 0x80000100u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 6> VgprCode{0xd7460000u, 0x04010c04u, 0x7e020300u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 9> PatternCode{0xd7460004u, 0x04010c08u, 0x7e000204u, 0x7e020205u, 0x7e040206u, 0x7e060207u, 0xe01c2000u, 0x80000004u, 0xbf810000u};
 constexpr std::uint32_t Untouched = 0xcafebabeu;
 alignas(256) std::array<std::uint32_t, 1028> Output{};
 
@@ -140,6 +142,29 @@ void ExecuteTests() {
     }
 }
 
+void PatternFillTests() {
+    constexpr std::array<std::uint32_t, 4> pattern{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+    for (const std::uint32_t offset : {0u, 1u}) {
+        const auto name = "16-byte pattern fill at base + " + std::to_string(offset * 4u);
+        Output.fill(Untouched);
+        auto data = UserData(Output.data() + offset, 64, 16, 0x0004bfacu);
+        data.insert(data.end(), pattern.begin(), pattern.end());
+        const auto words = Commands(PatternCode, data, 1, false, 0);
+        Packet packet{const_cast<std::uint32_t*>(words.data()), static_cast<std::uint32_t>(words.size()), 0, {}};
+        try {
+            AgcDriver::Submit(&packet, 0);
+            AgcDriverWaitIdle_nid_postfix();
+        } catch (const std::exception& error) {
+            throw std::runtime_error(name + " threw instead of running: " + error.what());
+        }
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output.data()), sizeof(Output));
+        for (std::uint32_t i = 0; i < Output.size(); ++i) {
+            const auto expected = i >= offset && i < offset + 256u ? pattern[(i - offset) % 4u] : Untouched;
+            Require(Output[i] == expected, name + " mismatch at " + std::to_string(i) + ": got " + std::to_string(Output[i]) + ", expected " + std::to_string(expected));
+        }
+    }
+}
+
 }
 
 int main() {
@@ -150,6 +175,7 @@ int main() {
             if (!device) return VulkanTestSkipped;
         }
         ExecuteTests();
+        PatternFillTests();
         AgcDriverShutdown_nid_postfix();
         std::puts("constant dword fill tests passed");
         return 0;

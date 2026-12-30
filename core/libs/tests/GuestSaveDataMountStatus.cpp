@@ -60,6 +60,18 @@ bool PrepareThrows(const SaveDataMountPoint* point, const SaveDataPrepareParam& 
     return false;
 }
 
+bool CommitThrows(std::int32_t resource, std::uint32_t mode, int* result) {
+    SaveDataCommitParam commit{};
+    commit.resource = resource;
+    commit.commit_mode = mode;
+    try {
+        *result = sceSaveDataCommit(&commit);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
 bool Umount2Throws(std::uint32_t mode, const SaveDataMountPoint* point) {
     try {
         static_cast<void>(sceSaveDataUmount2(mode, point));
@@ -477,6 +489,61 @@ void CheckExplicitBackup() {
     restore.dir_name = &name;
     Check(sceSaveDataRestoreBackupData(&restore) == 0, "the explicit backup can be restored");
     Check(Snapshot(live) == original, "restoring the explicit backup restores the original files and metadata");
+}
+
+void CheckPlayerSlots() {
+    constexpr int first = 0x10000000;
+    constexpr int second = first + 1;
+    SceSaveDataDirName name{"shared-slot"};
+    const auto search = [&](int user, const char* expected) {
+        SaveDataDirNameSearchCond cond{};
+        cond.user_id = user;
+        cond.dir_name = &name;
+        SceSaveDataDirName found{};
+        SaveDataParam param{};
+        SaveDataDirNameSearchResult result{};
+        result.dir_names = &found;
+        result.dir_names_num = 1;
+        result.params = &param;
+        Check(sceSaveDataDirNameSearch(&cond, &result) == 0, "search a player's slots");
+        if (!expected) Check(result.hit_num == 0, "the other player's slot is absent");
+        else Check(result.hit_num == 1 && result.set_num == 1 && std::strcmp(found.data, name.data) == 0 &&
+                   std::strcmp(param.title, expected) == 0, "each player sees their own slot and metadata");
+    };
+    for (int user : {first, second}) {
+        search(user, nullptr);
+        SaveDataMount3 mount{};
+        mount.user_id = user;
+        mount.dir_name = &name;
+        mount.mount_mode = MountReadWrite | MountCreate2;
+        mount.blocks = 96;
+        SaveDataMountResult result{};
+        if (sceSaveDataMount3(&mount, &result) != 0) {
+            Check(false, "create a player slot");
+            return;
+        }
+        Check(result.mount_status == 1, "same slot name starts a new save for each player");
+        const char* title = user == first ? "one" : "two";
+        Check(sceSaveDataSetParam(&result.mount_point, 1, title, 4) == 0, "write player metadata");
+        Check(sceSaveDataUmountWithBackup(&result.mount_point) == 0, "back up the player's slot");
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.error_code == 0 && event.user_id == user &&
+              std::strcmp(event.dir_name.data, name.data) == 0, "the backup event keeps the original slot name");
+    }
+    search(first, "one");
+    search(second, "two");
+    SaveDataDelete del{};
+    del.user_id = second;
+    del.dir_name = &name;
+    Check(sceSaveDataDelete(&del) == 0, "delete the second player's slot");
+    search(second, nullptr);
+    SaveDataRestoreBackupData restore{};
+    restore.user_id = first;
+    restore.dir_name = &name;
+    Check(sceSaveDataRestoreBackupData(&restore) == 0, "the first player's backup survives");
+    search(first, "one");
+    del.user_id = first;
+    Check(sceSaveDataDelete(&del) == 0, "remove the first player's slot");
 }
 
 void CheckBackups() {
@@ -1111,6 +1178,84 @@ void CheckTransactionPerFile() {
     }
 }
 
+void CheckCommitBackup() {
+    const std::array<std::string, 2> saves{"commit_backup_a", "commit_backup_b"};
+    std::array<SaveDataMountResult, 2> mounted{};
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    for (std::size_t i = 0; i < saves.size(); ++i) {
+        SceSaveDataDirName name{};
+        std::memcpy(name.data, saves[i].c_str(), saves[i].size() + 1);
+        Check(MountSave(&name, MountReadWrite | MountCreate2, &mounted[i]), saves[i] + " mounts");
+        SaveDataParam metadata{};
+        std::memcpy(metadata.title, saves[i].c_str(), saves[i].size() + 1);
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, saves[i] + " stores its metadata");
+        Check(sceSaveDataPrepare(&mounted[i].mount_point, &prepare) == 0, saves[i] + " is prepared");
+    }
+    const auto write = [&](const std::string& body) {
+        for (const auto& mount : mounted) WriteText(ResolveDiskPath_nid_no_patch(mount.mount_point.data) / "data.bin", body);
+    };
+    const auto live = [&](std::size_t i) { return ReadText(std::filesystem::path("_sd") / saves[i] / "data.bin"); };
+    const auto backup = [&](std::size_t i) { return ReadText(std::filesystem::path("_sd_backup") / saves[i] / "save" / "data.bin"); };
+    const auto noEvent = [&](const std::string& what) {
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, what + " posts no further event");
+    };
+    const auto events = [&](int error, const std::string& what) {
+        for (const auto& save : saves) {
+            SaveDataEvent event{};
+            Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4, what + " posts a commit backup event for " + save);
+            Check(event.error_code == error && event.user_id == 7, what + " reports the result and the user of " + save);
+            Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0 && event.dir_name.data == save, what + " names " + save);
+        }
+        noEvent(what);
+    };
+    int result = -1;
+
+    write("first");
+    Check(!CommitThrows(prepare.resource, 0, &result) && result == 0, "commit mode 0 succeeds");
+    Check(live(0) == "first" && live(1) == "first", "commit mode 0 publishes both saves");
+    Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "commit mode 0 makes no backup");
+    noEvent("commit mode 0");
+
+    write("second");
+    for (const std::uint32_t mode : {2u, 3u, 4u, 0x10000u, 0x80000001u}) {
+        Check(CommitThrows(prepare.resource, mode, &result), "commit throws on unknown mode " + std::to_string(mode));
+    }
+    Check(live(0) == "first" && live(1) == "first", "a refused commit mode publishes nothing");
+    FailStep("transaction.place", 1);
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == SaveDataErrorInternal, "commit mode 1 reports a failed publication");
+    ClearFailingStep();
+    Check(live(0) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "a failed publication makes no backup");
+    noEvent("a failed publication");
+
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "commit mode 1 succeeds");
+    for (std::size_t i = 0; i < saves.size(); ++i) {
+        Check(live(i) == "second", "commit mode 1 publishes " + saves[i]);
+        Check(backup(i) == "second", "commit mode 1 backs up " + saves[i]);
+        SaveDataMountInfo info{};
+        Check(sceSaveDataGetMountInfo(&mounted[i].mount_point, &info) == 0, "commit mode 1 keeps the mount of " + saves[i]);
+    }
+    events(0, "commit mode 1");
+
+    write("third");
+    FailStep("backup.copy", 1);
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "a failed backup does not fail the commit");
+    ClearFailingStep();
+    Check(live(0) == "third" && live(1) == "third", "the commit with a failed backup publishes both saves");
+    Check(backup(0) == "second" && backup(1) == "third", "a failed backup keeps the previous copy and the other save is backed up");
+    SaveDataEvent event{};
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == SaveDataErrorInternal, "a failed backup is reported in its event");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == 0, "the other backup reports success");
+    noEvent("a commit with a failed backup");
+
+    const std::int32_t unused = sceSaveDataCreateTransactionResource(0);
+    Check(!CommitThrows(unused, 1, &result) && result == 0, "commit mode 1 without a prepared save succeeds");
+    noEvent("commit mode 1 without a prepared save");
+    for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "the backed up save unmounts");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0 && sceSaveDataDeleteTransactionResource(unused) == 0, "the commit backup resources release");
+}
+
 bool BlockPublicationAndRollback(const char* step, const char* path) {
     if (std::strcmp(step, "transaction.rollback") == 0) return false;
     return std::strcmp(step, "transaction.place") != 0 || !std::string_view(path).ends_with("/recovery-b.param");
@@ -1432,6 +1577,7 @@ int main() {
     CheckEquivalentMounts();
     CheckInvalidNamesAreRejected();
     CheckBackups();
+    CheckPlayerSlots();
     CheckExplicitBackup();
     CheckCorruptBackups();
     CheckStagedRestore();
@@ -1441,6 +1587,7 @@ int main() {
     CheckUmount2BackupModes();
     CheckTransactionInvalidation();
     CheckTransactionPerFile();
+    CheckCommitBackup();
     CheckFailedPublicationRecovery();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
     CheckStartupPublicationRecovery();

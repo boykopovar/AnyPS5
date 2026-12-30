@@ -26,6 +26,7 @@ struct GuestSamplerResource {
     float minLod;
     float maxLod;
     float lodBias;
+    bool truncCoord = false;
     VkBorderColor borderColor;
     VkSamplerReductionMode reductionMode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE_EXT;
     bool forceDegamma = false;

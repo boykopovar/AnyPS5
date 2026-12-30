@@ -14,9 +14,24 @@
 #include <iterator>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
 
@@ -31,10 +46,453 @@ static void TamperContextOnRead(std::uintptr_t address, std::size_t) {
     }
 }
 
+static void* gTrappedPngPage = nullptr;
+static std::size_t gTrappedPngPageSize = 0;
+static unsigned gTrappedPngReadCalls = 0;
+
 static void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
     std::fprintf(stderr, "%s:%u: PNG decoder assertion failed\n", location.file_name(), location.line());
     std::abort();
+}
+
+static void ResolveTrappedPngHook(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if (!gTrappedPngPage) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(gTrappedPngPage);
+    if (address >= base && address < base + gTrappedPngPageSize) {
+        ++gTrappedPngReadCalls;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(gTrappedPngPage, gTrappedPngPageSize, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(gTrappedPngPage, gTrappedPngPageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+}
+
+static void ProtectTrappedPngPage(bool noAccess) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(gTrappedPngPage, gTrappedPngPageSize, noAccess ? PAGE_NOACCESS : PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(gTrappedPngPage, gTrappedPngPageSize, noAccess ? PROT_NONE : PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+static std::size_t PeakVirtualBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0);
+    Require(counters.PeakPagefileUsage > 0);
+    return static_cast<std::size_t>(counters.PeakPagefileUsage);
+#elif defined(__APPLE__)
+    rusage usage{};
+    Require(getrusage(RUSAGE_SELF, &usage) == 0);
+    Require(usage.ru_maxrss > 0);
+    return static_cast<std::size_t>(usage.ru_maxrss);
+#else
+    std::FILE* status = std::fopen("/proc/self/status", "r");
+    Require(status != nullptr);
+    unsigned long peakKb = 0;
+    bool found = false;
+    char line[256];
+    while (std::fgets(line, sizeof(line), status) != nullptr) {
+        if (std::sscanf(line, "VmPeak: %lu kB", &peakKb) == 1) {
+            found = true;
+            break;
+        }
+    }
+    Require(std::fclose(status) == 0);
+    Require(found);
+    Require(peakKb > 0);
+    return static_cast<std::size_t>(peakKb) * 1024u;
+#endif
+}
+
+template <typename Call>
+static std::int32_t CallWithoutHugeAllocation(Call call) {
+    const std::size_t before = PeakVirtualBytes();
+    std::int32_t result = 0;
+    bool threw = false;
+    try {
+        result = call();
+    } catch (...) {
+        threw = true;
+    }
+    const std::size_t after = PeakVirtualBytes();
+    Require(!threw);
+    Require(after >= before);
+    Require(after < before + (256ull << 20));
+    return result;
+}
+
+struct StreamFeed {
+    const std::uint8_t* data;
+    std::size_t remaining;
+};
+
+static std::int32_t APS5_VABI FeedStream(PngDecInputChunk* chunk, void* arg) {
+    auto* feed = static_cast<StreamFeed*>(arg);
+    if (!chunk || !feed) return -1;
+    chunk->data = feed->data;
+    chunk->size = static_cast<std::uint32_t>(feed->remaining);
+    feed->remaining = 0;
+    return 0;
+}
+
+class GuardedHandlePage {
+public:
+    GuardedHandlePage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+        Require(memory != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        memory = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 3, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(memory != MAP_FAILED);
+#endif
+        Protect(false);
+        std::memset(memory + pageSize, 0x5A, pageSize);
+    }
+
+    ~GuardedHandlePage() {
+#ifdef _WIN32
+        Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(memory, pageSize * 3) == 0);
+#endif
+    }
+
+    GuardedHandlePage(const GuardedHandlePage&) = delete;
+    GuardedHandlePage& operator=(const GuardedHandlePage&) = delete;
+
+    void Protect(bool readOnly) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + pageSize, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(memory + pageSize, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+    std::uint8_t* Data() const { return memory + pageSize; }
+
+    std::uint8_t* End(std::size_t bytes) const {
+        Require(bytes <= pageSize);
+        return memory + pageSize * 2 - bytes;
+    }
+
+private:
+    std::uint8_t* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+class PagedWorkMemory {
+public:
+    explicit PagedWorkMemory(std::size_t minBytes) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        pageCount = (minBytes + pageSize - 1) / pageSize;
+        data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageCount * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        pageCount = (minBytes + pageSize - 1) / pageSize;
+        data = static_cast<std::uint8_t*>(mmap(nullptr, pageCount * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(data != MAP_FAILED);
+#endif
+        std::memset(data, 0xA5, pageCount * pageSize);
+    }
+
+    ~PagedWorkMemory() {
+#ifdef _WIN32
+        Require(VirtualFree(data, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(data, pageCount * pageSize) == 0);
+#endif
+    }
+
+    PagedWorkMemory(const PagedWorkMemory&) = delete;
+    PagedWorkMemory& operator=(const PagedWorkMemory&) = delete;
+
+    void ProtectPage(std::size_t index, bool readOnly) {
+        Require(index < pageCount);
+        std::uint8_t* const page = data + index * pageSize;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(page, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+    std::uint8_t* Data() const { return data; }
+    std::size_t PageSize() const { return pageSize; }
+
+private:
+    std::uint8_t* data = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t pageCount = 0;
+};
+
+struct RollbackHookState {
+    GuardedHandlePage* handlePage = nullptr;
+    PagedWorkMemory* work = nullptr;
+    std::uintptr_t targetAddress = 0;
+    std::size_t protectPageIndex = 0;
+    bool protectWorkOnHandleWrite = false;
+    bool toggleWorkPage = false;
+    std::size_t workWriteCount = 0;
+};
+
+static RollbackHookState gRollbackHook{};
+
+static void RollbackWriteHook(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if (gRollbackHook.toggleWorkPage && gRollbackHook.work && address == gRollbackHook.targetAddress) {
+        const std::size_t count = gRollbackHook.workWriteCount++;
+        if (count == 0) gRollbackHook.work->ProtectPage(gRollbackHook.protectPageIndex, true);
+        else if (count == 1) gRollbackHook.work->ProtectPage(gRollbackHook.protectPageIndex, false);
+        return;
+    }
+    if (gRollbackHook.handlePage && address == gRollbackHook.targetAddress) {
+        gRollbackHook.handlePage->Protect(true);
+        if (gRollbackHook.protectWorkOnHandleWrite && gRollbackHook.work) {
+            gRollbackHook.work->ProtectPage(gRollbackHook.protectPageIndex, true);
+        }
+    }
+}
+
+static void CheckCreatePreservesLiveContext(const PngDecCreateParam& param, std::int32_t memorySize, const std::vector<std::uint8_t>& rgbPng) {
+    constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80690001);
+    GuardedHandlePage handlePage;
+    auto* const partialHandle = handlePage.End(sizeof(void*) / 2);
+    auto* const straddlingHandle = reinterpret_cast<void**>(partialHandle);
+
+    std::vector<unsigned char> untouched(static_cast<std::size_t>(memorySize) + 16, 0xA5);
+    errno = 71;
+    Require(scePngDecCreate(&param, untouched.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    Require(std::all_of(untouched.begin(), untouched.end(), [](unsigned char byte) { return byte == 0xA5; }));
+
+    errno = 71;
+    Require(scePngDecCreate(&param, untouched.data(), static_cast<std::uint32_t>(memorySize), straddlingHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(std::all_of(untouched.begin(), untouched.end(), [](unsigned char byte) { return byte == 0xA5; }));
+    Require(std::all_of(partialHandle, partialHandle + sizeof(void*) / 2, [](std::uint8_t byte) { return byte == 0x5A; }));
+
+    handlePage.Protect(true);
+    errno = 71;
+    Require(scePngDecCreate(&param, untouched.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handlePage.Data())) == invalidAddr);
+    Require(errno == 71);
+    Require(std::all_of(untouched.begin(), untouched.end(), [](unsigned char byte) { return byte == 0xA5; }));
+    handlePage.Protect(false);
+
+    void* overflowHandle = reinterpret_cast<void*>(0x12345678);
+    errno = 71;
+    Require(scePngDecCreate(&param, reinterpret_cast<void*>(UINTPTR_MAX - 8), static_cast<std::uint32_t>(memorySize), &overflowHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(overflowHandle == reinterpret_cast<void*>(0x12345678));
+
+    auto* const partialContext = handlePage.End(16);
+    void* contextOutHandle = reinterpret_cast<void*>(0x12345678);
+    errno = 71;
+    Require(scePngDecCreate(&param, partialContext, static_cast<std::uint32_t>(memorySize), &contextOutHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(contextOutHandle == reinterpret_cast<void*>(0x12345678));
+    Require(std::all_of(partialContext, partialContext + 16, [](std::uint8_t byte) { return byte == 0x5A; }));
+
+    std::vector<unsigned char> liveWork(static_cast<std::size_t>(memorySize) + 16, 0xA5);
+    void* liveHandle = nullptr;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), &liveHandle) == 0);
+    const std::vector<unsigned char> beforeWork = liveWork;
+
+    StreamFeed feed{rgbPng.data(), rgbPng.size()};
+    PngDecInputControlParam streamParam{};
+    streamParam.input = FeedStream;
+    streamParam.input_argument = &feed;
+    streamParam.operation = 0x10;
+    PngDecImageInfo info{};
+    Require(scePngDecDecodeWithInputControl(liveHandle, &streamParam, &info) == 0);
+    Require(info.image_width == 3 && info.image_height == 2);
+
+    errno = 71;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    Require(liveWork == beforeWork);
+
+    errno = 71;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), straddlingHandle) == invalidAddr);
+    Require(errno == 71);
+    Require(liveWork == beforeWork);
+    Require(std::all_of(partialHandle, partialHandle + sizeof(void*) / 2, [](std::uint8_t byte) { return byte == 0x5A; }));
+
+    handlePage.Protect(true);
+    errno = 71;
+    Require(scePngDecCreate(&param, liveWork.data(), static_cast<std::uint32_t>(memorySize), reinterpret_cast<void**>(handlePage.Data())) == invalidAddr);
+    Require(errno == 71);
+    Require(liveWork == beforeWork);
+    handlePage.Protect(false);
+
+    std::vector<std::uint8_t> streamImage(3 * 2 * 4, 0xCC);
+    streamParam.operation = 0x20;
+    streamParam.image_mem_addr = streamImage.data();
+    streamParam.image_mem_size = static_cast<std::uint32_t>(streamImage.size());
+    streamParam.pixel_format = 0;
+    streamParam.alpha_value = 0x77;
+    streamParam.image_pitch = 3 * 4;
+    Require(scePngDecDecodeWithInputControl(liveHandle, &streamParam, nullptr) == (3 << 16 | 2));
+    for (std::size_t pixel = 0; pixel < 6; ++pixel) {
+        for (std::size_t c = 0; c < 3; ++c) Require(streamImage[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
+        Require(streamImage[pixel * 4 + 3] == 0x77);
+    }
+
+    std::vector<std::uint8_t> directImage(3 * 2 * 4, 0xCC);
+    PngDecDecodeParam directParam{};
+    directParam.png_mem_addr = rgbPng.data();
+    directParam.image_mem_addr = directImage.data();
+    directParam.png_mem_size = static_cast<std::uint32_t>(rgbPng.size());
+    directParam.image_mem_size = static_cast<std::uint32_t>(directImage.size());
+    directParam.pixel_format = 0;
+    directParam.alpha_value = 0x77;
+    Require(scePngDecDecode(liveHandle, &directParam, &info) == (3 << 16 | 2));
+    Require(directImage == streamImage);
+    Require(scePngDecDelete(liveHandle) == 0);
+
+    const PngDecCreateParam replacementParam{sizeof(PngDecCreateParam), 1, 2000};
+    const std::int32_t replacementSize = scePngDecQueryMemorySize(&replacementParam);
+    Require(replacementSize > memorySize);
+
+    {
+        std::vector<unsigned char> rollbackWork(static_cast<std::size_t>(replacementSize) + 16, 0xA5);
+        void* const handleSlot = handlePage.Data();
+        Require(scePngDecCreate(&param, rollbackWork.data(), static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* rollbackHandle = nullptr;
+        std::memcpy(&rollbackHandle, handleSlot, sizeof(rollbackHandle));
+        const std::vector<unsigned char> expectedWork = rollbackWork;
+
+        StreamFeed rollbackFeed{rgbPng.data(), rgbPng.size()};
+        PngDecInputControlParam rollbackStream{};
+        rollbackStream.input = FeedStream;
+        rollbackStream.input_argument = &rollbackFeed;
+        rollbackStream.operation = 0x10;
+        Require(scePngDecDecodeWithInputControl(rollbackHandle, &rollbackStream, &info) == 0);
+
+        gRollbackHook = RollbackHookState{&handlePage, nullptr, reinterpret_cast<std::uintptr_t>(handleSlot), 0, false, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(scePngDecCreate(&replacementParam, rollbackWork.data(), static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        handlePage.Protect(false);
+        Require(rollbackWork == expectedWork);
+
+        std::vector<std::uint8_t> retainedImage(3 * 2 * 4, 0xCC);
+        rollbackStream.operation = 0x20;
+        rollbackStream.image_mem_addr = retainedImage.data();
+        rollbackStream.image_mem_size = static_cast<std::uint32_t>(retainedImage.size());
+        rollbackStream.pixel_format = 0;
+        rollbackStream.alpha_value = 0x77;
+        rollbackStream.image_pitch = 3 * 4;
+        Require(scePngDecDecodeWithInputControl(rollbackHandle, &rollbackStream, nullptr) == (3 << 16 | 2));
+        Require(retainedImage == streamImage);
+        Require(scePngDecDelete(rollbackHandle) == 0);
+    }
+
+    {
+        PagedWorkMemory work(static_cast<std::size_t>(replacementSize) + 4096);
+        void* const handleSlot = handlePage.Data();
+        std::uint8_t* const ctxAddr = work.Data();
+        Require(scePngDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* unrecoveredHandle = nullptr;
+        std::memcpy(&unrecoveredHandle, handleSlot, sizeof(unrecoveredHandle));
+
+        StreamFeed lostFeed{rgbPng.data(), rgbPng.size()};
+        PngDecInputControlParam lostStream{};
+        lostStream.input = FeedStream;
+        lostStream.input_argument = &lostFeed;
+        lostStream.operation = 0x10;
+        Require(scePngDecDecodeWithInputControl(unrecoveredHandle, &lostStream, &info) == 0);
+
+        gRollbackHook = RollbackHookState{&handlePage, &work, reinterpret_cast<std::uintptr_t>(handleSlot), 0, true, false, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(scePngDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(0, false);
+        handlePage.Protect(false);
+
+        std::vector<std::uint8_t> lostImage(3 * 2 * 4, 0xCC);
+        lostStream.operation = 0x20;
+        lostStream.image_mem_addr = lostImage.data();
+        lostStream.image_mem_size = static_cast<std::uint32_t>(lostImage.size());
+        lostStream.pixel_format = 0;
+        lostStream.alpha_value = 0x77;
+        lostStream.image_pitch = 3 * 4;
+        bool threw = false;
+        try {
+            static_cast<void>(scePngDecDecodeWithInputControl(unrecoveredHandle, &lostStream, nullptr));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(scePngDecDelete(unrecoveredHandle) == 0);
+    }
+
+    {
+        PagedWorkMemory work(static_cast<std::size_t>(replacementSize) + 16384);
+        std::uint8_t* const ctxAddr = work.Data() + work.PageSize() - 16;
+        void* const handleSlot = handlePage.Data();
+        Require(scePngDecCreate(&param, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == 0);
+        void* partialHandle = nullptr;
+        std::memcpy(&partialHandle, handleSlot, sizeof(partialHandle));
+        std::vector<std::uint8_t> expectedContext(24);
+        std::memcpy(expectedContext.data(), ctxAddr, expectedContext.size());
+
+        StreamFeed partialFeed{rgbPng.data(), rgbPng.size()};
+        PngDecInputControlParam partialStream{};
+        partialStream.input = FeedStream;
+        partialStream.input_argument = &partialFeed;
+        partialStream.operation = 0x10;
+        Require(scePngDecDecodeWithInputControl(partialHandle, &partialStream, &info) == 0);
+
+        gRollbackHook = RollbackHookState{nullptr, &work, reinterpret_cast<std::uintptr_t>(ctxAddr), 1, false, true, 0};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RollbackWriteHook);
+        errno = 71;
+        Require(scePngDecCreate(&replacementParam, ctxAddr, static_cast<std::uint32_t>(replacementSize), reinterpret_cast<void**>(handleSlot)) == invalidAddr);
+        Require(errno == 71);
+        const std::size_t writeAttempts = gRollbackHook.workWriteCount;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+        gRollbackHook = {};
+        work.ProtectPage(1, false);
+        Require(writeAttempts == 2);
+        Require(std::memcmp(ctxAddr, expectedContext.data(), expectedContext.size()) == 0);
+
+        std::vector<std::uint8_t> partialImage(3 * 2 * 4, 0xCC);
+        partialStream.operation = 0x20;
+        partialStream.image_mem_addr = partialImage.data();
+        partialStream.image_mem_size = static_cast<std::uint32_t>(partialImage.size());
+        partialStream.pixel_format = 0;
+        partialStream.alpha_value = 0x77;
+        partialStream.image_pitch = 3 * 4;
+        Require(scePngDecDecodeWithInputControl(partialHandle, &partialStream, nullptr) == (3 << 16 | 2));
+        Require(partialImage == streamImage);
+        Require(scePngDecDelete(partialHandle) == 0);
+    }
 }
 
 static const std::uint8_t PALETTE_TRNS[] = {
@@ -611,6 +1069,12 @@ int main() {
     PngDecParseParam parseBadPng = parse;
     parseBadPng.png_mem_addr = reinterpret_cast<const void*>(0x10);
     Require(scePngDecParseHeader(&parseBadPng, &info) == invalidAddr);
+    PngDecParseParam parseHugeUnmapped = parse;
+    parseHugeUnmapped.png_mem_addr = reinterpret_cast<const void*>(0x10);
+    parseHugeUnmapped.png_mem_size = 0xFFFF0000u;
+    errno = 71;
+    Require(CallWithoutHugeAllocation([&] { return scePngDecParseHeader(&parseHugeUnmapped, &info); }) == invalidAddr);
+    Require(errno == 71);
     const PngDecParseParam parseNull{nullptr, 16, 0};
     Require(scePngDecParseHeader(&parseNull, &info) == invalidAddr);
     const PngDecParseParam parseEmpty{rgbPng.data(), 0, 0};
@@ -635,6 +1099,12 @@ int main() {
     PngDecDecodeParam decodeBadPng = decode;
     decodeBadPng.png_mem_addr = reinterpret_cast<const void*>(0x10);
     Require(scePngDecDecode(handle, &decodeBadPng, &info) == invalidAddr);
+    PngDecDecodeParam decodeHugeUnmapped = decode;
+    decodeHugeUnmapped.png_mem_addr = reinterpret_cast<const void*>(0x10);
+    decodeHugeUnmapped.png_mem_size = 0xFFFF0000u;
+    errno = 71;
+    Require(CallWithoutHugeAllocation([&] { return scePngDecDecode(handle, &decodeHugeUnmapped, &info); }) == invalidAddr);
+    Require(errno == 71);
     PngDecDecodeParam decodeBadImage = decode;
     decodeBadImage.image_mem_addr = reinterpret_cast<void*>(0x10);
     Require(scePngDecDecode(handle, &decodeBadImage, &info) == invalidAddr);
@@ -643,6 +1113,58 @@ int main() {
     for (std::size_t pixel = 0; pixel < 6; ++pixel) {
         for (std::size_t c = 0; c < 3; ++c) Require(image[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
         Require(image[pixel * 4 + 3] == 0x77);
+    }
+
+    {
+#ifdef _WIN32
+        SYSTEM_INFO systemInfo{};
+        GetSystemInfo(&systemInfo);
+        const std::size_t trappedPageSize = systemInfo.dwPageSize;
+        auto* trappedPage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, trappedPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(trappedPage != nullptr);
+#else
+        const long trappedPageLong = sysconf(_SC_PAGESIZE);
+        Require(trappedPageLong > 0);
+        const std::size_t trappedPageSize = static_cast<std::size_t>(trappedPageLong);
+        auto* trappedPage = static_cast<std::uint8_t*>(mmap(nullptr, trappedPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(trappedPage != MAP_FAILED);
+#endif
+        Require(rgbPng.size() <= trappedPageSize);
+        std::memcpy(trappedPage, rgbPng.data(), rgbPng.size());
+        gTrappedPngPage = trappedPage;
+        gTrappedPngPageSize = trappedPageSize;
+        gTrappedPngReadCalls = 0;
+        ProtectTrappedPngPage(true);
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ResolveTrappedPngHook);
+        const PngDecParseParam trappedParse{trappedPage, static_cast<std::uint32_t>(rgbPng.size()), 0};
+        info = {};
+        errno = 71;
+        Require(scePngDecParseHeader(&trappedParse, &info) == 0);
+        Require(errno == 71);
+        Require(info.image_width == 3 && info.image_height == 2 && info.color_space == 3);
+        Require(gTrappedPngReadCalls >= 1);
+        ProtectTrappedPngPage(true);
+        std::vector<std::uint8_t> trappedImage(3 * 2 * 4, 0xCC);
+        PngDecDecodeParam trappedDecode = DecodeParam(rgbPng, trappedImage);
+        trappedDecode.png_mem_addr = trappedPage;
+        info = {};
+        errno = 71;
+        Require(scePngDecDecode(handle, &trappedDecode, &info) == (3 << 16 | 2));
+        Require(errno == 71);
+        Require(info.image_width == 3 && info.image_height == 2 && info.color_space == 3);
+        Require(gTrappedPngReadCalls >= 2);
+        for (std::size_t pixel = 0; pixel < 6; ++pixel) {
+            for (std::size_t c = 0; c < 3; ++c) Require(trappedImage[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
+            Require(trappedImage[pixel * 4 + 3] == 0x77);
+        }
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+        gTrappedPngPage = nullptr;
+        gTrappedPngPageSize = 0;
+#ifdef _WIN32
+        Require(VirtualFree(trappedPage, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(trappedPage, trappedPageSize) == 0);
+#endif
     }
 
     const PngDecCreateParam narrowParam{sizeof(PngDecCreateParam), 0, 9};
@@ -915,6 +1437,7 @@ int main() {
         GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
         Require(scePngDecDelete(tamperedHandle) == 0);
     }
+    CheckCreatePreservesLiveContext(param, memorySize, rgbPng);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;

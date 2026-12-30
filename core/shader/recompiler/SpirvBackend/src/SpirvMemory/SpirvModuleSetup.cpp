@@ -396,7 +396,7 @@ void DefineModule(SpirvEmitterState& state) {
         DefineTessellationExecutionModes(state);
     }
     state.entryLabel = state.module.AllocateId();
-    EmitBaseHeader(state.module, state.program, state.stencilReplayLateStore || state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks);
+    EmitBaseHeader(state.module, state.program, state.stencilReplayLateStore || state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks || CountsSurvivingSamples(state));
     for (const auto capability : state.requirements.capabilities) {
         state.module.EmitCapability(capability);
     }
@@ -425,6 +425,12 @@ void DefineModule(SpirvEmitterState& state) {
     if (state.requirements.ldsBufferInt64Atomics) {
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
+    }
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.module.EmitCapability(spv::CapabilityInt64);
+        state.module.EmitCapability(spv::CapabilityInt64Atomics);
+        state.module.EmitCapability(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
+        state.module.EmitExtension("SPV_KHR_workgroup_memory_explicit_layout");
     }
     if (state.requirements.narrowImageAtomicLocks) {
         for (const auto capability : {spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageWriteWithoutFormat}) {
@@ -494,7 +500,7 @@ void DefineModule(SpirvEmitterState& state) {
     }
     if (state.requirements.computeDerivatives && StageOf(state) == IrShaderStage::Compute) {
         state.module.EmitCapability(spv::CapabilityComputeDerivativeGroupLinearKHR);
-        state.module.EmitExtension("SPV_KHR_compute_shader_derivatives");
+        state.module.EmitExtension(std::ranges::find(state.supportedExtensions, "SPV_NV_compute_shader_derivatives") != state.supportedExtensions.end() ? "SPV_NV_compute_shader_derivatives" : "SPV_KHR_compute_shader_derivatives");
     }
     if (std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::BaseInstance; })) {
         state.module.EmitCapability(spv::CapabilityDrawParameters);
@@ -527,10 +533,7 @@ void DefineModule(SpirvEmitterState& state) {
         }
         state.module.EmitCapability(spv::CapabilityFloat64);
         state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeSignedZeroInfNanPreserve, 64u);
-        if (state.float64DenormPreserve) {
-            state.module.EmitCapability(spv::CapabilityDenormPreserve);
-            state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 64u);
-        }
+        if (state.float64DenormPreserve) EmitF64DenormPreserve(state);
     }
     if (const auto* workgroup = ShaderWorkgroupInput(state)) {
         const auto local = WorkgroupLocalSize(state, *workgroup);
@@ -557,7 +560,7 @@ void DefineModule(SpirvEmitterState& state) {
             state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeStencilRefReplacingEXT);
         }
         const bool merge = !pixel.merges.empty();
-        const std::string mergeName = merge && pixel.merges.front().blend.enabled ? "blending into an unclamped normalized color target" : merge && pixel.merges.front().blendControl != 0u ? "blending into an 11_11_10 float color target" : "a partial write of a packed color target";
+        const std::string mergeName = merge && pixel.merges.front().blend.enabled ? "blending into an unclamped normalized color target" : merge && pixel.merges.front().blendControl != 0u ? "blending into a packed color target" : "a partial write of a packed color target";
         if (merge && (state.depthVariable != 0 || state.stencilRefVariable != 0 || pixel.psDepthExportEnable || pixel.psSampleMaskExportEnable || pixel.psStencilRefExportEnable || pixel.psAlphaToCoverage || pixel.QuadMasked() || (pixel.psPixelKillEnable && !pixel.psEarlyZ && pixel.mergeDepthStencilWrites))) {
             throw std::runtime_error(mergeName + " merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests of a draw writing depth or stencil, exports depth, stencil or coverage, or runs with a quad sample mask cannot use");
         }

@@ -310,11 +310,15 @@ int DecryptFinal(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl, const
 }
 
 extern "C" {
-void APS5_VABI EVP_CIPHER_CTX_init_nid_postfix(LibreSslEvpCipherCtx* ctx) {
-    if (!ctx) GuestFault_nid_no_patch(__func__);
+void LibreSslCipherCtxClear_nid_no_patch(LibreSslEvpCipherCtx* ctx, const char* function) {
+    if (!ctx) GuestFault_nid_no_patch(function);
     LibreSslEvpCipherCtx cleared;
     std::memset(&cleared, 0, sizeof(cleared));
-    CopyGuestBytesOutPreservingErrno(ctx, &cleared, sizeof(cleared), __func__);
+    CopyGuestBytesOutPreservingErrno(ctx, &cleared, sizeof(cleared), function);
+}
+
+void APS5_VABI EVP_CIPHER_CTX_init_nid_postfix(LibreSslEvpCipherCtx* ctx) {
+    LibreSslCipherCtxClear_nid_no_patch(ctx, __func__);
 }
 
 LibreSslEvpCipherCtx* APS5_VABI EVP_CIPHER_CTX_new_nid_postfix(void) {

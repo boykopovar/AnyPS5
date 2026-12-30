@@ -1,0 +1,5 @@
+# libSceAjm.native
+
+## add Unknown function info
+
+- [ATRAC9 RIFF header initialization](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - not measured on a console: instance flag bit 32 (`ParseRiffHeader`) and taking the configuration from the `fmt ` chunk and the gapless total and skip from the `fact` chunk come from [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/f48aa836763b72cea6f7cd86a4557204e43343ea/src/core/libraries/ajm/ajm_at9.cpp#L96-L154). The skip is the third `fact` word, as `libSceNgs2.native` reads it, where shadPS4 takes the second. CUSA02343 uses the flag without an initialize job and plays sound. A header restarts the decoded total, also inside an input; with other channels or rate, a resampled stream loses the two samples held for interpolation. A header without `fact` drops limits from an earlier header, which shadPS4 keeps. A malformed or unsupported header leaves the instance as it was, and a run before a valid header returns result 1, where shadPS4 returns `CODEC_ERROR | FATAL`.

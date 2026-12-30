@@ -1,7 +1,6 @@
 add_test_executable(agc_write_tracking_tests EXCLUDE_FROM_ALL
         tests/WriteTracking.cpp
-        Execution/src/GuestMemory.cpp
-        Execution/src/PerformanceTraceThread.cpp
+        $<TARGET_OBJECTS:agc_guest_memory_test_objects>
 )
 target_include_directories(agc_write_tracking_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_write_tracking_tests PRIVATE shader_recompiler_agc_driver libc)
@@ -25,6 +24,8 @@ if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_write_tracking_import_keeps_read_traps COMMAND agc_write_tracking_tests --import-keeps-read-traps)
         set_tests_properties(agc_write_tracking_import_keeps_read_traps PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        add_test(NAME agc_write_tracking_publication_contended COMMAND agc_write_tracking_tests --publication-bench)
+        set_tests_properties(agc_write_tracking_publication_contended PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
     if(WIN32)
         set_tests_properties(agc_write_tracking_mark_order PROPERTIES ENVIRONMENT_MODIFICATION

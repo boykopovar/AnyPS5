@@ -36,6 +36,11 @@ inline bool BuildRequest(const ParsedParam& parsed, ModalDialogRequest& request)
             built.focus = 1;
             built.cancel = 1;
             break;
+        case ButtonTypeTwoButtons:
+            if (parsed.labels[0].empty() || parsed.labels[1].empty()) return false;
+            built.buttons = {DecodeUtf8(parsed.labels[0]), DecodeUtf8(parsed.labels[1])};
+            built.cancel = 1;
+            break;
         default:
             return false;
     }

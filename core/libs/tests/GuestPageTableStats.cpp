@@ -2,11 +2,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -49,17 +52,30 @@ static void Map(unsigned char* at, std::size_t len, int prot) {
     Require(sceKernelMapFlexibleMemory(&address, len, prot, 0x10) == 0 && address == at);
 }
 
-static void CheckRejectedArguments() {
+template <typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, "sceKernelGetPageTableStats") != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+static void CheckFaultingArguments() {
     int value = 0;
-    Require(sceKernelGetPageTableStats(nullptr, &value, &value, &value) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPageTableStats(&value, nullptr, &value, &value) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPageTableStats(&value, &value, nullptr, &value) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPageTableStats(&value, &value, &value, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     auto* bad = reinterpret_cast<int*>(0x10);
-    Require(sceKernelGetPageTableStats(bad, &value, &value, &value) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPageTableStats(&value, bad, &value, &value) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPageTableStats(&value, &value, bad, &value) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPageTableStats(&value, &value, &value, bad) == SCE_KERNEL_ERROR_EFAULT);
+    errno = 71;
+    Require(Faults([&] { sceKernelGetPageTableStats(nullptr, &value, &value, &value); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(&value, nullptr, &value, &value); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(&value, &value, nullptr, &value); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(&value, &value, &value, nullptr); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(bad, &value, &value, &value); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(&value, bad, &value, &value); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(&value, &value, bad, &value); }));
+    Require(Faults([&] { sceKernelGetPageTableStats(&value, &value, &value, bad); }));
+    Require(errno == 71);
 }
 
 static void CheckCpuGranules() {
@@ -73,6 +89,27 @@ static void CheckCpuGranules() {
     RequireTaken(before, 2, 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), GpuDirectorySpan * 2) == 0);
     RequireTaken(before, 0, 0);
+}
+
+static void CheckFirstGpuMapping() {
+    auto* base = Reserve();
+    const auto before = Used();
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, 2 * PageTableGranule, PageTableGranule, 0, &phys) == 0);
+    RequireTaken(before, 0, 0);
+    void* first = base;
+    Require(sceKernelMapDirectMemory(&first, PageTableGranule, 0x33, 0x10, phys, PageTableGranule) == 0 && first == base);
+    RequireTaken(before, 2, 4);
+    void* second = base + PageTableGranule;
+    Require(sceKernelMapDirectMemory(&second, PageTableGranule, 0x33, 0x10, phys + static_cast<std::int64_t>(PageTableGranule), PageTableGranule) == 0);
+    Require(second == base + PageTableGranule);
+    RequireTaken(before, 3, 4);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), PageTableGranule) == 0);
+    RequireTaken(before, 2, 4);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), GpuDirectorySpan * 2) == 0);
+    RequireTaken(before, 1, 3);
+    Require(sceKernelReleaseDirectMemory(phys, 2 * PageTableGranule) == 0);
+    RequireTaken(before, 1, 3);
 }
 
 static void CheckGpuEntries() {
@@ -106,6 +143,17 @@ static void CheckGpuDirectMapping() {
     RequireTaken(before, 0, 0);
 }
 
+template <typename TCall>
+static bool TraceStatsFaults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, "sceKernelGetTraceMemoryStats") != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void CheckTraceMemoryStats() {
     std::uint64_t first[2] = {0xaaaaaaaaaaaaaaaaull, 0xaaaaaaaaaaaaaaaaull};
     std::uint64_t second[2] = {0xaaaaaaaaaaaaaaaaull, 0xaaaaaaaaaaaaaaaaull};
@@ -117,15 +165,20 @@ static void CheckTraceMemoryStats() {
     Require(sceKernelGetTraceMemoryStats(nullptr, second) == 0 && second[0] == 0);
     Require(sceKernelGetTraceMemoryStats(nullptr, nullptr) == 0);
     auto* badTrace = reinterpret_cast<std::uint64_t*>(0x10);
-    Require(sceKernelGetTraceMemoryStats(badTrace, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetTraceMemoryStats(nullptr, badTrace) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetTraceMemoryStats(badTrace, badTrace) == SCE_KERNEL_ERROR_EFAULT);
+    errno = 71;
+    Require(TraceStatsFaults([&] { sceKernelGetTraceMemoryStats(badTrace, nullptr); }));
+    Require(TraceStatsFaults([&] { sceKernelGetTraceMemoryStats(nullptr, badTrace); }));
+    Require(TraceStatsFaults([&] { sceKernelGetTraceMemoryStats(badTrace, badTrace); }));
+    first[0] = 1;
+    Require(TraceStatsFaults([&] { sceKernelGetTraceMemoryStats(first, badTrace); }) && first[0] == 0);
+    Require(errno == 71);
 }
 
 int main() {
-    CheckRejectedArguments();
+    CheckFaultingArguments();
     CheckTraceMemoryStats();
     CheckCpuGranules();
+    CheckFirstGpuMapping();
     CheckGpuEntries();
     CheckGpuDirectMapping();
     return 0;

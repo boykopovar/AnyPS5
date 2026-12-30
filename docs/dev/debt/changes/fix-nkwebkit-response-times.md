@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## change [Resource response time and filename getters]
+
+- [Resource response time and filename getters](../../../core/libs/prx/libSceNKWebKit/src/ResourceResponse.cpp) - the six time returns are unverified on console. For a program built below 6.00 they write [WTF::Optional](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WTF/wtf/Optional.h) to the result pointer, engagement at byte 0 and seconds at byte 8. From 6.00 on [the source](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/platform/network/ResourceResponseBase.h) returns `std::optional`; with libc++ and Sony's compiled source that is the seconds in RAX and engagement in DL. [PlayStation's filename parser](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/network/HTTPParsers.cpp) matches filename keys case-sensitively, splits at semicolons inside quotes and returns an empty string for an empty parameter.

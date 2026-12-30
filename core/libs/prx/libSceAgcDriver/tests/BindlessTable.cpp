@@ -5,9 +5,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
+#include "execution/FixtureDeviceSelection.hpp"
 #include <SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -57,6 +59,7 @@ struct Push {
     std::uint64_t indices;
     std::uint64_t results;
     std::uint64_t slots;
+    std::uint64_t samplers;
     std::uint32_t interfaceLow;
     std::uint32_t interfaceHigh;
     std::uint32_t mode;
@@ -108,18 +111,22 @@ public:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+            const auto selection = RequestedFixtureDeviceRequest();
             int selectedRank = -1;
+            std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
             VkPhysicalDeviceRobustness2FeaturesEXT supportedRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
             VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             std::uint32_t family = 0;
             std::uint32_t selectedTimestampBits = 0;
-            for (const auto physical : devices) {
+            for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+                const auto physical = devices[deviceIndex];
                 VkPhysicalDeviceProperties candidate{};
                 physicalProperties(physical, &candidate);
                 if (candidate.apiVersion < VK_API_VERSION_1_2) continue;
-                const int rank = candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+                if (!FixtureDeviceMatchesRequest(candidate, deviceIndex, selection)) continue;
+                const int rank = FixtureDeviceRank(candidate.deviceType, selection);
                 if (rank <= selectedRank) continue;
                 std::uint32_t extCount = 0;
                 if (extensions(physical, nullptr, &extCount, nullptr) != VK_SUCCESS) continue;
@@ -163,6 +170,7 @@ public:
                 supported = features;
                 family = candidateFamily;
                 selectedTimestampBits = families[candidateFamily].timestampValidBits;
+                selectedDeviceIndex = static_cast<std::uint32_t>(deviceIndex);
                 selectedRank = rank;
             }
             if (context.physical == VK_NULL_HANDLE) throw AgcDriver::VulkanUnavailable("no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
@@ -223,7 +231,7 @@ public:
             pool.queueFamilyIndex = family;
             Check(context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &pool, nullptr, &context.pool), "vkCreateCommandPool");
             timeline = enabled12.timelineSemaphore == VK_TRUE;
-            std::cout << "Vulkan device: " << properties.deviceName << ", subgroup " << subgroup.subgroupSize << '\n';
+            std::cout << "Vulkan device [" << selectedDeviceIndex << "]: " << properties.deviceName << ", subgroup " << subgroup.subgroupSize << '\n';
         } catch (...) {
             release();
             throw;
@@ -488,6 +496,33 @@ Table::Key RecordKey(std::uint32_t record) {
     return Abi::MakeKey(words, InterfaceId, 0u);
 }
 
+constexpr std::uint32_t PairSamplers = 32u;
+constexpr std::uint32_t PairVariants = 2u;
+
+std::array<std::uint32_t, Table::SamplerWords> PairSampler(std::uint32_t record) {
+    return {0x92u, (record % PairSamplers) << 12u, 0u, 0u};
+}
+
+std::uint32_t PairVariant(std::uint32_t record) {
+    return (record / PairSamplers) % PairVariants;
+}
+
+std::uint32_t PairSlot(std::uint32_t record) {
+    return 1u + PairVariant(record) * PairSamplers + record % PairSamplers;
+}
+
+Table::Key PairImageKey(std::uint32_t record) {
+    return Abi::MakeImageKey(Descriptor(record), {InterfaceId, Abi::TableSamplerClass, PairSampler(record)});
+}
+
+Table::Key JoinedKey(std::uint32_t record) {
+    return Abi::MakeKey(Descriptor(record), InterfaceId, Abi::TableSamplerClass, PairSampler(record));
+}
+
+Table::Key PairSamplerKey(std::uint32_t record) {
+    return Abi::MakeSamplerKey(PairVariant(record), PairSampler(record));
+}
+
 std::uint32_t RecordMode(std::uint32_t record) {
     return (record * 7u) & 0xffu;
 }
@@ -504,6 +539,29 @@ void keyTests() {
     const std::array<std::uint32_t, Table::SamplerWords> sampler{1u, 2u, 3u, 4u};
     const auto withSampler = Abi::MakeKey(plain, InterfaceId, 9u, sampler);
     Require(withSampler[Table::SamplerClassWord] == 9u && withSampler[Table::SamplerWord + 3u] == 4u, "the bindless key lost its S# words");
+    const std::array<std::uint32_t, Table::SamplerWords> otherSampler{1u, 2u, 3u, 5u};
+    const auto imageHalf = Abi::MakeImageKey(plain, {InterfaceId, Abi::TableSamplerClass, sampler});
+    Require(imageHalf == Abi::MakeImageKey(plain, {InterfaceId, Abi::TableSamplerClass, otherSampler}) && imageHalf == Abi::MakeImageKey(noisy, {InterfaceId, Abi::TableSamplerClass, sampler}), "the image half of a table sampler's key depends on the S# or the T# feedback bits");
+    Require(imageHalf != Abi::MakeImageKey(other, {InterfaceId, Abi::TableSamplerClass, sampler}) && imageHalf != Abi::MakeImageKey(plain, {InterfaceId + 1u, Abi::TableSamplerClass, sampler}) && imageHalf != Abi::MakeKey(plain, InterfaceId, Abi::NoSamplerClass), "the image half of a table sampler's key drops a view field, the interface id or its class");
+    auto ps4 = plain;
+    ps4[5] = 2u << 13u;
+    auto ps4Ignored = ps4;
+    ps4Ignored[6] = 0x12345678u;
+    ps4Ignored[7] = 0x9abcdef0u;
+    auto ps4Layers = ps4;
+    ps4Layers[5] = 5u << 13u;
+    for (const auto samplerClass : {Abi::TableSamplerClass, Abi::DirectSamplerClass}) {
+        const Abi::TableUse use{InterfaceId, samplerClass, sampler};
+        Require(Abi::MakeImageKey(ps4, use, true) == Abi::MakeImageKey(ps4Ignored, use, true), "the image half of a PS4 T# keeps the words its translation ignores");
+        Require(Abi::MakeImageKey(ps4, use, true) != Abi::MakeImageKey(ps4Layers, use, true), "the image half of a PS4 T# drops its last array layer");
+    }
+    Require(Abi::MakeImageKey(plain, {InterfaceId, Abi::DirectSamplerClass, sampler}) == Abi::MakeKey(plain, InterfaceId, Abi::DirectSamplerClass, sampler), "a direct sampler's key no longer holds its S#");
+    std::set<Table::Key> samplerHalves;
+    for (std::uint32_t variant = 0; variant < 2u * Abi::SamplerVariant::NoSampler; ++variant) {
+        samplerHalves.insert(Abi::MakeSamplerKey(variant, sampler));
+        samplerHalves.insert(Abi::MakeSamplerKey(variant, otherSampler));
+    }
+    Require(samplerHalves.size() == 4u * Abi::SamplerVariant::NoSampler && !samplerHalves.contains(imageHalf), "two sampler halves of different variants or S# words share a key");
     Require(Abi::PackSlot(5u, 3u) == (5u | (3u << Abi::SlotBits)) && Abi::SlotIndex(Abi::PackSlot(0x3ffffu, 0xfffu)) == 0x3ffffu && Abi::SlotGeneration(Abi::PackSlot(1u, 0xfffu)) == 0xfffu, "slot packing changed");
     Require(!AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet + 1u}).has_value(), "a complete feature set was refused");
     const auto missing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, false, false, true, Abi::HeapDescriptorSet + 1u});
@@ -515,8 +573,12 @@ void keyTests() {
     std::cout << "bindless key tests passed\n";
 }
 
+enum class FixtureKeys { Image, Joined, Halves };
+
+constexpr VkMemoryPropertyFlags HostInputs = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
 struct Fixture {
-    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u, std::uint32_t fixedBuckets = 0u) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u, std::uint32_t fixedBuckets = 0u, FixtureKeys keys = FixtureKeys::Image, VkMemoryPropertyFlags inputs = HostInputs) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
         const auto neededSlots = std::max(peakSlots, records + 1u);
         Require(capacities.sampledImages >= neededSlots, "the device's update-after-bind sampled image limit is below the test's peak slots (" + std::to_string(neededSlots) + "): " + std::to_string(capacities.sampledImages));
@@ -524,9 +586,12 @@ struct Fixture {
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
         total = records + missing;
-        descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 32u, AddressUsage);
-        slotList = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 4u, AddressUsage);
-        indices = std::make_shared<Buffer>(context, static_cast<std::size_t>(list) * 4u, AddressUsage);
+        descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 32u, AddressUsage, inputs);
+        slotList = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 4u, AddressUsage, inputs);
+        samplerWords = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 16u, AddressUsage, inputs);
+        auto* samplerDwords = reinterpret_cast<std::uint32_t*>(samplerWords->Bytes().data());
+        std::memset(samplerDwords, 0, samplerWords->Bytes().size());
+        indices = std::make_shared<Buffer>(context, static_cast<std::size_t>(list) * 4u, AddressUsage, inputs);
         auto* words = reinterpret_cast<std::uint32_t*>(descriptors->Bytes().data());
         auto* slotWords = reinterpret_cast<std::uint32_t*>(slotList->Bytes().data());
         slots.assign(total, 0u);
@@ -535,9 +600,15 @@ struct Fixture {
             std::copy(descriptor.begin(), descriptor.end(), words + static_cast<std::size_t>(record) * 8u);
             if (record < records) {
                 slots[record] = table->Heap().AllocateImage(DescriptorHeap::Array::SampledImages, images->View(record % DistinctImages), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                Require(table->Insert(RecordKey(record), DeviceImageValue{slots[record], RecordMode(record), 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a bindless record was not inserted");
+                if (keys == FixtureKeys::Halves) {
+                    InsertPair(record);
+                } else {
+                    const bool joined = keys == FixtureKeys::Joined;
+                    Require(table->Insert(joined ? JoinedKey(record) : RecordKey(record), DeviceImageValue{slots[record], RecordMode(record), 0u, joined ? PairSlot(record) : 0u}) == DeviceImageKeys::Insertion::Inserted, "a bindless record was not inserted");
+                }
             }
             slotWords[record] = Abi::SlotIndex(slots[record]);
+            std::ranges::copy(PairSampler(record), samplerDwords + static_cast<std::size_t>(record) * Table::SamplerWords);
         }
         std::mt19937 random(1234u);
         order.resize(list);
@@ -565,8 +636,13 @@ struct Fixture {
         return sum;
     }
 
+    void InsertPair(std::uint32_t record) {
+        static_cast<void>(table->Insert(PairImageKey(record), DeviceImageValue{slots[record], RecordMode(record), 0u, PairVariant(record)}));
+        static_cast<void>(table->Insert(PairSamplerKey(record), DeviceImageValue{0u, 0u, 0u, PairSlot(record)}));
+    }
+
     Push MakePush(std::uint32_t mode, std::uint32_t iterations, const Buffer& results, std::uint32_t pc) const {
-        return Push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results.DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), mode, iterations, listMask, pc};
+        return Push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results.DeviceAddress(), slotList->DeviceAddress(), samplerWords->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), mode, iterations, listMask, pc};
     }
 
     Context context;
@@ -575,6 +651,7 @@ struct Fixture {
     std::unique_ptr<LookupPipeline> pipeline;
     std::shared_ptr<Buffer> descriptors;
     std::shared_ptr<Buffer> slotList;
+    std::shared_ptr<Buffer> samplerWords;
     std::shared_ptr<Buffer> indices;
     std::vector<std::uint32_t> slots;
     std::vector<std::uint32_t> order;
@@ -701,6 +778,19 @@ void gpuTests(const Device& device) {
     Require(staleRefused, "a slot was released twice");
     const auto fresh = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(9u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Require(Abi::SlotIndex(fresh) != retiredIndex, "a slot was reused before its retire serial completed");
+    const auto unpublished = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    Require(!table.Heap().Live(DescriptorHeap::Array::SampledImages, unpublished) && table.Heap().PendingReleases() == 1u, "a rolled back slot stayed live or waited for a retire serial");
+    const auto rolledAgain = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Require(Abi::SlotIndex(rolledAgain) == Abi::SlotIndex(unpublished) && Abi::SlotGeneration(rolledAgain) != Abi::SlotGeneration(unpublished), "a rolled back slot was not reused at once with a new generation");
+    bool staleRollbackRefused = false;
+    try {
+        table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    } catch (const std::runtime_error&) {
+        staleRollbackRefused = true;
+    }
+    Require(staleRollbackRefused, "a slot was rolled back through a stale generation");
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, rolledAgain);
     table.Publish(recorder);
     Require(table.Heap().PendingReleases() == 1u, "a slot was freed while its batch was open");
     auto* slotWords = reinterpret_cast<std::uint32_t*>(fixture.slotList->Bytes().data());
@@ -729,6 +819,63 @@ void gpuTests(const Device& device) {
     Require(table.Heap().Live(DescriptorHeap::Array::SampledImages, reused) && !table.Heap().Live(DescriptorHeap::Array::SampledImages, retiredSlot), "slot generations do not tell the reused slot from the retired one");
     std::cout << "retire and generation reuse tests passed\n";
     recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
+void pairedLookupTests(const Device& device) {
+    constexpr std::uint32_t Records = 1024u;
+    constexpr std::uint32_t Groups = 16u;
+    constexpr std::uint32_t Threads = Groups * 64u;
+    constexpr std::uint32_t MissingImage = 5u;
+    constexpr std::uint32_t RefusedImage = 6u;
+    constexpr std::uint32_t PlainImage = 7u;
+    constexpr std::uint32_t MissingSampler = 11u;
+    constexpr std::uint32_t RefusedSampler = 13u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, Records, 0u, Records);
+    for (std::uint32_t index = 0; index < Records; ++index) fixture.order[index] = index;
+    std::memcpy(fixture.indices->Bytes().data(), fixture.order.data(), fixture.order.size() * 4u);
+    auto& table = *fixture.table;
+    for (std::uint32_t record = 0; record < Records; ++record) {
+        if (record != MissingImage && PairSamplerKey(record) != PairSamplerKey(MissingSampler)) fixture.InsertPair(record);
+        else if (record != MissingImage) static_cast<void>(table.Insert(PairImageKey(record), DeviceImageValue{fixture.slots[record], RecordMode(record), 0u, PairVariant(record)}));
+    }
+    static_cast<void>(table.Insert(PairImageKey(RefusedImage), DeviceImageValue{0u, 0u, 3u, 0u}));
+    static_cast<void>(table.Insert(PairImageKey(PlainImage), DeviceImageValue{fixture.slots[PlainImage], RecordMode(PlainImage), 0u, Abi::SamplerVariant::NoSampler}));
+    static_cast<void>(table.Insert(PairSamplerKey(RefusedSampler), DeviceImageValue{0u, 0u, 4u, 0u}));
+    auto results = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    const auto expected = [&](bool filled) {
+        return [&, filled](std::uint32_t id) {
+            const auto record = fixture.order[(id * 7u) & fixture.listMask];
+            const auto texel = Images::Texel(record % DistinctImages, record & 63u, (record >> 6u) & 63u) + RecordMode(record);
+            if (record == PlainImage) return texel;
+            if (record == RefusedImage || PairSamplerKey(record) == PairSamplerKey(RefusedSampler)) return 0u;
+            if (!filled && (record == MissingImage || PairSamplerKey(record) == PairSamplerKey(MissingSampler))) return 0u;
+            return texel + (PairSlot(record) << 16u);
+        };
+    };
+    const auto run = [&](std::uint32_t pc) {
+        table.Publish(recorder);
+        fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(4u, 1u, *results, pc), Groups);
+        recorder.OweHostRead();
+        recorder.Submit();
+        recorder.Sync();
+    };
+    run(0x991u);
+    Require(Mismatches(results->Bytes(), Threads, expected(false), "paired lookup") == 0u, "the image and sampler halves of a table sampler's lookup read wrong results");
+    std::set<Table::Key> missed;
+    for (const auto& miss : table.TakeMisses()) missed.insert(miss.key);
+    auto missingImage = PairImageKey(MissingImage);
+    std::ranges::copy(PairSampler(MissingImage), missingImage.begin() + Table::SamplerWord);
+    Require(missed == std::set<Table::Key>{missingImage, PairSamplerKey(MissingSampler)}, "a paired lookup did not report exactly the missing image half and the missing sampler half: " + std::to_string(missed.size()) + " keys");
+    fixture.InsertPair(MissingImage);
+    fixture.InsertPair(MissingSampler);
+    run(0x992u);
+    Require(Mismatches(results->Bytes(), Threads, expected(true), "paired lookup after the fill") == 0u, "a paired lookup is not exact after its missing halves were inserted");
+    Require(table.TakeMisses().empty(), "a filled paired lookup still missed");
+    std::cout << "paired lookup passed: " << table.Totals().entries << " entries for " << Records << " images, a missing, refused and samplerless image half, a missing and refused sampler half\n";
     recorder.FlushDeferredReleases();
 }
 
@@ -795,6 +942,56 @@ void discardTests(const Device& device) {
     Require(failures == 0u, std::to_string(failures) + " invocations read a key table whose publication was discarded with its batch");
     Require(!table.TakeMisses().empty(), "a pending seen-table clear was lost when its batch submission failed");
     std::cout << "discarded publication tests passed\n";
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
+void publishFailureTests(const Device& device) {
+    constexpr std::uint32_t Records = 256u;
+    constexpr std::uint32_t Missing = 16u;
+    constexpr std::uint32_t Groups = 4u;
+    constexpr std::uint32_t Threads = Groups * 64u;
+    constexpr std::uint32_t Iterations = 4u;
+    constexpr std::uint32_t Victim = 3u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, Records, Missing, 1u << 10u);
+    auto& table = *fixture.table;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
+    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
+    for (std::uint32_t record = 0; record < Records; ++record) {
+        imageOf[record] = record % DistinctImages;
+        modeOf[record] = RecordMode(record);
+    }
+    auto results = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results, 0x880u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    Require(Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "initial lookup before a failed publication") == 0u, "initial lookup before a failed publication failed");
+
+    const auto dropped = table.Retire([&](const Table::Key& key, const DeviceImageValue&) { return key == RecordKey(Victim); });
+    Require(dropped == 1u && !table.Find(RecordKey(Victim)).has_value(), "retiring the victim key did not drop exactly its entry");
+    imageOf[Victim] = ~0u;
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        table.Publish(recorder);
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    Require(failed, "the injected batch-open failure did not fail the publication");
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results, 0x881u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    const auto failures = Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup after a failed publication");
+    Require(failures == 0u, std::to_string(failures) + " invocations read a retired entry whose failed publication was never retried");
+    std::cout << "failed publication retry tests passed\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }
@@ -1023,15 +1220,14 @@ void displacementTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
-double Benchmark(const Device& device, std::uint32_t records, std::uint32_t workingSet) {
+double Benchmark(const Device& device, std::uint32_t records, std::uint32_t workingSet, VkMemoryPropertyFlags inputs) {
     constexpr std::uint32_t Groups = 16384u;
     constexpr std::uint32_t Threads = Groups * 64u;
     constexpr std::uint32_t Iterations = 16u;
     constexpr std::uint32_t Repeats = 7u;
-    Require(records > 0u && records <= DeviceImageKeys::MaxBuckets / 2u,
+    Require(records > 0u && records <= DeviceImageKeys::MaxBuckets / 2u - PairSamplers * PairVariants,
             "benchmark record count must be between 1 and the key table's maximum live entries");
-    Fixture fixture(device, records, 0u, 1u << 20u, workingSet);
-    const auto& context = fixture.context;
+    const auto context = device.GetContext();
     Require(device.TimestampBits() != 0u, "the compute queue has no timestamps");
     VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -1049,7 +1245,7 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
     allocation.commandBufferCount = 1;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &commands), "vkAllocateCommandBuffers");
-    {
+    const auto publish = [&](Fixture& fixture) {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         Recorder recorder(context, device.Timeline());
         recorder.Activate();
@@ -1057,18 +1253,20 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
         recorder.Submit();
         recorder.Sync();
         recorder.FlushDeferredReleases();
-    }
-    const std::array<const char*, 4> names{"direct binding", "nonuniform heap index (slot from a buffer)", "BDA T# load + hash + probe + nonuniform heap index", "same, key uniform per subgroup"};
-    std::array<double, 4> best{};
+    };
+    const std::array<const char*, 7> names{"direct binding", "nonuniform heap index (slot from a buffer)", "BDA T# load + hash + probe + nonuniform heap index", "same, key uniform per subgroup", "image half, then the sampler half of its variant", "BDA T# and S# load + one joined key", "nonuniform heap index (slot from the record)"};
+    std::array<double, 7> best{};
     const auto period = static_cast<double>(device.Properties().limits.timestampPeriod);
-    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
-    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
-    std::vector<std::uint32_t> slotModes(fixture.total, 0u);
+    std::vector<std::uint32_t> imageOf(records, ~0u);
+    std::vector<std::uint32_t> modeOf(records, 0u);
+    std::vector<std::uint32_t> slotModes(records, 0u);
+    std::vector<std::uint32_t> pairModes(records, 0u);
     for (std::uint32_t record = 0; record < records; ++record) {
         imageOf[record] = record % DistinctImages;
         modeOf[record] = RecordMode(record);
+        pairModes[record] = RecordMode(record) + (PairSlot(record) << 16u);
     }
-    for (std::uint32_t mode = 0; mode < names.size(); ++mode) {
+    const auto measure = [&](Fixture& fixture, std::uint32_t mode) {
         best[mode] = 1e30;
         for (std::uint32_t repeat = 0; repeat < Repeats; ++repeat) {
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1094,10 +1292,25 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
         }
         const auto samples = static_cast<double>(Threads) * Iterations;
         std::uint32_t mismatches = 0;
-        if (mode < 3u) mismatches = Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, mode == 0u, imageOf, mode == 1u ? slotModes : modeOf); }, names[mode]);
+        if (mode != 3u) mismatches = Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, mode == 0u, imageOf, mode == 1u || mode == 6u ? slotModes : mode == 4u || mode == 5u ? pairModes : modeOf); }, names[mode]);
         std::printf("mode %u %-52s %9.3f ms  %7.4f ns/sample  (%u records, %u read, %s)\n", mode, names[mode], best[mode] / 1e6, best[mode] / samples, records, workingSet != 0u ? std::min(workingSet, records) : records, mode == 3u ? "not checked" : mismatches == 0u ? "results exact" : "RESULTS WRONG");
         Require(mismatches == 0u, std::string(names[mode]) + " read wrong results");
-    }
+    };
+    const auto pairEntries = records + std::min(records, PairSamplers * PairVariants);
+    const auto sharedBuckets = std::max<std::uint32_t>(DeviceImageKeys::InitialBuckets, std::bit_ceil(2u * pairEntries));
+    const auto run = [&](FixtureKeys keys, std::uint32_t entries, std::initializer_list<std::uint32_t> modes) {
+        Fixture fixture(device, records, 0u, 1u << 20u, workingSet, BindlessTable::DefaultRingCapacity, 0u, sharedBuckets, keys, inputs);
+        publish(fixture);
+        const auto totals = fixture.table->Totals();
+        const auto buckets = totals.buckets;
+        Require(buckets == sharedBuckets && totals.entries == entries, "a benchmark key table does not hold its entries in the shared number of buckets");
+        std::printf("key table: %u entries in %llu buckets, %.1f%% full\n", entries, static_cast<unsigned long long>(buckets), 100.0 * entries / static_cast<double>(buckets));
+        for (const auto mode : modes) measure(fixture, mode);
+        device.WaitIdle();
+    };
+    run(FixtureKeys::Image, records, {0u, 1u, 6u, 2u, 3u});
+    run(FixtureKeys::Joined, records, {5u});
+    run(FixtureKeys::Halves, pairEntries, {4u});
     context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
     device.WaitIdle();
     return (best[2] - best[0]) / (static_cast<double>(Threads) * Iterations);
@@ -1194,15 +1407,19 @@ int main(int argc, char** argv) {
             };
             const auto records = argc >= 3 ? parse(argv[2]) : 33000u;
             const auto workingSet = argc >= 4 ? parse(argv[3]) : 0u;
-            const auto extra = Benchmark(*device, records, workingSet);
+            const std::string_view placement = argc >= 5 ? argv[4] : "host";
+            Require(placement == "host" || placement == "device", "the benchmark's input buffers go in host or device memory");
+            const auto extra = Benchmark(*device, records, workingSet, placement == "device" ? HostInputs | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : HostInputs);
             std::printf("lookup overhead over a direct binding: %.4f ns/sample\n", extra);
             return 0;
         }
         gpuTests(*device);
+        pairedLookupTests(*device);
         dedupTests(*device);
         growthTests(*device);
         displacementTests(*device);
         discardTests(*device);
+        publishFailureTests(*device);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "bindless table test failed: " << error.what() << '\n';
