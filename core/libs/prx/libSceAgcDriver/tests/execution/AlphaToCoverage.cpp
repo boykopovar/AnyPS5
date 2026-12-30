@@ -1713,6 +1713,12 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
         std::snprintf(detail, sizeof(detail), "(%s range 0x%llx+0x%zx, %u samples)", plane, static_cast<unsigned long long>(address), bytes, samples);
         Require(message.find(detail) != std::string_view::npos, "a refusal over a compared host import did not identify the affected plane, range and sample count");
     };
+    const auto importAlone = [&](const Block& block) {
+        AgcDriver::Graphics::SetHostImportMaxBytes(block.bytes);
+        const auto* import = AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes);
+        AgcDriver::Graphics::SetHostImportMaxBytes(0);
+        return import;
+    };
     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
     const Color initial{0.0f, 0.0f, 0.0f, 1.0f};
     constexpr std::string_view deviceLimit = "AGC graphics: the device cannot render color with the target's sample count";
@@ -1756,12 +1762,12 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                 for (std::size_t plane = 0; plane < planes.size(); ++plane) {
                     if ((mode == 6 && plane != 1) || mode == 8) continue;
-                    const auto* import = AgcDriver::Graphics::HostImportFor(context, planes[plane].first->Address(), planes[plane].first->bytes);
+                    const auto* import = importAlone(*planes[plane].first);
                     Require(import != nullptr, "the host import of a multisampled DCC plane failed");
                     Require(import->unwatched != watchedImports && AgcDriver::GuestMemory::Watched(planes[plane].first->Address(), planes[plane].second) == watchedImports, "a host import of a multisampled DCC plane did not take the write-watch mode the test set");
                 }
                 if (fmask != nullptr) {
-                    const auto* import = AgcDriver::Graphics::HostImportFor(context, fmask->Address(), fmask->bytes);
+                    const auto* import = importAlone(*fmask);
                     Require(import != nullptr && import->unwatched && !AgcDriver::GuestMemory::Watched(fmask->Address(), fmask->bytes), "the host import of the FMASK plane was not compared");
                 }
                 if (mode == 8) {
