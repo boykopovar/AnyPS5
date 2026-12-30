@@ -200,15 +200,18 @@ bool GuestBindlessMemory::WritePending(std::uint64_t address, std::size_t bytes)
 }
 
 std::uint64_t GuestBindlessMemory::ChangeSerial() {
-    const auto epoch = GuestMemory::CollectEpoch();
-    if (epoch == 0u || !GuestMemory::WriteWatched()) return 0u;
+    if (GuestMemory::CollectEpoch() == 0u || !GuestMemory::WriteWatched()) return 0u;
     const auto mix = [](std::uint64_t hash, std::uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); };
-    auto serial = epoch;
+    std::uint64_t serial = 0x243f6a8885a308d3ull;
     serial = mix(serial, GuestMemory::ProofSerial());
     serial = mix(serial, GuestMemory::UnwatchSerial());
     serial = mix(serial, GuestMemory::ForgetSerial());
     serial = mix(serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix());
     return serial;
+}
+
+std::uint64_t GuestBindlessMemory::ChangeEpoch() {
+    return GuestMemory::CollectEpoch();
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {

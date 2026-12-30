@@ -117,6 +117,7 @@ public:
         return true;
     }
     virtual std::uint64_t ChangeSerial() { return 0u; }
+    virtual std::uint64_t ChangeEpoch() { return 0u; }
 };
 
 class TextureService {
@@ -307,6 +308,7 @@ private:
     using Lock = std::unique_lock<std::mutex>;
     struct FastProof {
         std::uint64_t memory = 0;
+        std::uint64_t memoryEpoch = 0;
         std::uint64_t producer = 0;
         std::uint64_t lookup = 0;
         std::uint64_t releases = 0;

@@ -605,6 +605,13 @@ public:
         if (watchedSurface != 0u || onCollect || hookOnRetry || uncollectable || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return 0u;
         return changeSerial.load(std::memory_order_acquire);
     }
+    std::uint64_t ChangeEpoch() override {
+        return changeEpoch.load(std::memory_order_acquire);
+    }
+    void SetChangeSerial(std::uint64_t serial) {
+        changeSerial.store(serial, std::memory_order_release);
+    }
+    std::atomic<std::uint64_t> changeEpoch{0};
     std::uint64_t Collects() const {
         return collects.load(std::memory_order_relaxed);
     }
@@ -2871,8 +2878,40 @@ void serveFastPathTests(const Device& device) {
         Require(service.Totals().fastServes == ++alternating && fixture.memory->Collects() == alternatingCollects && fixture.table->Totals().publications == alternatingPublications,
                 "serving two primed tables in turn did not keep a fast path snapshot for each of them");
     }
+    const auto missesBefore = service.Totals().misses;
+    std::fill_n(reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data()), Fixture::Records, 16u);
+    {
+        const auto commands = recorder.Commands();
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    fixture.Dispatch(recorder, 0x930u);
     recorder.Sync();
-    std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once; alternating tables stay fast\n";
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().misses > missesBefore, "the dispatch did not report the unserved key as a miss");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto missed = service.Totals();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == missed.fastServes + 1u, "a miss resolved and installed kept the second serve off the fast path");
+    fixture.memory->SetChangeSerial(1019u);
+    fixture.memory->changeEpoch.store(319u, std::memory_order_release);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto epoch319 = service.Totals().fastServes;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == epoch319 + 1u, "a repeated serve with collect epoch 319 did not take the fast path");
+    fixture.memory->changeEpoch.store(320u, std::memory_order_release);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == epoch319 + 1u, "collect epoch 319 to 320 did not change the memory proof");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == epoch319 + 2u, "the serve after collect epoch 319 to 320 did not take the fast path again");
+    {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::GuestBindlessMemory guestMemory;
+        Require(guestMemory.ChangeEpoch() == AgcDriver::GuestMemory::CollectEpoch(), "GuestBindlessMemory did not report the collect epoch as its proof epoch");
+    }
+    const auto line = service.TakeFrameLine(0u);
+    Require(line.find(" fast)") != std::string::npos, "the frame line does not report fast serves next to the serve calls: " + line);
+    recorder.Sync();
+    std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once; alternating tables stay fast; a resolved miss and collect epoch changes keep the proof honest\n";
 }
 
 void oversizedWorkerTests(const Device& device) {
