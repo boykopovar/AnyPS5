@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
 #include <cmath>
@@ -149,6 +150,53 @@ void TestUrl() {
     Require(Is(NewDocument(u"about://host/path")->url, "about:///path"));
     Require(Is(NewDocument(u"data://host/x")->url, "data:///x"));
     Require(Is(NewDocument(u"javascript://host/x")->url, "javascript:///x"));
+}
+
+struct OriginCase {
+    const char16_t* url;
+    Dom::OriginSettings settings;
+    std::string_view origin;
+    bool enforcesFilePathSeparation;
+    bool universalAccess;
+    bool isInitialized;
+};
+
+void TestOriginOfAPage() {
+    using enum StorageBlockingPolicy;
+    constexpr OriginCase Cases[] = {
+        {u"https://a.example:8443/x?q", {}, "https://a.example:8443", false, false, true},
+        {u"file:///app0/x.html", {}, "null", true, false, true},
+        {u"file:///app0/x.html", {true, false, true, false, BlockAll}, "file://", false, false, true},
+        {u"file:///app0/x.html", {true, true, false, true, BlockThirdParty}, "file://", false, true, true},
+        {u"file:///app0/x.html", {false, false, false, false, AllowAll}, "file://", false, true, true},
+        {u"https://a.example/", {true, true, false, true, AllowAll}, "https://a.example", false, false, true},
+        {u"https://a.example/", {false, false, false, true, AllowAll}, "https://a.example", false, true, true},
+        {u"about:blank#x", {}, "null", false, false, false},
+        {u"about:srcdoc", {}, "null", false, false, false},
+    };
+    for (const std::uint32_t version : {0x03200001u, 0x09000000u, 0x06000000u}) {
+        ProgramSdkVersion::Set(version);
+        for (const OriginCase& test : Cases) {
+            const Dom::ParserEnvironment environment{true, false, {}, Dom::LoadedPage{WtfAbi::MakeString(u"text/plain"), WtfAbi::MakeString(u"UTF-8"), test.settings}};
+            const auto document = Dom::CreateDocument(true, environment, Url(test.url));
+            const SecurityOrigin& origin = Dom::SecurityOriginOf(*document);
+            const SecurityOriginView view = ViewSecurityOrigin(origin);
+            Require(Is(_ZNK7WebCore14SecurityOrigin8toStringEv(&origin), test.origin));
+            Require(view.enforcesFilePathSeparation == test.enforcesFilePathSeparation && view.universalAccess == test.universalAccess);
+            Require(view.needsStorageAccessFromFileURLsQuirk == test.settings.needsStorageAccessFromFilesQuirk);
+            Require(view.storageBlockingPolicy.value_or(test.settings.storageBlockingPolicy) == test.settings.storageBlockingPolicy);
+            Require(document->context.haveInitializedSecurityOrigin == test.isInitialized);
+            Require(WtfAbi::EqualStrings(document->cookieURL.impl, document->url.impl));
+        }
+    }
+}
+
+void TestPageOfADocument() {
+    const Dom::ParserEnvironment environment{true, false, {}, Dom::LoadedPage{WtfAbi::MakeString(u"text/html"), WtfAbi::MakeString(u"UTF-8"), {}}};
+    const auto document = Html::ParseDocument(u"<template>x</template>", environment, Url(u"https://a.example/"));
+    const Dom::LoadedPage* page = Dom::LoadedPageOf(*document);
+    Require(page && Is(page->mimeType, "text/html") && Is(page->encoding, "UTF-8"));
+    Require(document->templateDocument && !Dom::LoadedPageOf(*document->templateDocument) && !Dom::LoadedPageOf(*NewDocument()));
 }
 
 void TestDocumentElement() {
@@ -333,10 +381,13 @@ void TestWeakPointerSet() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x06000000u);
     TestLayout();
     TestInitialState();
     TestDocumentsMap();
     TestUrl();
+    TestOriginOfAPage();
+    TestPageOfADocument();
     TestDocumentElement();
     TestPolicyInMetadata();
     TestTemplateDocuments();

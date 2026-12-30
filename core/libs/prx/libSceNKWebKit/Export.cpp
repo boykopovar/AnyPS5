@@ -6630,10 +6630,6 @@ int APS5_VABI _ZN7WebCore30InspectorInstrumentationWebKit31shouldInterceptRespon
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document13svgExtensionsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore9FrameView18layoutViewportRectEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7085,10 +7081,6 @@ int APS5_VABI WKNotificationManagerProviderDidUpdateNotificationPolicy() {
 }
 
 int APS5_VABI _ZNK7WebCore11MediaPlayer9userAgentEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document7fgColorEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18576,10 +18568,6 @@ int APS5_VABI _ZN7WebCore8Document10importNodeERNS_4NodeEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document10setCharsetERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document11createEventERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -18596,15 +18584,7 @@ int APS5_VABI _ZN7WebCore8Document11styleSheetsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document12allDocumentsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document12updateLayoutEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document13activeElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18616,19 +18596,7 @@ int APS5_VABI _ZN7WebCore8Document13setDesignModeERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document13setXMLVersionERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document14implementationEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document14setDocumentURIERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document15allDocumentsMapEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18656,10 +18624,6 @@ int APS5_VABI _ZN7WebCore8Document16scrollingElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document16setXMLStandaloneEb() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document17addConsoleMessageEN3JSC13MessageSourceENS1_12MessageLevelERKN3WTF6StringEm() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -18673,10 +18637,6 @@ int APS5_VABI _ZN7WebCore8Document17queryCommandValueERKN3WTF6StringE() {
 }
 
 int APS5_VABI _ZN7WebCore8Document18registerCollectionERNS_14HTMLCollectionE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document19accessSVGExtensionsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18712,23 +18672,11 @@ int APS5_VABI _ZN7WebCore8Document22scrollingElementForAPIEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document23setAsRunningUserScriptsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document24addMediaCanStartListenerERNS_21MediaCanStartListenerE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document24createElementForBindingsERKN3WTF10AtomStringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN7WebCore8Document24scheduleFullStyleRebuildEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document24setShouldCreateRenderersEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18740,23 +18688,11 @@ int APS5_VABI _ZN7WebCore8Document25ensureTimelinesControllerEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore8Document25startTrackingStyleRecalcsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document26pageSizeAndMarginsInPixelsEiRNS_7IntSizeERiS3_S3_S3_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN7WebCore8Document26textManipulationControllerEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document27removeMediaCanStartListenerERNS_21MediaCanStartListenerE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document28setNeedsDOMWindowResizeEventEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18769,14 +18705,6 @@ int APS5_VABI _ZN7WebCore8Document46wasLoadedWithDataTransferFromPrevalentResour
 }
 
 int APS5_VABI _ZN7WebCore8Document4openEPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document56hasRequestedPageSpecificStorageAccessWithUserInteractionERKNS_17RegistrableDomainE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document59setHasRequestedPageSpecificStorageAccessWithUserInteractionERKNS_17RegistrableDomainE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18821,10 +18749,6 @@ int APS5_VABI _ZN7WebCore8Document7pluginsEv() {
 }
 
 int APS5_VABI _ZN7WebCore8Document7scriptsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore8Document8postTaskEONS_22ScriptExecutionContext4TaskE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -22306,35 +22230,7 @@ int APS5_VABI _ZNK7WebCore8DOMTimer24intervalClampedToMinimumEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document10alinkColorEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document10designModeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document10vlinkColorEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document11completeURLERKN3WTF6StringENS_22ScriptExecutionContext9ForceUTF8E() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document11contentTypeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document11topDocumentEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document11windowProxyEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document12lastModifiedEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -22351,10 +22247,6 @@ int APS5_VABI _ZNK7WebCore8Document17useDarkAppearanceEPKNS_11RenderStyleE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document17viewportArgumentsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document18monotonicTimestampEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -22363,27 +22255,7 @@ int APS5_VABI _ZNK7WebCore8Document19useSystemAppearanceEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document20isRunningUserScriptsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document20linkColorForBindingsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document21haveStylesheetsLoadedEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document22wheelEventHandlerCountEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document28characterSetWithUTF8FallbackEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document29originIdentifierForPasteboardEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -22395,19 +22267,7 @@ int APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document31displayStringModifiedByEncodingERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document3dirEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document42shouldBypassMainWorldContentSecurityPolicyEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document6domainEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -22416,10 +22276,6 @@ int APS5_VABI _ZNK7WebCore8Document6hiddenEv() {
 }
 
 int APS5_VABI _ZNK7WebCore8Document6loaderEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore8Document7bgColorEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
