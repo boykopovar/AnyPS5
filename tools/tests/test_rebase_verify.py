@@ -1566,6 +1566,32 @@ class DefaultOntoTests(unittest.TestCase):
             self.assertIn(str(missing), message)
             self.assertNotIn("no base branch found", message)
 
+    def test_cli_passes_the_resolved_repository_to_verify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            physical = root / "physical"
+            (physical / "child").mkdir(parents=True)
+            (physical / "repo").mkdir()
+            run_git(physical / "repo", "init", "-q", "-b", "main")
+            (physical / "repo" / "f.txt").write_text("base\n", encoding="utf-8")
+            run_git(physical / "repo", "add", "f.txt")
+            run_git(physical / "repo", "commit", "-q", "-m", "base")
+            link = root / "link"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(physical / "child")],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(physical / "child", link, target_is_directory=True)
+            seen = {}
+            def fake_verify(repository, old, new, onto, require_onto_ancestor=False):
+                seen["repository"] = repository
+                return ("a" * 40, 1, 1, [])
+            with patch.object(rebase_verify, "verify", side_effect=fake_verify), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = rebase_verify.main(["old", "new", "--repo", str(link / ".." / "repo")])
+            self.assertEqual(status, 0)
+            self.assertEqual(seen["repository"], (physical / "repo").resolve())
+
     def test_parent_after_a_directory_link_follows_the_link_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

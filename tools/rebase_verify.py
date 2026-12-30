@@ -20,9 +20,7 @@ def git(root, *arguments, raw=False):
     return result.stdout
 
 
-def default_onto(root, name=None):
-    if name:
-        return name
+def repository_location(root):
     original = Path(root)
     current = Path.cwd()
     for index, part in enumerate(original.parts):
@@ -34,7 +32,13 @@ def default_onto(root, name=None):
             current = current / part
             if not current.is_dir():
                 raise ValueError(f"{original}: repository directory does not exist")
-    location = current.resolve()
+    return current.resolve()
+
+
+def default_onto(root, name=None):
+    if name:
+        return name
+    location = repository_location(root)
     for candidate in CANDIDATES:
         found = subprocess.run(["git", "-C", str(location), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
                                capture_output=True, encoding="utf-8", errors="replace")
@@ -554,9 +558,10 @@ def main(argv=None):
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     args = parser.parse_args(argv)
     try:
-        onto = default_onto(args.repo, args.onto)
+        repository = repository_location(args.repo)
+        onto = default_onto(repository, args.onto)
         old_base, count_old, count_new, problems = verify(
-            args.repo, args.old, args.new, onto, require_onto_ancestor=args.require_onto_ancestor
+            repository, args.old, args.new, onto, require_onto_ancestor=args.require_onto_ancestor
         )
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
