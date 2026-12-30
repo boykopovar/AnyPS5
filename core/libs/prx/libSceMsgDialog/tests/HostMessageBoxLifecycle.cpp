@@ -148,6 +148,12 @@ void TestUninterrupted() {
     Require(sceMsgDialogGetStatus() == StatusFinished, "cancelled host box finishes");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "cancelled host box uses cancel button");
 
+    Param okCancel(MsgDialog::ButtonTypeOkCancel);
+    ResetGate(MsgDialog::HostBoxAnswer{1});
+    ReleaseGate();
+    Require(sceMsgDialogOpen(&okCancel) == 0, "open host box with Cancel");
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0, "host Cancel was reported as No");
+
     ResetGate(std::nullopt);
     ReleaseGate();
     Require(sceMsgDialogOpen(&yesNo) == 0, "open unavailable host box");

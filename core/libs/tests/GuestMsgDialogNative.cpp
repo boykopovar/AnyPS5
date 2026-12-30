@@ -107,12 +107,19 @@ void CancelAndFallbacks() {
     Require(sceMsgDialogGetStatus() == kStatusFinished);
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
 
+    UserMessage okCancel{MsgDialog::ButtonTypeOkCancel, 0, "Apply changes?"};
+    UserParam apply(MsgDialog::ModeUserMsg, &okCancel);
+    Require(sceMsgDialogOpen(&apply) == 0);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
+    Require(sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0);
+
     UserMessage okOnly{MsgDialog::ButtonTypeOk, 0, "Saved"};
     UserParam okParam(MsgDialog::ModeUserMsg, &okOnly);
     Require(sceMsgDialogOpen(&okParam) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
     Require(sceMsgDialogGetStatus() == kStatusFinished);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdOk);
 
     UserMessage none{MsgDialog::ButtonTypeNone, 0, "Wait"};
     UserParam noneParam(MsgDialog::ModeUserMsg, &none);

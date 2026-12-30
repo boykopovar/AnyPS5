@@ -104,7 +104,7 @@ void Results() {
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the first custom button was not returned");
     Require(sceMsgDialogOpen(&customParam) == 0, "the custom dialog did not reopen");
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
-    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "cancel did not choose the second custom button");
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 2, "cancel did not choose the second custom button");
     for (const int buttonType : {7, 8}) {
         UserMessage focusSecond{buttonType, 0, "Delete?"};
         Param secondParam(MsgDialog::ModeUserMsg, &focusSecond);
@@ -112,7 +112,12 @@ void Results() {
         ModalDialogView view;
         Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && !view.buttons[0].selected && view.buttons[1].selected, "the second button was not focused");
         ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
-        Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "confirming the focused second button did not return it");
+        Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0, "missing focused button result");
+        if (buttonType == MsgDialog::ButtonTypeOkCancelFocusCancel) {
+            Require(result.result == 1 && result.button_id == 0, "confirming Cancel reported a second choice");
+        } else {
+            Require(result.result == 0 && result.button_id == 2, "confirming No reported a cancellation");
+        }
     }
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing, "a third dialog was not shown");
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);

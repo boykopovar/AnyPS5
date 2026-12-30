@@ -29,8 +29,6 @@ constexpr int kErrNotRunning = static_cast<int>(0x80B8000Bu);
 constexpr int kErrParam = static_cast<int>(0x80B80001u);
 constexpr int kErrArgNull = static_cast<int>(0x80B8000Du);
 
-constexpr int kButtonIdOk = MsgDialog::ButtonIdOk;
-constexpr int kButtonIdNo = MsgDialog::ButtonIdNo;
 constexpr int kModeUserMsg = MsgDialog::ModeUserMsg;
 constexpr int kModeProgressBar = MsgDialog::ModeProgressBar;
 #ifdef __APPLE__
@@ -43,7 +41,7 @@ std::mutex g_lock;
 int g_status = kStatusNone;
 std::uint64_t g_generation = 0;
 int g_mode = kModeUserMsg;
-int g_buttonId = kButtonIdOk;
+MsgDialog::Choice g_choice;
 int g_pollsLeft = 0;
 bool g_presented = false;
 bool g_hostBox = false;
@@ -51,9 +49,9 @@ std::chrono::steady_clock::time_point g_openedAt;
 
 void Inspect(const MsgDialog::ParsedParam& parsed) {
     g_mode = parsed.mode;
-    g_buttonId = kButtonIdOk;
+    g_choice = {parsed.buttonType};
     if (!parsed.hasUserMessage) return;
-    if (parsed.buttonType == MsgDialog::ButtonTypeYesNoFocusNo || parsed.buttonType == MsgDialog::ButtonTypeOkCancelFocusCancel) g_buttonId = kButtonIdNo;
+    if (parsed.buttonType == MsgDialog::ButtonTypeYesNoFocusNo || parsed.buttonType == MsgDialog::ButtonTypeOkCancelFocusCancel) g_choice.index = 1;
 }
 
 bool Present(const MsgDialog::ParsedParam& parsed) {
@@ -66,7 +64,7 @@ bool Present(const MsgDialog::ParsedParam& parsed) {
 ModalDialogState PollPresented() {
     std::size_t chosen = 0;
     const ModalDialogState state = ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog);
-    if (state == ModalDialogState::Answered) g_buttonId = MsgDialog::ButtonIdOf(chosen);
+    if (state == ModalDialogState::Answered) g_choice.index = chosen;
     if (state != ModalDialogState::Showing) g_status = kStatusFinished;
     return state;
 }
@@ -90,10 +88,10 @@ int Poll() {
     return g_status;
 }
 
-int MsgDialogResultStatus(int& buttonId) {
+int MsgDialogResultStatus(MsgDialog::Choice& choice) {
     std::lock_guard g(g_lock);
     const int status = RefreshStatus();
-    buttonId = g_buttonId;
+    choice = g_choice;
     return status;
 }
 }
@@ -135,9 +133,9 @@ int APS5_VABI sceMsgDialogOpen(const void* param) {
   g_hostBox = false;
   if (answer) {
    const std::size_t fallback = hostRequest.cancel != ModalDialogNoButton ? hostRequest.cancel : 0;
-   g_buttonId = MsgDialog::ButtonIdOf(answer->chosen ? *answer->chosen : fallback);
+   g_choice.index = answer->chosen.value_or(fallback);
    g_status = kStatusFinished;
-   APS5_HIT("MSGDIALOG", "open: buttons=%zu -> host box, button %d", hostRequest.buttons.size(), g_buttonId);
+   APS5_HIT("MSGDIALOG", "open: buttons=%zu -> host box, button %d", hostRequest.buttons.size(), MsgDialog::ButtonIdOf(g_choice.index));
    return kErrOk;
   }
   APS5_HIT("MSGDIALOG", "open: host box unavailable, using the in-game dialog");

@@ -10,6 +10,11 @@
 
 namespace MsgDialog {
 
+struct Choice {
+    int buttonType = ButtonTypeOk;
+    std::size_t index = 0;
+};
+
 inline bool BuildRequest(const ParsedParam& parsed, ModalDialogRequest& request) {
     if (parsed.mode != ModeUserMsg || !parsed.hasUserMessage || !parsed.hasText) return false;
     ModalDialogRequest built;
