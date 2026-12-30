@@ -2508,8 +2508,8 @@ int APS5_VABI _ZN3sce2np12StreamWriter9WriteDataEPNS0_6HandleEPNS0_9StreamCtxEPK
 }
 
 void APS5_VABI _ZN3sce2np9RefObjectC1Ev(NpRefObject* self) {
-    self->vtable = &NpRefObjectVtable[2];
-    self->refCount = 0;
+    const NpRefObject object{&NpRefObjectVtable[2], 0};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9RefObjectC2Ev(NpRefObject* self) {
@@ -2525,13 +2525,24 @@ void APS5_VABI _ZN3sce2np9RefObjectD0Ev(NpRefObject* self) {
 }
 
 int APS5_VABI _ZN3sce2np9RefObject6AddRefEv(NpRefObject* self) {
-    return static_cast<int>(static_cast<std::uint32_t>(sceNpAtomicInc32(&self->refCount)) + 1);
+    return static_cast<int>(static_cast<std::uint32_t>(sceNpAtomicInc32(
+        reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpRefObject, refCount)))) + 1);
 }
 
 int APS5_VABI _ZN3sce2np9RefObject7ReleaseEv(NpRefObject* self) {
     using Destroy = void(APS5_VABI*)(NpRefObject*);
-    const int count = static_cast<int>(static_cast<std::uint32_t>(sceNpAtomicDec32(&self->refCount)) - 1);
-    if (count == 0) reinterpret_cast<Destroy>(const_cast<void*>(self->vtable[1]))(self);
+    const int count = static_cast<int>(static_cast<std::uint32_t>(sceNpAtomicDec32(
+        reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpRefObject, refCount)))) - 1);
+    if (count == 0) {
+        const void* const* vtable = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&vtable, reinterpret_cast<std::uint8_t*>(self) + offsetof(NpRefObject, vtable), sizeof(vtable)) ||
+            vtable == nullptr) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        void* destroy = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&destroy, vtable + 1, sizeof(destroy))) GuestFault_nid_no_patch(__func__);
+        reinterpret_cast<Destroy>(destroy)(self);
+    }
     return count;
 }
 
