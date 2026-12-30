@@ -134,6 +134,25 @@ class IntervalCsvTests(unittest.TestCase):
             self.assertEqual(empty.returncode, 0, empty.stderr)
             self.assertEqual(len(list(csv.reader(io.StringIO(empty.stdout.decode())))), 1)
 
+    def test_present_ranges_are_opt_in_and_blank_without_window_metadata(self):
+        first = interval_line(0, 30, 20, 5)
+        second = interval_line(30, 60, 20, 5)
+        second["window"]["first_present"] = first["presents"]
+        without_window = interval_line(60, 90, 20, 5)
+        del without_window["window"]
+        records = [first, second, without_window]
+        result = trace_digest.digest_intervals(records)
+        default = trace_intervals_csv.render(result)
+        self.assertEqual(csv.DictReader(io.StringIO(default)).fieldnames, list(trace_intervals_csv.COLUMNS))
+        rows = list(csv.DictReader(io.StringIO(trace_intervals_csv.render(result, present_ranges=True, records=records))))
+        self.assertEqual(list(rows[0])[-2:], ["first_present", "end_present_exclusive"])
+        self.assertEqual([(row["first_present"], row["end_present_exclusive"]) for row in rows],
+                         [("0", str(first["presents"])),
+                          (str(first["presents"]), str(first["presents"] + second["presents"])),
+                          ("", "")])
+        self.assertEqual({key: value for key, value in rows[0].items() if key not in trace_intervals_csv.PRESENT_RANGE_COLUMNS},
+                         {key: value for key, value in next(csv.DictReader(io.StringIO(default))).items()})
+
     def test_require_complete_needs_a_recorded_drop_status_for_every_interval(self):
         first = interval_line(0, 30, 20, 5)
         second = interval_line(30, 60, 20, 5)
@@ -150,6 +169,24 @@ class IntervalCsvTests(unittest.TestCase):
             self.assertEqual(strict.stdout, b"")
             self.assertIn(b"interval 2", strict.stderr)
             self.assertIn(b"trace_dropped", strict.stderr)
+
+    def test_require_complete_rejects_contradictory_drop_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            command = [sys.executable, trace_intervals_csv.__file__, str(path), "--require-complete"]
+            first = interval_line(0, 30, 20, 5)
+            worker = {"events_lost": 0, "totals_full": False}
+            second = interval_line(30, 60, 20, 5, trace_dropped_threads={"worker": worker})
+            second["window"]["first_present"] = first["presents"]
+            path.write_text("\n".join(map(json.dumps, (first, second))), encoding="utf-8")
+            complete = subprocess.run(command, capture_output=True)
+            self.assertEqual(complete.returncode, 0, complete.stderr)
+            worker["events_lost"] = 7
+            path.write_text("\n".join(map(json.dumps, (first, second))), encoding="utf-8")
+            lost = subprocess.run(command, capture_output=True)
+            self.assertEqual(lost.returncode, 2, lost.stderr)
+            self.assertEqual(lost.stdout, b"")
+            self.assertIn(b"summary.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped", lost.stderr)
 
     def test_require_complete_rejects_empty_capture_and_changed_identity(self):
         with tempfile.TemporaryDirectory() as directory:

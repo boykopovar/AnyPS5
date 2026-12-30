@@ -28,7 +28,7 @@ INSTRUMENTATION_NAMES = {
     "APS5_WRITE_EVIDENCE_SAMPLE", "APS5_HANG_DUMP_SECS", "APS5_PIPELINE_DRAIN_DUMPS",
     "APS5_PIPELINE_DRAIN_SAMPLE_DUMPS", "APS5_SYNC_SAMPLE_DUMPS",
     "APS5_PIPELINE_INPUTS", "APS5_SKIP_REQUEST_DUMPS",
-    "APS5_VIDEOOUT_TELEMETRY_DIR", "APS5_VIDEOOUT_FLIP_TIMING",
+    "APS5_VIDEOOUT_TELEMETRY_DIR", "APS5_VIDEOOUT_FLIP_TIMING", "APS5_BDA_WRITE_STATS",
     "ANYPS5_LOG_FILE",
 }
 
@@ -52,6 +52,16 @@ def parse_window(value):
 def instrumentation_name(name):
     folded = name.upper()
     return folded.startswith(INSTRUMENTATION_PREFIXES) or folded in INSTRUMENTATION_NAMES
+
+
+def ab_schedule_warnings(environment):
+    warnings = []
+    for name, value in environment.items():
+        if name.upper() == "APS5_AB" and value.strip() not in ("", "0"):
+            warnings.append(f"A/B schedule APS5_AB={value} is active in this clean capture; the native scheduler "
+                            "can toggle rendering settings during the measurement. Remove it for a clean "
+                            "measurement, or run the A/B comparison outside the performance profile.")
+    return warnings
 
 
 def clean_environment(base_env, extra_env, trace_dir, window_kind, window):
@@ -121,8 +131,6 @@ def validate_summary(summary, window_kind, window, title_id, content_version):
     if not isinstance(summary, dict):
         raise ValueError("native summary must be an object")
     performance_compare.validate(summary)
-    if not summary["trace_dropped"] and performance_compare.unbound_counts(summary):
-        raise ValueError("unbound counts disagree with trace_dropped")
     if not summary["commit"].strip() or len(summary["commit"]) > 1024:
         raise ValueError("native summary commit must be nonempty")
     for name in ("title_id", "title", "content_version"):
@@ -200,10 +208,17 @@ def validate_trace(raw, summary, process):
     events = document["traceEvents"]
     if len(events) > MAX_EVENTS:
         raise ValueError("native trace exceeds its event limit")
+    for index, event in enumerate(events):
+        if isinstance(event, dict) and event.get("ph") == "C":
+            args = event.get("args", {})
+            value = args.get("ms") if isinstance(args, dict) else None
+            if not isinstance(args, dict) or set(args) != {"ms"} or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"native trace event {index}: folded C event must carry exactly one finite nonnegative ms value")
     trace = trace_digest.Trace(document)
     process_names, presents = [], []
     window_end = None
     loss_markers = set()
+    declared_names = {}
     for event in events:
         if type(event.get("pid")) is not int or event["pid"] != process:
             raise ValueError("native trace process identity differs from its filename")
@@ -215,6 +230,13 @@ def validate_trace(raw, summary, process):
             raise ValueError("native trace event args must be an object")
         if event.get("ph") not in ("M", "X", "i", "C"):
             raise ValueError("native trace contains an unsupported event phase")
+        if event.get("ph") == "M" and event.get("name") == "thread_name":
+            declared = event.get("args", {}).get("name")
+            if not isinstance(declared, str):
+                raise ValueError("native trace thread_name must name the thread with a string")
+            previous = declared_names.setdefault(event["tid"], declared)
+            if previous != declared:
+                raise ValueError(f"native trace thread {event['tid']} is named both {previous!r} and {declared!r}")
         if event.get("name") == "process_name" and event.get("ph") == "M":
             process_names.append(event.get("args", {}).get("name"))
         if event.get("name") == "present" and event.get("ph") == "i":

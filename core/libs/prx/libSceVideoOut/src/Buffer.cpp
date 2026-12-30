@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 
 AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, const BufferAttributeGroup& group) {
     const auto& attribute = group.attribute;
@@ -52,6 +53,16 @@ AgcDriver::DisplayBuffer DescribeBufferMemory(const VideoOutBuffer& buffer, Buff
     return DescribeVideoOutBuffer(buffer, group);
 }
 
+void PublishHmdBuffers(const VideoOutConfig& cfg, int setIndex) {
+    const auto& group = cfg.groups[setIndex];
+    if (!group.hmd2) return;
+    for (std::uint32_t index = 0; index < cfg.buffers.size(); ++index) {
+        if (cfg.buffers[index].groupIndex != setIndex) continue;
+        const auto display = DescribeVideoOutBuffer(cfg.buffers[index], group);
+        if (!AgcDriverHmdRegisterBuffer_nid_no_patch(index, &display)) throw std::runtime_error("VideoOut: the headset has no slot for buffer " + std::to_string(index));
+    }
+}
+
 int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setIndex, int bufferIndexStart, const VideoOutBuffers* buffers, int bufferNum, const BufferAttributeGroup& group) {
     std::unique_lock lock(cfg.mutex);
     cfg.Check();
@@ -81,15 +92,16 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         AgcDriverCheckGuestMemory_nid_postfix(buffers[i].data, AgcDriverDisplayBufferSize_nid_postfix(display), display.alignment);
     }
     cfg.groups[setIndex] = group;
-    cfg.buffersEverRegistered = true;
     cfg.width = group.attribute.width;
     cfg.height = group.attribute.height;
     for (int i = 0; i < bufferNum; i++) {
         cfg.buffers[bufferIndexStart + i] = registered[i];
+        cfg.buffersEverRegistered.set(bufferIndexStart + i);
         auto& label = cfg.bufferLabels[bufferIndexStart + i];
         AgcDriverStoreGuestLabel_nid_postfix(&label, 0);
     }
     if (group.ps4) cfg.ps4 = true;
+    PublishHmdBuffers(cfg, setIndex);
     return setIndex;
 }
 
@@ -218,6 +230,7 @@ int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIn
     group.attribute = attributeValue;
     group.category = hmdCategory ? VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED : category;
     group.occupied = true;
+    group.hmd2 = hmdCategory;
     const int committed = CommitBufferGroup(__func__, *cfg, setIndex, bufferIndexStart, bufferValues.data(), bufferNum, group);
     return committed < 0 ? committed : 0;
 } catch (const ProcessShutdown&) {
@@ -360,6 +373,9 @@ int APS5_VABI sceVideoOutSubmitChangeBufferAttribute2(int handle, int setIndex, 
         AgcDriverCheckGuestMemory_nid_postfix(reinterpret_cast<const void*>(display.address), AgcDriverDisplayBufferSize_nid_postfix(display), display.alignment);
     }
     cfg->groups[setIndex] = group;
+    PublishHmdBuffers(*cfg, setIndex);
+    lock.unlock();
+    if (group.hmd2) AgcDriverHmdWaitUnused_nid_no_patch();
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -383,12 +399,17 @@ int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
         if (cfg->buffers[i].groupIndex == setIndex && cfg->bufferPending[i] != 0) throw std::runtime_error("VideoOut: cannot unregister a buffer with a pending flip");
     }
     if (shown >= 0 && shown < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[shown].groupIndex == setIndex) cfg->shownBufferUnregistered = true;
+    const bool hmd2 = cfg->groups[setIndex].hmd2;
     cfg->groups[setIndex] = BufferAttributeGroup{};
-    for (auto& buf : cfg->buffers) {
+    for (std::uint32_t index = 0; index < cfg->buffers.size(); ++index) {
+        auto& buf = cfg->buffers[index];
         if (buf.groupIndex == setIndex) {
             buf = VideoOutBuffer{};
+            if (hmd2) AgcDriverHmdUnregisterBuffer_nid_no_patch(index);
         }
     }
+    lock.unlock();
+    if (hmd2) AgcDriverHmdWaitUnused_nid_no_patch();
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
