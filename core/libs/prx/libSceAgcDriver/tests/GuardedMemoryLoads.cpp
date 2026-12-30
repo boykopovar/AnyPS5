@@ -2,6 +2,7 @@
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/GLSL.std.450.h>
+#include "RuntimeAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvEmitter.hpp"
@@ -129,7 +130,7 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         }
         if (test.kind == ResourceKind::ScalarBuffer) emit(test.opcode, test.type, {&handle, byteOffset});
         else if (test.store || test.atomic) emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &constant(0x12345678u), &enabled});
-        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
+        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
@@ -329,7 +330,7 @@ private:
             require(isGuestPointer(instruction[3]), "unknown array length in access fixture");
             if (invocation && rootName(instruction[3]).starts_with("buffers")) return SplitLoadDwords;
             if (rootName(instruction[3]).starts_with("buffers")) return bufferLength;
-            return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : 16;
+            return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : rootName(instruction[3]) == "gds" ? 16 + RuntimeAbi::GdsMetadataDwords : 16;
         case spv::OpUMod: return argument(3) % argument(4);
         case spv::OpUDiv: return argument(3) / argument(4);
         case spv::OpAtomicIDecrement: return 0;
@@ -337,6 +338,7 @@ private:
             if (invocation) {
                 const auto name = rootName(instruction[3]);
                 if (name == "gl_WorkGroupID") return invocation->hostGroup.at(value(definition(instruction[3]).back()));
+                if (name == "gl_LocalInvocationIndex") return invocation->lane;
                 if (name == "gl_SubgroupID") return invocation->lane / 32u;
                 if (name == "gl_SubgroupInvocationID") return invocation->lane % 32u;
             }

@@ -1,0 +1,40 @@
+name: Manual build
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request numbers to build together, separated by spaces or commas (up to 40)
+        required: true
+        type: string
+      linux:
+        description: Also build and test on Linux
+        required: false
+        default: true
+        type: boolean
+      full:
+        description: Run the full Linux and Windows builds (off runs only the relinker builds and tests on Linux, Windows and macOS)
+        required: false
+        default: true
+        type: boolean
+      select:
+        description: Build and run only the tests whose build inputs the pull requests change (push builds of main always run every test)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    cache-mode: read
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      pr: ${{ inputs.pr }}
+      linux: ${{ inputs.linux }}
+      full: ${{ inputs.full }}
+      select: ${{ inputs.select }}
