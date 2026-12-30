@@ -29,12 +29,12 @@ def default_onto(root, name=None):
         if index == 0 and original.anchor:
             current = Path(original.anchor)
         elif part == "..":
-            current = current.parent
+            current = current.resolve().parent
         elif part not in ("", "."):
             current = current / part
             if not current.is_dir():
                 raise ValueError(f"{original}: repository directory does not exist")
-    location = original.resolve()
+    location = current.resolve()
     for candidate in CANDIDATES:
         found = subprocess.run(["git", "-C", str(location), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
                                capture_output=True, encoding="utf-8", errors="replace")

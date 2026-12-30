@@ -1566,6 +1566,24 @@ class DefaultOntoTests(unittest.TestCase):
             self.assertIn(str(missing), message)
             self.assertNotIn("no base branch found", message)
 
+    def test_parent_after_a_directory_link_follows_the_link_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            physical = root / "physical"
+            (physical / "child").mkdir(parents=True)
+            (physical / "repo").mkdir()
+            run_git(physical / "repo", "init", "-q", "-b", "main")
+            (physical / "repo" / "f.txt").write_text("base\n", encoding="utf-8")
+            run_git(physical / "repo", "add", "f.txt")
+            run_git(physical / "repo", "commit", "-q", "-m", "base")
+            link = root / "link"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(physical / "child")],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(physical / "child", link, target_is_directory=True)
+            self.assertEqual(rebase_verify.default_onto(link / ".." / "repo"), "refs/heads/main")
+
     def test_missing_default_base_names_the_repository(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
