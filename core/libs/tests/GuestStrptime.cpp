@@ -203,6 +203,7 @@ static void TestTimezone() {
     };
     constexpr Case cases[] = {
         {"2026-11-23 07:08:09 +0200", "%Y-%m-%d %H:%M:%S %z", 1795410489},
+        {"2026-11-23 07:08:09 +02:tail", "%Y-%m-%d %H:%M:%S %z:tail", 1795410489},
         {"2026-11-23 07:08:09 -0500", "%Y-%m-%d %H:%M:%S %z", 1795435689},
         {"2026-11-23 07:08:09 +03:30", "%Y-%m-%d %H:%M:%S %z", 1795405089},
         {"2026-11-23 07:08:09 Z", "%Y-%m-%d %H:%M:%S %z", 1795417689},
@@ -219,6 +220,18 @@ static void TestTimezone() {
         Require(rem != nullptr && *rem == '\0');
         Require(std::memcmp(&tm, &expected, sizeof(tm)) == 0);
     }
+
+    GuestTm partial{};
+    partial.tm_year = 126;
+    partial.tm_mday = 1;
+    const char trailing[] = "+02:";
+    Require(strptime_nid_postfix(trailing, "%z", &partial) == trailing + 3);
+    const char separator[] = "-05:tail";
+    Require(strptime_nid_postfix(separator, "%z", &partial) == separator + 3);
+    const char minutes[] = "+02:30tail";
+    Require(strptime_nid_postfix(minutes, "%z", &partial) == minutes + 6);
+    Require(strptime_nid_postfix("+02:3", "%z", &partial) == nullptr);
+    Require(strptime_nid_postfix("+02:60", "%z", &partial) == nullptr);
 
     GuestTm named{};
     const char* rem = strptime_nid_postfix("2026-11-23 07:08:09 CET", "%Y-%m-%d %H:%M:%S %Z", &named);

@@ -430,7 +430,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                     int hours = 0;
                     if (!ParseDigits(b, 2, 2, 0, 23, hours)) return nullptr;
                     int mins = 0;
-                    if (*b == ':') ++b;
+                    if (*b == ':' && b[1] >= '0' && b[1] <= '9') ++b;
                     if (*b >= '0' && *b <= '9') {
                         if (!ParseDigits(b, 2, 2, 0, 59, mins)) return nullptr;
                     }
