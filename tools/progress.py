@@ -1457,6 +1457,14 @@ def shader_source_badge(source):
     return badge(label, {"percent": shader_source_percent(source)}, f'{instructions["decoded"]}/{instructions["total"]}')
 
 
+def forms_table(forms):
+    return ["<table>",
+            "<tr><th>Encoding</th><th>Form</th><th>Decoded</th><th>Translated</th><th>Total</th></tr>",
+            *[f'<tr><td>{escape(f["encoding"])}</td><td>{escape(f["form"])}</td><td>{f["decoded"]}</td><td>{f["translated"]}</td><td>{f["total"]}</td></tr>'
+              for f in forms],
+            "</table>"]
+
+
 def gfx1013_section(source):
     instructions, dpp = source["instructions"], source["dpp"]
     missing = [(form_label(form), form["missing"]) for form in source["forms"] if form["missing"]]
@@ -1466,6 +1474,7 @@ def gfx1013_section(source):
         f'<tr><td>Instruction forms decoded</td><td>{instructions["decoded"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr></table>',
+        *forms_table(source["forms"]),
         f'<p>This pinned reference profile uses AMD RDNA1 forms, the gfx1013 BVH encodings and explicitly sourced LLVM forms '
         f'(<a href="{SOURCE}/tools/gfx1013_isa_forms.txt">inventory and provenance</a>). '
         "The PS5 uses gfx1013, but this public-source profile is not a complete console ISA or hardware verification. "
@@ -1511,11 +1520,7 @@ def shader_source_section(source):
         f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr>',
         f'<tr><td>Unsupported-throw sites in the recompiler</td><td>{source["unsupported_throws"]}</td><td></td></tr>',
         "</table>",
-        "<table>",
-        "<tr><th>Encoding</th><th>Form</th><th>Decoded</th><th>Translated</th><th>Total</th></tr>",
-        *[f'<tr><td>{escape(f["encoding"])}</td><td>{escape(f["form"])}</td><td>{f["decoded"]}</td><td>{f["translated"]}</td><td>{f["total"]}</td></tr>'
-          for f in source["forms"]],
-        "</table>",
+        *forms_table(source["forms"]),
         "<p>These numbers are counted from the recompiler's code, not from playing games, so they say nothing about whether a game runs. A form counts as decoded when the decoder's opcode tables map it "
         "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode, "
         "which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "

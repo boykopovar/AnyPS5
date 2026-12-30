@@ -383,6 +383,26 @@ class ReportTests(unittest.TestCase):
         self.assertIn("3/5", badge)
         self.assertEqual(data["shader_source"]["profiles"]["gfx1013"]["instructions"], self.SOURCE["instructions"])
 
+    def test_page_lists_the_counts_of_each_form_for_every_measured_profile(self):
+        def form_rows(page):
+            table = page.partition("<tr><th>Encoding</th>")[2].partition("</table>")[0]
+            return [tuple(re.findall(r"<td>(.*?)</td>", row)) for row in table.split("<tr>")[1:]]
+
+        profile = {"instructions": {"total": 9, "decoded": 7, "translated": 6}, "dpp": {"total": 4, "decoded": 0}, "untranslated": ["S_A"],
+                   "forms": [{"encoding": "SOP1", "form": "base", "total": 6, "decoded": 5, "translated": 4, "missing": ["S_B"], "untranslated": ["S_A"]},
+                             {"encoding": "MIMG", "form": "base", "total": 3, "decoded": 2, "translated": 2, "missing": ["I_B"], "untranslated": []},
+                             {"encoding": "VOP1", "form": "dpp8", "total": 4, "decoded": 0, "translated": 0, "missing": ["V_B"], "untranslated": []}]}
+        rdna2 = [("SOP1", "base", "1", "1", "2"), ("VOP2", "vop3", "2", "0", "3"), ("VOP2", "dpp16", "1", "0", "2")]
+        page = progress.summary(self.GROUP, self.GROUP, {**self.SOURCE, "profiles": {"gfx1013": profile}})
+        gfx1013, _, reference = page.partition("<h2>RDNA2 reference: counted from the code</h2>")
+        self.assertEqual(form_rows(gfx1013.partition("<h2>gfx1013 reference shader coverage</h2>")[2]),
+                         [("SOP1", "base", "5", "4", "6"), ("MIMG", "base", "2", "2", "3"), ("VOP1", "dpp8", "0", "0", "4")])
+        self.assertEqual(form_rows(reference), rdna2)
+        alone = progress.summary(self.GROUP, self.GROUP, self.SOURCE)
+        self.assertNotIn("gfx1013", alone)
+        self.assertEqual(alone.count("<th>Encoding</th>"), 1)
+        self.assertEqual(form_rows(alone), rdna2)
+
     def test_unavailable_profile_does_not_leave_a_stale_badge(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
