@@ -43,6 +43,7 @@ class MockElement extends EventTarget {
         this.focused = true;
         document.activeElement = this;
     }
+    scrollIntoView() {}
     click() { this.dispatchEvent(new Event('click')); }
     remove() {
         if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this);
@@ -169,6 +170,34 @@ function viewLink(view) {
 
 function viewClick(properties = {}) {
     return Object.assign(new Event('click', {cancelable: true}), {button: 0}, properties);
+}
+
+for (const direction of ['ltr', 'rtl']) {
+    test('category buttons leave browser shortcuts alone in ' + direction, async t => {
+        const app = await setup(t, 'category-shortcuts-' + direction);
+        document.documentElement.dir = direction;
+        const categories = app.get('categories').children;
+        const search = app.get('search');
+        search.value = 'Cross';
+        search.dispatchEvent(new Event('input'));
+        categories[1].focus();
+        const press = (key, modifiers) => {
+            const event = Object.assign(new Event('keydown', {cancelable: true}), {key}, modifiers);
+            document.activeElement.dispatchEvent(event);
+            return event.defaultPrevented;
+        };
+
+        assert.equal(press('ArrowLeft', {altKey: true}), false);
+        assert.equal(press('ArrowRight', {altKey: true}), false);
+        assert.equal(press('ArrowLeft', {metaKey: true}), false);
+        assert.equal(press('End', {ctrlKey: true}), false);
+        assert.equal(search.value, 'Cross');
+        assert.ok(document.activeElement === categories[1]);
+
+        assert.equal(press('ArrowRight'), true);
+        assert.equal(search.value, '');
+        assert.ok(document.activeElement === categories[direction === 'rtl' ? 0 : 2]);
+    });
 }
 
 test('view links handle an ordinary primary click in the current tab', async t => {

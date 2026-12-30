@@ -285,6 +285,7 @@ function renderCategories() {
         icon.append(mark);
         category.append(icon, element('span', t(`group${index}`), 'category-label'));
         category.addEventListener('keydown', event => {
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
             const direction = document.documentElement.dir === 'rtl' ? -1 : 1;
             const offset = event.key === 'ArrowRight' ? direction : event.key === 'ArrowLeft' ? -direction : 0;
             if (!offset && event.key !== 'Home' && event.key !== 'End') return;
