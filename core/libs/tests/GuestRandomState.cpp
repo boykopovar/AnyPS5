@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include <algorithm>
@@ -43,10 +44,10 @@ static bool SeedIs(const std::uint16_t* seed, std::uint16_t low, std::uint16_t m
 template<typename TCall> static bool Faults(TCall call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
-        return false;
-    } catch (const std::runtime_error&) {
+    } catch (const GuestFaultError&) {
         return true;
+    } catch (const std::exception&) {
+        return false;
     }
     return false;
 }

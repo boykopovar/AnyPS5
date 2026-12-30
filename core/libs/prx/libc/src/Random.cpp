@@ -232,12 +232,12 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
 }
 
 char* APS5_VABI setstate_nid_postfix(char* state) {
+    std::lock_guard lock(g_randomLock);
     std::uint32_t word = 0;
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&word, state, sizeof(word));
     errno = savedErrno;
     if (!copied) GuestFault_nid_no_patch(__func__);
-    std::lock_guard lock(g_randomLock);
     const int type = static_cast<int>(word % MaxTypes);
     const std::uint32_t rear = word / MaxTypes;
     const int degree = Degrees[static_cast<std::size_t>(type)];
